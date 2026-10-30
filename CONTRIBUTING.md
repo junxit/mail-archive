@@ -82,7 +82,10 @@ A release renames `[Unreleased]` to `[YYYY-MM-DD] - Version X.Y.Z`.
   project is proprietary. [Decision D5](docs/decisions.md#d5-stack-and-dependencies) lists the
   libraries already chosen.
 - Upgrades are deliberate: change the pin, then run lint, tests and a build before committing.
-  Dependabot proposes upgrades weekly.
+- Dependabot proposes GitHub Actions upgrades weekly. It can't handle Python packages until it
+  supports Python 3.15
+  ([D5](docs/decisions.md#d5-stack-and-dependencies)), so check those pins by hand whenever you
+  touch dependencies.
 
 ## Pull Request Process
 

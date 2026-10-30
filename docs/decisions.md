@@ -102,6 +102,12 @@ import. There is no special path for it.
 - **Licenses.** Check the license before adding a dependency. GPL and AGPL packages are not
   allowed.
 - **Rejected:** aioimaplib (GPL-3.0-only) and html2text (GPL-3.0-or-later).
+- **Known gap, accepted 2026-10-30.** Dependabot's uv support stops at Python 3.14. With the 3.15
+  floor, it can't open update pull requests for Python packages, or build the dependency graph
+  that Python security alerts need. Its weekly uv runs fail for that reason.
+  - Updates for GitHub Actions still work.
+  - Until Dependabot supports 3.15, Python pins are upgraded by hand, deliberately.
+  - Re-check the gap when touching dependencies.
 
 Libraries already chosen. Pin each one when it is first used, re-checking for a newer release
 at that time:
