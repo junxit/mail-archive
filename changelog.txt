@@ -1,0 +1,8 @@
+[2026-10-30] - Version 0.1.0
+- Added: Initial project scaffolding for a Python 3.15 Textual app, with every dependency pinned exactly (textual 8.2.8; pytest 9.2.0, pytest-asyncio 1.4.1 and ruff 0.17.3 for development; hatchling 1.33.0 to build) and a committed uv.lock
+- Added: The `mail-archive` command, which opens an empty three-pane TUI shell (sidebar, message list, reader) and prints its version with `--version`
+- Added: Tests for the command line and the TUI shell
+- Added: GitHub Actions CI that runs ruff check, ruff format and pytest on ubuntu-24.04, with SHA-pinned actions and uv 0.13.6
+- Added: Dependabot version updates for uv.lock and GitHub Actions
+- Added: docs/PLAN.md (design and roadmap) and docs/decisions.md (the decisions settled for Phases 1-5)
+- Added: README, CONTRIBUTING and a proprietary, all-rights-reserved LICENSE

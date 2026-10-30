@@ -1,0 +1,687 @@
+# mail-archive: plan
+
+A terminal mail client with a vault behind it, modeled on
+[MailVault](https://github.com/GraphicMeat/mail-vault-app) (v2.20.0, a Tauri desktop app).
+
+Status: Phase 0 (project setup) is done as of 2026-10-30. Phases 1–5 are GitHub milestones,
+and every open question below is settled in [decisions.md](decisions.md).
+
+---
+
+## 1. Goal
+
+A TUI that reads, searches and threads mail like a normal client, and writes every message you
+keep to your own disk as a standard RFC 5322 file in a Maildir tree. You can then delete it from
+the server and still have it. Every row shows where its message lives: on the server, in the
+vault, in both, or only in the vault.
+
+Four of MailVault's product principles carry over, because they settle most design questions:
+
+1. **The user's copy is the product.** Standard files only, no proprietary container.
+2. **Never let the user guess where a message lives.** State is visible before any destructive action.
+3. **Destructive is fine; ambiguous is not.** Server deletion is supported and encouraged. The work
+   goes into making it verifiable, not into adding friction.
+4. **A real client first.** Archiving lives inside an everyday mail client, not instead of one.
+
+## 2. What MailVault is
+
+Findings from its repository, docs and screenshots:
+
+- **Shape.** About 10,000 files, of which about 2,700 are app code and tests. The rest is the
+  website. A React + Zustand UI sits in a thin Tauri v2 shell, and a Rust daemon does the real
+  work: sync, vault writes, indexing and backup.
+- **Vault.** Messages are stored at `<vault>/Maildir/<account>/<folder>/cur/<uid>:2,<FLAGS>.eml`.
+  SQLite stores hold custody records, a header cache, and a registry derived from the files.
+- **Search.** SQLite FTS5 with a trigram index, which matches any part of a word and ignores
+  accents. A second index covers CJK text.
+- **Sync.** Uses CONDSTORE deltas and COMPRESS=DEFLATE. A background helper keeps syncing while the
+  window is closed.
+- **UI: three panes.**
+  - Sidebar: Compose, Scheduled, Views, Accounts (unified inbox, Insights) and Folders, with an
+    All / Server / Vault scope switch.
+  - Message list: a state icon on every row, a List/Explorer toggle, filters for unread, senders
+    and threads, and a vault progress bar ("In your vault: 79 of 82").
+  - Reader: a state banner ("On the server. Not saved to your vault yet."), an action row, the
+    body, and link-safety checks.
+  - Legend along the bottom: Server only · In your vault · Only copy · On backup drive.
+- **Default keys.** Gmail-style. `j`/`k` move, `g i`/`g s`/`g d` jump to folders, `r`/`a`/`f`
+  reply, reply all and forward, `e` archives, `s` stars, `#` deletes, `m` moves, `b` snoozes,
+  `c` composes, `x` selects, `/` searches, `?` shows help. All of them can be rebound.
+- **Vocabulary.** "Archive" means *save to the vault*, not move to the provider's Archive folder.
+  "Archive & delete" means archive, verify, then remove from the server.
+
+**Ground rules for mimicking it**
+
+- The repository has **no LICENSE file**, so all rights are reserved. Reimplement from observed
+  behavior (README, docs, screenshots). Do not copy its code, text, icons, palette values,
+  tracker lists or demo content.
+- Do not use the MailVault name or logo. The working name here is `mail-archive`.
+- This project is proprietary, all rights reserved (Jade Naaman, 2026), per your licensing
+  standard.
+
+## 3. Key decisions
+
+| Decision | Choice | Why |
+|---|---|---|
+| Language and UI | Python 3.15, Textual 8.2.8, Rich 15.0.0 | Same stack as dig-tui and sx. The stdlib covers `email`, `mailbox` (Maildir and MBOX), `smtplib` and `sqlite3` |
+| IMAP | IMAPClient 4.1.0 (BSD-3-Clause), run in worker threads | Supports CONDSTORE modifiers, IDLE, MOVE, UID EXPUNGE and Gmail's `X-GM-*` attributes. Its synchronous API fits `@work(thread=True)` |
+| Search | SQLite FTS5, `tokenize='trigram remove_diacritics 1'` | Verified on your Python 3.14 and 3.15 builds (SQLite 3.54 and 3.53): "isket" matches "Brisket", "cafe" matches "Café" |
+| HTML to text | inscriptis 2.7.6 (Apache-2.0), plus our own link extraction | Keeps table layout. It drops `href`s, which we extract ourselves for numbered links and link safety |
+| Secrets | keyring 25.7.0 (macOS Keychain, Secret Service) or `password_cmd` | Never stored in config. `password_cmd` comes from terminal-mail |
+| Process model | One process: a core library under both the TUI and a headless CLI (`sync`, `backup`) that launchd or systemd can schedule | MailVault needs a daemon because it is a GUI. Worker threads and separate IMAP connections give a TUI the same "UI never waits" property |
+| Vault format | `.eml` files in a Maildir tree with MailVault-style names, `<uidvalidity>-<uid>:2,<FLAGS>.eml` ([D2](decisions.md#d2-vault-file-format-eml-files-with-mailvault-style-names)) | Double-clicking opens a file in Mail.app, and Quick Look previews it. Maildir tools read the `.eml` suffix as extra flag letters, which neomutt ignores |
+| Rejected | aioimaplib (GPL-3.0-only), html2text (GPL-3.0-or-later) | Incompatible with a proprietary license |
+
+**Alternatives considered**
+
+- **Glue: mbsync + notmuch + neomutt or aerc.** Fast to set up, but mbsync syncs deletions to the
+  local copy (its `Expunge` and `Remove` options), which is exactly the hazard the vault exists to
+  prevent. Per-message custody state would also live outside the tool that owns sync.
+- **Rust + ratatui.** Closer to MailVault's own core and faster at 100,000+ rows, but none of your
+  TUIs are in Rust. Revisit only if the list misses its performance target in Phase 1.
+- **A TUI on top of MailVault's daemon.** Its IPC is internal and unlicensed, so the TUI would
+  break with every release.
+- **Extending gmail-archiver.** It is Gmail-only and has no UI, but its patterns carry over directly.
+
+**What carries over from your projects**
+
+- **gmail-archiver:**
+  - atomic writes (temp file, fsync, rename)
+  - the tombstone rule: never mark mail as gone after a partial sweep
+  - `X-GM-MSGID` as message identity
+  - the IMAP label map
+  - read-only IMAP (`EXAMINE` and `BODY.PEEK`)
+  - `rebuild-index` and its exit codes
+
+  It is reference material only. This project never modifies, imports from or depends on it
+  ([D4](decisions.md#d4-gmail-archiver-stays-independent)).
+- **terminal-mail:** the split between SMTP servers and identities, `password_cmd`, retry with
+  backoff, and composing in `$EDITOR`.
+- **dig-tui and sx:** the Textual app structure, exact pins, ruff rules, the CI workflow
+  (SHA-pinned actions, `uv sync --locked`) and `dependabot.yml`.
+
+## 4. Feature map
+
+| MailVault feature | In the TUI | Phase |
+|---|---|---|
+| IMAP accounts with server auto-detection (SRV, Mozilla autoconfig, MX) | Add-account form with provider presets. Auto-detection comes later | 1, 2 |
+| Maildir vault, one file per message | Same: `.eml` files with MailVault-style names | 1 |
+| Per-message state on each row, with a legend | Same: a glyph plus a color, with the legend in the status bar | 1 |
+| All / Server / Vault scope switch | Same (`z`) | 1 |
+| Offline FTS5 search with filters | Same engine. Query syntax: `from: to: subject: has:attachment before: after: in: is: state:` | 1 |
+| Download modes (On Demand, Keep Recent, Index Only, Hoarder) | On Demand, plus a per-account "archive everything" switch (Hoarder) | 1, 3 |
+| Unified inbox, a color per account, the last folder remembered | Same | 2 |
+| JWZ threading, quote and signature folding | Same | 2 |
+| Explorer: browse by Date, Sender or Conversation | Tree pane (`v`) | 2 |
+| Saved views (Needs reply, Starred, Attachments) | Saved queries in the sidebar | 2 |
+| Archive, delete, archive & delete; bulk by year or range; crash-safe recovery | Same, all journaled. Deletes need a typed confirmation | 3 |
+| Backup drive; Archive, Back up & Delete | `backup --to PATH`, with a • on the row | 3 |
+| MBOX export; restore to the server | MBOX and `.eml` export; import from MBOX and from folders of `.eml` files; restore via `APPEND` | 3 |
+| Compose, templates, contacts picker, undo send, outbox, drafts | Same. Write the body in the built-in editor or in `$EDITOR` | 4 |
+| Link safety; SPF/DKIM/DMARC badges; impersonation and Reply-To warnings | Same | 5 |
+| Tracker detection | A badge on the row. The terminal never loads remote content, so there is nothing to strip | 5 |
+| Chat view | Bubble view (`t`) | 5 |
+| Insights | Top senders, an activity heatmap, a timeline | 5 |
+| Contacts, with vCard | An address book derived from headers; vCard import and export | 5 |
+| Auto Tags | Local tags, with rules written in the query syntax | 5 |
+| Background helper | `service install` (a launchd job or systemd timer) | 5 |
+| Gmail and Microsoft 365 OAuth | XOAUTH2 with your own client IDs: Microsoft 365 and Outlook.com first, then Gmail. A P2 optional extra | 5 |
+| Network Activity log | A connection log screen | 5 |
+| Time Capsule, migration, server change, scheduled send, focus sessions, social export, portable mode, AI writing, privacy mode, Notes to Self, JMAP and Microsoft Graph, self-update, nine UI languages | Out of scope | none |
+
+## 5. Architecture
+
+### 5.1 Components
+
+```mermaid
+flowchart LR
+    subgraph proc["mail-archive process"]
+        TUI["TUI<br/>Textual screens and widgets"]
+        CLI["CLI<br/>sync, archive, backup, export, doctor"]
+        subgraph core["core: no UI imports"]
+            SYNC["Sync engine"]
+            JOBS["Job runner<br/>journaled archive and delete"]
+            VAULT["Vault<br/>Maildir read, write, verify"]
+            STATE["State derivation"]
+            SEARCH["Search<br/>query parser, FTS5"]
+            MIME["MIME, HTML to text, links"]
+        end
+    end
+    IMAP[("IMAP server")]
+    SMTP[("SMTP server")]
+    KEY[("OS keychain")]
+    MD[("Vault directory<br/>Maildir + vault.db")]
+    CACHE[("cache.db<br/>headers, sync state, FTS")]
+    BACKUP[("Backup drive")]
+
+    TUI --> core
+    CLI --> core
+    SYNC <--> IMAP
+    JOBS --> IMAP
+    JOBS --> VAULT
+    VAULT --> MD
+    VAULT --> BACKUP
+    SYNC --> CACHE
+    SEARCH --> CACHE
+    STATE --> CACHE
+    STATE --> MD
+    core --> KEY
+    core -. Phase 4 .-> SMTP
+```
+
+`core` never imports Textual, so the CLI, the background service and the tests all drive the same
+code that the TUI does. This mirrors MailVault's rule that the UI only renders state and never
+computes it.
+
+### 5.2 Package layout
+
+```text
+mail-archive/
+├── pyproject.toml              exact pins, hatchling==1.33.0
+├── uv.lock
+├── README.md  changelog.txt  CONTRIBUTING.md  LICENSE (all rights reserved)
+├── .github/workflows/ci.yml  .github/dependabot.yml
+├── src/mail_archive/
+│   ├── __main__.py  cli.py     TUI by default; subcommands for headless use
+│   ├── config.py               TOML config, accounts, key overrides
+│   ├── credentials.py          keyring and password_cmd
+│   ├── core/
+│   │   ├── models.py           Account, Folder, MessageKey, State
+│   │   ├── imap.py             session protocol, IMAPClient adapter, read-only guard
+│   │   ├── sync.py             folder sync: UIDVALIDITY, CONDSTORE, expunge detection
+│   │   ├── vault.py            Maildir naming, atomic write, verify, rebuild
+│   │   ├── state.py            per-message state derivation
+│   │   ├── jobs.py             journaled archive, delete, archive and delete
+│   │   ├── db.py               connections and the migration runner for vault.db and cache.db
+│   │   ├── migrations/         vault/ and cache/: numbered SQL files with Up and Down sections
+│   │   ├── search.py           query parser to FTS5 and SQL
+│   │   ├── conversations.py    JWZ threading
+│   │   ├── mime.py             parsing, HTML to text, links, attachments
+│   │   ├── safety.py           link checks, Authentication-Results, impersonation, trackers
+│   │   ├── exchange.py         MBOX and .eml export, imports
+│   │   └── send.py             SMTP, outbox, drafts (Phase 4)
+│   ├── demo/                   in-memory fake IMAP server and mail generator (--demo, tests)
+│   └── tui/
+│       ├── app.py              App, key chords, command palette provider
+│       ├── theme.py            dark and light themes, state colors, glyph sets
+│       ├── widgets/            sidebar, message_list (virtual), reader, status_bar
+│       └── screens/            add_account, bulk, explorer, help, compose, chat, insights
+└── tests/  unit/  integration/  tui/  bench/
+```
+
+### 5.3 On-disk layout
+
+```text
+~/MailArchive/                        the vault: you choose it, and it can live on an external drive
+├── .mail-archive-vault               marker: format version, vault id
+├── vault.db                          custody: provenance, server-gone dates, job journal, tags, views
+├── Maildir/<account>/<folder>/       cur/ new/ tmp/
+│   └── cur/<uidvalidity>-<uid>:2,<FLAGS>.eml
+└── .bin/                             anything removed from the vault, kept for N days
+
+<data dir>/mail-archive/              ~/Library/Application Support on macOS, the XDG data dir on Linux
+├── cache.db                          header cache, folder sync state, FTS5 index; safe to drop
+├── bodies/                           On Demand cache; evictable, never counted as a vault copy
+└── logs/
+
+~/.config/mail-archive/config.toml    accounts (no secrets), settings, key overrides, theme
+```
+
+- **The vault holds only what cannot be re-derived.** `Maildir/` is the archive. `vault.db` holds
+  provenance (account, folder, UIDVALIDITY, UID, `X-GM-MSGID`, sha256, `archived_at`,
+  `server_gone_at`), the job journal, tags and saved views. It travels and is backed up with the
+  mail. `rebuild-index` reconstructs as much as it can from file names and contents alone.
+- **`cache.db` is disposable.** A re-sync and re-index rebuild it, the same way gmail-archiver's
+  index works.
+- **File names follow MailVault's style:** a Maildir info suffix, then `.eml`
+  ([D2](decisions.md#d2-vault-file-format-eml-files-with-mailvault-style-names) has the full
+  rules).
+  - Flags use only the standard letters `D F P R S T`. Local state (archived, only copy) lives in
+    `vault.db`, not in the file name. MailVault adds an `A` letter for archived; we don't.
+  - The separator is `:` on macOS and Linux, and readers accept `;` as well.
+  - The schemas are numbered SQL migrations shipped in the package
+    ([D8](decisions.md#d8-databases)).
+- **Gmail gets one vault copy per message.** It is archived from `[Gmail]/All Mail`, keyed by
+  `X-GM-MSGID`. Labels are metadata, so label "folders" are views over the copy rather than
+  duplicate copies.
+
+### 5.4 Per-message state
+
+```mermaid
+stateDiagram-v2
+    [*] --> ServerOnly: header synced
+    [*] --> OnlyCopy: imported from MBOX or a folder of .eml files
+    ServerOnly --> InVault: archive, which fetches, writes and verifies
+    ServerOnly --> [*]: removed on the server before it was archived
+    InVault --> OnlyCopy: a complete sweep finds no server copy
+    OnlyCopy --> InVault: restored to the server, or reappears
+```
+
+| Glyph | State | Rule |
+|---|---|---|
+| ☁ | Server only | On the server at the last sweep, with no vault copy |
+| ▣ | In your vault | On the server, and a verified vault copy exists |
+| ⊘ | Only copy | A vault copy exists, and the last **complete** sweep of the account found the message in no folder. Matching is by `X-GM-MSGID`, or by Message-ID plus size |
+| • | On backup drive | Independent of the other three: a verified copy exists in the backup mirror |
+
+- **A partial or failed sweep never produces "only copy".** It keeps the previous state and marks
+  the folder stale. Unknown never counts as absent; gmail-archiver's tombstone pass and MailVault's
+  database rules both work this way.
+- **When offline, the list header says how old the state is:** "as of 09:14".
+
+### 5.5 Sync
+
+For each folder in an account:
+
+1. **`STATUS (UIDVALIDITY UIDNEXT MESSAGES HIGHESTMODSEQ)`.** If nothing changed, stop there. A
+   quiet mailbox costs one `STATUS` per folder.
+2. **`EXAMINE` (read-only).** If UIDVALIDITY changed, refetch the headers and rematch vault copies by
+   identity. Vault files are never renamed or deleted because of a UIDVALIDITY change.
+3. **New mail.** `UID FETCH <last+1>:* (FLAGS INTERNALDATE RFC822.SIZE ENVELOPE BODYSTRUCTURE)` in
+   batches. Gmail also gets `X-GM-MSGID X-GM-THRID X-GM-LABELS`.
+4. **Flag changes.** `UID FETCH 1:* (FLAGS) (CHANGEDSINCE <modseq>)` when the server has CONDSTORE.
+   Without it, a full `FLAGS` fetch runs on a slower schedule.
+5. **Expunges.** Diff `UID SEARCH ALL` against the known UIDs. (QRESYNC `VANISHED` can come later if
+   it's worth it.) A sweep that finishes without errors is marked complete. Only complete sweeps
+   can produce the "only copy" state.
+6. **Live updates.** IDLE on INBOX while the TUI is open (Phase 2).
+
+Folders are identified by SPECIAL-USE (`\Sent \Trash \Drafts \Junk \All \Archive`). For Gmail, the
+sweep includes Trash and Spam, so "only copy" means the message is gone everywhere.
+
+### 5.6 Archive-then-delete
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UI as TUI or CLI
+    participant J as Job journal (vault.db)
+    participant S as IMAP server
+    participant V as Vault (Maildir)
+    UI->>J: Archive and delete Personal/INBOX 2024 (3,912)
+    J->>J: record the job, items pending
+    loop batches of 200 UIDs
+        J->>S: SELECT, check UIDVALIDITY is unchanged
+        J->>S: UID FETCH BODY.PEEK[] RFC822.SIZE
+        S-->>J: message bytes
+        J->>V: write to tmp/, fsync, rename into cur/, fsync the directory
+        J->>V: re-read, sha256 must equal the fetched bytes
+        J->>J: items verified
+        opt re-fetch verification
+            J->>S: UID FETCH again, compare sha256
+        end
+        J->>S: UID MOVE to Trash, or flag Deleted then UID EXPUNGE
+        J->>S: UID SEARCH confirms the UIDs are gone
+        J->>J: items done, state is only copy
+    end
+    Note over J,V: A crash resumes from the last recorded item state. Nothing unverified is deleted.
+```
+
+**Safety invariants.** Tests enforce these; they are not left to convention.
+
+1. **No server delete without a verified vault copy.** The copy must be verified in the same job:
+   the sha256 of the fetched bytes equals the sha256 re-read from disk after fsync.
+2. **Deletes are UID-scoped.** They use `UID MOVE` or `UID EXPUNGE` and are checked against the
+   UIDVALIDITY under which the copy was verified. The app never sends a plain `EXPUNGE`. A server
+   without MOVE or UIDPLUS can archive but not delete.
+3. **"Only copy" requires a complete sweep.**
+4. **A UIDVALIDITY change never renames or deletes vault files.**
+5. **Vault files are only removed on request.** The app never deletes one except through an
+   explicit "remove from vault" action, and that goes through `.bin/`.
+6. **Every multi-message operation is journaled before it starts.** After a crash it resumes or
+   rolls forward.
+7. **Phase 1 cannot change the server.** Its IMAP adapter is read-only: `STORE`, `MOVE`, `EXPUNGE`,
+   `APPEND` and `COPY` raise. Phase 2 adds the writing adapter as a separate class.
+
+**Where server copies go.** Each account has a `server_delete` setting, `"trash"` or `"expunge"`.
+The default is `"trash"`, so the copy stays recoverable for as long as the provider keeps Trash.
+`"expunge"` is for clearing quota. On Gmail, "delete" means moving to `[Gmail]/Trash`: removing a
+message from a label folder only removes the label, so the mail stays in All Mail.
+
+### 5.7 Concurrency
+
+- **Two IMAP connections per account.** IMAPClient is synchronous. A background connection handles
+  sync and IDLE; a foreground connection handles opening messages and changing flags. Opening mail
+  never waits behind a sync, in line with MailVault's rule that a lagging click is a defect.
+- **The UI thread never touches the network or writes to disk.** Network and disk writes run in
+  Textual thread workers. The UI thread only reads SQLite (in WAL mode) and renders.
+- **One sync per account at a time, across processes.** A `filelock` stops the TUI and the
+  background service from colliding. The TUI notices writes from other processes by polling
+  `PRAGMA data_version`.
+- **Journal modes.** `vault.db` uses rollback-journal mode rather than WAL, so a vault on a network
+  or external drive stays safe. `cache.db` is local and uses WAL.
+
+## 6. TUI design
+
+### 6.1 Main screen
+
+```text
+┌─ mail-archive ────────┬─ Inbox · Personal ────────────────────────┬─ Acme 4.2 — faster sync, new themes ───┐
+│ c Compose             │ 812 emails · in your vault 790/812        │ ☁ On the server · not in your vault    │
+│   Scheduled           │ ███████████████████████████████████▁      │   e archive   D archive & delete       │
+│ ▾ Views               │ Unread  Senders  Threads  [List] Explorer │ Acme Updates <news@acme.example>       │
+│   Needs reply         │ ───────────────────────────────────────── │ Sep 24, 2026 11:12 · to me             │
+│   Starred             │▶☁  Acme Updates               11:12 AM    │ ✓ SPF  ✓ DKIM  ✓ DMARC                 │
+│   Attachments         │    Acme 4.2 — faster sync, new themes     │ r reply a all f fwd # del m move       │
+│ ▾ Accounts            │ ▣  Dana Ortiz                 10:48 AM    │ ────────────────────────────────────── │
+│   All Inboxes      13 │    Venue confirmed for Friday 06:00       │ ACME · Release notes · 4.2             │
+│   Insights            │ ▣• Northwind Billing ★       Yesterday    │                                        │
+│ ● Personal         11 │    Invoice NW-2026-0413 — paid       @    │ Sync is now incremental, so a quiet    │
+│ ● Work              2 │ ⊘  City Library              Yesterday    │ mailbox costs one round trip. Themes   │
+│ ▾ Folders             │    Your hold is ready for pickup          │ are editable token by token.           │
+│  [All] Server  Vault  │ ▣  Sam Lee, Priya Nair (5) ▸   Tuesday    │                                        │
+│   INBOX            11 │    Q3 report — final numbers              │ ▸ 12 quoted lines                      │
+│   Archive             │ ☁  Parcel Co  ⚑tracker         Tuesday    │                                        │
+│   Receipts          2 │    Your delivery is on its way            │ [1] Read the full notes                │
+│   Sent                │                                           │     → https://acme.example/notes/4.2   │
+│   Trash               │                                           │                                        │
+├───────────────────────┴───────────────────────────────────────────┴────────────────────────────────────────┤
+│ ☁ server only  ▣ in vault  ⊘ only copy  • on backup  ⟳ Archiving INBOX 53% (128/240)  ? keys               │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **Narrow terminals.** Below about 100 columns the reader replaces the list (`Enter` opens a
+  message, `Esc` goes back), and the sidebar collapses to a toggle (`\`).
+- **The message list is virtual.** It renders only visible rows through Textual's Line API, fed by
+  keyset-paged SQLite queries, so memory stays flat at 100,000 rows.
+- **Links are numbered** `[1]`, `[2]`, and so on. Opening one always shows the full URL and asks
+  for confirmation. Phase 5 adds the warning when the link's text and target disagree.
+- **Progress appears in the status bar, never as a modal.** Toasts use Textual's `notify`.
+
+### 6.2 Keys
+
+MailVault's defaults are kept wherever a terminal can deliver them. All keys can be rebound under
+`[keys]` in `config.toml`, and every action is also in the command palette (`ctrl+p`).
+
+| Action | MailVault | TUI | Phase |
+|---|---|---|---|
+| Next / previous message | `j` / `k` | `j` / `k`, `↓` / `↑` | 1 |
+| Go to Inbox / Sent / Drafts | `g i` / `g s` / `g d` | same; the pending `g` shows in the footer | 1 |
+| Archive (save to vault) | `e` | `e` | 1 |
+| Select / deselect | `x` | `x`, `space` | 1 |
+| Search | `/` | `/` | 1 |
+| Help | `?` | `?` | 1 |
+| Clear selection / close | `Esc` | `Esc` | 1 |
+| Settings | `Cmd+,` | `,` (terminals don't send Cmd) | 1 |
+| Star / delete / move | `s` / `#` / `m` | same | 2 |
+| Undo | `Cmd+Z` | `u` | 2 |
+| Reply / reply all / forward / compose | `r` / `a` / `f` / `c` | same | 4 |
+| Snooze, privacy mode | `b`, `Cmd+Shift+P` | none (out of scope) | none |
+| *TUI additions:* archive & delete | menu | `D`, then the review screen | 3 |
+| Bulk operations | menu | `B` | 3 |
+| List ↔ Explorer, scope All/Server/Vault | toggles | `v`, `z` | 1, 2 |
+| Open link N, save attachment, view source | click | `1`–`9`, `o`, `V` | 1 |
+| Switch pane, sync now, quit | click | `tab`/`h`/`l`, `ctrl+r`, `q` | 1 |
+
+Textual has no multi-key sequences, so `app.py` gets a small chord handler: after `g`, the next key
+is accepted within 1 second.
+
+### 6.3 Explorer, bulk operations, chat view
+
+```text
+┌─ Inbox · Explorer ──────────────────────────────────────────┐
+│ Browse by [Date] Sender Conversation     Detail  Month      │
+│ Personal › INBOX › 2026                                     │
+│ / search this group                  S search whole mailbox │
+│ ─────────────────────────────────────────────────────────── │
+│ ▾ 2026              812 emails ·   790 in vault · 11 unread │
+│   ▸ October         212 emails ·   190 in vault · 11 unread │
+│   ▸ September       301 emails ·   301 in vault             │
+│ ▸ 2025            4,388 emails · 4,388 in vault             │
+│ ▸ 2024            3,912 emails ·   912 in vault             │
+│ ─────────────────────────────────────────────────────────── │
+│ x select group   Enter open   Backspace up   v back to List │
+└─────────────────────────────────────────────────────────────┘
+```
+
+Bulk operations is two steps: pick the range, then review it. Delete actions need a typed confirmation.
+
+```text
+┌─ Bulk operations · Personal/INBOX ─────────────────┐   ┌─ Archive & delete · 2024 · Personal/INBOX ─────────┐
+│ By year   2026 (812)  2025 (4,388)  [2024 (3,912)] │   │ 3,912 emails · 1.8 GB on the server                │
+│ Presets   Today  Yesterday  Last week              │   │   ▣   912 already in your vault (hash verified)    │
+│           Last 30 days  Last 90 days               │   │   ☁ 3,000 will be archived and verified first      │
+│           This year  Last year  All                │   │ Afterwards all 3,912 are ⊘ only copy               │
+│ Custom    from ____-__-__   to ____-__-__          │   │ Server copies go to  Trash (provider retention)    │
+│                                                    │   │ Verify              [x] re-read   [ ] re-fetch     │
+│ 3,912 emails selected      Esc cancel   Enter next │   │                                                    │
+└────────────────────────────────────────────────────┘   │ Type DELETE to start: ______      Esc back         │
+                                                         └────────────────────────────────────────────────────┘
+```
+
+```text
+┌─ Q3 report — final numbers · 2 messages · chat view ─────────────┐
+│                    ── September 18, 2026 ──                      │
+│ ╭ Priya Nair ─────────────────────╮                              │
+│ │ Final numbers are on the shared │                              │
+│ │ drive. Can you sign off by      │                              │
+│ │ Thursday?                       │                              │
+│ ╰─────────────────────── 1:02 PM ─╯                              │
+│                    ── September 19, 2026 ──                      │
+│                              ╭ You ────────────────────────────╮ │
+│                              │ Signed off. PDFs go out         │ │
+│                              │ Wednesday evening.              │ │
+│                              ╰─────────────────────── 2:18 PM ─╯ │
+│ t thread view   r reply   Esc back                               │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+### 6.4 Look
+
+- **Themes.** Dark and light Textual themes with semantic colors of our own choosing: accent
+  (violet), server (blue), vault (green), only copy (amber) and danger (red).
+- **Glyph sets.** `unicode` is the default. `nerd` is for patched fonts. `ascii` (`S V L .`) is for
+  terminals that draw ambiguous-width glyphs badly.
+- **Snapshot sizes.** Snapshot tests pin the layout at 80×24 and 120×40.
+
+## 7. Roadmap
+
+Each phase ends with something usable, and you can stop after any of them. Each phase from 1 on
+is a GitHub milestone, made of tickets sized for one pull request each. Every ticket carries a
+handoff prompt as its first comment ([D13](decisions.md#d13-tickets-and-workflow)).
+
+### Phase 0: scaffold (done 2026-10-30)
+
+- **Files.** README, `changelog.txt`, `.gitignore` (covering `*.eml`, `*.mbox`, `Maildir/`, the
+  SQLite files and `.env`), CONTRIBUTING, CI and an all-rights-reserved LICENSE, following the
+  project-init checklist.
+- **Dependencies.** Each is pinned exactly and added only once code imports it. Phase 0 pins:
+  - runtime: `textual==8.2.8`
+  - dev: `pytest==9.2.0`, `pytest-asyncio==1.4.1`, `ruff==0.17.3`
+  - build backend: `hatchling==1.33.0`
+
+  `uv.lock` is committed. The libraries chosen for later phases are listed in
+  [D5](decisions.md#d5-stack-and-dependencies).
+- **CI.** Runs on `ubuntu-24.04` with SHA-pinned actions, uv 0.13.6 and `uv sync --locked`. It
+  runs ruff check, ruff format, then pytest.
+- **GitHub.** A private repo, `junxit/mail-archive`, with Dependabot alerts and security updates
+  turned on and `dependabot.yml` covering `uv` and `github-actions`.
+- **Exit:** `uv run mail-archive --version` works, an empty TUI shell starts, and CI is green.
+
+### Phase 1: read-only vault
+
+This phase delivers "Read your mail. Keep your mail." without being able to change anything on the
+server.
+
+- **Accounts.** Add accounts from the TUI form or `account add`, with presets for Gmail, iCloud,
+  Fastmail, Yahoo and Forward Email. Passwords go to the Keychain or a `password_cmd`, and the form
+  includes a connection test.
+- **Sync** as described in §5.5 (read-only), plus `mail-archive sync` for headless runs.
+- **Vault writer.** Atomic writes, sha256 verification, provenance recorded in `vault.db`. `e`
+  archives a message, a selection, or a whole folder, with progress and cancel.
+- **State.** Per-message state, the scope switch, the legend, and the "in your vault" progress bar.
+- **Three-pane TUI.** Sidebar, virtual list and reader. The reader shows the state banner, headers,
+  plain text or HTML converted to text, numbered links, attachments (save with `o`) and the raw
+  source (`V`).
+- **Opening messages.** On Demand bodies are cached in `bodies/`. Archived messages open offline,
+  straight from the vault.
+- **Search.** FTS5 over headers, plus bodies of anything cached or archived, using the query syntax
+  from §4.
+- **Keys** from the Phase 1 rows of §6.2, plus help and the command palette.
+- **Commands.** `doctor` re-hashes vault files against `vault.db` and reports orphans.
+  `rebuild-index` reconstructs the database from the files.
+- **Demo mailbox.** `--demo` runs everything against the in-memory fake server, filled with
+  generated mail and using a throwaway vault. That makes the app usable with no account, and it
+  feeds the benchmarks and snapshot tests ([D12](decisions.md#d12-demo-mailbox)).
+
+**Exit criteria**
+
+1. A second `sync` of an account with 10,000+ messages, with nothing changed, makes one `STATUS`
+   per folder and fetches nothing.
+2. Archived files are byte-identical to `BODY.PEEK[]`. A `kill -9` during an archive leaves no
+   partial file in `cur/`, and the next run resumes.
+3. With the network off, archived mail opens and search works. Server-only rows say they aren't
+   available offline.
+4. Search across 50,000 messages takes under 50 ms at p95, and a page of a 100,000-row folder
+   renders in under 16 ms. Both are benchmark tests.
+5. Vault files open in Mail.app (`open <file>.eml`), Quick Look previews them, and `grep -rl`
+   finds messages by their content.
+6. A test shows that no Phase 1 code path can send `STORE`, `MOVE`, `EXPUNGE`, `APPEND` or `COPY`.
+7. After a message is deleted in webmail, the next complete sweep shows it as ⊘ if it was archived.
+   If it wasn't, it disappears.
+
+### Phase 2: everyday client
+
+- **Flags.** Mark read/unread and star (`s`), synced both ways. While the server copy exists,
+  vault file names follow the server's flags.
+- **Moving and deleting.** Move with `m` (`UID MOVE`). Delete with `#`: the message goes to Trash,
+  and a deleted-mail record keeps where it went. `u` undoes.
+- **Threads.** JWZ threading with a thread view (quotes and signatures folded, oldest or newest
+  first) and thread counts on list rows.
+- **Explorer (`v`).** Browse by Date (year, month, day), Sender (domain, then address) or
+  Conversation, with counts per group, search within a group, and select-group.
+- **More views.** Unified inbox, a color per account, the last folder remembered, and saved views
+  (Needs reply, Starred, Attachments, plus your own queries).
+- **Background updates.** IDLE on INBOX and a periodic sync of other folders. Add-account gains
+  server auto-detection (Mozilla ISPDB, SRV, MX).
+
+**Exit criteria**
+
+1. Flags changed in webmail appear within one sync, flags changed in the TUI appear in webmail,
+   and there's no drift after a week of daily use.
+2. Explorer's counts match the List's counts for the same scope (test).
+3. New INBOX mail appears within seconds while the TUI is open.
+
+### Phase 3: clear the server safely
+
+This is the phase that makes the app different from other clients.
+
+- **Bulk Operations (`B`)** and archive & delete (`D`), as in §6.3: pick by year, preset or custom
+  range, choose Archive, Delete or Archive & delete, review, then type to confirm.
+- **The journaled job runner** from §5.6. Unfinished jobs show a recovery banner at startup with
+  Resume or Cancel, and the CLI has `--dry-run`.
+- **Gmail.** Deleting moves mail to `[Gmail]/Trash`. Identity is `X-GM-MSGID`, and a sweep of All
+  Mail confirms the removal.
+- **Backup mirror.** `backup --to PATH` copies and verifies, incrementally. A verified copy puts a
+  • on the row. "Archive, back up & delete" refuses to run if the backup drive is missing.
+- **Exchange.** Export MBOX or `.eml` for a folder, view or selection. Import MBOX (for example
+  Google Takeout) and folders of `.eml` files as only-copy mail. Restore vault mail to a server
+  folder (`APPEND`).
+- **An "archive everything" switch per account** (MailVault's Hoarder mode).
+
+**Exit criteria**
+
+1. **Fault injection.** Hypothesis kills the job at random step boundaries across 1,000 runs against
+   the fake server. After resuming, every message removed from the server has a vault file whose
+   sha256 matches the server bytes, and none was removed without one.
+2. **Real server.** Against Dovecot in CI, archive & delete 10,000 messages, then `doctor` passes.
+3. **Missing capabilities.** On a server without UIDPLUS or MOVE, delete actions are disabled and
+   say why.
+4. **Real use.** One old year of a real account is cleared, then spot-checked by opening vault
+   files in Mail.app and in the TUI.
+
+### Phase 4: compose
+
+- **Writing.** Compose (`c`), reply (`r`), reply all (`a`) and forward (`f`). A header form has an
+  identity picker, To/Cc/Bcc with contact autocomplete, and a subject. The body goes in the
+  built-in `TextArea` or in `$EDITOR`. Includes attachments, signatures and templates.
+- **Identities and SMTP.** terminal-mail's model (shared SMTP servers, identities, Reply-To),
+  sending through `smtplib` with retry and backoff.
+- **Outbox.** Each message is staged in the vault's `Outbox/` first, with an undo window (15 s to
+  5 min). A failed send stays in the Outbox with Retry. On success the message is appended to Sent
+  (except on Gmail, which saves it itself) and archived to the vault.
+- **Drafts.** Saved locally automatically, and optionally appended to the server's Drafts.
+
+**Exit criteria**
+
+1. Send, reply and forward work through two providers.
+2. If the app is killed during the undo window, the message is still in the Outbox after restart,
+   and nothing is sent twice (the Message-ID is checked before a resend).
+
+### Phase 5: safety, insight and automation
+
+These are P2 optional extras. Pick from the list in any order.
+
+- **Link safety.** When a link's text names a different domain from its target, show both URLs.
+  Also flag punycode and IP-literal hosts.
+- **Sender checks.** SPF, DKIM and DMARC badges from `Authentication-Results` (optionally verified
+  locally with dkimpy), plus warnings for display-name impersonation and Reply-To mismatches.
+- **Tracker badge.** Detected by heuristics (1×1 images, known tracking hosts we list ourselves).
+- **Chat view (`t`)** and **Insights:** top senders, a GitHub-style activity heatmap and a
+  timeline, filterable by account, date, direction and likely-automated mail.
+- **Contacts and tags.** An address book derived from headers (vCard in and out). Auto Tags as
+  local tags with rules written in the query syntax.
+- **Background sync.** `service install` sets up launchd or systemd. A Network Activity screen
+  lists connections by host, purpose and bytes.
+- **OAuth2 (XOAUTH2).** Microsoft 365 and Outlook.com first, then Gmail, with client IDs you
+  register yourself: msal for Microsoft, and a loopback-redirect flow for Google.
+
+## 8. Command line
+
+```text
+mail-archive                          launch the TUI
+mail-archive --demo [...]             any command, against the demo mailbox
+mail-archive account add|list|test|remove
+mail-archive sync [--account A] [--folder F]
+mail-archive archive --account A --folder F [--after D] [--before D]
+mail-archive archive-delete ... --dry-run                  Phase 3
+mail-archive jobs [resume|cancel ID]                       Phase 3
+mail-archive backup --to PATH                              Phase 3
+mail-archive export --mbox|--eml ...  /  import mbox|eml PATH              Phase 3
+mail-archive search QUERY
+mail-archive doctor  /  rebuild-index
+mail-archive service install|uninstall                     Phase 5
+```
+
+Exit codes follow gmail-archiver: `0` ok, `1` fatal, `2` finished with failures, `130` interrupted.
+
+## 9. Testing
+
+| Layer | What | When |
+|---|---|---|
+| Unit | MIME parsing, JWZ threading, state derivation, query parser, link and sender checks, Maildir naming and flags, journal transitions | Every `uv run pytest` |
+| Fake IMAP | An in-memory server (`mail_archive.demo`) behind the same session protocol. It passes the same contract tests as the real adapter. Scripted scenarios: expunge mid-sweep, UIDVALIDITY reset, Gmail labels, CONDSTORE | Every run |
+| Fault injection | Hypothesis kills jobs at random step boundaries and checks the safety invariants (MPL-2.0, dev only) | Every run, with a bounded number of examples |
+| Integration | Dovecot container (real CONDSTORE, QRESYNC, UIDPLUS, MOVE); aiosmtpd in-process for SMTP | CI, and locally when you ask (`-m integration`) |
+| TUI | Textual Pilot (`App.run_test`) for key flows; `pytest-textual-snapshot` for layout at 80×24 and 120×40 | Every run |
+| Benchmarks | The demo generator's 100,000-message mailbox: search latency, list paging, cold start | CI, with headroom on the thresholds |
+
+Test mail is generated by the tests and the demo generator. No real mail ever goes into the
+repository.
+
+## 10. Risks
+
+| Risk | Mitigation |
+|---|---|
+| A delete bug loses mail | Phase 1 is read-only. Journal plus the invariants in §5.6, UID-scoped deletes, Trash by default. The fault-injection suite gates Phase 3 |
+| Gmail's label semantics (one message in many folders, and "delete" only removes a label) | Identity by `X-GM-MSGID`, All Mail as the archive source, deletes through Trash |
+| UIDVALIDITY resets; servers reporting an `RFC822.SIZE` that doesn't match the bytes | Re-key by identity. Verify by hashing the bytes, and treat a size mismatch as a reason to re-fetch, not a pass |
+| Python is too slow at 100,000 rows | Keyset paging plus a Line API list, with a benchmark gate in Phase 1. Consider ratatui only if that gate fails |
+| Terminals differ (glyph widths, colors) | Glyph sets, fallback themes, snapshot tests |
+| OAuth: Google's restricted scope needs app verification, and Microsoft requires OAuth for IMAP | App passwords first; your own client IDs in Phase 5 |
+| Scope creep (MailVault is a ~2,700-file app at v2.20) | Every phase ships something usable; the out-of-scope list in §4 |
+| Code, text or assets copied from an unlicensed repository | The clean-room rule in §2 |
+
+## 11. Decisions
+
+The questions this plan left open were settled on 2026-10-30. [decisions.md](decisions.md) is
+the binding record; in short:
+
+| Question | Decision |
+|---|---|
+| Vault file names | `.eml` files with MailVault-style names, `<uidvalidity>-<uid>:2,<FLAGS>.eml` ([D2](decisions.md#d2-vault-file-format-eml-files-with-mailvault-style-names)) |
+| First accounts | IMAP with app passwords. Microsoft 365 and Outlook.com are a P2 optional extra ([D3](decisions.md#d3-accounts)) |
+| gmail-archiver | Left alone. Its code is reference material only ([D4](decisions.md#d4-gmail-archiver-stays-independent)) |
+| Tickets | One per pull request, grouped into one milestone per phase ([D13](decisions.md#d13-tickets-and-workflow)) |
+| Sample data | A demo mailbox mode, `--demo` ([D12](decisions.md#d12-demo-mailbox)) |
+| Smaller defaults | The name `mail-archive`, Python 3.15 or newer, a private repo under junxit, and the vault at `~/MailArchive` |

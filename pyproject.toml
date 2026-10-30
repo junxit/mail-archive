@@ -1,0 +1,58 @@
+[build-system]
+# Pinned exactly, like the dependencies below.
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mail-archive"
+version = "0.1.0"
+description = "A terminal mail client with a vault: every message you keep is saved to your own disk as a plain .eml file."
+readme = "README.md"
+requires-python = ">=3.15"
+license = { file = "LICENSE" }
+authors = [{ name = "Jade Naaman" }]
+keywords = ["email", "imap", "archive", "eml", "maildir", "tui", "textual"]
+classifiers = [
+    "Private :: Do Not Upload",
+    "Development Status :: 2 - Pre-Alpha",
+    "Environment :: Console",
+    "License :: Other/Proprietary License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Communications :: Email",
+    "Topic :: System :: Archiving :: Backup",
+]
+
+# Exact pins: nothing changes version unless a pin here is edited on purpose. A dependency is
+# added by the change that first imports it (docs/decisions.md, D5).
+dependencies = ["textual==8.2.8"]
+
+[project.optional-dependencies]
+dev = ["pytest==9.2.0", "pytest-asyncio==1.4.1", "ruff==0.17.3"]
+
+[project.scripts]
+mail-archive = "mail_archive.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/junxit/mail-archive"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mail_archive"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py315"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "S", "C4"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101"]
