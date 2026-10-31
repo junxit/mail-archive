@@ -1,0 +1,639 @@
+"""The wire guard: an IMAP connection that can't send a command that changes the server.
+
+Phase 1 code must be physically unable to write to a server (docs/decisions.md, D9, invariant 7).
+:class:`WireGuard` enforces that at the last step before the network. Every byte the client
+writes passes through :meth:`WireGuard.outgoing` first, and a command that isn't on the allowlist
+raises :class:`ReadOnlyViolation` before any byte of it reaches the socket.
+:class:`GuardedConnection` fits a guard to an ``imaplib.IMAP4`` class by overriding ``send()``,
+the method imaplib documents for overriding. imaplib and IMAPClient write every byte through it.
+
+**The allowlist** (:data:`ALLOWED_COMMANDS`):
+
+- ``CAPABILITY``, ``NOOP``, ``LOGOUT``, ``STARTTLS``, ``LOGIN``, ``AUTHENTICATE``, ``ENABLE``,
+  ``ID`` and ``NAMESPACE``;
+- ``LIST``, ``LSUB``, ``STATUS``, and ``EXAMINE``, which opens a folder read-only;
+- ``SEARCH`` and ``UID SEARCH``;
+- ``IDLE``, and the ``DONE`` that ends it;
+- ``FETCH`` and ``UID FETCH``, when every item is one that leaves ``\\Seen`` alone
+  (:data:`FETCH_ITEMS`, ``BODY.PEEK[...]`` and ``BINARY.PEEK[...]``). ``RFC822``,
+  ``RFC822.TEXT``, ``BODY[...]`` and ``BINARY[...]`` set ``\\Seen``, so they are refused.
+
+Everything else is refused: every command that changes mail or folders, such as ``STORE``,
+``COPY``, ``MOVE``, ``APPEND``, ``EXPUNGE``, ``CREATE``, ``DELETE``, ``RENAME``, ``SUBSCRIBE``,
+``UNSUBSCRIBE`` and ``SETACL``; ``SELECT``, which opens a folder read-write; and any command the
+guard doesn't know.
+
+**How the guard reads the stream.** It holds back each line until the line's CRLF arrives, then
+decides on the whole line. Only three kinds of data pass without being checked as a command:
+
+- literal data: the ``n`` bytes after a line that ends in ``{n}``, once the server has asked
+  for them with a continuation request. A server asks only after reading the line up to the
+  literal, so it reads the bytes as data too. If it refuses the literal instead, whatever the
+  client sends next is checked as a command, as the server reads it;
+- SASL responses during ``AUTHENTICATE``: one line per continuation request from the server,
+  and only base64 or the ``*`` that cancels, which no server can read as a command;
+- the ``DONE`` line that ends an ``IDLE``.
+
+Every other line is checked as a command. A line may hold only printable ASCII and tabs: a bare
+CR or LF, a NUL, any other control character, or an 8-bit byte is refused, because some parser
+could read it as a line break and so as a second command. So is a ``FETCH`` that continues in
+a literal, since the guard can't see all of its items. So is a non-synchronizing literal
+(``{n+}``, LITERAL+): the client sends its bytes without waiting, and a server that rejects the
+line before reaching the literal would read them as commands.
+
+**After a refusal** the guard sends nothing more, and every later call raises. A refused command
+is a bug in the code that sent it, so the connection isn't trusted again.
+"""
+
+import re
+from enum import Enum, auto
+
+
+class ReadOnlyViolation(Exception):
+    """The read-only connection was asked to send something that could change the server.
+
+    It means a bug in the code that sent it, never a server's doing. It is not an
+    :class:`~mail_archive.core.imap.ImapError`, so code that handles server errors can't catch
+    it by accident. The message names the command, but never quotes its arguments, which could
+    hold a password.
+    """
+
+
+#: The commands a read-only connection may send. A UID command is named with its prefix.
+ALLOWED_COMMANDS = frozenset(
+    {
+        "CAPABILITY",
+        "NOOP",
+        "LOGOUT",
+        "STARTTLS",
+        "LOGIN",
+        "AUTHENTICATE",
+        "ENABLE",
+        "ID",
+        "NAMESPACE",
+        "LIST",
+        "LSUB",
+        "STATUS",
+        "EXAMINE",
+        "SEARCH",
+        "UID SEARCH",
+        "IDLE",
+        "FETCH",
+        "UID FETCH",
+    }
+)
+
+#: The FETCH items, other than ``.PEEK`` sections, that a read-only connection may ask for.
+#: None of them sets ``\\Seen``. ``RFC822.HEADER`` is the same as ``BODY.PEEK[HEADER]``.
+FETCH_ITEMS = frozenset(
+    {
+        # RFC 3501, including its three macros.
+        "ALL",
+        "FAST",
+        "FULL",
+        "BODY",
+        "BODYSTRUCTURE",
+        "ENVELOPE",
+        "FLAGS",
+        "INTERNALDATE",
+        "RFC822.HEADER",
+        "RFC822.SIZE",
+        "UID",
+        # CONDSTORE (RFC 7162), OBJECTID (RFC 8474) and SAVEDATE (RFC 8514).
+        "MODSEQ",
+        "EMAILID",
+        "THREADID",
+        "SAVEDATE",
+        # Gmail's extensions.
+        "X-GM-MSGID",
+        "X-GM-THRID",
+        "X-GM-LABELS",
+    }
+)
+
+# The FETCH items that take a section, such as BODY.PEEK[HEADER], without setting \Seen.
+_PEEK_ITEMS = frozenset({"BODY.PEEK", "BINARY.PEEK", "BINARY.SIZE"})
+
+# Commands the guard knows by name, so that a refusal can name them. Any other name stays out
+# of the message: the "command" might be a misread password.
+_WRITES = frozenset(
+    {
+        "APPEND",
+        "COPY",
+        "CREATE",
+        "DELETE",
+        "DELETEACL",
+        "EXPUNGE",
+        "MOVE",
+        "RENAME",
+        "REPLACE",
+        "SETACL",
+        "SETANNOTATION",
+        "SETMETADATA",
+        "SETQUOTA",
+        "STORE",
+        "SUBSCRIBE",
+        "UNSUBSCRIBE",
+        "UID COPY",
+        "UID EXPUNGE",
+        "UID MOVE",
+        "UID REPLACE",
+        "UID STORE",
+    }
+)
+_OTHERS = frozenset(
+    {
+        "CHECK",
+        "CLOSE",
+        "COMPRESS",
+        "GETACL",
+        "GETMETADATA",
+        "GETQUOTA",
+        "GETQUOTAROOT",
+        "LISTRIGHTS",
+        "MYRIGHTS",
+        "NOTIFY",
+        "SELECT",
+        "SORT",
+        "THREAD",
+        "UNSELECT",
+        "XLIST",
+        "UID SORT",
+        "UID THREAD",
+    }
+)
+
+# RFC 9051: a tag is any ASTRING-CHAR except "+".
+_TAG = re.compile(rb'[^\x00-\x20\x7f-\xff(){%*"\\+]+')
+_COMMAND_NAME = re.compile(rb"[A-Za-z][A-Za-z0-9-]*")
+_NUMBER = r"(?:[1-9][0-9]*|\*)"
+_SEQUENCE_SET = re.compile(rf"\$|{_NUMBER}(?::{_NUMBER})?(?:,{_NUMBER}(?::{_NUMBER})?)*")
+_ITEM_NAME = re.compile(r"[A-Za-z0-9.-]+")
+_PARTIAL = re.compile(r"<[0-9]+\.[1-9][0-9]*>")
+_MOD_SEQUENCE = re.compile(r"[0-9]+")
+# A literal starts after a space or "(", and ends the line: {n}, or {n+} without waiting
+# (LITERAL+ and LITERAL-, RFC 7888), with a "~" before it for literal8 (RFC 3516).
+_LITERAL = re.compile(rb"[ (]~?\{([0-9]+)(\+?)\}\Z")
+# Outside literals a line holds only printable ASCII and tabs. VT, FF, FS, GS, RS, NEL and
+# U+2028 end a line for some parsers, and 8-bit bytes can spell the last two.
+_PRINTABLE = re.compile(rb"[\t\x20-\x7e]*")
+# A SASL response: base64, possibly empty, or "*" to cancel (RFC 9051, section 6.2.2).
+_SASL_RESPONSE = re.compile(rb"[A-Za-z0-9+/]*={0,2}|\*")
+
+
+def check_command(line: bytes) -> str:
+    """Check one command line against the allowlist.
+
+    Only the tag and the command are read, except for ``FETCH``, whose items are all checked.
+
+    Args:
+        line: The line as the client sends it, without its CRLF.
+
+    Returns:
+        The command's name in uppercase, such as ``"UID FETCH"``.
+
+    Raises:
+        ReadOnlyViolation: If the command isn't on the allowlist, isn't a command, or is a
+            ``FETCH`` of something that sets ``\\Seen``.
+    """
+    tag, space, rest = line.partition(b" ")
+    if not space or not _TAG.fullmatch(tag):
+        raise ReadOnlyViolation("refused a line that isn't an IMAP command")
+    word, _, args = rest.partition(b" ")
+    name = _command_name(word)
+    if name == "UID":
+        word, _, args = args.partition(b" ")
+        name = f"UID {_command_name(word)}"
+    if name not in ALLOWED_COMMANDS:
+        raise ReadOnlyViolation(f"refused {_describe(name)}")
+    if name in ("FETCH", "UID FETCH"):
+        _check_fetch(name, args)
+    return name
+
+
+def _command_name(word: bytes) -> str:
+    """Read a command name.
+
+    Args:
+        word: The word where the command name should be.
+
+    Returns:
+        The name in uppercase, or ``"?"`` if the word isn't a command name.
+    """
+    return word.decode("ascii").upper() if _COMMAND_NAME.fullmatch(word) else "?"
+
+
+def _describe(name: str) -> str:
+    """Say what was refused, naming the command only if it is a known one.
+
+    Args:
+        name: The command's name in uppercase.
+
+    Returns:
+        The words for a refusal message.
+    """
+    if name in _WRITES:
+        return f"{name}, which changes the server"
+    if name == "SELECT":
+        return "SELECT, which opens a folder read-write; the read-only session uses EXAMINE"
+    if name in _OTHERS:
+        return f"{name}, which isn't on the read-only allowlist"
+    return "a command that isn't on the read-only allowlist"
+
+
+def _check_fetch(name: str, args: bytes) -> None:
+    """Check that every item a FETCH asks for leaves ``\\Seen`` alone.
+
+    Args:
+        name: ``"FETCH"`` or ``"UID FETCH"``.
+        args: What follows the command name: the sequence set, the items, and any modifiers.
+
+    Raises:
+        ReadOnlyViolation: If an item isn't allowed, or the arguments can't be read.
+    """
+    text = args.decode("latin-1")
+    sequence, space, rest = text.partition(" ")
+    try:
+        if not space or not _SEQUENCE_SET.fullmatch(sequence):
+            raise ValueError("no sequence set")
+        items, rest = _fetch_items(rest)
+        if rest:
+            _check_modifiers(rest)
+    except ValueError:
+        raise ReadOnlyViolation(f"refused a {name} whose items it couldn't read") from None
+    for item in items:
+        _check_fetch_item(name, item)
+
+
+def _fetch_items(text: str) -> tuple[list[str], str]:
+    """Split a FETCH's items from what follows them.
+
+    Args:
+        text: The items, as one item or a parenthesized list, then any modifiers.
+
+    Returns:
+        The items, and the text after them.
+
+    Raises:
+        ValueError: If the items can't be read.
+    """
+    if not text.startswith("("):
+        end = _item_end(text, 0)
+        return [text[:end]], text[end:]
+    items = []
+    start = 1
+    while True:
+        end = _item_end(text, start)
+        items.append(text[start:end])
+        if end >= len(text):
+            raise ValueError("the item list isn't closed")
+        if text[end] == ")":
+            return items, text[end + 1 :]
+        if text[end] != " ":
+            raise ValueError("items must be separated by one space")
+        start = end + 1
+
+
+def _item_end(text: str, start: int) -> int:
+    """Find where one FETCH item ends: a name, an optional section, and an optional partial.
+
+    Args:
+        text: The text holding the item.
+        start: Where the item starts.
+
+    Returns:
+        The index just after the item.
+
+    Raises:
+        ValueError: If there is no item at ``start``, or its section isn't closed.
+    """
+    match = _ITEM_NAME.match(text, start)
+    if match is None:
+        raise ValueError("no item name")
+    end = match.end()
+    if end < len(text) and text[end] == "[":
+        end = _section_end(text, end)
+        if partial := _PARTIAL.match(text, end):
+            end = partial.end()
+    return end
+
+
+def _section_end(text: str, start: int) -> int:
+    """Find the ``]`` that closes a section, such as ``[HEADER.FIELDS (REFERENCES)]``.
+
+    Args:
+        text: The text holding the section.
+        start: The index of its ``[``.
+
+    Returns:
+        The index just after the ``]``.
+
+    Raises:
+        ValueError: If the section isn't closed, or holds a bracket or a literal.
+    """
+    depth = 0
+    index = start + 1
+    while index < len(text):
+        char = text[index]
+        if char == '"':
+            index = _quoted_end(text, index)
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth < 0:
+                raise ValueError("unbalanced parentheses in a section")
+        elif char == "]" and depth == 0:
+            return index + 1
+        elif char in "[{":
+            raise ValueError("a section can't hold a bracket or a literal")
+        index += 1
+    raise ValueError("the section isn't closed")
+
+
+def _quoted_end(text: str, start: int) -> int:
+    """Find the end of a quoted string.
+
+    Args:
+        text: The text holding the string.
+        start: The index of its opening quote.
+
+    Returns:
+        The index just after its closing quote.
+
+    Raises:
+        ValueError: If the string isn't closed.
+    """
+    index = start + 1
+    while index < len(text):
+        if text[index] == "\\":
+            index += 2
+            continue
+        if text[index] == '"':
+            return index + 1
+        index += 1
+    raise ValueError("a quoted string isn't closed")
+
+
+def _check_modifiers(text: str) -> None:
+    """Check FETCH modifiers: ``CHANGEDSINCE`` (CONDSTORE) and ``VANISHED`` (QRESYNC) only.
+
+    Args:
+        text: The text after the items, such as ``" (CHANGEDSINCE 42)"``.
+
+    Raises:
+        ValueError: If it holds anything else.
+    """
+    if not (text.startswith(" (") and text.endswith(")")):
+        raise ValueError("unexpected text after the items")
+    words = iter(text[2:-1].split(" "))
+    for word in words:
+        if word.upper() == "VANISHED":
+            continue
+        if word.upper() != "CHANGEDSINCE" or not _MOD_SEQUENCE.fullmatch(next(words, "")):
+            raise ValueError("an unknown FETCH modifier")
+
+
+def _check_fetch_item(name: str, item: str) -> None:
+    """Check one FETCH item.
+
+    Args:
+        name: ``"FETCH"`` or ``"UID FETCH"``.
+        item: The item, such as ``"FLAGS"`` or ``"BODY.PEEK[HEADER]<0.512>"``.
+
+    Raises:
+        ReadOnlyViolation: If the item sets ``\\Seen``, or isn't one the guard knows.
+    """
+    bracket = item.find("[")
+    if bracket < 0:
+        base = item.upper()
+        if base in FETCH_ITEMS:
+            return
+        if base in ("RFC822", "RFC822.TEXT"):
+            raise ReadOnlyViolation(f"refused a {name} of {base}, which marks mail as read")
+    else:
+        base = item[:bracket].upper()
+        if base in _PEEK_ITEMS:
+            return
+        if base in ("BODY", "BINARY"):
+            raise ReadOnlyViolation(
+                f"refused a {name} of {base}[...] without .PEEK, which marks mail as read"
+            )
+    raise ReadOnlyViolation(f"refused a {name} of an item that isn't on the read-only allowlist")
+
+
+class _Next(Enum):
+    """What the guard expects the next line to be."""
+
+    COMMAND = auto()  # a new command
+    REST = auto()  # the rest of a command line, after literal data
+    SASL = auto()  # a SASL response the server asked for, or a new command
+    DONE = auto()  # the DONE that ends an IDLE, or a new command
+
+
+class WireGuard:
+    """Checks every byte a client sends to an IMAP server, and holds back what it can't yet judge.
+
+    Feed it everything the client sends, in order, through :meth:`outgoing`, and write only what
+    it returns. Tell it about each continuation request from the server with :meth:`continued`.
+    It is used by one thread at a time, like the connection it guards.
+    """
+
+    def __init__(self) -> None:
+        """Start a guard for a new connection, before anything has been sent."""
+        self._held = bytearray()  # the start of a line whose CRLF hasn't arrived
+        self._literal = 0  # bytes of literal data still to let through unread
+        self._asked: int | None = None  # a {n} literal the server hasn't asked for yet
+        self._next = _Next.COMMAND
+        self._command = ""  # the command whose line goes on after literal data
+        self._sasl = False  # whether an AUTHENTICATE is the last command sent
+        self._refused = False
+
+    def outgoing(self, data: bytes) -> bytes:
+        """Check the next bytes the client sends.
+
+        Args:
+            data: The bytes, in the order the client sends them.
+
+        Returns:
+            The bytes that may be written now: every line that is whole and allowed, and any
+            literal data. The start of a line whose CRLF hasn't arrived is held back, so this
+            may be shorter than ``data``, or empty.
+
+        Raises:
+            ReadOnlyViolation: If ``data`` completes a line that isn't allowed, or the guard
+                has refused something before. Nothing of ``data`` may then be written.
+        """
+        if self._refused:
+            raise ReadOnlyViolation("refused to send anything more, after refusing a command")
+        try:
+            return self._take(bytes(data))
+        except ReadOnlyViolation:
+            self._refused = True
+            self._held.clear()
+            raise
+
+    def continued(self) -> None:
+        """Note a continuation request (``+``) from the server.
+
+        If the client is waiting to send a ``{n}`` literal, the server now reads the next ``n``
+        bytes as data, so the guard lets them through unread. During ``AUTHENTICATE``, the
+        server now reads the next line as a SASL response, so one base64 line may follow. Any
+        other continuation request changes nothing.
+        """
+        if self._asked is not None:
+            self._literal, self._asked = self._asked, None
+            self._next = _Next.REST
+        elif self._sasl and self._next is _Next.COMMAND:
+            self._next = _Next.SASL
+
+    def _take(self, data: bytes) -> bytes:
+        """Work through some bytes the client sends.
+
+        Args:
+            data: The bytes.
+
+        Returns:
+            What may be written now.
+
+        Raises:
+            ReadOnlyViolation: If a line isn't allowed.
+        """
+        # The server didn't ask for a {n} literal before the client went on, so it refused the
+        # literal and reads what comes next as a new command. So does the guard.
+        self._asked = None
+        ready = bytearray()
+        start = 0
+        while start < len(data):
+            if self._literal:
+                end = min(len(data), start + self._literal)
+                ready += data[start:end]
+                self._literal -= end - start
+                start = end
+                continue
+            newline = data.find(b"\n", start)
+            if newline < 0:
+                self._held += data[start:]
+                break
+            self._held += data[start:newline]
+            line = bytes(self._held)
+            self._held.clear()
+            start = newline + 1
+            self._line(line)
+            ready += line + b"\n"
+            if self._asked is not None and start < len(data):
+                # More bytes follow before the server could ask for the literal. If it refuses
+                # the literal, it reads them as a new command, so the guard does too.
+                self._asked = None
+        return bytes(ready)
+
+    def _line(self, line: bytes) -> None:
+        """Check one whole line, and note what the next line should be.
+
+        Args:
+            line: The line, up to its LF.
+
+        Raises:
+            ReadOnlyViolation: If the line isn't allowed.
+        """
+        if not line.endswith(b"\r"):
+            raise ReadOnlyViolation("refused a line that ends in a bare LF")
+        line = line[:-1]
+        if not _PRINTABLE.fullmatch(line):
+            raise ReadOnlyViolation(
+                "refused a line holding a bare CR, a NUL, another control character or an "
+                "8-bit byte"
+            )
+        expected, self._next = self._next, _Next.COMMAND
+        if expected is _Next.REST:
+            self._line_end(line, self._command)
+            return
+        if expected is _Next.DONE and line.upper() == b"DONE":
+            return
+        if expected is _Next.SASL and _SASL_RESPONSE.fullmatch(line):
+            # The server asked for it, and base64 has no space, which a command needs after
+            # its tag. Another response needs another continuation request.
+            return
+        command = check_command(line)
+        self._sasl = False
+        self._line_end(line, command)
+
+    def _line_end(self, line: bytes, command: str) -> None:
+        """Work out what follows a line of a command: literal data, or the next line.
+
+        Args:
+            line: The line, without its CRLF.
+            command: The command the line belongs to.
+
+        Raises:
+            ReadOnlyViolation: If the line ends in a non-synchronizing literal, ``{n+}``.
+        """
+        literal = _LITERAL.search(line)
+        if literal is None:
+            if command == "IDLE":
+                self._next = _Next.DONE
+            elif command == "AUTHENTICATE":
+                # Each response waits for the server's challenge; see continued().
+                self._sasl = True
+            return
+        if literal[2]:
+            raise ReadOnlyViolation(
+                "refused a non-synchronizing literal ({n+}); the read-only session waits for "
+                "the server to ask for each literal"
+            )
+        # The data goes through once the server asks for it; see continued().
+        self._asked = int(literal[1])
+        self._command = command
+
+
+class GuardedConnection:
+    """A mixin for an ``imaplib.IMAP4`` class that puts a :class:`WireGuard` on its send path.
+
+    List it before the imaplib class: ``class Connection(GuardedConnection, imaplib.IMAP4)``.
+    The guard exists before imaplib connects, so even the first ``CAPABILITY`` goes through it.
+
+    Attributes:
+        wire_guard: The connection's guard.
+    """
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        """Make the guard, then connect as the imaplib class does.
+
+        Args:
+            *args: The imaplib class's arguments.
+            **kwargs: Its keyword arguments.
+        """
+        self.wire_guard = WireGuard()
+        super().__init__(*args, **kwargs)
+
+    def send(self, data: bytes) -> None:
+        """Write to the server what the guard allows, and hold back the rest.
+
+        Args:
+            data: The bytes imaplib or IMAPClient wants to send.
+
+        Raises:
+            ReadOnlyViolation: If they hold a command that isn't allowed. Nothing is written.
+        """
+        ready = self.wire_guard.outgoing(data)
+        if ready:
+            super().send(ready)  # type: ignore[misc]
+
+    def _get_response(self, *args: object, **kwargs: object) -> bytes | None:
+        """Read a response as imaplib does, and pass any continuation request to the guard.
+
+        imaplib and IMAPClient both wait for a continuation request through this method, and it
+        returns None exactly when it reads one.
+
+        Args:
+            *args: imaplib's arguments.
+            **kwargs: imaplib's keyword arguments.
+
+        Returns:
+            What imaplib returns: the response line, or None for a continuation request.
+        """
+        response = super()._get_response(*args, **kwargs)  # type: ignore[misc]
+        if response is None:
+            self.wire_guard.continued()
+        return response

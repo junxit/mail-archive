@@ -190,7 +190,9 @@ mail-archive/
 │   │   ├── files.py            replacing a small file in one step (config, log salt)
 │   │   ├── logs.py             log files: daily rotation, hashed addresses
 │   │   ├── models.py           what IMAP sessions return; Account, Folder, MessageKey, State
-│   │   ├── imap.py             session protocol, IMAPClient adapter, read-only guard
+│   │   ├── imap.py             session protocol, its errors and decoding helpers
+│   │   ├── imap_adapter.py     read-only IMAPClient adapter: verified TLS, login, the session
+│   │   ├── imap_guard.py       the wire guard, which refuses any command that changes a server
 │   │   ├── sync.py             folder sync: UIDVALIDITY, CONDSTORE, expunge detection
 │   │   ├── vault.py            Maildir naming, atomic write, verify, rebuild
 │   │   ├── state.py            per-message state derivation
@@ -349,8 +351,10 @@ sequenceDiagram
    explicit "remove from vault" action, and that goes through `.bin/`.
 6. **Every multi-message operation is journaled before it starts.** After a crash it resumes or
    rolls forward.
-7. **Phase 1 cannot change the server.** Its IMAP adapter is read-only: `STORE`, `MOVE`, `EXPUNGE`,
-   `APPEND` and `COPY` raise. Phase 2 adds the writing adapter as a separate class.
+7. **Phase 1 cannot change the server.** Its IMAP adapter is read-only. A guard on the connection's
+   send path refuses every command outside an allowlist before it reaches the socket, so `STORE`,
+   `MOVE`, `EXPUNGE`, `APPEND`, `COPY`, a read-write `SELECT` and any `FETCH` that sets `\Seen`
+   raise (`core/imap_guard.py`). Phase 2 adds the writing adapter as a separate class.
 
 **Where server copies go.** Each account has a `server_delete` setting, `"trash"` or `"expunge"`.
 The default is `"trash"`, so the copy stays recoverable for as long as the provider keeps Trash.
