@@ -168,6 +168,20 @@ def test_sync_exits_2_when_a_folder_fails(
     assert cache_rows("SELECT last_complete_sweep FROM accounts") == [(None,)]
 
 
+@pytest.mark.parametrize("argv", [["sync"], ["sync", "--folder", "INBOX"]])
+def test_sync_exits_1_when_no_folder_could_be_synced(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str], argv: list[str]
+) -> None:
+    """When every folder fails, or the one asked for does, nothing was synced."""
+    write_config(WORK)
+    servers["work"] = server = FakeImapServer()
+    server.fail("status", folder="INBOX", error=ImapCommandError)
+
+    assert main(argv) == 1
+
+    assert "  INBOX: failed: injected failure in status" in capsys.readouterr().out
+
+
 def test_sync_exits_1_when_it_cannot_log_in(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -392,7 +392,7 @@ def _sync_account(
         print(f"mail-archive: error: {account.id}: {safe_text(result.error)}", file=sys.stderr)
         return "partial" if synced else "failed"
     if result.failed:
-        return "partial"
+        return "partial" if synced else "failed"
     if folder is None and not result.swept and result.incomplete is not None:
         warning = safe_text(result.incomplete)
         print(f"mail-archive: warning: {account.id}: {warning}", file=sys.stderr)
