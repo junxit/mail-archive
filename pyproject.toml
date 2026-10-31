@@ -43,7 +43,12 @@ packages = ["src/mail_archive"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+# Benchmarks and the Dovecot suite run in their own CI jobs; select them with -m (docs/decisions.md, D14).
+addopts = "-q -m 'not bench and not integration'"
+markers = [
+    "bench: benchmarks, run in CI's bench job (uv run pytest -m bench)",
+    "integration: IMAP contract tests against Dovecot in Docker (uv run pytest -m integration)",
+]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 

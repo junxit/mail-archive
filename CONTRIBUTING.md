@@ -15,8 +15,12 @@ everyone who works in it, people and coding agents alike.
 
 1. [docs/decisions.md](docs/decisions.md): decisions settled for Phases 1–5. A change that
    needs to reverse one says so in its pull request and waits for approval.
-2. [docs/PLAN.md](docs/PLAN.md): the design those decisions came from.
-3. The issue you are working on, including its first comment (the handoff prompt).
+2. [docs/ROADMAP.md](docs/ROADMAP.md): the approach, the tickets in order, and what builds on
+   what.
+3. [docs/PLAN.md](docs/PLAN.md): the design those decisions came from.
+4. The issue you are working on, including its first comment (the handoff prompt).
+
+[CLAUDE.md](CLAUDE.md) condenses these for Claude Code sessions, which load it automatically.
 
 ### Clone and set up
 

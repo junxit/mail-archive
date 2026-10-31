@@ -1,0 +1,285 @@
+# Roadmap
+
+How the app gets built: the approach, the steps in order, what can run in parallel, and how each
+step gets done. The plan lives here; status lives on the
+[GitHub milestones](https://github.com/junxit/mail-archive/milestones).
+
+Before touching code, every session needs three things:
+
+1. **What we're building and why:** [PLAN.md](PLAN.md) has the design, and
+   [decisions.md](decisions.md) has the settled decisions. The decisions are binding.
+2. **Where the current work fits:** this file.
+3. **How to work:** [CONTRIBUTING.md](../CONTRIBUTING.md), plus the ticket's handoff prompt (its
+   first comment).
+
+## The approach
+
+Six rules shape the order of the work.
+
+1. **Vault before client, read before write.** Phase 1 builds the read-only vault: sync,
+   archiving, per-message state, search, the TUI and the reader. Nothing in Phase 1 can change a
+   server ([D9](decisions.md#d9-safety-invariants), invariant 7). Writing to the server arrives in
+   Phase 2. Deleting from it comes only in Phase 3, after the vault is proven.
+2. **Core first, interface second.** Each capability lands in `mail_archive.core` with its tests,
+   and the CLI and TUI drive it ([D6](decisions.md#d6-process-model)). A ticket that adds to the
+   TUI builds on core that already exists.
+3. **Testable without real mail.**
+   - The fake server (#2), the mail generator (#27) and the demo mailbox (#5) make every feature
+     testable offline, on every run.
+   - Dovecot in CI covers real IMAP ([D14](decisions.md#d14-testing)).
+   - Real accounts are needed only for the manual checks at the end of a phase.
+4. **One ticket, one pull request.** Each ticket is sized for one session, and its first comment
+   is a handoff prompt. Agents open the pull request and stop; the owner merges.
+5. **Safety gates the destructive work.** The archive & delete engine (#14) ships with a
+   fault-injection suite. That suite must pass before anything deletes from a real server.
+6. **Decisions are settled up front.** Changing one takes a pull request to
+   [decisions.md](decisions.md) that the owner approves. It never happens as a workaround inside
+   another change.
+
+## The steps
+
+"Builds on" lists the tickets that must be merged first. "Unblocks" lists the tickets that build
+on this one, so keep their needs in mind when designing interfaces.
+
+### Phase 1: Read-only vault (P1)
+
+Read your mail, keep your mail, with nothing able to change a server. Exit criteria: [PLAN §7](PLAN.md#7-roadmap). Rows are in build order.
+
+| # | Ticket | Builds on | Unblocks |
+|---|---|---|---|
+| [#1](https://github.com/junxit/mail-archive/issues/1) | Config, accounts, credentials and logging | Phase 0 | [#3](https://github.com/junxit/mail-archive/issues/3) |
+| [#2](https://github.com/junxit/mail-archive/issues/2) | IMAP session protocol, fake server and contract suite | Phase 0 | [#3](https://github.com/junxit/mail-archive/issues/3), [#28](https://github.com/junxit/mail-archive/issues/28) |
+| [#27](https://github.com/junxit/mail-archive/issues/27) | Synthetic mail generator | Phase 0 | [#5](https://github.com/junxit/mail-archive/issues/5), [#6](https://github.com/junxit/mail-archive/issues/6) |
+| [#28](https://github.com/junxit/mail-archive/issues/28) | IMAPClient read-only adapter, wire guard and Dovecot harness | [#2](https://github.com/junxit/mail-archive/issues/2) | [#3](https://github.com/junxit/mail-archive/issues/3) |
+| [#3](https://github.com/junxit/mail-archive/issues/3) | Sync engine | [#1](https://github.com/junxit/mail-archive/issues/1), [#2](https://github.com/junxit/mail-archive/issues/2), [#28](https://github.com/junxit/mail-archive/issues/28) | [#4](https://github.com/junxit/mail-archive/issues/4) |
+| [#4](https://github.com/junxit/mail-archive/issues/4) | .eml vault: writer, archive job, doctor and rebuild-index | [#3](https://github.com/junxit/mail-archive/issues/3) | [#5](https://github.com/junxit/mail-archive/issues/5), [#6](https://github.com/junxit/mail-archive/issues/6) |
+| [#5](https://github.com/junxit/mail-archive/issues/5) | Demo mailbox mode | [#4](https://github.com/junxit/mail-archive/issues/4), [#27](https://github.com/junxit/mail-archive/issues/27) | [#7](https://github.com/junxit/mail-archive/issues/7) |
+| [#6](https://github.com/junxit/mail-archive/issues/6) | Per-message state and search | [#4](https://github.com/junxit/mail-archive/issues/4), [#27](https://github.com/junxit/mail-archive/issues/27) | [#7](https://github.com/junxit/mail-archive/issues/7) |
+| [#7](https://github.com/junxit/mail-archive/issues/7) | TUI: panes, message list and keys | [#5](https://github.com/junxit/mail-archive/issues/5), [#6](https://github.com/junxit/mail-archive/issues/6) | [#8](https://github.com/junxit/mail-archive/issues/8), [#29](https://github.com/junxit/mail-archive/issues/29), [#30](https://github.com/junxit/mail-archive/issues/30) |
+| [#29](https://github.com/junxit/mail-archive/issues/29) | TUI actions: archive, search and sync | [#7](https://github.com/junxit/mail-archive/issues/7) | [#9](https://github.com/junxit/mail-archive/issues/9), [#13](https://github.com/junxit/mail-archive/issues/13) |
+| [#30](https://github.com/junxit/mail-archive/issues/30) | TUI: settings, add-account, light theme, glyph sets and narrow layout | [#7](https://github.com/junxit/mail-archive/issues/7) | [#34](https://github.com/junxit/mail-archive/issues/34) |
+| [#8](https://github.com/junxit/mail-archive/issues/8) | Reader: MIME rendering, links and attachments | [#7](https://github.com/junxit/mail-archive/issues/7) | [#9](https://github.com/junxit/mail-archive/issues/9), [#10](https://github.com/junxit/mail-archive/issues/10), [#21](https://github.com/junxit/mail-archive/issues/21), [#33](https://github.com/junxit/mail-archive/issues/33) |
+
+### Phase 2: Everyday client (P1)
+
+The vault bin, server writes, conversations, Explorer, unified inbox and views, live updates and auto-detection. Exit criteria: [PLAN §7](PLAN.md#7-roadmap). Rows are in build order.
+
+| # | Ticket | Builds on | Unblocks |
+|---|---|---|---|
+| [#33](https://github.com/junxit/mail-archive/issues/33) | Vault bin: remove from vault, restore and purge | [#8](https://github.com/junxit/mail-archive/issues/8) | [#9](https://github.com/junxit/mail-archive/issues/9), [#20](https://github.com/junxit/mail-archive/issues/20) |
+| [#9](https://github.com/junxit/mail-archive/issues/9) | Server writes: flags, move, delete, append and undo | [#8](https://github.com/junxit/mail-archive/issues/8), [#29](https://github.com/junxit/mail-archive/issues/29), [#33](https://github.com/junxit/mail-archive/issues/33) | [#14](https://github.com/junxit/mail-archive/issues/14), [#18](https://github.com/junxit/mail-archive/issues/18) |
+| [#10](https://github.com/junxit/mail-archive/issues/10) | Conversations: JWZ threading and thread view | [#8](https://github.com/junxit/mail-archive/issues/8) | [#11](https://github.com/junxit/mail-archive/issues/11), [#12](https://github.com/junxit/mail-archive/issues/12), [#19](https://github.com/junxit/mail-archive/issues/19), [#22](https://github.com/junxit/mail-archive/issues/22) |
+| [#11](https://github.com/junxit/mail-archive/issues/11) | Explorer: browse by date, sender and conversation | [#10](https://github.com/junxit/mail-archive/issues/10) | nothing yet |
+| [#12](https://github.com/junxit/mail-archive/issues/12) | Unified inbox, account colors and saved views | [#10](https://github.com/junxit/mail-archive/issues/10) | [#17](https://github.com/junxit/mail-archive/issues/17), [#23](https://github.com/junxit/mail-archive/issues/23), [#32](https://github.com/junxit/mail-archive/issues/32) |
+| [#13](https://github.com/junxit/mail-archive/issues/13) | Live updates: IDLE and periodic sync | [#29](https://github.com/junxit/mail-archive/issues/29) | [#25](https://github.com/junxit/mail-archive/issues/25) |
+| [#34](https://github.com/junxit/mail-archive/issues/34) | Server auto-detection | [#30](https://github.com/junxit/mail-archive/issues/30) | nothing yet |
+
+### Phase 3: Clear the server safely (P1)
+
+The journaled archive & delete engine, bulk operations, the backup mirror, export and import, restore and archive-everything. Exit criteria: [PLAN §7](PLAN.md#7-roadmap). Rows are in build order.
+
+| # | Ticket | Builds on | Unblocks |
+|---|---|---|---|
+| [#14](https://github.com/junxit/mail-archive/issues/14) | Journaled archive & delete engine | [#9](https://github.com/junxit/mail-archive/issues/9) | [#15](https://github.com/junxit/mail-archive/issues/15), [#31](https://github.com/junxit/mail-archive/issues/31) |
+| [#15](https://github.com/junxit/mail-archive/issues/15) | Bulk operations and archive & delete in the TUI | [#14](https://github.com/junxit/mail-archive/issues/14) | [#16](https://github.com/junxit/mail-archive/issues/16) |
+| [#16](https://github.com/junxit/mail-archive/issues/16) | Backup mirror | [#15](https://github.com/junxit/mail-archive/issues/15) | nothing yet |
+| [#17](https://github.com/junxit/mail-archive/issues/17) | Export and import: MBOX and .eml | [#12](https://github.com/junxit/mail-archive/issues/12) | nothing yet |
+| [#31](https://github.com/junxit/mail-archive/issues/31) | Restore to the server and archive-everything mode | [#14](https://github.com/junxit/mail-archive/issues/14) | nothing yet |
+
+### Phase 4: Compose (P1)
+
+Identities, SMTP and the outbox with undo send; compose and reply; drafts. Exit criteria: [PLAN §7](PLAN.md#7-roadmap). Rows are in build order.
+
+| # | Ticket | Builds on | Unblocks |
+|---|---|---|---|
+| [#18](https://github.com/junxit/mail-archive/issues/18) | Identities, SMTP and the outbox | [#9](https://github.com/junxit/mail-archive/issues/9) | [#19](https://github.com/junxit/mail-archive/issues/19), [#26](https://github.com/junxit/mail-archive/issues/26) |
+| [#19](https://github.com/junxit/mail-archive/issues/19) | Compose, reply and forward | [#10](https://github.com/junxit/mail-archive/issues/10), [#18](https://github.com/junxit/mail-archive/issues/18) | [#20](https://github.com/junxit/mail-archive/issues/20), [#24](https://github.com/junxit/mail-archive/issues/24) |
+| [#20](https://github.com/junxit/mail-archive/issues/20) | Drafts | [#19](https://github.com/junxit/mail-archive/issues/19), [#33](https://github.com/junxit/mail-archive/issues/33) | nothing yet |
+
+### Phase 5: Optional extras (P2)
+
+Pick in any order once each ticket's dependencies are merged. Rows are in build order.
+
+| # | Ticket | Builds on | Unblocks |
+|---|---|---|---|
+| [#21](https://github.com/junxit/mail-archive/issues/21) | Link safety, sender checks and tracker badges | [#8](https://github.com/junxit/mail-archive/issues/8) | nothing yet |
+| [#22](https://github.com/junxit/mail-archive/issues/22) | Chat view | [#10](https://github.com/junxit/mail-archive/issues/10) | nothing yet |
+| [#23](https://github.com/junxit/mail-archive/issues/23) | Insights | [#12](https://github.com/junxit/mail-archive/issues/12) | nothing yet |
+| [#24](https://github.com/junxit/mail-archive/issues/24) | Contacts | [#19](https://github.com/junxit/mail-archive/issues/19) | nothing yet |
+| [#32](https://github.com/junxit/mail-archive/issues/32) | Tags and Auto Tags | [#12](https://github.com/junxit/mail-archive/issues/12) | nothing yet |
+| [#25](https://github.com/junxit/mail-archive/issues/25) | Background sync service and Network Activity | [#13](https://github.com/junxit/mail-archive/issues/13) | nothing yet |
+| [#26](https://github.com/junxit/mail-archive/issues/26) | OAuth2 sign-in: Microsoft 365, Outlook.com and Gmail | [#18](https://github.com/junxit/mail-archive/issues/18) | nothing yet |
+
+## Dependency graph
+
+```mermaid
+flowchart LR
+    subgraph Phase1["Phase 1: Read-only vault"]
+        T1["1. Config, credentials, logging"]
+        T2["2. IMAP protocol and fake server"]
+        T27["27. Mail generator"]
+        T28["28. IMAP adapter and Dovecot"]
+        T3["3. Sync engine"]
+        T4["4. .eml vault and archive"]
+        T5["5. Demo mailbox"]
+        T6["6. State and search"]
+        T7["7. TUI panes and keys"]
+        T29["29. TUI actions"]
+        T30["30. TUI settings and themes"]
+        T8["8. Reader"]
+    end
+    subgraph Phase2["Phase 2: Everyday client"]
+        T33["33. Vault bin"]
+        T9["9. Server writes"]
+        T10["10. Conversations"]
+        T11["11. Explorer"]
+        T12["12. Unified inbox and views"]
+        T13["13. Live updates"]
+        T34["34. Server auto-detection"]
+    end
+    subgraph Phase3["Phase 3: Clear the server safely"]
+        T14["14. Archive and delete engine"]
+        T15["15. Bulk operations UI"]
+        T16["16. Backup mirror"]
+        T17["17. Export and import"]
+        T31["31. Restore, archive everything"]
+    end
+    subgraph Phase4["Phase 4: Compose"]
+        T18["18. SMTP and outbox"]
+        T19["19. Compose"]
+        T20["20. Drafts"]
+    end
+    subgraph Phase5["Phase 5: Optional extras"]
+        T21["21. Link and sender safety"]
+        T22["22. Chat view"]
+        T23["23. Insights"]
+        T24["24. Contacts"]
+        T32["32. Tags and Auto Tags"]
+        T25["25. Background service"]
+        T26["26. OAuth2"]
+    end
+    T1 --> T3
+    T2 --> T3
+    T28 --> T3
+    T3 --> T4
+    T4 --> T5
+    T27 --> T5
+    T4 --> T6
+    T27 --> T6
+    T5 --> T7
+    T6 --> T7
+    T7 --> T8
+    T8 --> T9
+    T29 --> T9
+    T33 --> T9
+    T8 --> T10
+    T10 --> T11
+    T10 --> T12
+    T29 --> T13
+    T9 --> T14
+    T14 --> T15
+    T15 --> T16
+    T12 --> T17
+    T9 --> T18
+    T10 --> T19
+    T18 --> T19
+    T19 --> T20
+    T33 --> T20
+    T8 --> T21
+    T10 --> T22
+    T12 --> T23
+    T19 --> T24
+    T13 --> T25
+    T18 --> T26
+    T2 --> T28
+    T7 --> T29
+    T7 --> T30
+    T14 --> T31
+    T12 --> T32
+    T8 --> T33
+    T30 --> T34
+```
+
+## Order of work
+
+Ticket numbers don't follow build order, because some tickets were split after review. The
+tables above, and the steps below, do.
+
+**Phase 1** is mostly a chain:
+
+1. #1, #2 and #27, in parallel.
+2. #28, once #2 is merged.
+3. #3.
+4. #4.
+5. #5 and #6, in parallel.
+6. #7.
+7. #29, #30 and #8, in parallel.
+
+**After Phase 1,** these lanes can run in parallel:
+
+| Lane | Order |
+|---|---|
+| Server writes and safe deletion | #33 → #9 (also needs #29) → #14 → #15 → #16; #14 → #31 |
+| Compose | #9 → #18 → #19 (also needs #10) → #20 (also needs #33) |
+| Conversations and views | #10 → #11 and #12; #12 → #17, #23 and #32 |
+| Live updates | #13 (after #29) → #25 |
+| Account setup | #34, after #30 |
+| Extras that need only Phase 1 or #10 | #21 after #8, #22 after #10 |
+| The rest of Phase 5 | #24 after #19, #26 after #18 |
+
+**Phases are milestones, not gates.** A ticket can start as soon as everything it builds on is
+merged. A phase is done only when its manual checks (below) pass.
+
+**Running tickets in parallel:**
+- Give each ticket its own worktree or clone.
+- Tickets that change the same screens are safer in sequence:
+  - #29 and #30 both extend #7's app;
+  - #11 and #12 both change the sidebar and the message list.
+
+## How a step gets done
+
+1. **Pick a ticket.** Choose an open ticket whose "Builds on" tickets are all closed. To check
+   one, run `gh issue view <n> --json state`.
+2. **Start a session.** Open a fresh Claude Code session at the repository root, and paste the
+   handoff prompt from the ticket's first comment.
+3. **Build it.** The session:
+   - reads [CLAUDE.md](../CLAUDE.md) automatically;
+   - reads the ticket with `gh issue view <n>` (the comments come from `--comments`);
+   - reads the decisions, this roadmap, the plan and the contributing guide;
+   - branches as `feature/<n>-<slug>`;
+   - builds the core and its tests first, and the interface second.
+4. **Check it's done:**
+   - every acceptance criterion it can verify is ticked in the issue. Criteria marked
+     "(owner check)" stay unticked, with their steps in the pull request;
+   - `ruff check`, `ruff format --check` and `pytest -W error` pass. Criteria that name Dovecot
+     are verified by CI's integration job, and benchmarks run in CI's bench job;
+   - `changelog.txt` and README are updated;
+   - a pull request is open with `Closes #<n>`, and CI is green.
+5. **Merge.** The owner reviews and merges. A milestone closes when all its tickets are merged and
+   the phase's exit criteria in [PLAN §7](PLAN.md#7-roadmap) are checked.
+
+## Manual checks at the end of each phase
+
+Agents can't reach real mail accounts, so these checks fall to the owner. Some are tickets'
+"(owner check)" criteria; the others are the phase's own exit checks.
+
+| Phase | Check | Ticket |
+|---|---|---|
+| 1 | Sync an account with 10,000+ messages, archive a folder, and read archived mail offline | Phase exit |
+| 1 | A vault file opens in Mail.app and Quick Look, and `grep -rl` finds a message by content | #4 |
+| 1 | The app reads well in your terminal with each glyph set | #30 |
+| 2 | Flags stay in step with webmail through a week of daily use, and new mail appears live | Phase exit, #9 |
+| 2 | Auto-detection finds your own providers' servers | #34 |
+| 3 | Clear one old year of a real account, then spot-check the vault files | Phase exit |
+| 3 | An exported MBOX opens in Thunderbird and Apple Mail | #17 |
+| 4 | Send through two providers, and a reply threads correctly in Gmail | #18, #19 |
+| 5 | OAuth sign-in with Microsoft 365 or Outlook.com, and with Gmail | #26 |
+
+## When the plan changes
+
+- **New work found mid-ticket:** open a new issue in the right milestone. Give it a handoff prompt
+  in the same format (copy an existing one), and add it to the tables and graph above.
+- **Splitting a ticket:** close it with links to the tickets that replace it, and update this file.
+- **A decision has to change:** first, a pull request that edits [decisions.md](decisions.md) and
+  is approved by the owner. Only then can code rely on the new decision.
+- **Architecture or data flow changes:** update [PLAN.md](PLAN.md) in the same pull request.

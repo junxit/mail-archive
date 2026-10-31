@@ -60,6 +60,25 @@ name or logo.
 
 - One copy per message, archived from the `\All` folder and keyed by `X-GM-MSGID`. Labels are
   stored in `vault.db`.
+- Sync uses the same model. It sweeps the folders flagged `\All`, `\Trash` and `\Junk`. INBOX and
+  user labels are views over `X-GM-LABELS`, not separately synced folders.
+
+**Local mailboxes**
+
+- Mail that exists only on this machine lives outside `Maildir/<account-id>/`, so no server
+  folder or account id can collide with it:
+  - `<vault>/Local/<account-id>/Outbox/` and `<vault>/Local/<account-id>/Drafts/`;
+  - `<vault>/Local/Imported/<source>/`, for imports.
+- Each is a Maildir (`cur/`, `new/`, `tmp/`) with `L<hash>` names.
+
+**The vault bin**
+
+`<vault>/.bin/` holds three kinds of file, each kept for 30 days by default (configurable) and
+then purged:
+
+- files removed from the vault on request, under their original relative path;
+- superseded draft revisions;
+- copies of plain-deleted mail that was cached but never archived (the deleted-mail bin, D9).
 
 **Flags over time**
 
@@ -179,13 +198,24 @@ generate mail.
 
 The seven invariants in [PLAN §5.6](PLAN.md#56-archive-then-delete) bind every pull request:
 
-1. No server delete without a vault copy verified in the same job.
-2. Deletes are UID-scoped only. Never a plain `EXPUNGE`.
-3. "Only copy" requires a complete sweep.
-4. A UIDVALIDITY change never touches vault files.
-5. Vault files are removed only on request, through `.bin/`.
-6. Multi-message operations are journaled.
-7. Phase 1 code physically cannot write to a server.
+1. **Archive & delete never removes mail without a verified copy.**
+   - An archive & delete job, or any automatic removal, takes a message off the server only
+     after a vault copy has been verified in the same job.
+   - A plain delete is different: `#`, Bulk Delete, or discarding a draft. It is the user's
+     explicit choice and needs no vault copy. It moves the mail to the server's Trash, or
+     expunges it if the account opted in. It also records the mail in the deleted-mail bin, and
+     its confirmation says the mail isn't in the vault.
+   - The rule was scoped this way on 2026-10-30.
+2. **Deletes are UID-scoped only.** Never a plain `EXPUNGE`.
+3. **"Only copy" requires a complete sweep.**
+   - Mail in the server's Trash still counts as on the server. Until Trash is emptied or purged,
+     its row says "server copy in Trash".
+   - It becomes only copy then, or at once if the account expunges instead.
+   - Decided 2026-10-30.
+4. **A UIDVALIDITY change never touches vault files.**
+5. **Vault files are removed only on request, through `.bin/`.**
+6. **Multi-message operations are journaled.**
+7. **Phase 1 code physically cannot write to a server.**
 
 ## D10. Words
 
@@ -194,6 +224,8 @@ The seven invariants in [PLAN §5.6](PLAN.md#56-archive-then-delete) bind every 
 | **Archive** | Save to the vault. Moving mail to the server's Archive folder is a *move* (`m`), never "archive" |
 | **Archive & delete** | Archive, verify, then remove from the server |
 | **Server only**, **in your vault**, **only copy**, **on backup drive** | The per-message states |
+| **Server copy in Trash** | The row detail while archived mail waits in the server's Trash (D9) |
+| **Plain delete** | Delete without archiving: the mail goes to Trash and is recorded in the deleted-mail bin |
 
 Server deletion moves mail to Trash by default (`server_delete = "trash"`). Expunging instead
 (`"expunge"`) is opt-in, per account.
@@ -201,8 +233,11 @@ Server deletion moves mail to Trash by default (`server_delete = "trash"`). Expu
 ## D11. Keys
 
 MailVault's defaults, wherever a terminal can send them ([PLAN §6.2](PLAN.md#62-keys)). Users
-can override any binding under `[keys]` in `config.toml`, and every action is also in the
-command palette (`ctrl+p`).
+can override any binding under `[keys]` in `config.toml` (`action = "key"`, for example
+`archive = "e"`), and every action is also in the command palette (`ctrl+p`).
+
+Keys are scoped to the focused pane. In the reader, `space` and `Enter` toggle folds; in the
+list, `space` selects.
 
 ## D12. Demo mailbox
 
@@ -224,14 +259,27 @@ command palette (`ctrl+p`).
 - **Pull requests.** Branches, commits, the changelog and reviews follow
   [CONTRIBUTING.md](../CONTRIBUTING.md). Agents open the pull request and stop; the owner
   merges.
+- **Reading a ticket.** `gh issue view <n>` shows the body: Scope and acceptance criteria.
+  `gh issue view <n> --comments` shows only the comments, including the handoff prompt.
+- **Owner checks.** Acceptance criteria marked "(owner check)" need a real account or a GUI.
+  Agents leave them unticked, and list their steps in the pull request.
+- **Numbering.** Ticket numbers don't follow build order, because some tickets were split after
+  review on 2026-10-30. [ROADMAP.md](ROADMAP.md) gives the order.
 
 ## D14. Testing
 
-- `uv run pytest` runs everything that needs no network and no Docker: unit tests, the
-  fake-server suite, fault injection, Textual Pilot and snapshot tests, and benchmarks.
-- The `integration` marker runs the same IMAP contract tests against Dovecot in Docker. CI runs
-  them as a separate job. Docker is not required on development machines.
-- No real mail or credentials ever enter the repository.
+- **The default run.** `uv run pytest` runs the fast suite: unit tests, the fake-server suite,
+  fault injection with a bounded number of examples, and Textual Pilot and snapshot tests. It
+  needs no network and no Docker, and stays under about a minute.
+- **Markers.** Two markers, registered in `pyproject.toml`, are left out of the default run:
+
+  | Marker | Runs | In CI | CI job added by | Run locally |
+  |---|---|---|---|---|
+  | `integration` | The IMAP contract tests, against Dovecot in Docker | Own job | #28 | `-m integration` |
+  | `bench` | The benchmarks | Own job | #27 | `-m bench` |
+
+  Docker isn't required on development machines.
+- **No real data.** Real mail and credentials never enter the repository.
 
 ## D15. Targets
 
@@ -243,9 +291,10 @@ command palette (`ctrl+p`).
 ## D16. Privacy
 
 - No telemetry, and no account with us.
-- The only network peers are the user's mail servers, plus three that each feature names
+- The only network peers are the user's mail servers, plus a few that each feature names
   explicitly:
   - DNS and the Mozilla ISPDB, for server auto-detection;
+  - DNS, for local DKIM checks, which are off by default (#21);
   - identity providers, for OAuth;
   - a link the user chooses to open.
 - Logs never contain credentials or message contents, and addresses are hashed at the default
@@ -256,3 +305,45 @@ command palette (`ctrl+p`).
 - **License.** Proprietary, all rights reserved (Jade Naaman).
 - **Platforms.** macOS first, Linux second. Windows is not supported, though D2's naming rule
   keeps that option open.
+
+## D18. Dates
+
+- INTERNALDATE, the time the server received a message, drives:
+  - sorting;
+  - Explorer's date groups;
+  - bulk date ranges;
+  - `before:` and `after:`.
+- The reader shows the Date header, which is the sender's own claim.
+- Imported mail has no INTERNALDATE. It uses the date on its MBOX `From ` line, else the Date
+  header, else the file's modification time.
+- Date ranges and displayed dates use the local time zone.
+
+## D19. UI state
+
+Per-machine UI state lives in `cache.db`, in a `ui_state` table:
+
+- the last folder for each account;
+- Explorer's mode and position;
+- the scope switch;
+- pane sizes.
+
+Losing this state is harmless. Saved views, tags and templates are different: they are vault data,
+kept in `vault.db`.
+
+## D20. Untrusted text
+
+Every string that comes from mail or a server passes through one sanitizer before it reaches a
+terminal. That includes subjects, names, addresses, bodies, folder names and file names.
+
+- **The sanitizer** is `safe_text()` in `core/text.py`. It strips C0 and C1 control characters,
+  keeping newlines and tabs.
+- **Rendering.** The TUI renders such strings as Rich `Text`, never as markup built from mail
+  content.
+- **Owner.** #3 adds the sanitizer, because sync is the first code that prints server-supplied
+  strings.
+
+## D21. Reading marks mail as read
+
+- **From Phase 2 (#9):** opening a message sets `\Seen` on the server, as other mail clients do.
+  A setting, `mark_read_on_open`, is on by default and turns this off.
+- **In Phase 1:** nothing changes the server, so opening mail doesn't mark it read.

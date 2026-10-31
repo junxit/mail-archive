@@ -1,3 +1,12 @@
+[Unreleased]
+- Added: CLAUDE.md, which Claude Code loads into every session in this repo: what to read first, the rules that are easy to break, and the commands
+- Added: docs/ROADMAP.md, the approach and the steps: every ticket in order with what it builds on, the lanes that can run in parallel, and how a ticket gets done
+- Added: pytest markers `bench` and `integration`, both left out of the default run (`uv run pytest -m bench`, `-m integration`)
+- Changed: docs/decisions.md after an independent review of the tickets: D9 now limits the verified-copy rule to archive & delete and automatic removals (a plain delete goes to Trash and is recorded in the deleted-mail bin), and mail in the server's Trash still counts as on the server
+- Changed: docs/decisions.md D2 adds local mailboxes under `Local/`, the vault bin `.bin/` and the Gmail sync model; D11 adds focus-scoped keys; D13 explains how to read a ticket and what an owner check is; D14 defines the test markers; D16 allows DNS for opt-in DKIM checks
+- Added: decisions D18 (which date drives sorting and ranges), D19 (where UI state lives), D20 (untrusted text goes through one sanitizer) and D21 (opening mail marks it read, from Phase 2)
+- Changed: docs/PLAN.md safety invariants, state table, Gmail sync, keys, bulk-delete mockup, command list and testing table, to match
+
 [2026-10-30] - Version 0.1.0
 - Added: Initial project scaffolding for a Python 3.15 Textual app, with every dependency pinned exactly (textual 8.2.8; pytest 9.2.0, pytest-asyncio 1.4.1 and ruff 0.17.3 for development; hatchling 1.33.0 to build) and a committed uv.lock
 - Added: The `mail-archive` command, which opens an empty three-pane TUI shell (sidebar, message list, reader) and prints its version with `--version`
