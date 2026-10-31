@@ -24,10 +24,10 @@ folder it sweeps:
 D9, invariant 3), so :attr:`AccountResult.swept` is set only when all of this holds in one run:
 LIST succeeded, listed INBOX, and listed no two folders under one name; every folder it swept
 succeeded, Trash and Junk included; and a final round of ``STATUS`` found no mail had arrived in
-or left any folder. That last round is
-there because a message moved during the sweep, into a folder already checked, would otherwise
-be found nowhere. A sweep keeps going round, up to :data:`MAX_SWEEP_ROUNDS` times, until a round
-finds nothing moved. Syncing one folder never completes an account sweep.
+or left any folder. That last round is there because a message moved during the sweep, into a
+folder already checked, would otherwise be found nowhere. A sweep keeps going round, up to
+:data:`MAX_SWEEP_ROUNDS` times, until a round finds nothing moved. Syncing one folder never
+completes an account sweep.
 
 A run that doesn't complete a sweep can still mark messages no longer present: one that left a
 folder may be in another the run never reached. So every such write also sets the account's
