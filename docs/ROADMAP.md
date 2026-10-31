@@ -52,8 +52,12 @@ Read your mail, keep your mail, with nothing able to change a server. Exit crite
 | [#1](https://github.com/junxit/mail-archive/issues/1) | Config, accounts, credentials and logging | Phase 0 | [#3](https://github.com/junxit/mail-archive/issues/3) |
 | [#2](https://github.com/junxit/mail-archive/issues/2) | IMAP session protocol, fake server and contract suite | Phase 0 | [#3](https://github.com/junxit/mail-archive/issues/3), [#28](https://github.com/junxit/mail-archive/issues/28) |
 | [#27](https://github.com/junxit/mail-archive/issues/27) | Synthetic mail generator | Phase 0 | [#5](https://github.com/junxit/mail-archive/issues/5), [#6](https://github.com/junxit/mail-archive/issues/6) |
-| [#28](https://github.com/junxit/mail-archive/issues/28) | IMAPClient read-only adapter, wire guard and Dovecot harness | [#2](https://github.com/junxit/mail-archive/issues/2) | [#3](https://github.com/junxit/mail-archive/issues/3) |
+| [#45](https://github.com/junxit/mail-archive/issues/45) | Fail on bidirectional control characters in the repository | Phase 0 | nothing yet |
+| [#28](https://github.com/junxit/mail-archive/issues/28) | IMAPClient read-only adapter, wire guard and Dovecot harness | [#2](https://github.com/junxit/mail-archive/issues/2) | [#3](https://github.com/junxit/mail-archive/issues/3), [#44](https://github.com/junxit/mail-archive/issues/44), [#46](https://github.com/junxit/mail-archive/issues/46), [#47](https://github.com/junxit/mail-archive/issues/47) |
 | [#3](https://github.com/junxit/mail-archive/issues/3) | Sync engine | [#1](https://github.com/junxit/mail-archive/issues/1), [#2](https://github.com/junxit/mail-archive/issues/2), [#28](https://github.com/junxit/mail-archive/issues/28) | [#4](https://github.com/junxit/mail-archive/issues/4) |
+| [#44](https://github.com/junxit/mail-archive/issues/44) | Ban unguarded network I/O outside the IMAP guard | [#28](https://github.com/junxit/mail-archive/issues/28) | nothing yet |
+| [#46](https://github.com/junxit/mail-archive/issues/46) | Log in with non-ASCII passwords through AUTHENTICATE PLAIN | [#28](https://github.com/junxit/mail-archive/issues/28) | nothing yet |
+| [#47](https://github.com/junxit/mail-archive/issues/47) | Let Dependabot update the Dovecot test image | [#28](https://github.com/junxit/mail-archive/issues/28) | nothing yet |
 | [#4](https://github.com/junxit/mail-archive/issues/4) | .eml vault: writer, archive job, doctor and rebuild-index | [#3](https://github.com/junxit/mail-archive/issues/3) | [#5](https://github.com/junxit/mail-archive/issues/5), [#6](https://github.com/junxit/mail-archive/issues/6) |
 | [#5](https://github.com/junxit/mail-archive/issues/5) | Demo mailbox mode | [#4](https://github.com/junxit/mail-archive/issues/4), [#27](https://github.com/junxit/mail-archive/issues/27) | [#7](https://github.com/junxit/mail-archive/issues/7) |
 | [#6](https://github.com/junxit/mail-archive/issues/6) | Per-message state and search | [#4](https://github.com/junxit/mail-archive/issues/4), [#27](https://github.com/junxit/mail-archive/issues/27) | [#7](https://github.com/junxit/mail-archive/issues/7) |
@@ -120,8 +124,12 @@ flowchart LR
         T1["1. Config, credentials, logging"]
         T2["2. IMAP protocol and fake server"]
         T27["27. Mail generator"]
+        T45["45. Bidi character check"]
         T28["28. IMAP adapter and Dovecot"]
         T3["3. Sync engine"]
+        T44["44. Network I/O ban"]
+        T46["46. Non-ASCII passwords"]
+        T47["47. Dovecot image updates"]
         T4["4. .eml vault and archive"]
         T5["5. Demo mailbox"]
         T6["6. State and search"]
@@ -200,6 +208,9 @@ flowchart LR
     T12 --> T32
     T8 --> T33
     T30 --> T34
+    T28 --> T44
+    T28 --> T46
+    T28 --> T47
 ```
 
 ## Order of work
@@ -211,11 +222,14 @@ tables above, and the steps below, do.
 
 1. #1, #2 and #27, in parallel.
 2. #28, once #2 is merged.
-3. #3.
+3. #3, #44, #46 and #47, in parallel.
 4. #4.
 5. #5 and #6, in parallel.
 6. #7.
 7. #29, #30 and #8, in parallel.
+
+#45, the check for bidirectional control characters, builds only on Phase 0, so it can run at
+any time.
 
 **After Phase 1,** these lanes can run in parallel:
 
