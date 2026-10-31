@@ -316,7 +316,8 @@ each folder in an account:
 state ([D9](decisions.md#d9-safety-invariants), invariant 3). A sweep is complete when, in one
 run:
 
-- `LIST` succeeds, and lists INBOX;
+- `LIST` succeeds, lists INBOX, and lists no two folders under one name, as `&2AA-` and `&-2AA-`
+  would be once decoded (the adapter then refuses to open either, rather than guess);
 - every swept folder succeeds, Trash and Junk included;
 - a last round of `STATUS` over every folder finds no mail arrived in or left any of them.
 

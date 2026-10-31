@@ -20,8 +20,9 @@ folder it sweeps:
 
 **Complete sweeps.** "Only copy" may come only from a complete sweep of the account (decisions
 D9, invariant 3), so :attr:`AccountResult.swept` is set only when all of this holds in one run:
-LIST succeeded and listed INBOX; every folder it swept succeeded, Trash and Junk included; and a
-final round of ``STATUS`` found no mail had arrived in or left any folder. That last round is
+LIST succeeded, listed INBOX, and listed no two folders under one name; every folder it swept
+succeeded, Trash and Junk included; and a final round of ``STATUS`` found no mail had arrived in
+or left any folder. That last round is
 there because a message moved during the sweep, into a folder already checked, would otherwise
 be found nowhere. A sweep keeps going round, up to :data:`MAX_SWEEP_ROUNDS` times, until a round
 finds nothing moved. Syncing one folder never completes an account sweep.
@@ -58,6 +59,7 @@ import json
 import logging
 import re
 import sqlite3
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -190,7 +192,8 @@ class AccountResult:
         swept: Whether this run completed a sweep of the account, which "only copy" needs.
         error: Why the sync stopped early, such as a dropped connection, or None. Untrusted
             text, since it can quote the server.
-        incomplete: Why no account sweep was completed, or None when one was.
+        incomplete: Why no account sweep was completed, or None when one was. Untrusted text,
+            since it can name the server's folders or quote the server.
     """
 
     account: str
@@ -551,7 +554,7 @@ class _AccountSync:
             problem = self._size_limited()
         if problem is not None:
             result.incomplete = problem
-            logger.warning("no complete sweep of %s: %s", self.account, problem)
+            logger.warning("no complete sweep of %s: %s", self.account, safe_text(problem))
             return
         with transaction(self.cache):
             self.cache.execute(
@@ -678,8 +681,16 @@ class _AccountSync:
             listed: The folders from LIST.
 
         Returns:
-            The problem, or None. The folders that are listed can still be synced.
+            The problem, or None. The folders that are listed can still be synced. Untrusted
+            text, since it can name a folder.
         """
+        counts = Counter(folder.name for folder in listed)
+        if repeated := sorted(name for name, count in counts.items() if count > 1):
+            # Such as "&2AA-" and "&-2AA-", which decode alike: only one of them can be synced.
+            return (
+                f"the server lists more than one folder named '{repeated[0]}', which can't be "
+                "told apart, so not all of their mail can be synced"
+            )
         if self.gmail:
             uses = {folder.special_use for folder in listed if folder.selectable}
             hidden = [_GMAIL_NAMES[use] for use in GMAIL_SWEPT[1:] if use not in uses]

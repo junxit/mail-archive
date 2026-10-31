@@ -81,6 +81,7 @@ from mail_archive.core.models import (
     SelectInfo,
     normalize_flags,
 )
+from mail_archive.core.text import safe_text
 
 #: How a session encrypts its connection, spelled as the config's ``tls`` key spells it.
 type TlsMode = Literal["implicit", "starttls"]
@@ -620,6 +621,8 @@ class ReadOnlyImapSession:
         self._selected: str | None = None
         # Each folder's name as the server sent it in LIST, so commands spell it the same way.
         self._wire_names: dict[str, bytes] = {}
+        # Names that the last LIST gave to more than one folder, so commands can't use them.
+        self._ambiguous: set[str] = set()
         # Folder names pass through IMAPClient as the server spells them; this class decodes.
         client.folder_encode = False
         names = self._call(client.capabilities)
@@ -641,14 +644,23 @@ class ReadOnlyImapSession:
     def list_folders(self) -> list[FolderInfo]:
         """List every folder, with ``LIST "" "*"``.
 
+        Two folders can have names that decode alike, such as ``&2AA-``, which isn't valid
+        modified UTF-7 and so is read as written, and ``&-2AA-``. Both are listed, with a warning,
+        and until a LIST no longer shows both, a command naming them raises
+        :class:`ImapCommandError` rather than pick one.
+
         Returns:
-            The folders.
+            The folders, as the server listed them.
         """
         rows = self._call(self._client.list_folders)
         folders = []
+        listed: dict[str, bytes] = {}
+        ambiguous: set[str] = set()
         for attributes, delimiter, wire in rows:
             name = _folder_name(wire)
-            self._wire_names[name] = wire.encode() if isinstance(wire, str) else wire
+            raw = wire.encode() if isinstance(wire, str) else wire
+            if listed.setdefault(name, raw) != raw:
+                ambiguous.add(name)
             folders.append(
                 FolderInfo(
                     name=name,
@@ -656,6 +668,14 @@ class ReadOnlyImapSession:
                     attributes=frozenset(_text(attribute) for attribute in attributes or ()),
                 )
             )
+        for name in sorted(ambiguous):
+            logger.warning(
+                "the server lists more than one folder named %s; they can't be told apart, so "
+                "neither can be opened until one is renamed",
+                safe_text(name),
+            )
+        self._wire_names.update(listed)
+        self._ambiguous = ambiguous
         return folders
 
     def status(self, folder: str) -> FolderStatus:
@@ -956,10 +976,15 @@ class ReadOnlyImapSession:
 
         Raises:
             ImapCommandError: If the name can't be sent, because the server listed it in raw
-                8-bit bytes or with control characters.
+                8-bit bytes or with control characters, or under it listed more than one folder.
         """
         if folder.upper() == "INBOX":
             return b"INBOX"
+        if folder in self._ambiguous:
+            raise ImapCommandError(
+                "the server lists more than one folder with this name, so it can't tell which "
+                "one is meant"
+            )
         wire = self._wire_names.get(folder)
         if wire is None:
             wire = imap_utf7.encode(folder)

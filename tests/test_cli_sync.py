@@ -20,6 +20,7 @@ from mail_archive.core.imap import (
     ImapLoginError,
     ImapSession,
 )
+from mail_archive.core.models import FolderInfo
 from mail_archive.core.sync import LOCK_DIR, account_lock
 from mail_archive.credentials import store_password
 from mail_archive.demo.fake_server import FakeImapServer, FakeImapSession
@@ -395,6 +396,30 @@ def test_sync_warns_when_a_sweep_cant_be_complete(
     assert "Synced personal: 2 folders, 1 new." in captured.out
     assert "mail-archive: warning: personal: Gmail's Trash is not shown over IMAP" in captured.err
     assert "'Show in IMAP'" in captured.err
+
+
+def test_a_warning_that_names_a_folder_prints_inert(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Why a sweep isn't complete can name one of the server's folders; it reaches us inert."""
+    write_config(WORK)
+    server = plain_server()
+    name = f"Bills{ESC}[2J{RLO}"
+    server.add_folder(name)
+
+    def twice(listed: list[FolderInfo]) -> list[FolderInfo]:
+        return [*listed, *(folder for folder in listed if folder.name == name)]
+
+    monkeypatch.setattr(
+        cli, "open_session", lambda account: Doctored(server.connect(), folders=twice)
+    )
+
+    assert main(["sync"]) == 0
+
+    err = capsys.readouterr().err
+    assert ESC not in err
+    assert RLO not in err
+    assert "warning: work: the server lists more than one folder named 'Bills[2J'" in err
 
 
 @pytest.mark.parametrize(

@@ -657,6 +657,35 @@ def test_folder_names_are_decoded_and_sent_back_as_listed(
     assert b'STATUS "INBOX" (' in server.received
 
 
+def test_two_folders_whose_names_decode_alike_are_never_guessed_between(
+    server: ScriptedServer, session: ReadOnlyImapSession, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``&2AA-`` isn't modified UTF-7, so it reads as written; ``&-2AA-`` decodes to the same.
+
+    Both are listed, with a warning, and a command that names them raises instead of sending
+    one, for either could be meant. A later LIST that no longer shows both clears that.
+    """
+    server.replies["LIST"] = reply(
+        b'* LIST () "/" INBOX\r\n* LIST () "/" "&2AA-"\r\n* LIST () "/" "&-2AA-"\r\n'
+    )
+    with caplog.at_level(logging.WARNING, logger="mail_archive"):
+        names = [folder.name for folder in session.list_folders()]
+
+    assert names == ["INBOX", "&2AA-", "&2AA-"]
+    assert "more than one folder" in caplog.text
+    before = list(server.commands)
+    for command in (session.status, session.examine):
+        with pytest.raises(ImapCommandError, match="more than one folder"):
+            command("&2AA-")
+    assert server.commands == before
+    session.status("INBOX")
+
+    server.replies["LIST"] = reply(b'* LIST () "/" INBOX\r\n* LIST () "/" "&-2AA-"\r\n')
+    assert [folder.name for folder in session.list_folders()] == ["INBOX", "&2AA-"]
+    session.status("&2AA-")
+    assert b'STATUS "&-2AA-" (' in server.received
+
+
 def test_search_reads_esearch_ranges_and_plain_search(monkeypatch: pytest.MonkeyPatch) -> None:
     """With ESEARCH the UIDs come as ranges; without it, as a list. Both come back sorted."""
     for after_login in (AFTER_LOGIN, AFTER_LOGIN.replace(" ESEARCH", "")):

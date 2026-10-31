@@ -77,6 +77,7 @@ class Doctored:
         session: FakeImapSession,
         *,
         hide: Iterable[str] = (),
+        folders: Callable[[list[FolderInfo]], list[FolderInfo]] | None = None,
         drop_rows: Iterable[int] = (),
         search: Callable[[list[int]], list[int]] | None = None,
         rows: Callable[[HeaderRow], HeaderRow] | None = None,
@@ -86,12 +87,14 @@ class Doctored:
         Args:
             session: The fake session.
             hide: Folders that LIST leaves out.
+            folders: Rewrites what LIST returns, after ``hide``.
             drop_rows: UIDs whose header rows can't be read, as the adapter leaves them out.
             search: Rewrites what ``UID SEARCH ALL`` returns.
             rows: Rewrites each header row.
         """
         self._session = session
         self._hide = set(hide)
+        self._folders = folders
         self._drop = set(drop_rows)
         self._search = search
         self._rows = rows
@@ -124,12 +127,13 @@ class Doctored:
         self._session.__exit__(None, None, None)
 
     def list_folders(self) -> list[FolderInfo]:
-        """List the folders, without the hidden ones.
+        """List the folders, without the hidden ones, then rewrite the list.
 
         Returns:
             The folders.
         """
-        return [f for f in self._session.list_folders() if f.name not in self._hide]
+        listed = [f for f in self._session.list_folders() if f.name not in self._hide]
+        return listed if self._folders is None else self._folders(listed)
 
     def search_all_uids(self) -> list[int]:
         """Search, then rewrite the answer.
@@ -736,6 +740,28 @@ def test_a_server_whose_search_contradicts_its_status_never_completes(
     assert not result.swept
     assert account_sweep(cache) == swept_at
     assert complete_sweep(cache) is None  # Its message was marked gone.
+
+
+def test_two_folders_listed_under_one_name_never_complete(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """Two folders whose names decode alike can't be told apart, so one's mail goes unsynced.
+
+    The adapter lists both, as ``&2AA-`` and ``&-2AA-`` would be; sync can read only one.
+    """
+    server = plain_server()
+    server.add_message("Archive", note(1), internal_date=WHEN)
+
+    def twice(listed: list[FolderInfo]) -> list[FolderInfo]:
+        return [*listed, *(folder for folder in listed if folder.name == "Archive")]
+
+    result = run(server, cache, clock, doctor=lambda s: Doctored(s, folders=twice))
+
+    assert not failed(result)
+    assert not result.swept
+    assert result.incomplete is not None
+    assert "'Archive'" in result.incomplete
+    assert account_sweep(cache) is None
 
 
 def test_a_list_without_inbox_is_not_trusted(cache: sqlite3.Connection, clock: Clock) -> None:
