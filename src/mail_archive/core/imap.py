@@ -335,9 +335,12 @@ def _decode_word(chunk: bytes | str, charset: str | None) -> str:
     if charset is None:
         return chunk.decode("latin-1")
     # RFC 2231 lets an encoded word name a language after the charset: utf-8*en.
+    name = charset.partition("*")[0]
     try:
-        codec = codecs.lookup(charset.partition("*")[0]).name
-    except LookupError:
+        # Charset names are ASCII (RFC 2978). Python warns about any other name, and the
+        # registry raises ValueError for one holding a NUL.
+        codec = codecs.lookup(name).name if name.isascii() else "utf-8"
+    except LookupError, ValueError:
         codec = "utf-8"
     if codec in _UNSAFE_CODECS:
         codec = "utf-8"
