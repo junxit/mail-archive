@@ -1,0 +1,754 @@
+"""The config file: where the vault is, the mail accounts, and key overrides.
+
+The file is TOML, at ``$XDG_CONFIG_HOME/mail-archive/config.toml``, else
+``~/.config/mail-archive/config.toml``, on macOS as on Linux (D7). It never holds a secret: each
+account's password is in the OS keychain, or comes from its ``password_cmd``
+(:mod:`mail_archive.credentials`). New files get mode 0600, and loading a file that other users
+can read or change adds a warning to the result.
+
+Reading uses :mod:`tomllib`. Edits go through tomlkit, so ``account add`` and ``account remove``
+keep the user's comments and layout. Each edit is read back before it is written, and the file is
+left alone if anything besides the edited account would change.
+
+**Account ids are permanent.** An id is a lowercase slug, unique within the file: letters, digits
+and hyphens (``[a-z0-9-]+``), starting with a letter or digit, at most 64 characters. It names the
+account's directories in the vault (``Maildir/<id>/`` and ``Local/<id>/``, D2 and D7), so it must
+never change once mail from the account has been archived. #4 adds the check that enforces this:
+loading fails when the vault holds mail for an account the config doesn't list. ``imported`` is
+reserved, because on a case-insensitive disk ``Local/imported/`` is the same directory as
+``Local/Imported/``.
+
+Unknown keys are errors, so a misspelled setting is reported instead of silently ignored. A new
+setting must be added to the validation here.
+
+Typical usage example:
+
+    config = load_config()
+    for account in config.accounts:
+        print(account.id, account.host, account.port)
+"""
+
+import dataclasses
+import logging
+import os
+import re
+import shlex
+import stat
+import tomllib
+import zlib
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+import platformdirs
+import tomlkit
+import tomlkit.exceptions
+from tomlkit.container import Container
+from tomlkit.items import AoT, Comment, Item, Null, Table, Whitespace
+from tomlkit.toml_document import TOMLDocument
+
+from mail_archive.core.files import write_atomically
+
+APP_NAME = "mail-archive"
+
+type TlsMode = Literal["implicit", "starttls"]
+
+TLS_MODES: tuple[TlsMode, ...] = ("implicit", "starttls")
+"""``implicit`` speaks TLS from the first byte; ``starttls`` upgrades a plain connection."""
+
+DEFAULT_PORTS: Mapping[TlsMode, int] = {"implicit": 993, "starttls": 143}
+
+MAX_ACCOUNT_ID_LENGTH = 64
+RESERVED_ACCOUNT_IDS = frozenset({"imported"})
+
+COLORS = ("#e5739a", "#46b8a6", "#e89a4f", "#5fa8e8", "#b08ee8", "#a3be5a")
+"""Account colors, handed out in turn: pink, teal, orange, sky, lilac and olive."""
+
+_SETTINGS = ("vault", "accounts", "keys")
+_REQUIRED_FIELDS = ("id", "email", "host")
+_ACCOUNT_ID = re.compile(r"[a-z0-9][a-z0-9-]*")
+_EMAIL = re.compile(r"[^@\s]+@[^@\s]+")
+_HOST = re.compile(r"[^\s/]+")
+_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
+
+_NEW_FILE = """\
+# mail-archive settings. Passwords never go in this file: each account's password is in
+# the keychain, or comes from its password_cmd.
+
+vault = "~/MailArchive"
+"""
+
+logger = logging.getLogger(__name__)
+
+
+def config_path() -> Path:
+    """Return the config file's path (D7).
+
+    Returns:
+        ``$XDG_CONFIG_HOME/mail-archive/config.toml`` when that variable holds an absolute path,
+        else ``~/.config/mail-archive/config.toml``, on macOS too.
+    """
+    base = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    root = Path(base) if os.path.isabs(base) else Path.home() / ".config"
+    return root / APP_NAME / "config.toml"
+
+
+def data_dir() -> Path:
+    """Return the app data dir, which holds the logs and, later, the caches (D7).
+
+    Returns:
+        ``platformdirs.user_data_dir("mail-archive")``: ``~/Library/Application Support/``
+        on macOS and ``~/.local/share/`` on Linux, or ``$XDG_DATA_HOME`` on either when set.
+    """
+    return Path(platformdirs.user_data_dir(APP_NAME))
+
+
+def default_vault() -> Path:
+    """Return the vault's location when the config doesn't set one: ``~/MailArchive``."""
+    return Path.home() / "MailArchive"
+
+
+@dataclass(frozen=True, kw_only=True)
+class Account:
+    """One IMAP account from the config file.
+
+    Attributes:
+        id: The account's permanent slug, which names its vault directories.
+        name: What the app calls the account.
+        email: The account's address.
+        color: The account's color, written ``#rrggbb``.
+        host: The IMAP server.
+        port: The IMAP port.
+        tls: How the connection is encrypted; plain text isn't offered.
+        username: The IMAP login.
+        password_cmd: A command that prints the password, run without a shell. ``None`` means
+            the password is in the OS keychain.
+    """
+
+    id: str
+    name: str
+    email: str
+    color: str
+    host: str
+    port: int
+    tls: TlsMode
+    username: str
+    password_cmd: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class Config:
+    """The settings from the config file, with defaults filled in.
+
+    Attributes:
+        path: The file they came from. It may not exist yet.
+        vault: The vault directory.
+        accounts: The accounts, in file order.
+        keys: Key overrides from ``[keys]``, action name to key (D11). The TUI applies them.
+        warnings: Problems worth telling the user about that don't stop the app.
+    """
+
+    path: Path
+    vault: Path
+    accounts: tuple[Account, ...] = ()
+    keys: dict[str, str] = field(default_factory=dict)
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, kw_only=True)
+class Preset:
+    """A mail provider's server settings, used to fill in a new account.
+
+    Every preset uses implicit TLS on port 993, the defaults for an account.
+
+    Attributes:
+        name: The provider's name. It is also the default name for its accounts.
+        host: The IMAP server, or ``None`` for Custom, where the user gives it.
+        login_is_local_part: The login is the part of the address before the ``@``.
+        hint: A note to show before asking for the password.
+    """
+
+    name: str
+    host: str | None = None
+    login_is_local_part: bool = False
+    hint: str = ""
+
+    def username_for(self, email: str) -> str:
+        """Return the provider's usual login for an address.
+
+        Args:
+            email: The account's address.
+
+        Returns:
+            The address, or the part before its ``@``.
+        """
+        return email.partition("@")[0] if self.login_is_local_part else email
+
+
+PRESETS: Mapping[str, Preset] = {
+    "gmail": Preset(
+        name="Gmail",
+        host="imap.gmail.com",
+        hint="Gmail needs an app password: https://myaccount.google.com/apppasswords",
+    ),
+    "icloud": Preset(
+        name="iCloud",
+        host="imap.mail.me.com",
+        login_is_local_part=True,
+        hint="iCloud needs an app-specific password: https://account.apple.com",
+    ),
+    "fastmail": Preset(
+        name="Fastmail",
+        host="imap.fastmail.com",
+        hint="Fastmail needs an app password, made in Fastmail's settings.",
+    ),
+    "yahoo": Preset(
+        name="Yahoo",
+        host="imap.mail.yahoo.com",
+        hint="Yahoo needs an app password, made under Account security.",
+    ),
+    "forward-email": Preset(
+        name="Forward Email",
+        host="imap.forwardemail.net",
+        hint="Forward Email needs the alias's generated password: My Account > Domains > Aliases.",
+    ),
+    "custom": Preset(name="Custom"),
+}
+"""Provider presets by name. Custom has no server, so the user supplies one."""
+
+
+class ConfigError(Exception):
+    """The config file can't be read, isn't valid, or can't be changed as asked.
+
+    The message names the file, the key when there is one, and the problem, as in
+    ``/home/me/.config/mail-archive/config.toml: accounts[1].port: must be from 1 to 65535``.
+
+    Attributes:
+        path: The config file.
+        key: Where in the file the problem is, such as ``accounts[1].port``, or ``None``.
+        problem: What's wrong.
+    """
+
+    def __init__(self, path: Path, key: str | None, problem: str) -> None:
+        """Create the error.
+
+        Args:
+            path: The config file.
+            key: Where in the file the problem is, or ``None``.
+            problem: What's wrong.
+        """
+        super().__init__(f"{path}: {key}: {problem}" if key else f"{path}: {problem}")
+        self.path = path
+        self.key = key
+        self.problem = problem
+
+
+class FieldError(ValueError):
+    """An account field is unknown, missing or invalid.
+
+    Attributes:
+        field: The field's name, such as ``port``.
+        problem: What's wrong with it.
+    """
+
+    def __init__(self, field: str, problem: str) -> None:
+        """Create the error.
+
+        Args:
+            field: The field's name.
+            problem: What's wrong with it.
+        """
+        super().__init__(f"{field}: {problem}")
+        self.field = field
+        self.problem = problem
+
+
+class _Invalid(Exception):
+    """A value's problem, raised before the caller adds which key it belongs to."""
+
+
+def _kind(value: object) -> str:
+    """Name a TOML value's type, for messages."""
+    match value:
+        case bool():
+            return "true or false"
+        case int():
+            return "a whole number"
+        case float():
+            return "a decimal number"
+        case str():
+            return "a string"
+        case list():
+            return "an array"
+        case dict():
+            return "a table"
+        case _:
+            return "a date or time"
+
+
+def _string(value: object) -> str:
+    if not isinstance(value, str):
+        raise _Invalid(f"must be a string, not {_kind(value)}")
+    if not value.strip():
+        raise _Invalid("must not be empty")
+    return value
+
+
+def _matching(pattern: re.Pattern[str], description: str) -> Callable[[object], str]:
+    def check(value: object) -> str:
+        text = _string(value)
+        if not pattern.fullmatch(text):
+            raise _Invalid(f"{text!r} isn't {description}")
+        return text
+
+    return check
+
+
+def _check_id(value: object) -> str:
+    text = _string(value)
+    if not _ACCOUNT_ID.fullmatch(text) or len(text) > MAX_ACCOUNT_ID_LENGTH:
+        raise _Invalid(
+            f"{text!r} isn't a valid account id: use up to {MAX_ACCOUNT_ID_LENGTH} lowercase "
+            "letters, digits and hyphens, starting with a letter or digit"
+        )
+    if text in RESERVED_ACCOUNT_IDS:
+        raise _Invalid(f"{text!r} is reserved; choose another id")
+    return text
+
+
+def _check_port(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _Invalid(f"must be a whole number, not {_kind(value)}")
+    if not 1 <= value <= 65535:
+        raise _Invalid(f"must be from 1 to 65535, not {value}")
+    return value
+
+
+def _check_tls(value: object) -> TlsMode:
+    for mode in TLS_MODES:
+        if value == mode:
+            return mode
+    shown = repr(value) if isinstance(value, str) else _kind(value)
+    raise _Invalid(f'must be "implicit" or "starttls", not {shown}')
+
+
+def _check_password_cmd(value: object) -> str:
+    # Its value is never echoed, in case someone wrote a password into the command itself.
+    text = _string(value)
+    try:
+        words = shlex.split(text)
+    except ValueError as error:
+        raise _Invalid(f"can't be split into words ({error})") from None
+    if not words or not words[0]:
+        raise _Invalid("doesn't name a command")
+    return text
+
+
+_FIELDS: Mapping[str, Callable[[object], object]] = {
+    "id": _check_id,
+    "name": _string,
+    "email": _matching(_EMAIL, "an email address"),
+    "color": _matching(_COLOR, "a color written as #rrggbb"),
+    "host": _matching(_HOST, "a server name, such as imap.example.com"),
+    "port": _check_port,
+    "tls": _check_tls,
+    "username": _string,
+    "password_cmd": _check_password_cmd,
+}
+
+
+def check_account_field(name: str, value: object) -> object:
+    """Check one account field, as a prompt for it would.
+
+    Args:
+        name: The field's name, such as ``port``.
+        value: The value, typed as in TOML: a port is an ``int``.
+
+    Returns:
+        The value, if it is valid.
+
+    Raises:
+        FieldError: If it isn't.
+    """
+    try:
+        return _FIELDS[name](value)
+    except _Invalid as error:
+        raise FieldError(name, str(error)) from None
+
+
+def color_for(account_id: str) -> str:
+    """Return the color an account gets when the config doesn't give it one.
+
+    Args:
+        account_id: The account's id. The same id always gets the same color.
+
+    Returns:
+        One of :data:`COLORS`.
+    """
+    return COLORS[zlib.crc32(account_id.encode()) % len(COLORS)]
+
+
+def unused_color(accounts: Iterable[Account]) -> str:
+    """Return a color for a new account, preferring one that no account uses yet.
+
+    Args:
+        accounts: The existing accounts.
+
+    Returns:
+        One of :data:`COLORS`.
+    """
+    used = {account.color.lower() for account in accounts}
+    return next((color for color in COLORS if color not in used), COLORS[len(used) % len(COLORS)])
+
+
+def make_account(fields: Mapping[str, object]) -> Account:
+    """Build an account from its fields, checking each one and filling in the defaults.
+
+    Only ``id``, ``email`` and ``host`` are required. ``name`` defaults to the id, ``tls`` to
+    ``"implicit"``, ``port`` to 993 (143 with STARTTLS), ``username`` to the address and the color
+    to :func:`color_for`. Without a ``password_cmd``, the password is in the keychain.
+
+    Args:
+        fields: Field names and values, as in an ``[[accounts]]`` table.
+
+    Returns:
+        The account.
+
+    Raises:
+        FieldError: If a field is unknown, missing or invalid.
+    """
+    for name in fields:
+        if name not in _FIELDS:
+            raise FieldError(name, f"unknown key; an account can have {', '.join(_FIELDS)}")
+    for name in _REQUIRED_FIELDS:
+        if name not in fields:
+            raise FieldError(name, "missing, and required")
+    checked = {name: check_account_field(name, value) for name, value in fields.items()}
+    tls = checked.get("tls", "implicit")
+    return Account(
+        id=checked["id"],
+        name=checked.get("name", checked["id"]),
+        email=checked["email"],
+        color=checked.get("color", color_for(checked["id"])),
+        host=checked["host"],
+        port=checked.get("port", DEFAULT_PORTS[tls]),
+        tls=tls,
+        username=checked.get("username", checked["email"]),
+        password_cmd=checked.get("password_cmd"),
+    )
+
+
+def load_config(path: Path | None = None) -> Config:
+    """Read and check the config file. A missing file gives the defaults and no accounts.
+
+    Args:
+        path: The file to read; the default is :func:`config_path`.
+
+    Returns:
+        The settings. Its ``warnings`` say if other users can read or change the file.
+
+    Raises:
+        ConfigError: If the file can't be read or isn't valid. The message names the file, the
+            key and the problem.
+    """
+    path = path or config_path()
+    text = _read(path)
+    if text is None:
+        return Config(path=path, vault=default_vault())
+    config = _from_data(_parse(text, path), path)
+    warnings = _permission_warnings(path)
+    for warning in warnings:
+        logger.warning("%s", warning)
+    return dataclasses.replace(config, warnings=warnings)
+
+
+def add_account(account: Account, path: Path | None = None) -> None:
+    """Add an account after the others, creating the config file if there isn't one.
+
+    Args:
+        account: The account to add.
+        path: The config file; the default is :func:`config_path`.
+
+    Raises:
+        ConfigError: If the file isn't valid, already has an account with this id, or can't be
+            written. The file is left as it was.
+    """
+    path = path or config_path()
+    document, before, config, existed = _open_for_edit(path)
+    if any(existing.id == account.id for existing in config.accounts):
+        raise ConfigError(
+            path, "accounts", f"there's already an account with the id {account.id!r}"
+        )
+    fields = {
+        name: value for name, value in dataclasses.asdict(account).items() if value is not None
+    }
+    _append_account(document, fields)
+    _save(document, path, {**before, "accounts": [*before.get("accounts", []), fields]}, existed)
+    logger.info("added account %s (%s) to %s", account.id, account.email, path)
+
+
+def remove_account(account_id: str, path: Path | None = None) -> Account:
+    """Remove an account from the config file, leaving the vault and the keychain alone.
+
+    Args:
+        account_id: The id of the account to remove.
+        path: The config file; the default is :func:`config_path`.
+
+    Returns:
+        The account that was removed.
+
+    Raises:
+        ConfigError: If the file isn't valid, has no account with this id, or can't be written.
+            The file is left as it was.
+    """
+    path = path or config_path()
+    document, before, config, existed = _open_for_edit(path)
+    index = next((n for n, account in enumerate(config.accounts) if account.id == account_id), None)
+    if index is None:
+        raise ConfigError(path, "accounts", f"there's no account with the id {account_id!r}")
+    _remove_account_entry(document, index)
+    expected = dict(before)
+    if "accounts" in document:
+        expected["accounts"] = [*before["accounts"][:index], *before["accounts"][index + 1 :]]
+    else:
+        del expected["accounts"]
+    _save(document, path, expected, existed)
+    removed = config.accounts[index]
+    logger.info("removed account %s (%s) from %s", removed.id, removed.email, path)
+    return removed
+
+
+def _read(path: Path) -> str | None:
+    """Return the file's text, keeping its line endings, or ``None`` if it doesn't exist."""
+    try:
+        return path.read_bytes().decode()
+    except FileNotFoundError:
+        return None
+    except UnicodeDecodeError:
+        raise ConfigError(path, None, "isn't UTF-8 text") from None
+    except OSError as error:
+        raise ConfigError(path, None, f"can't be read: {error.strerror}") from None
+
+
+def _parse(text: str, path: Path) -> dict[str, object]:
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        raise ConfigError(path, None, f"isn't valid TOML: {error}") from None
+
+
+def _from_data(data: Mapping[str, object], path: Path) -> Config:
+    for key in data:
+        if key not in _SETTINGS:
+            raise ConfigError(path, key, f"unknown key; the file can have {', '.join(_SETTINGS)}")
+    return Config(
+        path=path,
+        vault=_vault(data.get("vault"), path),
+        accounts=_accounts(data.get("accounts", []), path),
+        keys=_keys(data.get("keys", {}), path),
+    )
+
+
+def _vault(value: object, path: Path) -> Path:
+    if value is None:
+        return default_vault()
+    try:
+        text = _string(value)
+    except _Invalid as error:
+        raise ConfigError(path, "vault", str(error)) from None
+    vault = Path(text).expanduser()
+    if not vault.is_absolute():
+        raise ConfigError(path, "vault", f"{text!r} must be an absolute path, or start with ~")
+    return vault
+
+
+def _accounts(value: object, path: Path) -> tuple[Account, ...]:
+    if not isinstance(value, list):
+        raise ConfigError(path, "accounts", f"must be [[accounts]] tables, not {_kind(value)}")
+    accounts: list[Account] = []
+    first_index: dict[str, int] = {}
+    for index, table in enumerate(value):
+        key = f"accounts[{index}]"
+        if not isinstance(table, dict):
+            raise ConfigError(path, key, f"must be a table, not {_kind(table)}")
+        try:
+            account = make_account(table)
+        except FieldError as error:
+            raise ConfigError(path, f"{key}.{error.field}", error.problem) from None
+        if account.id in first_index:
+            raise ConfigError(
+                path,
+                f"{key}.id",
+                f"{account.id!r} is already the id of accounts[{first_index[account.id]}]",
+            )
+        first_index[account.id] = index
+        accounts.append(account)
+    return tuple(accounts)
+
+
+def _keys(value: object, path: Path) -> dict[str, str]:
+    if not isinstance(value, dict):
+        raise ConfigError(path, "keys", f"must be a table, not {_kind(value)}")
+    for action, key in value.items():
+        if not isinstance(key, str):
+            raise ConfigError(
+                path, f"keys.{action}", f'must be a key in quotes, such as "e", not {_kind(key)}'
+            )
+    return dict(value)
+
+
+def _permission_warnings(path: Path) -> tuple[str, ...]:
+    mode = stat.S_IMODE(path.stat().st_mode)
+    can = [verb for verb, bits in (("read", 0o044), ("change", 0o022)) if mode & bits]
+    if not can:
+        return ()
+    return (
+        f"other users can {' and '.join(can)} {path} (mode {mode:o}). "
+        f"To fix it, run: chmod 600 {shlex.quote(str(path))}",
+    )
+
+
+def _open_for_edit(path: Path) -> tuple[TOMLDocument, dict[str, object], Config, bool]:
+    """Read the file for an edit: its document, data and settings, and whether it exists.
+
+    An invalid file is never edited. A missing one starts from a short template.
+    """
+    text = _read(path)
+    existed = text is not None
+    if text is None:
+        text = _NEW_FILE
+    data = _parse(text, path)
+    config = _from_data(data, path)
+    try:
+        document = tomlkit.parse(text)
+    except tomlkit.exceptions.TOMLKitError as error:
+        raise ConfigError(path, None, f"can't be edited: {error}") from None
+    return document, data, config, existed
+
+
+def _save(
+    document: TOMLDocument, path: Path, expected: Mapping[str, object], existed: bool
+) -> None:
+    """Write an edited document, but only if reading it back gives exactly the expected data."""
+    text = tomlkit.dumps(document)
+    try:
+        written = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        written = None
+    if written != expected:
+        raise ConfigError(
+            path,
+            None,
+            "couldn't be edited without changing other settings, so it was left as it was",
+        )
+    _from_data(written, path)  # An Account built by hand may not be valid.
+    if existed:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    else:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        mode = 0o600
+    try:
+        write_atomically(path, text.encode(), mode=mode)
+    except OSError as error:
+        raise ConfigError(path, None, f"can't be written: {error.strerror}") from None
+
+
+# tomlkit files the comment and blank lines that follow a table's last key under that table, but in
+# a hand-written file they often introduce whatever comes next, such as a comment about the next
+# account. So a removal keeps them where they are, and an addition goes after the comment lines
+# that hug the last account's keys but before the first blank line.
+
+
+def _pop_trailing(
+    container: Container, kinds: tuple[type[Item], ...] = (Comment, Whitespace)
+) -> list[Item]:
+    """Remove the comment and blank lines at the end of a container, and return them in order.
+
+    The ``Null`` placeholders that tomlkit leaves where a key was deleted are dropped on the way.
+    """
+    body = container.body
+    lines: list[Item] = []
+    while body and body[-1][0] is None and isinstance(body[-1][1], (*kinds, Null)):
+        item = body.pop()[1]
+        if not isinstance(item, Null):
+            lines.append(item)
+    lines.reverse()
+    return lines
+
+
+def _ends_with_blank_line(item: Item | None) -> bool:
+    """Say whether a top-level item, as rendered, ends with a blank line."""
+    if isinstance(item, Table):
+        body = item.value.body
+        return bool(body) and isinstance(body[-1][1], Whitespace)
+    return isinstance(item, Whitespace)
+
+
+def _append_account(document: TOMLDocument, fields: Mapping[str, object]) -> None:
+    """Add an account after the last one, with a blank line before it."""
+    accounts = document.get("accounts")
+    if accounts is None:
+        tables = tomlkit.aot()
+        tables.append(dict(fields))
+        document.append("accounts", tables)
+    elif isinstance(accounts, AoT):
+        table = tomlkit.table()
+        table.update(fields)
+        table.trivia.indent = "\n"
+        last = accounts[-1].value
+        lines = _pop_trailing(last)
+        blank = next(
+            (n for n, item in enumerate(lines) if isinstance(item, Whitespace)), len(lines)
+        )
+        for item in lines[:blank]:
+            last.append(None, item)
+        accounts.append(table)
+        for item in lines[blank:]:
+            table.value.append(None, item)
+    else:  # accounts = [{...}, ...]
+        accounts.append(dict(fields))
+
+
+def _remove_account_entry(document: TOMLDocument, index: int) -> None:
+    """Remove an account's header, keys and the comments between them, and nothing else."""
+    accounts = document["accounts"]
+    if not isinstance(accounts, AoT):  # accounts = [{...}, ...], whose line may have a comment
+        del accounts[index]
+        return
+    lines = _pop_trailing(accounts[index].value)
+    del accounts[index]
+    if index:
+        previous = accounts[index - 1].value
+        at_end = index == len(accounts) and document.body[-1][1] is accounts
+        if (lines and isinstance(lines[0], Whitespace)) or (not lines and at_end):
+            _pop_trailing(previous, (Whitespace,))  # The blank lines between the two tables.
+        for item in lines:
+            previous.append(None, item)
+        return
+    # It was the first account, so the lines above it belong to whatever came before the accounts,
+    # and tomlkit only lets us change a container at its end. Its trailing lines go in front of
+    # whatever followed it instead.
+    position = next(n for n, (_, item) in enumerate(document.body) if item is accounts)
+    before = document.body[position - 1][1] if position else None
+    if _ends_with_blank_line(before):
+        while lines and isinstance(lines[0], Whitespace):
+            del lines[0]
+    following: Item | None
+    if len(accounts):
+        following = accounts[0]
+    else:
+        later = (item for _, item in document.body[position + 1 :] if isinstance(item, Table | AoT))
+        following = next(later, None)
+        if isinstance(following, AoT):
+            following = following[0]
+        del document["accounts"]
+    if following is not None:
+        following.trivia.indent = (
+            "".join(item.as_string() for item in lines) + following.trivia.indent
+        )
+    elif lines:
+        for item in lines:
+            document.append(None, item)
+    else:  # Nothing follows: drop the blank lines that separated it from what came before.
+        _pop_trailing(before.value if isinstance(before, Table) else document, (Whitespace,))

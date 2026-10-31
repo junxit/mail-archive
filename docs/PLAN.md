@@ -187,7 +187,9 @@ mail-archive/
 │   ├── config.py               TOML config, accounts, key overrides
 │   ├── credentials.py          keyring and password_cmd
 │   ├── core/
-│   │   ├── models.py           Account, Folder, MessageKey, State
+│   │   ├── files.py            replacing a small file in one step (config, log salt)
+│   │   ├── logs.py             log files: daily rotation, hashed addresses
+│   │   ├── models.py           what IMAP sessions return; Account, Folder, MessageKey, State
 │   │   ├── imap.py             session protocol, IMAPClient adapter, read-only guard
 │   │   ├── sync.py             folder sync: UIDVALIDITY, CONDSTORE, expunge detection
 │   │   ├── vault.py            Maildir naming, atomic write, verify, rebuild
@@ -207,7 +209,7 @@ mail-archive/
 │       ├── theme.py            dark and light themes, state colors, glyph sets
 │       ├── widgets/            sidebar, message_list (virtual), reader, status_bar
 │       └── screens/            add_account, bulk, explorer, help, compose, chat, insights
-└── tests/  unit/  integration/  tui/  bench/
+└── tests/  core/  demo/  contract/  integration/  tui/  bench/
 ```
 
 ### 5.3 On-disk layout
@@ -223,7 +225,8 @@ mail-archive/
 <data dir>/mail-archive/              ~/Library/Application Support on macOS, the XDG data dir on Linux
 ├── cache.db                          header cache, folder sync state, FTS5 index; safe to drop
 ├── bodies/                           On Demand cache; evictable, never counted as a vault copy
-└── logs/
+├── log-salt                          salt for hashing addresses in logs; kept out of logs/
+└── logs/                             mail-archive.log, rotated daily, kept for 7 days
 
 ~/.config/mail-archive/config.toml    accounts (no secrets), settings, key overrides, theme
 ```
@@ -278,8 +281,11 @@ For each folder in an account:
    quiet mailbox costs one `STATUS` per folder.
 2. **`EXAMINE` (read-only).** If UIDVALIDITY changed, refetch the headers and rematch vault copies by
    identity. Vault files are never renamed or deleted because of a UIDVALIDITY change.
-3. **New mail.** `UID FETCH <last+1>:* (FLAGS INTERNALDATE RFC822.SIZE ENVELOPE BODYSTRUCTURE)` in
-   batches. Gmail also gets `X-GM-MSGID X-GM-THRID X-GM-LABELS`.
+3. **New mail.** `UID FETCH <new UIDs> (FLAGS INTERNALDATE RFC822.SIZE ENVELOPE BODYSTRUCTURE
+   BODY.PEEK[HEADER.FIELDS (REFERENCES LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED)])` in
+   batches. Gmail also gets `X-GM-MSGID X-GM-THRID X-GM-LABELS`. References feeds threading, and
+   the other three fields let Insights tell automated mail apart. The session takes explicit UIDs
+   rather than `<last+1>:*`, which returns the newest message even when nothing is new.
 4. **Flag changes.** `UID FETCH 1:* (FLAGS) (CHANGEDSINCE <modseq>)` when the server has CONDSTORE.
    Without it, a full `FLAGS` fetch runs on a slower schedule.
 5. **Expunges.** Diff `UID SEARCH ALL` against the known UIDs. (QRESYNC `VANISHED` can come later if
