@@ -744,6 +744,38 @@ def test_uids_are_sent_as_ranges_of_what_was_asked(
     assert _uid_set([1, 3, 5]) == "1,3,5"
 
 
+def test_a_long_uid_set_goes_in_several_commands(
+    server: ScriptedServer, session: ReadOnlyImapSession
+) -> None:
+    """RFC 7162, section 4, advises keeping a command line to about 8,192 octets.
+
+    UIDs that aren't next to each other can't be joined into ranges, so a fetch of many of them
+    goes in several commands, each within that, and their rows come back as one list.
+    """
+    uids = list(range(1_000_001, 1_020_001, 2))  # 10,000 UIDs, no two adjacent.
+
+    def flags(tag: str, command: bytes) -> bytes:
+        asked: list[int] = []
+        for part in command.split(b" ")[3].split(b","):
+            low, _, high = part.partition(b":")
+            asked += range(int(low), int(high or low) + 1)
+        found = b"".join(
+            b"* %d FETCH (UID %d FLAGS () MODSEQ (1))\r\n" % (number, uid)
+            for number, uid in enumerate(asked, start=1)
+        )
+        return found + b"%s OK done\r\n" % tag.encode()
+
+    server.replies["UID FETCH"] = flags
+    session.examine("INBOX")
+
+    rows = session.fetch_flags(uids)
+
+    sent = [line for line in bytes(server.received).split(b"\r\n") if b" UID FETCH " in line]
+    assert len(sent) > 1
+    assert all(len(line) + len(b"\r\n") <= 8_192 for line in sent)
+    assert [row.uid for row in rows] == uids
+
+
 def test_fetch_messages_returns_the_exact_bytes(
     server: ScriptedServer, session: ReadOnlyImapSession
 ) -> None:

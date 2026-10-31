@@ -21,8 +21,9 @@ into a log, a message, or an error's context.
 
 **Commands.** After login the session enables CONDSTORE where the server offers it, so that
 ``EXAMINE`` reports HIGHESTMODSEQ. It searches with ESEARCH where offered, so a folder's UIDs come
-back as ranges, not one long line. It never sends a non-synchronizing literal (LITERAL+), which the
-guard would refuse.
+back as ranges, not one long line. A fetch sends its UIDs as ranges too, and when they can't be
+joined into a set short enough for one command line, it sends several commands. It never sends a
+non-synchronizing literal (LITERAL+), which the guard would refuse.
 
 **Replies** are parsed with IMAPClient's parser, then decoded with the helpers in
 :mod:`mail_archive.core.imap` that the fake server uses too. FETCH replies are matched to their
@@ -39,13 +40,14 @@ Typical usage example:
 
 import binascii
 import contextlib
+import functools
 import imaplib
 import logging
 import operator
 import os
 import re
 import ssl
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from types import TracebackType
@@ -99,6 +101,11 @@ MAX_SEARCH_UIDS = 10_000_000
 #: The deepest MIME tree a header row may describe. Real mail nests a few levels; a message
 #: whose tree goes deeper is left out as unreadable, so it can't exhaust the stack.
 MAX_MIME_DEPTH = 100
+
+#: The longest UID set one ``UID FETCH`` carries, in octets. RFC 7162, section 4, advises
+#: clients to keep a command line to about 8,192 octets; this leaves room for the rest of the
+#: line. A longer set, as UIDs that can't be joined into ranges make, goes in several commands.
+MAX_UID_SET_LENGTH = 7_000
 
 logger = logging.getLogger(__name__)
 
@@ -1032,19 +1039,23 @@ class ReadOnlyImapSession:
         if uids == []:
             return []
         self._require_selected()
-        args = ["1:*" if uids is None else _uid_set(uids), f"({' '.join(items)})"]
-        if modifier is not None:
-            args.append(f"({modifier})")
-        data = self._call(lambda: self._command("UID", "FETCH", *args, reply="FETCH"))
         rows = []
-        for uid, reply in _fetch_replies(data, None if uids is None else set(uids)):
-            try:
-                rows.append(build(uid, reply))
-            except Exception as error:
-                # Whatever stops one message's reply being read costs only that message. The log
-                # names the problem, never the reply's contents.
-                why = f"no readable {error}" if isinstance(error, _Unreadable) else type(error)
-                logger.warning("left out UID %d, whose reply couldn't be read: %s", uid, why)
+        # One command per batch of UIDs short enough to send (MAX_UID_SET_LENGTH).
+        for batch in [None] if uids is None else _uid_batches(uids):
+            args = ["1:*" if batch is None else _uid_set(batch), f"({' '.join(items)})"]
+            if modifier is not None:
+                args.append(f"({modifier})")
+            data = self._call(
+                functools.partial(self._command, "UID", "FETCH", *args, reply="FETCH")
+            )
+            for uid, reply in _fetch_replies(data, None if batch is None else set(batch)):
+                try:
+                    rows.append(build(uid, reply))
+                except Exception as error:
+                    # Whatever stops one message's reply being read costs only that message. The
+                    # log names the problem, never the reply's contents.
+                    why = f"no readable {error}" if isinstance(error, _Unreadable) else type(error)
+                    logger.warning("left out UID %d, whose reply couldn't be read: %s", uid, why)
         return rows
 
     def _header_row(self, uid: int, reply: dict[bytes, object]) -> HeaderRow:
@@ -1160,6 +1171,32 @@ def _uid_set(uids: list[int]) -> str:
         previous = uid
     ranges.append((start, previous))
     return ",".join(str(low) if low == high else f"{low}:{high}" for low, high in ranges)
+
+
+def _uid_batches(uids: list[int]) -> Iterator[list[int]]:
+    """Split UIDs into batches whose sets, as :func:`_uid_set` writes them, fit in one command.
+
+    Args:
+        uids: The UIDs, ascending, without repeats, at least one.
+
+    Yields:
+        Consecutive runs of ``uids``, in order, each written in at most
+        :data:`MAX_UID_SET_LENGTH` octets. A range is never split.
+    """
+    start = 0  # Where the batch in hand starts.
+    length = 0  # How long its set is so far.
+    first = 0  # Where the range in hand starts.
+    for index in range(1, len(uids) + 1):
+        if index < len(uids) and uids[index] == uids[index - 1] + 1:
+            continue
+        low, high = uids[first], uids[index - 1]
+        size = len(str(low)) + (0 if low == high else 1 + len(str(high)))
+        if length and length + 1 + size > MAX_UID_SET_LENGTH:
+            yield uids[start:first]
+            start, length = first, 0
+        length += size + (1 if length else 0)
+        first = index
+    yield uids[start:]
 
 
 def _fetch_replies(data: list[object], wanted: set[int] | None) -> list[tuple[int, dict]]:
