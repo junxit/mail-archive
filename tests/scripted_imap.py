@@ -50,6 +50,10 @@ class ScriptedServer:
         sasl_responses: The lines a client sent in answer to an AUTHENTICATE challenge.
         replies: Replies to use instead of the script's, by command name. Each is called with
             the command's tag and its arguments, and returns the bytes to send.
+        sasl_replies: Answers to the lines a client sends during AUTHENTICATE, used in turn
+            instead of the script's. Each is called with the command's tag and the line, and
+            returns the bytes to send. An answer that is a continuation request (``+``) asks
+            for another line.
         closed: Whether the client closed the socket.
     """
 
@@ -82,6 +86,7 @@ class ScriptedServer:
         self.before_starttls = before_starttls
         self.after_starttls = after_starttls
         self.replies: dict[str, Reply] = {}
+        self.sasl_replies: list[Reply] = []
         self.received = bytearray()
         self.commands: list[str] = []
         self.sasl_responses: list[bytes] = []
@@ -226,8 +231,9 @@ class ScriptedServer:
     def _answer(self, line: bytes) -> None:
         """Take the line a client sends in answer to a continuation request.
 
-        A PLAIN response logs in only with one of the passwords the server takes; any other
-        mechanism's response logs in whatever it holds.
+        Unless :attr:`sasl_replies` holds the answer, a PLAIN response logs in only with one of
+        the passwords the server takes, and any other mechanism's response logs in whatever it
+        holds.
 
         Args:
             line: The line.
@@ -237,6 +243,12 @@ class ScriptedServer:
         self._answering = None
         if kind == "sasl":
             self.sasl_responses.append(line)
+            if self.sasl_replies:
+                answer = self.sasl_replies.pop(0)(tag, line)
+                if answer.startswith(b"+"):
+                    self._answering = ("sasl", tag)
+                self._output += answer
+                return
             if self._mechanism == b"PLAIN" and not _plain_accepted(line):
                 self._output += b"%s NO [AUTHENTICATIONFAILED] Authentication failed.\r\n" % _b(tag)
                 return

@@ -5,6 +5,7 @@ certificate for another host is refused, and that nothing a man in the middle se
 begins survives into the session.
 """
 
+import base64
 import imaplib
 import socket
 import ssl
@@ -26,6 +27,11 @@ from tests.tls_imap import Certificates, TlsImapServer, make_certificates
 
 HOST = "127.0.0.1"
 LOGIN = PasswordLogin("ines", PASSWORD)
+
+#: Runs a test with each way a password goes: by LOGIN, and by AUTHENTICATE PLAIN.
+both_logins = pytest.mark.parametrize(
+    "login", [LOGIN, PasswordLogin("ines", NON_ASCII_PASSWORD)], ids=["LOGIN", "PLAIN"]
+)
 
 
 @pytest.fixture(scope="session")
@@ -70,6 +76,24 @@ def trusting(certificates: Certificates) -> ssl.SSLContext:
         The context.
     """
     return verified_context(certificates.ca)
+
+
+def sent(login: PasswordLogin, script: ScriptedServer) -> list[str | bytes]:
+    """List what of a login reached a scripted server.
+
+    Args:
+        login: The login.
+        script: The server.
+
+    Returns:
+        The login commands the server read, LOGIN or AUTHENTICATE, and the forms of the
+        password it received: in UTF-8, as LOGIN sends it, and in the base64 of the PLAIN
+        message that holds it. Empty if nothing of the login reached it.
+    """
+    message = b"\0" + login.username.encode() + b"\0" + login.password.encode()
+    commands = [name for name in ("LOGIN", "AUTHENTICATE") if name in script.commands]
+    forms = [login.password.encode(), base64.b64encode(message)]
+    return [*commands, *(form for form in forms if form in script.received)]
 
 
 def test_implicit_tls_carries_everything(
@@ -118,9 +142,13 @@ def test_a_password_outside_ascii_goes_by_authenticate_plain_over_tls(
     assert "LOGIN" not in server.script.commands
 
 
+@both_logins
 @pytest.mark.parametrize("tls", ["implicit", "starttls"])
 def test_a_certificate_for_another_host_is_refused(
-    certificates: Certificates, tls_server: Callable[..., TlsImapServer], tls: str
+    certificates: Certificates,
+    tls_server: Callable[..., TlsImapServer],
+    tls: str,
+    login: PasswordLogin,
 ) -> None:
     """The CA is trusted, but the certificate names another host: no login, either way."""
     server = tls_server(certificates.wrong_host, starttls=tls == "starttls")
@@ -129,11 +157,10 @@ def test_a_certificate_for_another_host_is_refused(
             HOST,
             server.port,
             tls=tls,  # type: ignore[arg-type]
-            login=LOGIN,
+            login=login,
             ssl_context=trusting(certificates),
         )
-    assert "LOGIN" not in server.script.commands
-    assert PASSWORD.encode() not in server.script.received
+    assert sent(login, server.script) == []
 
 
 def test_what_arrives_before_tls_is_forgotten(
@@ -173,20 +200,26 @@ def wrapping_with(wrap: Callable[..., object]) -> ssl.SSLContext:
     return context
 
 
+@both_logins
 @pytest.mark.parametrize("tls", ["implicit", "starttls"])
-def test_no_login_unless_tls_is_up(monkeypatch: pytest.MonkeyPatch, tls: str) -> None:
+def test_no_login_unless_tls_is_up(
+    monkeypatch: pytest.MonkeyPatch, tls: str, login: PasswordLogin
+) -> None:
     """If the connection somehow isn't TLS when the time comes to log in, nothing is sent."""
     server = ScriptedServer()
     monkeypatch.setattr(socket, "create_connection", server.accept)
     with pytest.raises(ImapConnectionError, match="TLS"):
-        connect(HOST, tls=tls, login=LOGIN, ssl_context=wrapping_with(lambda sock, **kwargs: sock))
-    assert "LOGIN" not in server.commands
-    assert PASSWORD.encode() not in server.received
+        connect(HOST, tls=tls, login=login, ssl_context=wrapping_with(lambda sock, **kwargs: sock))
+    assert sent(login, server) == []
 
 
+@both_logins
 @pytest.mark.parametrize("tls", ["implicit", "starttls"])
 def test_no_login_unless_tls_verified_the_server(
-    certificates: Certificates, tls_server: Callable[..., TlsImapServer], tls: str
+    certificates: Certificates,
+    tls_server: Callable[..., TlsImapServer],
+    tls: str,
+    login: PasswordLogin,
 ) -> None:
     """The context that wrapped the socket is the one checked: if it made neither check, the
     login isn't sent, however the context passed in was set."""
@@ -199,12 +232,11 @@ def test_no_login_unless_tls_verified_the_server(
             HOST,
             server.port,
             tls=tls,  # type: ignore[arg-type]
-            login=LOGIN,
+            login=login,
             ssl_context=wrapping_with(unverified.wrap_socket),
         )
     assert server.tls_from is not None
-    assert "LOGIN" not in server.script.commands
-    assert PASSWORD.encode() not in server.script.received
+    assert sent(login, server.script) == []
 
 
 def test_a_client_whose_connection_has_no_guard_fails_closed(

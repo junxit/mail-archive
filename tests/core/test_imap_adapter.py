@@ -9,6 +9,7 @@ import base64
 import logging
 import socket
 import ssl
+import sys
 from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
 
@@ -36,7 +37,7 @@ from mail_archive.core.imap_adapter import (
     _internal_date,
     _labels,
     _log_in,
-    _plain,
+    _Plain,
     _uid_set,
     _Unreadable,
     connect,
@@ -115,6 +116,30 @@ def literal(data: bytes) -> bytes:
         ``{n}`` and CRLF, then the bytes.
     """
     return b"{%d}\r\n" % len(data) + data
+
+
+def leaked(text: str, username: str, password: str) -> list[str]:
+    """Find a login's password in some text, in any form it could take there.
+
+    The forms are the password as it is and as ``ascii()`` escapes it, the repr of its UTF-8
+    bytes, and the base64 of the PLAIN message that holds it, as it goes on the wire.
+
+    Args:
+        text: The text, such as a log or an error message.
+        username: The login's username.
+        password: Its password.
+
+    Returns:
+        The forms found in the text: none, if the password didn't leak.
+    """
+    message = b"\0" + username.encode() + b"\0" + password.encode()
+    forms = [
+        password,
+        ascii(password)[1:-1],
+        repr(password.encode())[2:-1],
+        base64.b64encode(message).decode(),
+    ]
+    return [form for form in forms if form in text]
 
 
 # Every IMAPClient method that writes, and every fetch that sets \Seen.
@@ -425,8 +450,7 @@ def test_a_login_outside_ascii_goes_by_authenticate_plain(
     assert server.sasl_responses == [base64.b64encode(message)]
     with ReadOnlyImapSession(client) as session:
         assert session.status("INBOX").messages == 2
-    assert password not in caplog.text
-    assert base64.b64encode(message).decode() not in caplog.text
+    assert leaked(caplog.text, username, password) == []
 
 
 def test_a_login_outside_ascii_needs_auth_plain(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -468,12 +492,14 @@ def test_a_plain_login_cant_send_is_refused_unsent(
 
 
 def test_plain_answers_one_challenge_and_cancels_any_other() -> None:
-    """PLAIN has one message, so a second challenge gets None, which imaplib sends as ``*``."""
-    login = _plain(PasswordLogin("inés", NON_ASCII_PASSWORD))
-    assert login.mechanism == "PLAIN"
-    assert login.respond(b"") == "\0inés\0".encode() + NON_ASCII_PASSWORD.encode()
-    assert login.respond(b"") is None
-    assert login.respond(b"more") is None
+    """PLAIN has one message, so a second challenge gets None, which imaplib sends as ``*``,
+    and the responder notes that it cancelled."""
+    respond = _Plain(PasswordLogin("inés", NON_ASCII_PASSWORD))
+    assert respond(b"") == "\0inés\0".encode() + NON_ASCII_PASSWORD.encode()
+    assert not respond.cancelled
+    assert respond(b"") is None
+    assert respond(b"more") is None
+    assert respond.cancelled
 
 
 def test_a_challenge_that_isnt_base64_ends_the_login(server: ScriptedServer) -> None:
@@ -497,6 +523,75 @@ def test_a_connection_lost_asking_for_auth_plain_is_a_connection_error(
     with pytest.raises(ImapConnectionError, match="failed while logging in"):
         _log_in(client, PasswordLogin("ines", NON_ASCII_PASSWORD), "x:143")
     assert server.commands == ["CAPABILITY"]
+
+
+@pytest.mark.parametrize(
+    ("password", "command"),
+    [(PASSWORD, "LOGIN"), (NON_ASCII_PASSWORD, "AUTHENTICATE")],
+    ids=["LOGIN", "PLAIN"],
+)
+def test_a_connection_lost_during_the_login_is_a_connection_error(
+    server: ScriptedServer, password: str, command: str
+) -> None:
+    """IMAPClient reports a dropped connection as a refused login, but it is an
+    ImapConnectionError that gives imaplib's reason and chains nothing. With PLAIN, the server
+    hangs up right after the response."""
+    server.replies["LOGIN"] = lambda tag, sent: b""
+    server.sasl_replies = [lambda tag, line: b""]
+    with pytest.raises(ImapConnectionError, match="failed while logging in: .*EOF") as caught:
+        _log_in(plain_client(login=False), PasswordLogin("ines", password), "x:143")
+    assert server.commands == [command]
+    assert len(server.sasl_responses) == (1 if command == "AUTHENTICATE" else 0)
+    assert leaked(str(caught.value), "ines", password) == []
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    ("password", "command"),
+    [(PASSWORD, "LOGIN"), (NON_ASCII_PASSWORD, "AUTHENTICATE")],
+    ids=["LOGIN", "PLAIN"],
+)
+def test_a_reply_the_login_cant_read_is_a_connection_error(
+    server: ScriptedServer, password: str, command: str
+) -> None:
+    """A literal whose size has more digits than Python reads makes imaplib raise ValueError.
+    The credentials were checked before anything was sent, so the error blames the reply, not
+    the password, and doesn't name LOGIN."""
+    # One digit more than int() takes: 4,301 by default.
+    too_long = b"9" * (sys.get_int_max_str_digits() + 1)
+    server.replies[command] = lambda tag, sent: b"* OK {%s}\r\n" % too_long
+    with pytest.raises(ImapConnectionError, match="couldn't read a reply from x:143") as caught:
+        _log_in(plain_client(login=False), PasswordLogin("ines", password), "x:143")
+    assert server.commands == [command]
+    assert server.sasl_responses == []
+    assert "LOGIN" not in str(caught.value)
+    assert "password" not in str(caught.value)
+    assert leaked(str(caught.value), "ines", password) == []
+    assert caught.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    "answer", [b"BAD AUTHENTICATE cancelled", b"OK Logged in"], ids=["BAD", "OK"]
+)
+def test_a_second_plain_challenge_cancels_the_login(server: ScriptedServer, answer: bytes) -> None:
+    """PLAIN has one message, so the client answers a second challenge with ``*``. Whatever the
+    server answers to that, the login fails, and the error says the server asked for more: not
+    that it refused, and not in a bytes repr."""
+    server.sasl_replies = [
+        lambda tag, line: b"+ \r\n",
+        lambda tag, line: b"%s %s\r\n" % (tag.encode(), answer),
+    ]
+    with pytest.raises(
+        ImapConnectionError, match="x:143 asked for more than PLAIN's one message"
+    ) as caught:
+        _log_in(plain_client(login=False), PasswordLogin("ines", NON_ASCII_PASSWORD), "x:143")
+    message = b"\0ines\0" + NON_ASCII_PASSWORD.encode()
+    assert server.sasl_responses == [base64.b64encode(message), b"*"]
+    assert "refused" not in str(caught.value)
+    assert "b'" not in str(caught.value)
+    assert leaked(str(caught.value), "ines", NON_ASCII_PASSWORD) == []
+    assert caught.value.__context__ is None
 
 
 def test_logins_keep_secrets_out_of_their_repr() -> None:
