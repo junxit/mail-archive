@@ -260,6 +260,32 @@ def test_a_crlf_inside_a_quoted_string_starts_a_checked_line() -> None:
         guard.outgoing(b'A1 LOGIN user "x\r\nA2 DELETE INBOX\r\n"\r\n')
 
 
+@pytest.mark.parametrize(
+    "separator",
+    [b"\x0b", b"\x0c", b"\x1c", b"\x1d", b"\x1e", b"\x7f", b"\x85", b"\xc2\x85", b"\xe2\x80\xa8"],
+    ids=["VT", "FF", "FS", "GS", "RS", "DEL", "NEL byte", "NEL in UTF-8", "U+2028 in UTF-8"],
+)
+def test_other_line_breaks_are_refused_outside_literals(separator: bytes) -> None:
+    """Some parsers end a line at these too, so none may appear in a command line."""
+    with pytest.raises(ReadOnlyViolation):
+        WireGuard().outgoing(b"A1 SEARCH ALL" + separator + b"A2 DELETE Trash\r\n")
+
+
+def test_a_tab_may_appear_in_a_line() -> None:
+    """A tab is no line break, and IMAP allows it in a quoted string."""
+    line = b'A1 STATUS "Tabbed\tfolder" (MESSAGES)\r\n'
+    assert WireGuard().outgoing(line) == line
+
+
+def test_literal_data_may_hold_any_byte() -> None:
+    """Literal data isn't a command line, so control characters and 8-bit bytes pass in it."""
+    guard = WireGuard()
+    guard.outgoing(b"A1 UID SEARCH CHARSET UTF-8 TEXT {6}\r\n")
+    guard.continued()
+    assert guard.outgoing(b"\x0b\x85\xc3\xa9\x00\r") == b"\x0b\x85\xc3\xa9\x00\r"
+    assert guard.outgoing(b"\r\n") == b"\r\n"
+
+
 def test_literal_data_waits_for_the_servers_request() -> None:
     """Until the server asks for a literal, the next bytes are read as a command."""
     guard = WireGuard()
@@ -343,14 +369,57 @@ def test_a_non_synchronizing_literal_after_a_literal_is_refused() -> None:
 
 
 def test_sasl_responses_pass_after_authenticate() -> None:
-    """Base64 lines, an empty line and the ``*`` that cancels all pass after AUTHENTICATE."""
+    """After AUTHENTICATE, each challenge lets one response through: base64, empty, or ``*``."""
     guard = WireGuard()
     guard.outgoing(b"A1 AUTHENTICATE PLAIN\r\n")
     for response in (b"AGluZXMAY29ycmVjdCBob3JzZQ==\r\n", b"\r\n", b"*\r\n"):
+        guard.continued()
         assert guard.outgoing(response) == response
     assert guard.outgoing(b"A2 CAPABILITY\r\n") == b"A2 CAPABILITY\r\n"
     with pytest.raises(ReadOnlyViolation):
         guard.outgoing(b"A3 EXPUNGE\r\n")
+
+
+def test_a_sasl_response_waits_for_the_servers_challenge() -> None:
+    """Before the server asks, a line after AUTHENTICATE is read as a command."""
+    guard = WireGuard()
+    guard.outgoing(b"A1 AUTHENTICATE PLAIN\r\n")
+    with pytest.raises(ReadOnlyViolation):
+        guard.outgoing(b"AGluZXM=\r\n")
+
+
+def test_one_challenge_lets_one_response_through() -> None:
+    """A second line after one challenge is read as a command."""
+    guard = WireGuard()
+    guard.outgoing(b"A1 AUTHENTICATE PLAIN\r\n")
+    guard.continued()
+    guard.outgoing(b"AGluZXM=\r\n")
+    with pytest.raises(ReadOnlyViolation):
+        guard.outgoing(b"QUJD\r\n")
+
+
+@pytest.mark.parametrize(
+    "line",
+    [b"A2\tUID\tEXPUNGE\t1:*", b"A2\x0bEXPUNGE", b"AGluZXM= x", b"AG-lu"],
+    ids=["tabs", "a vertical tab", "a space", "not base64"],
+)
+def test_a_sasl_response_must_be_base64(line: bytes) -> None:
+    """Even after a challenge, a line that isn't base64 or ``*`` is read as a command."""
+    guard = WireGuard()
+    guard.outgoing(b"A1 AUTHENTICATE PLAIN\r\n")
+    guard.continued()
+    with pytest.raises(ReadOnlyViolation):
+        guard.outgoing(line + b"\r\n")
+
+
+def test_a_challenge_after_another_command_lets_nothing_through() -> None:
+    """Once the client has moved on from AUTHENTICATE, a continuation request is ignored."""
+    guard = WireGuard()
+    guard.outgoing(b"A1 AUTHENTICATE PLAIN\r\n")
+    guard.outgoing(b"A2 NOOP\r\n")
+    guard.continued()
+    with pytest.raises(ReadOnlyViolation):
+        guard.outgoing(b"AGluZXM=\r\n")
 
 
 def test_a_command_after_authenticate_is_still_checked() -> None:

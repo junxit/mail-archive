@@ -30,13 +30,14 @@ decides on the whole line. Only three kinds of data pass without being checked a
   for them with a continuation request. A server asks only after reading the line up to the
   literal, so it reads the bytes as data too. If it refuses the literal instead, whatever the
   client sends next is checked as a command, as the server reads it;
-- SASL responses after ``AUTHENTICATE``: lines without a space, which no server can read as a
-  command, because a command needs a space after its tag;
+- SASL responses during ``AUTHENTICATE``: one line per continuation request from the server,
+  and only base64 or the ``*`` that cancels, which no server can read as a command;
 - the ``DONE`` line that ends an ``IDLE``.
 
-Every other line is checked as a command. A line holding a bare CR or LF, or a NUL, is refused,
-because a lenient server could read it as two commands. So is a ``FETCH`` that continues in a
-literal, since the guard can't see all of its items. So is a non-synchronizing literal
+Every other line is checked as a command. A line may hold only printable ASCII and tabs: a bare
+CR or LF, a NUL, any other control character, or an 8-bit byte is refused, because some parser
+could read it as a line break and so as a second command. So is a ``FETCH`` that continues in
+a literal, since the guard can't see all of its items. So is a non-synchronizing literal
 (``{n+}``, LITERAL+): the client sends its bytes without waiting, and a server that rejects the
 line before reaching the literal would read them as commands.
 
@@ -173,6 +174,11 @@ _MOD_SEQUENCE = re.compile(r"[0-9]+")
 # A literal starts after a space or "(", and ends the line: {n}, or {n+} without waiting
 # (LITERAL+ and LITERAL-, RFC 7888), with a "~" before it for literal8 (RFC 3516).
 _LITERAL = re.compile(rb"[ (]~?\{([0-9]+)(\+?)\}\Z")
+# Outside literals a line holds only printable ASCII and tabs. VT, FF, FS, GS, RS, NEL and
+# U+2028 end a line for some parsers, and 8-bit bytes can spell the last two.
+_PRINTABLE = re.compile(rb"[\t\x20-\x7e]*")
+# A SASL response: base64, possibly empty, or "*" to cancel (RFC 9051, section 6.2.2).
+_SASL_RESPONSE = re.compile(rb"[A-Za-z0-9+/]*={0,2}|\*")
 
 
 def check_command(line: bytes) -> str:
@@ -422,7 +428,7 @@ class _Next(Enum):
 
     COMMAND = auto()  # a new command
     REST = auto()  # the rest of a command line, after literal data
-    SASL = auto()  # a SASL response, or a new command
+    SASL = auto()  # a SASL response the server asked for, or a new command
     DONE = auto()  # the DONE that ends an IDLE, or a new command
 
 
@@ -441,6 +447,7 @@ class WireGuard:
         self._asked: int | None = None  # a {n} literal the server hasn't asked for yet
         self._next = _Next.COMMAND
         self._command = ""  # the command whose line goes on after literal data
+        self._sasl = False  # whether an AUTHENTICATE is the last command sent
         self._refused = False
 
     def outgoing(self, data: bytes) -> bytes:
@@ -471,12 +478,15 @@ class WireGuard:
         """Note a continuation request (``+``) from the server.
 
         If the client is waiting to send a ``{n}`` literal, the server now reads the next ``n``
-        bytes as data, so the guard lets them through unread. Any other continuation request
-        changes nothing.
+        bytes as data, so the guard lets them through unread. During ``AUTHENTICATE``, the
+        server now reads the next line as a SASL response, so one base64 line may follow. Any
+        other continuation request changes nothing.
         """
         if self._asked is not None:
             self._literal, self._asked = self._asked, None
             self._next = _Next.REST
+        elif self._sasl and self._next is _Next.COMMAND:
+            self._next = _Next.SASL
 
     def _take(self, data: bytes) -> bytes:
         """Work through some bytes the client sends.
@@ -530,20 +540,24 @@ class WireGuard:
         if not line.endswith(b"\r"):
             raise ReadOnlyViolation("refused a line that ends in a bare LF")
         line = line[:-1]
-        if b"\r" in line or b"\0" in line:
-            raise ReadOnlyViolation("refused a line holding a bare CR or a NUL")
+        if not _PRINTABLE.fullmatch(line):
+            raise ReadOnlyViolation(
+                "refused a line holding a bare CR, a NUL, another control character or an "
+                "8-bit byte"
+            )
         expected, self._next = self._next, _Next.COMMAND
         if expected is _Next.REST:
             self._line_end(line, self._command)
             return
         if expected is _Next.DONE and line.upper() == b"DONE":
             return
-        if expected is _Next.SASL and b" " not in line:
-            # A SASL response is base64, or "*" to cancel: never a space, which every command
-            # has after its tag.
-            self._next = _Next.SASL
+        if expected is _Next.SASL and _SASL_RESPONSE.fullmatch(line):
+            # The server asked for it, and base64 has no space, which a command needs after
+            # its tag. Another response needs another continuation request.
             return
-        self._line_end(line, check_command(line))
+        command = check_command(line)
+        self._sasl = False
+        self._line_end(line, command)
 
     def _line_end(self, line: bytes, command: str) -> None:
         """Work out what follows a line of a command: literal data, or the next line.
@@ -560,7 +574,8 @@ class WireGuard:
             if command == "IDLE":
                 self._next = _Next.DONE
             elif command == "AUTHENTICATE":
-                self._next = _Next.SASL
+                # Each response waits for the server's challenge; see continued().
+                self._sasl = True
             return
         if literal[2]:
             raise ReadOnlyViolation(
