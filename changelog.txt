@@ -1,4 +1,6 @@
 [Unreleased]
+- Added: mail_archive.demo.generator, a deterministic synthetic mail generator for the tests, the benchmarks and the demo mailbox (#27). It yields raw RFC 5322 messages with folders, flags, INTERNALDATEs and Gmail labels and ids, for a Gmail-style account and a plain IMAP one with nested folders, over about three years: plain and HTML parts, attachments, threads across folders, and 21 edge cases tagged on each message, four of them deliberately malformed
+- Added: a CI bench job that runs `uv run pytest -m bench`, and a benchmark that 100,000 messages generate in under a minute for each account shape (#27)
 - Added: docs/ORCHESTRATION.md, the protocol for one session to run the tickets through ticket agents in parallel worktrees, with the owner's approval before each batch starts and before each merge
 - Changed: decision D13 and CONTRIBUTING.md: an orchestrating session may squash-merge a pull request once the owner approves it
 - Added: .gitattributes keeps both sides of changelog.txt conflicts when parallel branches rebase

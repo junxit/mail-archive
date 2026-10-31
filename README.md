@@ -98,16 +98,24 @@ uv run python -m mail_archive
 ## How to Test
 
 ```bash
-# Tests
+# Tests: the fast suite
 uv run pytest
+
+# Benchmarks, which the fast suite leaves out
+uv run pytest -m bench
 
 # Lint and formatting, as CI runs them
 uv run ruff check .
 uv run ruff format --check .
 ```
 
-The suite needs no network, no credentials and no Docker. CI runs the same three commands on
-every push to `main` and on every pull request.
+The suite needs no network, no credentials and no Docker. Tests and benchmarks generate the mail
+they need with `mail_archive.demo.generator`, which builds realistic, deterministic mailboxes in
+two shapes, Gmail-style and plain IMAP, with the edge cases listed in its docstring.
+
+CI runs the lint, format and test commands on every push to `main` and on every pull request.
+Its `bench` job runs the benchmarks alongside them. Benchmark timings on a shared machine mean
+little, so judge them by CI's run.
 
 ---
 
@@ -116,15 +124,16 @@ every push to `main` and on every pull request.
 ```text
 mail-archive/
 ├── src/mail_archive/
-│   ├── __init__.py      version
-│   ├── __main__.py      python -m mail_archive
-│   ├── cli.py           command-line entry point
-│   └── tui/app.py       the Textual app
-├── tests/               pytest suite
-├── docs/                design and decisions
-├── .github/             CI workflow and Dependabot configuration
-├── pyproject.toml       metadata and exact dependency pins
-└── uv.lock              the locked dependency set
+│   ├── __init__.py        version
+│   ├── __main__.py        python -m mail_archive
+│   ├── cli.py             command-line entry point
+│   ├── demo/generator.py  synthetic mail for the tests, benchmarks and demo mailbox
+│   └── tui/app.py         the Textual app
+├── tests/                 pytest suite; tests/bench/ holds the benchmarks
+├── docs/                  design and decisions
+├── .github/               CI workflow and Dependabot configuration
+├── pyproject.toml         metadata and exact dependency pins
+└── uv.lock                the locked dependency set
 ```
 
 ---
