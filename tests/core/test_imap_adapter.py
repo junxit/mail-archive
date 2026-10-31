@@ -161,7 +161,10 @@ def test_imapclient_reads_get_through(server: ScriptedServer) -> None:
     """IMAPClient's read-only commands reach the server, IDLE and its DONE included."""
     server.replies["NAMESPACE"] = reply(b'* NAMESPACE (("" "/")) NIL NIL\r\n')
     client = plain_client()
+    # IMAPClient may take the capabilities from LOGIN's reply, depending on imaplib's version,
+    # so ask imaplib for them as well, which always sends CAPABILITY.
     client.capabilities()
+    client._imap.capability()
     client.namespace()
     client.id_({"name": "mail-archive"})
     client.list_folders()
@@ -173,9 +176,9 @@ def test_imapclient_reads_get_through(server: ScriptedServer) -> None:
     client.idle()
     client.idle_done()
     client.logout()
-    assert server.commands == [
+    assert "CAPABILITY" in server.commands
+    assert [name for name in server.commands if name != "CAPABILITY"] == [
         "LOGIN",
-        "CAPABILITY",
         "NAMESPACE",
         "ID",
         "LIST",
@@ -337,13 +340,15 @@ def test_a_session_needs_a_guarded_client(server: ScriptedServer) -> None:
 def test_the_session_reads_capabilities_and_enables_condstore(
     server: ScriptedServer, session: ReadOnlyImapSession
 ) -> None:
-    """After login it asks for the capabilities once, and enables CONDSTORE."""
+    """After login it reads the capabilities, and enables CONDSTORE; later it asks nothing."""
     assert isinstance(session, ImapSession)
-    assert server.commands == ["LOGIN", "CAPABILITY", "ENABLE"]
+    # The capabilities come from LOGIN's reply or from a CAPABILITY command, depending on
+    # imaplib's version.
+    assert server.commands in (["LOGIN", "ENABLE"], ["LOGIN", "CAPABILITY", "ENABLE"])
     assert b"ENABLE CONDSTORE" in server.received
+    before = list(server.commands)
     assert {"CONDSTORE", "ESEARCH", "LITERAL+"} <= session.capabilities()
-    session.capabilities()
-    assert server.commands == ["LOGIN", "CAPABILITY", "ENABLE"]
+    assert server.commands == before
 
 
 def test_the_session_reads_folders_status_and_examine(session: ReadOnlyImapSession) -> None:
