@@ -601,6 +601,51 @@ def test_a_refused_command_leaves_the_session_usable(
     assert session.list_folders()
 
 
+def examined(modseq: bytes) -> Callable[[str, bytes], bytes]:
+    """Make a scripted EXAMINE reply.
+
+    Args:
+        modseq: The line about mod-sequences, or nothing.
+
+    Returns:
+        The reply.
+    """
+    return lambda tag, command: (
+        b"* 1 EXISTS\r\n* OK [UIDVALIDITY 7] UIDs valid\r\n* OK [UIDNEXT 2] Next\r\n"
+        + modseq
+        + b"%s OK [READ-ONLY] Examine completed\r\n" % tag.encode()
+    )
+
+
+def test_examine_asks_again_when_condstore_reports_nothing(
+    server: ScriptedServer, session: ReadOnlyImapSession
+) -> None:
+    """A first reply without HIGHESTMODSEQ or NOMODSEQ, as Dovecot sends, opens it again."""
+    replies = iter([examined(b""), examined(b"* OK [HIGHESTMODSEQ 3] Highest\r\n")])
+    server.replies["EXAMINE"] = lambda tag, command: next(replies)(tag, command)
+    assert session.examine("INBOX").highest_modseq == 3
+    assert server.commands.count("EXAMINE") == 2
+
+
+def test_examine_takes_nomodseq_at_its_word(
+    server: ScriptedServer, session: ReadOnlyImapSession
+) -> None:
+    """NOMODSEQ means the folder keeps no mod-sequences: one EXAMINE, and None."""
+    server.replies["EXAMINE"] = examined(b"* OK [NOMODSEQ] No permanent modsequences\r\n")
+    assert session.examine("INBOX").highest_modseq is None
+    assert server.commands.count("EXAMINE") == 1
+
+
+def test_examine_asks_once_without_condstore(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without CONDSTORE no mod-sequence is expected, so EXAMINE goes once."""
+    server = ScriptedServer(after_login=AFTER_LOGIN.replace(" CONDSTORE", ""))
+    monkeypatch.setattr(socket, "create_connection", server.accept)
+    server.replies["EXAMINE"] = examined(b"")
+    with ReadOnlyImapSession(plain_client()) as session:
+        assert session.examine("INBOX").highest_modseq is None
+    assert server.commands.count("EXAMINE") == 1
+
+
 def test_a_failed_examine_leaves_no_folder_open(
     server: ScriptedServer, session: ReadOnlyImapSession
 ) -> None:

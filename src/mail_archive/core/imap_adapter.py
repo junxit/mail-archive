@@ -493,6 +493,9 @@ class ReadOnlyImapSession:
     def examine(self, folder: str) -> SelectInfo:
         """Open a folder read-only with ``EXAMINE``.
 
+        Under CONDSTORE a server must report the folder's HIGHESTMODSEQ, or NOMODSEQ. If it
+        reports neither, the folder is opened once more, and that answer stands.
+
         Args:
             folder: The folder's name.
 
@@ -503,6 +506,10 @@ class ReadOnlyImapSession:
         wire = self._wire_name(folder)
         self._selected = None
         reply = self._call(lambda: self._client.select_folder(wire, readonly=True))
+        if self._condstore and not {b"HIGHESTMODSEQ", b"NOMODSEQ"} & reply.keys():
+            # Dovecot starts keeping a folder's mod-sequences the first time it is opened with
+            # CONDSTORE, but that first reply leaves them out. The next one reports them.
+            reply = self._call(lambda: self._client.select_folder(wire, readonly=True))
         info = SelectInfo(
             exists=_count(reply, b"EXISTS"),
             uidvalidity=_count(reply, b"UIDVALIDITY"),
