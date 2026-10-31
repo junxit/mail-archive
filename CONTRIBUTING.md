@@ -127,6 +127,9 @@ A release renames `[Unreleased]` to `[YYYY-MM-DD] - Version X.Y.Z`.
 - `uv run pytest` must pass with no network, no credentials and no Docker.
 - Tests that need a real IMAP server use the `integration` marker; CI runs them against Dovecot.
 - Never commit real mail or real credentials. Tests generate the mail they need.
+- Never write a bidirectional control character (U+202A–U+202E, U+2066–U+2069) into a file,
+  test data included. A test that needs one builds it from an escape or its code point, such as
+  `chr(0x202E)`. `ruff check` and `pytest` fail on a literal one.
 - TUI changes need Textual Pilot tests, and snapshot tests once those exist.
 - Run tests with warnings as errors before pushing: `uv run pytest -W error`.
 

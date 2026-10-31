@@ -259,6 +259,12 @@ they need with `mail_archive.demo.generator`, which builds realistic, determinis
 two shapes, Gmail-style and plain IMAP, with the edge cases listed in its docstring. The TLS
 tests run a scripted IMAP server on 127.0.0.1 with certificates that `openssl` makes for the run.
 
+Lint and the suite also fail on a bidirectional control character (U+202A–U+202E, U+2066–U+2069),
+which can make code and text display differently from what they do (CVE-2021-42574, "Trojan
+Source"). ruff's PLE2502 checks Python files, and `tests/test_no_bidi_controls.py` reads every
+tracked text file in `src/`, `tests/`, `docs/` and `.github/`, plus the top-level `.md`, `.txt`,
+`.toml`, `.yml` and `.yaml` files, and names the file and line of each one it finds.
+
 CI runs the lint, format and test commands on every push to `main` and on every pull request.
 Its `bench` job runs the benchmarks alongside them, and its `integration` job runs the
 integration tests (below). Benchmark timings on a shared machine mean little, so judge them by
