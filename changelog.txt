@@ -1,4 +1,6 @@
 [Unreleased]
+- Changed: docs/ORCHESTRATION.md: the owner reviews pull requests on GitHub, where each is assigned to them, and merges them there or leaves inline comments that the orchestrator relays to the ticket agent; the orchestrator watches waiting pull requests and cleans up after the owner's merges
+- Changed: the repository allows only squash merges, and deletes a pull request's branch once it merges
 - Added: docs/ORCHESTRATION.md, the protocol for one session to run the tickets through ticket agents in parallel worktrees, with the owner's approval before each batch starts and before each merge
 - Changed: decision D13 and CONTRIBUTING.md: an orchestrating session may squash-merge a pull request once the owner approves it
 - Added: .gitattributes keeps both sides of changelog.txt conflicts when parallel branches rebase
