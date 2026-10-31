@@ -20,7 +20,7 @@ import pytest
 from mail_archive.core.db import CACHE, connect
 from mail_archive.core.identity import message_identity
 from mail_archive.core.imap import ImapCommandError, ImapSession
-from mail_archive.core.models import FolderInfo, HeaderRow
+from mail_archive.core.models import FlagRow, FolderInfo, FolderStatus, HeaderRow, SelectInfo
 from mail_archive.core.sync import (
     FULL_FLAGS_INTERVAL,
     MAX_SWEEP_ROUNDS,
@@ -78,9 +78,11 @@ class Doctored:
         *,
         hide: Iterable[str] = (),
         folders: Callable[[list[FolderInfo]], list[FolderInfo]] | None = None,
+        uidvalidity: dict[str, int] | None = None,
         drop_rows: Iterable[int] = (),
         search: Callable[[list[int]], list[int]] | None = None,
         rows: Callable[[HeaderRow], HeaderRow] | None = None,
+        changed_since: Callable[[list[FlagRow]], list[FlagRow]] | None = None,
     ) -> None:
         """Wrap a session.
 
@@ -88,16 +90,21 @@ class Doctored:
             session: The fake session.
             hide: Folders that LIST leaves out.
             folders: Rewrites what LIST returns, after ``hide``.
+            uidvalidity: A UIDVALIDITY for STATUS and EXAMINE to report, by folder, instead of
+                the folder's own.
             drop_rows: UIDs whose header rows can't be read, as the adapter leaves them out.
             search: Rewrites what ``UID SEARCH ALL`` returns.
             rows: Rewrites each header row.
+            changed_since: Rewrites what a ``CHANGEDSINCE`` fetch returns.
         """
         self._session = session
         self._hide = set(hide)
         self._folders = folders
+        self._uidvalidity = dict(uidvalidity or {})
         self._drop = set(drop_rows)
         self._search = search
         self._rows = rows
+        self._changed_since = changed_since
 
     def __getattr__(self, name: str) -> object:
         """Pass any other call to the fake session.
@@ -135,6 +142,34 @@ class Doctored:
         listed = [f for f in self._session.list_folders() if f.name not in self._hide]
         return listed if self._folders is None else self._folders(listed)
 
+    def status(self, folder: str) -> FolderStatus:
+        """Read a folder's STATUS, with the UIDVALIDITY it is to report.
+
+        Args:
+            folder: The folder.
+
+        Returns:
+            The counters.
+        """
+        status = self._session.status(folder)
+        if folder not in self._uidvalidity:
+            return status
+        return dataclasses.replace(status, uidvalidity=self._uidvalidity[folder])
+
+    def examine(self, folder: str) -> SelectInfo:
+        """Open a folder, reporting the UIDVALIDITY it is to report.
+
+        Args:
+            folder: The folder.
+
+        Returns:
+            What the server says about it.
+        """
+        select = self._session.examine(folder)
+        if folder not in self._uidvalidity:
+            return select
+        return dataclasses.replace(select, uidvalidity=self._uidvalidity[folder])
+
     def search_all_uids(self) -> list[int]:
         """Search, then rewrite the answer.
 
@@ -155,6 +190,18 @@ class Doctored:
         """
         rows = [row for row in self._session.fetch_headers(uids) if row.uid not in self._drop]
         return rows if self._rows is None else [self._rows(row) for row in rows]
+
+    def fetch_changed_since(self, modseq: int) -> list[FlagRow]:
+        """Fetch the flags that changed, then rewrite the answer.
+
+        Args:
+            modseq: The mod-sequence.
+
+        Returns:
+            The flag rows.
+        """
+        rows = self._session.fetch_changed_since(modseq)
+        return rows if self._changed_since is None else self._changed_since(rows)
 
 
 @pytest.fixture
@@ -1141,6 +1188,66 @@ def test_a_reset_left_half_done_is_finished_without_duplicates(
     rows = messages(cache, "Archive")
     assert [(row["uidvalidity"], row["uid"]) for row in rows] == [(new, n) for n in range(1, 6)]
     assert len(query(cache, "SELECT * FROM server_messages")) == 5
+
+
+def test_a_uidvalidity_that_changes_back_before_the_refetch_is_fetched_again(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """STATUS and EXAMINE report another UIDVALIDITY once, as a cluster or a restore can.
+
+    That supersedes every row. If the fetch under the new value then fails, the next STATUS
+    matches what the folder held before; the folder must still be fetched again, not taken as
+    unchanged with nothing present.
+    """
+    server = plain_server()
+    for number in range(3):
+        server.add_message("Archive", note(number), internal_date=WHEN)
+    assert run(server, cache, clock).swept
+    other = folder_row(cache, "Archive")["uidvalidity"] + 1
+    server.fail("fetch_headers", folder="Archive", error=ImapCommandError)
+
+    glitch = run(server, cache, clock, doctor=lambda s: Doctored(s, uidvalidity={"Archive": other}))
+
+    assert failed(glitch) == {"Archive"}
+    assert uids(cache, "Archive") == []
+
+    assert run(server, cache, clock).swept
+    assert uids(cache, "Archive") == [1, 2, 3]
+    assert folder_row(cache, "Archive")["messages"] == 3
+
+
+def test_flags_after_a_reset_left_half_done_are_fetched_in_full(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A reset left half done forgets the folder's HIGHESTMODSEQ, so all its flags are fetched.
+
+    Mod-sequences can restart under a new UIDVALIDITY, so CHANGEDSINCE the old value could miss
+    changes to the messages fetched before the failure, and with CONDSTORE no hourly fetch would
+    catch them later. Here the server's CHANGEDSINCE finds nothing, as such a server's would.
+    """
+    server = plain_server()
+    for number in range(5):
+        server.add_message("Archive", note(number), internal_date=WHEN)
+    assert run(server, cache, clock).swept
+    server.reset_uidvalidity("Archive")
+    server.fail("fetch_headers", folder="Archive", nth=2, error=ImapCommandError)
+    assert not run(server, cache, clock, batch_size=2).swept
+    assert uids(cache, "Archive") == [1, 2]
+    server.set_flags("Archive", 1, {"\\Seen"})
+    server.calls.clear()
+
+    result = run(
+        server,
+        cache,
+        clock,
+        batch_size=2,
+        doctor=lambda s: Doctored(s, changed_since=lambda rows: []),
+    )
+
+    assert result.swept
+    assert json.loads(messages(cache, "Archive")[0]["flags"]) == ["\\Seen"]
+    assert server.calls.count("fetch_changed_since") == 0
+    assert [call.uids for call in server.calls.matching("fetch_flags")] == [(1, 2)]
 
 
 def test_a_folder_gone_from_the_list_takes_its_messages_with_it(

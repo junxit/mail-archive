@@ -8,7 +8,9 @@ folder it sweeps:
    holds, the folder is unchanged and the sync of it stops there, so a quiet mailbox costs one
    ``STATUS`` per folder.
 2. ``EXAMINE``, read-only. Rows under any other UIDVALIDITY are marked superseded: their UIDs
-   are void, and the folder's messages are fetched again. Vault files are never touched.
+   are void, and the folder's messages are fetched again. Its UIDNEXT, MESSAGES and
+   HIGHESTMODSEQ are forgotten with them, so a fetch that fails is redone in full, flags
+   included. Vault files are never touched.
 3. When mail arrived or left, ``UID SEARCH ALL``. UIDs the cache lacks are fetched as header
    rows, by explicit UID, in batches (:data:`DEFAULT_BATCH_SIZE`); each batch is written in one
    transaction. UIDs the cache has but the server doesn't were expunged, and are marked so.
@@ -829,6 +831,16 @@ class _AccountSync:
             ).rowcount
             if superseded:
                 self._mark_dirty()
+                # The folder's state described the rows just superseded. Forgotten, a STATUS
+                # that matches it again, as one can after a glitch, can't pass the folder as
+                # unchanged, and its flags are fetched in full rather than CHANGEDSINCE an old
+                # mod-sequence, which a new UIDVALIDITY may have restarted. UIDVALIDITY stays,
+                # so the next sync still sees the reset and drops the superseded copies.
+                self.cache.execute(
+                    "UPDATE folders SET uidnext = NULL, messages = NULL, highest_modseq = NULL "
+                    "WHERE id = ?",
+                    (folder_id,),
+                )
         result.reset = superseded > 0 or snapshot.uidvalidity not in (None, uidvalidity)
         known = {
             uid

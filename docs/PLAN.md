@@ -292,9 +292,13 @@ each folder in an account:
    what the cache holds rather than with an earlier `STATUS`, so a server whose search
    contradicts its own count is never taken at its word.
 2. **`EXAMINE` (read-only).** If UIDVALIDITY changed, the folder's old rows are marked superseded,
-   and every message is fetched again under the new one. Once that completes, the superseded
-   copies of messages found again are dropped, and vault copies are rematched by identity. Vault
-   files are never renamed or deleted because of a UIDVALIDITY change.
+   and every message is fetched again under the new one. In the same transaction the folder's
+   UIDNEXT, MESSAGES and HIGHESTMODSEQ are forgotten. So if the fetch fails, a later `STATUS`
+   that matches the old values, as one can after a glitch, can't pass the folder as unchanged,
+   and its flags are fetched in full rather than `CHANGEDSINCE` a mod-sequence that the new
+   UIDVALIDITY may have restarted. Once the fetch completes, the superseded copies of messages
+   found again are dropped, and vault copies are rematched by identity. Vault files are never
+   renamed or deleted because of a UIDVALIDITY change.
 3. **New mail.** When UIDNEXT or MESSAGES moved, `UID SEARCH ALL`, then `UID FETCH <new UIDs>
    (FLAGS INTERNALDATE RFC822.SIZE ENVELOPE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (REFERENCES
    LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED)])` in batches of 500, each batch written in one
