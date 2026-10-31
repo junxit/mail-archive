@@ -91,8 +91,15 @@ DEFAULT_TIMEOUT = 30.0
 #: expanded into a list that could exhaust memory.
 MAX_SEARCH_UIDS = 10_000_000
 
+#: The deepest MIME tree a header row may describe. Real mail nests a few levels; a message
+#: whose tree goes deeper is left out as unreadable, so it can't exhaust the stack.
+MAX_MIME_DEPTH = 100
+
 logger = logging.getLogger(__name__)
 
+# The start of an untagged FETCH reply in imaplib's data: its sequence number. The rest of a
+# reply that holds literals comes in further items, which start with a space or ")".
+_REPLY_START = re.compile(rb"[0-9]+(?: |\Z)")
 _HEADER_FIELDS_ITEM = f"BODY.PEEK[HEADER.FIELDS ({' '.join(HEADER_FIELDS)})]"
 _GMAIL_ITEMS = ("X-GM-MSGID", "X-GM-THRID", "X-GM-LABELS")
 # What Dovecot and UW-IMAP put in an envelope for an address that has no domain.
@@ -792,8 +799,11 @@ class ReadOnlyImapSession:
         for uid, reply in _fetch_replies(data, None if uids is None else set(uids)):
             try:
                 rows.append(build(uid, reply))
-            except _Unreadable as error:
-                logger.warning("left out UID %d, whose reply had no readable %s", uid, error)
+            except Exception as error:
+                # Whatever stops one message's reply being read costs only that message. The log
+                # names the problem, never the reply's contents.
+                why = f"no readable {error}" if isinstance(error, _Unreadable) else type(error)
+                logger.warning("left out UID %d, whose reply couldn't be read: %s", uid, why)
         return rows
 
     def _header_row(self, uid: int, reply: dict[bytes, object]) -> HeaderRow:
@@ -912,11 +922,13 @@ def _uid_set(uids: list[int]) -> str:
 
 
 def _fetch_replies(data: list[object], wanted: set[int] | None) -> list[tuple[int, dict]]:
-    """Gather the items of FETCH replies, message by message.
+    """Gather the items of FETCH replies, message by message, by the UID each reply carries.
 
-    Replies are joined by sequence number, which names one message within a command, and then
-    keyed by their UID. A reply without a UID is an unsolicited one, for a message nobody asked
-    about, so it is left out.
+    Replies are joined by UID, never by sequence number: during a UID FETCH the server may send
+    EXPUNGE, which renumbers the messages after it (RFC 3501, section 7.4.1). Every reply a UID
+    FETCH causes carries its UID (section 6.4.8), so a reply without one is another client's
+    change to some message, and is left out. Each reply is parsed on its own, so one that can't
+    be read costs only its own message, with a warning.
 
     Args:
         data: The untagged FETCH data, as imaplib holds it.
@@ -925,28 +937,49 @@ def _fetch_replies(data: list[object], wanted: set[int] | None) -> list[tuple[in
     Returns:
         ``(uid, items)`` for each message asked for, ascending by UID. The items are keyed by
         name in uppercase, such as ``b"BODY[]"``.
-
-    Raises:
-        ImapCommandError: If the replies can't be parsed.
     """
-    try:
-        parsed = parse_response(data)
-    except ProtocolError:
-        raise ImapCommandError("the server's FETCH reply couldn't be read") from None
-    by_sequence: dict[object, dict[bytes, object]] = {}
-    for sequence, items in zip(parsed[::2], parsed[1::2], strict=False):
-        if not isinstance(items, tuple):
+    found: dict[int, dict[bytes, object]] = {}
+    for one in _split_replies(data):
+        try:
+            parsed = parse_response(one)
+        except Exception as error:
+            # Malformed, or nested deep enough to exhaust the parser's stack.
+            logger.warning("left out a FETCH reply that couldn't be read: %s", type(error))
             continue
-        reply = by_sequence.setdefault(sequence, {})
-        for key, value in zip(items[::2], items[1::2], strict=False):
-            if isinstance(key, bytes):
-                reply[key.upper()] = value
-    found = {}
-    for reply in by_sequence.values():
-        uid = reply.get(b"UID")
-        if isinstance(uid, int) and (wanted is None or uid in wanted):
-            found[uid] = reply
+        for _sequence, items in zip(parsed[::2], parsed[1::2], strict=False):
+            if not isinstance(items, tuple):
+                continue
+            reply = {
+                key.upper(): value
+                for key, value in zip(items[::2], items[1::2], strict=False)
+                if isinstance(key, bytes)
+            }
+            uid = reply.get(b"UID")
+            if isinstance(uid, int) and (wanted is None or uid in wanted):
+                found.setdefault(uid, {}).update(reply)
     return sorted(found.items())
+
+
+def _split_replies(data: list[object]) -> list[list[object]]:
+    """Split imaplib's untagged FETCH data into one list of items per reply.
+
+    Args:
+        data: The data: a reply's line, or a ``(line, literal)`` pair for each literal it holds,
+            followed by the rest of the line.
+
+    Returns:
+        The items of each reply, in order.
+    """
+    replies: list[list[object]] = []
+    for item in data:
+        if item is None:
+            continue
+        head = item[0] if isinstance(item, tuple) else item
+        if not replies or (isinstance(head, bytes) and _REPLY_START.match(head)):
+            replies.append([item])
+        else:
+            replies[-1].append(item)
+    return replies
 
 
 def _esearch_uids(data: list[object]) -> list[int]:
@@ -1267,20 +1300,24 @@ def _addresses(value: object) -> tuple[Address, ...]:
     return tuple(addresses)
 
 
-def _body_part(value: object) -> BodyPart:
+def _body_part(value: object, depth: int = 0) -> BodyPart:
     """Read BODYSTRUCTURE (RFC 3501, section 7.4.2) into a MIME tree.
 
     An attached message (``message/rfc822``) counts as one part: its own tree isn't read.
 
     Args:
         value: The item, or one part of it.
+        depth: How many multiparts the part is inside.
 
     Returns:
         The part and everything below it.
 
     Raises:
-        _Unreadable: If it is missing or malformed.
+        _Unreadable: If it is missing or malformed, or nested more than
+            :data:`MAX_MIME_DEPTH` multiparts deep.
     """
+    if depth > MAX_MIME_DEPTH:
+        raise _Unreadable("BODYSTRUCTURE, which nests too deeply")
     if not isinstance(value, tuple) or not value:
         raise _Unreadable("BODYSTRUCTURE")
     if isinstance(value[0], tuple):
@@ -1295,7 +1332,7 @@ def _body_part(value: object) -> BodyPart:
             params=_params(rest[1] if len(rest) > 1 else None),
             disposition=disposition,
             disposition_params=disposition_params,
-            parts=tuple(_body_part(part) for part in value[:count]),
+            parts=tuple(_body_part(part, depth + 1) for part in value[:count]),
         )
     if len(value) < 7:
         raise _Unreadable("BODYSTRUCTURE")

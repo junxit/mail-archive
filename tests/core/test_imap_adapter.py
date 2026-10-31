@@ -16,6 +16,7 @@ import imapclient
 import pytest
 from imapclient.imapclient import Quota
 
+from mail_archive.core import imap_adapter
 from mail_archive.core.imap import (
     ImapCommandError,
     ImapConnectionError,
@@ -23,6 +24,7 @@ from mail_archive.core.imap import (
     ImapSession,
 )
 from mail_archive.core.imap_adapter import (
+    MAX_MIME_DEPTH,
     MAX_SEARCH_UIDS,
     GuardedIMAPClient,
     PasswordLogin,
@@ -452,9 +454,8 @@ def test_fetch_messages_returns_the_exact_bytes(
     server.replies["UID FETCH"] = reply(
         b"* 1 FETCH (UID 3 FLAGS (\\Answered) RFC822.SIZE %d BODY[] %s)\r\n"
         % (len(message), literal(message))
-        # Another client's flag change, for message 2, which has no UID here.
+        # Other clients' flag changes, without a UID, for messages 2 and 1: not asked for.
         + b"* 2 FETCH (FLAGS (\\Deleted))\r\n"
-        # A later change to message 1: its newest flags win.
         + b"* 1 FETCH (FLAGS (\\Answered \\Seen))\r\n"
         # A message that wasn't asked for.
         + b"* 5 FETCH (UID 11 FLAGS () RFC822.SIZE 1 BODY[] {1}\r\nx)\r\n"
@@ -464,8 +465,40 @@ def test_fetch_messages_returns_the_exact_bytes(
     assert fetched.uid == 3
     assert fetched.data == message
     assert fetched.size == len(message)
-    assert fetched.flags == {"\\Answered", "\\Seen"}
+    assert fetched.flags == {"\\Answered"}
     assert b"(FLAGS RFC822.SIZE BODY.PEEK[])" in server.received
+
+
+def test_an_expunge_mid_reply_cant_move_flags_to_another_message(
+    server: ScriptedServer, session: ReadOnlyImapSession
+) -> None:
+    """During a UID FETCH an EXPUNGE may renumber messages (RFC 3501, section 7.4.1).
+
+    The reply for message 3 is UID 20; after ``2 EXPUNGE``, number 3 is the next message, whose
+    flag change has no UID, so it can't become UID 20's.
+    """
+    server.replies["UID FETCH"] = reply(
+        b"* 3 FETCH (UID 20 FLAGS () RFC822.SIZE 1 BODY[] {1}\r\nA)\r\n"
+        b"* 2 EXPUNGE\r\n"
+        b"* 3 FETCH (FLAGS (\\Deleted \\Seen) MODSEQ (99))\r\n"
+    )
+    session.examine("INBOX")
+    (fetched,) = session.fetch_messages([20])
+    assert (fetched.uid, fetched.flags, fetched.data) == (20, frozenset(), b"A")
+
+
+def test_a_reply_split_around_an_expunge_is_joined_by_uid(
+    server: ScriptedServer, session: ReadOnlyImapSession
+) -> None:
+    """One message's items, sent in two replies with an EXPUNGE between, come back together."""
+    server.replies["UID FETCH"] = reply(
+        b"* 3 FETCH (UID 20 FLAGS (\\Seen) RFC822.SIZE 1)\r\n"
+        b"* 1 EXPUNGE\r\n"
+        b"* 2 FETCH (UID 20 BODY[] {1}\r\nA)\r\n"
+    )
+    session.examine("INBOX")
+    (fetched,) = session.fetch_messages([20])
+    assert (fetched.uid, fetched.flags, fetched.data) == (20, {"\\Seen"}, b"A")
 
 
 def test_fetch_flags_reads_flags_and_modseq(
@@ -565,6 +598,115 @@ def test_unreadable_replies_are_left_out_and_logged(
         fetched = session.fetch_messages([3, 4, 5])
     assert [message.uid for message in fetched] == [5]
     assert "UID 3" in caplog.text
+    assert "UID 4" in caplog.text
+
+
+PLAIN_TEXT = b'("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 1 1 NIL NIL NIL NIL)'
+
+
+def header_reply(
+    sequence: int, uid: int, *, subject: bytes = b"Hi", body: bytes = PLAIN_TEXT
+) -> bytes:
+    """Write one message's reply to fetch_headers.
+
+    Args:
+        sequence: Its sequence number.
+        uid: Its UID.
+        subject: Its subject, sent as a literal.
+        body: Its BODYSTRUCTURE.
+
+    Returns:
+        The untagged FETCH line.
+    """
+    return (
+        b'* %d FETCH (UID %d FLAGS () INTERNALDATE "24-Sep-2026 09:30:00 +0200" RFC822.SIZE 1 '
+        b"ENVELOPE (NIL %s NIL NIL NIL NIL NIL NIL NIL NIL) BODYSTRUCTURE %s "
+        b"BODY[HEADER.FIELDS (REFERENCES LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED)] %s)\r\n"
+        % (sequence, uid, literal(subject), body, literal(b"\r\n"))
+    )
+
+
+def nested(depth: int) -> bytes:
+    """Write a BODYSTRUCTURE of multiparts nested to some depth around one text part.
+
+    Args:
+        depth: How many multiparts.
+
+    Returns:
+        The BODYSTRUCTURE.
+    """
+    body = PLAIN_TEXT
+    for _ in range(depth):
+        body = b"(" + body + b' "MIXED" NIL NIL NIL NIL)'
+    return body
+
+
+def test_a_hostile_subject_spoils_nothing(
+    server: ScriptedServer, session: ReadOnlyImapSession
+) -> None:
+    """A subject that once broke decoding comes back as written, and its batch is whole."""
+    server.replies["UID FETCH"] = reply(
+        header_reply(1, 3)
+        + header_reply(2, 4, subject=b"=?utf-8?q?hi?= \\uZZ")
+        + header_reply(3, 5)
+    )
+    session.examine("INBOX")
+    rows = session.fetch_headers([3, 4, 5])
+    assert [row.uid for row in rows] == [3, 4, 5]
+    assert rows[1].envelope.subject == "hi \\uZZ"
+
+
+@pytest.mark.parametrize("depth", [MAX_MIME_DEPTH + 1, 2_000], ids=["over the limit", "2,000"])
+def test_a_deeply_nested_body_costs_only_its_own_row(
+    server: ScriptedServer,
+    session: ReadOnlyImapSession,
+    caplog: pytest.LogCaptureFixture,
+    depth: int,
+) -> None:
+    """A MIME tree nested past the limit, or deep enough to exhaust the parser's stack, is
+    left out with a warning, and the rest of the batch comes back."""
+    server.replies["UID FETCH"] = reply(
+        header_reply(1, 3) + header_reply(2, 4, body=nested(depth)) + header_reply(3, 5)
+    )
+    session.examine("INBOX")
+    with caplog.at_level(logging.WARNING, logger="mail_archive"):
+        rows = session.fetch_headers([3, 4, 5])
+    assert [row.uid for row in rows] == [3, 5]
+    assert "left out" in caplog.text
+
+
+def test_a_body_at_the_depth_limit_is_read(
+    server: ScriptedServer, session: ReadOnlyImapSession
+) -> None:
+    """A tree exactly as deep as the limit allows still makes a row."""
+    server.replies["UID FETCH"] = reply(header_reply(1, 3, body=nested(MAX_MIME_DEPTH)))
+    session.examine("INBOX")
+    (row,) = session.fetch_headers([3])
+    assert row.body.content_type == "multipart/mixed"
+
+
+def test_any_failure_to_read_a_reply_costs_only_its_own_row(
+    server: ScriptedServer,
+    session: ReadOnlyImapSession,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Whatever goes wrong while reading one message's reply, the other rows come back."""
+    real = imap_adapter._envelope
+
+    def envelope(value: object) -> object:
+        if value[1] == b"Odd":  # type: ignore[index]
+            raise TypeError("an unexpected shape")
+        return real(value)
+
+    monkeypatch.setattr(imap_adapter, "_envelope", envelope)
+    server.replies["UID FETCH"] = reply(
+        header_reply(1, 3) + header_reply(2, 4, subject=b"Odd") + header_reply(3, 5)
+    )
+    session.examine("INBOX")
+    with caplog.at_level(logging.WARNING, logger="mail_archive"):
+        rows = session.fetch_headers([3, 4, 5])
+    assert [row.uid for row in rows] == [3, 5]
     assert "UID 4" in caplog.text
 
 
