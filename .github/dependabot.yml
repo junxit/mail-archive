@@ -1,8 +1,10 @@
-# Dependabot version updates: a weekly check of the exact pins in pyproject.toml and uv.lock, and
-# of the SHA-pinned GitHub Actions in ci.yml. Python minor and patch bumps share one pull request
-# and each major bump gets its own, since a major is the change most likely to break something;
-# action updates all share one. CI runs on each of these pull requests. Alerts and security
-# updates are switched on in the repository settings.
+# Dependabot version updates: a weekly check of the exact pins in pyproject.toml and uv.lock, of
+# the SHA-pinned GitHub Actions in ci.yml, and of the Dovecot image that the integration tests
+# run against, pinned by tag and digest in tests/integration/Dockerfile. Python minor and patch
+# bumps share one pull request and each major bump gets its own, since a major is the change most
+# likely to break something; action updates all share one. CI runs on each of these pull
+# requests, and its integration job tests a new Dovecot image before it can merge. Alerts and
+# security updates are switched on in the repository settings.
 version: 2
 updates:
   - package-ecosystem: "uv"
@@ -29,3 +31,10 @@ updates:
       github-actions:
         patterns:
           - "*"
+
+  - package-ecosystem: "docker"
+    directory: "/tests/integration"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "chore"

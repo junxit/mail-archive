@@ -14,9 +14,6 @@
 # of it is a real credential, and none of it is committed.
 set -euo pipefail
 
-# Pinned by digest, so a moved tag can't change what runs. Re-check by hand when you touch
-# it: Dependabot doesn't read this file.
-IMAGE="dovecot/dovecot:2.4.5@sha256:43c14def08a57f25107593cbcf64a0a6fbae84a7b9de7aa038513c9b21e91914"
 NAME="mail-archive-dovecot"
 # tests/integration/harness.py uses the same ports and paths.
 IMAPS_PORT=10993
@@ -24,6 +21,24 @@ IMAP_PORT=10143
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 TLS="$HERE/.tls"
+# The image to run is named on this Dockerfile's FROM line, pinned by tag and digest. Dependabot
+# reads FROM lines but not this script, so it proposes each newer image there, and CI's
+# integration job tests it before it can merge.
+DOCKERFILE="$HERE/Dockerfile"
+
+# Set IMAGE from the Dockerfile, whose one instruction must be FROM <image>:<tag>@sha256:<digest>.
+# Without the digest, a moved tag could change what runs; and nothing builds the file, so any
+# other instruction would be silently ignored.
+read_image() {
+  local instructions pinned
+  instructions="$(sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' "$DOCKERFILE")"
+  pinned='^FROM[[:blank:]]+([a-z0-9._/-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64})$'
+  if [[ ! "$instructions" =~ $pinned ]]; then
+    echo "dovecot.sh: $DOCKERFILE must hold one instruction, FROM <image>:<tag>@sha256:<digest>" >&2
+    exit 1
+  fi
+  IMAGE="${BASH_REMATCH[1]}"
+}
 
 make_certificates() {
   rm -rf "$TLS"
@@ -62,6 +77,7 @@ EOF
 }
 
 start() {
+  read_image
   if ! command -v docker >/dev/null; then
     echo "dovecot.sh: Docker isn't installed. On macOS: brew install colima docker && colima start" >&2
     exit 1
