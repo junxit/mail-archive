@@ -304,6 +304,10 @@ trust explicitly, so certificate checks stay on. Each test logs in as a fresh us
 password, so it starts with an empty mailbox. Without Dovecot running, `uv run pytest -m
 integration` skips each test and says how to start it.
 
+The Dovecot image is pinned by tag and digest on the `FROM` line of
+`tests/integration/Dockerfile`, which the script reads; nothing builds that file. Dependabot
+proposes a newer image there each week, and CI's integration job tests it before it can merge.
+
 ---
 
 ## Project layout
