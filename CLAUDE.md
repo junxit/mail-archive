@@ -57,6 +57,9 @@ Status lives on the GitHub milestones, not in these docs.
   - Dependabot can't update Python packages until it supports 3.15, so check pins by hand (D5).
 - **Never in the repo or tests:** real mail or credentials. Tests generate mail with
   `mail_archive.demo`.
+- **Bidirectional controls.** Never write U+202A–U+202E or U+2066–U+2069 literally: not in
+  files, issues, commits or pull request text. Write the code point (U+202E) or an escape
+  (`chr(0x202E)`). The repository check (#45) sees only tracked files.
 - **Hands off:** `~/source/junxit/gmail-archiver` and `~/source/junxit/terminal-mail`. Reading
   them for ideas is fine; changing them or importing from them is not (D4).
 

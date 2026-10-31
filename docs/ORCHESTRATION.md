@@ -125,16 +125,18 @@ state from these:
 Every ticket agent runs in its own git worktree, created by Claude Code's worktree isolation.
 This needs Claude Code 2.1.304 or later; it was checked with 2.1.314.
 
-- **Starting an agent.** Call the Agent tool with `subagent_type: "general-purpose"`,
-  `isolation: "worktree"` and `run_in_background: true`.
+- **Starting an agent.** Call the Agent tool with `subagent_type: "general-purpose"` and
+  `isolation: "worktree"`. Agents always run in the background.
   - Claude Code creates the worktree under `.claude/worktrees/`, which is gitignored.
   - It branches from `origin/main`, so fetch first; step 1 of the loop does.
   - The agent's shell runs inside the worktree, and its edits to the main checkout are blocked.
 - **The branch.** Claude Code names the worktree's branch itself. The brief's first step renames
   it to `feature/<n>-<slug>`, and checks that it starts at `origin/main`.
 - **CLAUDE.md isn't loaded** for agents in these worktrees, so the brief tells them to read it.
-- **Keep track.** Put each agent's ID, worktree path and branch on the status board. The Agent
-  result reports the path and branch, and `git worktree list` shows them again after a restart.
+- **Keep track.** Put each agent's worktree path and branch on the status board. Claude Code
+  asks that agent IDs stay internal, so the board names agents by ticket. The orchestrator keeps
+  the IDs to resume agents. The Agent result reports the path and branch, and
+  `git worktree list` shows them again after a restart.
 - **Requested changes.** Resume the same agent with SendMessage. Begin the message by asking it
   to confirm it is in its worktree, on its branch (`pwd`, `git branch --show-current`). Claude
   Code doesn't document whether a resumed agent returns to its worktree. If it isn't there, or
@@ -142,7 +144,7 @@ This needs Claude Code 2.1.304 or later; it was checked with 2.1.314.
   1. If the old worktree still exists, check it has no uncommitted changes or unpushed commits,
      then remove it with `git worktree remove <path>`.
   2. Start a new ticket agent with `isolation: "worktree"` and the brief. Add this:
-     `Your pull request's branch already exists. Instead of renaming, run: git fetch origin && git switch -C feature/<n>-<slug> origin/feature/<n>-<slug>`.
+     `Your pull request's branch already exists. Instead of renaming, run git fetch origin, then git switch -C feature/<n>-<slug> origin/feature/<n>-<slug>`.
      Then pass on the owner's feedback.
 - **After the merge,** check that the worktree is clean and that its tree matches `main`. Then
   run `git worktree unlock <path>` (Claude Code locks agent worktrees) and
@@ -172,11 +174,13 @@ Orchestration rules for this ticket:
 - You run in your own git worktree, your current directory, created from origin/main. Work only
   there. Never edit files or run commands in the main checkout
   (/Users/Jade/source/junxit/mail-archive) or in another ticket's worktree.
+- Run one plain command per call: no chains with ; or &&, no $( ), and no cd or -C in front.
+  The worktree guard refuses compound commands it can't verify.
 - Start with these steps, in your worktree. They replace the prompt's "git switch" steps:
   1. git branch -m <branch>
   2. Check that git rev-parse HEAD equals git rev-parse origin/main. If not, stop and report.
   3. Read CLAUDE.md. It isn't loaded automatically in a worktree.
-  4. uv sync --locked --extra dev && uv run pytest
+  4. uv sync --locked --extra dev, then uv run pytest
 - Commits follow CONTRIBUTING.md: "<type>: <summary>", with no Co-Authored-By trailers.
 - You can't ask the owner directly. If you need a decision, or a dependency looks unfinished,
   stop and put the question in your final report. The orchestrator relays it.
@@ -206,9 +210,13 @@ conflicting, because each pull request adds lines to the top of `changelog.txt`,
 ignores that file's `merge=union` rule in `.gitattributes`.
 
 The owner prefers rebasing onto `main` whenever possible. Auto mode blocks force-pushes, so on
-2026-10-31 the owner added one permission rule to the untracked `.claude/settings.local.json`:
-`Bash(git push --force-with-lease origin feature/*)`. It covers ticket branches only, never
-`main`, and only when the command is run exactly in that form.
+2026-10-31 the owner added two permission rules to the untracked `.claude/settings.local.json`:
+- `Bash(git rebase origin/main)`;
+- `Bash(git push --force-with-lease origin feature/*)`, which covers ticket branches only, never
+  `main`.
+
+Each works only when run exactly in that form, as a command of its own: not chained with `&&`,
+and with no `cd` or `-C` in front.
 
 - Before gate 2, and after every merge, ask the pull request's own ticket agent, with
   SendMessage, to do this in its worktree:
