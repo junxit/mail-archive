@@ -212,8 +212,8 @@ The owner prefers rebasing onto `main` whenever possible. Auto mode blocks force
 
 - Before gate 2, and after every merge, ask the pull request's own ticket agent, with
   SendMessage, to do this in its worktree:
-  1. `git fetch origin && git rebase origin/main`. For a branch outside `feature/`, go straight
-     to step 4.
+  1. `git fetch origin`. Then, for a `feature/` branch, `git rebase origin/main`. For any other
+     branch, go straight to step 4.
   2. `changelog.txt` merges by itself through `merge=union`. Check that it reads sensibly.
      Resolve any other conflict by keeping both sides' intent, and change nothing else.
   3. Run lint and the tests, then `git push --force-with-lease origin <branch>`.
