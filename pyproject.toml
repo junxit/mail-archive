@@ -63,7 +63,9 @@ line-length = 100
 target-version = "py315"
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "UP", "B", "S", "C4"]
+# PLE2502 fails on bidirectional control characters in Python files (CVE-2021-42574, "Trojan
+# Source"). tests/test_no_bidi_controls.py checks Markdown, TOML, YAML and other text files too.
+select = ["E", "F", "W", "I", "UP", "B", "S", "C4", "PLE2502"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S101"]
