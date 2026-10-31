@@ -5,11 +5,16 @@ rules and holds the policy, the allowlist above all. This module holds what coun
 I/O, and the machinery:
 
 - :class:`_Module` indexes one module: what each name refers to through the imports, each
-  node's parent and scope, and the nodes inside annotations;
+  node's parent and scope, and the nodes inside annotations that make no call;
 - :class:`_Program` follows a name from one module into another that hands it on, as
   ``imap_adapter.imaplib`` hands on imaplib, and says which classes subclass a network class;
-- :class:`_Check` applies the rules to one module. In a module on the allowlist, it also follows
-  each socket to the names it is bound to, and checks what is done with it.
+- :class:`_Check` applies the rules to one module. In a module the allowlist gives a network
+  module, it also follows each socket to the names it is bound to, and checks what is done
+  with it.
+
+It follows names, not values. An object found by value, by walking ``vars(x).values()``,
+``dir()`` or a container until a socket turns up, is beyond a scan by name; gc, which hands out
+every object, is refused instead.
 """
 
 import ast
@@ -36,9 +41,13 @@ NETWORK = frozenset(
         "socketserver",
         "ssl",
         "urllib.request",
+        "urllib.robotparser",
+        "wsgiref.simple_server",
         "xmlrpc.client",
         "xmlrpc.server",
-        # logging's handlers that send records over a network.
+        # logging's handlers that send records over a network; and logging.config, which builds
+        # handlers from names in strings, and whose listen() opens a socket.
+        "logging.config",
         "logging.handlers.DatagramHandler",
         "logging.handlers.HTTPHandler",
         "logging.handlers.SMTPHandler",
@@ -58,6 +67,39 @@ NETWORK = frozenset(
     }
 )
 
+#: Modules that start another program, which can reach a server on its own.
+PROCESSES = frozenset({"_posixsubprocess", "asyncio.subprocess", "pty", "subprocess", "webbrowser"})
+
+#: os's functions that start another program, under any of os's names.
+PROCESS_FUNCTIONS = frozenset(
+    {
+        "execl",
+        "execle",
+        "execlp",
+        "execlpe",
+        "execv",
+        "execve",
+        "execvp",
+        "execvpe",
+        "popen",
+        "posix_spawn",
+        "posix_spawnp",
+        "spawnl",
+        "spawnle",
+        "spawnlp",
+        "spawnlpe",
+        "spawnv",
+        "spawnve",
+        "spawnvp",
+        "spawnvpe",
+        "startfile",
+        "system",
+    }
+)
+
+#: asyncio's event loop methods that start another program, whatever they are called on.
+PROCESS_METHODS = frozenset({"subprocess_exec", "subprocess_shell"})
+
 #: asyncio's stream API, which asyncio re-exports from asyncio.streams.
 ASYNCIO_STREAMS = frozenset(
     {
@@ -76,8 +118,9 @@ IMAP_CLASSES = frozenset(
     {"IMAP4", "IMAP4_SSL", "IMAP4_stream", "IMAP4_TLS", "IMAP4WithTimeout", "IMAPClient"}
 )
 
-#: Methods that open a connection, whatever they are called on, and the module each belongs
-#: to; "" for asyncio's event loop.
+#: Methods and classes that open a connection, whatever they are called on, and the module each
+#: belongs to; "" for asyncio's event loop. The protocol clients count by name too, so one
+#: reached through a name the scan can't follow still fails.
 OPENERS = {
     "_create_socket": "socket",  # imaplib's.
     "create_connection": "socket",
@@ -100,7 +143,37 @@ OPENERS = {
     "create_unix_connection": "",
     "create_unix_server": "",
     "sock_connect": "",
+    "FTP": "ftplib",
+    "FTP_TLS": "ftplib",
+    "HTTPConnection": "http.client",
+    "HTTPSConnection": "http.client",
+    "LMTP": "smtplib",
+    "POP3": "poplib",
+    "POP3_SSL": "poplib",
+    "SMTP": "smtplib",
+    "SMTP_SSL": "smtplib",
 }
+
+#: The calls that return a socket, a TLS object, or a stream or transport that writes to one.
+#: The other openers return something else: a client, a server, a response, or a certificate.
+SOCKET_MAKERS = frozenset(
+    {
+        "_create_socket",
+        "connect_accepted_socket",
+        "create_connection",
+        "create_datagram_endpoint",
+        "create_server",
+        "create_unix_connection",
+        "fromfd",
+        "fromshare",
+        "open_connection",
+        "open_unix_connection",
+        "socket",
+        "socketpair",
+        "wrap_bio",
+        "wrap_socket",
+    }
+)
 
 #: Methods that write to a socket, whatever they are called on. makefile() gives a file whose
 #: write() does the same.
@@ -120,94 +193,142 @@ WRITERS = frozenset(
 )
 
 #: The os functions that write to a descriptor, which can be a socket's. Files are written
-#: through file objects, as core/files.py does.
+#: through file objects, as core/files.py does. This is defense in depth: a file opened on a
+#: socket's descriptor (``open(fd, "wb")``, ``os.fdopen``) passes, and bytes written straight
+#: into a TLS connection break its encryption rather than form an IMAP command.
 DESCRIPTOR_WRITERS = frozenset(
     {"copy_file_range", "pwrite", "pwritev", "splice", "write", "writev"}
 )
 
 #: Attributes that hold a connection's socket, a file over it, or the connection inside a
-#: client. Outside the allowlist nothing reads them.
+#: client. Only a module the allowlist gives a network module may read them.
 SOCKET_HANDLES = frozenset(
     {"_imap", "_imaplib_file", "_sock", "_sslobj", "sock", "socket", "sslobj", "writefile"}
 )
 
-#: Attributes that hold a socket or a file over one, for the check inside the allowlist.
+#: Attributes that hold a socket or a file over one, for the check in a module the allowlist
+#: gives a network module. An attribute a socket is assigned to there joins them.
 SOCKET_ATTRIBUTES = frozenset(
     {"_imaplib_file", "_sock", "_sslobj", "file", "sock", "sslobj", "writefile"}
 )
 
-#: What may be read from a socket inside the allowlist: facts about its TLS.
+#: What may be read from a socket there: facts about its TLS.
 SOCKET_FACTS = frozenset({"cipher", "context", "getpeercert", "version"})
 
 #: Each rule, by the name a finding gives it, and what breaking it means.
 RULES = {
     "import": "uses a network module outside the allowlist",
+    "process": "starts another program outside the allowlist",
     "open": "opens a connection outside the allowlist",
     "imap": "builds an IMAP connection without the guard",
     "subclass": "subclasses a network class that GUARDED_CLASSES doesn't list",
     "guard first": "subclasses an imaplib class without GuardedConnection first",
     "past the guard": "reaches past the guard's overrides to the class beneath",
     "write": "writes around the guard",
-    "socket": "reaches a connection's socket outside the allowlist",
+    "socket": "reaches a connection's socket where the allowlist gives no network module",
     "socket use": "does more with a socket than check it",
-    "guard state": "changes the guard, or a module on the allowlist, from outside it",
-    "unreadable": "runs code, or imports a module, that the scan can't read",
+    "objects": "finds live objects through gc, sockets among them",
+    "guard state": (
+        "changes the guard, or a module on the allowlist, from outside it, or reaches into one "
+        "by a name the scan can't read"
+    ),
+    "unreadable": "runs code, imports a module, or looks up a name, that the scan can't read",
     "guard write": "can't find the guard's own write",
 }
 
 _OS = frozenset({"_os", "nt", "os", "posix"})
 _RUNS_CODE = frozenset({"builtins.compile", "builtins.eval", "builtins.exec"})
-# Modules, and a function, that run code the scan can't read, or load it from a file.
+# Classes that build a function from a code object, which may hold code the scan can't read, or
+# run readable code under other names. Checking a function's type with them passes.
+_BUILDS_FUNCTIONS = frozenset({"types.CodeType", "types.FunctionType", "types.LambdaType"})
+# Modules, and a function, that run code the scan can't read, or load it from a file or from
+# bytes; and the import machinery's private modules, which import by name.
 _UNREADABLE = frozenset(
     {
         "_ctypes",
+        "_frozen_importlib",
+        "_frozen_importlib_external",
+        "_imp",
         "cffi",
         "code",
         "codeop",
         "ctypes",
+        "importlib._bootstrap",
+        "importlib._bootstrap_external",
         "importlib.machinery",
         "importlib.reload",
         "importlib.util",
+        "marshal",
         "runpy",
         "zipimport",
     }
 )
-_IMPORTERS = frozenset({"builtins.__import__", "importlib.__import__", "importlib.import_module"})
+# Imports by name, and each one's parameters.
+_IMPORTERS = {
+    "builtins.__import__": ("name", "globals", "locals", "fromlist", "level"),
+    "importlib.__import__": ("name", "globals", "locals", "fromlist", "level"),
+    "importlib.import_module": ("name", "package"),
+    "pkgutil.resolve_name": ("name",),
+}
 # Lookups by name, and what each does with the attribute it names.
 _LOOKUPS = {
     "builtins.getattr": ast.Load,
     "builtins.setattr": ast.Store,
     "builtins.delattr": ast.Del,
+    "inspect.getattr_static": ast.Load,
 }
+# The dunder lookups: what each does with the attribute it names, and how many arguments it
+# takes when bound, as in conn.__setattr__("send", f), rather than object.__setattr__(conn, ...).
 _DUNDER_LOOKUPS = {
-    "__getattribute__": ast.Load,
-    "__getattr__": ast.Load,
-    "__setattr__": ast.Store,
-    "__delattr__": ast.Del,
+    "__getattribute__": (ast.Load, 1),
+    "__getattr__": (ast.Load, 1),
+    "__setattr__": (ast.Store, 2),
+    "__delattr__": (ast.Del, 1),
 }
 _OPERATOR_LOOKUPS = frozenset({"operator.attrgetter", "operator.methodcaller"})
+# The methods of an object's namespace, vars(x) or x.__dict__, that read, set or delete the
+# attribute their first argument names.
+_NAMESPACE_KEYS = {
+    "__delitem__": ast.Del,
+    "__getitem__": ast.Load,
+    "__setitem__": ast.Store,
+    "get": ast.Load,
+    "pop": ast.Del,
+    "setdefault": ast.Store,
+}
+_GC_FINDERS = frozenset({"gc.get_objects", "gc.get_referents", "gc.get_referrers"})
+# Names asyncio re-exports from its submodules, by the submodule.
+_ASYNCIO_EXPORTS = dict.fromkeys(ASYNCIO_STREAMS, "asyncio.streams") | {
+    "create_subprocess_exec": "asyncio.subprocess",
+    "create_subprocess_shell": "asyncio.subprocess",
+}
+# Nodes that run something when an annotation is evaluated, as @dataclass evaluates them.
+_RUNS = (ast.Await, ast.Call, ast.Lambda, ast.NamedExpr)
 _PAST_THE_GUARD = frozenset({"__base__", "__bases__", "__mro__", "__subclasses__", "mro"})
 _CHECKS = frozenset({"builtins.isinstance", "builtins.issubclass"})
 _BUILTINS = frozenset(dir(builtins))
-# Network modules that one module can hand to another as an attribute: email.utils.socket.
-_TOP_LEVEL = frozenset(name for name in NETWORK if "." not in name)
+_RESTRICTED = NETWORK | PROCESSES
 
 
 class Policy(NamedTuple):
     """What the scan allows. test_no_unguarded_io.py sets it, and says why.
 
     Attributes:
-        allowlist: The modules that may use network modules, by path relative to
-            src/mail_archive: the network modules each may use, and why.
+        allowlist: The modules that may use network modules or start other programs, by path
+            relative to src/mail_archive: the modules, or os functions, each may use, and why.
         guarded_classes: The classes that may subclass a network class, by path and name, and
             why each is guarded.
         guard_write: The one write to a socket allowed: the guard's module, the function it is
             in, and the call, as ``ast.unparse`` spells it.
+        exceptions: Findings admitted on review, by the module's path, the function the
+            finding is in (``"Class.method"``, or ``""`` for the top level), the rule and the
+            name, each with the reason.
     """
 
     allowlist: Mapping[str, tuple[Set[str], str]]
     guarded_classes: Mapping[tuple[str, str], str]
     guard_write: tuple[str, str, str]
+    exceptions: Mapping[tuple[str, str, str, str], str]
 
 
 class Finding(NamedTuple):
@@ -218,24 +339,35 @@ class Finding(NamedTuple):
         line: The line, or 0 for something missing from the module.
         rule: The rule it breaks, a key of :data:`RULES`.
         name: What breaks it, such as ``"imaplib"`` or ``"sendall"``.
+        function: The function or class it is in, such as ``"Session.run"``; ``""`` for the
+            module's top level.
     """
 
     path: str
     line: int
     rule: str
     name: str
+    function: str = ""
+
+    @property
+    def key(self) -> tuple[str, str, str, str]:
+        """The entry of the policy's exceptions that would admit it."""
+        return self.path, self.function, self.rule, self.name
 
     def __str__(self) -> str:
-        """Say where, why and what, as ``path:line: why: what``."""
-        return f"{self.path}:{self.line}: {RULES[self.rule]}: {self.name}"
+        """Say where, why and what, as ``path:line: why: what``, and the function it is in."""
+        where = f" (in {self.function})" if self.function else ""
+        return f"{self.path}:{self.line}: {RULES[self.rule]}: {self.name}{where}"
 
 
 class Scan:
     """A scan of modules under src/ for ways around the guard.
 
     Attributes:
-        findings: What was found, in order of path and line.
-        imported: The network modules each module imports, by path.
+        findings: What was found, in order of path and line, less what the policy's exceptions
+            admit.
+        imported: The network and program-starting modules each module uses, by path.
+        excepted: The policy's exceptions that admitted a finding.
     """
 
     def __init__(self, sources: Mapping[str, str], policy: Policy) -> None:
@@ -253,7 +385,8 @@ class Scan:
             check = _Check(module, self._program)
             found |= check.run()
             self.imported[module.path] = check.imported
-        self.findings = sorted(found)
+        self.excepted = {f.key for f in found if f.key in policy.exceptions}
+        self.findings = sorted(f for f in found if f.key not in policy.exceptions)
 
     def network_class(self, path: str, name: str) -> bool:
         """Say whether a class in a scanned module subclasses a network class.
@@ -345,11 +478,86 @@ def _module_name(path: str) -> str:
     return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
 
 
+def _absolute(name: str, package: str) -> str | None:
+    """Resolve a relative module name, such as ``".imap_adapter"``, as an import in a package.
+
+    Args:
+        name: The name, with a dot for each level up, starting from the package itself.
+        package: The package, such as ``"mail_archive.core"``.
+
+    Returns:
+        The absolute name, such as ``"mail_archive.core.imap_adapter"``; or None if it climbs
+        above the top-level package.
+    """
+    rest = name.lstrip(".")
+    level = len(name) - len(rest)
+    base = package.split(".") if package else []
+    if level > len(base):
+        return None
+    base = base[: len(base) - level + 1]
+    return ".".join([*base, rest] if rest else base)
+
+
+def _arguments(call: ast.Call, parameters: tuple[str, ...]) -> dict[str, ast.expr] | None:
+    """Match a call's arguments to a function's parameters.
+
+    Args:
+        call: The call.
+        parameters: The function's parameters, in order.
+
+    Returns:
+        Each argument given, by its parameter's name; or None if one is unpacked, as with
+        ``*args`` or ``**kwargs``, so the scan can't tell which is which.
+    """
+    if any(isinstance(arg, ast.Starred) for arg in call.args):
+        return None
+    if any(keyword.arg is None for keyword in call.keywords):
+        return None
+    arguments = dict(zip(parameters, call.args, strict=False))
+    arguments.update((str(keyword.arg), keyword.value) for keyword in call.keywords)
+    return arguments
+
+
+def _level(node: ast.expr | None) -> int | None:
+    """Read ``__import__``'s level: 0 for an absolute import, or how many levels up.
+
+    Args:
+        node: The argument, or None if it isn't given.
+
+    Returns:
+        The level, or None if it isn't a literal.
+    """
+    if node is None:
+        return 0
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return node.value
+    return None
+
+
+def _non_empty(node: ast.expr | None) -> bool | None:
+    """Say whether ``__import__``'s fromlist names anything, which makes it return the module.
+
+    Args:
+        node: The argument, or None if it isn't given.
+
+    Returns:
+        Whether it holds anything, or None if that can't be read.
+    """
+    if node is None or (isinstance(node, ast.Constant) and node.value is None):
+        return False
+    if isinstance(node, ast.Tuple | ast.List):
+        return bool(node.elts)
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return bool(node.value)
+    return None
+
+
 def _unreadable(name: str) -> str | None:
     """Find the module that runs code the scan can't read, if a qualified name is in one.
 
     Args:
-        name: The name, such as ``"importlib.util.spec_from_file_location"``.
+        name: The name, such as ``"importlib.util.spec_from_file_location"``, or
+            ``"importlib.abc._bootstrap_external"``, which importlib.abc hands on.
 
     Returns:
         The entry of ``_UNREADABLE`` it is in, such as ``"importlib.util"``; or None.
@@ -357,29 +565,117 @@ def _unreadable(name: str) -> str | None:
     for entry in _UNREADABLE:
         if name == entry or name.startswith(f"{entry}."):
             return entry
-    return None
+    # Handed on by another module. A one-part entry such as "code" counts only at the start,
+    # since an attribute can have its name, as HTTPError.code does.
+    return _root(name, {entry for entry in _UNREADABLE if "." in entry})
 
 
-def _root(name: str) -> str | None:
-    """Find the network module a qualified name is in, if any.
+def _is(name: str | None, entries: Set[str]) -> str | None:
+    """Say which entry a qualified name names, directly or as another module hands it on.
+
+    Args:
+        name: The name, such as ``"importlib.metadata.import_module"``, or None.
+        entries: What to look for, such as ``_IMPORTERS``.
+
+    Returns:
+        The entry the name ends in, such as ``"importlib.import_module"``; or None.
+    """
+    if name is None:
+        return None
+    parts = name.split(".")
+    found = [(where, entry) for entry in entries if (where := _match(entry, parts)) is not None]
+    found = [(where, entry) for where, entry in found if where[0] == len(parts)]
+    return max(found)[1] if found else None
+
+
+def _match(entry: str, parts: list[str]) -> tuple[int, int, int] | None:
+    """Find an entry's parts among a name's, in order, each as late as it can be.
+
+    Args:
+        entry: The entry, such as ``"http.client"``.
+        parts: The name's parts, such as ``["http", "cookiejar", "http", "client"]``.
+
+    Returns:
+        Where the entry's last part ends, how many of its parts run together up to there, and
+        how many parts it has, such as ``(4, 2, 2)``; or None if its parts aren't there in
+        order.
+    """
+    positions: list[int] = []
+    position = len(parts)
+    for part in reversed(entry.split(".")):
+        position = next((i for i in range(position - 1, -1, -1) if parts[i] == part), -1)
+        if position < 0:
+            return None
+        positions.append(position)
+    run = 1
+    while run < len(positions) and positions[run] == positions[run - 1] - 1:
+        run += 1
+    return positions[0] + 1, run, len(positions)
+
+
+def _root(name: str, entries: Set[str] = _RESTRICTED) -> str | None:
+    """Find the network module, or the module that starts programs, that a qualified name is in.
+
+    A module can hand on another as an attribute: ``email.utils.socket`` is socket, and
+    ``http.cookiejar.http.client`` is http.client. So an entry's parts count wherever they
+    appear in order, as ``multiprocessing.managers.connection`` reaches
+    ``multiprocessing.connection``.
 
     Args:
         name: The name, such as ``"imapclient.tls.IMAP4_TLS"``.
+        entries: What to look for; by default, :data:`NETWORK` and :data:`PROCESSES`.
 
     Returns:
-        The innermost entry of :data:`NETWORK` that the name is in, such as ``"socket"`` for
-        ``"ssl.socket.create_connection"``, which ssl hands on; or None.
+        The innermost entry the name is in, the one whose last part comes latest, such as
+        ``"socket"`` for ``"ssl.socket.create_connection"``, which ssl hands on; or None. Of
+        two that end together, the one whose parts run together further wins, then the longer:
+        ``"asyncio.subprocess"`` over ``"subprocess"``.
     """
     parts = name.split(".")
     if parts[0] == "mail_archive":
         return None
-    found = None
-    for end in range(1, len(parts) + 1):
-        if (prefix := ".".join(parts[:end])) in NETWORK:
-            found = prefix
-        elif end > 1 and parts[end - 1] in _TOP_LEVEL:
-            found = parts[end - 1]
-    return found
+    found = [(where, entry) for entry in entries if (where := _match(entry, parts)) is not None]
+    return max(found)[1] if found else None
+
+
+def _restricted_rule(root: str) -> str:
+    """Name the rule that using a module, outside the modules that may, breaks.
+
+    Args:
+        root: An entry of :data:`NETWORK` or :data:`PROCESSES`.
+
+    Returns:
+        ``"process"`` for a module that starts programs, else ``"import"``.
+    """
+    return "process" if root in PROCESSES else "import"
+
+
+def _namespace_keys(
+    method: str, call: ast.Call
+) -> tuple[ast.expr_context, list[ast.expr | None]] | None:
+    """Read the attributes that a method of an object's namespace reads, sets or deletes.
+
+    Args:
+        method: The method, such as ``"update"`` in ``vars(x).update(name=value)``.
+        call: Its call.
+
+    Returns:
+        What it does with them, and each attribute's name as given, None for one the scan can't
+        read; or None for a method that hands out or changes the whole namespace, such as
+        ``values``.
+    """
+    if method in _NAMESPACE_KEYS:
+        return _NAMESPACE_KEYS[method](), [call.args[0] if call.args else None]
+    if method == "update":
+        keys: list[ast.expr | None] = []
+        for argument in call.args:
+            if isinstance(argument, ast.Dict):
+                keys += argument.keys
+            else:
+                keys.append(None)
+        keys += [None if k.arg is None else ast.Constant(k.arg) for k in call.keywords]
+        return ast.Store(), keys
+    return None
 
 
 class _Module:
@@ -391,12 +687,18 @@ class _Module:
         tree: Its syntax tree.
         parent: Each node's parent.
         scope: The classes and functions each node is in, such as ``("Session", "run")``.
-        annotations: The nodes inside annotations, which never open or write a connection.
+        annotations: The nodes inside annotations that make no call, which may name an IMAP
+            class without building one. Annotations run when they are evaluated, as
+            ``@dataclass`` evaluates them, so every other rule applies to them.
         bindings: Each name an import binds, and what it names, such as ``"Client"`` to
             ``"imapclient.IMAPClient"``.
         classes: The classes defined at the top level, by name.
         defined: Every name the module defines or assigns, so a local ``compile`` isn't taken
             for the built-in one.
+        star_imports: The modules imported with ``*`` that the scan doesn't read, such as
+            ``"os"``.
+        shadowed: The names an import binds that something else binds too, such as a class of
+            the same name, so that they may not name what the import does.
     """
 
     def __init__(self, path: str, source: str) -> None:
@@ -417,6 +719,8 @@ class _Module:
         self.bindings: dict[str, str] = {}
         self.classes: dict[str, ast.ClassDef] = {}
         self.defined: set[str] = set()
+        self.star_imports: set[str] = set()
+        self.shadowed: set[str] = set()
         stack: list[tuple[ast.AST, tuple[str, ...]]] = [(self.tree, ())]
         while stack:
             node, scope = stack.pop()
@@ -427,6 +731,7 @@ class _Module:
                 self.parent[child] = node
                 self.scope[child] = scope
                 stack.append((child, scope))
+        self.shadowed |= self.bindings.keys() & self.defined
 
     def _index(self, node: ast.AST, scope: tuple[str, ...]) -> None:
         """Note what one node binds, defines or annotates.
@@ -438,15 +743,17 @@ class _Module:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.asname:
-                    self.bindings[alias.asname] = alias.name
+                    self._bind(alias.asname, alias.name)
                 else:
                     top = alias.name.partition(".")[0]
-                    self.bindings[top] = top
+                    self._bind(top, top)
         elif isinstance(node, ast.ImportFrom):
             base = self.imported_from(node)
             for alias in node.names:
-                if alias.name != "*":
-                    self.bindings[alias.asname or alias.name] = f"{base}.{alias.name}"
+                if alias.name == "*":
+                    self.star_imports.add(base)
+                else:
+                    self._bind(alias.asname or alias.name, f"{base}.{alias.name}")
         elif isinstance(node, ast.ClassDef):
             self.defined.add(node.name)
             if not scope:
@@ -458,15 +765,36 @@ class _Module:
             every += [arg for arg in (arguments.vararg, arguments.kwarg) if arg is not None]
             for annotation in [node.returns, *(arg.annotation for arg in every)]:
                 if annotation is not None:
-                    self.annotations.update(ast.walk(annotation))
+                    self._annotation(annotation)
         elif isinstance(node, ast.AnnAssign):
-            self.annotations.update(ast.walk(node.annotation))
+            self._annotation(node.annotation)
         elif isinstance(node, ast.TypeAlias):
-            self.annotations.update(ast.walk(node.value))
+            self._annotation(node.value)
         elif isinstance(node, ast.arg):
             self.defined.add(node.arg)
         elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
             self.defined.add(node.id)
+
+    def _bind(self, name: str, target: str) -> None:
+        """Note what an import binds a name to.
+
+        Args:
+            name: The name, such as ``"Client"``.
+            target: What it names, such as ``"imapclient.IMAPClient"``.
+        """
+        if self.bindings.get(name, target) != target:
+            self.shadowed.add(name)
+        self.bindings[name] = target
+
+    def _annotation(self, annotation: ast.expr) -> None:
+        """Note the nodes of an annotation, if it makes no call.
+
+        Args:
+            annotation: The annotation.
+        """
+        nodes = list(ast.walk(annotation))
+        if not any(isinstance(node, _RUNS) for node in nodes):
+            self.annotations.update(nodes)
 
     def imported_from(self, node: ast.ImportFrom) -> str:
         """Name the module a ``from ... import`` reads, resolving a relative import.
@@ -483,6 +811,52 @@ class _Module:
         base = base[: len(base) - node.level + 1]
         return ".".join([*base, node.module] if node.module else base)
 
+    def imported_by(self, function: str, call: ast.Call) -> tuple[str | None, str | None]:
+        """Read an import by name, such as ``importlib.import_module("socket")``.
+
+        Args:
+            function: The importer, a key of ``_IMPORTERS``.
+            call: The call.
+
+        Returns:
+            The module or name it imports, and what the call returns, both qualified: for
+            ``__import__("http.client")``, ``"http.client"`` and ``"http"``. ``(None, None)``
+            if the scan can't tell.
+        """
+        arguments = _arguments(call, _IMPORTERS[function])
+        name = _literal(arguments.get("name")) if arguments is not None else None
+        if arguments is None or name is None:
+            return None, None
+        if function == "pkgutil.resolve_name":
+            name = name.replace(":", ".")
+            return name, name
+        if function == "importlib.import_module":
+            if name.startswith("."):
+                package = self._package_named(arguments.get("package"))
+                name = None if package is None else _absolute(name, package)
+            return name, name
+        level, fromlist = _level(arguments.get("level")), _non_empty(arguments.get("fromlist"))
+        if level is None or fromlist is None:
+            return None, None
+        imported = _absolute("." * level + name, self._package) if level else name
+        if fromlist or imported is None:
+            return imported, imported
+        top = name.partition(".")[0]
+        return imported, _absolute("." * level + top, self._package) if level else top
+
+    def _package_named(self, node: ast.expr | None) -> str | None:
+        """Read the package a relative ``import_module`` resolves its name against.
+
+        Args:
+            node: The argument, or None if it isn't given.
+
+        Returns:
+            The package, or None if it can't be read.
+        """
+        if isinstance(node, ast.Name) and node.id == "__package__" and node.id not in self.defined:
+            return self._package
+        return _literal(node)
+
     def qualified(self, node: ast.AST) -> str | None:
         """Say what a name or a chain of attributes refers to, through the imports.
 
@@ -491,30 +865,52 @@ class _Module:
 
         Returns:
             The qualified name, such as ``"imaplib.IMAP4"``: a class defined here gets this
-            module's name, an unbound built-in gets ``builtins``, and a module named by a
-            literal in ``sys.modules`` or ``import_module`` gets that name. None if the node
-            doesn't start from one of those.
+            module's name, an unbound built-in gets ``builtins``, as does ``__builtins__``, a
+            name read from ``__builtins__`` or ``globals()`` by a literal is that name, and a
+            module named by a literal in ``sys.modules`` or an import by name gets that name.
+            None if the node doesn't start from one of those.
         """
         if isinstance(node, ast.Name):
             if node.id in self.bindings:
                 return self.bindings[node.id]
             if node.id in self.classes:
                 return f"{self.name}.{node.id}"
+            if node.id == "__builtins__" and node.id not in self.defined:
+                return "builtins"
             if node.id in _BUILTINS and node.id not in self.defined:
                 return f"builtins.{node.id}"
             return None
         if isinstance(node, ast.Attribute):
             base = self.qualified(node.value)
+            if base is not None and node.attr == "__builtins__":
+                return "builtins"  # Every module's __builtins__ is the same.
             return None if base is None else f"{base}.{node.attr}"
-        if isinstance(node, ast.Subscript) and self.qualified(node.value) == "sys.modules":
-            return _literal(node.slice)
-        if isinstance(node, ast.Call) and node.args and (name := _literal(node.args[0])):
-            function = self.qualified(node.func)
-            if function == "importlib.import_module":
-                return name
-            if function in ("builtins.__import__", "importlib.__import__"):
-                return name.partition(".")[0]
+        if isinstance(node, ast.Subscript) and (key := _literal(node.slice)) is not None:
+            if self._globals(node.value):
+                return self.qualified(ast.Name(id=key, ctx=ast.Load()))
+            base = self.qualified(node.value)
+            if _is(base, {"sys.modules"}):
+                return key
+            return f"builtins.{key}" if base == "builtins" else None
+        if isinstance(node, ast.Call):
+            if importer := _is(self.qualified(node.func), _IMPORTERS.keys()):
+                return self.imported_by(importer, node)[1]
         return None
+
+    def _globals(self, node: ast.AST) -> bool:
+        """Say whether a node is ``globals()``, this module's namespace.
+
+        Args:
+            node: The node.
+
+        Returns:
+            True for a call of the built-in ``globals`` with no arguments.
+        """
+        return (
+            isinstance(node, ast.Call)
+            and not node.args
+            and self.qualified(node.func) == "builtins.globals"
+        )
 
 
 class _Program:
@@ -561,8 +957,8 @@ class _Program:
                 break
             name = module.bindings[attribute] + rest
         head, _, tail = name.partition(".")
-        if head == "asyncio" and tail.partition(".")[0] in ASYNCIO_STREAMS:
-            name = f"asyncio.streams.{tail}"
+        if head == "asyncio" and (submodule := _ASYNCIO_EXPORTS.get(tail.partition(".")[0])):
+            name = f"{submodule}.{tail}"
         return name
 
     def split(self, name: str) -> tuple[_Module | None, str, str]:
@@ -612,7 +1008,7 @@ class _Program:
         name = self.canonical(module.qualified(base))
         if name is None:
             return _last(base) in IMAP_CLASSES
-        return _root(name) is not None or self.network_class(name)
+        return _root(name, NETWORK) is not None or self.network_class(name)
 
 
 class _Check:
@@ -629,12 +1025,16 @@ class _Check:
         self.program = program
         self.policy = program.policy
         entry = self.policy.allowlist.get(module.path)
-        self.listed = entry is not None
         self.allowed = frozenset(entry[0]) if entry else frozenset()
+        # A module the allowlist gives a network module may hold a socket: each one is followed,
+        # and may only be checked. Elsewhere, reaching one at all fails.
+        self.networked = bool(self.allowed & NETWORK)
         self.imported: set[str] = set()  # The network modules this module imports.
         self.unreadable: set[str] = set()  # The modules it imports that the scan can't read.
         self.exempt: set[ast.AST] = set()
         self.looked_up: list[ast.Attribute] = []  # Attributes named by strings, as getattr does.
+        self.socket_names: set[str] = set()  # In a networked module, names that hold a socket.
+        self.socket_attributes: set[str] = set(SOCKET_ATTRIBUTES)
         self.found: set[Finding] = set()
 
     def run(self) -> set[Finding]:
@@ -645,6 +1045,8 @@ class _Check:
         """
         nodes = list(ast.walk(self.module.tree))
         self._find_guard_write(nodes)
+        if self.networked:
+            self._find_sockets(nodes)
         for node in nodes:
             if isinstance(node, ast.Import | ast.ImportFrom):
                 self._check_import(node)
@@ -653,7 +1055,9 @@ class _Check:
                 self._check_class(node)
             elif isinstance(node, ast.Name | ast.Attribute):
                 self._check_reference(node)
-        if self.listed:
+            elif isinstance(node, ast.Subscript) and self.module.qualified(node) is not None:
+                self._check_reference(node)  # __builtins__["__import__"], globals()["x"]
+        if self.networked:
             self._check_sockets(nodes)
         return self.found
 
@@ -665,7 +1069,9 @@ class _Check:
             rule: The rule it breaks.
             name: What breaks it.
         """
-        self.found.add(Finding(self.module.path, getattr(node, "lineno", 0), rule, name))
+        function = ".".join(self.module.scope.get(node, ()))
+        line = getattr(node, "lineno", 0)
+        self.found.add(Finding(self.module.path, line, rule, name, function))
 
     def _canonical(self, node: ast.AST) -> str | None:
         """Say what a node names, followed through every module that hands it on.
@@ -677,6 +1083,14 @@ class _Check:
             The qualified name, or None.
         """
         return self.program.canonical(self.module.qualified(node))
+
+    def _in_the_guard(self) -> bool:
+        """Say whether this module is the guard's own.
+
+        Returns:
+            True for the module :data:`Policy.guard_write` names.
+        """
+        return self.module.path == self.policy.guard_write[0]
 
     def _foreign_class(self, name: str) -> bool:
         """Say whether a name is another module's network class.
@@ -746,7 +1160,7 @@ class _Check:
         elif (root := _root(name)) is not None:
             self.imported.add(root)
             if root not in self.allowed:
-                self._add(node, "import", root)
+                self._add(node, _restricted_rule(root), root)
         elif self._foreign_class(name):
             self._add(node, "open", name.rpartition(".")[2])
 
@@ -764,19 +1178,33 @@ class _Check:
             return
         imaplib = IMAP_CLASSES - {"IMAPClient"}
         names = [(self._canonical(base) or _last(base) or "").rpartition(".")[2] for base in bases]
-        if (
-            imaplib.intersection(names)
-            and self._canonical(node.bases[0]) != self.program.guard_class
+        first = node.bases[0]
+        if imaplib.intersection(names) and (
+            self._canonical(first) != self.program.guard_class or self._shadowed(first)
         ):
             self._add(node, "guard first", node.name)
 
-    def _check_reference(self, node: ast.Name | ast.Attribute) -> None:
+    def _shadowed(self, node: ast.expr) -> bool:
+        """Say whether the name a chain of attributes starts from is bound twice in the module.
+
+        Args:
+            node: The chain, such as ``GuardedConnection`` or ``imap_guard.GuardedConnection``.
+
+        Returns:
+            True if an import binds its first name, and something else binds it too, such as a
+            class of the same name.
+        """
+        while isinstance(node, ast.Attribute):
+            node = node.value
+        return isinstance(node, ast.Name) and node.id in self.module.shadowed
+
+    def _check_reference(self, node: ast.Name | ast.Attribute | ast.Subscript) -> None:
         """Check one name or attribute, wherever it appears.
 
         Args:
-            node: The node.
+            node: The node, or an item of ``__builtins__`` or ``globals()`` named by a literal.
         """
-        if node in self.module.annotations or node in self.exempt:
+        if node in self.exempt:
             return
         canonical = self._canonical(node)
         # What is named, not what it is called here: "write" for put after `from os import write
@@ -793,7 +1221,7 @@ class _Check:
 
     def _rule(
         self,
-        node: ast.Name | ast.Attribute,
+        node: ast.Name | ast.Attribute | ast.Subscript,
         canonical: str | None,
         name: str,
         call: ast.Call | None,
@@ -809,23 +1237,46 @@ class _Check:
         Returns:
             The rule and what breaks it, or None.
         """
-        if canonical in _RUNS_CODE:
+        if _is(canonical, _RUNS_CODE) or (_is(canonical, _BUILDS_FUNCTIONS) and call is not None):
             return "unreadable", name
-        if name in WRITERS:
+        if _is(canonical, _GC_FINDERS):
+            return "objects", name
+        if name in WRITERS and not self._own_send(node, canonical, name):
             return "write", name
         if name in DESCRIPTOR_WRITERS and self._is_os(node, canonical):
             return "write", f"os.{name}"
+        if name in PROCESS_FUNCTIONS and self._is_os(node, canonical):
+            return self._starts(f"os.{name}", f"os.{name}")
+        if name in PROCESS_METHODS and _root(canonical or "") is None:
+            return self._starts("asyncio.subprocess", name)
         if name == "wire_guard" or self._changes_the_guard(node):
-            return None if self.module.path == self.policy.guard_write[0] else ("guard state", name)
+            return None if self._in_the_guard() else ("guard state", name)
         if name in _PAST_THE_GUARD or (canonical == "builtins.super" and call and call.args):
             return "past the guard", name
         if name == "_create_IMAP4":
             return "imap", name
-        if self._is_imap_class(name, canonical) and not self._reads_attribute_of(node):
+        if (
+            self._is_imap_class(name, canonical)
+            and not self._reads_attribute_of(node)
+            and node not in self.module.annotations
+        ):
             return "imap", canonical or name
         if name in OPENERS and self._opens(canonical, name):
             return "open", name
         return None
+
+    def _starts(self, entry: str, name: str) -> tuple[str, str] | None:
+        """Note a way to start another program, and find it unless the module may.
+
+        Args:
+            entry: What the module needs on its allowlist line, such as ``"os.system"``.
+            name: What starts the program, as a finding names it.
+
+        Returns:
+            The rule and what breaks it, or None if the allowlist gives the module the entry.
+        """
+        self.imported.add(entry)
+        return None if entry in self.allowed else ("process", name)
 
     def _check_attribute(self, node: ast.Attribute, canonical: str | None) -> None:
         """Check an attribute for a network module, a network class, or a socket.
@@ -835,7 +1286,7 @@ class _Check:
             canonical: What it names, if that can be followed.
         """
         if canonical is None:
-            if not self.listed and node.attr in SOCKET_HANDLES and not self._handle_below(node):
+            if not self.networked and node.attr in SOCKET_HANDLES and not self._handle_below(node):
                 self._add(node, "socket", node.attr)
             return
         # Each is reported once: where the chain first reaches it, unless an import did.
@@ -846,18 +1297,21 @@ class _Check:
         elif (root := _root(canonical)) is not None:
             first = _root(below) != root
             if first and root not in self.allowed and root not in self.imported:
-                self._add(node, "import", root)
+                self._add(node, _restricted_rule(root), root)
         elif self._foreign_class(canonical):
             self._add(node, "open", node.attr)
 
     def _check_lookup_by_name(
         self,
-        node: ast.Name | ast.Attribute,
+        node: ast.Name | ast.Attribute | ast.Subscript,
         canonical: str | None,
         name: str,
         call: ast.Call | None,
     ) -> bool:
         """Check a module or an attribute named by a string, as ``getattr`` names one.
+
+        A function that looks up names, handed to other code rather than called, as in
+        ``functools.partial(getattr, sock, "sendall")``, looks up names the scan can't read.
 
         Args:
             node: The name or attribute that does the lookup, such as ``getattr``.
@@ -868,45 +1322,72 @@ class _Check:
         Returns:
             True if the node looks something up by name, whether or not the name can be read.
         """
-        parent = self.module.parent.get(node)
-        if canonical == "sys.modules":
-            self._check_named_module(node, self._module_key(node))
-        elif canonical in _IMPORTERS:
-            self._check_named_module(node, call.args[0] if call and call.args else None)
-        elif canonical in _LOOKUPS:
-            if call is not None and len(call.args) > 1:
-                self._check_lookup(call, call.args[0], call.args[1], _LOOKUPS[canonical]())
-        elif canonical in _OPERATOR_LOOKUPS:
-            if call is not None and call.args:
-                self._check_lookup(call, None, call.args[0], ast.Load())
-        elif canonical == "builtins.vars":
-            subscript = self.module.parent.get(call) if call is not None else None
-            if isinstance(subscript, ast.Subscript) and subscript.value is call and call.args:
-                self._check_lookup(subscript, call.args[0], subscript.slice, subscript.ctx)
-        elif isinstance(node, ast.Attribute) and name == "__dict__":
-            if isinstance(parent, ast.Subscript) and parent.value is node:
-                self._check_lookup(parent, node.value, parent.slice, parent.ctx)
-        elif isinstance(node, ast.Attribute) and name in _DUNDER_LOOKUPS and call is not None:
-            if len(call.args) > 1 and _literal(call.args[1]) is not None:
-                owner, key = call.args[0], call.args[1]  # object.__setattr__(conn, "send", f)
+        if _is(canonical, {"sys.modules"}):
+            self._check_named_module(node, _literal(self._module_key(node)), name)
+        elif importer := _is(canonical, _IMPORTERS.keys()):
+            imported = None if call is None else self.module.imported_by(importer, call)[0]
+            self._check_named_module(node, imported, name)
+        elif lookup := _is(canonical, _LOOKUPS.keys()):
+            if self._readable(call, 2):
+                self._check_lookup(call, call.args[0], call.args[1], _LOOKUPS[lookup]())
             else:
-                owner, key = node.value, call.args[0] if call.args else None
-            self._check_lookup(call, owner, key, _DUNDER_LOOKUPS[name]())
+                self._add(node, "unreadable", name)
+        elif _is(canonical, _OPERATOR_LOOKUPS):
+            if self._readable(call, 1):
+                self._check_lookup(call, None, call.args[0], ast.Load())
+            else:
+                self._add(node, "unreadable", name)
+        elif _is(canonical, {"builtins.vars"}):
+            if call is None or not self._readable(call, len(call.args)):
+                self._add(node, "unreadable", name)
+            elif call.args:
+                self._check_namespace(call, call.args[0])
+        elif isinstance(node, ast.Attribute) and name == "__dict__":
+            self._check_namespace(node, node.value)
+        elif (
+            isinstance(node, ast.Attribute)
+            and name in _DUNDER_LOOKUPS
+            and isinstance(node.ctx, ast.Load)
+        ):
+            context, bound = _DUNDER_LOOKUPS[name]
+            if not self._readable(call, bound):
+                self._add(node, "unreadable", name)
+            elif len(call.args) > bound:  # object.__setattr__(conn, "send", f)
+                self._check_lookup(call, call.args[0], call.args[1], context())
+            else:  # conn.__setattr__("send", f)
+                self._check_lookup(call, node.value, call.args[0], context())
         else:
             return False
         return True
 
-    def _check_named_module(self, node: ast.AST, key: ast.AST | None) -> None:
+    def _readable(self, call: ast.Call | None, count: int) -> bool:
+        """Say whether a lookup's call gives the arguments it needs, none of them unpacked.
+
+        Args:
+            call: The call, or None if the lookup isn't called.
+            count: How many arguments it needs.
+
+        Returns:
+            True if the call has that many positional arguments, and none is ``*args``.
+        """
+        return (
+            call is not None
+            and len(call.args) >= count
+            and not any(isinstance(arg, ast.Starred) for arg in call.args)
+        )
+
+    def _check_named_module(self, node: ast.AST, target: str | None, name: str) -> None:
         """Check a module named by a string, as ``import_module`` or ``sys.modules`` name one.
 
         Args:
             node: Where it is named.
-            key: The name given, or None if there is none to read.
+            target: The module named, or None if there is none to read.
+            name: What names it, such as ``"import_module"``.
         """
-        if (target := _literal(key)) is not None:
+        if target is not None:
             self._check_imported(node, target)
         else:
-            self._add(node, "unreadable", _last(node) or "")
+            self._add(node, "unreadable", name)
 
     def _module_key(self, node: ast.AST) -> ast.AST | None:
         """Find the name ``sys.modules`` is read with: ``sys.modules[...]`` or ``.get(...)``.
@@ -926,6 +1407,36 @@ class _Check:
                 return call.args[0]
         return None
 
+    def _check_namespace(self, namespace: ast.expr, owner: ast.expr) -> None:
+        """Check what is done with an object's namespace, ``vars(x)`` or ``x.__dict__``.
+
+        An attribute read, set or deleted by a literal counts as that attribute, as in
+        ``vars(x)["send"]`` or ``vars(x).update(send=f)``. Any other use hands out or changes
+        every attribute at once, which fails for the guard's module and the allowlist's.
+
+        Args:
+            namespace: The namespace, as written.
+            owner: The object it belongs to.
+        """
+        parent = self.module.parent.get(namespace)
+        if isinstance(parent, ast.Subscript) and parent.value is namespace:
+            self._check_lookup(parent, owner, parent.slice, parent.ctx)
+            return
+        call = self.module.parent.get(parent) if parent is not None else None
+        if (
+            isinstance(parent, ast.Attribute)
+            and parent.value is namespace
+            and isinstance(call, ast.Call)
+            and call.func is parent
+            and (keys := _namespace_keys(parent.attr, call)) is not None
+        ):
+            context, names = keys
+            for key in names:
+                self._check_lookup(call, owner, key, context)
+            return
+        if self._protected(owner) and not self._in_the_guard():
+            self._add(namespace, "guard state", self._owner_name(owner))
+
     def _check_lookup(
         self, where: ast.AST, owner: ast.expr | None, key: ast.AST | None, context: ast.expr_context
     ) -> None:
@@ -935,32 +1446,71 @@ class _Check:
             where: The lookup.
             owner: What the attribute is read from, or None when the lookup doesn't say, as in
                 ``operator.methodcaller("sendall")``.
-            key: The attribute's name. A name built at run time can't be checked.
+            key: The attribute's name. A name built at run time can't be checked, and fails on
+                the guard's module, the allowlist's, and their classes.
             context: Whether the attribute is read, assigned or deleted.
         """
         if (attribute := _literal(key)) is None:
+            if owner is not None and self._protected(owner) and not self._in_the_guard():
+                self._add(where, "guard state", self._owner_name(owner))
             return
         for part in attribute.split("."):
             # An owner the lookup doesn't name gets a name no import or built-in can have.
             value = owner if owner is not None else ast.Name(id="?", ctx=ast.Load())
             node = ast.copy_location(ast.Attribute(value=value, attr=part, ctx=context), where)
             self.module.parent[node] = where
+            self.module.scope[node] = self.module.scope.get(where, ())
             self.looked_up.append(node)
             self._check_reference(node)
 
-    def _is_os(self, node: ast.Name | ast.Attribute, canonical: str | None) -> bool:
-        """Say whether a write function belongs to os, under any name.
+    def _protected(self, owner: ast.expr) -> bool:
+        """Say whether something belongs to the guard, or to a module on the allowlist.
+
+        Args:
+            owner: What an attribute belongs to, as written.
+
+        Returns:
+            True for the guard module, a module on the allowlist, anything in them, or a
+            guarded class.
+        """
+        name = self._canonical(owner) or ""
+        for module in self.program.protected:
+            if name == module or name.startswith(f"{module}."):
+                return True
+        return self.program.network_class(name)
+
+    def _owner_name(self, owner: ast.expr) -> str:
+        """Name what an attribute belongs to, for a finding.
+
+        Args:
+            owner: What it belongs to, as written.
+
+        Returns:
+            The last part of its name, such as ``"imap_guard"``.
+        """
+        return (self._canonical(owner) or _dotted(owner) or "?").rpartition(".")[2]
+
+    def _is_os(self, node: ast.Name | ast.Attribute | ast.Subscript, canonical: str | None) -> bool:
+        """Say whether a function belongs to os, under any name.
 
         Args:
             node: The name or attribute, such as ``write`` or ``shutil.os.write``.
             canonical: What it names, if that can be followed.
 
         Returns:
-            True for ``os.write``, ``posix.write``, ``from os import write`` and the like.
+            True for ``os.write``, ``posix.write``, ``from os import write`` and the like, and
+            for a name the module doesn't define after ``from os import *``.
         """
         if canonical is not None and canonical.partition(".")[0] in _OS:
             return canonical.count(".") == 1
-        return isinstance(node, ast.Attribute) and _last(node.value) in _OS
+        if isinstance(node, ast.Attribute):
+            return _last(node.value) in _OS
+        return (
+            isinstance(node, ast.Name)
+            and canonical is None
+            and node.id not in self.module.defined
+            and bool(self.module.star_imports & _OS)
+        )
 
     def _is_imap_class(self, name: str, canonical: str | None) -> bool:
         """Say whether a name is one of imaplib's or IMAPClient's connection classes.
@@ -1009,7 +1559,30 @@ class _Check:
             return True
         return root in self.allowed and OPENERS[name] not in self.allowed
 
-    def _changes_the_guard(self, node: ast.Name | ast.Attribute) -> bool:
+    def _own_send(
+        self, node: ast.Name | ast.Attribute | ast.Subscript, canonical: str | None, name: str
+    ) -> bool:
+        """Say whether a ``send`` in a module allowed a network module is the module's own.
+
+        Such a module may define and call a ``send()`` of its own, as #19's composer will,
+        since the scan follows its sockets. One on a socket, or on a network module's class, as
+        in ``imaplib.IMAP4.send``, still writes around the guard.
+
+        Args:
+            node: The name or attribute.
+            canonical: What it names, if that can be followed.
+            name: The last part of what it names.
+
+        Returns:
+            True for a ``send`` in a module allowed a network module that is neither.
+        """
+        if name != "send" or not self.networked:
+            return False
+        if canonical is not None and _root(canonical, NETWORK) is not None:
+            return False
+        return not (isinstance(node, ast.Attribute) and self._is_socket(node.value))
+
+    def _changes_the_guard(self, node: ast.Name | ast.Attribute | ast.Subscript) -> bool:
         """Say whether an attribute assignment or deletion changes the guard or network code.
 
         Args:
@@ -1022,11 +1595,7 @@ class _Check:
         """
         if not isinstance(node, ast.Attribute) or isinstance(node.ctx, ast.Load):
             return False
-        owner = self._canonical(node.value) or ""
-        for module in self.program.protected:
-            if owner == module or owner.startswith(f"{module}."):
-                return True
-        return self.program.network_class(owner)
+        return self._protected(node.value)
 
     def _handle_below(self, node: ast.Attribute) -> bool:
         """Say whether an attribute chain already reached a socket before this attribute.
@@ -1048,12 +1617,11 @@ class _Check:
         return False
 
     def _check_sockets(self, nodes: list[ast.AST]) -> None:
-        """Check that each socket, in a module on the allowlist, is only checked.
+        """Check that a module the allowlist gives a network module only checks its sockets.
 
         Args:
             nodes: The module's nodes. Attributes named by strings are checked too.
         """
-        sockets = self._socket_names(nodes)
         for node in [*nodes, *self.looked_up]:
             if isinstance(node, ast.Attribute) and node.attr == "socket":
                 parent = self.module.parent.get(node)
@@ -1061,25 +1629,24 @@ class _Check:
                     if self._canonical(node) is None:
                         self._add(node, "socket use", "socket")
                 continue
-            if not isinstance(node, ast.expr) or not self._is_socket(node, sockets):
+            if not isinstance(node, ast.expr) or not self._is_socket(node):
                 continue
             if isinstance(node, ast.Name | ast.Attribute) and not isinstance(node.ctx, ast.Load):
                 continue
             if (use := self._socket_use(node)) is not None:
                 self._add(node, "socket use", use)
 
-    def _socket_names(self, nodes: list[ast.AST]) -> set[str]:
-        """Find the names a socket is bound to, as ``sock`` in ``sock = client.socket()``.
+    def _find_sockets(self, nodes: list[ast.AST]) -> None:
+        """Find the names a socket is bound to, and the attributes it is kept in.
+
+        After ``sock = client.socket()`` the name ``sock`` holds a socket; after
+        ``self._raw = client.socket()``, both ``self._raw`` and any attribute named ``_raw``.
 
         Args:
             nodes: The module's nodes.
-
-        Returns:
-            The dotted names, such as ``"sock"`` or ``"self._sock"``.
         """
-        names: set[str] = set()
         while True:
-            before = len(names)
+            before = len(self.socket_names), len(self.socket_attributes)
             for node in nodes:
                 if isinstance(node, ast.Assign):
                     pairs = [(target, node.value) for target in node.targets]
@@ -1090,17 +1657,19 @@ class _Check:
                 else:
                     continue
                 for target, value in pairs:
-                    if self._is_socket(value, names):
-                        names.update(_targets(target))
-            if len(names) == before:
-                return names
+                    if self._is_socket(value):
+                        for name in _targets(target):
+                            self.socket_names.add(name)
+                            if "." in name:
+                                self.socket_attributes.add(name.rpartition(".")[2])
+            if (len(self.socket_names), len(self.socket_attributes)) == before:
+                return
 
-    def _is_socket(self, node: ast.expr, names: set[str]) -> bool:
+    def _is_socket(self, node: ast.expr) -> bool:
         """Say whether an expression is a socket, or a file over one.
 
         Args:
             node: The expression.
-            names: The names known to hold a socket.
 
         Returns:
             True for a socket attribute such as ``conn.sock``, a call that returns a socket,
@@ -1108,13 +1677,11 @@ class _Check:
         """
         while isinstance(node, ast.Await):
             node = node.value
-        if isinstance(node, ast.Attribute) and node.attr in SOCKET_ATTRIBUTES:
+        if isinstance(node, ast.Attribute) and node.attr in self.socket_attributes:
             return self._canonical(node) is None
         if isinstance(node, ast.Call):
-            function = _last(node.func)
-            if function == "socket" or function in OPENERS:
-                return True
-        return _dotted(node) in names
+            return _last(node.func) in SOCKET_MAKERS
+        return _dotted(node) in self.socket_names
 
     def _socket_use(self, node: ast.expr) -> str | None:
         """Say what is done with a socket, if it is more than checking it.

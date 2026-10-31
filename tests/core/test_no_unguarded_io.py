@@ -3,62 +3,94 @@
 Phase 1 code must be physically unable to write to a server. The wire guard, in
 ``core/imap_guard.py``, sits on the send path of every IMAP connection the adapter builds, and
 refuses any command that could change the server. Code that opened a connection of its own,
-wrote to a connection's socket some other way, or changed the guard, would get around it.
+wrote to a connection's socket some other way, started a program that connects for it, or changed
+the guard, would get around it.
 
 These tests read the syntax tree of every module under ``src/``, never importing one, and fail
 on each way around the guard that the scan can see. The scan is in ``network_scan.py``, beside
-this module; the policy is here: :data:`ALLOWLIST`, :data:`GUARDED_CLASSES` and
-:data:`GUARD_WRITE`. Code under ``tests/`` is left out: it talks to the scripted server and to
+this module; the policy is here: :data:`ALLOWLIST`, :data:`GUARDED_CLASSES`, :data:`GUARD_WRITE`
+and :data:`EXCEPTIONS`. Code under ``tests/`` is left out: it talks to the scripted server and to
 Dovecot on purpose.
 
 **In every module**, the allowlist's included, the scan fails on:
 
 - an IMAP connection without the guard: any use of an imaplib or IMAPClient class other than
-  reading an attribute (``imaplib.IMAP4.error``) or naming it in an annotation. That covers
-  calling one under any name (``from imapclient import IMAPClient as Client``), binding it to
-  another name, and handing it to other code; and IMAPClient's own ``_create_IMAP4``;
+  reading an attribute (``imaplib.IMAP4.error``) or naming it in an annotation that makes no
+  call. That covers calling one under any name (``from imapclient import IMAPClient as
+  Client``), binding it to another name, and handing it to other code; and IMAPClient's own
+  ``_create_IMAP4``;
 - a subclass of a network class that :data:`GUARDED_CLASSES` doesn't list. A listed subclass of
   an imaplib class must name ``GuardedConnection`` first, so the guard's ``send()`` is the one
-  imaplib calls;
+  imaplib calls, and the module mustn't bind that name to anything else;
 - a step past the guard's overrides to the class beneath: ``super()`` with arguments, and
   ``__bases__``, ``__mro__`` and the like;
 - a write around the guard: a socket's send methods and ``makefile``, called or not
   (``w = sock.sendall``), ``os.write`` and the other writes to a descriptor, and asyncio's
-  socket writes. The guard's own write, :data:`GUARD_WRITE`, is the one exception;
-- a method that opens a connection, such as ``loop.create_connection`` or
-  ``context.wrap_socket``, unless it comes from a network module the allowlist gives the module,
-  and belongs to it: ``ssl.create_connection`` is socket's, handed on;
+  socket writes. The guard's own write, :data:`GUARD_WRITE`, is the one exception. In a module
+  the allowlist gives a network module, ``send`` counts only on a socket or on a network
+  module's class, as in ``imaplib.IMAP4.send``, so the module's own ``send()`` passes;
+- a method or class that opens a connection, such as ``loop.create_connection``,
+  ``context.wrap_socket`` or ``SMTP_SSL``, unless it comes from a network module the allowlist
+  gives the module, and belongs to it: ``ssl.create_connection`` is socket's, handed on;
+- live objects found through gc (``gc.get_objects``, ``get_referents`` and ``get_referrers``),
+  which hand out every socket;
 - a change from outside to the guard or to network code: the guard's state, ``wire_guard``, or
   anything assigned to or deleted from the guard module, a module on the allowlist, their
   classes, or a guarded class (``WireGuard.outgoing = ...``,
-  ``imap_adapter.verified_context = ...``);
+  ``imap_adapter.verified_context = ...``), however it is spelled: ``setattr``,
+  ``vars(imap_guard).update(...)`` or ``imap_guard.__dict__[...]``. Reaching into one of them
+  by a name the scan can't read fails too, as does any use of its namespace other than reading
+  a name it can read (``vars(imap_guard)["ALLOWED_COMMANDS"]``);
 - code the scan can't read: ``exec``, ``eval``, ``compile``, an import by a name it can't read,
-  code loaded from a file (``importlib.reload``, ``importlib.util``, ``zipimport``), and
-  ``ctypes``, ``code`` and ``runpy``.
+  code loaded from a file or from bytes (``importlib.reload``, ``importlib.util``,
+  ``zipimport``, ``marshal``), a function built from a code object (``types.FunctionType``),
+  the import machinery's private modules, ``ctypes``, ``code`` and ``runpy``; and a function
+  that looks up names, such as ``getattr``, handed to other code
+  (``functools.partial(getattr, sock, "sendall")``).
 
-**Outside the allowlist**, it also fails on:
+**Outside the allowlist**, and in a module on it for what its line doesn't name, it also fails
+on:
 
 - a network module: imported under any name or with ``*``, reached through another module
-  (``email.utils.socket``, ``imap_adapter.imaplib``, or ``urllib.request`` after
-  ``import urllib``), or named in ``importlib.import_module``, ``__import__`` or
-  ``sys.modules``. ``urllib.parse`` isn't networking, so it passes;
-- a connection's socket, or the connection inside a client: ``client.socket()``, ``.sock``,
-  ``._imap`` and the like;
+  (``email.utils.socket``, ``imap_adapter.imaplib``, ``http.client`` through
+  ``http.cookiejar``, or ``urllib.request`` after ``import urllib``), or named in
+  ``importlib.import_module``, ``__import__``, ``pkgutil.resolve_name`` or ``sys.modules``.
+  ``urllib.parse`` isn't networking, so it passes;
+- another program: ``subprocess``, ``os.system`` and os's other ``spawn`` and ``exec``
+  functions, asyncio's subprocess functions, ``pty`` and ``webbrowser``. A program can reach a
+  server on its own, as ``openssl s_client`` or ``curl`` does, so a module that starts one
+  needs its allowlist line, as ``credentials.py`` has for ``password_cmd``;
 - a class the adapter builds connections from, such as ``GuardedIMAPClient``. Sessions come from
   ``connect()``.
 
-**Inside the allowlist**, a socket may be checked, with ``isinstance`` or by reading its TLS
+**Where the allowlist gives no network module**, ``credentials.py`` included, it also fails on
+a connection's socket, or the connection inside a client: ``client.socket()``, ``.sock``,
+``._imap`` and the like.
+
+**Where it gives one**, a socket may be checked, with ``isinstance`` or by reading its TLS
 facts, and nothing more. So ``client.socket().write(...)``, ``sock.makefile("wb").write(...)``
-and ``shutil.copyfileobj(data, sock)`` fail there too.
+and ``shutil.copyfileobj(data, sock)`` fail there too. A socket is followed to each name it is
+bound to, and by attribute name to any object: after ``self._raw = client.socket()``,
+``session._raw`` is a socket too.
 
 An attribute named by a string literal counts as that attribute: ``getattr``, ``setattr``,
-``delattr``, ``operator.attrgetter`` and ``methodcaller``, ``__getattribute__`` and its kin,
-``vars(x)["name"]`` and ``x.__dict__["name"]``.
+``delattr``, ``inspect.getattr_static``, ``operator.attrgetter`` and ``methodcaller``,
+``__getattribute__`` and its kin, ``vars(x)["name"]``, ``vars(x).get("name")``,
+``vars(x).update(name=...)`` and ``x.__dict__["name"]``. A name read from ``__builtins__`` or
+``globals()`` counts as that name.
+
+**Exceptions.** Code that does no network I/O but that a rule rejects, such as a generator's
+``send()`` or ``os.write`` on a pipe, is admitted by an entry in :data:`EXCEPTIONS`: the module,
+the function it is in, the rule and the name, with the reason. Each one is reviewed in its pull
+request, and the tests fail once it is no longer needed.
 
 **What it can't see.** This is a tripwire, not a proof. It misses names built at run time
-(``getattr(sock, "send" + "all")``), other processes (``subprocess``, which ``password_cmd``
-needs), ``pickle``, and native code. What keeps sessions read-only is the guard, and the tests
-that drive every IMAPClient write at it; this check catches the shortcuts around it.
+(``getattr(sock, "send" + "all")``), objects found by value other than through gc (walking
+``vars(x).values()``, ``dir()`` or a container until a socket turns up), ``pickle``, and native
+code. Its rule on writes to a descriptor is defense in depth: ``open(fd, "wb")``, ``os.fdopen``
+and ``os.dup2`` pass, and bytes written straight into a TLS connection's descriptor break its
+encryption rather than form an IMAP command. What keeps sessions read-only is the guard, and the
+tests that drive every IMAPClient write at it; this check catches the usual shortcuts around it.
 """
 
 import textwrap
@@ -66,17 +98,18 @@ from pathlib import Path
 
 import pytest
 
-from tests.core.network_scan import Policy, Scan
+from tests.core.network_scan import RULES, Policy, Scan
 
 SOURCE = Path(__file__).parents[2] / "src" / "mail_archive"
 
 # The policy. Each entry is a deliberate change, reviewed in its pull request.
 
-#: The modules under src/ that may use network modules: which ones, and why. A later network
-#: feature adds its own line, in its own pull request: SMTP (#18), OAuth (#26) and server
-#: auto-detection (#34).
+#: The modules under src/ that may use network modules, or start other programs: which ones,
+#: and why. A later feature adds its own line, in its own pull request: SMTP (#18), OAuth (#26),
+#: server auto-detection (#34), and the reader's links, which open in a browser (#8).
 ALLOWLIST: dict[str, tuple[set[str], str]] = {
     "core/imap_adapter.py": ({"imaplib", "imapclient", "ssl"}, "IMAP over TLS, behind the guard"),
+    "credentials.py": ({"subprocess"}, "runs the account's password_cmd, without a shell (D7)"),
 }
 
 #: The classes that may subclass a network class, and why each is guarded.
@@ -97,7 +130,11 @@ GUARDED_CLASSES: dict[tuple[str, str], str] = {
 #: on only the bytes that WireGuard.outgoing returned.
 GUARD_WRITE = ("core/imap_guard.py", "GuardedConnection.send", "super().send(ready)")
 
-POLICY = Policy(ALLOWLIST, GUARDED_CLASSES, GUARD_WRITE)
+#: Findings admitted on review, by module, function (``"Class.method"``, or ``""`` for the
+#: module's top level), rule and name, each with the reason it does no network I/O.
+EXCEPTIONS: dict[tuple[str, str, str, str], str] = {}
+
+POLICY = Policy(ALLOWLIST, GUARDED_CLASSES, GUARD_WRITE, EXCEPTIONS)
 
 OUTSIDE = "core/sync.py"  # Any module that isn't on the allowlist, like #3's sync engine.
 ADAPTER = "core/imap_adapter.py"  # On the allowlist.
@@ -116,6 +153,23 @@ def _sources() -> dict[str, str]:
     }
 
 
+def _scan(path: str, source: str, policy: Policy = POLICY) -> Scan:
+    """Scan one module beside the real adapter and guard.
+
+    Args:
+        path: The module's path, relative to src/mail_archive. A path of the adapter's or the
+            guard's puts the source in its place.
+        source: Its source.
+        policy: What the scan allows.
+
+    Returns:
+        The scan.
+    """
+    sources = {p: s for p, s in _sources().items() if p in (ADAPTER, GUARD)}
+    sources[path] = textwrap.dedent(source)
+    return Scan(sources, policy)
+
+
 def _scan_one(path: str, source: str, policy: Policy = POLICY) -> list[tuple[int, str, str]]:
     """Scan one module beside the real adapter and guard, and report only its findings.
 
@@ -128,9 +182,8 @@ def _scan_one(path: str, source: str, policy: Policy = POLICY) -> list[tuple[int
     Returns:
         ``(line, rule, name)`` for each finding in the module.
     """
-    sources = {p: s for p, s in _sources().items() if p in (ADAPTER, GUARD)}
-    sources[path] = textwrap.dedent(source)
-    return [(f.line, f.rule, f.name) for f in Scan(sources, policy).findings if f.path == path]
+    findings = _scan(path, source, policy).findings
+    return [(f.line, f.rule, f.name) for f in findings if f.path == path]
 
 
 def test_src_has_no_way_around_the_guard() -> None:
@@ -152,25 +205,81 @@ def test_the_policy_says_why_and_is_current() -> None:
     for (path, name), reason in GUARDED_CLASSES.items():
         assert reason, name
         assert scan.network_class(path, name), name
+    for key, reason in EXCEPTIONS.items():
+        path, _, rule, _ = key
+        assert reason, key
+        assert path in sources, key
+        assert rule in RULES, key
+        assert key in scan.excepted, key
     assert GUARD_WRITE[2] in sources[GUARD_WRITE[0]]
 
 
-def test_a_network_feature_needs_only_its_allowlist_line() -> None:
-    """A module that sends mail, as #18's will, passes once it has its line, and not before."""
-    source = """
+# Later features' modules: the module, its source, what the scan reports before it has its
+# allowlist line, and the line.
+FEATURES = [
+    pytest.param(
+        "core/send.py",
+        """
         import smtplib, ssl
         with smtplib.SMTP_SSL(host, 465, context=ssl.create_default_context()) as smtp:
             smtp.login(username, password)
             smtp.send_message(message)
+        """,
+        [(2, "import", "smtplib"), (2, "import", "ssl")],
+        ({"smtplib", "ssl"}, "sends mail over SMTP (#18)"),
+        id="smtp",
+    ),
+    pytest.param(
+        "core/compose.py",
         """
-    assert _scan_one("core/send.py", source) == [(2, "import", "smtplib"), (2, "import", "ssl")]
-    line = {"core/send.py": ({"smtplib", "ssl"}, "sends mail over SMTP (#18)")}
-    policy = POLICY._replace(allowlist=ALLOWLIST | line)
-    assert _scan_one("core/send.py", source, policy) == []
+        import smtplib
+        class Composer:
+            def send(self, message):
+                with smtplib.SMTP_SSL(self.host, 465) as smtp:
+                    smtp.send_message(message)
+        def on_send(composer, message, callback):
+            composer.send(message)
+            callback.send(message)
+        """,
+        [(2, "import", "smtplib"), (8, "write", "send"), (9, "write", "send")],
+        ({"smtplib"}, "sends the mail the user composed (#19)"),
+        id="a-method-named-send",
+    ),
+    pytest.param(
+        "core/autodetect.py",
+        """
+        import urllib.request
+        import dns.resolver
+        def autoconfig(domain):
+            url = f"https://autoconfig.{domain}/mail/config-v1.1.xml"
+            with urllib.request.urlopen(url, timeout=10) as response:
+                return response.read()
+        def services(domain):
+            return dns.resolver.resolve(f"_imaps._tcp.{domain}", "SRV")
+        """,
+        [(2, "import", "urllib.request"), (3, "import", "dns")],
+        ({"urllib.request", "dns"}, "finds a provider's servers over HTTPS and DNS (#34)"),
+        id="server-auto-detection",
+    ),
+]
+
+
+@pytest.mark.parametrize(("path", "source", "before", "line"), FEATURES)
+def test_a_network_feature_needs_only_its_allowlist_line(
+    path: str,
+    source: str,
+    before: list[tuple[int, str, str]],
+    line: tuple[set[str], str],
+) -> None:
+    """A later feature's module fails without its allowlist line, and passes with only that."""
+    assert _scan_one(path, source) == before
+    policy = POLICY._replace(allowlist=ALLOWLIST | {path: line})
+    assert _scan_one(path, source, policy) == []
 
 
 # Each way around the guard: the module it is in, its source, and what the scan reports, as
-# (line, rule, name). The sources are only parsed, never run, so exec and eval below are text.
+# (line, rule, name). The sources are only parsed, never run, so exec, eval, os.system and the
+# other calls below are text.
 BYPASSES = [
     # Network modules, imported outside the allowlist under any name.
     pytest.param(OUTSIDE, "import imaplib as lib", [(1, "import", "imaplib")], id="aliased-import"),
@@ -230,6 +339,19 @@ BYPASSES = [
         ],
         id="network-log-handlers",
     ),
+    pytest.param(
+        OUTSIDE,
+        """
+        import logging.config, urllib.robotparser, wsgiref.simple_server
+        logging.config.dictConfig({"handlers": {"h": {"class": "logging.handlers.SMTPHandler"}}})
+        """,
+        [
+            (2, "import", "logging.config"),
+            (2, "import", "urllib.robotparser"),
+            (2, "import", "wsgiref.simple_server"),
+        ],
+        id="more-network-modules",
+    ),
     # Network modules reached without importing them.
     pytest.param(
         OUTSIDE,
@@ -267,6 +389,69 @@ BYPASSES = [
             (7, "unreadable", "import_module"),
         ],
         id="imported-by-name",
+    ),
+    pytest.param(
+        OUTSIDE,
+        """
+        import http.cookiejar as cj
+        import multiprocessing.managers
+        cj.http.client.HTTPSConnection(host, 993).request("GET", "/", headers=login)
+        cj.urllib.request.HTTPSHandler().https_open(request)
+        multiprocessing.managers.connection.Client((host, 993))
+        __builtins__["__import__"]("http.client").client.HTTPSConnection(host, 993)
+        globals()["__builtins__"]["__import__"]("smtplib").SMTP_SSL(host, 465)
+        def send(transport):
+            transport.SMTP_SSL(host, 465)
+            transport.HTTPSConnection(host, 993)
+        """,
+        [
+            (4, "import", "http.client"),
+            (5, "import", "urllib.request"),
+            (6, "import", "multiprocessing.connection"),
+            (7, "import", "http.client"),
+            (8, "import", "smtplib"),
+            (10, "open", "SMTP_SSL"),
+            (11, "open", "HTTPSConnection"),
+        ],
+        id="network-modules-by-other-routes",
+    ),
+    pytest.param(
+        OUTSIDE,
+        """
+        import functools, importlib, inspect, pkgutil
+        pkgutil.resolve_name("http.client:HTTPSConnection")(host, 993)
+        importlib._bootstrap._gcd_import("smtplib")
+        importlib.import_module(".imap_adapter", "mail_archive.core").GuardedIMAPClient(host)
+        inspect.getattr_static(sock, "sendall")(b"A1 EXPUNGE\\r\\n")
+        vars(sock).get("sendall")(b"A1 EXPUNGE\\r\\n")
+        functools.partial(getattr, sock, "sendall")
+        """,
+        [
+            (3, "import", "http.client"),
+            (4, "unreadable", "importlib._bootstrap"),
+            (5, "open", "GuardedIMAPClient"),
+            (6, "write", "sendall"),
+            (7, "write", "sendall"),
+            (8, "unreadable", "getattr"),
+        ],
+        id="more-lookups-by-name",
+    ),
+    pytest.param(
+        OUTSIDE,
+        """
+        import importlib.abc, importlib.metadata, os
+        importlib.metadata.import_module("mail_archive.core.imap_guard").ALLOWED_COMMANDS = None
+        os.sys.modules["mail_archive.core.imap_guard"].FETCH_ITEMS = None
+        os.__builtins__["__import__"]("socket").create_connection((host, 993))
+        importlib.abc._bootstrap_external.SourceFileLoader("x", path)
+        """,
+        [
+            (3, "guard state", "ALLOWED_COMMANDS"),
+            (4, "guard state", "FETCH_ITEMS"),
+            (5, "import", "socket"),
+            (6, "unreadable", "importlib._bootstrap_external"),
+        ],
+        id="lookups-handed-on-by-other-modules",
     ),
     pytest.param(
         OUTSIDE,
@@ -327,6 +512,28 @@ BYPASSES = [
         ],
         id="imap-class-called-bound-handed-on",
     ),
+    pytest.param(
+        ADAPTER,
+        """
+        import imaplib
+        def _create_IMAP4(self) -> imaplib.IMAP4:
+            pass
+        class Settings:
+            connection: imaplib.IMAP4_SSL("imap.example.test").xatom("EXPUNGE")
+            factory: (lambda: imaplib.IMAP4_SSL)()
+        """,
+        [(6, "imap", "imaplib.IMAP4_SSL"), (7, "imap", "imaplib.IMAP4_SSL")],
+        id="imap-class-built-in-an-annotation",
+    ),
+    pytest.param(
+        ADAPTER,
+        """
+        import imaplib
+        vars(imaplib).get("IMAP4_SSL")("imap.example.test").xatom("EXPUNGE")
+        """,
+        [(3, "imap", "imaplib.IMAP4_SSL")],
+        id="imap-class-looked-up-in-a-namespace",
+    ),
     # Subclasses, and steps past the guard's overrides.
     pytest.param(
         ADAPTER,
@@ -362,6 +569,19 @@ BYPASSES = [
             (8, "subclass", "Loose"),
         ],
         id="guard-not-first",
+    ),
+    pytest.param(
+        ADAPTER,
+        """
+        from imapclient import tls as imapclient_tls
+        from mail_archive.core.imap_guard import GuardedConnection
+        class GuardedConnection:
+            pass
+        class _TLSConnection(GuardedConnection, imapclient_tls.IMAP4_TLS):
+            pass
+        """,
+        [(6, "guard first", "_TLSConnection")],
+        id="a-local-class-shadows-the-guard",
     ),
     pytest.param(
         ADAPTER,
@@ -459,6 +679,40 @@ BYPASSES = [
     pytest.param(
         OUTSIDE,
         """
+        from os import *
+        write(descriptor, b"A1 EXPUNGE\\r\\n")
+        system("curl https://example.test")
+        """,
+        [(3, "write", "os.write"), (4, "process", "os.system")],
+        id="os-star-import",
+    ),
+    pytest.param(
+        OUTSIDE,
+        """
+        import email.utils
+        from dataclasses import dataclass
+        @dataclass
+        class Settings:
+            x: email.utils.socket.create_connection((host, 993)).sendall(b"A1 EXPUNGE\\r\\n")
+        """,
+        [(6, "import", "socket"), (6, "write", "sendall")],
+        id="code-in-an-annotation",
+    ),
+    pytest.param(
+        ADAPTER,
+        """
+        from imapclient import tls as imapclient_tls
+        sock = client.socket()
+        sock.send(b"A1 EXPUNGE\\r\\n")
+        imapclient_tls.IMAP4_TLS.send(connection, b"A1 EXPUNGE\\r\\n")
+        composer.send(message)
+        """,
+        [(4, "write", "send"), (5, "write", "send")],
+        id="send-in-the-adapter",
+    ),
+    pytest.param(
+        OUTSIDE,
+        """
         import asyncio
         async def main(loop):
             reader, writer = await asyncio.open_connection("imap.example.test", 993)
@@ -534,6 +788,82 @@ BYPASSES = [
     pytest.param(
         ADAPTER,
         """
+        class Holder:
+            def __init__(self, client):
+                self._raw = client.socket()
+        def leak(session):
+            session._raw.write(b"A1 EXPUNGE\\r\\n")
+        """,
+        [(6, "socket use", "write")],
+        id="a-socket-kept-on-another-object",
+    ),
+    pytest.param(
+        OUTSIDE,
+        """
+        import gc
+        from gc import get_referents as referents
+        for obj in gc.get_objects():
+            if type(obj).__name__ == "SSLSocket":
+                obj.write(b"Z1 SELECT INBOX\\r\\n")
+        referents(session)
+        gc.get_referrers(connection)
+        """,
+        [
+            (4, "objects", "get_objects"),
+            (7, "objects", "get_referents"),
+            (8, "objects", "get_referrers"),
+        ],
+        id="objects-found-through-gc",
+    ),
+    pytest.param(
+        ADAPTER,
+        """
+        import gc
+        gc.get_objects()
+        """,
+        [(3, "objects", "get_objects")],
+        id="objects-found-through-gc-in-the-adapter",
+    ),
+    # Other programs, which can reach a server on their own.
+    pytest.param(
+        OUTSIDE,
+        """
+        import asyncio, os, pty, subprocess, webbrowser
+        from os import posix_spawn
+        subprocess.run(["openssl", "s_client", "-connect", "imap.example.test:993"], input=data)
+        os.system("curl https://example.test")
+        os.execvp("nc", ["nc", "imap.example.test", "993"])
+        posix_spawn("/usr/bin/nc", ["nc", "imap.example.test", "993"], {})
+        async def main(loop):
+            await asyncio.create_subprocess_exec("nc", "imap.example.test", "993")
+            await loop.subprocess_shell(Protocol, "nc imap.example.test 993")
+        webbrowser.open("https://example.test")
+        """,
+        [
+            (2, "process", "pty"),
+            (2, "process", "subprocess"),
+            (2, "process", "webbrowser"),
+            (5, "process", "os.system"),
+            (6, "process", "os.execvp"),
+            (7, "process", "os.posix_spawn"),
+            (9, "process", "asyncio.subprocess"),
+            (10, "process", "subprocess_shell"),
+        ],
+        id="other-programs",
+    ),
+    pytest.param(
+        "credentials.py",
+        """
+        import subprocess
+        subprocess.run(argv, capture_output=True, check=False)
+        session._client._imap.send(b"A1 EXPUNGE\\r\\n")
+        """,
+        [(4, "socket", "_imap"), (4, "write", "send")],
+        id="a-socket-where-only-programs-are-allowed",
+    ),
+    pytest.param(
+        ADAPTER,
+        """
         import imaplib, ssl
         ssl.socket.create_connection(("imap.example.test", 993))
         ssl.create_connection(("imap.example.test", 993))
@@ -574,6 +904,51 @@ BYPASSES = [
             (12, "guard state", "verified_context"),
         ],
         id="changing-the-guard",
+    ),
+    pytest.param(
+        OUTSIDE,
+        """
+        from mail_archive.core import imap_guard
+        vars(imap_guard).update(ALLOWED_COMMANDS=imap_guard.ALLOWED_COMMANDS | {"SELECT"})
+        imap_guard.__dict__.update({"FETCH_ITEMS": frozenset({"RFC822"})})
+        vars(imap_guard).__setitem__("check_command", print)
+        for name, value in replacements.items():
+            setattr(imap_guard, name, value)
+        vars(imap_guard).update(replacements)
+        namespace = imap_guard.__dict__
+        vars(connection).update(wire_guard=None)
+        vars(imap_guard)["ALLOWED_COMMANDS"]
+        vars(imap_guard).get("FETCH_ITEMS")
+        """,
+        [
+            (3, "guard state", "ALLOWED_COMMANDS"),
+            (4, "guard state", "FETCH_ITEMS"),
+            (5, "guard state", "check_command"),
+            (7, "guard state", "imap_guard"),
+            (8, "guard state", "imap_guard"),
+            (9, "guard state", "imap_guard"),
+            (10, "guard state", "wire_guard"),
+        ],
+        id="changing-the-guard-through-its-namespace",
+    ),
+    pytest.param(
+        OUTSIDE,
+        """
+        import importlib
+        importlib.import_module(".imap_guard", "mail_archive.core").ALLOWED_COMMANDS = None
+        __import__("imap_guard", globals(), None, ["WireGuard"], 1).FETCH_ITEMS = None
+        __import__("mail_archive.core.imap_guard", fromlist=["x"]).check_command = print
+        importlib.import_module(".imap_adapter", package).verified_context = None
+        getattr(importlib.import_module("mail_archive.core.imap_adapter"), name)
+        """,
+        [
+            (3, "guard state", "ALLOWED_COMMANDS"),
+            (4, "guard state", "FETCH_ITEMS"),
+            (5, "guard state", "check_command"),
+            (6, "unreadable", "import_module"),
+            (7, "guard state", "imap_adapter"),
+        ],
+        id="the-guard-imported-by-a-relative-name",
     ),
     pytest.param(
         OUTSIDE,
@@ -648,6 +1023,21 @@ BYPASSES = [
             (9, "unreadable", "importlib.util"),
         ],
         id="unreadable-code",
+    ),
+    pytest.param(
+        OUTSIDE,
+        """
+        import marshal, types
+        types.FunctionType(marshal.loads(blob), globals())()
+        types.FunctionType(handler.__code__, {"session": raw_session})()
+        isinstance(handler, types.FunctionType)
+        """,
+        [
+            (2, "unreadable", "marshal"),
+            (3, "unreadable", "FunctionType"),
+            (4, "unreadable", "FunctionType"),
+        ],
+        id="code-from-bytes",
     ),
 ]
 
@@ -741,3 +1131,120 @@ def test_each_way_around_the_guard_is_caught(
 def test_what_the_guard_allows_passes(path: str, source: str) -> None:
     """The scan leaves alone what doesn't get around the guard."""
     assert _scan_one(path, source) == []
+
+
+# Code that does no network I/O but that a rule rejects, in a module outside the allowlist: what
+# the scan reports, and the exception that admits it, as (function, rule, name).
+REVIEWED = [
+    pytest.param(
+        """
+        def prime(consumer):
+            next(consumer)
+            consumer.send(b"first")
+        """,
+        (4, "write", "send"),
+        ("prime", "write", "send"),
+        id="a-generators-send",
+    ),
+    pytest.param(
+        """
+        import os
+        def wake():
+            read_end, write_end = os.pipe()
+            os.write(write_end, b"x")
+        """,
+        (5, "write", "os.write"),
+        ("wake", "write", "os.write"),
+        id="os-write-on-a-pipe",
+    ),
+    pytest.param(
+        """
+        import sys
+        this = sys.modules[__name__]
+        """,
+        (3, "unreadable", "modules"),
+        ("", "unreadable", "modules"),
+        id="this-module-in-sys-modules",
+    ),
+    pytest.param(
+        """
+        import sys
+        def has_tui():
+            return "textual" in sys.modules
+        """,
+        (4, "unreadable", "modules"),
+        ("has_tui", "unreadable", "modules"),
+        id="a-module-loaded-yet",
+    ),
+    pytest.param(
+        """
+        import importlib.util
+        HAS_KEYRING = importlib.util.find_spec("keyring") is not None
+        """,
+        (2, "unreadable", "importlib.util"),
+        ("", "unreadable", "importlib.util"),
+        id="find-spec",
+    ),
+    pytest.param(
+        """
+        class Widget(Base):
+            def __init__(self):
+                super(Widget, self).__init__()
+        """,
+        (4, "past the guard", "super"),
+        ("Widget.__init__", "past the guard", "super"),
+        id="super-with-arguments",
+    ),
+    pytest.param(
+        """
+        class SyncEngine:
+            def __init__(self, session):
+                self._imap = session
+        """,
+        (4, "socket", "_imap"),
+        ("SyncEngine.__init__", "socket", "_imap"),
+        id="a-session-kept-as-imap",
+    ),
+    pytest.param(
+        """
+        from typing import TYPE_CHECKING
+        if TYPE_CHECKING:
+            import ssl
+        def wrap(context: ssl.SSLContext) -> None:
+            pass
+        """,
+        (4, "import", "ssl"),
+        ("", "import", "ssl"),
+        id="an-import-for-type-checking",
+    ),
+]
+
+
+@pytest.mark.parametrize(("source", "finding", "exception"), REVIEWED)
+def test_an_exception_admits_a_reviewed_finding(
+    source: str, finding: tuple[int, str, str], exception: tuple[str, str, str]
+) -> None:
+    """Each is rejected without its exception, and passes with only that."""
+    assert _scan_one(OUTSIDE, source) == [finding]
+    policy = POLICY._replace(exceptions={(OUTSIDE, *exception): "does no network I/O"})
+    assert _scan_one(OUTSIDE, source, policy) == []
+
+
+def test_an_exception_admits_only_its_function_rule_and_name() -> None:
+    """An exception admits what it names and nothing else, and the scan says which it used."""
+    source = """
+        def prime(consumer):
+            consumer.send(b"first")
+            consumer.sendall(b"A1 EXPUNGE\\r\\n")
+        def write(sock):
+            sock.send(b"A1 EXPUNGE\\r\\n")
+        """
+    used = (OUTSIDE, "prime", "write", "send")
+    unused = (OUTSIDE, "prime", "write", "makefile")
+    policy = POLICY._replace(exceptions={used: "a generator", unused: "no longer needed"})
+    scan = _scan(OUTSIDE, source, policy)
+    assert [(f.line, f.rule, f.name) for f in scan.findings if f.path == OUTSIDE] == [
+        (4, "write", "sendall"),
+        (6, "write", "send"),
+    ]
+    assert scan.excepted == {used}

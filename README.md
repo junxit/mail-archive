@@ -414,8 +414,9 @@ this section will say how to remove it.
   doesn't offer TLS.
 - **Phase 1 can't change a server.** The IMAP session refuses any command that could change
   mail or folders, before it reaches the network, and never marks mail as read. A test fails on
-  any code that would get around it, such as a connection opened outside the IMAP adapter or a
-  write straight to a socket.
+  the usual ways around it, such as a connection opened outside the IMAP adapter, a write
+  straight to a socket, or another program started to connect for it. Its docstring, in
+  `tests/core/test_no_unguarded_io.py`, says what it can't see.
 - **No secrets in files.** Passwords live in the OS keychain or come from a `password_cmd`.
   The config file, the logs and error messages never hold them, and the tests use an in-memory
   keychain and throwaway directories.
