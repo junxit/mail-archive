@@ -27,11 +27,14 @@ Dovecot on purpose.
 - a write around the guard: a socket's send methods and ``makefile``, called or not
   (``w = sock.sendall``), ``os.write`` and the other writes to a descriptor, and asyncio's
   socket writes. The guard's own write, :data:`GUARD_WRITE`, is the one exception. In a module
-  the allowlist gives a network module, ``send`` counts only on a socket or on a network
-  module's class, as in ``imaplib.IMAP4.send``, so the module's own ``send()`` passes;
+  the allowlist gives a network module other than imaplib or IMAPClient, ``send`` counts only on
+  a socket or on a network module's class, as in ``smtplib.SMTP.send``, so the module's own
+  ``send()`` passes. In the adapter every ``send`` fails;
 - a method or class that opens a connection, such as ``loop.create_connection``,
-  ``context.wrap_socket`` or ``SMTP_SSL``, unless it comes from a network module the allowlist
-  gives the module, and belongs to it: ``ssl.create_connection`` is socket's, handed on;
+  ``context.wrap_socket`` or ``transport.SMTP_SSL(...)``, unless it comes from a network module
+  the allowlist gives the module, and belongs to it: ``ssl.create_connection`` is socket's,
+  handed on. A name of our own code's, such as an enum member ``Kind.SMTP``, passes, as does
+  assigning to one;
 - live objects found through gc (``gc.get_objects``, ``get_referents`` and ``get_referrers``),
   which hand out every socket;
 - a change from outside to the guard or to network code: the guard's state, ``wire_guard``, or
@@ -57,9 +60,10 @@ on:
   ``importlib.import_module``, ``__import__``, ``pkgutil.resolve_name`` or ``sys.modules``.
   ``urllib.parse`` isn't networking, so it passes;
 - another program: ``subprocess``, ``os.system`` and os's other ``spawn`` and ``exec``
-  functions, asyncio's subprocess functions, ``pty`` and ``webbrowser``. A program can reach a
-  server on its own, as ``openssl s_client`` or ``curl`` does, so a module that starts one
-  needs its allowlist line, as ``credentials.py`` has for ``password_cmd``;
+  functions, asyncio's subprocess functions, ``pty``, and ``webbrowser`` or an ``open_url()``
+  method such as Textual's, which opens a browser. A program can reach a server on its own, as
+  ``openssl s_client`` or ``curl`` does, so a module that starts one needs its allowlist line,
+  as ``credentials.py`` has for ``password_cmd``;
 - a class the adapter builds connections from, such as ``GuardedIMAPClient``. Sessions come from
   ``connect()``.
 
@@ -260,6 +264,18 @@ FEATURES = [
         [(2, "import", "urllib.request"), (3, "import", "dns")],
         ({"urllib.request", "dns"}, "finds a provider's servers over HTTPS and DNS (#34)"),
         id="server-auto-detection",
+    ),
+    pytest.param(
+        "tui/reader.py",
+        """
+        from textual.widgets import Static
+        class Reader(Static):
+            def open_link(self, url):
+                self.app.open_url(url)
+        """,
+        [(5, "process", "open_url")],
+        ({"webbrowser"}, "opens a link the user chooses in their browser (#8, D16)"),
+        id="a-link-opened-in-a-browser",
     ),
 ]
 
@@ -705,10 +721,26 @@ BYPASSES = [
         sock = client.socket()
         sock.send(b"A1 EXPUNGE\\r\\n")
         imapclient_tls.IMAP4_TLS.send(connection, b"A1 EXPUNGE\\r\\n")
-        composer.send(message)
+        def push(stream, data):
+            stream.send(data)
         """,
-        [(4, "write", "send"), (5, "write", "send")],
+        [(4, "write", "send"), (5, "write", "send"), (7, "write", "send")],
         id="send-in-the-adapter",
+    ),
+    pytest.param(
+        OUTSIDE,
+        """
+        from enum import Enum
+        class Kind(Enum):
+            SMTP = 1
+            POP3 = 2
+        def kind_of(account):
+            return Kind.SMTP if account.smtp else Kind.POP3
+        def connect(transport):
+            transport.SMTP_SSL(host, 465)
+        """,
+        [(9, "open", "SMTP_SSL")],
+        id="names-of-our-own-that-name-a-client",
     ),
     pytest.param(
         OUTSIDE,

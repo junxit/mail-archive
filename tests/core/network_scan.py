@@ -97,8 +97,14 @@ PROCESS_FUNCTIONS = frozenset(
     }
 )
 
-#: asyncio's event loop methods that start another program, whatever they are called on.
-PROCESS_METHODS = frozenset({"subprocess_exec", "subprocess_shell"})
+#: Methods that start another program, whatever they are called on, and what an allowlist line
+#: names to allow each: asyncio's event loop's, and Textual's ``App.open_url``, which opens a
+#: browser just as ``webbrowser`` does.
+PROCESS_METHODS = {
+    "open_url": "webbrowser",
+    "subprocess_exec": "asyncio.subprocess",
+    "subprocess_shell": "asyncio.subprocess",
+}
 
 #: asyncio's stream API, which asyncio re-exports from asyncio.streams.
 ASYNCIO_STREAMS = frozenset(
@@ -120,7 +126,8 @@ IMAP_CLASSES = frozenset(
 
 #: Methods and classes that open a connection, whatever they are called on, and the module each
 #: belongs to; "" for asyncio's event loop. The protocol clients count by name too, so one
-#: reached through a name the scan can't follow still fails.
+#: reached through a name the scan can't follow still fails. A name of our own code's, such as
+#: an enum member ``Kind.SMTP``, isn't one, and nor is assigning to one.
 OPENERS = {
     "_create_socket": "socket",  # imaplib's.
     "create_connection": "socket",
@@ -308,6 +315,8 @@ _PAST_THE_GUARD = frozenset({"__base__", "__bases__", "__mro__", "__subclasses__
 _CHECKS = frozenset({"builtins.isinstance", "builtins.issubclass"})
 _BUILTINS = frozenset(dir(builtins))
 _RESTRICTED = NETWORK | PROCESSES
+# The modules that build IMAP connections. In a module the allowlist gives one, every send fails.
+_IMAP_MODULES = frozenset({"imaplib", "imapclient"})
 
 
 class Policy(NamedTuple):
@@ -1248,7 +1257,7 @@ class _Check:
         if name in PROCESS_FUNCTIONS and self._is_os(node, canonical):
             return self._starts(f"os.{name}", f"os.{name}")
         if name in PROCESS_METHODS and _root(canonical or "") is None:
-            return self._starts("asyncio.subprocess", name)
+            return self._starts(PROCESS_METHODS[name], name)
         if name == "wire_guard" or self._changes_the_guard(node):
             return None if self._in_the_guard() else ("guard state", name)
         if name in _PAST_THE_GUARD or (canonical == "builtins.super" and call and call.args):
@@ -1261,7 +1270,7 @@ class _Check:
             and node not in self.module.annotations
         ):
             return "imap", canonical or name
-        if name in OPENERS and self._opens(canonical, name):
+        if name in OPENERS and self._opens(node, canonical, name):
             return "open", name
         return None
 
@@ -1541,10 +1550,13 @@ class _Check:
             return not (parent.attr.startswith("__") and parent.attr.endswith("__"))
         return isinstance(parent, ast.ClassDef) and node in parent.bases
 
-    def _opens(self, canonical: str | None, name: str) -> bool:
+    def _opens(
+        self, node: ast.Name | ast.Attribute | ast.Subscript, canonical: str | None, name: str
+    ) -> bool:
         """Say whether a method that opens a connection is used where it may not be.
 
         Args:
+            node: The name or attribute.
             canonical: What it names, if that can be followed.
             name: The method's name, a key of :data:`OPENERS`.
 
@@ -1552,8 +1564,14 @@ class _Check:
             True for one called on an object, or reached through a module that isn't networking,
             such as ``loop.create_connection``; or for one a listed module hands on from a module
             this one may not use, such as ``ssl.create_connection``. False for one in a network
-            module this module may not use, which the import check reports instead.
+            module this module may not use, which the import check reports instead; for a name
+            of our own code's, such as an enum member ``Kind.SMTP``, whose definition the scan
+            reads where it is; and for a name assigned to, which opens nothing.
         """
+        if isinstance(node, ast.Name | ast.Attribute) and not isinstance(node.ctx, ast.Load):
+            return False
+        if canonical is not None and canonical.startswith("mail_archive."):
+            return False
         root = _root(canonical) if canonical is not None else None
         if root is None:
             return True
@@ -1566,7 +1584,9 @@ class _Check:
 
         Such a module may define and call a ``send()`` of its own, as #19's composer will,
         since the scan follows its sockets. One on a socket, or on a network module's class, as
-        in ``imaplib.IMAP4.send``, still writes around the guard.
+        in ``imaplib.IMAP4.send``, still writes around the guard. So does every ``send`` in a
+        module allowed imaplib or IMAPClient, such as the adapter: a socket that reached it by
+        a route the scan doesn't follow, such as a callback's argument, would otherwise pass.
 
         Args:
             node: The name or attribute.
@@ -1574,9 +1594,10 @@ class _Check:
             name: The last part of what it names.
 
         Returns:
-            True for a ``send`` in a module allowed a network module that is neither.
+            True for a ``send`` in a module allowed a network module, but not imaplib or
+            IMAPClient, that is on neither.
         """
-        if name != "send" or not self.networked:
+        if name != "send" or not self.networked or self.allowed & _IMAP_MODULES:
             return False
         if canonical is not None and _root(canonical, NETWORK) is not None:
             return False
