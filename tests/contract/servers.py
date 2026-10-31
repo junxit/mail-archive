@@ -1,0 +1,169 @@
+"""The servers that the contract suite runs against.
+
+Each entry in :data:`SERVERS` builds a :class:`ContractServer` that starts with INBOX and one
+folder for each of ``\\Drafts``, ``\\Junk``, ``\\Sent`` and ``\\Trash``, all empty. A test puts
+the mail it needs in through the server's back door, then reads it through
+:class:`~mail_archive.core.imap.ImapSession` alone.
+
+To run the suite against another implementation, add a factory here. The IMAPClient adapter
+on Dovecot (#28) is marked ``integration``, so the default run leaves it out::
+
+    pytest.param(DovecotContractServer, id="dovecot", marks=pytest.mark.integration)
+"""
+
+from collections.abc import Iterable
+from datetime import datetime
+from typing import Protocol
+
+import pytest
+
+from mail_archive.core.imap import ImapSession
+from mail_archive.demo.fake_server import FakeImapServer
+
+
+class ContractServer(Protocol):
+    """An IMAP server for the contract suite, with a back door for changing its mail.
+
+    The back door acts as another client would. A session is only sure to see its changes
+    after it next opens the folder, so the tests open it again after each change.
+    """
+
+    def connect(self) -> ImapSession:
+        """Open a new logged-in session.
+
+        Returns:
+            The session.
+        """
+        ...
+
+    def create_folder(self, name: str) -> None:
+        """Create an empty folder. Its parent, if it has one, already exists.
+
+        Args:
+            name: The folder's full name, using the server's delimiter.
+        """
+        ...
+
+    def append(
+        self, folder: str, raw: bytes, *, flags: Iterable[str] = (), internal_date: datetime
+    ) -> int:
+        """Add a message, as another client's ``APPEND`` would.
+
+        Args:
+            folder: The folder.
+            raw: The message's bytes.
+            flags: Its flags.
+            internal_date: Its INTERNALDATE.
+
+        Returns:
+            Its UID in the folder.
+        """
+        ...
+
+    def set_flags(self, folder: str, uid: int, flags: Iterable[str]) -> None:
+        """Replace a message's flags, as another client's ``STORE`` would.
+
+        Args:
+            folder: The folder.
+            uid: The message's UID.
+            flags: Its new flags.
+        """
+        ...
+
+    def expunge(self, folder: str, uid: int) -> None:
+        """Remove a message, as another client's ``UID EXPUNGE`` would.
+
+        Args:
+            folder: The folder.
+            uid: The message's UID.
+        """
+        ...
+
+    def close(self) -> None:
+        """Release whatever the server holds, at the end of a test."""
+        ...
+
+
+class FakeContractServer:
+    """The in-memory fake server, in plain or Gmail mode."""
+
+    def __init__(self, *, gmail: bool = False) -> None:
+        """Start a fake server with the folders the suite expects.
+
+        Args:
+            gmail: Use Gmail mode, which has those folders already.
+        """
+        self.server = FakeImapServer(gmail=gmail)
+        if not gmail:
+            for name in ("Drafts", "Junk", "Sent", "Trash"):
+                self.server.add_folder(name, special_use=f"\\{name}")
+
+    def connect(self) -> ImapSession:
+        """Open a session on the fake server.
+
+        Returns:
+            The session.
+        """
+        return self.server.connect()
+
+    def create_folder(self, name: str) -> None:
+        """Create a folder, which is a label in Gmail mode.
+
+        Args:
+            name: Its full name.
+        """
+        self.server.add_folder(name)
+
+    def append(
+        self, folder: str, raw: bytes, *, flags: Iterable[str] = (), internal_date: datetime
+    ) -> int:
+        """Deliver a message.
+
+        Args:
+            folder: The folder.
+            raw: Its bytes.
+            flags: Its flags.
+            internal_date: Its INTERNALDATE.
+
+        Returns:
+            Its UID in the folder.
+        """
+        return self.server.add_message(folder, raw, flags=flags, internal_date=internal_date)
+
+    def set_flags(self, folder: str, uid: int, flags: Iterable[str]) -> None:
+        """Replace a message's flags.
+
+        Args:
+            folder: The folder.
+            uid: The message's UID.
+            flags: Its new flags.
+        """
+        self.server.set_flags(folder, uid, flags)
+
+    def expunge(self, folder: str, uid: int) -> None:
+        """Remove a message from a folder.
+
+        Args:
+            folder: The folder.
+            uid: The message's UID.
+        """
+        self.server.expunge(folder, [uid])
+
+    def close(self) -> None:
+        """Nothing to release: the fake server lives in memory."""
+
+
+def _fake_gmail() -> FakeContractServer:
+    """Build the fake server in Gmail mode.
+
+    Returns:
+        The server.
+    """
+    return FakeContractServer(gmail=True)
+
+
+#: Every server the contract suite runs against.
+SERVERS = [
+    pytest.param(FakeContractServer, id="fake"),
+    pytest.param(_fake_gmail, id="fake-gmail"),
+]

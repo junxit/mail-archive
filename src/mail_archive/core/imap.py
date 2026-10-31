@@ -1,0 +1,416 @@
+"""The IMAP session protocol: the one interface to a mail server that the rest of the app uses.
+
+Sync and archive reach servers only through :class:`ImapSession`. Two classes implement it:
+
+- the read-only IMAPClient adapter, for real servers (#28);
+- :class:`mail_archive.demo.fake_server.FakeImapSession`, an in-memory server for tests and
+  ``--demo``.
+
+The contract suite in ``tests/contract/`` runs the same tests against both, so code that works
+on the fake server works on a real one.
+
+**Shape.** A session is one logged-in connection. It is synchronous, like IMAPClient, and one
+thread uses it at a time; the TUI runs it in a worker thread (docs/decisions.md, D6). It is
+stateful, like IMAP: :meth:`ImapSession.examine` opens a folder, and the search and fetch calls
+work on the folder it opened.
+
+**Read-only.** No call changes mail on the server. Folders open with ``EXAMINE``, and messages
+are fetched with ``BODY.PEEK``, so not even ``\\Seen`` changes. Writing comes in Phase 2,
+through a separate class (docs/decisions.md, D9, invariant 7).
+
+**Errors.** Every call can raise :class:`ImapConnectionError` once the connection is gone, and
+:class:`ImapCommandError` when the server refuses a command.
+
+The helpers at the end (:func:`decode_text`, :func:`unfold`, :func:`parse_date` and
+:func:`parse_header_fields`) turn header values as servers send them into model values. Every
+implementation uses them, so they all decode the same way.
+"""
+
+import email.errors
+import email.header
+import email.utils
+import re
+from collections.abc import Iterable, Iterator
+from datetime import UTC, datetime, timedelta, timezone
+from types import TracebackType
+from typing import Protocol, Self, runtime_checkable
+
+from mail_archive.core.models import (
+    FlagRow,
+    FolderInfo,
+    FolderStatus,
+    HeaderRow,
+    RawMessage,
+    SelectInfo,
+)
+
+#: The header fields that :meth:`ImapSession.fetch_headers` fetches beyond ``ENVELOPE``, as
+#: ``BODY.PEEK[HEADER.FIELDS (...)]``. References feeds threading; the other three tell
+#: automated mail apart, for Insights.
+HEADER_FIELDS = ("REFERENCES", "LIST-UNSUBSCRIBE", "PRECEDENCE", "AUTO-SUBMITTED")
+
+
+class ImapError(Exception):
+    """The base class of every error a session raises.
+
+    The message can quote the server, so it is untrusted text (docs/decisions.md, D20).
+    """
+
+
+class ImapConnectionError(ImapError):
+    """The connection is gone: it dropped, timed out, was closed by the server, or logged out.
+
+    The session can't be used again. Open a new one to carry on.
+    """
+
+
+class ImapCommandError(ImapError):
+    """The server refused a command with a ``NO`` or ``BAD`` reply.
+
+    For example, the folder doesn't exist, or no folder is open. The session is still usable.
+    """
+
+
+@runtime_checkable
+class ImapSession(Protocol):
+    """A logged-in IMAP connection that reads mail and never changes it.
+
+    Folder names are full names decoded from modified UTF-7, as :meth:`list_folders` returns
+    them; ``INBOX`` is matched without regard to case. UIDs are positive integers.
+
+    Once the connection is gone or the session has logged out, every method except
+    :meth:`logout` raises :class:`ImapConnectionError`. The fetch methods raise
+    :class:`ValueError`, without sending anything, for a UID below 1.
+    """
+
+    def capabilities(self) -> frozenset[str]:
+        """Return what the server announced after login.
+
+        It answers from that announcement, so it sends nothing.
+
+        Returns:
+            Capability names in uppercase, such as ``"CONDSTORE"``, ``"MOVE"``, ``"UIDPLUS"``,
+            or ``"X-GM-EXT-1"`` on Gmail.
+        """
+        ...
+
+    def list_folders(self) -> list[FolderInfo]:
+        """List every folder, with ``LIST "" "*"``.
+
+        Returns:
+            The folders in no particular order, including ones that can't be opened; see
+            :attr:`FolderInfo.selectable`.
+        """
+        ...
+
+    def status(self, folder: str) -> FolderStatus:
+        """Read a folder's counters with ``STATUS``, without opening it.
+
+        Asks for ``MESSAGES UIDNEXT UIDVALIDITY``, plus ``HIGHESTMODSEQ`` with CONDSTORE. A
+        quiet folder costs this one command per sync (docs/decisions.md, D15).
+
+        Args:
+            folder: The folder's name.
+
+        Returns:
+            The counters.
+
+        Raises:
+            ImapCommandError: If the folder doesn't exist or can't be opened.
+        """
+        ...
+
+    def examine(self, folder: str) -> SelectInfo:
+        """Open a folder read-only with ``EXAMINE``.
+
+        The search and fetch calls then work on this folder, until another :meth:`examine`.
+        As in IMAP, a failed ``EXAMINE`` leaves no folder open.
+
+        Args:
+            folder: The folder's name.
+
+        Returns:
+            What the server said about the folder it opened.
+
+        Raises:
+            ImapCommandError: If the folder doesn't exist or can't be opened.
+        """
+        ...
+
+    def search_all_uids(self) -> list[int]:
+        """List every UID in the open folder, with ``UID SEARCH ALL``.
+
+        Returns:
+            The UIDs, ascending.
+
+        Raises:
+            ImapCommandError: If no folder is open.
+        """
+        ...
+
+    def fetch_headers(self, uids: Iterable[int]) -> list[HeaderRow]:
+        """Fetch what sync caches about some messages in the open folder.
+
+        One ``UID FETCH`` of ``FLAGS INTERNALDATE RFC822.SIZE ENVELOPE BODYSTRUCTURE`` and the
+        :data:`HEADER_FIELDS`, plus ``X-GM-MSGID X-GM-THRID X-GM-LABELS`` when the server has
+        ``X-GM-EXT-1``. It never sets ``\\Seen``.
+
+        Args:
+            uids: The UIDs to fetch, in any order. Repeats are fetched once.
+
+        Returns:
+            One row per message, in ascending UID order. UIDs that aren't in the folder, for
+            example because the message was expunged, are left out. No UIDs means no command
+            and no rows.
+
+        Raises:
+            ImapCommandError: If no folder is open.
+        """
+        ...
+
+    def fetch_flags(self, uids: Iterable[int]) -> list[FlagRow]:
+        """Fetch some messages' flags in the open folder, with ``UID FETCH (FLAGS)``.
+
+        Also fetches ``MODSEQ`` with CONDSTORE, and ``X-GM-LABELS`` on Gmail. On a server
+        without CONDSTORE, fetching every message's flags is the only way to find changes.
+
+        Args:
+            uids: The UIDs to fetch, in any order. Repeats are fetched once.
+
+        Returns:
+            One row per message, in ascending UID order, leaving out UIDs that aren't in the
+            folder. No UIDs means no command and no rows.
+
+        Raises:
+            ImapCommandError: If no folder is open.
+        """
+        ...
+
+    def fetch_changed_since(self, modseq: int) -> list[FlagRow]:
+        """Fetch the flags of messages that changed after a mod-sequence (CONDSTORE).
+
+        Sends ``UID FETCH 1:* (FLAGS) (CHANGEDSINCE <modseq>)`` (RFC 7162), adding
+        ``X-GM-LABELS`` on Gmail. Pass the ``highest_modseq`` of an earlier
+        :meth:`examine` to get everything that changed since then. Expunged messages don't
+        appear; find those with :meth:`search_all_uids`.
+
+        Args:
+            modseq: The mod-sequence to compare with; 0 or more.
+
+        Returns:
+            Every message whose MODSEQ is greater, including messages added since, in
+            ascending UID order.
+
+        Raises:
+            ValueError: If ``modseq`` is negative.
+            ImapCommandError: If the server lacks CONDSTORE, or no folder is open.
+        """
+        ...
+
+    def fetch_messages(self, uids: Iterable[int]) -> list[RawMessage]:
+        """Fetch whole messages from the open folder, byte for byte.
+
+        One ``UID FETCH`` of ``FLAGS RFC822.SIZE BODY.PEEK[]``. The bytes are exactly what the
+        server stores, and it never sets ``\\Seen``.
+
+        Args:
+            uids: The UIDs to fetch, in any order. Repeats are fetched once.
+
+        Returns:
+            One message per UID, in ascending UID order, leaving out UIDs that aren't in the
+            folder. No UIDs means no command and no messages.
+
+        Raises:
+            ImapCommandError: If no folder is open.
+        """
+        ...
+
+    def logout(self) -> None:
+        """Send ``LOGOUT`` and close the connection.
+
+        Calling it again does nothing. Afterwards, every other call raises
+        :class:`ImapConnectionError`.
+        """
+        ...
+
+    def __enter__(self) -> Self:
+        """Use the session in a ``with`` block, which logs out at the end.
+
+        Returns:
+            The session itself.
+        """
+        ...
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Log out, ignoring any :class:`ImapError`, since the session is over either way.
+
+        Args:
+            exc_type: The type of the exception that ended the block, if any.
+            exc: That exception, if any.
+            traceback: Its traceback, if any.
+        """
+        ...
+
+
+# Line folding (RFC 5322 §2.2.3): a line break followed by white space.
+_FOLD = re.compile(r"\r?\n(?=[ \t])")
+
+
+def _to_text(value: bytes | str) -> str:
+    """Read header bytes as text: UTF-8 (RFC 6532) if they are valid UTF-8, else Latin-1.
+
+    Latin-1 maps every byte, so this never fails.
+
+    Args:
+        value: The raw value.
+
+    Returns:
+        The text.
+    """
+    if isinstance(value, str):
+        return value
+    try:
+        return value.decode("utf-8")
+    except UnicodeDecodeError:
+        return value.decode("latin-1")
+
+
+def unfold(value: bytes | str | None) -> str | None:
+    """Unfold a raw header value and strip the white space around it.
+
+    For structured values that are never RFC 2047 encoded, such as Message-ID, References and
+    List-Unsubscribe.
+
+    Args:
+        value: The value as the server or the message has it, or None for NIL.
+
+    Returns:
+        The value on one line, or None if ``value`` is None.
+    """
+    if value is None:
+        return None
+    return _FOLD.sub("", _to_text(value)).strip()
+
+
+def _decode_word(chunk: bytes | str, charset: str | None) -> str:
+    """Decode one chunk from :func:`email.header.decode_header`.
+
+    Args:
+        chunk: The chunk's bytes, or text when the value had no encoded words.
+        charset: The chunk's charset, or None for text that wasn't encoded.
+
+    Returns:
+        The chunk's text. Undecodable bytes become U+FFFD, and an unknown charset falls back
+        to UTF-8.
+    """
+    if isinstance(chunk, str):
+        return chunk
+    if charset is None:
+        # decode_header encodes the text between encoded words this way.
+        return chunk.decode("raw-unicode-escape")
+    # RFC 2231 lets an encoded word name a language after the charset: utf-8*en.
+    charset = charset.partition("*")[0]
+    try:
+        return chunk.decode(charset, "replace")
+    except LookupError:
+        return chunk.decode("utf-8", "replace")
+
+
+def decode_text(value: bytes | str | None) -> str | None:
+    """Turn a header value into text: unfolded, with RFC 2047 encoded words decoded.
+
+    For unstructured values, such as Subject, and for display names. Raw 8-bit bytes are read
+    as UTF-8, or as Latin-1 when they aren't valid UTF-8, so decoding never fails. The result
+    is untrusted text (docs/decisions.md, D20).
+
+    Args:
+        value: The value as the server or the message has it, or None for NIL.
+
+    Returns:
+        The decoded text without surrounding white space, or None if ``value`` is None.
+    """
+    text = unfold(value)
+    if text is None or "=?" not in text:
+        return text
+    try:
+        chunks = email.header.decode_header(text)
+    except email.errors.HeaderParseError:
+        return text
+    return "".join(_decode_word(chunk, charset) for chunk, charset in chunks).strip()
+
+
+def parse_date(value: bytes | str | None) -> datetime | None:
+    """Parse a Date header into a datetime with a time zone.
+
+    A date without a zone, or with ``-0000``, is taken as UTC.
+
+    Args:
+        value: The header's value, or None if the message has none.
+
+    Returns:
+        The date, or None if ``value`` is None or can't be read.
+    """
+    text = unfold(value)
+    if not text:
+        return None
+    try:
+        parsed = email.utils.parsedate_tz(text)
+        if parsed is None:
+            return None
+        zone = UTC if not parsed[9] else timezone(timedelta(seconds=parsed[9]))
+        return datetime(*parsed[:6], tzinfo=zone)
+    except ValueError, OverflowError, IndexError, TypeError:
+        return None
+
+
+def iter_header_fields(header: bytes) -> Iterator[tuple[str, bytes]]:
+    """Split a message's header into its fields, in order.
+
+    Stops at the first empty line, which ends the header, so a whole message can be passed.
+    Lines that aren't fields are skipped.
+
+    Args:
+        header: The header, or the whole message.
+
+    Yields:
+        ``(name, value)`` pairs: the field name lowercased, and the raw value with its folding.
+    """
+    name: str | None = None
+    value: list[bytes] = []
+    for line in header.split(b"\n"):
+        line = line.removesuffix(b"\r")
+        if not line:
+            break
+        if line[:1] in (b" ", b"\t"):
+            value.append(b"\r\n" + line)
+            continue
+        if name is not None:
+            yield name, b"".join(value)
+        field, colon, rest = line.partition(b":")
+        name = field.strip().decode("ascii", "replace").lower() if colon else None
+        value = [rest]
+    if name is not None:
+        yield name, b"".join(value)
+
+
+def parse_header_fields(block: bytes) -> dict[str, str]:
+    """Parse a ``BODY[HEADER.FIELDS (...)]`` reply into field values.
+
+    Args:
+        block: The header lines the server returned.
+
+    Returns:
+        Each field's lowercased name, mapped to its value unfolded by :func:`unfold`. When a
+        field repeats, the first one wins.
+    """
+    fields: dict[str, str] = {}
+    for name, value in iter_header_fields(block):
+        text = unfold(value)
+        if text is not None:
+            fields.setdefault(name, text)
+    return fields
