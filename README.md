@@ -48,7 +48,7 @@ and `mail-archive` opens an empty three-pane shell. Phases 1–5 are planned as
 | Requirement | Version |
 |---|---|
 | Operating system | macOS (Apple Silicon or Intel) or Linux |
-| Python | **3.15** or newer; `uv` downloads it if you don't have it |
+| Python | **3.15.2**, pinned in `.python-version`; `uv` downloads it if you don't have it |
 | [`uv`](https://docs.astral.sh/uv/) | 0.13.6 (what CI uses; any recent release works) |
 | pip | Not needed; `uv` manages the environment |
 | Terminal | Unicode and 256 colors or better |

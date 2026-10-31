@@ -28,7 +28,7 @@ jobs:
           version: "0.13.6"
           enable-cache: true
 
-      # .python-version selects 3.15, which uv downloads because the runner image lacks it.
+      # .python-version selects 3.15.2, which uv downloads because the runner image lacks it.
       # --locked fails the job when uv.lock is stale instead of resolving new versions.
       - name: Install project
         run: uv sync --locked --extra dev
