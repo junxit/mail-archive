@@ -292,18 +292,59 @@ def test_a_refused_login_says_why_without_the_password(server: ScriptedServer) -
 
 
 @pytest.mark.parametrize(
-    "password", ["two\r\nlines", "nul\0byte", "pässword"], ids=["CRLF", "NUL", "non-ASCII"]
+    ("username", "password"),
+    [
+        ("ines", "two\r\nlines"),
+        ("ines", "nul\0byte"),
+        ("ines", "pässword"),
+        ("ines", "pass\x01word"),
+        ("ines", "pass\x1bword"),
+        ("ines", "pass\x7fword"),
+        ("in\x1bes", PASSWORD),
+    ],
+    ids=["CRLF", "NUL", "non-ASCII", "SOH", "ESC", "DEL", "ESC in the username"],
 )
 def test_a_password_login_cant_send_is_refused_unsent(
-    server: ScriptedServer, password: str
+    server: ScriptedServer, username: str, password: str
 ) -> None:
-    """LOGIN can't carry a line break, a NUL or non-ASCII: nothing of it is sent."""
+    """LOGIN can't carry a line break, a NUL or non-ASCII, and the guard passes no other
+    control character than tab: nothing of such a login is sent."""
     client = plain_client(login=False)
     sent = bytes(server.received)
     with pytest.raises(ImapLoginError, match="can't send") as caught:
-        _log_in(client, PasswordLogin("ines", password), "x:143")
+        _log_in(client, PasswordLogin(username, password), "x:143")
     assert bytes(server.received) == sent
     assert caught.value.__context__ is None
+
+
+@pytest.mark.parametrize("field", ["username", "password"])
+def test_a_login_is_sent_whole_or_refused_unsent(
+    monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    """Whatever character a username or password holds, the guard never has to stop the login.
+
+    Printable ASCII and tab go to the server; any other character is refused with
+    ImapLoginError before a byte of the login is sent.
+    """
+    for code in (*range(0x100), 0x2028, 0x202E, 0xD800, 0xFEFF, 0x65E5):
+        server = ScriptedServer()
+        monkeypatch.setattr(socket, "create_connection", server.accept)
+        client = plain_client(login=False)
+        sent = len(server.received)
+        text = f"a{chr(code)}b"
+        login = PasswordLogin(text, PASSWORD)
+        if field == "password":
+            login = PasswordLogin("ines", text)
+        message = ""
+        try:
+            _log_in(client, login, "x:143")
+        except ImapLoginError as error:
+            message = str(error)
+        except ReadOnlyViolation:
+            pytest.fail(f"the guard had to stop a login holding U+{code:04X}")
+        sendable = code == 0x09 or 0x20 <= code <= 0x7E
+        assert ("can't send" in message) is not sendable, f"U+{code:04X}"
+        assert (len(server.received) > sent) is sendable, f"U+{code:04X}"
 
 
 def test_a_sasl_login_sends_the_mechanisms_response(server: ScriptedServer) -> None:

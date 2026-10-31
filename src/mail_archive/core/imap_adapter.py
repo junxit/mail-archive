@@ -100,9 +100,14 @@ logger = logging.getLogger(__name__)
 # The start of an untagged FETCH reply in imaplib's data: its sequence number. The rest of a
 # reply that holds literals comes in further items, which start with a space or ")".
 _REPLY_START = re.compile(rb"[0-9]+(?: |\Z)")
-# Control characters a folder name can't carry back to the server in a quoted string; a tab
+# Control characters that a folder name, a username or a password can't carry to the server in
+# a quoted string, since the guard passes only printable ASCII and tab outside a literal; a tab
 # can.
 _CONTROL = re.compile(rb"[\x00-\x08\x0a-\x1f\x7f]")
+_UNSENDABLE = (
+    "the username or password holds a character that LOGIN can't send safely: a control "
+    "character other than tab, or a character outside ASCII"
+)
 _HEADER_FIELDS_ITEM = f"BODY.PEEK[HEADER.FIELDS ({' '.join(HEADER_FIELDS)})]"
 _GMAIL_ITEMS = ("X-GM-MSGID", "X-GM-THRID", "X-GM-LABELS")
 # What Dovecot and UW-IMAP put in an envelope for an address that has no domain.
@@ -385,6 +390,13 @@ def _log_in(client: GuardedIMAPClient, login: PasswordLogin | SaslLogin, where: 
         f"AUTH={login.mechanism.upper()}"
     ):
         raise ImapLoginError(f"{where} doesn't offer the {login.mechanism.upper()} login")
+    if isinstance(login, PasswordLogin) and not all(
+        part.isascii() and not _CONTROL.search(part.encode("ascii"))
+        for part in (login.username, login.password)
+    ):
+        # IMAP allows other control characters in a quoted string, but the guard passes only
+        # printable ASCII and tab, and would end the session halfway through the login.
+        raise ImapLoginError(_UNSENDABLE)
     refused = unsendable = failed = None
     try:
         if isinstance(login, PasswordLogin):
@@ -400,10 +412,7 @@ def _log_in(client: GuardedIMAPClient, login: PasswordLogin | SaslLogin, where: 
     if refused is not None:
         raise ImapLoginError(f"{where} refused the login: {refused}")
     if unsendable:
-        raise ImapLoginError(
-            "the username or password holds a character that LOGIN can't send: a line break, "
-            "a NUL, or a character outside ASCII"
-        )
+        raise ImapLoginError(_UNSENDABLE)
     if failed is not None:
         raise ImapConnectionError(f"the connection to {where} failed while logging in: {failed}")
 
