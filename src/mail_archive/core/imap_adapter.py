@@ -167,10 +167,15 @@ class _PlainConnection(GuardedConnection, imap4.IMAP4WithTimeout):
     """A guarded connection that starts in plain text, to be upgraded with STARTTLS."""
 
     def _simple_command(self, name: str, *args: object) -> tuple[str, list[object]]:
-        """Run a command as imaplib does, refusing plain text that arrives with STARTTLS's OK.
+        """Run a command as imaplib does, and leave nothing from before TLS to be read after it.
 
-        Anything the server sends after its STARTTLS reply but before TLS begins would be read
-        as if it came over TLS, so a man in the middle could slip in replies (RFC 7457).
+        A man in the middle can write anything into the plain-text part of the connection
+        (RFC 7457). So once STARTTLS succeeds, and before TLS begins:
+
+        - plain text still waiting to be read, which would be read as if it came over TLS,
+          ends the connection;
+        - untagged replies that came in plain text, such as a forged LIST or FETCH, which
+          imaplib would hand to the next command that asks for that kind, are forgotten.
 
         Args:
             name: The command.
@@ -183,8 +188,14 @@ class _PlainConnection(GuardedConnection, imap4.IMAP4WithTimeout):
             imaplib.IMAP4.abort: If plain text followed STARTTLS's OK.
         """
         reply = super()._simple_command(name, *args)
-        if name == "STARTTLS" and reply[0] == "OK" and any(getattr(self, "_readbuf", ())):
-            raise self.abort("the server sent more after agreeing to STARTTLS, before TLS began")
+        if name == "STARTTLS" and reply[0] == "OK":
+            # Read directly, so that if imaplib renamed its buffer this fails rather than
+            # passing.
+            if any(self._readbuf):
+                raise self.abort(
+                    "the server sent more after agreeing to STARTTLS, before TLS began"
+                )
+            self.untagged_responses.clear()
         return reply
 
 
@@ -212,8 +223,19 @@ class GuardedIMAPClient(imapclient.IMAPClient):
         Args:
             *args: IMAPClient's arguments.
             **kwargs: Its keyword arguments.
+
+        Raises:
+            TypeError: If IMAPClient opened its connection without calling
+                :meth:`_create_IMAP4`, so that it has no guard. The connection is closed
+                unused, before any command but the opening CAPABILITY.
         """
         super().__init__(*args, **kwargs)
+        if not isinstance(self._imap, GuardedConnection):
+            # IMAPClient builds its connection through a private method this class overrides.
+            # Should a release rename it, fail here rather than carry on unguarded.
+            with contextlib.suppress(OSError, imaplib.IMAP4.error):
+                self._imap.shutdown()
+            raise TypeError("IMAPClient opened a connection without the wire guard")
         # IMAPClient sets imaplib's debug level to 5, which makes imaplib format a repr of each
         # reply it reads, whole messages included, only for the logger to drop it.
         self._imap.debug = 0
@@ -308,6 +330,9 @@ def connect(
     try:
         if tls == "starttls":
             _start_tls(client, ssl_context, where)
+        if not isinstance(client.socket(), ssl.SSLSocket):
+            # Checked, not assumed: the login goes only over TLS.
+            raise ImapConnectionError(f"the connection to {where} isn't TLS, so no login is sent")
         _log_in(client, login, where)
         session = ReadOnlyImapSession(client)
     except BaseException:
@@ -429,12 +454,15 @@ class ReadOnlyImapSession:
             client: The client, logged in.
 
         Raises:
-            TypeError: If the client isn't a :class:`GuardedIMAPClient`.
+            TypeError: If the client isn't a :class:`GuardedIMAPClient`, or its connection has
+                no guard.
             ImapConnectionError: If the connection fails.
             ImapCommandError: If the server refuses ``ENABLE``.
         """
-        if not isinstance(client, GuardedIMAPClient):
-            raise TypeError("a read-only session needs a GuardedIMAPClient")
+        if not isinstance(client, GuardedIMAPClient) or not isinstance(
+            client._imap, GuardedConnection
+        ):
+            raise TypeError("a read-only session needs a GuardedIMAPClient on a guarded connection")
         self._client = client
         self._closed = False
         self._selected: str | None = None

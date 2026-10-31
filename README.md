@@ -53,7 +53,8 @@ and `mail-archive` opens an empty three-pane shell. Phases 1–5 are planned as
 | pip | Not needed; `uv` manages the environment |
 | Terminal | Unicode and 256 colors or better |
 | Keychain | The macOS Keychain, or on Linux a Secret Service keyring such as GNOME Keyring or KWallet. Not needed for accounts that use a `password_cmd` |
-| Docker | Only for the integration tests, which CI runs anyway: Docker Desktop, or on macOS [colima](https://github.com/abiosoft/colima). Also `openssl`, which macOS and Linux ship |
+| Docker | Only for the integration tests, which CI runs anyway: Docker Desktop, or on macOS [colima](https://github.com/abiosoft/colima) |
+| `openssl` | For the tests that make throwaway TLS certificates; macOS and Linux ship it, and those tests are skipped without it |
 
 External services: none yet. From Phase 1 you need an IMAP account with an app password, or
 you can try everything with the built-in demo mailbox.
@@ -255,7 +256,8 @@ uv run ruff format --check .
 
 The suite needs no network, no credentials and no Docker. Tests and benchmarks generate the mail
 they need with `mail_archive.demo.generator`, which builds realistic, deterministic mailboxes in
-two shapes, Gmail-style and plain IMAP, with the edge cases listed in its docstring.
+two shapes, Gmail-style and plain IMAP, with the edge cases listed in its docstring. The TLS
+tests run a scripted IMAP server on 127.0.0.1 with certificates that `openssl` makes for the run.
 
 CI runs the lint, format and test commands on every push to `main` and on every pull request.
 Its `bench` job runs the benchmarks alongside them, and its `integration` job runs the

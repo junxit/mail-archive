@@ -5,6 +5,8 @@ real server shows: TLS both ways, certificate checks, the guard's refusals leavi
 alone, and generated mail, edge cases included, coming back byte for byte.
 """
 
+import socket
+import ssl
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 
@@ -122,10 +124,32 @@ def test_fetches_mail_byte_for_byte_without_marking_it_read(
         assert not any("\\Seen" in row.flags for row in other.fetch_flags(raw))
 
 
+def plain_capabilities() -> bytes:
+    """Ask Dovecot's plain port for its capabilities, without TLS.
+
+    Returns:
+        The untagged CAPABILITY reply.
+    """
+    with socket.create_connection((HOST, IMAP_PORT), timeout=10) as plain:
+        reader = plain.makefile("rb")
+        reader.readline()  # The greeting.
+        plain.sendall(b"a CAPABILITY\r\n")
+        lines = []
+        while not (line := reader.readline()).startswith(b"a "):
+            lines.append(line)
+    return b"".join(lines)
+
+
 def test_starttls_on_the_plain_port(dovecot: DovecotContractServer) -> None:
-    """STARTTLS upgrades the plain connection before login, with the certificate checked."""
+    """STARTTLS upgrades the plain connection before login, with the certificate checked.
+
+    Dovecot refuses LOGIN in plain text there (LOGINDISABLED), so a login that succeeds on
+    that port went over TLS.
+    """
+    assert b"LOGINDISABLED" in plain_capabilities()
     dovecot.append("INBOX", PLAIN, internal_date=WHEN)
     with open_session(dovecot.user, starttls=True) as session:
+        assert isinstance(session._client.socket(), ssl.SSLSocket)
         assert "LOGINDISABLED" not in session.capabilities()
         assert session.status("INBOX").messages == 1
 
@@ -164,6 +188,8 @@ REFUSED: dict[str, Callable[[GuardedIMAPClient, int], object]] = {
     "DELETE": lambda client, uid: client.delete_folder("Junk"),
     "RENAME": lambda client, uid: client.rename_folder("Junk", "Spam"),
     "SELECT": lambda client, uid: client.select_folder("INBOX"),
+    # EXAMINE opened INBOX read-only, so these two couldn't set \Seen even if they got through:
+    # for them, the ReadOnlyViolation is the check, and the unchanged mailbox proves nothing.
     "FETCH BODY[]": lambda client, uid: client.fetch([uid], ["BODY[]"]),
     "FETCH RFC822": lambda client, uid: client.fetch([uid], ["RFC822"]),
 }

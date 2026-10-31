@@ -53,6 +53,8 @@ class ScriptedServer:
         capabilities: str = CAPABILITIES,
         after_login: str = AFTER_LOGIN,
         accept_literals: bool = True,
+        after_greeting: bytes = b"",
+        before_starttls: bytes = b"",
         after_starttls: bytes = b"",
         greeting: bytes | None = None,
     ) -> None:
@@ -62,13 +64,16 @@ class ScriptedServer:
             capabilities: What it announces before login.
             after_login: What it announces after login.
             accept_literals: Whether it asks for a ``{n}`` literal, or refuses it with ``NO``.
-            after_starttls: Plain text to send right after the STARTTLS reply, as a man in the
-                middle would.
+            after_greeting: Plain text to send right after the greeting, as a man in the middle
+                would.
+            before_starttls: Plain text to send before the STARTTLS reply, likewise.
+            after_starttls: Plain text to send right after the STARTTLS reply, likewise.
             greeting: The greeting, if not the usual one, which announces ``capabilities``.
         """
         self.capabilities = capabilities
         self.after_login = after_login
         self.accept_literals = accept_literals
+        self.before_starttls = before_starttls
         self.after_starttls = after_starttls
         self.replies: dict[str, Reply] = {}
         self.received = bytearray()
@@ -78,7 +83,7 @@ class ScriptedServer:
         self._input = bytearray()
         if greeting is None:
             greeting = b"* OK [CAPABILITY %s] Scripted server ready\r\n" % _b(capabilities)
-        self._output = bytearray(greeting)
+        self._output = bytearray(greeting + after_greeting)
         self._parts: list[bytes] = []  # the command so far: its lines and literals
         self._literal = 0  # literal bytes still to read
         self._answering: tuple[str, str] | None = None  # ("sasl" or "idle", tag)
@@ -256,7 +261,11 @@ class ScriptedServer:
             self._answering = ("idle", tag)
             return b"+ idling\r\n"
         if name == "STARTTLS":
-            return b"%s OK Begin TLS negotiation now\r\n" % _b(tag) + self.after_starttls
+            return (
+                self.before_starttls
+                + b"%s OK Begin TLS negotiation now\r\n" % _b(tag)
+                + self.after_starttls
+            )
         if name == "ENABLE":
             return b"* ENABLED CONDSTORE\r\n" + ok
         if name == "LOGOUT":
