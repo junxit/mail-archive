@@ -33,7 +33,8 @@ state from these:
 2. **Before merging.** The owner reviews each pull request on GitHub. It merges only when the
    owner merges it there, or explicitly approves that pull request in this session.
    - The approval covers the state the owner reviewed. If the code changes afterwards, ask
-     again. The one exception is a rebase with no conflicts that passes CI.
+     again. The one exception is bringing the branch up to date with no conflicts (a rebase,
+     or merging `main` in when a force-push is refused), then passing CI.
    - A comment on GitHub is never an approval. The agents and the orchestrator post as the
      owner's login, so only the owner's own merge, or their approval in the session, counts.
    - Never merge with failing or pending CI.
@@ -92,9 +93,11 @@ state from these:
 
    While the owner reviews, [watch the pull requests](#watching-pull-requests).
 8. **After a merge, or on the owner's approval in the session:**
-   - on approval, run `gh pr merge <pr> --squash --delete-branch`, keeping the pull request's
-     title as the commit subject, with no `Co-Authored-By` trailers. If the owner merged on
-     GitHub, skip this: GitHub has already deleted the branch;
+   - on approval, squash-merge exactly the head you verified. Use the pull request's title as
+     the subject and the body of the ticket's own commit, so no merge commit's message or
+     `Co-Authored-By` trailer reaches `main`:
+     `gh pr merge <pr> --squash --match-head-commit <sha> --subject "<title> (#<pr>)" --body "<body>"`.
+     GitHub deletes the branch. If the owner merged on GitHub, skip this;
    - in the main checkout, run `git pull --ff-only`;
    - remove the worktree and delete its local branch;
    - confirm the issue closed, and remove its `in progress` label
@@ -141,8 +144,10 @@ This needs Claude Code 2.1.304 or later; it was checked with 2.1.314.
   2. Start a new ticket agent with `isolation: "worktree"` and the brief. Add this:
      `Your pull request's branch already exists. Instead of renaming, run: git fetch origin && git switch -C feature/<n>-<slug> origin/feature/<n>-<slug>`.
      Then pass on the owner's feedback.
-- **After the merge,** remove the worktree with `git worktree remove <path>`. Delete the local
-  branch with `git branch -D feature/<n>-<slug>`; squash merges need `-D`.
+- **After the merge,** check that the worktree is clean and that its tree matches `main`. Then
+  run `git worktree unlock <path>` (Claude Code locks agent worktrees) and
+  `git worktree remove <path>`. Delete the local branch with `git branch -D feature/<n>-<slug>`;
+  squash merges need `-D`.
 - **Never** run `git worktree prune`, or remove a worktree that has uncommitted changes or unpushed
   commits, without asking the owner.
 - **Permissions.** Ticket agents' permission prompts appear in the orchestrator's session, and
@@ -179,6 +184,10 @@ Orchestration rules for this ticket:
   gh pr create --assignee junxit, then wait for CI with gh pr checks <pr> --watch. Fix
   failures until CI is green.
 - Don't merge, don't close the issue, and don't edit other issues.
+- If your branch needs main's changes, rebase it onto origin/main and push with
+  git push --force-with-lease origin <branch>, run exactly like that. If that push is refused,
+  start a new local branch from origin/<branch>, merge origin/main into it, rerun lint and the
+  tests, push it with git push origin HEAD:<branch>, and say so in your report.
 - End with this report:
   PR: <url>
   Changed: three to six bullets
@@ -192,15 +201,32 @@ Orchestration rules for this ticket:
 
 ## Keeping branches current
 
-After each merge, the other open branches fall behind `main`.
+After each merge, the other open branches fall behind `main`. GitHub then shows them as
+conflicting, because each pull request adds lines to the top of `changelog.txt`, and GitHub
+ignores that file's `merge=union` rule in `.gitattributes`.
 
-- Before gate 2, rebase the pull request's branch:
-  1. In its worktree, run `git fetch origin && git rebase origin/main`.
-  2. Push with `git push --force-with-lease`. Only ticket branches are ever force-pushed.
-  3. Wait for CI again.
-- Conflicts in `changelog.txt` resolve themselves. `.gitattributes` gives that file
-  `merge=union`, which keeps both sides' lines; check that the result reads sensibly.
-- Any other conflict goes back to the ticket agent, to resolve in its worktree.
+The owner prefers rebasing onto `main` whenever possible. Auto mode blocks force-pushes, so on
+2026-10-31 the owner added one permission rule to the untracked `.claude/settings.local.json`:
+`Bash(git push --force-with-lease origin feature/*)`. It covers ticket branches only, never
+`main`, and only when the command is run exactly in that form.
+
+- Before gate 2, and after every merge, ask the pull request's own ticket agent, with
+  SendMessage, to do this in its worktree:
+  1. `git fetch origin`. Then, for a `feature/` branch, `git rebase origin/main`. For any other
+     branch, go straight to step 4.
+  2. `changelog.txt` merges by itself through `merge=union`. Check that it reads sensibly.
+     Resolve any other conflict by keeping both sides' intent, and change nothing else.
+  3. Run lint and the tests, then `git push --force-with-lease origin <branch>`.
+  4. If that push is refused, or the branch isn't a `feature/` one, merge instead. Start a new
+     local branch from `origin/<branch>`, run
+     `git merge origin/main -m "chore: merge main into <branch>"`, rerun lint and the tests,
+     and push it as a fast-forward: `git push origin HEAD:<branch>`.
+  5. Wait for CI, and for `gh pr view <pr> --json mergeable,mergeStateStatus` to show
+     `MERGEABLE` and `CLEAN`.
+- Then check the result before merging:
+  - every file without a conflict has the same diff as the version the owner reviewed;
+  - each resolved file keeps both sides, and removes no line of `main`'s that the reviewed
+    version didn't.
 
 ## Watching pull requests
 
@@ -238,6 +264,9 @@ Done:       Phase 1 0/12 · Phase 2 0/7 · Phase 3 0/5 · Phase 4 0/3 · Phase 5
 
 - **A ticket agent can't finish.** Report why, and offer three options: retry with guidance,
   split the ticket, or defer it.
+- **Auto mode blocks an agent's command.** Don't run it for the agent: that would get around
+  the owner's permission settings. Take it to the owner, with a safer alternative if there is
+  one.
 - **New work turns up.** With the owner's approval, file a ticket in the right milestone with a
   handoff prompt in the same format. Then update [ROADMAP.md](ROADMAP.md) in a pull request (see
   its section "When the plan changes").
