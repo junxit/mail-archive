@@ -38,6 +38,8 @@ from tests.messages import INVOICE, NEWSLETTER, PLAIN, note
 
 ACCOUNT = "work"
 WHEN = datetime(2026, 9, 24, 7, 30, tzinfo=UTC)
+INVOICE_ID = "<invoice-0917@larkspur.example>"
+PLAIN_ID = "<lunch-friday@example.com>"
 
 
 class Clock:
@@ -280,7 +282,7 @@ def uids(cache: sqlite3.Connection, folder: str) -> list[int]:
 
 
 def account_sweep(cache: sqlite3.Connection) -> int | None:
-    """Read when the account's last complete sweep finished.
+    """Read when the account's last complete sweep finished, whatever happened since.
 
     Args:
         cache: The cache.
@@ -290,6 +292,55 @@ def account_sweep(cache: sqlite3.Connection) -> int | None:
     """
     (row,) = query(cache, "SELECT last_complete_sweep FROM accounts WHERE id = ?", ACCOUNT)
     return row["last_complete_sweep"]
+
+
+def complete_sweep(cache: sqlite3.Connection) -> int | None:
+    """Read when the account was last swept, if the cache still reads as that sweep left it.
+
+    This is the rule "only copy" (#6) reads: a sweep stands until a run that doesn't complete
+    marks some message no longer present.
+
+    Args:
+        cache: The cache.
+
+    Returns:
+        The Unix time, or None if the cache can't be read as completely swept.
+    """
+    (row,) = query(cache, "SELECT last_complete_sweep, dirty FROM accounts WHERE id = ?", ACCOUNT)
+    return None if row["dirty"] else row["last_complete_sweep"]
+
+
+def present_in(cache: sqlite3.Connection, message_id: str) -> list[str]:
+    """Find the folders where the cache has a message present.
+
+    Args:
+        cache: The cache.
+        message_id: The message's normalized Message-ID.
+
+    Returns:
+        The folders' names, sorted.
+    """
+    rows = query(
+        cache,
+        "SELECT f.name FROM server_messages m JOIN folders f ON f.id = m.folder_id "
+        "WHERE m.message_id = ? AND m.present = 1 ORDER BY f.name",
+        message_id,
+    )
+    return [row["name"] for row in rows]
+
+
+def move(server: FakeImapServer, source: str, uid: int, target: str, raw: bytes) -> None:
+    """Move a message as another client would: a copy into the target, then an expunge.
+
+    Args:
+        server: The server.
+        source: The folder the message is in.
+        uid: Its UID there.
+        target: The folder it moves to.
+        raw: Its bytes.
+    """
+    server.add_message(target, raw, internal_date=WHEN)
+    server.expunge(source, [uid])
 
 
 def stamp(clock: Clock) -> int:
@@ -347,24 +398,117 @@ def test_a_failed_folder_is_never_marked_complete(cache: sqlite3.Connection, clo
     assert account_sweep(cache) is None
 
 
-def test_a_later_failure_keeps_the_last_complete_sweep(
+def test_a_failure_after_mail_left_a_folder_leaves_the_account_unswept(
     cache: sqlite3.Connection, clock: Clock
 ) -> None:
-    """After a complete sweep, a failed one neither moves its time forward nor clears it."""
+    """Mail that moved into a folder that then fails is in no folder, so the last sweep lapses.
+
+    The message leaves Archive, which syncs and marks it gone, for Trash, whose STATUS fails.
+    Were the earlier sweep to stand, the message would look like the only copy. Its time is
+    kept, neither moved forward nor cleared, but the account no longer reads as swept.
+    """
     server = plain_server()
-    server.add_message("Trash", note(1), internal_date=WHEN)
+    uid = server.add_message("Archive", INVOICE, internal_date=WHEN)
     assert run(server, cache, clock).swept
     swept_at = account_sweep(cache)
     clock.advance(timedelta(minutes=5))
-    server.add_message("Trash", note(2), internal_date=WHEN)
+    move(server, "Archive", uid, "Trash", INVOICE)
     server.fail("status", folder="Trash", error=ImapCommandError)
 
     result = run(server, cache, clock)
 
     assert failed(result) == {"Trash"}
     assert not result.swept
+    assert present_in(cache, INVOICE_ID) == []
     assert account_sweep(cache) == swept_at
+    assert complete_sweep(cache) is None
     assert folder_row(cache, "Trash")["stale"] == 1
+
+    assert run(server, cache, clock).swept
+    assert complete_sweep(cache) == stamp(clock)
+    assert present_in(cache, INVOICE_ID) == ["Trash"]
+
+
+def test_a_failure_that_marks_nothing_gone_leaves_the_last_sweep_standing(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A failed sync that only adds mail can't make a message look gone, so the sweep stands."""
+    server = plain_server()
+    server.add_message("Trash", note(1), internal_date=WHEN)
+    assert run(server, cache, clock).swept
+    swept_at = account_sweep(cache)
+    clock.advance(timedelta(minutes=5))
+    server.add_message("INBOX", note(2), internal_date=WHEN)
+    server.fail("status", folder="Trash", error=ImapCommandError)
+
+    result = run(server, cache, clock)
+
+    assert failed(result) == {"Trash"}
+    assert not result.swept
+    assert uids(cache, "INBOX") == [1]
+    assert complete_sweep(cache) == swept_at
+
+
+def test_ctrl_c_after_mail_left_a_folder_leaves_the_account_unswept(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """Ctrl-C between folders, after one of them marked mail gone, lets the last sweep lapse.
+
+    Nothing else in the cache shows that a sync stopped partway: Ctrl-C comes at Sent's STATUS,
+    so no folder is stale, and within the same second every folder's time is the account's.
+    """
+    server = plain_server()
+    uid = server.add_message("Archive", INVOICE, internal_date=WHEN)
+    assert run(server, cache, clock).swept
+    move(server, "Archive", uid, "Trash", INVOICE)
+    server.before("status", interrupt, folder="Sent")
+
+    with pytest.raises(KeyboardInterrupt):
+        run(server, cache, clock)
+
+    assert present_in(cache, INVOICE_ID) == []
+    assert complete_sweep(cache) is None
+
+    assert run(server, cache, clock).swept
+    assert complete_sweep(cache) == stamp(clock)
+    assert present_in(cache, INVOICE_ID) == ["Trash"]
+
+
+def test_gmail_hiding_all_mail_after_a_sweep_leaves_the_account_unswept(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """Without All Mail every Gmail message is in no folder, so the last sweep must lapse."""
+    server = FakeImapServer(gmail=True)
+    server.add_message("INBOX", PLAIN, internal_date=WHEN)
+    assert run(server, cache, clock).swept
+
+    result = run(server, cache, clock, doctor=lambda s: Doctored(s, hide={"[Gmail]/All Mail"}))
+
+    assert result.error is not None
+    assert present_in(cache, PLAIN_ID) == []
+    assert complete_sweep(cache) is None
+
+    assert run(server, cache, clock).swept
+    assert present_in(cache, PLAIN_ID) == ["[Gmail]/All Mail"]
+
+
+def test_gmail_hiding_trash_after_a_sweep_leaves_the_account_unswept(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """Mail in Trash still counts as on the server, so hiding Trash lets the last sweep lapse."""
+    server = FakeImapServer(gmail=True)
+    server.add_message("[Gmail]/Trash", PLAIN, internal_date=WHEN)
+    assert run(server, cache, clock).swept
+
+    result = run(server, cache, clock, doctor=lambda s: Doctored(s, hide={"[Gmail]/Trash"}))
+
+    assert not failed(result)
+    assert not result.swept
+    assert present_in(cache, PLAIN_ID) == []
+    assert complete_sweep(cache) is None
+
+    assert run(server, cache, clock).swept
+    assert present_in(cache, PLAIN_ID) == ["[Gmail]/Trash"]
 
 
 def test_a_failure_mid_folder_keeps_the_batches_already_written(
@@ -434,11 +578,33 @@ def test_syncing_one_folder_never_completes_the_account_sweep(
     assert folder_row(cache, "INBOX")["last_complete_sweep"] == stamp(clock)
     assert account_sweep(cache) is None
 
+
+def test_syncing_one_folder_after_mail_left_it_leaves_the_account_unswept(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A sync of one folder can't see where mail it finds gone went, so the last sweep lapses.
+
+    One that finds nothing gone leaves the sweep standing: the cache still holds all it found.
+    """
+    server = plain_server()
+    uid = server.add_message("Archive", INVOICE, internal_date=WHEN)
     assert run(server, cache, clock).swept
     swept_at = account_sweep(cache)
     clock.advance(timedelta(minutes=5))
-    assert not run(server, cache, clock, folder="inbox").swept
+    server.add_message("Archive", PLAIN, internal_date=WHEN)
+
+    assert not run(server, cache, clock, folder="Archive").swept
+    assert complete_sweep(cache) == swept_at
+
+    move(server, "Archive", uid, "INBOX", INVOICE)
+
+    assert not run(server, cache, clock, folder="Archive").swept
+    assert present_in(cache, INVOICE_ID) == []
     assert account_sweep(cache) == swept_at
+    assert complete_sweep(cache) is None
+
+    assert run(server, cache, clock).swept
+    assert present_in(cache, INVOICE_ID) == ["INBOX"]
 
 
 def test_an_interrupted_sweep_leaves_the_cache_consistent(
@@ -569,6 +735,7 @@ def test_a_server_whose_search_contradicts_its_status_never_completes(
 
     assert not result.swept
     assert account_sweep(cache) == swept_at
+    assert complete_sweep(cache) is None  # Its message was marked gone.
 
 
 def test_a_list_without_inbox_is_not_trusted(cache: sqlite3.Connection, clock: Clock) -> None:

@@ -26,6 +26,11 @@ there because a message moved during the sweep, into a folder already checked, w
 be found nowhere. A sweep keeps going round, up to :data:`MAX_SWEEP_ROUNDS` times, until a round
 finds nothing moved. Syncing one folder never completes an account sweep.
 
+A run that doesn't complete a sweep can still mark messages no longer present: one that left a
+folder may be in another the run never reached. So every such write also sets the account's
+``dirty`` flag, in the same transaction, and only a complete sweep clears it. The cache reads as
+completely swept only while ``accounts.last_complete_sweep`` is set and ``dirty`` is 0.
+
 **Gmail.** INBOX and labels are views of All Mail, so only the ``\\All``, ``\\Trash`` and
 ``\\Junk`` folders are swept, and labels come from ``X-GM-LABELS`` (D2). If Gmail is set not to
 show Trash or Spam over IMAP, mail there can't be counted, and no sweep is complete.
@@ -541,7 +546,7 @@ class _AccountSync:
             return
         with transaction(self.cache):
             self.cache.execute(
-                "UPDATE accounts SET last_complete_sweep = ? WHERE id = ?",
+                "UPDATE accounts SET last_complete_sweep = ?, dirty = 0 WHERE id = ?",
                 (self._stamp(), self.account),
             )
         result.swept = True
@@ -607,11 +612,13 @@ class _AccountSync:
                 """,
                 rows,
             )
-            self.cache.execute(
+            gone = self.cache.execute(
                 "UPDATE server_messages SET present = 0 WHERE present = 1 AND folder_id IN ("
                 "SELECT id FROM folders WHERE account = ? AND (listed = 0 OR swept = 0))",
                 (self.account,),
-            )
+            ).rowcount
+            if gone:
+                self._mark_dirty()
             self.cache.execute(
                 "UPDATE folders SET uidvalidity = NULL, uidnext = NULL, messages = NULL, "
                 "highest_modseq = NULL, last_complete_sweep = NULL, last_flags_sweep = NULL "
@@ -777,6 +784,8 @@ class _AccountSync:
                 "WHERE folder_id = ? AND uidvalidity <> ? AND superseded = 0",
                 (folder_id, uidvalidity),
             ).rowcount
+            if superseded:
+                self._mark_dirty()
         result.reset = superseded > 0 or snapshot.uidvalidity not in (None, uidvalidity)
         known = {
             uid
@@ -826,6 +835,7 @@ class _AccountSync:
                     "WHERE folder_id = ? AND uidvalidity = ? AND uid = ?",
                     [(folder_id, uidvalidity, uid) for uid in sorted(gone)],
                 )
+                self._mark_dirty()
             result.removed = len(gone)
 
         if missing:
@@ -1011,6 +1021,15 @@ class _AccountSync:
             (folder_id,),
         ).fetchone()
         return _Snapshot(*row)
+
+    def _mark_dirty(self) -> None:
+        """Note, in the caller's transaction, that a message stopped being present.
+
+        A message that left one folder may be in another this run hasn't reached, so until a
+        sweep completes the account doesn't read as completely swept, and can't make any message
+        "only copy".
+        """
+        self.cache.execute("UPDATE accounts SET dirty = 1 WHERE id = ?", (self.account,))
 
     def _mark_stale(self, folder_id: int) -> None:
         """Mark a folder stale: its rows may not match the server until a sync completes.

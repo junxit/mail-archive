@@ -273,8 +273,10 @@ stateDiagram-v2
 | ⊘ | Only copy | A vault copy exists, and the last **complete** sweep of the account found the message in no folder. Matching is by `X-GM-MSGID`, or by Message-ID plus size. The server's Trash counts as a folder: archived mail waiting there shows ▣ with "server copy in Trash" until Trash is emptied |
 | • | On backup drive | Independent of the other three: a verified copy exists in the backup mirror |
 
-- **A partial or failed sweep never produces "only copy".** It keeps the previous state and marks
-  the folder stale. Unknown never counts as absent; gmail-archiver's tombstone pass and MailVault's
+- **A partial or failed sweep never produces "only copy".** The folder it was syncing stays stale.
+  A message it found gone from one folder may be in another it never reached, so once it marks any
+  message no longer present, the account stops reading as completely swept until a sweep
+  completes (§5.5). Unknown never counts as absent; gmail-archiver's tombstone pass and MailVault's
   database rules both work this way.
 - **When offline, the list header says how old the state is:** "as of 09:14".
 
@@ -322,6 +324,13 @@ That last round is there because a message moved during the sweep, into a folder
 would otherwise be found in no folder at all. When a round finds movement, the folders that moved
 are synced again and another round checks; after three rounds with movement in each, the sweep is
 left incomplete for the next sync to finish. `sync --folder` never completes a sweep.
+
+**A sync that doesn't complete a sweep** keeps what it wrote: the mail it fetched, and the mail it
+found gone. A message gone from one folder may be in another the run never reached, so every write
+that marks a message no longer present also sets the account's `dirty` flag, in the same
+transaction, and only a complete sweep clears it. The cache reads as completely swept only while
+`accounts.last_complete_sweep` is set and `dirty` is 0, and that is what "only copy" (#6) reads. A
+run that only adds mail leaves the last sweep standing: the cache still holds all that sweep found.
 
 **One sync per account.** A lock file per account, `locks/<account>.lock` in the app data dir
 (through filelock), keeps the TUI's sync and the CLI's apart. Whichever starts second says a sync

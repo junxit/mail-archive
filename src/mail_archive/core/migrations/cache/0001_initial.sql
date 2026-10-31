@@ -10,7 +10,12 @@ CREATE TABLE accounts (
     -- When the last complete sweep of the account finished: LIST and every swept folder
     -- succeeded in one run, and a last round of STATUS found no mail had moved. Only a
     -- complete sweep can make a message "only copy" (decisions D9, invariant 3).
-    last_complete_sweep INTEGER
+    last_complete_sweep INTEGER,
+    -- 1 once a run that hasn't completed a sweep marks any message no longer present, in the
+    -- same transaction; only a complete sweep sets it back to 0. A message that left one
+    -- folder may be in another that run hasn't reached, so the account reads as completely
+    -- swept only while last_complete_sweep IS NOT NULL AND dirty = 0.
+    dirty INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 -- One row per folder a LIST has shown.

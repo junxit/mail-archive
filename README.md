@@ -157,7 +157,9 @@ leaves the cache consistent, and the next sync carries on from there.
   line. A second one says a sync is already running and stops.
 - **Complete sweeps.** A message can only ever show as "only copy" after a complete sweep of its
   account: every folder synced without an error in one run, Trash and Junk included. A failed
-  folder, or `--folder`, never completes one.
+  folder, Ctrl-C, or `--folder` never completes one. If such a sync finds mail gone from a folder,
+  no message shows as "only copy" until a sweep completes again, since that mail may have moved
+  to a folder the sync didn't reach.
 - **Gmail.** Sync reads All Mail, Spam and Trash; INBOX and labels are views of All Mail. If
   Gmail's settings hide Spam or Trash from IMAP, sync warns, because it can't complete a sweep
   without them. Turn on "Show in IMAP" for both, in Gmail's settings under Labels.
