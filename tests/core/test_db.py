@@ -214,6 +214,42 @@ def test_a_transaction_rolls_back_on_any_exception(
     assert not blank.in_transaction
 
 
+class InterruptedAfterBegin(sqlite3.Connection):
+    """A connection where Ctrl-C lands just as BEGIN IMMEDIATE returns."""
+
+    def execute(self, sql: str, *args: object) -> sqlite3.Cursor:
+        """Run a statement, then raise KeyboardInterrupt if it began a transaction.
+
+        Args:
+            sql: The statement.
+            *args: Its parameters.
+
+        Returns:
+            The cursor.
+
+        Raises:
+            KeyboardInterrupt: Just after BEGIN IMMEDIATE.
+        """
+        cursor = super().execute(sql, *args)
+        if sql == "BEGIN IMMEDIATE":
+            raise KeyboardInterrupt
+        return cursor
+
+
+def test_ctrl_c_just_after_begin_leaves_no_transaction_open(tmp_path: Path) -> None:
+    """A connection that lives on, as the TUI's do, isn't left holding the write lock."""
+    connection = sqlite3.connect(
+        tmp_path / "blank.db", autocommit=True, factory=InterruptedAfterBegin
+    )
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            with transaction(connection):
+                pytest.fail("the block never runs")
+        assert not connection.in_transaction
+    finally:
+        connection.close()
+
+
 def test_each_thread_gets_its_own_connection(tmp_path: Path) -> None:
     """A Database hands each thread one connection of its own, and the same one each time."""
     database = Database(tmp_path / "cache.db", CACHE)

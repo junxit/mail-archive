@@ -162,7 +162,8 @@ def transaction(connection: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
 
     It begins with ``BEGIN IMMEDIATE``, which takes the write lock at once (waiting up to the
     busy timeout), so the transaction can't fail later for want of it. The block commits when
-    it ends, and rolls back if anything is raised, ``KeyboardInterrupt`` included.
+    it ends, and rolls back if anything is raised, ``KeyboardInterrupt`` included, even one that
+    lands just as ``BEGIN`` returns, so a connection that lives on isn't left holding the lock.
 
     Args:
         connection: A connection in autocommit mode, from :func:`connect`.
@@ -170,8 +171,8 @@ def transaction(connection: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     Yields:
         The connection.
     """
-    connection.execute("BEGIN IMMEDIATE")
     try:
+        connection.execute("BEGIN IMMEDIATE")
         yield connection
         connection.execute("COMMIT")
     except BaseException:
