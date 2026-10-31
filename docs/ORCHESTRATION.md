@@ -33,7 +33,8 @@ state from these:
 2. **Before merging.** The owner reviews each pull request on GitHub. It merges only when the
    owner merges it there, or explicitly approves that pull request in this session.
    - The approval covers the state the owner reviewed. If the code changes afterwards, ask
-     again. The one exception is merging `main` in with no conflicts, then passing CI.
+     again. The one exception is bringing the branch up to date with no conflicts (a rebase,
+     or merging `main` in when a force-push is refused), then passing CI.
    - A comment on GitHub is never an approval. The agents and the orchestrator post as the
      owner's login, so only the owner's own merge, or their approval in the session, counts.
    - Never merge with failing or pending CI.
@@ -183,7 +184,9 @@ Orchestration rules for this ticket:
   gh pr create --assignee junxit, then wait for CI with gh pr checks <pr> --watch. Fix
   failures until CI is green.
 - Don't merge, don't close the issue, and don't edit other issues.
-- If your branch needs main's changes, merge origin/main into it. Never rebase or force-push.
+- If your branch needs main's changes, rebase it onto origin/main and push with
+  git push --force-with-lease origin <branch>, run exactly like that. If that push is refused,
+  merge origin/main in instead, push normally, and say so in your report.
 - End with this report:
   PR: <url>
   Changed: three to six bullets
@@ -201,18 +204,22 @@ After each merge, the other open branches fall behind `main`. GitHub then shows 
 conflicting, because each pull request adds lines to the top of `changelog.txt`, and GitHub
 ignores that file's `merge=union` rule in `.gitattributes`.
 
-Bring a branch up to date by merging `main` into it, never by rebasing. Auto mode blocks
-force-pushes, and the squash merge flattens the branch anyway. The owner chose this on
-2026-10-31.
+The owner prefers rebasing onto `main` whenever possible. Auto mode blocks force-pushes, so on
+2026-10-31 the owner added one permission rule to the untracked `.claude/settings.local.json`:
+`Bash(git push --force-with-lease origin feature/*)`. It covers ticket branches only, never
+`main`, and only when the command is run exactly in that form.
 
 - Before gate 2, and after every merge, ask the pull request's own ticket agent, with
   SendMessage, to do this in its worktree:
-  1. `git fetch origin && git merge origin/main -m "chore: merge main into <branch>"`.
-  2. Locally, `changelog.txt` merges by itself through `merge=union`. Check that it reads
-     sensibly. Resolve any other conflict by keeping both sides' intent, and change nothing
-     else.
-  3. Run lint and the tests, then `git push`. It's a fast-forward; never force it.
-  4. Wait for CI, and for `gh pr view <pr> --json mergeable,mergeStateStatus` to show
+  1. `git fetch origin && git rebase origin/main`.
+  2. `changelog.txt` merges by itself through `merge=union`. Check that it reads sensibly.
+     Resolve any other conflict by keeping both sides' intent, and change nothing else.
+  3. Run lint and the tests, then `git push --force-with-lease origin <branch>`.
+  4. If that push is refused, or the branch isn't a `feature/` one, merge instead. Start a new
+     local branch from `origin/<branch>`, run
+     `git merge origin/main -m "chore: merge main into <branch>"`, and push it as a
+     fast-forward: `git push origin HEAD:<branch>`.
+  5. Wait for CI, and for `gh pr view <pr> --json mergeable,mergeStateStatus` to show
      `MERGEABLE` and `CLEAN`.
 - Then check the result before merging:
   - every file without a conflict has the same diff as the version the owner reviewed;
