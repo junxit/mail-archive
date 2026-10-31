@@ -6,9 +6,8 @@ the mail it needs in through the server's back door, then reads it through
 :class:`~mail_archive.core.imap.ImapSession` alone.
 
 To run the suite against another implementation, add a factory here. The IMAPClient adapter
-on Dovecot (#28) is marked ``integration``, so the default run leaves it out::
-
-    pytest.param(DovecotContractServer, id="dovecot", marks=pytest.mark.integration)
+on Dovecot is marked ``integration``, so the default run leaves it out, and CI's integration job
+runs it (``tests/integration/harness.py``).
 """
 
 from collections.abc import Iterable
@@ -19,6 +18,7 @@ import pytest
 
 from mail_archive.core.imap import ImapSession
 from mail_archive.demo.fake_server import FakeImapServer
+from tests.integration.harness import DovecotContractServer
 
 
 class ContractServer(Protocol):
@@ -166,4 +166,5 @@ def _fake_gmail() -> FakeContractServer:
 SERVERS = [
     pytest.param(FakeContractServer, id="fake"),
     pytest.param(_fake_gmail, id="fake-gmail"),
+    pytest.param(DovecotContractServer, id="dovecot", marks=pytest.mark.integration),
 ]

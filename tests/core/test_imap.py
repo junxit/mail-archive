@@ -1,5 +1,6 @@
 """Tests for the session protocol's errors and the helpers that every implementation shares."""
 
+import random
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
@@ -60,6 +61,57 @@ def test_decode_text(value: bytes | str | None, expected: str | None) -> None:
 def test_decode_text_keeps_text_between_encoded_words() -> None:
     """Unencoded text, non-ASCII included, survives next to encoded words."""
     assert decode_text("Grüße =?utf-8?q?aus_K=C3=B6ln?=") == "Grüße aus Köln"
+    assert decode_text("日本 =?utf-8?q?x?=") == "日本 x"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        # Text outside encoded words stays as written: no escape sequence in it is decoded.
+        ("=?utf-8?q?hi?= \\uZZ", "hi \\uZZ"),
+        ("=?utf-8?q?hi?= \\u202e!", "hi \\u202e!"),
+        # Charsets that would decode escapes, or can't replace what they can't read.
+        ("=?unicode_escape?q?\\u202e?=", "\\u202e"),
+        ("=?raw-unicode-escape?q?\\u202e?=", "\\u202e"),
+        ("=?idna?q?xn--abc?=", "xn--abc"),
+        ("=?undefined?q?abc?=", "abc"),
+        # Charset names the codec registry can't even look up.
+        (b"=?utf-8\x00?q?hi?=", "hi"),
+        ("=?utf-8\ud800?q?hi?=", "hi"),
+        # A word that can't be decoded is kept as written, and the others still decode.
+        ("=?utf-8?b?A?= and =?utf-8?q?ok?=", "=?utf-8?b?A?= and ok"),
+    ],
+)
+def test_decode_text_never_fails_or_decodes_escapes(value: str, expected: str) -> None:
+    """Hostile header text can't raise, and can't turn into control characters."""
+    assert decode_text(value) == expected
+
+
+# Pieces of hostile header text: encoded-word syntax, escapes, NULs, lone surrogates, and
+# charsets that are unknown, not text encodings, or special to Python.
+_PIECES = (
+    "=?", "?=", "?q?", "?b?", "?Q?", "?B?", "\\", "\\u", "u202e", "\x00", "\ud800", "\udfff",
+    "*", " ", "\t", "=", "_", "utf-8", "idna", "undefined", "unicode_escape", "utf-16", "utf-7",
+    "x-unknown", "zlib", "rot13", "é", "日", "\x85", "QUJD", "=C3=A9", "=FF", "*en",
+)  # fmt: skip
+
+
+def test_decode_text_returns_text_for_any_input() -> None:
+    """A few thousand random, mostly broken, encoded words: decode_text returns text for each."""
+    rng = random.Random(28)  # noqa: S311 - test data, not secrets
+    for count in range(3_000):
+        text = "".join(
+            rng.choice(_PIECES)
+            if rng.random() < 0.5
+            else "=?"
+            + "".join(rng.choice(_PIECES) for _ in range(rng.randint(0, 3)))
+            + rng.choice(("?q?", "?b?", "?x?"))
+            + "".join(rng.choice(_PIECES) for _ in range(rng.randint(0, 4)))
+            + "?="
+            for _ in range(rng.randint(1, 5))
+        )
+        value = text.encode("utf-8", "surrogatepass") if count % 3 == 0 else text
+        assert isinstance(decode_text(value), str)
 
 
 @pytest.mark.parametrize(

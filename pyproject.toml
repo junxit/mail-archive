@@ -28,6 +28,7 @@ classifiers = [
 # Exact pins: nothing changes version unless a pin here is edited on purpose. A dependency is
 # added by the change that first imports it (docs/decisions.md, D5).
 dependencies = [
+    "imapclient==4.1.0",
     "keyring==25.7.0",
     "platformdirs==4.14.0",
     "textual==8.2.8",

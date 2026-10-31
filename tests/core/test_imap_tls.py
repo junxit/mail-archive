@@ -1,0 +1,210 @@
+"""connect() over real TLS, to a scripted server on 127.0.0.1, with certificates made for the run.
+
+These cover what the fake socket can't: that LOGIN goes only over TLS, that a certificate for
+another host is refused, and that nothing a man in the middle sends before TLS begins survives
+into the session.
+"""
+
+import imaplib
+import socket
+import ssl
+from collections.abc import Callable, Iterator
+
+import imapclient
+import pytest
+
+from mail_archive.core.imap import ImapConnectionError
+from mail_archive.core.imap_adapter import (
+    GuardedIMAPClient,
+    PasswordLogin,
+    ReadOnlyImapSession,
+    connect,
+    verified_context,
+)
+from tests.scripted_imap import PASSWORD, ScriptedServer
+from tests.tls_imap import Certificates, TlsImapServer, make_certificates
+
+HOST = "127.0.0.1"
+LOGIN = PasswordLogin("ines", PASSWORD)
+
+
+@pytest.fixture(scope="session")
+def certificates(tmp_path_factory: pytest.TempPathFactory) -> Certificates:
+    """Make a CA and server certificates once per run, or skip without openssl.
+
+    Returns:
+        The certificates.
+    """
+    try:
+        return make_certificates(tmp_path_factory.mktemp("tls"))
+    except FileNotFoundError:
+        pytest.skip("openssl isn't on PATH; these tests use it to make certificates")
+
+
+@pytest.fixture
+def tls_server() -> Iterator[Callable[..., TlsImapServer]]:
+    """Start TLS servers for a test, and stop them afterwards.
+
+    Yields:
+        A function that starts one, taking TlsImapServer's arguments.
+    """
+    servers: list[TlsImapServer] = []
+
+    def start(*args: object, **kwargs: object) -> TlsImapServer:
+        server = TlsImapServer(*args, **kwargs)  # type: ignore[arg-type]
+        servers.append(server)
+        return server
+
+    yield start
+    for server in servers:
+        server.close()
+
+
+def trusting(certificates: Certificates) -> ssl.SSLContext:
+    """Make a context that trusts only the test CA.
+
+    Args:
+        certificates: The test certificates.
+
+    Returns:
+        The context.
+    """
+    return verified_context(certificates.ca)
+
+
+def test_implicit_tls_carries_everything(
+    certificates: Certificates, tls_server: Callable[..., TlsImapServer]
+) -> None:
+    """With implicit TLS, the first byte and every command after it go over TLS."""
+    server = tls_server(certificates.server)
+    with connect(HOST, server.port, login=LOGIN, ssl_context=trusting(certificates)) as session:
+        assert isinstance(session._client.socket(), ssl.SSLSocket)
+        assert session.status("INBOX").messages == 2
+    assert server.tls_from == 0
+    assert "LOGIN" in server.script.commands
+
+
+def test_starttls_logs_in_only_after_tls_begins(
+    certificates: Certificates, tls_server: Callable[..., TlsImapServer]
+) -> None:
+    """Before TLS the client sends only STARTTLS; LOGIN comes after the handshake."""
+    server = tls_server(certificates.server, starttls=True)
+    with connect(
+        HOST, server.port, tls="starttls", login=LOGIN, ssl_context=trusting(certificates)
+    ) as session:
+        assert isinstance(session._client.socket(), ssl.SSLSocket)
+    assert server.tls_from is not None
+    assert server.script.commands[: server.tls_from] == ["STARTTLS"]
+    assert "LOGIN" in server.script.commands[server.tls_from :]
+
+
+@pytest.mark.parametrize("tls", ["implicit", "starttls"])
+def test_a_certificate_for_another_host_is_refused(
+    certificates: Certificates, tls_server: Callable[..., TlsImapServer], tls: str
+) -> None:
+    """The CA is trusted, but the certificate names another host: no login, either way."""
+    server = tls_server(certificates.wrong_host, starttls=tls == "starttls")
+    with pytest.raises(ImapConnectionError, match="certificate"):
+        connect(
+            HOST,
+            server.port,
+            tls=tls,  # type: ignore[arg-type]
+            login=LOGIN,
+            ssl_context=trusting(certificates),
+        )
+    assert "LOGIN" not in server.script.commands
+    assert PASSWORD.encode() not in server.script.received
+
+
+def test_what_arrives_before_tls_is_forgotten(
+    certificates: Certificates, tls_server: Callable[..., TlsImapServer]
+) -> None:
+    """Replies a man in the middle slips in before TLS, after the greeting or before
+    STARTTLS's OK, can't pose as the folders or the mail of the session (RFC 7457)."""
+    script = ScriptedServer(
+        after_greeting=b'* LIST () "/" Early\r\n',
+        before_starttls=(
+            b'* LIST (\\HasNoChildren \\Trash) "/" Forged\r\n'
+            b"* 1 FETCH (UID 3 FLAGS (\\Flagged) RFC822.SIZE 6 BODY[] {6}\r\nforged)\r\n"
+        ),
+    )
+    server = tls_server(certificates.server, starttls=True, script=script)
+    with connect(
+        HOST, server.port, tls="starttls", login=LOGIN, ssl_context=trusting(certificates)
+    ) as session:
+        names = {folder.name for folder in session.list_folders()}
+        session.examine("INBOX")
+        fetched = session.fetch_messages([3])
+    assert names == {"INBOX", "Sent"}
+    assert fetched == []
+
+
+def wrapping_with(wrap: Callable[..., object]) -> ssl.SSLContext:
+    """Make a context set to make both checks, with its wrap_socket replaced, as by a mistake.
+
+    Args:
+        wrap: What wraps the socket instead.
+
+    Returns:
+        The context.
+    """
+    context = verified_context()
+    context.wrap_socket = wrap  # type: ignore[method-assign]
+    return context
+
+
+@pytest.mark.parametrize("tls", ["implicit", "starttls"])
+def test_no_login_unless_tls_is_up(monkeypatch: pytest.MonkeyPatch, tls: str) -> None:
+    """If the connection somehow isn't TLS when the time comes to log in, nothing is sent."""
+    server = ScriptedServer()
+    monkeypatch.setattr(socket, "create_connection", server.accept)
+    with pytest.raises(ImapConnectionError, match="TLS"):
+        connect(HOST, tls=tls, login=LOGIN, ssl_context=wrapping_with(lambda sock, **kwargs: sock))
+    assert "LOGIN" not in server.commands
+    assert PASSWORD.encode() not in server.received
+
+
+@pytest.mark.parametrize("tls", ["implicit", "starttls"])
+def test_no_login_unless_tls_verified_the_server(
+    certificates: Certificates, tls_server: Callable[..., TlsImapServer], tls: str
+) -> None:
+    """The context that wrapped the socket is the one checked: if it made neither check, the
+    login isn't sent, however the context passed in was set."""
+    unverified = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    unverified.check_hostname = False
+    unverified.verify_mode = ssl.CERT_NONE
+    server = tls_server(certificates.server, starttls=tls == "starttls")
+    with pytest.raises(ImapConnectionError, match="verified"):
+        connect(
+            HOST,
+            server.port,
+            tls=tls,  # type: ignore[arg-type]
+            login=LOGIN,
+            ssl_context=wrapping_with(unverified.wrap_socket),
+        )
+    assert server.tls_from is not None
+    assert "LOGIN" not in server.script.commands
+    assert PASSWORD.encode() not in server.script.received
+
+
+def test_a_client_whose_connection_has_no_guard_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If IMAPClient ever opened its connection some other way, the client refuses to exist."""
+    server = ScriptedServer()
+    monkeypatch.setattr(socket, "create_connection", server.accept)
+    monkeypatch.setattr(GuardedIMAPClient, "_create_IMAP4", imapclient.IMAPClient._create_IMAP4)
+    with pytest.raises(TypeError, match="guard"):
+        GuardedIMAPClient(HOST, 143, ssl=False)
+    assert server.closed
+
+
+def test_a_session_needs_a_guarded_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A guarded client whose connection was swapped for a plain one can't make a session."""
+    server = ScriptedServer()
+    monkeypatch.setattr(socket, "create_connection", server.accept)
+    client = GuardedIMAPClient(HOST, 143, ssl=False)
+    client.login("ines", PASSWORD)
+    client._imap = imaplib.IMAP4.__new__(imaplib.IMAP4)
+    with pytest.raises(TypeError, match="guard"):
+        ReadOnlyImapSession(client)

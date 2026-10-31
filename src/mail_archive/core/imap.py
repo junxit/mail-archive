@@ -2,7 +2,8 @@
 
 Sync and archive reach servers only through :class:`ImapSession`. Two classes implement it:
 
-- the read-only IMAPClient adapter, for real servers (#28);
+- :class:`mail_archive.core.imap_adapter.ReadOnlyImapSession`, the read-only IMAPClient
+  adapter, for real servers; :func:`mail_archive.core.imap_adapter.connect` opens one;
 - :class:`mail_archive.demo.fake_server.FakeImapSession`, an in-memory server for tests and
   ``--demo``.
 
@@ -15,17 +16,20 @@ stateful, like IMAP: :meth:`ImapSession.examine` opens a folder, and the search 
 work on the folder it opened.
 
 **Read-only.** No call changes mail on the server. Folders open with ``EXAMINE``, and messages
-are fetched with ``BODY.PEEK``, so not even ``\\Seen`` changes. Writing comes in Phase 2,
-through a separate class (docs/decisions.md, D9, invariant 7).
+are fetched with ``BODY.PEEK``, so not even ``\\Seen`` changes. On a real server the wire guard
+in :mod:`mail_archive.core.imap_guard` enforces this. Writing comes in Phase 2, through a
+separate class (docs/decisions.md, D9, invariant 7).
 
 **Errors.** Every call can raise :class:`ImapConnectionError` once the connection is gone, and
-:class:`ImapCommandError` when the server refuses a command.
+:class:`ImapCommandError` when the server refuses a command. Opening a session on a real server
+can also raise :class:`ImapLoginError`.
 
 The helpers at the end (:func:`decode_text`, :func:`unfold`, :func:`parse_date` and
 :func:`parse_header_fields`) turn header values as servers send them into model values. Every
 implementation uses them, so they all decode the same way.
 """
 
+import codecs
 import email.errors
 import email.header
 import email.utils
@@ -68,6 +72,14 @@ class ImapCommandError(ImapError):
     """The server refused a command with a ``NO`` or ``BAD`` reply.
 
     For example, the folder doesn't exist, or no folder is open. The session is still usable.
+    """
+
+
+class ImapLoginError(ImapError):
+    """The server refused to log in: a wrong username or password, or a login it won't accept.
+
+    Opening a session raises it, so there is no session to go on with. The message never holds
+    the password.
     """
 
 
@@ -297,36 +309,71 @@ def unfold(value: bytes | str | None) -> str | None:
     return _FOLD.sub("", _to_text(value)).strip()
 
 
+# An RFC 2047 encoded word, and a run of them with nothing but white space between. Neither the
+# charset nor the encoded text can hold a "?", so matching stops at the first one.
+_ENCODED_WORD = r"=\?[^?]*\?[QqBb]\?[^?]*\?="
+_ENCODED_RUN = re.compile(rf"{_ENCODED_WORD}(?:\s*{_ENCODED_WORD})*")
+
+# Python codecs that a charset mustn't name: two turn escape sequences such as \u202e into the
+# characters they stand for, and two raise however errors are handled.
+_UNSAFE_CODECS = frozenset({"raw-unicode-escape", "unicode-escape", "idna", "undefined"})
+
+
 def _decode_word(chunk: bytes | str, charset: str | None) -> str:
     """Decode one chunk from :func:`email.header.decode_header`.
 
     Args:
         chunk: The chunk's bytes, or text when the value had no encoded words.
-        charset: The chunk's charset, or None for text that wasn't encoded.
+        charset: The chunk's charset, or None for the white space between encoded words.
 
     Returns:
-        The chunk's text. Undecodable bytes become U+FFFD, and an unknown charset falls back
-        to UTF-8.
+        The chunk's text. Undecodable bytes become U+FFFD. A charset that is unknown, isn't a
+        text encoding, or would decode escape sequences is read as UTF-8 instead.
     """
     if isinstance(chunk, str):
         return chunk
     if charset is None:
-        # decode_header encodes the text between encoded words this way.
-        return chunk.decode("raw-unicode-escape")
+        return chunk.decode("latin-1")
     # RFC 2231 lets an encoded word name a language after the charset: utf-8*en.
-    charset = charset.partition("*")[0]
+    name = charset.partition("*")[0]
     try:
-        return chunk.decode(charset, "replace")
-    except LookupError:
+        # Charset names are ASCII (RFC 2978). Python warns about any other name, and the
+        # registry raises ValueError for one holding a NUL.
+        codec = codecs.lookup(name).name if name.isascii() else "utf-8"
+    except LookupError, ValueError:
+        codec = "utf-8"
+    if codec in _UNSAFE_CODECS:
+        codec = "utf-8"
+    try:
+        return chunk.decode(codec, "replace")
+    except LookupError, UnicodeError:
+        # Not a text encoding, or one that can't replace what it can't read.
         return chunk.decode("utf-8", "replace")
+
+
+def _decode_run(match: re.Match[str]) -> str:
+    """Decode a run of encoded words, or keep it as written if it can't be decoded.
+
+    Args:
+        match: The run.
+
+    Returns:
+        Its text.
+    """
+    try:
+        chunks = email.header.decode_header(match.group())
+    except email.errors.HeaderParseError:
+        return match.group()
+    return "".join(_decode_word(chunk, charset) for chunk, charset in chunks)
 
 
 def decode_text(value: bytes | str | None) -> str | None:
     """Turn a header value into text: unfolded, with RFC 2047 encoded words decoded.
 
     For unstructured values, such as Subject, and for display names. Raw 8-bit bytes are read
-    as UTF-8, or as Latin-1 when they aren't valid UTF-8, so decoding never fails. The result
-    is untrusted text (docs/decisions.md, D20).
+    as UTF-8, or as Latin-1 when they aren't valid UTF-8. Only the encoded words are decoded:
+    the text around them stays exactly as written, and a word that can't be decoded stays as
+    written too, so decoding never fails. The result is untrusted text (docs/decisions.md, D20).
 
     Args:
         value: The value as the server or the message has it, or None for NIL.
@@ -337,11 +384,7 @@ def decode_text(value: bytes | str | None) -> str | None:
     text = unfold(value)
     if text is None or "=?" not in text:
         return text
-    try:
-        chunks = email.header.decode_header(text)
-    except email.errors.HeaderParseError:
-        return text
-    return "".join(_decode_word(chunk, charset) for chunk, charset in chunks).strip()
+    return _ENCODED_RUN.sub(_decode_run, text).strip()
 
 
 def parse_date(value: bytes | str | None) -> datetime | None:

@@ -53,6 +53,8 @@ and `mail-archive` opens an empty three-pane shell. Phases 1–5 are planned as
 | pip | Not needed; `uv` manages the environment |
 | Terminal | Unicode and 256 colors or better |
 | Keychain | The macOS Keychain, or on Linux a Secret Service keyring such as GNOME Keyring or KWallet. Not needed for accounts that use a `password_cmd` |
+| Docker | Only for the integration tests, which CI runs anyway: Docker Desktop, or on macOS [colima](https://github.com/abiosoft/colima) |
+| `openssl` | For the tests that make throwaway TLS certificates; macOS and Linux ship it, and those tests are skipped without it |
 
 External services: none yet. From Phase 1 you need an IMAP account with an app password, or
 you can try everything with the built-in demo mailbox.
@@ -244,6 +246,9 @@ uv run pytest
 # Benchmarks, which the fast suite leaves out
 uv run pytest -m bench
 
+# Integration tests against Dovecot, which need Docker; see "Integration tests" below
+uv run pytest -m integration
+
 # Lint and formatting, as CI runs them
 uv run ruff check .
 uv run ruff format --check .
@@ -251,16 +256,47 @@ uv run ruff format --check .
 
 The suite needs no network, no credentials and no Docker. Tests and benchmarks generate the mail
 they need with `mail_archive.demo.generator`, which builds realistic, deterministic mailboxes in
-two shapes, Gmail-style and plain IMAP, with the edge cases listed in its docstring.
+two shapes, Gmail-style and plain IMAP, with the edge cases listed in its docstring. The TLS
+tests run a scripted IMAP server on 127.0.0.1 with certificates that `openssl` makes for the run.
 
 CI runs the lint, format and test commands on every push to `main` and on every pull request.
-Its `bench` job runs the benchmarks alongside them. Benchmark timings on a shared machine mean
-little, so judge them by CI's run.
+Its `bench` job runs the benchmarks alongside them, and its `integration` job runs the
+integration tests (below). Benchmark timings on a shared machine mean little, so judge them by
+CI's run.
 
 The IMAP contract suite, in `tests/contract/`, runs the same tests against every
-implementation of the IMAP session: today the in-memory fake server, in plain and Gmail mode.
-The fake server's own scenarios (new mail, expunges, flag changes, UIDVALIDITY resets, missing
-capabilities and injected failures) are tested in `tests/demo/`.
+implementation of the IMAP session: the in-memory fake server, in plain and Gmail mode, and the
+read-only IMAPClient adapter on Dovecot. The fake server's own scenarios (new mail, expunges,
+flag changes, UIDVALIDITY resets, missing capabilities and injected failures) are tested in
+`tests/demo/`.
+
+### Integration tests (Dovecot)
+
+The integration tests run the adapter and the contract suite against a real IMAP server: Dovecot
+in Docker, set up by `tests/integration/`. The fast suite leaves them out, and CI's
+`integration` job runs them on every push and pull request, so you only need them locally when
+you change the IMAP adapter. They need Docker; on macOS, Docker Desktop or colima will do.
+
+```bash
+# Once, on macOS without Docker Desktop
+brew install colima docker
+colima start
+
+# Start Dovecot: makes a test CA and certificate, runs the container, waits for it
+tests/integration/dovecot.sh start
+
+# Run the integration tests
+uv run pytest -m integration
+
+# Remove the container and the certificates
+tests/integration/dovecot.sh stop
+```
+
+Dovecot listens only on `127.0.0.1`: IMAPS on port 10993, and STARTTLS on 10143. Its
+certificate is signed by a CA the script makes in `tests/integration/.tls/`, which the tests
+trust explicitly, so certificate checks stay on. Each test logs in as a fresh user with a test
+password, so it starts with an empty mailbox. Without Dovecot running, `uv run pytest -m
+integration` skips each test and says how to start it.
 
 ---
 
@@ -277,13 +313,15 @@ mail-archive/
 │   ├── core/            the library under the TUI and CLI; never imports Textual
 │   │   ├── files.py     replacing a file in one step
 │   │   ├── imap.py      the IMAP session protocol, its errors and decoding helpers
+│   │   ├── imap_adapter.py  the read-only session for real servers, over IMAPClient and TLS
+│   │   ├── imap_guard.py    the wire guard: refuses any command that could change a server
 │   │   ├── logs.py      log files and address hashing
 │   │   └── models.py    what IMAP sessions return: folders, header rows, messages
 │   ├── demo/
 │   │   ├── fake_server.py  an in-memory IMAP server, for tests and --demo
 │   │   └── generator.py    synthetic mail for the tests, benchmarks and demo mailbox
 │   └── tui/app.py       the Textual app
-├── tests/               pytest suite: core/, demo/, the IMAP contract suite in contract/, and the benchmarks in bench/
+├── tests/               pytest suite: core/, demo/, the IMAP contract suite in contract/, the benchmarks in bench/, and the Dovecot harness in integration/
 ├── docs/                design and decisions
 ├── .github/             CI workflow and Dependabot configuration
 ├── pyproject.toml       metadata and exact dependency pins
@@ -311,6 +349,9 @@ rm -rf .pytest_cache .coverage htmlcov .tox
 
 # Remove the lint cache
 rm -rf .ruff_cache
+
+# Remove the integration tests' Dovecot container and test certificates, if you started them
+tests/integration/dovecot.sh stop
 ```
 
 If you installed it as a tool:
@@ -353,6 +394,11 @@ this section will say how to remove it.
   it. Only its behavior and layout are mimicked, and its name is not used.
 - **No mail in the repository.** `.gitignore` excludes `*.eml`, `*.mbox`, `Maildir/` and
   SQLite files. Tests generate the mail they need.
+- **TLS only.** The app reaches IMAP servers over TLS, from the first byte or after STARTTLS,
+  and always verifies the certificate and the host name. It won't log in to a server that
+  doesn't offer TLS.
+- **Phase 1 can't change a server.** The IMAP session refuses any command that could change
+  mail or folders, before it reaches the network, and never marks mail as read.
 - **No secrets in files.** Passwords live in the OS keychain or come from a `password_cmd`.
   The config file, the logs and error messages never hold them, and the tests use an in-memory
   keychain and throwaway directories.
