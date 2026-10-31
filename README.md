@@ -413,7 +413,9 @@ this section will say how to remove it.
   and always verifies the certificate and the host name. It won't log in to a server that
   doesn't offer TLS.
 - **Phase 1 can't change a server.** The IMAP session refuses any command that could change
-  mail or folders, before it reaches the network, and never marks mail as read.
+  mail or folders, before it reaches the network, and never marks mail as read. A test fails on
+  any code that would get around it, such as a connection opened outside the IMAP adapter or a
+  write straight to a socket.
 - **No secrets in files.** Passwords live in the OS keychain or come from a `password_cmd`.
   The config file, the logs and error messages never hold them, and the tests use an in-memory
   keychain and throwaway directories.

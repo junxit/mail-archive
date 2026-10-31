@@ -354,7 +354,11 @@ sequenceDiagram
 7. **Phase 1 cannot change the server.** Its IMAP adapter is read-only. A guard on the connection's
    send path refuses every command outside an allowlist before it reaches the socket, so `STORE`,
    `MOVE`, `EXPUNGE`, `APPEND`, `COPY`, a read-write `SELECT` and any `FETCH` that sets `\Seen`
-   raise (`core/imap_guard.py`). Phase 2 adds the writing adapter as a separate class.
+   raise (`core/imap_guard.py`). A static check, `tests/core/test_no_unguarded_io.py`, fails on
+   code under `src/` that would get around the guard: a network module used outside an allowlist
+   of modules, each with its reason; an IMAP connection without the guard; a write to a socket;
+   or a change to the guard. Phase 2 adds the writing adapter as a separate class, which that
+   check has to admit on purpose.
 
 **Where server copies go.** Each account has a `server_delete` setting, `"trash"` or `"expunge"`.
 The default is `"trash"`, so the copy stays recoverable for as long as the provider keeps Trash.
