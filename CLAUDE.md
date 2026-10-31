@@ -23,6 +23,9 @@ Working on a ticket?
   so run both.
 - Leave criteria marked "(owner check)" unticked, and list their steps in the pull request.
 
+Orchestrating several tickets at once? Follow
+[docs/ORCHESTRATION.md](docs/ORCHESTRATION.md) exactly.
+
 Status lives on the GitHub milestones, not in these docs.
 
 ## Rules that are easy to break

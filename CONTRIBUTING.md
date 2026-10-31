@@ -102,7 +102,10 @@ A release renames `[Unreleased]` to `[YYYY-MM-DD] - Version X.Y.Z`.
    - anything deferred, with a follow-up issue.
 3. CI must pass: `ruff check`, `ruff format --check` and `pytest`, plus the integration job
    once it exists.
-4. The repository owner reviews and merges. Coding agents open the pull request and stop there.
+4. The repository owner reviews every pull request. Coding agents open the pull request and stop
+   there. The owner either merges it or approves it in an orchestrating session, which then
+   squash-merges it ([docs/ORCHESTRATION.md](docs/ORCHESTRATION.md)). Nothing merges without
+   the owner's explicit approval.
 
 ## Coding Standards
 

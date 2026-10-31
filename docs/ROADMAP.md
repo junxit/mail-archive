@@ -29,7 +29,9 @@ Six rules shape the order of the work.
    - Dovecot in CI covers real IMAP ([D14](decisions.md#d14-testing)).
    - Real accounts are needed only for the manual checks at the end of a phase.
 4. **One ticket, one pull request.** Each ticket is sized for one session, and its first comment
-   is a handoff prompt. Agents open the pull request and stop; the owner merges.
+   is a handoff prompt. Agents open the pull request and stop, and nothing merges without the
+   owner's approval. An orchestrating session can run the tickets in parallel
+   ([ORCHESTRATION.md](ORCHESTRATION.md)).
 5. **Safety gates the destructive work.** The archive & delete engine (#14) ships with a
    fault-injection suite. That suite must pass before anything deletes from a real server.
 6. **Decisions are settled up front.** Changing one takes a pull request to
@@ -255,7 +257,8 @@ merged. A phase is done only when its manual checks (below) pass.
      are verified by CI's integration job, and benchmarks run in CI's bench job;
    - `changelog.txt` and README are updated;
    - a pull request is open with `Closes #<n>`, and CI is green.
-5. **Merge.** The owner reviews and merges. A milestone closes when all its tickets are merged and
+5. **Merge.** The owner reviews and merges, or approves the merge in an orchestrating session
+   ([ORCHESTRATION.md](ORCHESTRATION.md)). Pull requests are squash-merged. A milestone closes when all its tickets are merged and
    the phase's exit criteria in [PLAN §7](PLAN.md#7-roadmap) are checked.
 
 ## Manual checks at the end of each phase

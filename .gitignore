@@ -31,6 +31,9 @@ venv/
 ENV/
 .uv/
 
+# Claude Code worktrees for ticket agents (docs/ORCHESTRATION.md)
+.claude/worktrees/
+
 # IDE
 .idea/
 .vscode/
