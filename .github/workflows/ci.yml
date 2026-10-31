@@ -89,38 +89,6 @@ jobs:
       - name: Start Dovecot
         run: tests/integration/dovecot.sh start
 
-      # TEMPORARY, to be removed before review: Dovecot's raw EXAMINE replies.
-      - name: Debug HIGHESTMODSEQ
-        run: |
-          uv run python - <<'EOF'
-          import imapclient
-          from tests.integration.harness import HOST, IMAPS_PORT, PASSWORD, context, new_user
-          from tests.messages import PLAIN
-
-          def client(user, debug=False):
-              c = imapclient.IMAPClient(HOST, IMAPS_PORT, ssl_context=context())
-              if debug:
-                  c._imap.debug = 4
-                  c._imap._mesg = lambda s, secs=None: print("    ", s)
-              c.login(user, PASSWORD)
-              return c
-
-          for count, status_first in ((1, False), (3, False), (1, True)):
-              user = new_user()
-              door = client(user)
-              for _ in range(count):
-                  door.append("INBOX", PLAIN)
-              print(f"--- {count} message(s), STATUS first: {status_first}")
-              s = client(user, debug=True)
-              s.enable("CONDSTORE")
-              if status_first:
-                  s.folder_status("INBOX", ["HIGHESTMODSEQ"])
-              s.select_folder("INBOX", readonly=True)
-              print("  --- EXAMINE again")
-              s.select_folder("INBOX", readonly=True)
-              s.fetch("1:*", ["MODSEQ"])
-          EOF
-
       # With this set, an unreachable Dovecot fails the tests instead of skipping them.
       - name: Integration tests
         env:
