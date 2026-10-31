@@ -1,0 +1,738 @@
+"""Tests for the IMAPClient adapter, run against a scripted server with no network.
+
+The contract suite runs the adapter against Dovecot in CI's integration job. These tests cover
+what that suite can't reach: every IMAPClient write meeting the guard, the TLS and login rules,
+and replies that a well-behaved server never sends.
+"""
+
+import base64
+import logging
+import socket
+import ssl
+from collections.abc import Callable, Iterator
+from datetime import datetime, timedelta, timezone
+
+import imapclient
+import pytest
+from imapclient.imapclient import Quota
+
+from mail_archive.core.imap import (
+    ImapCommandError,
+    ImapConnectionError,
+    ImapLoginError,
+    ImapSession,
+)
+from mail_archive.core.imap_adapter import (
+    MAX_SEARCH_UIDS,
+    GuardedIMAPClient,
+    PasswordLogin,
+    ReadOnlyImapSession,
+    SaslLogin,
+    _body_part,
+    _envelope,
+    _esearch_uids,
+    _internal_date,
+    _labels,
+    _log_in,
+    _uid_set,
+    _Unreadable,
+    connect,
+    verified_context,
+)
+from mail_archive.core.imap_guard import ReadOnlyViolation
+from mail_archive.core.models import Address, FlagRow, FolderInfo, FolderStatus, SelectInfo
+from tests.scripted_imap import AFTER_LOGIN, PASSWORD, ScriptedServer
+
+HOST = "imap.example.test"
+
+
+@pytest.fixture
+def server(monkeypatch: pytest.MonkeyPatch) -> ScriptedServer:
+    """A scripted server that every new connection in the test reaches.
+
+    Returns:
+        The server.
+    """
+    scripted = ScriptedServer()
+    monkeypatch.setattr(socket, "create_connection", scripted.accept)
+    return scripted
+
+
+def plain_client(*, login: bool = True) -> GuardedIMAPClient:
+    """Open a guarded client in plain text, as only tests do, and log in.
+
+    Args:
+        login: Whether to log in.
+
+    Returns:
+        The client.
+    """
+    client = GuardedIMAPClient(HOST, 143, ssl=False)
+    if login:
+        client.login("ines", PASSWORD)
+    return client
+
+
+@pytest.fixture
+def session(server: ScriptedServer) -> Iterator[ReadOnlyImapSession]:
+    """A session on the scripted server.
+
+    Yields:
+        The session.
+    """
+    with ReadOnlyImapSession(plain_client()) as opened:
+        yield opened
+
+
+def reply(data: bytes) -> Callable[[str, bytes], bytes]:
+    """Make a scripted reply: some untagged data, then OK.
+
+    Args:
+        data: The untagged lines.
+
+    Returns:
+        The reply.
+    """
+    return lambda tag, command: data + b"%s OK done\r\n" % tag.encode()
+
+
+def literal(data: bytes) -> bytes:
+    """Write bytes as an IMAP literal.
+
+    Args:
+        data: The bytes.
+
+    Returns:
+        ``{n}`` and CRLF, then the bytes.
+    """
+    return b"{%d}\r\n" % len(data) + data
+
+
+# Every IMAPClient method that writes, and every fetch that sets \Seen.
+WRITES: dict[str, Callable[[GuardedIMAPClient], object]] = {
+    "add_flags": lambda c: c.add_flags([3], [b"\\Seen"]),
+    "remove_flags": lambda c: c.remove_flags([3], [b"\\Seen"]),
+    "set_flags": lambda c: c.set_flags([3], [b"\\Flagged"]),
+    "delete_messages": lambda c: c.delete_messages([3]),
+    "add_gmail_labels": lambda c: c.add_gmail_labels([3], ["Receipts"]),
+    "remove_gmail_labels": lambda c: c.remove_gmail_labels([3], ["Receipts"]),
+    "set_gmail_labels": lambda c: c.set_gmail_labels([3], ["Receipts"]),
+    "copy": lambda c: c.copy([3], "Archive"),
+    "move": lambda c: c.move([3], "Archive"),
+    "expunge": lambda c: c.expunge(),
+    "expunge of some UIDs": lambda c: c.expunge([3]),
+    "uid_expunge": lambda c: c.uid_expunge([3]),
+    "append": lambda c: c.append("INBOX", b"Subject: hi\r\n\r\nHello\r\n"),
+    "multiappend": lambda c: c.multiappend("INBOX", [b"Subject: hi\r\n\r\nHello\r\n"]),
+    "create_folder": lambda c: c.create_folder("Projects"),
+    "delete_folder": lambda c: c.delete_folder("Projects"),
+    "rename_folder": lambda c: c.rename_folder("Projects", "Old projects"),
+    "subscribe_folder": lambda c: c.subscribe_folder("Projects"),
+    "unsubscribe_folder": lambda c: c.unsubscribe_folder("Projects"),
+    "setacl": lambda c: c.setacl("INBOX", "someone", "lr"),
+    "set_quota": lambda c: c.set_quota([Quota("", "STORAGE", b"0", b"1024")]),
+    "select_folder read-write": lambda c: c.select_folder("INBOX"),
+    "close_folder": lambda c: c.close_folder(),
+    "unselect_folder": lambda c: c.unselect_folder(),
+    "fetch RFC822": lambda c: c.fetch([3], ["RFC822"]),
+    "fetch RFC822.TEXT": lambda c: c.fetch([3], ["RFC822.TEXT"]),
+    "fetch BODY[]": lambda c: c.fetch([3], ["FLAGS", "BODY[]"]),
+    "fetch BODY[TEXT]": lambda c: c.fetch([3], ["BODY[TEXT]"]),
+    "fetch BINARY[1]": lambda c: c.fetch([3], ["BINARY[1]"]),
+}
+
+
+@pytest.mark.parametrize("write", WRITES.values(), ids=WRITES.keys())
+def test_imapclient_writes_never_reach_the_socket(
+    server: ScriptedServer, write: Callable[[GuardedIMAPClient], object]
+) -> None:
+    """Each IMAPClient method that writes raises before a byte of its command is sent."""
+    client = plain_client()
+    # Cached now, so a method that checks a capability first sends nothing before its command.
+    client.capabilities()
+    client.select_folder("INBOX", readonly=True)
+    sent = bytes(server.received)
+    with pytest.raises(ReadOnlyViolation):
+        write(client)
+    assert bytes(server.received) == sent
+
+
+def test_imapclient_reads_get_through(server: ScriptedServer) -> None:
+    """IMAPClient's read-only commands reach the server, IDLE and its DONE included."""
+    server.replies["NAMESPACE"] = reply(b'* NAMESPACE (("" "/")) NIL NIL\r\n')
+    client = plain_client()
+    client.capabilities()
+    client.namespace()
+    client.id_({"name": "mail-archive"})
+    client.list_folders()
+    client.folder_status("INBOX", ["MESSAGES"])
+    client.select_folder("INBOX", readonly=True)
+    client.search("ALL")
+    client.fetch([3], ["FLAGS", "BODY.PEEK[HEADER]"])
+    client.noop()
+    client.idle()
+    client.idle_done()
+    client.logout()
+    assert server.commands == [
+        "LOGIN",
+        "CAPABILITY",
+        "NAMESPACE",
+        "ID",
+        "LIST",
+        "STATUS",
+        "EXAMINE",
+        "UID SEARCH",
+        "UID FETCH",
+        "NOOP",
+        "IDLE",
+        "LOGOUT",
+    ]
+    assert b"\r\nDONE\r\n" in server.received
+
+
+@pytest.mark.parametrize(
+    ("log_in", "response"),
+    [
+        (
+            lambda c: c.sasl_login("PLAIN", lambda challenge: "\0ines\0" + PASSWORD),
+            f"\0ines\0{PASSWORD}".encode(),
+        ),
+        (
+            lambda c: c.oauth2_login("ines@example.com", "a-token"),
+            b"user=ines@example.com\1auth=Bearer a-token\1\1",
+        ),
+    ],
+    ids=["PLAIN", "XOAUTH2"],
+)
+def test_sasl_logins_go_through_the_guard(
+    server: ScriptedServer, log_in: Callable[[GuardedIMAPClient], object], response: bytes
+) -> None:
+    """AUTHENTICATE's responses pass as SASL responses."""
+    log_in(plain_client(login=False))
+    assert server.sasl_responses == [base64.b64encode(response)]
+
+
+def test_the_client_waits_for_the_server_to_ask_for_each_literal(server: ScriptedServer) -> None:
+    """LITERAL+ is hidden, so an 8-bit search term goes as a literal the server asks for."""
+    client = plain_client()
+    assert "LITERAL+" in AFTER_LOGIN
+    assert not client.has_capability("LITERAL+")
+    assert not client.has_capability(b"literal-")
+    assert client.has_capability("IDLE")
+    client.select_folder("INBOX", readonly=True)
+    client.search(["TEXT", "café"], charset="UTF-8")
+    assert b"TEXT {5}\r\ncaf\xc3\xa9\r\n" in server.received
+    assert b"+}" not in server.received
+
+
+def test_the_client_never_runs_a_command_as_its_connection() -> None:
+    """IMAPClient's stream mode would bypass the socket the guard watches."""
+    with pytest.raises(ValueError, match="socket"):
+        GuardedIMAPClient("openssl s_client -connect imap.example.test:993", ssl=False, stream=True)
+
+
+def test_connect_refuses_a_context_that_skips_a_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A TLS context that doesn't check the certificate or the host name is refused at once."""
+    attempts: list[object] = []
+    monkeypatch.setattr(socket, "create_connection", lambda *args, **kwargs: attempts.append(args))
+    no_host_check = ssl.create_default_context()
+    no_host_check.check_hostname = False
+    no_checks = ssl.create_default_context()
+    no_checks.check_hostname = False
+    no_checks.verify_mode = ssl.CERT_NONE
+    for context in (no_host_check, no_checks):
+        with pytest.raises(ValueError, match="never skips"):
+            connect(HOST, login=PasswordLogin("ines", PASSWORD), ssl_context=context)
+    with pytest.raises(ValueError, match="tls must be"):
+        connect(HOST, login=PasswordLogin("ines", PASSWORD), tls="none")  # type: ignore[arg-type]
+    assert attempts == []
+
+
+def test_the_default_context_verifies() -> None:
+    """verified_context() checks the certificate and the host name."""
+    context = verified_context()
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname
+    assert context.minimum_version >= ssl.TLSVersion.TLSv1_2
+
+
+def test_starttls_is_required_before_logging_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A server that doesn't offer STARTTLS never sees the password."""
+    server = ScriptedServer(capabilities="IMAP4rev1 AUTH=PLAIN")
+    monkeypatch.setattr(socket, "create_connection", server.accept)
+    with pytest.raises(ImapConnectionError, match="doesn't offer STARTTLS"):
+        connect(HOST, tls="starttls", login=PasswordLogin("ines", PASSWORD))
+    assert server.commands == []
+    assert PASSWORD.encode() not in server.received
+    assert server.closed
+
+
+def test_plain_text_after_starttls_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Text that arrives with STARTTLS's OK, before TLS, could be a forged reply."""
+    server = ScriptedServer(after_starttls=b"* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\n")
+    monkeypatch.setattr(socket, "create_connection", server.accept)
+    with pytest.raises(ImapConnectionError, match="before TLS began"):
+        connect(HOST, tls="starttls", login=PasswordLogin("ines", PASSWORD))
+    assert server.commands == ["STARTTLS"]
+    assert server.closed
+
+
+def test_a_refused_login_says_why_without_the_password(server: ScriptedServer) -> None:
+    """The error quotes the server, never the password, and chains no exception."""
+    with pytest.raises(ImapLoginError, match="AUTHENTICATIONFAILED") as caught:
+        _log_in(plain_client(login=False), PasswordLogin("ines", "wrong horse"), "x:143")
+    assert "wrong horse" not in str(caught.value)
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    "password", ["two\r\nlines", "nul\0byte", "pässword"], ids=["CRLF", "NUL", "non-ASCII"]
+)
+def test_a_password_login_cant_send_is_refused_unsent(
+    server: ScriptedServer, password: str
+) -> None:
+    """LOGIN can't carry a line break, a NUL or non-ASCII: nothing of it is sent."""
+    client = plain_client(login=False)
+    sent = bytes(server.received)
+    with pytest.raises(ImapLoginError, match="can't send") as caught:
+        _log_in(client, PasswordLogin("ines", password), "x:143")
+    assert bytes(server.received) == sent
+    assert caught.value.__context__ is None
+
+
+def test_a_sasl_login_sends_the_mechanisms_response(server: ScriptedServer) -> None:
+    """A SaslLogin's respond() answers the server's challenge."""
+    challenges: list[bytes] = []
+
+    def respond(challenge: bytes) -> bytes:
+        challenges.append(challenge)
+        return b"\0ines\0" + PASSWORD.encode()
+
+    _log_in(plain_client(login=False), SaslLogin("PLAIN", respond), "x:143")
+    assert challenges == [b""]
+    assert server.sasl_responses == [base64.b64encode(f"\0ines\0{PASSWORD}".encode())]
+
+
+def test_a_mechanism_the_server_lacks_isnt_tried(server: ScriptedServer) -> None:
+    """XOAUTH2 isn't sent to a server that doesn't offer AUTH=XOAUTH2."""
+    with pytest.raises(ImapLoginError, match="XOAUTH2"):
+        _log_in(plain_client(login=False), SaslLogin("xoauth2", lambda challenge: b""), "x:143")
+    assert "AUTHENTICATE" not in server.commands
+
+
+def test_logins_keep_secrets_out_of_their_repr() -> None:
+    """Neither login's repr shows the password or the SASL callback."""
+    assert PASSWORD not in repr(PasswordLogin("ines", PASSWORD))
+    assert "lambda" not in repr(SaslLogin("XOAUTH2", lambda challenge: b"secret"))
+
+
+def test_a_session_needs_a_guarded_client(server: ScriptedServer) -> None:
+    """A session can't be built on a plain IMAPClient, which has no guard."""
+    unguarded = imapclient.IMAPClient(HOST, 143, ssl=False)
+    with pytest.raises(TypeError, match="GuardedIMAPClient"):
+        ReadOnlyImapSession(unguarded)  # type: ignore[arg-type]
+
+
+def test_the_session_reads_capabilities_and_enables_condstore(
+    server: ScriptedServer, session: ReadOnlyImapSession
+) -> None:
+    """After login it asks for the capabilities once, and enables CONDSTORE."""
+    assert isinstance(session, ImapSession)
+    assert server.commands == ["LOGIN", "CAPABILITY", "ENABLE"]
+    assert b"ENABLE CONDSTORE" in server.received
+    assert {"CONDSTORE", "ESEARCH", "LITERAL+"} <= session.capabilities()
+    session.capabilities()
+    assert server.commands == ["LOGIN", "CAPABILITY", "ENABLE"]
+
+
+def test_the_session_reads_folders_status_and_examine(session: ReadOnlyImapSession) -> None:
+    """LIST, STATUS and EXAMINE replies become the models."""
+    assert session.list_folders() == [
+        FolderInfo("INBOX", "/", frozenset({"\\HasNoChildren"})),
+        FolderInfo("Sent", "/", frozenset({"\\HasNoChildren", "\\Sent"})),
+    ]
+    assert session.status("INBOX") == FolderStatus(2, 9, 7, 40)
+    assert session.examine("INBOX") == SelectInfo(2, 7, 9, 40, read_only=True)
+
+
+def test_folder_names_are_decoded_and_sent_back_as_listed(
+    server: ScriptedServer, session: ReadOnlyImapSession
+) -> None:
+    """Names come back decoded from modified UTF-7, and STATUS spells them as LIST did."""
+    server.replies["LIST"] = reply(
+        b'* LIST (\\HasChildren) "/" Inbox\r\n'
+        b'* LIST () "/" "Projects/R&AOk-unions"\r\n'
+        b'* LIST () "/" &AEEAQgBD-\r\n'  # "ABC", encoded where it needn't be
+        b'* LIST () "/" "Mail &- More&-"\r\n'
+        b"* LIST (\\Noselect) NIL 2024\r\n"
+        b'* LIST () "/" "Odd &!!-"\r\n'  # not valid modified UTF-7
+    )
+    names = [folder.name for folder in session.list_folders()]
+    assert names == ["INBOX", "Projects/Réunions", "ABC", "Mail & More&", "2024", "Odd &!!-"]
+    assert session.list_folders()[4].delimiter is None
+    session.status("ABC")
+    assert b'STATUS "&AEEAQgBD-" (' in server.received
+    session.status("Odd &!!-")
+    assert b'STATUS "Odd &!!-" (' in server.received
+    session.status("Fresh: Café")
+    assert b'STATUS "Fresh: Caf&AOk-" (' in server.received
+    session.status("inbox")
+    assert b'STATUS "INBOX" (' in server.received
+
+
+def test_search_reads_esearch_ranges_and_plain_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With ESEARCH the UIDs come as ranges; without it, as a list. Both come back sorted."""
+    for after_login in (AFTER_LOGIN, AFTER_LOGIN.replace(" ESEARCH", "")):
+        server = ScriptedServer(after_login=after_login)
+        monkeypatch.setattr(socket, "create_connection", server.accept)
+        with ReadOnlyImapSession(plain_client()) as session:
+            session.examine("INBOX")
+            assert session.search_all_uids() == [3, 5, 6]
+        assert (b"RETURN (ALL)" in server.received) == ("ESEARCH" in after_login)
+
+
+def test_calls_that_need_a_folder_ask_nothing_without_one(
+    server: ScriptedServer, session: ReadOnlyImapSession
+) -> None:
+    """With no folder open, searches and fetches raise without sending anything."""
+    before = list(server.commands)
+    calls: list[Callable[[], object]] = [
+        session.search_all_uids,
+        lambda: session.fetch_headers([3]),
+        lambda: session.fetch_flags([3]),
+        lambda: session.fetch_messages([3]),
+        lambda: session.fetch_changed_since(0),
+    ]
+    for call in calls:
+        with pytest.raises(ImapCommandError, match="no folder is open"):
+            call()
+    assert server.commands == before
+
+
+def test_fetches_check_their_uids_before_sending(
+    server: ScriptedServer, session: ReadOnlyImapSession
+) -> None:
+    """No UIDs means no command; a UID below 1, or not a number, raises without sending."""
+    session.examine("INBOX")
+    before = list(server.commands)
+    assert session.fetch_headers([]) == []
+    assert session.fetch_flags([]) == []
+    assert session.fetch_messages(iter([])) == []
+    with pytest.raises(ValueError, match="start at 1"):
+        session.fetch_flags([3, 0])
+    with pytest.raises(TypeError):
+        session.fetch_flags([1.5])  # type: ignore[list-item]
+    with pytest.raises(ValueError, match="negative"):
+        session.fetch_changed_since(-1)
+    assert server.commands == before
+
+
+def test_uids_are_sent_as_ranges_of_what_was_asked(
+    server: ScriptedServer, session: ReadOnlyImapSession
+) -> None:
+    """Runs of UIDs become ranges, and no range covers a UID that wasn't asked for."""
+    session.examine("INBOX")
+    session.fetch_flags([7, 1, 2, 3, 3, 9, 10])
+    assert b"UID FETCH 1:3,7,9:10 (FLAGS MODSEQ)" in server.received
+    assert _uid_set([5]) == "5"
+    assert _uid_set([1, 3, 5]) == "1,3,5"
+
+
+def test_fetch_messages_returns_the_exact_bytes(
+    server: ScriptedServer, session: ReadOnlyImapSession
+) -> None:
+    """BODY.PEEK[] comes back byte for byte; an unsolicited FETCH can't pose as one asked for."""
+    message = b"Subject: Hi\r\n\r\nHello, (world) {5}\r\n* 9 FETCH (UID 3)\r\n"
+    server.replies["UID FETCH"] = reply(
+        b"* 1 FETCH (UID 3 FLAGS (\\Answered) RFC822.SIZE %d BODY[] %s)\r\n"
+        % (len(message), literal(message))
+        # Another client's flag change, for message 2, which has no UID here.
+        + b"* 2 FETCH (FLAGS (\\Deleted))\r\n"
+        # A later change to message 1: its newest flags win.
+        + b"* 1 FETCH (FLAGS (\\Answered \\Seen))\r\n"
+        # A message that wasn't asked for.
+        + b"* 5 FETCH (UID 11 FLAGS () RFC822.SIZE 1 BODY[] {1}\r\nx)\r\n"
+    )
+    session.examine("INBOX")
+    (fetched,) = session.fetch_messages([3])
+    assert fetched.uid == 3
+    assert fetched.data == message
+    assert fetched.size == len(message)
+    assert fetched.flags == {"\\Answered", "\\Seen"}
+    assert b"(FLAGS RFC822.SIZE BODY.PEEK[])" in server.received
+
+
+def test_fetch_flags_reads_flags_and_modseq(
+    server: ScriptedServer, session: ReadOnlyImapSession
+) -> None:
+    """FLAGS drop \\Recent and keep keywords; MODSEQ comes as a one-item list."""
+    server.replies["UID FETCH"] = reply(
+        b"* 1 FETCH (UID 3 FLAGS (\\Seen $Forwarded \\Recent) MODSEQ (41))\r\n"
+        b"* 2 FETCH (MODSEQ (44) UID 5 FLAGS ())\r\n"
+    )
+    session.examine("INBOX")
+    assert session.fetch_changed_since(40) == [
+        FlagRow(3, frozenset({"\\Seen", "$Forwarded"}), 41),
+        FlagRow(5, frozenset(), 44),
+    ]
+    assert b"UID FETCH 1:* (FLAGS MODSEQ) (CHANGEDSINCE 40)" in server.received
+
+
+def test_changed_since_needs_condstore(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without CONDSTORE, CHANGEDSINCE is refused without asking the server."""
+    server = ScriptedServer(after_login=AFTER_LOGIN.replace(" CONDSTORE", ""))
+    monkeypatch.setattr(socket, "create_connection", server.accept)
+    with ReadOnlyImapSession(plain_client()) as session:
+        session.examine("INBOX")
+        before = list(server.commands)
+        with pytest.raises(ImapCommandError, match="CONDSTORE"):
+            session.fetch_changed_since(0)
+        assert server.commands == before
+        assert "ENABLE" not in server.commands
+        assert b"MODSEQ" not in server.received
+
+
+def test_fetch_headers_builds_a_row(server: ScriptedServer, session: ReadOnlyImapSession) -> None:
+    """A FETCH reply becomes a header row: envelope, MIME tree and extra fields decoded."""
+    fields = b"References: <a@example.com>\r\n <b@example.com>\r\nPrecedence: bulk\r\n\r\n"
+    server.replies["UID FETCH"] = reply(
+        b'* 1 FETCH (UID 3 FLAGS (\\Seen) INTERNALDATE " 4-Sep-2026 09:30:00 -0500" '
+        b"RFC822.SIZE 1234 ENVELOPE "
+        b'("Thu, 24 Sep 2026 11:12:00 +0200" "=?UTF-8?Q?Caf=C3=A9?= menu" '
+        b'(("=?UTF-8?Q?Boulangerie_L=C3=A9a?=" NIL "news" "lea.example.net")) NIL NIL '
+        b'(("Moreau, Ines" NIL "ines" "example.com")) NIL NIL NIL "<m@lea.example.net>") '
+        b'BODYSTRUCTURE ("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 25 1 NIL NIL NIL NIL) '
+        b"BODY[HEADER.FIELDS (REFERENCES LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED)] %s)\r\n"
+        % literal(fields)
+    )
+    session.examine("INBOX")
+    (row,) = session.fetch_headers([3])
+    assert row.uid == 3
+    assert row.flags == {"\\Seen"}
+    assert row.internal_date == datetime(2026, 9, 4, 9, 30, tzinfo=timezone(-timedelta(hours=5)))
+    assert row.size == 1234
+    assert row.envelope.subject == "Café menu"
+    assert row.envelope.from_ == (Address("Boulangerie Léa", "news@lea.example.net"),)
+    assert row.envelope.sender == ()
+    assert row.envelope.to == (Address("Moreau, Ines", "ines@example.com"),)
+    assert row.envelope.message_id == "<m@lea.example.net>"
+    assert row.envelope.in_reply_to is None
+    assert row.body.content_type == "text/plain"
+    assert row.body.params == {"charset": "utf-8"}
+    assert row.references == "<a@example.com> <b@example.com>"
+    assert row.precedence == "bulk"
+    assert row.list_unsubscribe is None
+    assert (row.gm_msgid, row.gm_thrid, row.gm_labels) == (None, None, None)
+    sent = bytes(server.received)
+    assert (
+        b"BODY.PEEK[HEADER.FIELDS (REFERENCES LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED)]" in sent
+    )
+    assert b"X-GM-MSGID" not in sent
+
+
+def test_gmail_items_are_fetched_and_decoded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With X-GM-EXT-1, the Gmail ids and labels come along, labels decoded."""
+    server = ScriptedServer(after_login=AFTER_LOGIN + " X-GM-EXT-1")
+    monkeypatch.setattr(socket, "create_connection", server.accept)
+    server.replies["UID FETCH"] = reply(
+        b"* 1 FETCH (UID 3 FLAGS () MODSEQ (5) "
+        b'X-GM-LABELS (\\Inbox "Receipts" "&AMk-t&AOk-" 2024))\r\n'
+    )
+    with ReadOnlyImapSession(plain_client()) as session:
+        session.examine("INBOX")
+        (row,) = session.fetch_flags([3])
+    assert row.gm_labels == {"\\Inbox", "Receipts", "Été", "2024"}
+    assert b"(FLAGS MODSEQ X-GM-LABELS)" in server.received
+
+
+def test_unreadable_replies_are_left_out_and_logged(
+    server: ScriptedServer, session: ReadOnlyImapSession, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A message whose reply lacks what was asked for is left out, with a warning."""
+    server.replies["UID FETCH"] = reply(
+        b"* 1 FETCH (UID 3 FLAGS () RFC822.SIZE 4 BODY[] NIL)\r\n"
+        b"* 2 FETCH (UID 4 RFC822.SIZE 4 BODY[] {4}\r\nabcd)\r\n"
+        b"* 3 FETCH (UID 5 FLAGS () RFC822.SIZE 4 BODY[] {4}\r\nabcd)\r\n"
+    )
+    session.examine("INBOX")
+    with caplog.at_level(logging.WARNING, logger="mail_archive"):
+        fetched = session.fetch_messages([3, 4, 5])
+    assert [message.uid for message in fetched] == [5]
+    assert "UID 3" in caplog.text
+    assert "UID 4" in caplog.text
+
+
+def test_a_refusal_ends_the_session(server: ScriptedServer, session: ReadOnlyImapSession) -> None:
+    """When the guard refuses something on the session's connection, the session is over."""
+    session.examine("INBOX")
+    with pytest.raises(ReadOnlyViolation):
+        session._call(lambda: session._client.add_flags([3], [b"\\Seen"]))
+    assert server.closed
+    with pytest.raises(ImapConnectionError):
+        session.list_folders()
+
+
+def test_a_dropped_connection_ends_the_session(
+    server: ScriptedServer, session: ReadOnlyImapSession
+) -> None:
+    """If the server stops answering, the call raises ImapConnectionError, and so does the next."""
+    server.replies["LIST"] = lambda tag, command: b""
+    with pytest.raises(ImapConnectionError):
+        session.list_folders()
+    with pytest.raises(ImapConnectionError):
+        session.status("INBOX")
+
+
+def test_a_refused_command_leaves_the_session_usable(
+    server: ScriptedServer, session: ReadOnlyImapSession
+) -> None:
+    """A NO reply raises ImapCommandError, and the session goes on."""
+    server.replies["STATUS"] = lambda tag, command: (
+        b"%s NO Mailbox doesn't exist\r\n" % (tag.encode())
+    )
+    with pytest.raises(ImapCommandError, match="doesn't exist"):
+        session.status("Nowhere")
+    assert session.list_folders()
+
+
+def test_a_failed_examine_leaves_no_folder_open(
+    server: ScriptedServer, session: ReadOnlyImapSession
+) -> None:
+    """After a refused EXAMINE, nothing is open, as in IMAP."""
+    session.examine("INBOX")
+    server.replies["EXAMINE"] = lambda tag, command: b"%s NO No such folder\r\n" % tag.encode()
+    with pytest.raises(ImapCommandError):
+        session.examine("Nowhere")
+    with pytest.raises(ImapCommandError, match="no folder is open"):
+        session.search_all_uids()
+
+
+def test_logout_ends_the_session(server: ScriptedServer) -> None:
+    """LOGOUT is sent once; afterwards every call raises ImapConnectionError."""
+    session = ReadOnlyImapSession(plain_client())
+    session.logout()
+    session.logout()
+    assert server.commands.count("LOGOUT") == 1
+    assert server.closed
+    for call in (session.capabilities, session.list_folders, lambda: session.status("INBOX")):
+        with pytest.raises(ImapConnectionError):
+            call()
+
+
+def test_envelope_groups_and_missing_domains() -> None:
+    """Group markers are dropped, Dovecot's MISSING_DOMAIN means no domain, NIL means none."""
+    envelope = _envelope(
+        (
+            None,
+            None,
+            ((b"Ines", None, b"ines", b"example.com"),),
+            None,
+            None,
+            (
+                (None, None, b"friends", None),
+                (None, None, b"tobias", b"example.org"),
+                (None, None, None, None),
+                (None, None, b"local", b"MISSING_DOMAIN"),
+            ),
+            None,
+            None,
+            None,
+            None,
+        )
+    )
+    assert envelope.date is None
+    assert envelope.subject is None
+    assert envelope.from_ == (Address("Ines", "ines@example.com"),)
+    assert envelope.to == (Address(None, "tobias@example.org"), Address(None, "local"))
+    assert envelope.message_id is None
+    with pytest.raises(_Unreadable):
+        _envelope((None,) * 9)
+    with pytest.raises(_Unreadable):
+        _envelope((None, None, ((b"too", b"short"),), None, None, None, None, None, None, None))
+
+
+def test_body_structure_of_attachments_and_attached_messages() -> None:
+    """Dispositions are read for each part type; an attached message counts as one part."""
+    envelope = (None,) * 10
+    inner = (b"TEXT", b"PLAIN", None, None, None, b"7BIT", 5, 1, None, None, None, None)
+    tree = _body_part(
+        (
+            (b"TEXT", b"PLAIN", (b"CHARSET", b"utf-8"), None, None, b"7BIT", 25, 1, None, None),
+            (
+                b"APPLICATION",
+                b"PDF",
+                (b"NAME", b"a.pdf"),
+                None,
+                None,
+                b"BASE64",
+                80,
+                None,
+                (b"ATTACHMENT", (b"FILENAME", b"a.pdf")),
+                None,
+            ),
+            (
+                b"MESSAGE",
+                b"RFC822",
+                None,
+                None,
+                None,
+                b"7BIT",
+                300,
+                envelope,
+                inner,
+                12,
+                None,
+                (b"inline", None),
+            ),
+            b"MIXED",
+            (b"BOUNDARY", b"mixed"),
+            None,
+        )
+    )
+    assert tree.content_type == "multipart/mixed"
+    assert tree.params == {"boundary": "mixed"}
+    text, pdf, attached = tree.parts
+    assert (text.content_type, text.disposition) == ("text/plain", None)
+    assert pdf.disposition == "attachment"
+    assert pdf.disposition_params == {"filename": "a.pdf"}
+    assert pdf.is_attachment
+    assert attached.content_type == "message/rfc822"
+    assert attached.disposition == "inline"
+    assert attached.parts == ()
+    for broken in (None, (), (b"TEXT", b"PLAIN"), ((b"TEXT",),), ((inner,),)):
+        with pytest.raises(_Unreadable):
+            _body_part(broken)
+
+
+def test_internal_dates_keep_their_zone() -> None:
+    """INTERNALDATE keeps its offset; a malformed one is unreadable."""
+    assert _internal_date(b"24-Sep-2026 09:30:00 +0200") == datetime(
+        2026, 9, 24, 9, 30, tzinfo=timezone(timedelta(hours=2))
+    )
+    assert _internal_date(b" 4-sep-2026 23:59:59 -0930").utcoffset() == -timedelta(
+        hours=9, minutes=30
+    )
+    for broken in (None, b"", b"24-Foo-2026 09:30:00 +0200", b"31-Feb-2026 09:30:00 +0000", 7):
+        with pytest.raises(_Unreadable):
+            _internal_date(broken)
+
+
+def test_labels_are_decoded() -> None:
+    """System labels stay as sent; others are decoded from modified UTF-7."""
+    assert _labels((b"\\Important", b"&AMk-t&AOk-", 7)) == {"\\Important", "Été", "7"}
+    for broken in (None, ((b"nested",),)):
+        with pytest.raises(_Unreadable):
+            _labels(broken)
+
+
+def test_esearch_ranges_are_expanded_within_a_limit() -> None:
+    """Ranges expand to UIDs, either way round, and a reply claiming too many is refused."""
+    assert _esearch_uids([b'(TAG "A1") UID ALL 7:5,2,9']) == [2, 5, 6, 7, 9]
+    assert _esearch_uids([b'(TAG "A1") UID ALL 4']) == [4]
+    assert _esearch_uids([b'(TAG "A1") UID', None]) == []
+    with pytest.raises(ImapCommandError, match="lists over"):
+        _esearch_uids([b'(TAG "A1") UID ALL 1:%d' % (MAX_SEARCH_UIDS + 1)])
+    for broken in ([b'(TAG "A1") UID ALL 0:3'], [b'(TAG "A1") UID ALL x']):
+        with pytest.raises(ImapCommandError, match="couldn't be read"):
+            _esearch_uids(broken)

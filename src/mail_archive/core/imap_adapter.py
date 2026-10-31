@@ -1,0 +1,1352 @@
+"""The session for real IMAP servers: IMAPClient, behind the wire guard.
+
+:func:`connect` opens a :class:`ReadOnlyImapSession`, the
+:class:`~mail_archive.core.imap.ImapSession` that sync and archive use on real servers. It talks
+to the server through IMAPClient, on an imaplib connection whose send path holds a
+:class:`~mail_archive.core.imap_guard.WireGuard`, so it can't send a command that changes
+anything (docs/decisions.md, D9, invariant 7).
+
+**TLS, always.** A session uses implicit TLS (IMAPS, usually port 993), or STARTTLS (usually port
+143) before it sends anything else. If the server doesn't offer STARTTLS, the session doesn't log
+in: there is no plain-text mode. Certificates are always verified, host name included.
+:func:`verified_context` makes the TLS context, and a context passed in that skips either check
+is refused. The Dovecot test harness trusts its own CA through ``verified_context(cafile)``.
+
+**Logging in** takes a :class:`PasswordLogin`, sent with ``LOGIN``, or a :class:`SaslLogin`, sent
+with ``AUTHENTICATE``. OAuth's XOAUTH2 plugs into the latter (#26). The password, or a SASL
+response, goes only to a verified server, and never into a log, a message, or an error's context.
+
+**Commands.** After login the session enables CONDSTORE where the server offers it, so that
+``EXAMINE`` reports HIGHESTMODSEQ. It searches with ESEARCH where offered, so a folder's UIDs come
+back as ranges, not one long line. It never sends a non-synchronizing literal (LITERAL+), which the
+guard would refuse.
+
+**Replies** are parsed with IMAPClient's parser, then decoded with the helpers in
+:mod:`mail_archive.core.imap` that the fake server uses too. FETCH replies are matched to their
+UIDs, so an unsolicited FETCH for another message can't pass for one that was asked for. A message
+whose reply can't be read is left out of the result, with a warning in the log.
+
+Typical usage example:
+
+    login = PasswordLogin(account.username, get_password(account))
+    with connect(account.host, account.port, tls=account.tls, login=login) as session:
+        for folder in session.list_folders():
+            print(folder.name, session.status(folder.name).messages)
+"""
+
+import contextlib
+import imaplib
+import logging
+import operator
+import os
+import re
+import ssl
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from types import TracebackType
+from typing import Literal, Self
+
+import imapclient
+from imapclient import imap4, imap_utf7
+from imapclient import tls as imapclient_tls
+from imapclient.exceptions import LoginError, ProtocolError
+from imapclient.response_parser import parse_message_list, parse_response
+
+from mail_archive.core.imap import (
+    HEADER_FIELDS,
+    ImapCommandError,
+    ImapConnectionError,
+    ImapError,
+    ImapLoginError,
+    decode_text,
+    parse_date,
+    parse_header_fields,
+    unfold,
+)
+from mail_archive.core.imap_guard import GuardedConnection
+from mail_archive.core.models import (
+    Address,
+    BodyPart,
+    Envelope,
+    FlagRow,
+    FolderInfo,
+    FolderStatus,
+    HeaderRow,
+    RawMessage,
+    SelectInfo,
+    normalize_flags,
+)
+
+#: How a session encrypts its connection, spelled as the config's ``tls`` key spells it.
+type TlsMode = Literal["implicit", "starttls"]
+
+#: The usual port for each TLS mode.
+DEFAULT_PORTS: dict[TlsMode, int] = {"implicit": 993, "starttls": 143}
+
+#: Seconds to wait to connect, and then for each read or write on the connection.
+DEFAULT_TIMEOUT = 30.0
+
+#: The most UIDs a search reply may list. A reply that claims more is refused, rather than
+#: expanded into a list that could exhaust memory.
+MAX_SEARCH_UIDS = 10_000_000
+
+logger = logging.getLogger(__name__)
+
+_HEADER_FIELDS_ITEM = f"BODY.PEEK[HEADER.FIELDS ({' '.join(HEADER_FIELDS)})]"
+_GMAIL_ITEMS = ("X-GM-MSGID", "X-GM-THRID", "X-GM-LABELS")
+# What Dovecot and UW-IMAP put in an envelope for an address that has no domain.
+_NO_DOMAIN = frozenset({b"MISSING_DOMAIN", b".MISSING-HOST-NAME."})
+_MONTHS = {
+    name: number
+    for number, name in enumerate(
+        ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"),
+        start=1,
+    )
+}
+# INTERNALDATE (RFC 3501): " 4-Sep-2026 09:30:00 +0200" or "24-Sep-2026 09:30:00 +0200".
+_INTERNALDATE = re.compile(
+    rb" ?([0-9]{1,2})-([A-Za-z]{3})-([0-9]{4})"
+    rb" ([0-9]{2}):([0-9]{2}):([0-9]{2}) ([+-])([0-9]{2})([0-9]{2})"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PasswordLogin:
+    """Log in with ``LOGIN``: a username and a password.
+
+    Attributes:
+        username: The login name.
+        password: The password, which the repr leaves out.
+    """
+
+    username: str
+    password: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class SaslLogin:
+    """Log in with ``AUTHENTICATE`` and a SASL mechanism, such as XOAUTH2 for OAuth (#26).
+
+    Attributes:
+        mechanism: The mechanism, such as ``"XOAUTH2"``. The server must offer it as
+            ``AUTH=<mechanism>``.
+        respond: Called with each challenge the server sends, decoded from base64. It returns
+            the response, which is base64-encoded for it, or None to cancel. The repr leaves it
+            out.
+    """
+
+    mechanism: str
+    respond: Callable[[bytes], bytes | str | None] = field(repr=False)
+
+
+def verified_context(cafile: str | os.PathLike[str] | None = None) -> ssl.SSLContext:
+    """Make a TLS context that verifies the server's certificate and host name.
+
+    Args:
+        cafile: A file of CA certificates to trust instead of the system's, such as the Dovecot
+            test harness's own CA. None trusts the system's.
+
+    Returns:
+        The context: TLS 1.2 or later, with the certificate and the host name checked.
+    """
+    return ssl.create_default_context(cafile=cafile)
+
+
+class _PlainConnection(GuardedConnection, imap4.IMAP4WithTimeout):
+    """A guarded connection that starts in plain text, to be upgraded with STARTTLS."""
+
+    def _simple_command(self, name: str, *args: object) -> tuple[str, list[object]]:
+        """Run a command as imaplib does, refusing plain text that arrives with STARTTLS's OK.
+
+        Anything the server sends after its STARTTLS reply but before TLS begins would be read
+        as if it came over TLS, so a man in the middle could slip in replies (RFC 7457).
+
+        Args:
+            name: The command.
+            *args: Its arguments.
+
+        Returns:
+            imaplib's reply type and data.
+
+        Raises:
+            imaplib.IMAP4.abort: If plain text followed STARTTLS's OK.
+        """
+        reply = super()._simple_command(name, *args)
+        if name == "STARTTLS" and reply[0] == "OK" and any(getattr(self, "_readbuf", ())):
+            raise self.abort("the server sent more after agreeing to STARTTLS, before TLS began")
+        return reply
+
+
+class _TLSConnection(GuardedConnection, imapclient_tls.IMAP4_TLS):
+    """A guarded connection that speaks TLS from the first byte."""
+
+
+class GuardedIMAPClient(imapclient.IMAPClient):
+    """An IMAPClient on a guarded connection, so it can't send a command that changes the server.
+
+    Its connection has a :class:`~mail_archive.core.imap_guard.WireGuard` from the first byte.
+    Every IMAPClient method that writes, such as ``add_flags``, ``move``, ``expunge``,
+    ``append`` or ``create_folder``, raises
+    :class:`~mail_archive.core.imap_guard.ReadOnlyViolation` before anything reaches the server,
+    and so does ``select_folder`` unless ``readonly`` is true. It never sends a
+    non-synchronizing literal.
+
+    It accepts IMAPClient's arguments, but :func:`connect` is the way to get one, because only
+    :func:`connect` insists on verified TLS before logging in.
+    """
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        """Connect as IMAPClient does, on a guarded connection.
+
+        Args:
+            *args: IMAPClient's arguments.
+            **kwargs: Its keyword arguments.
+        """
+        super().__init__(*args, **kwargs)
+        # IMAPClient sets imaplib's debug level to 5, which makes imaplib format a repr of each
+        # reply it reads, whole messages included, only for the logger to drop it.
+        self._imap.debug = 0
+
+    def _create_IMAP4(self) -> imaplib.IMAP4:  # noqa: N802 - IMAPClient's name
+        """Open the guarded connection that IMAPClient drives.
+
+        Returns:
+            A connection with TLS from the start, or in plain text for STARTTLS.
+
+        Raises:
+            ValueError: If IMAPClient was asked to run a command instead of opening a socket.
+        """
+        if self.stream:
+            raise ValueError("a guarded client connects over a socket, not through a command")
+        timeout = self._timeout.connect
+        if self.ssl:
+            return _TLSConnection(self.host, self.port, self.ssl_context, timeout)
+        return _PlainConnection(self.host, self.port, timeout)
+
+    def has_capability(self, capability: str | bytes) -> bool:
+        """Whether the server has a capability, except that LITERAL+ and LITERAL- never count.
+
+        IMAPClient sends a non-synchronizing literal when the server offers LITERAL+. Hiding it
+        makes IMAPClient wait for the server to ask for each literal, which the guard requires.
+
+        Args:
+            capability: The capability, such as ``"IDLE"``.
+
+        Returns:
+            True if the server announced it, and it isn't LITERAL+ or LITERAL-.
+        """
+        name = capability.encode() if isinstance(capability, str) else capability
+        if name.upper() in (b"LITERAL+", b"LITERAL-"):
+            return False
+        return super().has_capability(capability)
+
+
+def connect(
+    host: str,
+    port: int | None = None,
+    *,
+    login: PasswordLogin | SaslLogin,
+    tls: TlsMode = "implicit",
+    ssl_context: ssl.SSLContext | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> ReadOnlyImapSession:
+    """Connect to an IMAP server over verified TLS, log in, and open a read-only session.
+
+    Args:
+        host: The server.
+        port: Its port. None means the usual one for ``tls``: 993, or 143 for STARTTLS.
+        login: How to log in.
+        tls: ``"implicit"`` for TLS from the first byte, or ``"starttls"`` to start TLS on a
+            plain connection before logging in.
+        ssl_context: How to verify the server. None means :func:`verified_context`, which
+            trusts the system's CAs.
+        timeout: Seconds to wait to connect, and then for each read or write.
+
+    Returns:
+        The logged-in session.
+
+    Raises:
+        ValueError: If ``tls`` isn't one of the two modes, or ``ssl_context`` doesn't verify the
+            certificate and the host name.
+        ImapConnectionError: If the server can't be reached, its certificate doesn't verify, it
+            doesn't offer STARTTLS, or the connection drops.
+        ImapLoginError: If the server refuses the login.
+    """
+    if tls not in DEFAULT_PORTS:
+        raise ValueError(f"tls must be 'implicit' or 'starttls', not {tls!r}")
+    if ssl_context is None:
+        ssl_context = verified_context()
+    elif ssl_context.verify_mode != ssl.CERT_REQUIRED or not ssl_context.check_hostname:
+        raise ValueError(
+            "the TLS context must verify the server's certificate and host name; "
+            "mail-archive never skips either check"
+        )
+    if port is None:
+        port = DEFAULT_PORTS[tls]
+    where = f"{host}:{port}"
+    try:
+        client = GuardedIMAPClient(
+            host,
+            port,
+            ssl=tls == "implicit",
+            ssl_context=ssl_context,
+            timeout=imapclient.SocketTimeout(connect=timeout, read=timeout),
+        )
+    except (OSError, imaplib.IMAP4.error) as error:
+        raise ImapConnectionError(f"couldn't connect to {where}: {_reason(error)}") from error
+    try:
+        if tls == "starttls":
+            _start_tls(client, ssl_context, where)
+        _log_in(client, login, where)
+        session = ReadOnlyImapSession(client)
+    except BaseException:
+        _close(client)
+        raise
+    logger.info("logged in to %s, with %s", where, "TLS" if tls == "implicit" else "STARTTLS")
+    return session
+
+
+def _start_tls(client: GuardedIMAPClient, ssl_context: ssl.SSLContext, where: str) -> None:
+    """Upgrade a plain connection with STARTTLS, or refuse to go on without it.
+
+    Args:
+        client: The client, connected in plain text.
+        ssl_context: How to verify the server.
+        where: ``host:port``, for messages.
+
+    Raises:
+        ImapConnectionError: If the server doesn't offer STARTTLS, or TLS fails.
+    """
+    try:
+        offered = client.has_capability("STARTTLS")
+        if offered:
+            client.starttls(ssl_context)
+    except (OSError, imaplib.IMAP4.error) as error:
+        raise ImapConnectionError(f"couldn't start TLS with {where}: {_reason(error)}") from error
+    if not offered:
+        raise ImapConnectionError(
+            f"{where} doesn't offer STARTTLS, so mail-archive won't log in: the password would "
+            "cross the network unencrypted"
+        )
+
+
+def _log_in(client: GuardedIMAPClient, login: PasswordLogin | SaslLogin, where: str) -> None:
+    """Log in with a password or a SASL mechanism.
+
+    The errors are raised outside the ``except`` blocks, so none of them chains an exception
+    whose traceback saw the password.
+
+    Args:
+        client: The client, connected over TLS.
+        login: How to log in.
+        where: ``host:port``, for messages.
+
+    Raises:
+        ImapLoginError: If the server refuses, or the login can't be sent.
+        ImapConnectionError: If the connection fails while logging in.
+    """
+    if isinstance(login, SaslLogin) and not client.has_capability(
+        f"AUTH={login.mechanism.upper()}"
+    ):
+        raise ImapLoginError(f"{where} doesn't offer the {login.mechanism.upper()} login")
+    refused = unsendable = failed = None
+    try:
+        if isinstance(login, PasswordLogin):
+            client.login(login.username, login.password)
+        else:
+            client.sasl_login(login.mechanism, login.respond)
+    except LoginError as error:
+        refused = str(error)
+    except ValueError:
+        unsendable = True
+    except (OSError, imaplib.IMAP4.error) as error:
+        failed = _reason(error)
+    if refused is not None:
+        raise ImapLoginError(f"{where} refused the login: {refused}")
+    if unsendable:
+        raise ImapLoginError(
+            "the username or password holds a character that LOGIN can't send: a line break, "
+            "a NUL, or a character outside ASCII"
+        )
+    if failed is not None:
+        raise ImapConnectionError(f"the connection to {where} failed while logging in: {failed}")
+
+
+def _reason(error: BaseException) -> str:
+    """Say why a connection failed, in a few words.
+
+    Args:
+        error: What was raised.
+
+    Returns:
+        The reason, such as "its certificate didn't verify: Hostname mismatch".
+    """
+    if isinstance(error, ssl.SSLCertVerificationError):
+        return f"its certificate didn't verify: {error.verify_message}"
+    if isinstance(error, TimeoutError):
+        return "it timed out"
+    return str(error) or type(error).__name__
+
+
+def _close(client: GuardedIMAPClient) -> None:
+    """Close a client's connection without logging out, ignoring any error.
+
+    Args:
+        client: The client.
+    """
+    with contextlib.suppress(OSError, imaplib.IMAP4.error):
+        client.shutdown()
+
+
+class _Unreadable(ValueError):
+    """A reply from the server doesn't have the shape IMAP gives it."""
+
+
+class ReadOnlyImapSession:
+    """An :class:`~mail_archive.core.imap.ImapSession` on a real server, which can't change it.
+
+    It implements the protocol, which documents each method, over a
+    :class:`GuardedIMAPClient`. Open one with :func:`connect`.
+    """
+
+    def __init__(self, client: GuardedIMAPClient) -> None:
+        """Take over a logged-in client. Use :func:`connect` instead.
+
+        It reads the server's capabilities, and enables CONDSTORE if the server offers it.
+
+        Args:
+            client: The client, logged in.
+
+        Raises:
+            TypeError: If the client isn't a :class:`GuardedIMAPClient`.
+            ImapConnectionError: If the connection fails.
+            ImapCommandError: If the server refuses ``ENABLE``.
+        """
+        if not isinstance(client, GuardedIMAPClient):
+            raise TypeError("a read-only session needs a GuardedIMAPClient")
+        self._client = client
+        self._closed = False
+        self._selected: str | None = None
+        # Each folder's name as the server sent it in LIST, so commands spell it the same way.
+        self._wire_names: dict[str, bytes] = {}
+        # Folder names pass through IMAPClient as the server spells them; this class decodes.
+        client.folder_encode = False
+        names = self._call(client.capabilities)
+        self._capabilities = frozenset(_text(name).upper() for name in names)
+        self._condstore = "CONDSTORE" in self._capabilities
+        self._gmail = "X-GM-EXT-1" in self._capabilities
+        if self._condstore and "ENABLE" in self._capabilities:
+            self._call(lambda: client.enable("CONDSTORE"))
+
+    def capabilities(self) -> frozenset[str]:
+        """Return what the server announced after login, sending nothing.
+
+        Returns:
+            Capability names in uppercase.
+        """
+        self._require_open()
+        return self._capabilities
+
+    def list_folders(self) -> list[FolderInfo]:
+        """List every folder, with ``LIST "" "*"``.
+
+        Returns:
+            The folders.
+        """
+        rows = self._call(self._client.list_folders)
+        folders = []
+        for attributes, delimiter, wire in rows:
+            name = _folder_name(wire)
+            self._wire_names[name] = wire.encode() if isinstance(wire, str) else wire
+            folders.append(
+                FolderInfo(
+                    name=name,
+                    delimiter=None if delimiter is None else _text(delimiter),
+                    attributes=frozenset(_text(attribute) for attribute in attributes or ()),
+                )
+            )
+        return folders
+
+    def status(self, folder: str) -> FolderStatus:
+        """Read a folder's counters with ``STATUS``.
+
+        Args:
+            folder: The folder's name.
+
+        Returns:
+            The counters.
+        """
+        self._require_open()
+        wire = self._wire_name(folder)
+        items = ["MESSAGES", "UIDNEXT", "UIDVALIDITY"]
+        if self._condstore:
+            items.append("HIGHESTMODSEQ")
+        reply = self._call(lambda: self._client.folder_status(wire, items))
+        return FolderStatus(
+            messages=_count(reply, b"MESSAGES"),
+            uidnext=_count(reply, b"UIDNEXT"),
+            uidvalidity=_count(reply, b"UIDVALIDITY"),
+            highest_modseq=_count(reply, b"HIGHESTMODSEQ") if self._condstore else None,
+        )
+
+    def examine(self, folder: str) -> SelectInfo:
+        """Open a folder read-only with ``EXAMINE``.
+
+        Args:
+            folder: The folder's name.
+
+        Returns:
+            What the server said about it.
+        """
+        self._require_open()
+        wire = self._wire_name(folder)
+        self._selected = None
+        reply = self._call(lambda: self._client.select_folder(wire, readonly=True))
+        info = SelectInfo(
+            exists=_count(reply, b"EXISTS"),
+            uidvalidity=_count(reply, b"UIDVALIDITY"),
+            uidnext=_count(reply, b"UIDNEXT", required=False),
+            highest_modseq=(
+                None if b"NOMODSEQ" in reply else _count(reply, b"HIGHESTMODSEQ", required=False)
+            ),
+            read_only=b"READ-ONLY" in reply,
+        )
+        self._selected = folder
+        return info
+
+    def search_all_uids(self) -> list[int]:
+        """List every UID in the open folder, with ``UID SEARCH ALL``.
+
+        With ESEARCH the reply holds ranges, which stay short for a big folder.
+
+        Returns:
+            The UIDs, ascending.
+        """
+        self._require_open()
+        self._require_selected()
+        if "ESEARCH" in self._capabilities:
+            data = self._call(
+                lambda: self._command("UID", "SEARCH", "RETURN", "(ALL)", "ALL", reply="ESEARCH")
+            )
+            return _esearch_uids(data)
+        data = self._call(lambda: self._command("UID", "SEARCH", "ALL", reply="SEARCH"))
+        try:
+            uids = {uid for chunk in data if chunk for uid in parse_message_list([chunk])}
+        except ValueError:
+            raise ImapCommandError("the server's SEARCH reply couldn't be read") from None
+        return sorted(uids)
+
+    def fetch_headers(self, uids: Iterable[int]) -> list[HeaderRow]:
+        """Fetch what sync caches about some messages in the open folder.
+
+        Args:
+            uids: The UIDs.
+
+        Returns:
+            One row per message found, ascending by UID.
+        """
+        items = [
+            "FLAGS",
+            "INTERNALDATE",
+            "RFC822.SIZE",
+            "ENVELOPE",
+            "BODYSTRUCTURE",
+            _HEADER_FIELDS_ITEM,
+        ]
+        if self._gmail:
+            items += _GMAIL_ITEMS
+        return self._rows(_wanted(uids), items, self._header_row)
+
+    def fetch_flags(self, uids: Iterable[int]) -> list[FlagRow]:
+        """Fetch some messages' flags in the open folder.
+
+        Args:
+            uids: The UIDs.
+
+        Returns:
+            One row per message found, ascending by UID.
+        """
+        return self._rows(_wanted(uids), self._flag_items(), self._flag_row)
+
+    def fetch_changed_since(self, modseq: int) -> list[FlagRow]:
+        """Fetch the flags of messages that changed after a mod-sequence (CONDSTORE).
+
+        Args:
+            modseq: The mod-sequence; 0 or more.
+
+        Returns:
+            One row per changed message, ascending by UID.
+
+        Raises:
+            ValueError: If ``modseq`` is negative.
+            ImapCommandError: If the server lacks CONDSTORE, or no folder is open.
+        """
+        if modseq < 0:
+            raise ValueError(f"a mod-sequence can't be negative: {modseq}")
+        self._require_open()
+        if not self._condstore:
+            raise ImapCommandError("CHANGEDSINCE needs CONDSTORE, which this server lacks")
+        return self._rows(None, self._flag_items(), self._flag_row, f"CHANGEDSINCE {modseq}")
+
+    def fetch_messages(self, uids: Iterable[int]) -> list[RawMessage]:
+        """Fetch whole messages from the open folder, byte for byte, with ``BODY.PEEK[]``.
+
+        Args:
+            uids: The UIDs.
+
+        Returns:
+            One message per UID found, ascending.
+        """
+        return self._rows(_wanted(uids), ["FLAGS", "RFC822.SIZE", "BODY.PEEK[]"], _raw_message)
+
+    def logout(self) -> None:
+        """Send ``LOGOUT`` and close the connection; again, it does nothing.
+
+        Raises:
+            ImapConnectionError: If ``LOGOUT`` fails. The connection is closed either way.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        self._selected = None
+        try:
+            self._client.logout()
+        except (OSError, imaplib.IMAP4.error) as error:
+            _close(self._client)
+            raise ImapConnectionError(f"LOGOUT failed: {_reason(error)}") from error
+
+    def __enter__(self) -> Self:
+        """Use the session in a ``with`` block, which logs out at the end.
+
+        Returns:
+            The session.
+        """
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Log out, ignoring any IMAP error, since the session is over either way.
+
+        Args:
+            exc_type: The type of the exception that ended the block, if any.
+            exc: That exception, if any.
+            traceback: Its traceback, if any.
+        """
+        with contextlib.suppress(ImapError):
+            self.logout()
+
+    def _require_open(self) -> None:
+        """Refuse to go on once the session is over.
+
+        Raises:
+            ImapConnectionError: If the session logged out, or its connection is gone.
+        """
+        if self._closed:
+            raise ImapConnectionError("the session has logged out, or its connection is gone")
+
+    def _require_selected(self) -> None:
+        """Refuse a search or fetch when no folder is open, without asking the server.
+
+        Raises:
+            ImapCommandError: If no folder is open.
+        """
+        if self._selected is None:
+            raise ImapCommandError("no folder is open: examine() one first")
+
+    def _call[T](self, action: Callable[[], T]) -> T:
+        """Run something that talks to the server, turning its errors into session errors.
+
+        Args:
+            action: What to run.
+
+        Returns:
+            What it returns.
+
+        Raises:
+            ImapConnectionError: If the connection fails, or the server breaks the protocol.
+                The session is over.
+            ImapCommandError: If the server refuses a command. The session goes on.
+            ReadOnlyViolation: If the guard refuses something. The session is over.
+        """
+        self._require_open()
+        try:
+            return action()
+        except ProtocolError as error:
+            self._drop()
+            raise ImapConnectionError(f"the server broke the IMAP protocol: {error}") from error
+        except imaplib.IMAP4.abort as error:
+            self._drop()
+            raise ImapConnectionError(str(error)) from error
+        except imaplib.IMAP4.error as error:
+            raise ImapCommandError(str(error)) from error
+        except OSError as error:
+            self._drop()
+            raise ImapConnectionError(_reason(error)) from error
+        except BaseException:
+            # The guard refused something, the user interrupted, or a bug: either way the
+            # connection may be out of step with the server, so it isn't used again.
+            self._drop()
+            raise
+
+    def _drop(self) -> None:
+        """End the session and close its connection, without logging out."""
+        self._closed = True
+        self._selected = None
+        _close(self._client)
+
+    def _command(self, name: str, *args: str, reply: str) -> list[object]:
+        """Send a command through imaplib, and collect its untagged replies.
+
+        Args:
+            name: The command, such as ``"UID"``.
+            *args: Its arguments.
+            reply: The kind of untagged reply to collect, such as ``"FETCH"``.
+
+        Returns:
+            The replies' data, as imaplib holds it.
+
+        Raises:
+            imaplib.IMAP4.error: If the server refuses the command.
+        """
+        connection = self._client._imap
+        kind, data = connection._simple_command(name, *args)
+        if kind != "OK":
+            said = _text(data[-1]) if data else ""
+            raise connection.error(f"{name} {args[0] if args else ''} failed: {kind} {said}")
+        return connection._untagged_response(kind, data, reply)[1]
+
+    def _wire_name(self, folder: str) -> bytes:
+        """Spell a folder's name as the server does.
+
+        Args:
+            folder: The folder's name, decoded.
+
+        Returns:
+            The name as LIST gave it, or else encoded in modified UTF-7.
+
+        Raises:
+            ImapCommandError: If the name can't be sent, because the server listed it in raw
+                8-bit bytes.
+        """
+        if folder.upper() == "INBOX":
+            return b"INBOX"
+        wire = self._wire_names.get(folder)
+        if wire is None:
+            wire = imap_utf7.encode(folder)
+        if not wire.isascii():
+            raise ImapCommandError("the server listed this folder's name in a form it can't take")
+        return wire
+
+    def _flag_items(self) -> list[str]:
+        """The items a flag fetch asks for.
+
+        Returns:
+            ``FLAGS``, with ``MODSEQ`` under CONDSTORE and ``X-GM-LABELS`` on Gmail.
+        """
+        items = ["FLAGS"]
+        if self._condstore:
+            items.append("MODSEQ")
+        if self._gmail:
+            items.append("X-GM-LABELS")
+        return items
+
+    def _rows[R](
+        self,
+        uids: list[int] | None,
+        items: list[str],
+        build: Callable[[int, dict[bytes, object]], R],
+        modifier: str | None = None,
+    ) -> list[R]:
+        """Fetch items for some messages in the open folder, and build a row for each.
+
+        Args:
+            uids: The UIDs, ascending; None for every message, as ``1:*``.
+            items: The FETCH items.
+            build: Makes a row from a message's UID and its reply.
+            modifier: A FETCH modifier, such as ``"CHANGEDSINCE 7"``.
+
+        Returns:
+            The rows, ascending by UID. Messages whose reply can't be read are left out.
+        """
+        self._require_open()
+        if uids == []:
+            return []
+        self._require_selected()
+        args = ["1:*" if uids is None else _uid_set(uids), f"({' '.join(items)})"]
+        if modifier is not None:
+            args.append(f"({modifier})")
+        data = self._call(lambda: self._command("UID", "FETCH", *args, reply="FETCH"))
+        rows = []
+        for uid, reply in _fetch_replies(data, None if uids is None else set(uids)):
+            try:
+                rows.append(build(uid, reply))
+            except _Unreadable as error:
+                logger.warning("left out UID %d, whose reply had no readable %s", uid, error)
+        return rows
+
+    def _header_row(self, uid: int, reply: dict[bytes, object]) -> HeaderRow:
+        """Build a header row from a FETCH reply.
+
+        Args:
+            uid: The message's UID.
+            reply: Its FETCH items.
+
+        Returns:
+            The row.
+
+        Raises:
+            _Unreadable: If an item is missing or malformed.
+        """
+        block = next(
+            (value for key, value in reply.items() if key.startswith(b"BODY[HEADER.FIELDS")),
+            None,
+        )
+        fields = parse_header_fields(block) if isinstance(block, bytes) else {}
+        return HeaderRow(
+            uid=uid,
+            flags=_flags(reply.get(b"FLAGS")),
+            internal_date=_internal_date(reply.get(b"INTERNALDATE")),
+            size=_size(reply.get(b"RFC822.SIZE")),
+            envelope=_envelope(reply.get(b"ENVELOPE")),
+            body=_body_part(reply.get(b"BODYSTRUCTURE")),
+            references=fields.get("references"),
+            list_unsubscribe=fields.get("list-unsubscribe"),
+            precedence=fields.get("precedence"),
+            auto_submitted=fields.get("auto-submitted"),
+            gm_msgid=_gmail_id(reply.get(b"X-GM-MSGID")) if self._gmail else None,
+            gm_thrid=_gmail_id(reply.get(b"X-GM-THRID")) if self._gmail else None,
+            gm_labels=_labels(reply.get(b"X-GM-LABELS")) if self._gmail else None,
+        )
+
+    def _flag_row(self, uid: int, reply: dict[bytes, object]) -> FlagRow:
+        """Build a flag row from a FETCH reply.
+
+        Args:
+            uid: The message's UID.
+            reply: Its FETCH items.
+
+        Returns:
+            The row.
+
+        Raises:
+            _Unreadable: If an item is missing or malformed.
+        """
+        return FlagRow(
+            uid=uid,
+            flags=_flags(reply.get(b"FLAGS")),
+            modseq=_modseq(reply.get(b"MODSEQ")) if self._condstore else None,
+            gm_labels=_labels(reply.get(b"X-GM-LABELS")) if self._gmail else None,
+        )
+
+
+def _raw_message(uid: int, reply: dict[bytes, object]) -> RawMessage:
+    """Build a whole message from a FETCH reply.
+
+    Args:
+        uid: The message's UID.
+        reply: Its FETCH items.
+
+    Returns:
+        The message, holding exactly the bytes the server sent.
+
+    Raises:
+        _Unreadable: If the bytes are missing, as when the message was expunged meanwhile.
+    """
+    data = reply.get(b"BODY[]")
+    if not isinstance(data, bytes):
+        raise _Unreadable("BODY[]")
+    return RawMessage(
+        uid=uid, flags=_flags(reply.get(b"FLAGS")), size=_size(reply.get(b"RFC822.SIZE")), data=data
+    )
+
+
+def _wanted(uids: Iterable[int]) -> list[int]:
+    """Sort UIDs and drop repeats, as the IMAP set a fetch sends.
+
+    Args:
+        uids: The UIDs.
+
+    Returns:
+        The UIDs, ascending, without repeats.
+
+    Raises:
+        TypeError: If a UID isn't an integer.
+        ValueError: If a UID is below 1.
+    """
+    wanted = sorted({operator.index(uid) for uid in uids})
+    if wanted and wanted[0] < 1:
+        raise ValueError(f"UIDs start at 1, not {wanted[0]}")
+    return wanted
+
+
+def _uid_set(uids: list[int]) -> str:
+    """Write UIDs as an IMAP sequence set, joining runs into ranges.
+
+    Args:
+        uids: The UIDs, ascending, without repeats, at least one.
+
+    Returns:
+        The set, such as ``"1:3,7"``. A range only ever covers UIDs that were asked for.
+    """
+    ranges = []
+    start = previous = uids[0]
+    for uid in uids[1:]:
+        if uid != previous + 1:
+            ranges.append((start, previous))
+            start = uid
+        previous = uid
+    ranges.append((start, previous))
+    return ",".join(str(low) if low == high else f"{low}:{high}" for low, high in ranges)
+
+
+def _fetch_replies(data: list[object], wanted: set[int] | None) -> list[tuple[int, dict]]:
+    """Gather the items of FETCH replies, message by message.
+
+    Replies are joined by sequence number, which names one message within a command, and then
+    keyed by their UID. A reply without a UID is an unsolicited one, for a message nobody asked
+    about, so it is left out.
+
+    Args:
+        data: The untagged FETCH data, as imaplib holds it.
+        wanted: The UIDs asked for, or None for any.
+
+    Returns:
+        ``(uid, items)`` for each message asked for, ascending by UID. The items are keyed by
+        name in uppercase, such as ``b"BODY[]"``.
+
+    Raises:
+        ImapCommandError: If the replies can't be parsed.
+    """
+    try:
+        parsed = parse_response(data)
+    except ProtocolError:
+        raise ImapCommandError("the server's FETCH reply couldn't be read") from None
+    by_sequence: dict[object, dict[bytes, object]] = {}
+    for sequence, items in zip(parsed[::2], parsed[1::2], strict=False):
+        if not isinstance(items, tuple):
+            continue
+        reply = by_sequence.setdefault(sequence, {})
+        for key, value in zip(items[::2], items[1::2], strict=False):
+            if isinstance(key, bytes):
+                reply[key.upper()] = value
+    found = {}
+    for reply in by_sequence.values():
+        uid = reply.get(b"UID")
+        if isinstance(uid, int) and (wanted is None or uid in wanted):
+            found[uid] = reply
+    return sorted(found.items())
+
+
+def _esearch_uids(data: list[object]) -> list[int]:
+    """Read the UIDs from an ESEARCH reply's ``ALL`` (RFC 4731).
+
+    Args:
+        data: The untagged ESEARCH data, such as ``[b'(TAG "A5") UID ALL 1:3,7']``.
+
+    Returns:
+        The UIDs, ascending.
+
+    Raises:
+        ImapCommandError: If the reply can't be read, or lists more than
+            :data:`MAX_SEARCH_UIDS`.
+    """
+    ranges: list[tuple[int, int]] = []
+    try:
+        for chunk in data:
+            if not chunk:
+                continue
+            items = parse_response([chunk])
+            for index, item in enumerate(items[:-1]):
+                if isinstance(item, bytes) and item.upper() == b"ALL":
+                    ranges += _sequence_ranges(items[index + 1])
+    except ProtocolError, ValueError:
+        raise ImapCommandError("the server's ESEARCH reply couldn't be read") from None
+    if sum(high - low + 1 for low, high in ranges) > MAX_SEARCH_UIDS:
+        raise ImapCommandError(f"the server's search reply lists over {MAX_SEARCH_UIDS} UIDs")
+    return sorted({uid for low, high in ranges for uid in range(low, high + 1)})
+
+
+def _sequence_ranges(value: object) -> list[tuple[int, int]]:
+    """Read a sequence set of numbers, such as ``1:3,7``, as ranges.
+
+    Args:
+        value: The set, as bytes, or an int when it is one number.
+
+    Returns:
+        ``(low, high)`` for each range.
+
+    Raises:
+        ValueError: If it isn't a set of positive numbers.
+    """
+    if isinstance(value, int):
+        value = str(value).encode()
+    if not isinstance(value, bytes):
+        raise ValueError("not a sequence set")
+    ranges = []
+    for part in value.split(b","):
+        low, _, high = part.partition(b":")
+        first, last = int(low), int(high or low)
+        if min(first, last) < 1:
+            raise ValueError("UIDs start at 1")
+        ranges.append((min(first, last), max(first, last)))
+    return ranges
+
+
+def _text(value: object) -> str:
+    """Read a string from a reply: UTF-8 if it is valid UTF-8, else Latin-1.
+
+    Args:
+        value: Bytes, a number the parser made of an all-digit atom, or None for NIL.
+
+    Returns:
+        The text; NIL becomes an empty string.
+    """
+    if isinstance(value, bytes):
+        try:
+            return value.decode("utf-8")
+        except UnicodeDecodeError:
+            return value.decode("latin-1")
+    return "" if value is None else str(value)
+
+
+def _raw(value: object) -> bytes | None:
+    """Read a string from a reply as bytes, for the header decoders.
+
+    Args:
+        value: Bytes, a number the parser made of an all-digit atom, or None for NIL.
+
+    Returns:
+        The bytes, or None for NIL.
+
+    Raises:
+        _Unreadable: If the value is a list.
+    """
+    if value is None or isinstance(value, bytes):
+        return value
+    if isinstance(value, int):
+        return str(value).encode()
+    raise _Unreadable("string")
+
+
+def _folder_name(wire: bytes | str) -> str:
+    """Decode a folder name from modified UTF-7, as LIST sends it.
+
+    Args:
+        wire: The name as the server sent it.
+
+    Returns:
+        The decoded name, with any spelling of INBOX as ``"INBOX"``. A name that isn't valid
+        modified UTF-7 is read as plain text instead.
+    """
+    if isinstance(wire, str):
+        name = wire
+    else:
+        try:
+            name = imap_utf7.decode(wire)
+        except UnicodeError, ValueError:
+            name = _text(wire)
+    return "INBOX" if name.upper() == "INBOX" else name
+
+
+def _count(reply: dict[bytes, object], key: bytes, *, required: bool = True) -> int | None:
+    """Read a number from a STATUS or EXAMINE reply.
+
+    Args:
+        reply: The reply's items.
+        key: The item, such as ``b"UIDNEXT"``.
+        required: Whether the server must have sent it.
+
+    Returns:
+        The number, or None if it is missing and not required.
+
+    Raises:
+        ImapCommandError: If it is missing but required, or isn't a number.
+    """
+    value = reply.get(key)
+    if isinstance(value, int) and value >= 0:
+        return value
+    if value is None and not required:
+        return None
+    raise ImapCommandError(f"the server's reply had no readable {key.decode()}")
+
+
+def _flags(value: object) -> frozenset[str]:
+    """Read FLAGS.
+
+    Args:
+        value: The item.
+
+    Returns:
+        The flags, normalized.
+
+    Raises:
+        _Unreadable: If they are missing.
+    """
+    if not isinstance(value, tuple):
+        raise _Unreadable("FLAGS")
+    return normalize_flags(_text(flag) for flag in value)
+
+
+def _size(value: object) -> int:
+    """Read RFC822.SIZE.
+
+    Args:
+        value: The item.
+
+    Returns:
+        The size in octets.
+
+    Raises:
+        _Unreadable: If it is missing or negative.
+    """
+    if not isinstance(value, int) or value < 0:
+        raise _Unreadable("RFC822.SIZE")
+    return value
+
+
+def _modseq(value: object) -> int:
+    """Read MODSEQ, which comes as a one-item list: ``MODSEQ (42)``.
+
+    Args:
+        value: The item.
+
+    Returns:
+        The mod-sequence.
+
+    Raises:
+        _Unreadable: If it is missing or malformed.
+    """
+    if isinstance(value, tuple) and len(value) == 1:
+        value = value[0]
+    if not isinstance(value, int) or value < 0:
+        raise _Unreadable("MODSEQ")
+    return value
+
+
+def _gmail_id(value: object) -> int:
+    """Read X-GM-MSGID or X-GM-THRID.
+
+    Args:
+        value: The item.
+
+    Returns:
+        The id.
+
+    Raises:
+        _Unreadable: If it is missing.
+    """
+    if not isinstance(value, int):
+        raise _Unreadable("Gmail id")
+    return value
+
+
+def _labels(value: object) -> frozenset[str]:
+    """Read X-GM-LABELS: system labels such as ``\\Inbox``, and names in modified UTF-7.
+
+    Args:
+        value: The item.
+
+    Returns:
+        The labels.
+
+    Raises:
+        _Unreadable: If they are missing or malformed.
+    """
+    if not isinstance(value, tuple):
+        raise _Unreadable("X-GM-LABELS")
+    labels = set()
+    for label in value:
+        if isinstance(label, int):
+            labels.add(str(label))
+        elif isinstance(label, bytes):
+            labels.add(_text(label) if label.startswith(b"\\") else _folder_name(label))
+        else:
+            raise _Unreadable("X-GM-LABELS")
+    return frozenset(labels)
+
+
+def _internal_date(value: object) -> datetime:
+    """Read INTERNALDATE, such as ``24-Sep-2026 09:30:00 +0200``.
+
+    Args:
+        value: The item.
+
+    Returns:
+        The date, with its time zone.
+
+    Raises:
+        _Unreadable: If it is missing or malformed.
+    """
+    match = _INTERNALDATE.fullmatch(value) if isinstance(value, bytes) else None
+    if match is None:
+        raise _Unreadable("INTERNALDATE")
+    day, month, year, hour, minute, second, sign, zone_hours, zone_minutes = match.groups()
+    offset = timedelta(hours=int(zone_hours), minutes=int(zone_minutes))
+    try:
+        return datetime(
+            int(year),
+            _MONTHS[month.decode().upper()],
+            int(day),
+            int(hour),
+            int(minute),
+            int(second),
+            tzinfo=timezone(-offset if sign == b"-" else offset),
+        )
+    except KeyError, ValueError:
+        raise _Unreadable("INTERNALDATE") from None
+
+
+def _envelope(value: object) -> Envelope:
+    """Read ENVELOPE (RFC 3501, section 7.4.2).
+
+    Args:
+        value: The item: date, subject, from, sender, reply-to, to, cc, bcc, in-reply-to and
+            message-id.
+
+    Returns:
+        The envelope, with its text decoded as the fake server decodes it.
+
+    Raises:
+        _Unreadable: If it is missing or malformed.
+    """
+    if not isinstance(value, tuple) or len(value) < 10:
+        raise _Unreadable("ENVELOPE")
+    return Envelope(
+        date=parse_date(_raw(value[0])),
+        subject=decode_text(_raw(value[1])),
+        from_=_addresses(value[2]),
+        sender=_addresses(value[3]),
+        reply_to=_addresses(value[4]),
+        to=_addresses(value[5]),
+        cc=_addresses(value[6]),
+        bcc=_addresses(value[7]),
+        in_reply_to=unfold(_raw(value[8])) or None,
+        message_id=unfold(_raw(value[9])) or None,
+    )
+
+
+def _addresses(value: object) -> tuple[Address, ...]:
+    """Read an envelope's address list, leaving out the markers of a group.
+
+    Args:
+        value: The list: ``(name route mailbox host)`` for each address, or None.
+
+    Returns:
+        The addresses. One with no domain is just its mailbox.
+
+    Raises:
+        _Unreadable: If the list is malformed.
+    """
+    if value is None:
+        return ()
+    if not isinstance(value, tuple):
+        raise _Unreadable("address list")
+    addresses = []
+    for item in value:
+        if not isinstance(item, tuple) or len(item) != 4:
+            raise _Unreadable("address")
+        name, _route, mailbox, host = item
+        if mailbox is None or host is None:
+            continue  # A group's start (host NIL) or end (both NIL), not an address.
+        domain = _raw(host) or b""
+        local = _text(mailbox)
+        email = local if domain.upper() in _NO_DOMAIN else f"{local}@{_text(domain)}"
+        addresses.append(Address(name=decode_text(_raw(name)) or None, email=email))
+    return tuple(addresses)
+
+
+def _body_part(value: object) -> BodyPart:
+    """Read BODYSTRUCTURE (RFC 3501, section 7.4.2) into a MIME tree.
+
+    An attached message (``message/rfc822``) counts as one part: its own tree isn't read.
+
+    Args:
+        value: The item, or one part of it.
+
+    Returns:
+        The part and everything below it.
+
+    Raises:
+        _Unreadable: If it is missing or malformed.
+    """
+    if not isinstance(value, tuple) or not value:
+        raise _Unreadable("BODYSTRUCTURE")
+    if isinstance(value[0], tuple):
+        # Multipart: the parts, then subtype, parameters and disposition.
+        count = next((i for i, item in enumerate(value) if not isinstance(item, tuple)), 0)
+        if not count:
+            raise _Unreadable("BODYSTRUCTURE")
+        rest = value[count:]
+        disposition, disposition_params = _disposition(rest[2] if len(rest) > 2 else None)
+        return BodyPart(
+            content_type=f"multipart/{_text(rest[0]).lower()}",
+            params=_params(rest[1] if len(rest) > 1 else None),
+            disposition=disposition,
+            disposition_params=disposition_params,
+            parts=tuple(_body_part(part) for part in value[:count]),
+        )
+    if len(value) < 7:
+        raise _Unreadable("BODYSTRUCTURE")
+    maintype, subtype = _text(value[0]).lower(), _text(value[1]).lower()
+    # The basic fields fill 0 to 6. Text adds a line count, and an attached message adds an
+    # envelope, a body and a line count, before the extension data: MD5, then disposition.
+    if maintype == "text":
+        md5 = 8
+    elif maintype == "message" and len(value) > 9 and isinstance(value[7], tuple):
+        md5 = 10
+    else:
+        md5 = 7
+    disposition, disposition_params = _disposition(value[md5 + 1] if len(value) > md5 + 1 else None)
+    return BodyPart(
+        content_type=f"{maintype}/{subtype}",
+        params=_params(value[2]),
+        disposition=disposition,
+        disposition_params=disposition_params,
+    )
+
+
+def _params(value: object) -> dict[str, str]:
+    """Read a body part's parameters, kept as the server sent them.
+
+    Args:
+        value: Names and values in turn, or None.
+
+    Returns:
+        The parameters, by name.
+
+    Raises:
+        _Unreadable: If they are malformed.
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, tuple) or len(value) % 2:
+        raise _Unreadable("body parameters")
+    return {
+        _text(name).lower(): _text(text) for name, text in zip(value[::2], value[1::2], strict=True)
+    }
+
+
+def _disposition(value: object) -> tuple[str | None, dict[str, str]]:
+    """Read a body part's disposition, such as ``("attachment" ("filename" "a.pdf"))``.
+
+    Args:
+        value: The disposition, or None.
+
+    Returns:
+        The disposition in lowercase and its parameters, or ``(None, {})``.
+
+    Raises:
+        _Unreadable: If it is malformed.
+    """
+    if value is None:
+        return None, {}
+    if isinstance(value, bytes):
+        return _text(value).lower(), {}
+    if isinstance(value, tuple) and value:
+        return _text(value[0]).lower(), _params(value[1] if len(value) > 1 else None)
+    raise _Unreadable("disposition")

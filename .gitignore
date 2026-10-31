@@ -47,6 +47,8 @@ htmlcov/
 .tox/
 .ruff_cache/
 snapshot_report.html
+# The Dovecot harness's test CA, certificate and keys, made by tests/integration/dovecot.sh
+tests/integration/.tls/
 
 # Environment
 .env

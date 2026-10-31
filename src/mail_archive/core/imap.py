@@ -2,7 +2,8 @@
 
 Sync and archive reach servers only through :class:`ImapSession`. Two classes implement it:
 
-- the read-only IMAPClient adapter, for real servers (#28);
+- :class:`mail_archive.core.imap_adapter.ReadOnlyImapSession`, the read-only IMAPClient
+  adapter, for real servers; :func:`mail_archive.core.imap_adapter.connect` opens one;
 - :class:`mail_archive.demo.fake_server.FakeImapSession`, an in-memory server for tests and
   ``--demo``.
 
@@ -15,11 +16,13 @@ stateful, like IMAP: :meth:`ImapSession.examine` opens a folder, and the search 
 work on the folder it opened.
 
 **Read-only.** No call changes mail on the server. Folders open with ``EXAMINE``, and messages
-are fetched with ``BODY.PEEK``, so not even ``\\Seen`` changes. Writing comes in Phase 2,
-through a separate class (docs/decisions.md, D9, invariant 7).
+are fetched with ``BODY.PEEK``, so not even ``\\Seen`` changes. On a real server the wire guard
+in :mod:`mail_archive.core.imap_guard` enforces this. Writing comes in Phase 2, through a
+separate class (docs/decisions.md, D9, invariant 7).
 
 **Errors.** Every call can raise :class:`ImapConnectionError` once the connection is gone, and
-:class:`ImapCommandError` when the server refuses a command.
+:class:`ImapCommandError` when the server refuses a command. Opening a session on a real server
+can also raise :class:`ImapLoginError`.
 
 The helpers at the end (:func:`decode_text`, :func:`unfold`, :func:`parse_date` and
 :func:`parse_header_fields`) turn header values as servers send them into model values. Every
@@ -68,6 +71,14 @@ class ImapCommandError(ImapError):
     """The server refused a command with a ``NO`` or ``BAD`` reply.
 
     For example, the folder doesn't exist, or no folder is open. The session is still usable.
+    """
+
+
+class ImapLoginError(ImapError):
+    """The server refused to log in: a wrong username or password, or a login it won't accept.
+
+    Opening a session raises it, so there is no session to go on with. The message never holds
+    the password.
     """
 
 
