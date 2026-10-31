@@ -33,7 +33,9 @@ completely swept only while ``accounts.last_complete_sweep`` is set and ``dirty`
 
 **Gmail.** INBOX and labels are views of All Mail, so only the ``\\All``, ``\\Trash`` and
 ``\\Junk`` folders are swept, and labels come from ``X-GM-LABELS`` (D2). If Gmail is set not to
-show Trash or Spam over IMAP, mail there can't be counted, and no sweep is complete.
+show Trash or Spam over IMAP, mail there can't be counted, and no sweep is complete. Nor is one
+while All Mail holds exactly one of :data:`GMAIL_FOLDER_LIMITS`, the counts that Gmail's "Folder
+size limits" setting can cut a folder to, hiding its older mail.
 
 **Interruptions.** Every write is a transaction, so Ctrl-C, or an exception raised by the
 progress callback to cancel, leaves the cache consistent. What was fetched stays; the folder
@@ -87,6 +89,11 @@ LOCK_DIR = "locks"
 
 #: The folders sync sweeps on Gmail, by SPECIAL-USE. The rest are views of All Mail (D2).
 GMAIL_SWEPT = ("\\All", "\\Trash", "\\Junk")
+
+#: The counts Gmail's "Folder size limits" setting can cut each IMAP folder to, keeping the
+#: newest messages. STATUS and SEARCH agree with the cut, so All Mail at exactly one of them may
+#: be hiding older mail, and no sweep is complete.
+GMAIL_FOLDER_LIMITS = frozenset({1_000, 2_000, 5_000, 10_000})
 
 _GMAIL_NAMES = {"\\All": "All Mail", "\\Trash": "Trash", "\\Junk": "Spam"}
 _ACCOUNT_ID = re.compile(r"[a-z0-9][a-z0-9-]*")
@@ -540,6 +547,8 @@ class _AccountSync:
                 )
                 return
             listed = self._list()
+        if problem is None and self.gmail:
+            problem = self._size_limited()
         if problem is not None:
             result.incomplete = problem
             logger.warning("no complete sweep of %s: %s", self.account, problem)
@@ -685,6 +694,29 @@ class _AccountSync:
         if not any(folder.name == "INBOX" and folder.selectable for folder in listed):
             return "the server's folder list has no INBOX, so it can't be trusted to be complete"
         return None
+
+    def _size_limited(self) -> str | None:
+        """Say whether Gmail's folder size limit may be hiding mail from All Mail.
+
+        Called once a sweep's rounds are done, when the cache's count for All Mail is the one
+        that the last ``STATUS`` reported.
+
+        Returns:
+            The problem, or None.
+        """
+        row = self.cache.execute(
+            "SELECT messages FROM folders "
+            "WHERE account = ? AND special_use = ? AND listed = 1 AND swept = 1",
+            (self.account, "\\All"),
+        ).fetchone()
+        if row is None or row[0] not in GMAIL_FOLDER_LIMITS:
+            return None
+        return (
+            f"Gmail's All Mail shows exactly {row[0]:,} messages over IMAP, a limit that Gmail's "
+            "'Folder size limits' setting can set, so older mail may be hidden; choose 'Do not "
+            "limit the number of messages in an IMAP folder' in Gmail's settings, under "
+            "Forwarding and POP/IMAP"
+        )
 
     # --- One folder -------------------------------------------------------------------------
 

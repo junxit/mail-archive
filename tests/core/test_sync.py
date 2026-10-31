@@ -768,6 +768,31 @@ def test_gmail_without_trash_or_spam_in_imap_never_completes(
     assert account_sweep(cache) is None
 
 
+def test_gmail_all_mail_at_a_folder_size_limit_never_completes(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """Gmail can show an IMAP folder only its newest 1,000, 2,000, 5,000 or 10,000 messages.
+
+    STATUS and SEARCH agree with the cut, so older mail would look gone. All Mail at exactly one
+    of those counts may be cut short, so the sweep doesn't complete, and says why.
+    """
+    server = FakeImapServer(gmail=True)
+    for number in range(1_000):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+
+    result = run(server, cache, clock)
+
+    assert not failed(result)
+    assert not result.swept
+    assert result.incomplete is not None
+    assert "1,000" in result.incomplete
+    assert "'Folder size limits'" in result.incomplete
+    assert complete_sweep(cache) is None
+
+    server.add_message("INBOX", note(1_000), internal_date=WHEN)
+    assert run(server, cache, clock).swept
+
+
 def test_gmail_without_all_mail_in_imap_syncs_nothing(
     cache: sqlite3.Connection, clock: Clock
 ) -> None:

@@ -163,6 +163,11 @@ leaves the cache consistent, and the next sync carries on from there.
 - **Gmail.** Sync reads All Mail, Spam and Trash; INBOX and labels are views of All Mail. If
   Gmail's settings hide Spam or Trash from IMAP, sync warns, because it can't complete a sweep
   without them. Turn on "Show in IMAP" for both, in Gmail's settings under Labels.
+- **Gmail's folder size limits.** Gmail's "Folder size limits" setting, under Forwarding and
+  POP/IMAP, can show each IMAP folder only its newest 1,000, 2,000, 5,000 or 10,000 messages,
+  which hides older mail from sync. Leave it at "Do not limit the number of messages in an IMAP
+  folder". When All Mail shows exactly one of those counts, sync warns and doesn't complete the
+  sweep, even if the mailbox really holds that many; the next message to arrive ends that.
 
 ---
 
