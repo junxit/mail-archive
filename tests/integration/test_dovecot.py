@@ -154,7 +154,7 @@ def test_a_wrong_password_is_refused(dovecot: DovecotContractServer) -> None:
 # Writes that the guard refuses, each given the UID of a message in the open INBOX.
 REFUSED: dict[str, Callable[[GuardedIMAPClient, int], object]] = {
     "STORE": lambda client, uid: client.add_flags([uid], [b"\\Seen"]),
-    "STORE \\Deleted then EXPUNGE": lambda client, uid: client.delete_messages([uid]),
+    "STORE \\Deleted": lambda client, uid: client.delete_messages([uid]),
     "EXPUNGE": lambda client, uid: client.expunge(),
     "UID EXPUNGE": lambda client, uid: client.uid_expunge([uid]),
     "COPY": lambda client, uid: client.copy([uid], "Trash"),
