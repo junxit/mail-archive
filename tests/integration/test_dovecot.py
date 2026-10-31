@@ -21,6 +21,7 @@ from tests.integration.harness import (
     HOST,
     IMAP_PORT,
     IMAPS_PORT,
+    NON_ASCII_PASSWORD,
     PASSWORD,
     DovecotContractServer,
     context,
@@ -173,6 +174,28 @@ def test_a_wrong_password_is_refused(dovecot: DovecotContractServer) -> None:
             ssl_context=context(),
         )
     assert "not the password" not in str(caught.value)
+
+
+@pytest.mark.parametrize("starttls", [False, True], ids=["IMAPS", "STARTTLS"])
+def test_a_password_outside_ascii_logs_in(dovecot: DovecotContractServer, starttls: bool) -> None:
+    """Dovecot takes a password outside ASCII through AUTHENTICATE PLAIN, in UTF-8, either way.
+
+    LOGIN can't carry it, so the adapter never sends it that way. The session opens the same
+    mailbox that the ASCII password does.
+    """
+    dovecot.append("INBOX", PLAIN, internal_date=WHEN)
+    with open_session(dovecot.user, starttls=starttls, password=NON_ASCII_PASSWORD) as session:
+        assert session.status("INBOX").messages == 1
+
+
+def test_a_wrong_password_outside_ascii_is_refused(dovecot: DovecotContractServer) -> None:
+    """Dovecot checks the password that AUTHENTICATE PLAIN sends, and its refusal comes back
+    as ImapLoginError, without the password in it."""
+    wrong = NON_ASCII_PASSWORD.removesuffix("-𝄞")
+    assert wrong != NON_ASCII_PASSWORD
+    with pytest.raises(ImapLoginError, match="refused the login") as caught:
+        open_session(dovecot.user, password=wrong)
+    assert wrong not in str(caught.value)
 
 
 # Writes that the guard refuses, each given the UID of a message in the open INBOX.

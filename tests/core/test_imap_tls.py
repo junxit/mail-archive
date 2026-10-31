@@ -1,8 +1,8 @@
 """connect() over real TLS, to a scripted server on 127.0.0.1, with certificates made for the run.
 
-These cover what the fake socket can't: that LOGIN goes only over TLS, that a certificate for
-another host is refused, and that nothing a man in the middle sends before TLS begins survives
-into the session.
+These cover what the fake socket can't: that LOGIN and AUTHENTICATE go only over TLS, that a
+certificate for another host is refused, and that nothing a man in the middle sends before TLS
+begins survives into the session.
 """
 
 import imaplib
@@ -21,7 +21,7 @@ from mail_archive.core.imap_adapter import (
     connect,
     verified_context,
 )
-from tests.scripted_imap import PASSWORD, ScriptedServer
+from tests.scripted_imap import NON_ASCII_PASSWORD, PASSWORD, ScriptedServer
 from tests.tls_imap import Certificates, TlsImapServer, make_certificates
 
 HOST = "127.0.0.1"
@@ -96,6 +96,26 @@ def test_starttls_logs_in_only_after_tls_begins(
     assert server.tls_from is not None
     assert server.script.commands[: server.tls_from] == ["STARTTLS"]
     assert "LOGIN" in server.script.commands[server.tls_from :]
+
+
+@pytest.mark.parametrize("tls", ["implicit", "starttls"])
+def test_a_password_outside_ascii_goes_by_authenticate_plain_over_tls(
+    certificates: Certificates, tls_server: Callable[..., TlsImapServer], tls: str
+) -> None:
+    """LOGIN can't carry it, so it goes with AUTHENTICATE PLAIN, and only once TLS is up."""
+    server = tls_server(certificates.server, starttls=tls == "starttls")
+    with connect(
+        HOST,
+        server.port,
+        tls=tls,  # type: ignore[arg-type]
+        login=PasswordLogin("ines", NON_ASCII_PASSWORD),
+        ssl_context=trusting(certificates),
+    ) as session:
+        assert session.status("INBOX").messages == 2
+    assert server.tls_from is not None
+    assert server.script.commands[: server.tls_from] == ([] if tls == "implicit" else ["STARTTLS"])
+    assert "AUTHENTICATE" in server.script.commands[server.tls_from :]
+    assert "LOGIN" not in server.script.commands
 
 
 @pytest.mark.parametrize("tls", ["implicit", "starttls"])

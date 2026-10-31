@@ -13,6 +13,8 @@ instead of hanging the test.
 It speaks only enough IMAP for those tests, and no TLS.
 """
 
+import base64
+import binascii
 import io
 import re
 from collections.abc import Callable
@@ -28,6 +30,10 @@ AFTER_LOGIN = (
 
 #: The password LOGIN accepts: made up, for a server that exists only in the tests.
 PASSWORD = "correct horse"  # noqa: S105
+
+#: A password outside ASCII, which only AUTHENTICATE PLAIN can carry. It holds characters that
+#: take two, three and four bytes in UTF-8. AUTHENTICATE PLAIN accepts it, or :data:`PASSWORD`.
+NON_ASCII_PASSWORD = "córrect hörse 馬 𝄞"  # noqa: S105
 
 _LITERAL = re.compile(rb"~?\{([0-9]+)(\+?)\}\Z")
 
@@ -87,6 +93,7 @@ class ScriptedServer:
         self._parts: list[bytes] = []  # the command so far: its lines and literals
         self._literal = 0  # literal bytes still to read
         self._answering: tuple[str, str] | None = None  # ("sasl" or "idle", tag)
+        self._mechanism = b""  # the last AUTHENTICATE's mechanism, in uppercase
         self._logged_in = False
 
     # The socket's methods that imaplib and IMAPClient use.
@@ -219,6 +226,9 @@ class ScriptedServer:
     def _answer(self, line: bytes) -> None:
         """Take the line a client sends in answer to a continuation request.
 
+        A PLAIN response logs in only with one of the passwords the server takes; any other
+        mechanism's response logs in whatever it holds.
+
         Args:
             line: The line.
         """
@@ -227,6 +237,9 @@ class ScriptedServer:
         self._answering = None
         if kind == "sasl":
             self.sasl_responses.append(line)
+            if self._mechanism == b"PLAIN" and not _plain_accepted(line):
+                self._output += b"%s NO [AUTHENTICATIONFAILED] Authentication failed.\r\n" % _b(tag)
+                return
             self._logged_in = True
             self._output += b"%s OK [CAPABILITY %s] Logged in\r\n" % (_b(tag), _b(self.after_login))
         elif line.upper() == b"DONE":
@@ -256,6 +269,7 @@ class ScriptedServer:
             return b"%s NO [AUTHENTICATIONFAILED] Authentication failed.\r\n" % _b(tag)
         if name == "AUTHENTICATE":
             self._answering = ("sasl", tag)
+            self._mechanism = command.partition(b" AUTHENTICATE ")[2].strip().upper()
             return b"+ \r\n"
         if name == "IDLE":
             self._answering = ("idle", tag)
@@ -295,6 +309,24 @@ class ScriptedServer:
                 return b'* ESEARCH (TAG "%s") UID ALL 3,5:6\r\n' % _b(tag) + ok
             return b"* SEARCH 6 3 5\r\n" + ok
         return ok
+
+
+def _plain_accepted(response: bytes) -> bool:
+    """Say whether an AUTHENTICATE PLAIN response holds a password the server takes.
+
+    Args:
+        response: The line the client sent.
+
+    Returns:
+        True if it is base64 for an authorization identity, a username and a password,
+        separated by NULs (RFC 4616), with :data:`PASSWORD` or :data:`NON_ASCII_PASSWORD`.
+    """
+    try:
+        message = base64.b64decode(response, validate=True)
+    except binascii.Error:
+        return False
+    parts = message.split(b"\0")
+    return len(parts) == 3 and parts[2] in (PASSWORD.encode(), NON_ASCII_PASSWORD.encode())
 
 
 def _first_argument(args: bytes) -> bytes:
