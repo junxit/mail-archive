@@ -1,4 +1,5 @@
 [Unreleased]
+- Changed: .python-version pins CPython 3.15.2 exactly, so CI and local environments run the same interpreter (decision D5)
 - Changed: docs/ORCHESTRATION.md: pull request branches are rebased onto main and pushed with --force-with-lease, which a local permission rule allows for feature/ branches, and merge main in when that push is refused or the branch isn't a feature/ one; merges name the verified head commit, agent worktrees are unlocked before removal, and a command blocked for an agent goes to the owner
 - Added: mail_archive.demo.generator, a deterministic synthetic mail generator for the tests, the benchmarks and the demo mailbox (#27). It yields raw RFC 5322 messages with folders, flags, INTERNALDATEs and Gmail labels and ids, for a Gmail-style account and a plain IMAP one with nested folders, over about three years: plain and HTML parts, attachments, threads across folders, and 21 edge cases tagged on each message, four of them deliberately malformed
 - Added: a CI bench job that runs `uv run pytest -m bench`, and a benchmark that 100,000 messages generate in under a minute for each account shape (#27)

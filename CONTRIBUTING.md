@@ -31,7 +31,7 @@ uv sync --locked --extra dev
 uv run pytest
 ```
 
-`uv` reads `.python-version` and uses Python 3.15, downloading it if needed.
+`uv` reads `.python-version` and uses Python 3.15.2, downloading it if needed.
 
 ## How to Contribute
 

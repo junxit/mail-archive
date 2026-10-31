@@ -113,8 +113,12 @@ import. There is no special path for it.
 
 ## D5. Stack and dependencies
 
-- **Python and tooling.** Python 3.15 or newer (`requires-python = ">=3.15"`, with
-  `.python-version` set to 3.15), Textual, uv and hatchling.
+- **Python and tooling.** Python 3.15 or newer (`requires-python = ">=3.15"`), Textual, uv and
+  hatchling.
+  - `.python-version` pins an exact CPython release, 3.15.2, so CI and every local environment
+    run the same interpreter. It is upgraded deliberately, like any other pin.
+  - Changed 2026-10-31. It used to say 3.15, so CI moved to 3.15.2 while local environments ran
+    3.15.0, and imaplib's login behavior differed (PR #42).
 - **Exact pins.** Every dependency is pinned to an exact version, and `uv.lock` is committed. CI
   installs with `uv sync --locked`. A dependency is added by the pull request that first
   imports it.
