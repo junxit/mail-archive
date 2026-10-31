@@ -1,4 +1,10 @@
 [Unreleased]
+- Added: `mail-archive account add`, `account list` and `account remove` (#1). In a terminal, `account add` asks for each field and offers defaults; scripts give options instead. Presets cover Gmail, iCloud, Fastmail, Yahoo and Forward Email. `account remove` deletes the config entry and the keychain password, and never touches the vault
+- Added: The config file, at `$XDG_CONFIG_HOME/mail-archive/config.toml` or `~/.config/mail-archive/config.toml`, holding the vault path, `[[accounts]]` and `[keys]`. Errors name the file, the key and the problem, and unknown keys are errors. New files get mode 0600, a file other users can read or change brings a warning, and edits keep hand-written comments and layout
+- Added: Passwords in the OS keychain (service `mail-archive`, user = account id) or from an account's `password_cmd`, run without a shell and with a 30-second timeout. Neither a password nor a command's output is ever logged, printed or put in an error
+- Added: Logs in the app data directory's `logs/`, rotated daily and kept for 7 days. At the default level every email address is replaced by a salted hash; the global `--verbose` flag logs at DEBUG with addresses unhashed. Other libraries stay at WARNING, so mail never reaches the logs
+- Added: Dependencies keyring 25.7.0, tomlkit 0.15.2 and platformdirs 4.14.0, all MIT, pinned exactly
+- Changed: docs/PLAN.md lists core/files.py and core/logs.py, and the log salt in the app data directory
 - Added: docs/ORCHESTRATION.md, the protocol for one session to run the tickets through ticket agents in parallel worktrees, with the owner's approval before each batch starts and before each merge
 - Changed: decision D13 and CONTRIBUTING.md: an orchestrating session may squash-merge a pull request once the owner approves it
 - Added: .gitattributes keeps both sides of changelog.txt conflicts when parallel branches rebase

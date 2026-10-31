@@ -1,0 +1,481 @@
+"""Tests for the config file: where it lives, what it accepts, and edits that keep comments."""
+
+import dataclasses
+import os
+from pathlib import Path
+
+import pytest
+
+from mail_archive import config as config_module
+from mail_archive.config import (
+    COLORS,
+    Account,
+    ConfigError,
+    FieldError,
+    add_account,
+    check_account_field,
+    color_for,
+    config_path,
+    data_dir,
+    default_vault,
+    load_config,
+    make_account,
+    remove_account,
+    unused_color,
+)
+
+HAND_WRITTEN = """\
+# My mail. Hand-written; mail-archive keeps these comments.
+vault = "~/MailArchive"  # on the internal disk
+
+# Personal mail first.
+[[accounts]]
+id = "personal"  # never rename this
+# Gmail wants an app password.
+email = "jade@example.com"
+host = "imap.gmail.com"
+
+# Work comes second.
+[[accounts]]
+id = "work"
+email = "jade@work.example"
+host = "mail.work.example"
+tls = "starttls"
+# The work server is slow.
+
+[keys]
+# Gmail habits.
+archive = "e"  # the default anyway
+"""
+
+SPARE_TABLE = """\
+[[accounts]]
+id = "spare"
+name = "spare"
+email = "spare@example.com"
+color = "#e5739a"
+host = "imap.example.com"
+port = 993
+tls = "implicit"
+username = "spare@example.com"
+"""
+
+SECURITY_COMMAND = "security find-generic-password -s mail-archive-test -w"
+
+
+def spare() -> Account:
+    """The account the edit tests add."""
+    return make_account(
+        {
+            "id": "spare",
+            "email": "spare@example.com",
+            "host": "imap.example.com",
+            "color": COLORS[0],
+        }
+    )
+
+
+def write_config(text: str, mode: int = 0o600) -> Path:
+    """Write the config file at its default path."""
+    path = config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    path.chmod(mode)
+    return path
+
+
+# Where things live
+
+
+def test_config_path_honors_xdg_config_home(tmp_path: Path) -> None:
+    """``$XDG_CONFIG_HOME`` decides where the config lives, on macOS too (D7)."""
+    assert config_path() == tmp_path / "config" / "mail-archive" / "config.toml"
+
+
+@pytest.mark.parametrize("value", [None, "", "relative/dir"])
+def test_config_path_falls_back_to_dot_config(
+    value: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without an absolute ``$XDG_CONFIG_HOME``, the config is in ``~/.config``."""
+    if value is None:
+        monkeypatch.delenv("XDG_CONFIG_HOME")
+    else:
+        monkeypatch.setenv("XDG_CONFIG_HOME", value)
+    assert config_path() == Path.home() / ".config" / "mail-archive" / "config.toml"
+
+
+def test_tests_never_reach_real_locations(tmp_path: Path) -> None:
+    """The fixtures point the config, the data dir and the default vault into tmp_path."""
+    for path in (config_path(), data_dir(), default_vault()):
+        assert path.is_relative_to(tmp_path)
+
+
+# Loading
+
+
+def test_missing_file_gives_defaults() -> None:
+    """With no config file there are no accounts, and the vault is ~/MailArchive."""
+    config = load_config()
+    assert config.path == config_path()
+    assert config.vault == Path.home() / "MailArchive"
+    assert config.accounts == ()
+    assert config.keys == {}
+    assert config.warnings == ()
+
+
+def test_full_config_loads() -> None:
+    """Every field is read, ~ is expanded, and [keys] is kept for the TUI."""
+    write_config(
+        """\
+vault = "~/Mail Vault"
+
+[[accounts]]
+id = "work-2"
+name = "Work"
+email = "me@work.example"
+color = "#123456"
+host = "mail.work.example"
+port = 1143
+tls = "starttls"
+username = "me"
+password_cmd = "security find-generic-password -s mail-archive-test -w"
+
+[keys]
+archive = "e"
+quit = "ctrl+q"
+"""
+    )
+    config = load_config()
+    assert config.vault == Path.home() / "Mail Vault"
+    assert config.accounts == (
+        Account(
+            id="work-2",
+            name="Work",
+            email="me@work.example",
+            color="#123456",
+            host="mail.work.example",
+            port=1143,
+            tls="starttls",
+            username="me",
+            password_cmd=SECURITY_COMMAND,
+        ),
+    )
+    assert config.keys == {"archive": "e", "quit": "ctrl+q"}
+
+
+def test_account_defaults() -> None:
+    """Only id, email and host are required; the rest have defaults."""
+    write_config(
+        """\
+[[accounts]]
+id = "personal"
+email = "jade@example.com"
+host = "imap.example.com"
+
+[[accounts]]
+id = "old"
+email = "jade@old.example"
+host = "imap.old.example"
+tls = "starttls"
+"""
+    )
+    personal, old = load_config().accounts
+    assert personal == Account(
+        id="personal",
+        name="personal",
+        email="jade@example.com",
+        color=color_for("personal"),
+        host="imap.example.com",
+        port=993,
+        tls="implicit",
+        username="jade@example.com",
+        password_cmd=None,
+    )
+    assert old.port == 143
+
+
+ACCOUNT = '[[accounts]]\nid = "a"\nemail = "a@example.com"\nhost = "imap.example.com"\n'
+
+
+@pytest.mark.parametrize(
+    ("text", "key", "problem"),
+    [
+        ("vault = 5", "vault", "must be a string, not a whole number"),
+        ('vault = "Mail"', "vault", "must be an absolute path, or start with ~"),
+        ('colour = "red"', "colour", "unknown key"),
+        ('accounts = "personal"', "accounts", "must be [[accounts]] tables, not a string"),
+        ("accounts = [1]", "accounts[0]", "must be a table, not a whole number"),
+        ('[[accounts]]\nemail = "a@example.com"\nhost = "h"', "accounts[0].id", "missing"),
+        (ACCOUNT.replace('"a"', '"Work"'), "accounts[0].id", "isn't a valid account id"),
+        (ACCOUNT.replace('"a"', '"-work"'), "accounts[0].id", "isn't a valid account id"),
+        (ACCOUNT.replace('"a"', f'"{"a" * 65}"'), "accounts[0].id", "isn't a valid account id"),
+        (ACCOUNT.replace('"a"', '"imported"'), "accounts[0].id", "is reserved"),
+        (ACCOUNT + "port = 0", "accounts[0].port", "must be from 1 to 65535, not 0"),
+        (ACCOUNT + "port = 99999", "accounts[0].port", "must be from 1 to 65535, not 99999"),
+        (ACCOUNT + 'port = "993"', "accounts[0].port", "must be a whole number, not a string"),
+        (ACCOUNT + "port = true", "accounts[0].port", "must be a whole number, not true or false"),
+        (
+            ACCOUNT + 'tls = "ssl"',
+            "accounts[0].tls",
+            'must be "implicit" or "starttls", not \'ssl\'',
+        ),
+        (ACCOUNT.replace('"a@example.com"', '"nobody"'), "accounts[0].email", "isn't an email"),
+        (ACCOUNT + 'color = "green"', "accounts[0].color", "isn't a color written as #rrggbb"),
+        (ACCOUNT + 'username = " "', "accounts[0].username", "must not be empty"),
+        (ACCOUNT + 'password_cmd = "pass show \'mail"', "accounts[0].password_cmd", "split"),
+        (ACCOUNT + 'pasword_cmd = "pass mail"', "accounts[0].pasword_cmd", "unknown key"),
+        (
+            ACCOUNT.replace('"imap.example.com"', '"imaps://imap.example.com"'),
+            "accounts[0].host",
+            "isn't a server name",
+        ),
+        (ACCOUNT + ACCOUNT, "accounts[1].id", "'a' is already the id of accounts[0]"),
+        ('keys = "e"', "keys", "must be a table, not a string"),
+        ("[keys]\narchive = 1", "keys.archive", 'must be a key in quotes, such as "e"'),
+    ],
+)
+def test_invalid_config_names_file_key_and_problem(text: str, key: str, problem: str) -> None:
+    """Each mistake fails with a message naming the file, the key and the problem."""
+    path = write_config(text)
+    with pytest.raises(ConfigError) as caught:
+        load_config()
+    error = caught.value
+    assert (error.path, error.key) == (path, key)
+    assert problem in error.problem
+    assert str(error) == f"{path}: {key}: {error.problem}"
+
+
+def test_toml_syntax_error_names_file_and_line() -> None:
+    """A file that isn't TOML fails with tomllib's description, which gives the line."""
+    path = write_config('vault = "~/MailArchive"\n[[accounts]\n')
+    with pytest.raises(ConfigError, match="isn't valid TOML") as caught:
+        load_config()
+    assert str(caught.value).startswith(f"{path}: ")
+    assert "line 2" in str(caught.value)
+
+
+def test_non_utf8_file_is_an_error() -> None:
+    """The file must be UTF-8."""
+    path = config_path()
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b'vault = "\xff"\n')
+    with pytest.raises(ConfigError, match="isn't UTF-8 text"):
+        load_config()
+
+
+def test_password_cmd_error_does_not_echo_the_command() -> None:
+    """In case a password was typed into the command, its error doesn't repeat it."""
+    write_config(ACCOUNT + 'password_cmd = "printf \'hunter2"')
+    with pytest.raises(ConfigError) as caught:
+        load_config()
+    assert "hunter2" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("mode", "warning"),
+    [(0o600, None), (0o640, "can read"), (0o604, "can read"), (0o660, "read and change")],
+)
+def test_permissive_file_warns(mode: int, warning: str | None) -> None:
+    """A config file that other users can read or change brings a warning."""
+    path = write_config(ACCOUNT, mode)
+    warnings = load_config().warnings
+    if warning is None:
+        assert warnings == ()
+    else:
+        (text,) = warnings
+        assert warning in text
+        assert f"chmod 600 {path}" in text
+
+
+# Editing
+
+
+def test_add_creates_a_private_file() -> None:
+    """A new config file gets mode 0600, in a directory only the user can open."""
+    add_account(spare())
+    path = config_path()
+    assert os.stat(path).st_mode & 0o777 == 0o600
+    assert os.stat(path.parent).st_mode & 0o777 == 0o700
+    assert path.read_text().endswith('vault = "~/MailArchive"\n\n' + SPARE_TABLE)
+    assert load_config().accounts == (spare(),)
+
+
+def test_add_and_remove_keep_hand_written_comments() -> None:
+    """Comments and layout survive account add, and add then remove restores the file."""
+    path = write_config(HAND_WRITTEN)
+    add_account(spare())
+    added = path.read_text()
+    work_ends = "# The work server is slow.\n\n"
+    assert added == HAND_WRITTEN.replace(work_ends, work_ends + SPARE_TABLE + "\n")
+    remove_account("spare")
+    assert path.read_text() == HAND_WRITTEN
+
+
+def test_remove_keeps_comments_outside_the_account() -> None:
+    """Removing an account drops its own lines only; the comment above the next one stays."""
+    path = write_config(HAND_WRITTEN)
+    removed = remove_account("personal")
+    assert removed.id == "personal"
+    assert path.read_text() == HAND_WRITTEN.replace(
+        '[[accounts]]\nid = "personal"  # never rename this\n# Gmail wants an app password.\n'
+        'email = "jade@example.com"\nhost = "imap.gmail.com"\n',
+        "",
+    )
+    assert [account.id for account in load_config().accounts] == ["work"]
+
+
+def test_remove_last_account_keeps_its_trailing_comment() -> None:
+    """Comment lines after an account's last key are kept, in case they introduce what follows."""
+    path = write_config(HAND_WRITTEN)
+    remove_account("work")
+    assert path.read_text() == HAND_WRITTEN.replace(
+        '[[accounts]]\nid = "work"\nemail = "jade@work.example"\nhost = "mail.work.example"\n'
+        'tls = "starttls"\n',
+        "",
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        '# top\nvault = "~/M"\n',
+        'vault = "~/M"\n\n# Key overrides.\n[keys]\narchive = "e"\n',
+    ],
+)
+def test_adding_then_removing_the_only_account_restores_the_file(text: str) -> None:
+    """With no other account, add then remove leaves no trace, not even a blank line."""
+    path = write_config(text)
+    add_account(spare())
+    remove_account("spare")
+    assert path.read_text() == text
+
+
+def test_removing_the_only_account_before_a_table() -> None:
+    """The comments after the only account stay, and no empty accounts key is left behind."""
+    path = write_config(
+        'vault = "~/M"\n\n' + ACCOUNT + "# about a\n\n# Key overrides.\n[keys]\narchive = 'e'\n"
+    )
+    remove_account("a")
+    assert (
+        path.read_text()
+        == "vault = \"~/M\"\n\n# about a\n\n# Key overrides.\n[keys]\narchive = 'e'\n"
+    )
+
+
+def test_inline_array_of_accounts_can_be_edited() -> None:
+    """Accounts written as an inline array are edited in place, keeping the line's comment."""
+    path = write_config('accounts = [{id = "a", email = "a@example.com", host = "h"}]  # mine\n')
+    add_account(spare())
+    assert [account.id for account in load_config().accounts] == ["a", "spare"]
+    remove_account("a")
+    remove_account("spare")
+    assert path.read_text() == "accounts = []  # mine\n"
+
+
+def test_add_refuses_a_duplicate_id() -> None:
+    """Ids are unique: adding one that exists fails and leaves the file alone."""
+    path = write_config(HAND_WRITTEN)
+    with pytest.raises(ConfigError, match="already an account with the id 'work'") as caught:
+        add_account(make_account({"id": "work", "email": "x@example.com", "host": "h"}))
+    assert caught.value.key == "accounts"
+    assert path.read_text() == HAND_WRITTEN
+
+
+def test_add_refuses_an_invalid_account_built_by_hand() -> None:
+    """add_account checks the account too, even one built without make_account."""
+    path = write_config(HAND_WRITTEN)
+    with pytest.raises(ConfigError, match=r"accounts\[2\]\.id: 'Bad Id' isn't a valid account id"):
+        add_account(dataclasses.replace(spare(), id="Bad Id"))
+    assert path.read_text() == HAND_WRITTEN
+
+
+def test_remove_unknown_account() -> None:
+    """Removing an id that isn't there fails with a message naming it."""
+    write_config(HAND_WRITTEN)
+    with pytest.raises(ConfigError, match="no account with the id 'nope'"):
+        remove_account("nope")
+
+
+def test_invalid_file_is_never_edited() -> None:
+    """An edit first checks the whole file, and refuses to change an invalid one."""
+    path = write_config(ACCOUNT + "port = 0\n")
+    with pytest.raises(ConfigError, match="accounts\\[0\\].port"):
+        add_account(spare())
+    assert path.read_text() == ACCOUNT + "port = 0\n"
+
+
+def test_edit_that_would_change_more_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """If an edit would change anything besides the account, the file is left as it was."""
+    path = write_config(HAND_WRITTEN)
+    real_append = config_module._append_account
+
+    def append_and_change_the_vault(document, fields) -> None:
+        real_append(document, fields)
+        document["vault"] = "/elsewhere"
+
+    monkeypatch.setattr(config_module, "_append_account", append_and_change_the_vault)
+    with pytest.raises(ConfigError, match="without changing other settings"):
+        add_account(spare())
+    assert path.read_text() == HAND_WRITTEN
+
+
+def test_failed_write_leaves_the_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A write that fails is reported with the path, and the file is unchanged."""
+    path = write_config(HAND_WRITTEN)
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(config_module, "write_atomically", fail)
+    with pytest.raises(ConfigError, match="can't be written: Permission denied"):
+        remove_account("work")
+    assert path.read_text() == HAND_WRITTEN
+
+
+def test_edit_keeps_the_mode_and_the_symlink(tmp_path: Path) -> None:
+    """A symlinked config stays a symlink, and its target keeps its mode."""
+    target = tmp_path / "dotfiles" / "config.toml"
+    target.parent.mkdir()
+    target.write_text(HAND_WRITTEN)
+    target.chmod(0o640)
+    link = config_path()
+    link.parent.mkdir(parents=True)
+    link.symlink_to(target)
+    add_account(spare())
+    assert link.is_symlink()
+    assert os.stat(target).st_mode & 0o777 == 0o640
+    assert "spare" in [account.id for account in load_config().accounts]
+
+
+# Field helpers
+
+
+def test_check_account_field() -> None:
+    """One field at a time, as the prompts check them."""
+    assert check_account_field("port", 993) == 993
+    with pytest.raises(FieldError) as caught:
+        check_account_field("id", "My Mail")
+    assert caught.value.field == "id"
+    assert "isn't a valid account id" in caught.value.problem
+
+
+def test_make_account_rejects_unknown_fields() -> None:
+    """A misspelled field is an error, not a setting silently ignored."""
+    with pytest.raises(FieldError, match="unknown key") as caught:
+        make_account({"id": "a", "email": "a@example.com", "host": "h", "prot": 993})
+    assert caught.value.field == "prot"
+
+
+def test_colors() -> None:
+    """New accounts get a color nobody uses yet; others get a stable one from their id."""
+    assert color_for("personal") == color_for("personal")
+    assert color_for("personal") in COLORS
+    first = make_account({"id": "a", "email": "a@example.com", "host": "h", "color": COLORS[0]})
+    assert unused_color([]) == COLORS[0]
+    assert unused_color([first]) == COLORS[1]
+    everyone = [
+        make_account({"id": f"a{n}", "email": "a@example.com", "host": "h", "color": color})
+        for n, color in enumerate(COLORS)
+    ]
+    assert unused_color(everyone) in COLORS

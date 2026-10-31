@@ -187,6 +187,8 @@ mail-archive/
 │   ├── config.py               TOML config, accounts, key overrides
 │   ├── credentials.py          keyring and password_cmd
 │   ├── core/
+│   │   ├── files.py            replacing a small file in one step (config, log salt)
+│   │   ├── logs.py             log files: daily rotation, hashed addresses
 │   │   ├── models.py           Account, Folder, MessageKey, State
 │   │   ├── imap.py             session protocol, IMAPClient adapter, read-only guard
 │   │   ├── sync.py             folder sync: UIDVALIDITY, CONDSTORE, expunge detection
@@ -223,7 +225,8 @@ mail-archive/
 <data dir>/mail-archive/              ~/Library/Application Support on macOS, the XDG data dir on Linux
 ├── cache.db                          header cache, folder sync state, FTS5 index; safe to drop
 ├── bodies/                           On Demand cache; evictable, never counted as a vault copy
-└── logs/
+├── log-salt                          salt for hashing addresses in logs; kept out of logs/
+└── logs/                             mail-archive.log, rotated daily, kept for 7 days
 
 ~/.config/mail-archive/config.toml    accounts (no secrets), settings, key overrides, theme
 ```
