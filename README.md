@@ -32,7 +32,9 @@ Phases 1–5 are planned as [GitHub milestones](https://github.com/junxit/mail-a
 
 | Document | What it covers |
 |---|---|
+| [docs/ROADMAP.md](docs/ROADMAP.md) | The approach and the steps: every ticket in order, with what it builds on, what can run in parallel, and how a ticket gets done |
 | [docs/PLAN.md](docs/PLAN.md) | Design: architecture, vault format, per-message state, sync, safe deletion, TUI mockups, keys, roadmap |
+| [CLAUDE.md](CLAUDE.md) | Short version of the rules, which Claude Code loads into every session in this repo |
 | [docs/decisions.md](docs/decisions.md) | Decisions settled for Phases 1–5. Read this before changing anything structural |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Branches, commits, the changelog, dependency pinning and pull requests |
 | [changelog.txt](changelog.txt) | What changed in each version |

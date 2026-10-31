@@ -4,7 +4,8 @@ A terminal mail client with a vault behind it, modeled on
 [MailVault](https://github.com/GraphicMeat/mail-vault-app) (v2.20.0, a Tauri desktop app).
 
 Status: Phase 0 (project setup) is done as of 2026-10-30. Phases 1–5 are GitHub milestones,
-and every open question below is settled in [decisions.md](decisions.md).
+and every open question below is settled in [decisions.md](decisions.md). The tickets that
+deliver this plan, and the order they go in, are in [ROADMAP.md](ROADMAP.md).
 
 ---
 
@@ -261,7 +262,7 @@ stateDiagram-v2
 |---|---|---|
 | ☁ | Server only | On the server at the last sweep, with no vault copy |
 | ▣ | In your vault | On the server, and a verified vault copy exists |
-| ⊘ | Only copy | A vault copy exists, and the last **complete** sweep of the account found the message in no folder. Matching is by `X-GM-MSGID`, or by Message-ID plus size |
+| ⊘ | Only copy | A vault copy exists, and the last **complete** sweep of the account found the message in no folder. Matching is by `X-GM-MSGID`, or by Message-ID plus size. The server's Trash counts as a folder: archived mail waiting there shows ▣ with "server copy in Trash" until Trash is emptied |
 | • | On backup drive | Independent of the other three: a verified copy exists in the backup mirror |
 
 - **A partial or failed sweep never produces "only copy".** It keeps the previous state and marks
@@ -286,8 +287,12 @@ For each folder in an account:
    can produce the "only copy" state.
 6. **Live updates.** IDLE on INBOX while the TUI is open (Phase 2).
 
-Folders are identified by SPECIAL-USE (`\Sent \Trash \Drafts \Junk \All \Archive`). For Gmail, the
-sweep includes Trash and Spam, so "only copy" means the message is gone everywhere.
+Folders are identified by SPECIAL-USE (`\Sent \Trash \Drafts \Junk \All \Archive`).
+
+For Gmail, sync sweeps the folders flagged `\All`, `\Trash` and `\Junk`. INBOX and user labels
+are views over `X-GM-LABELS`, not separately synced folders
+([D2](decisions.md#d2-vault-file-format-eml-files-with-mailvault-style-names)). Because Trash and
+Spam are swept too, "only copy" means the message is gone from every folder.
 
 ### 5.6 Archive-then-delete
 
@@ -312,19 +317,27 @@ sequenceDiagram
         end
         J->>S: UID MOVE to Trash, or flag Deleted then UID EXPUNGE
         J->>S: UID SEARCH confirms the UIDs are gone
-        J->>J: items done, state is only copy
+        J->>J: items done, server copy in Trash, or only copy after an expunge
     end
     Note over J,V: A crash resumes from the last recorded item state. Nothing unverified is deleted.
 ```
 
 **Safety invariants.** Tests enforce these; they are not left to convention.
 
-1. **No server delete without a verified vault copy.** The copy must be verified in the same job:
-   the sha256 of the fetched bytes equals the sha256 re-read from disk after fsync.
+1. **Archive & delete never removes mail without a verified vault copy.**
+   - An archive & delete job, or any automatic removal, takes a message off the server only after
+     a vault copy is verified in the same job: the sha256 of the fetched bytes must equal the
+     sha256 re-read from disk after fsync.
+   - A plain delete (`#`, Bulk Delete, or discarding a draft) is the user's explicit choice and
+     needs no vault copy. It moves the mail to Trash, or expunges it if the account opted in. It
+     also records the mail in the deleted-mail bin, and its confirmation says the mail isn't in
+     the vault ([D9](decisions.md#d9-safety-invariants)).
 2. **Deletes are UID-scoped.** They use `UID MOVE` or `UID EXPUNGE` and are checked against the
    UIDVALIDITY under which the copy was verified. The app never sends a plain `EXPUNGE`. A server
    without MOVE or UIDPLUS can archive but not delete.
-3. **"Only copy" requires a complete sweep.**
+3. **"Only copy" requires a complete sweep.** Mail in the server's Trash still counts as on the
+   server, and its row says "server copy in Trash". It becomes only copy when Trash is emptied
+   or purged, or at once if the account expunges instead.
 4. **A UIDVALIDITY change never renames or deletes vault files.**
 5. **Vault files are only removed on request.** The app never deletes one except through an
    explicit "remove from vault" action, and that goes through `.bin/`.
@@ -404,14 +417,18 @@ MailVault's defaults are kept wherever a terminal can deliver them. All keys can
 | Clear selection / close | `Esc` | `Esc` | 1 |
 | Settings | `Cmd+,` | `,` (terminals don't send Cmd) | 1 |
 | Star / delete / move | `s` / `#` / `m` | same | 2 |
+| Mark read / unread | none listed | `U` | 2 |
 | Undo | `Cmd+Z` | `u` | 2 |
 | Reply / reply all / forward / compose | `r` / `a` / `f` / `c` | same | 4 |
 | Snooze, privacy mode | `b`, `Cmd+Shift+P` | none (out of scope) | none |
 | *TUI additions:* archive & delete | menu | `D`, then the review screen | 3 |
 | Bulk operations | menu | `B` | 3 |
 | List ↔ Explorer, scope All/Server/Vault | toggles | `v`, `z` | 1, 2 |
-| Open link N, save attachment, view source | click | `1`–`9`, `o`, `V` | 1 |
+| Open link N (or list them), save attachment, view source | click | `1`–`9` (`L` lists), `o`, `V` | 1 |
 | Switch pane, sync now, quit | click | `tab`/`h`/`l`, `ctrl+r`, `q` | 1 |
+
+Keys are scoped to the focused pane. In the reader, `space` and `Enter` toggle folds; in the
+list, `space` selects.
 
 Textual has no multi-key sequences, so `app.py` gets a small chord handler: after `g`, the next key
 is accepted within 1 second.
@@ -441,7 +458,7 @@ Bulk operations is two steps: pick the range, then review it. Delete actions nee
 │ By year   2026 (812)  2025 (4,388)  [2024 (3,912)] │   │ 3,912 emails · 1.8 GB on the server                │
 │ Presets   Today  Yesterday  Last week              │   │   ▣   912 already in your vault (hash verified)    │
 │           Last 30 days  Last 90 days               │   │   ☁ 3,000 will be archived and verified first      │
-│           This year  Last year  All                │   │ Afterwards all 3,912 are ⊘ only copy               │
+│           This year  Last year  All                │   │ Then ▣ with server copy in Trash; ⊘ once emptied   │
 │ Custom    from ____-__-__   to ____-__-__          │   │ Server copies go to  Trash (provider retention)    │
 │                                                    │   │ Verify              [x] re-read   [ ] re-fetch     │
 │ 3,912 emails selected      Esc cancel   Enter next │   │                                                    │
@@ -479,6 +496,7 @@ Bulk operations is two steps: pick the range, then review it. Delete actions nee
 Each phase ends with something usable, and you can stop after any of them. Each phase from 1 on
 is a GitHub milestone, made of tickets sized for one pull request each. Every ticket carries a
 handoff prompt as its first comment ([D13](decisions.md#d13-tickets-and-workflow)).
+[ROADMAP.md](ROADMAP.md) maps each phase below to its tickets, with their dependencies and order.
 
 ### Phase 0: scaffold (done 2026-10-30)
 
@@ -638,6 +656,8 @@ mail-archive archive-delete ... --dry-run                  Phase 3
 mail-archive jobs [resume|cancel ID]                       Phase 3
 mail-archive backup --to PATH                              Phase 3
 mail-archive export --mbox|--eml ...  /  import mbox|eml PATH              Phase 3
+mail-archive bin list|restore|purge                        Phase 2
+mail-archive send FILE                                     Phase 4
 mail-archive search QUERY
 mail-archive doctor  /  rebuild-index
 mail-archive service install|uninstall                     Phase 5
@@ -652,9 +672,9 @@ Exit codes follow gmail-archiver: `0` ok, `1` fatal, `2` finished with failures,
 | Unit | MIME parsing, JWZ threading, state derivation, query parser, link and sender checks, Maildir naming and flags, journal transitions | Every `uv run pytest` |
 | Fake IMAP | An in-memory server (`mail_archive.demo`) behind the same session protocol. It passes the same contract tests as the real adapter. Scripted scenarios: expunge mid-sweep, UIDVALIDITY reset, Gmail labels, CONDSTORE | Every run |
 | Fault injection | Hypothesis kills jobs at random step boundaries and checks the safety invariants (MPL-2.0, dev only) | Every run, with a bounded number of examples |
-| Integration | Dovecot container (real CONDSTORE, QRESYNC, UIDPLUS, MOVE); aiosmtpd in-process for SMTP | CI, and locally when you ask (`-m integration`) |
+| Integration (`-m integration`) | Dovecot container (real CONDSTORE, QRESYNC, UIDPLUS, MOVE); aiosmtpd in-process for SMTP | CI's integration job, and locally with Docker; left out of the default run |
 | TUI | Textual Pilot (`App.run_test`) for key flows; `pytest-textual-snapshot` for layout at 80×24 and 120×40 | Every run |
-| Benchmarks | The demo generator's 100,000-message mailbox: search latency, list paging, cold start | CI, with headroom on the thresholds |
+| Benchmarks (`-m bench`) | The demo generator's 100,000-message mailbox: search latency, list paging, cold start | CI's bench job, with headroom on the thresholds; left out of the default run |
 
 Test mail is generated by the tests and the demo generator. No real mail ever goes into the
 repository.
