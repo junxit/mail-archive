@@ -12,9 +12,12 @@ in: there is no plain-text mode. Certificates are always verified, host name inc
 :func:`verified_context` makes the TLS context, and a context passed in that skips either check
 is refused. The Dovecot test harness trusts its own CA through ``verified_context(cafile)``.
 
-**Logging in** takes a :class:`PasswordLogin`, sent with ``LOGIN``, or a :class:`SaslLogin`, sent
-with ``AUTHENTICATE``. OAuth's XOAUTH2 plugs into the latter (#26). The password, or a SASL
-response, goes only to a verified server, and never into a log, a message, or an error's context.
+**Logging in** takes a :class:`PasswordLogin` or a :class:`SaslLogin`. A password goes with
+``LOGIN`` when the username and the password are both ASCII. ``LOGIN`` can't carry a character
+outside ASCII, so otherwise both go with ``AUTHENTICATE PLAIN`` (RFC 4616), in UTF-8, if the
+server offers ``AUTH=PLAIN``. A :class:`SaslLogin` goes with ``AUTHENTICATE``, and OAuth's XOAUTH2
+plugs into it (#26). The password, or a SASL response, goes only to a verified server, and never
+into a log, a message, or an error's context.
 
 **Commands.** After login the session enables CONDSTORE where the server offers it, so that
 ``EXAMINE`` reports HIGHESTMODSEQ. It searches with ESEARCH where offered, so a folder's UIDs come
@@ -34,6 +37,7 @@ Typical usage example:
             print(folder.name, session.status(folder.name).messages)
 """
 
+import binascii
 import contextlib
 import imaplib
 import logging
@@ -105,8 +109,15 @@ _REPLY_START = re.compile(rb"[0-9]+(?: |\Z)")
 # can.
 _CONTROL = re.compile(rb"[\x00-\x08\x0a-\x1f\x7f]")
 _UNSENDABLE = (
-    "the username or password holds a character that LOGIN can't send safely: a control "
-    "character other than tab, or a character outside ASCII"
+    "the username or password holds a control character other than tab, which LOGIN can't "
+    "send safely"
+)
+# What AUTHENTICATE PLAIN's message can't hold (RFC 4616): a NUL, which ends each of its parts,
+# or a lone surrogate, which isn't a character, so UTF-8 can't encode it.
+_NOT_PLAIN = re.compile(r"[\x00\ud800-\udfff]")
+_UNSENDABLE_PLAIN = (
+    "the username or password holds a NUL or invalid Unicode, which mail-archive can't send in "
+    "any login"
 )
 _HEADER_FIELDS_ITEM = f"BODY.PEEK[HEADER.FIELDS ({' '.join(HEADER_FIELDS)})]"
 _GMAIL_ITEMS = ("X-GM-MSGID", "X-GM-THRID", "X-GM-LABELS")
@@ -128,7 +139,10 @@ _INTERNALDATE = re.compile(
 
 @dataclass(frozen=True, slots=True)
 class PasswordLogin:
-    """Log in with ``LOGIN``: a username and a password.
+    """Log in with a username and a password.
+
+    They go with ``LOGIN`` when both are ASCII, and otherwise with ``AUTHENTICATE PLAIN``, in
+    UTF-8, which the server must offer.
 
     Attributes:
         username: The login name.
@@ -328,8 +342,12 @@ def connect(
             ``ssl.SSLContext`` that verifies the certificate and the host name.
         ImapConnectionError: If the server can't be reached, its certificate doesn't verify, it
             doesn't offer STARTTLS, the connection isn't TLS that verified the server when the
-            time comes to log in, or the connection drops.
-        ImapLoginError: If the server refuses the login.
+            time comes to log in, or the connection drops. Also if, while logging in, the server
+            sends a challenge that isn't base64 or a reply that can't be read, or asks for more
+            than PLAIN's one message.
+        ImapLoginError: If the server refuses the login, or the login can't be sent: the
+            username or password holds a character that no login can carry, or one outside
+            ASCII and the server doesn't offer ``AUTH=PLAIN``.
     """
     if tls not in DEFAULT_PORTS:
         raise ValueError(f"tls must be 'implicit' or 'starttls', not {tls!r}")
@@ -400,6 +418,10 @@ def _start_tls(client: GuardedIMAPClient, ssl_context: ssl.SSLContext, where: st
 def _log_in(client: GuardedIMAPClient, login: PasswordLogin | SaslLogin, where: str) -> None:
     """Log in with a password or a SASL mechanism.
 
+    A password goes with ``LOGIN`` when the username and the password are both ASCII. Otherwise
+    it goes as a :class:`SaslLogin` with ``AUTHENTICATE PLAIN`` (:class:`_Plain`), so the guard
+    passes its message only after the server's challenge, and only as base64.
+
     The errors are raised outside the ``except`` blocks, so none of them chains an exception
     whose traceback saw the password.
 
@@ -409,38 +431,133 @@ def _log_in(client: GuardedIMAPClient, login: PasswordLogin | SaslLogin, where: 
         where: ``host:port``, for messages.
 
     Raises:
-        ImapLoginError: If the server refuses, or the login can't be sent.
-        ImapConnectionError: If the connection fails while logging in.
+        ImapLoginError: If the server refuses, doesn't offer the mechanism, or the login can't
+            be sent.
+        ImapConnectionError: If the connection fails while logging in, or the server sends a
+            challenge that isn't base64 or a reply that can't be read, or asks for more than
+            PLAIN's one message.
     """
-    if isinstance(login, SaslLogin) and not client.has_capability(
-        f"AUTH={login.mechanism.upper()}"
-    ):
-        raise ImapLoginError(f"{where} doesn't offer the {login.mechanism.upper()} login")
-    if isinstance(login, PasswordLogin) and not all(
-        part.isascii() and not _CONTROL.search(part.encode("ascii"))
-        for part in (login.username, login.password)
-    ):
-        # IMAP allows other control characters in a quoted string, but the guard passes only
-        # printable ASCII and tab, and would end the session halfway through the login.
-        raise ImapLoginError(_UNSENDABLE)
-    refused = unsendable = failed = None
+    plain: _Plain | None = None
+    if isinstance(login, PasswordLogin):
+        if not (login.username.isascii() and login.password.isascii()):
+            if _NOT_PLAIN.search(login.username) or _NOT_PLAIN.search(login.password):
+                raise ImapLoginError(_UNSENDABLE_PLAIN)
+            plain = _Plain(login)
+            login = SaslLogin("PLAIN", plain)
+        elif any(
+            _CONTROL.search(part.encode("ascii")) for part in (login.username, login.password)
+        ):
+            # IMAP allows other control characters in a quoted string, but the guard passes only
+            # printable ASCII and tab, and would end the session halfway through the login.
+            raise ImapLoginError(_UNSENDABLE)
+    if isinstance(login, SaslLogin):
+        mechanism = login.mechanism.upper()
+        if not _offers(client, f"AUTH={mechanism}", where):
+            if plain is not None:
+                raise ImapLoginError(
+                    f"{where} doesn't offer AUTH=PLAIN, so mail-archive can't log in: the "
+                    "username or password holds a character outside ASCII, which LOGIN can't send"
+                )
+            raise ImapLoginError(f"{where} doesn't offer the {mechanism} login")
+    refused = garbled = unreadable = failed = None
     try:
         if isinstance(login, PasswordLogin):
             client.login(login.username, login.password)
         else:
             client.sasl_login(login.mechanism, login.respond)
     except LoginError as error:
-        refused = str(error)
+        if isinstance(error.__context__, imaplib.IMAP4.abort):
+            # IMAPClient reports every imaplib error as a refused login, a dropped connection
+            # included. Only the reason is kept: the abort's traceback holds imaplib's frames,
+            # and with them the login.
+            failed = _reason(error.__context__)
+        else:
+            refused = str(error)
+    except binascii.Error:
+        # imaplib decodes each challenge before the mechanism sees it.
+        garbled = True
     except ValueError:
-        unsendable = True
+        # For a password, which was checked before anything was sent, this can only be imaplib
+        # failing to read a reply, such as a literal whose size has too many digits for int().
+        unreadable = True
     except (OSError, imaplib.IMAP4.error) as error:
         failed = _reason(error)
+    if plain is not None and plain.canceled:
+        # The server broke PLAIN's one-message rule, so the login failed, whatever the server
+        # said after the cancel.
+        raise ImapConnectionError(
+            f"{where} asked for more than PLAIN's one message, so mail-archive canceled the login"
+        )
     if refused is not None:
         raise ImapLoginError(f"{where} refused the login: {refused}")
-    if unsendable:
-        raise ImapLoginError(_UNSENDABLE)
+    if garbled:
+        raise ImapConnectionError(f"{where} sent a login challenge that isn't base64")
+    if unreadable:
+        raise ImapConnectionError(f"couldn't read a reply from {where} while logging in")
     if failed is not None:
         raise ImapConnectionError(f"the connection to {where} failed while logging in: {failed}")
+
+
+class _Plain:
+    """Answers ``AUTHENTICATE PLAIN``'s challenge with its one message (RFC 4616).
+
+    The message is an empty authorization identity, a NUL, the username, a NUL and the password,
+    all in UTF-8. It is made only when the server asks for it, and goes straight to imaplib,
+    which sends it in base64. PLAIN has one step, so a second challenge is answered with None,
+    which imaplib sends as ``*`` to cancel the login.
+
+    Attributes:
+        canceled: Whether a second challenge came, so the login was canceled.
+    """
+
+    def __init__(self, login: PasswordLogin) -> None:
+        """Answer for a username and password.
+
+        Args:
+            login: The username and password, neither holding a NUL or a lone surrogate.
+        """
+        self._login = login
+        self._answered = False
+        self.canceled = False
+
+    def __call__(self, challenge: bytes) -> bytes | None:
+        """Answer a challenge from the server.
+
+        Args:
+            challenge: The challenge, decoded from base64, which PLAIN doesn't read.
+
+        Returns:
+            The message the first time, and None after that, which cancels the login.
+        """
+        if self._answered:
+            self.canceled = True
+            return None
+        self._answered = True
+        return b"\0" + self._login.username.encode() + b"\0" + self._login.password.encode()
+
+
+def _offers(client: GuardedIMAPClient, capability: str, where: str) -> bool:
+    """Say whether the server offers a capability, such as ``AUTH=PLAIN``, before logging in.
+
+    After STARTTLS, IMAPClient asks the server each time, so this can fail like any command.
+
+    Args:
+        client: The client, connected over TLS and not logged in.
+        capability: The capability.
+        where: ``host:port``, for messages.
+
+    Returns:
+        Whether the server announced it.
+
+    Raises:
+        ImapConnectionError: If the connection fails while asking.
+    """
+    try:
+        return client.has_capability(capability)
+    except (OSError, imaplib.IMAP4.error) as error:
+        raise ImapConnectionError(
+            f"the connection to {where} failed while logging in: {_reason(error)}"
+        ) from error
 
 
 def _reason(error: BaseException) -> str:
