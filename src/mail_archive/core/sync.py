@@ -64,7 +64,7 @@ import sqlite3
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -116,7 +116,9 @@ def account_lock(lock_dir: Path, account: str) -> Iterator[None]:
 
     The lock is a file, ``<lock_dir>/<account>.lock``, locked with ``flock`` through filelock,
     so it holds across processes and threads, and the system releases it if the process dies.
-    The file itself stays, empty, for the next sync.
+    The file itself stays, empty, for the next sync. Where the filesystem has no ``flock``,
+    taking the lock fails: filelock's fallback, a soft lock, would outlive a crash and stop
+    every later sync.
 
     Args:
         lock_dir: The directory for lock files: the app data dir's :data:`LOCK_DIR`. It is
@@ -129,11 +131,12 @@ def account_lock(lock_dir: Path, account: str) -> Iterator[None]:
     Raises:
         SyncAlreadyRunning: If another sync holds the lock.
         ValueError: If ``account`` isn't an account id.
+        OSError: If the lock can't be taken, as where the filesystem has no ``flock``.
     """
     if not _ACCOUNT_ID.fullmatch(account):
         raise ValueError(f"not an account id: {account!r}")
     lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    lock = filelock.FileLock(lock_dir / f"{account}.lock", mode=0o600)
+    lock = filelock.FileLock(lock_dir / f"{account}.lock", mode=0o600, fallback_to_soft=False)
     try:
         lock.acquire(blocking=False)
     except filelock.Timeout:
@@ -262,7 +265,8 @@ class FolderFinished:
 
     Attributes:
         account: The account id.
-        result: What this round found in the folder.
+        result: What this round found in the folder: a copy of its own, which later rounds
+            don't change.
     """
 
     account: str
@@ -763,7 +767,7 @@ class _AccountSync:
             self._mark_stale(folder_id)
             failure = FolderResult(name, unchanged=False, error=str(error))
             account.record(failure)
-            self._emit(FolderFinished(self.account, failure))
+            self._emit(FolderFinished(self.account, replace(failure)))
             raise
         account.record(result)
         if result.error is not None:
@@ -777,7 +781,9 @@ class _AccountSync:
                 result.removed,
                 ", after a UIDVALIDITY change" if result.reset else "",
             )
-        self._emit(FolderFinished(self.account, result))
+        # A copy: the account's result for the folder absorbs later rounds, and a listener in
+        # another thread must not see this event change.
+        self._emit(FolderFinished(self.account, replace(result)))
         return moved
 
     def _sync(self, folder_id: int, name: str) -> tuple[FolderResult, bool]:

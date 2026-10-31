@@ -6,6 +6,8 @@ short must leave the account's sweep unmarked.
 """
 
 import dataclasses
+import errno
+import fcntl
 import json
 import sqlite3
 import subprocess
@@ -1407,6 +1409,36 @@ def test_progress_is_reported_through_a_callback(cache: sqlite3.Connection, cloc
     assert finished.result.new == 5
 
 
+def test_each_finished_event_keeps_what_its_round_found(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A later round adds to the account's result for a folder, never to an event already sent.
+
+    The TUI reads events in another thread, where a result that changed after it was sent would
+    show a count that moves.
+    """
+    server = plain_server()
+    server.add_message("INBOX", note(1), internal_date=WHEN)
+    server.before(
+        "fetch_headers",
+        lambda: server.add_message("INBOX", note(2), internal_date=WHEN),
+        folder="INBOX",
+    )
+    events: list[SyncEvent] = []
+
+    result = run(server, cache, clock, progress=events.append)
+
+    assert result.swept
+    finished = [
+        event.result
+        for event in events
+        if isinstance(event, FolderFinished) and event.result.folder == "INBOX"
+    ]
+    assert [round_result.new for round_result in finished] == [1, 1, 0]
+    (inbox,) = [folder for folder in result.folders if folder.folder == "INBOX"]
+    assert inbox.new == 2
+
+
 def test_a_progress_callback_can_cancel_the_sync(cache: sqlite3.Connection, clock: Clock) -> None:
     """An exception from the callback stops the sync, as Ctrl-C does, leaving no partial batch."""
     server = FakeImapServer()
@@ -1484,6 +1516,25 @@ def test_the_lock_holds_across_processes(tmp_path: Path) -> None:
                 stream.close()
     with account_lock(tmp_path, "work"):
         pass
+
+
+def test_the_lock_never_falls_back_to_a_soft_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without flock, a lock file would outlive a crash and stop every later sync, so it fails.
+
+    filelock would otherwise fall back to a soft lock, which only its holder ever removes.
+    """
+
+    def no_flock(fd: int, operation: int) -> None:
+        raise OSError(errno.ENOSYS, "flock isn't supported here")
+
+    monkeypatch.setattr(fcntl, "flock", no_flock)
+
+    with pytest.raises(OSError) as raised:
+        with account_lock(tmp_path, "work"):
+            pytest.fail("the lock was taken")
+    assert raised.value.errno == errno.ENOSYS
 
 
 @pytest.mark.parametrize("bad", ["", "../work", "Work", ".hidden", "a/b"])
