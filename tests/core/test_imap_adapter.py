@@ -9,6 +9,7 @@ import base64
 import logging
 import socket
 import ssl
+import sys
 from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
 
@@ -36,6 +37,7 @@ from mail_archive.core.imap_adapter import (
     _internal_date,
     _labels,
     _log_in,
+    _Plain,
     _uid_set,
     _Unreadable,
     connect,
@@ -43,7 +45,13 @@ from mail_archive.core.imap_adapter import (
 )
 from mail_archive.core.imap_guard import ReadOnlyViolation
 from mail_archive.core.models import Address, FlagRow, FolderInfo, FolderStatus, SelectInfo
-from tests.scripted_imap import AFTER_LOGIN, PASSWORD, ScriptedServer
+from tests.scripted_imap import (
+    AFTER_LOGIN,
+    CAPABILITIES,
+    NON_ASCII_PASSWORD,
+    PASSWORD,
+    ScriptedServer,
+)
 
 HOST = "imap.example.test"
 
@@ -108,6 +116,30 @@ def literal(data: bytes) -> bytes:
         ``{n}`` and CRLF, then the bytes.
     """
     return b"{%d}\r\n" % len(data) + data
+
+
+def leaked(text: str, username: str, password: str) -> list[str]:
+    """Find a login's password in some text, in any form it could take there.
+
+    The forms are the password as it is and as ``ascii()`` escapes it, the repr of its UTF-8
+    bytes, and the base64 of the PLAIN message that holds it, as it goes on the wire.
+
+    Args:
+        text: The text, such as a log or an error message.
+        username: The login's username.
+        password: Its password.
+
+    Returns:
+        The forms found in the text: none, if the password didn't leak.
+    """
+    message = b"\0" + username.encode() + b"\0" + password.encode()
+    forms = [
+        password,
+        ascii(password)[1:-1],
+        repr(password.encode())[2:-1],
+        base64.b64encode(message).decode(),
+    ]
+    return [form for form in forms if form in text]
 
 
 # Every IMAPClient method that writes, and every fetch that sets \Seen.
@@ -296,11 +328,19 @@ def test_plain_text_after_starttls_is_refused(monkeypatch: pytest.MonkeyPatch) -
     assert server.closed
 
 
-def test_a_refused_login_says_why_without_the_password(server: ScriptedServer) -> None:
+@pytest.mark.parametrize(
+    ("password", "command"),
+    [("wrong horse", "LOGIN"), ("wröng hörse", "AUTHENTICATE")],
+    ids=["LOGIN", "PLAIN"],
+)
+def test_a_refused_login_says_why_without_the_password(
+    server: ScriptedServer, password: str, command: str
+) -> None:
     """The error quotes the server, never the password, and chains no exception."""
     with pytest.raises(ImapLoginError, match="AUTHENTICATIONFAILED") as caught:
-        _log_in(plain_client(login=False), PasswordLogin("ines", "wrong horse"), "x:143")
-    assert "wrong horse" not in str(caught.value)
+        _log_in(plain_client(login=False), PasswordLogin("ines", password), "x:143")
+    assert server.commands == [command]
+    assert password not in str(caught.value)
     assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
 
@@ -310,19 +350,18 @@ def test_a_refused_login_says_why_without_the_password(server: ScriptedServer) -
     [
         ("ines", "two\r\nlines"),
         ("ines", "nul\0byte"),
-        ("ines", "pässword"),
         ("ines", "pass\x01word"),
         ("ines", "pass\x1bword"),
         ("ines", "pass\x7fword"),
         ("in\x1bes", PASSWORD),
     ],
-    ids=["CRLF", "NUL", "non-ASCII", "SOH", "ESC", "DEL", "ESC in the username"],
+    ids=["CRLF", "NUL", "SOH", "ESC", "DEL", "ESC in the username"],
 )
 def test_a_password_login_cant_send_is_refused_unsent(
     server: ScriptedServer, username: str, password: str
 ) -> None:
-    """LOGIN can't carry a line break, a NUL or non-ASCII, and the guard passes no other
-    control character than tab: nothing of such a login is sent."""
+    """LOGIN can't carry a line break or a NUL, and the guard passes no other control
+    character than tab: nothing of such a login is sent."""
     client = plain_client(login=False)
     sent = bytes(server.received)
     with pytest.raises(ImapLoginError, match="can't send") as caught:
@@ -337,10 +376,11 @@ def test_a_login_is_sent_whole_or_refused_unsent(
 ) -> None:
     """Whatever character a username or password holds, the guard never has to stop the login.
 
-    Printable ASCII and tab go to the server; any other character is refused with
+    Printable ASCII and tab go with LOGIN, and every other character outside ASCII with
+    AUTHENTICATE PLAIN, except a lone surrogate. Any other character is refused with
     ImapLoginError before a byte of the login is sent.
     """
-    for code in (*range(0x100), 0x2028, 0x202E, 0xD800, 0xFEFF, 0x65E5):
+    for code in (*range(0x100), 0x2028, 0x202E, 0xD800, 0xDFFF, 0xFEFF, 0x65E5, 0x1D11E):
         server = ScriptedServer()
         monkeypatch.setattr(socket, "create_connection", server.accept)
         client = plain_client(login=False)
@@ -356,9 +396,15 @@ def test_a_login_is_sent_whole_or_refused_unsent(
             message = str(error)
         except ReadOnlyViolation:
             pytest.fail(f"the guard had to stop a login holding U+{code:04X}")
-        sendable = code == 0x09 or 0x20 <= code <= 0x7E
-        assert ("can't send" in message) is not sendable, f"U+{code:04X}"
-        assert (len(server.received) > sent) is sendable, f"U+{code:04X}"
+        if code == 0x09 or 0x20 <= code <= 0x7E:
+            command = "LOGIN"
+        elif code < 0x80 or 0xD800 <= code <= 0xDFFF:
+            command = None
+        else:
+            command = "AUTHENTICATE"
+        assert ("can't send" in message) is (command is None), f"U+{code:04X}"
+        assert server.commands == ([command] if command else []), f"U+{code:04X}"
+        assert (len(server.received) > sent) is (command is not None), f"U+{code:04X}"
 
 
 def test_a_sasl_login_sends_the_mechanisms_response(server: ScriptedServer) -> None:
@@ -379,6 +425,173 @@ def test_a_mechanism_the_server_lacks_isnt_tried(server: ScriptedServer) -> None
     with pytest.raises(ImapLoginError, match="XOAUTH2"):
         _log_in(plain_client(login=False), SaslLogin("xoauth2", lambda challenge: b""), "x:143")
     assert "AUTHENTICATE" not in server.commands
+
+
+@pytest.mark.parametrize(
+    ("username", "password"),
+    [("ines", NON_ASCII_PASSWORD), ("inés", PASSWORD), ("inés", NON_ASCII_PASSWORD)],
+    ids=["password", "username", "both"],
+)
+def test_a_login_outside_ascii_goes_by_authenticate_plain(
+    server: ScriptedServer, caplog: pytest.LogCaptureFixture, username: str, password: str
+) -> None:
+    """A username or password outside ASCII logs in with AUTHENTICATE PLAIN (RFC 4616).
+
+    Its one response, sent after the server's challenge, is base64 for an empty authorization
+    identity, the username and the password, separated by NULs, in UTF-8. The server checks the
+    password, nothing of the login is logged, and the session works afterwards.
+    """
+    caplog.set_level(logging.DEBUG)
+    client = plain_client(login=False)
+    _log_in(client, PasswordLogin(username, password), "x:143")
+    message = b"\0" + username.encode() + b"\0" + password.encode()
+    assert server.commands == ["AUTHENTICATE"]
+    assert b" AUTHENTICATE PLAIN\r\n" in server.received
+    assert server.sasl_responses == [base64.b64encode(message)]
+    with ReadOnlyImapSession(client) as session:
+        assert session.status("INBOX").messages == 2
+    assert leaked(caplog.text, username, password) == []
+
+
+def test_a_login_outside_ascii_needs_auth_plain(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A server without AUTH=PLAIN gets nothing of such a login, and the error says why."""
+    server = ScriptedServer(capabilities=CAPABILITIES.replace(" AUTH=PLAIN", ""))
+    assert "AUTH=PLAIN" not in server.capabilities
+    monkeypatch.setattr(socket, "create_connection", server.accept)
+    client = plain_client(login=False)
+    sent = bytes(server.received)
+    with pytest.raises(ImapLoginError, match="doesn't offer AUTH=PLAIN") as caught:
+        _log_in(client, PasswordLogin("ines", NON_ASCII_PASSWORD), "x:143")
+    assert "outside ASCII, which LOGIN can't send" in str(caught.value)
+    assert NON_ASCII_PASSWORD not in str(caught.value)
+    assert caught.value.__context__ is None
+    assert bytes(server.received) == sent
+
+
+@pytest.mark.parametrize(
+    ("username", "password"),
+    [
+        ("ines", "pässword\0"),
+        ("in\0és", PASSWORD),
+        ("ines", "pässword\ud800"),
+        ("in\udfffes", NON_ASCII_PASSWORD),
+    ],
+    ids=["NUL", "NUL in the username", "lone surrogate", "lone surrogate in the username"],
+)
+def test_a_plain_login_cant_send_is_refused_unsent(
+    server: ScriptedServer, username: str, password: str
+) -> None:
+    """A NUL would end a part of the PLAIN message early, and UTF-8 can't encode a lone
+    surrogate: nothing of such a login is sent, not even AUTHENTICATE."""
+    client = plain_client(login=False)
+    sent = bytes(server.received)
+    with pytest.raises(ImapLoginError, match="NUL or invalid Unicode") as caught:
+        _log_in(client, PasswordLogin(username, password), "x:143")
+    assert bytes(server.received) == sent
+    assert caught.value.__context__ is None
+
+
+def test_plain_answers_one_challenge_and_cancels_any_other() -> None:
+    """PLAIN has one message, so a second challenge gets None, which imaplib sends as ``*``,
+    and the responder notes that it canceled."""
+    respond = _Plain(PasswordLogin("inés", NON_ASCII_PASSWORD))
+    assert respond(b"") == "\0inés\0".encode() + NON_ASCII_PASSWORD.encode()
+    assert not respond.canceled
+    assert respond(b"") is None
+    assert respond(b"more") is None
+    assert respond.canceled
+
+
+def test_a_challenge_that_isnt_base64_ends_the_login(server: ScriptedServer) -> None:
+    """imaplib can't decode it, so no response is sent, and the error blames the server."""
+    server.replies["AUTHENTICATE"] = lambda tag, command: b"+ Ready\r\n"
+    with pytest.raises(ImapConnectionError, match="isn't base64") as caught:
+        _log_in(plain_client(login=False), PasswordLogin("ines", NON_ASCII_PASSWORD), "x:143")
+    assert server.received.endswith(b" AUTHENTICATE PLAIN\r\n")
+    assert server.sasl_responses == []
+    assert caught.value.__context__ is None
+
+
+def test_a_connection_lost_asking_for_auth_plain_is_a_connection_error(
+    server: ScriptedServer,
+) -> None:
+    """After STARTTLS, IMAPClient asks the server for its capabilities again before login, and
+    a connection lost then is an ImapConnectionError, like any other."""
+    client = plain_client(login=False)
+    client._starttls_done = True  # As after STARTTLS, so the capabilities are asked for again.
+    server.replies["CAPABILITY"] = lambda tag, command: b""
+    with pytest.raises(ImapConnectionError, match="failed while logging in"):
+        _log_in(client, PasswordLogin("ines", NON_ASCII_PASSWORD), "x:143")
+    assert server.commands == ["CAPABILITY"]
+
+
+@pytest.mark.parametrize(
+    ("password", "command"),
+    [(PASSWORD, "LOGIN"), (NON_ASCII_PASSWORD, "AUTHENTICATE")],
+    ids=["LOGIN", "PLAIN"],
+)
+def test_a_connection_lost_during_the_login_is_a_connection_error(
+    server: ScriptedServer, password: str, command: str
+) -> None:
+    """IMAPClient reports a dropped connection as a refused login, but it is an
+    ImapConnectionError that gives imaplib's reason and chains nothing. With PLAIN, the server
+    hangs up right after the response."""
+    server.replies["LOGIN"] = lambda tag, sent: b""
+    server.sasl_replies = [lambda tag, line: b""]
+    with pytest.raises(ImapConnectionError, match="failed while logging in: .*EOF") as caught:
+        _log_in(plain_client(login=False), PasswordLogin("ines", password), "x:143")
+    assert server.commands == [command]
+    assert len(server.sasl_responses) == (1 if command == "AUTHENTICATE" else 0)
+    assert leaked(str(caught.value), "ines", password) == []
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    ("password", "command"),
+    [(PASSWORD, "LOGIN"), (NON_ASCII_PASSWORD, "AUTHENTICATE")],
+    ids=["LOGIN", "PLAIN"],
+)
+def test_a_reply_the_login_cant_read_is_a_connection_error(
+    server: ScriptedServer, password: str, command: str
+) -> None:
+    """A literal whose size has more digits than Python reads makes imaplib raise ValueError.
+    The credentials were checked before anything was sent, so the error blames the reply, not
+    the password, and doesn't name LOGIN."""
+    # One digit more than int() takes: 4,301 by default.
+    too_long = b"9" * (sys.get_int_max_str_digits() + 1)
+    server.replies[command] = lambda tag, sent: b"* OK {%s}\r\n" % too_long
+    with pytest.raises(ImapConnectionError, match="couldn't read a reply from x:143") as caught:
+        _log_in(plain_client(login=False), PasswordLogin("ines", password), "x:143")
+    assert server.commands == [command]
+    assert server.sasl_responses == []
+    assert "LOGIN" not in str(caught.value)
+    assert "password" not in str(caught.value)
+    assert leaked(str(caught.value), "ines", password) == []
+    assert caught.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    "answer", [b"BAD AUTHENTICATE canceled", b"OK Logged in"], ids=["BAD", "OK"]
+)
+def test_a_second_plain_challenge_cancels_the_login(server: ScriptedServer, answer: bytes) -> None:
+    """PLAIN has one message, so the client answers a second challenge with ``*``. Whatever the
+    server answers to that, the login fails, and the error says the server asked for more: not
+    that it refused, and not in a bytes repr."""
+    server.sasl_replies = [
+        lambda tag, line: b"+ \r\n",
+        lambda tag, line: b"%s %s\r\n" % (tag.encode(), answer),
+    ]
+    with pytest.raises(
+        ImapConnectionError, match="x:143 asked for more than PLAIN's one message"
+    ) as caught:
+        _log_in(plain_client(login=False), PasswordLogin("ines", NON_ASCII_PASSWORD), "x:143")
+    message = b"\0ines\0" + NON_ASCII_PASSWORD.encode()
+    assert server.sasl_responses == [base64.b64encode(message), b"*"]
+    assert "refused" not in str(caught.value)
+    assert "b'" not in str(caught.value)
+    assert leaked(str(caught.value), "ines", NON_ASCII_PASSWORD) == []
+    assert caught.value.__context__ is None
 
 
 def test_logins_keep_secrets_out_of_their_repr() -> None:

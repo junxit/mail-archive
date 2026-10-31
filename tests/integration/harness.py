@@ -5,9 +5,9 @@
 ``tests/integration/.tls/``. The tests trust that CA explicitly; nothing turns off certificate
 checks.
 
-Each test logs in as a fresh user, with the one test password, so it starts with an empty
-mailbox: INBOX, plus Drafts, Junk, Sent and Trash with their SPECIAL-USE flags. Mail goes in
-through a test-only IMAPClient with no guard, acting as another client would.
+Each test logs in as a fresh user, with a test password, so it starts with an empty mailbox:
+INBOX, plus Drafts, Junk, Sent and Trash with their SPECIAL-USE flags. Mail goes in through a
+test-only IMAPClient with no guard, acting as another client would.
 
 When Dovecot isn't running, the tests are skipped with a message saying how to start it. In CI,
 which sets ``MAIL_ARCHIVE_DOVECOT_REQUIRED``, they fail instead, so a broken container can't pass
@@ -47,6 +47,10 @@ IMAP_PORT = 10143
 
 #: The test password, from tests/integration/dovecot/auth.conf. It opens only the container.
 PASSWORD = "mail-archive-test"  # noqa: S105
+
+#: The other test password there, outside ASCII, which only AUTHENTICATE PLAIN can send. It
+#: holds characters that take two, three and four bytes in UTF-8.
+NON_ASCII_PASSWORD = "mail-archive-tëst-日本-𝄞"  # noqa: S105
 
 #: The CA that dovecot.sh makes, which signs Dovecot's certificate.
 CA_FILE = Path(__file__).parent / ".tls" / "ca.crt"
@@ -123,12 +127,15 @@ def new_user() -> str:
     return f"test-{uuid.uuid4().hex[:12]}"
 
 
-def open_session(user: str, *, starttls: bool = False) -> ReadOnlyImapSession:
+def open_session(
+    user: str, *, starttls: bool = False, password: str = PASSWORD
+) -> ReadOnlyImapSession:
     """Open a read-only session, the way the app does.
 
     Args:
         user: Who to log in as.
         starttls: Use the plain port and STARTTLS, rather than IMAPS.
+        password: The password to log in with.
 
     Returns:
         The session.
@@ -137,7 +144,7 @@ def open_session(user: str, *, starttls: bool = False) -> ReadOnlyImapSession:
         HOST,
         IMAP_PORT if starttls else IMAPS_PORT,
         tls="starttls" if starttls else "implicit",
-        login=PasswordLogin(user, PASSWORD),
+        login=PasswordLogin(user, password),
         ssl_context=context(),
         timeout=_TIMEOUT,
     )

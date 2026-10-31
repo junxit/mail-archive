@@ -217,6 +217,10 @@ Passwords never go in the config file. Each account's password comes from one of
   print only the password, on one line, within 30 seconds. Its output is never shown or logged,
   even when it fails.
 
+A username and password in ASCII log in with IMAP's `LOGIN`. If either holds a character outside
+ASCII, such as `é` or `日`, both go with `AUTHENTICATE PLAIN` instead, in UTF-8, which the server
+must offer (`AUTH=PLAIN`). If it doesn't, the login fails and says why.
+
 ### Logs
 
 Logs go to the `logs/` folder of the app data directory:
@@ -301,7 +305,8 @@ tests/integration/dovecot.sh stop
 Dovecot listens only on `127.0.0.1`: IMAPS on port 10993, and STARTTLS on 10143. Its
 certificate is signed by a CA the script makes in `tests/integration/.tls/`, which the tests
 trust explicitly, so certificate checks stay on. Each test logs in as a fresh user with a test
-password, so it starts with an empty mailbox. Without Dovecot running, `uv run pytest -m
+password, so it starts with an empty mailbox. Dovecot takes two test passwords: one in ASCII, and
+one outside it, for `AUTHENTICATE PLAIN`. Without Dovecot running, `uv run pytest -m
 integration` skips each test and says how to start it.
 
 The Dovecot image is pinned by tag and digest on the `FROM` line of
