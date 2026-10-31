@@ -260,10 +260,16 @@ Passwords never go in the config file. Each account's password comes from one of
   `$VARIABLES` are passed to it as plain text; write `sh -c '...'` if you want a shell. It must
   print only the password, on one line, within 30 seconds. Its output is never shown or logged,
   even when it fails.
+  - One line ending at the end, LF or CRLF, is removed, and nothing else is. A space or other
+    white space at either end, such as U+00A0 (Option-Space on a Mac), is part of the password.
+  - Output that is empty, or only white space once that line ending is removed, is an error
+    that says the command printed nothing.
 
 A username and password in ASCII log in with IMAP's `LOGIN`. If either holds a character outside
 ASCII, such as `é` or `日`, both go with `AUTHENTICATE PLAIN` instead, in UTF-8, which the server
-must offer (`AUTH=PLAIN`). If it doesn't, the login fails and says why.
+must offer (`AUTH=PLAIN`). They go that way too when the server disables `LOGIN`, announcing
+`LOGINDISABLED` once TLS is up. If the login needs `AUTH=PLAIN` and the server doesn't offer it,
+the login fails and says why.
 
 ### Logs
 
