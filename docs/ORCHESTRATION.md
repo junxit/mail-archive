@@ -104,7 +104,7 @@ state from these:
      (`gh issue edit <n> --remove-label "in progress"`). If it didn't close, close it with a
      link to the pull request;
    - watch CI on `main`. If it fails, start nothing new until it's fixed;
-   - bring every other pull request still waiting for the owner up to date (see
+   - rebase every other pull request still waiting for the owner (see
      [Keeping branches current](#keeping-branches-current)), and tell the owner when each is
      current again.
 9. **On requested changes,** collect the owner's words: what they said in the session, or their
