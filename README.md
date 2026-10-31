@@ -10,8 +10,9 @@ and reimplemented from scratch for the terminal in Python and [Textual](https://
 
 > **Proprietary.** All rights reserved. See [LICENSE](LICENSE).
 
-**Status:** Phase 0 (project setup) is done. `mail-archive` opens an empty three-pane shell.
-Phases 1–5 are planned as [GitHub milestones](https://github.com/junxit/mail-archive/milestones).
+**Status:** Phase 1 has begun. You can add, list and remove accounts with `mail-archive account`,
+and `mail-archive` opens an empty three-pane shell. Phases 1–5 are planned as
+[GitHub milestones](https://github.com/junxit/mail-archive/milestones).
 
 ---
 
@@ -21,6 +22,7 @@ Phases 1–5 are planned as [GitHub milestones](https://github.com/junxit/mail-a
 - [Prerequisites](#prerequisites)
 - [Installation](#installation)
 - [How to Run](#how-to-run)
+- [Configuration](#configuration)
 - [How to Test](#how-to-test)
 - [Project layout](#project-layout)
 - [How to Delete / Uninstall](#how-to-delete--uninstall)
@@ -50,6 +52,7 @@ Phases 1–5 are planned as [GitHub milestones](https://github.com/junxit/mail-a
 | [`uv`](https://docs.astral.sh/uv/) | 0.13.6 (what CI uses; any recent release works) |
 | pip | Not needed; `uv` manages the environment |
 | Terminal | Unicode and 256 colors or better |
+| Keychain | The macOS Keychain, or on Linux a Secret Service keyring such as GNOME Keyring or KWallet. Not needed for accounts that use a `password_cmd` |
 
 External services: none yet. From Phase 1 you need an IMAP account with an app password, or
 you can try everything with the built-in demo mailbox.
@@ -93,6 +96,143 @@ uv run mail-archive --version
 uv run python -m mail_archive
 ```
 
+Accounts:
+
+```bash
+# Add an account. In a terminal it asks for each field, offering defaults
+uv run mail-archive account add
+
+# Or give the fields as options, as a script would. The password is still asked for, hidden,
+# and saved in the keychain
+uv run mail-archive account add --preset gmail --id personal --email me@gmail.com
+
+# Or have a command supply the password, instead of the keychain
+uv run mail-archive account add --preset fastmail --id work --email me@fastmail.com \
+    --password-cmd "security find-generic-password -s fastmail-imap -w"
+
+# List the accounts. Passwords never show
+uv run mail-archive account list
+
+# Remove an account from the config, and its password from the keychain.
+# Mail already archived from it stays in the vault
+uv run mail-archive account remove personal
+
+# Any command, or the TUI, with detailed logs (see Logs, below)
+uv run mail-archive --verbose account list
+```
+
+`mail-archive account add --help` lists every option; each one sets the config key of the same
+name. Commands exit with 0 on success, 1 on an error, 2 on a usage error and 130 when
+interrupted.
+
+---
+
+## Configuration
+
+### The config file
+
+Accounts and settings live in one TOML file, on macOS and Linux alike:
+
+```text
+$XDG_CONFIG_HOME/mail-archive/config.toml     when XDG_CONFIG_HOME is set
+~/.config/mail-archive/config.toml            otherwise
+```
+
+`account add` creates it with mode 0600, and every command warns if other users can read or
+change it. You can also edit it by hand. `account add` and `account remove` keep your comments
+and layout, and a mistake is reported with the file, the key and the problem:
+
+```text
+mail-archive: error: /Users/me/.config/mail-archive/config.toml: accounts[1].port: must be from 1 to 65535, not 0
+```
+
+An example:
+
+```toml
+# Where archived mail goes.
+vault = "~/MailArchive"
+
+[[accounts]]
+id = "personal"          # permanent: it names this account's folders in the vault
+name = "Personal"
+email = "me@gmail.com"
+color = "#e5739a"
+host = "imap.gmail.com"
+port = 993
+tls = "implicit"
+username = "me@gmail.com"
+
+[[accounts]]             # only id, email and host are required
+id = "work"
+email = "me@work.example"
+host = "mail.work.example"
+tls = "starttls"
+password_cmd = "security find-generic-password -s work-imap -w"
+
+[keys]
+archive = "e"            # saved now; the TUI starts using [keys] in Phase 1 (#7)
+```
+
+| Key | Meaning | Default |
+|---|---|---|
+| `vault` | The vault directory: an absolute path, or one that starts with `~` | `~/MailArchive` |
+| `accounts[].id` | Up to 64 lowercase letters, digits and hyphens, starting with a letter or digit, and unique. It names the account's folders in the vault, so it must never change once mail is archived. `imported` is reserved | required |
+| `accounts[].name` | The name the app shows | the id |
+| `accounts[].email` | The account's address | required |
+| `accounts[].color` | The account's color, as `#rrggbb` | one of six, chosen by the id |
+| `accounts[].host` | The IMAP server | required |
+| `accounts[].port` | The IMAP port | 993, or 143 with STARTTLS |
+| `accounts[].tls` | `implicit` (TLS from the start) or `starttls`. Unencrypted IMAP isn't offered | `implicit` |
+| `accounts[].username` | The IMAP login | the email address |
+| `accounts[].password_cmd` | A command that prints the password (see Passwords) | none: the keychain |
+| `keys.<action>` | A key for a TUI action, such as `archive = "e"` | the built-in keys |
+
+An unknown key is an error, so a misspelled setting is reported rather than ignored.
+
+### Provider presets
+
+`--preset` fills in the server. Every preset uses implicit TLS on port 993.
+
+| Preset | Server | Notes |
+|---|---|---|
+| `gmail` | `imap.gmail.com` | Needs an app password |
+| `icloud` | `imap.mail.me.com` | Needs an app-specific password. The login is the part of the address before the `@` |
+| `fastmail` | `imap.fastmail.com` | Needs an app password |
+| `yahoo` | `imap.mail.yahoo.com` | Needs an app password |
+| `forward-email` | `imap.forwardemail.net` | Needs the password generated for the alias |
+| `custom` | You give it | The default. You also choose the TLS mode and port |
+
+### Passwords
+
+Passwords never go in the config file. Each account's password comes from one of two places:
+
+- **The keychain**, unless the account has a `password_cmd`. `account add` asks for the password
+  with a hidden prompt and saves it in the macOS Keychain, or the Secret Service on Linux, under
+  the service `mail-archive` with the account id as the account name.
+- **A `password_cmd`**: a command that prints the password, such as
+  `security find-generic-password -s work-imap -w`. It runs without a shell, so pipes and
+  `$VARIABLES` are passed to it as plain text; write `sh -c '...'` if you want a shell. It must
+  print only the password, on one line, within 30 seconds. Its output is never shown or logged,
+  even when it fails.
+
+### Logs
+
+Logs go to the `logs/` folder of the app data directory:
+
+| Platform | App data directory |
+|---|---|
+| macOS | `~/Library/Application Support/mail-archive/` |
+| Linux | `~/.local/share/mail-archive/` |
+| Either, with `XDG_DATA_HOME` set | `$XDG_DATA_HOME/mail-archive/` |
+
+- A new log file starts each day, and old ones are deleted after 7 days.
+- Every email address is replaced by a salted hash such as `<addr:1a2b3c4d>`, so a log can be
+  shared without the addresses in it. The same address always gets the same hash on one
+  machine. The salt is the file `log-salt` in the app data directory, outside `logs/`.
+- `--verbose` logs in more detail (DEBUG), with addresses as they are.
+- Passwords and message contents are never logged, even with `--verbose`.
+- The app creates the app data directory and `logs/` so that only you can open them.
+
 ---
 
 ## How to Test
@@ -123,9 +263,13 @@ mail-archive/
 ├── src/mail_archive/
 │   ├── __init__.py      version
 │   ├── __main__.py      python -m mail_archive
-│   ├── cli.py           command-line entry point
+│   ├── cli.py           command-line entry point and the account commands
+│   ├── config.py        config.toml: where things live, accounts, presets, comment-keeping edits
+│   ├── credentials.py   passwords: the keychain, or a password_cmd
 │   ├── core/            the library under the TUI and CLI; never imports Textual
+│   │   ├── files.py     replacing a file in one step
 │   │   ├── imap.py      the IMAP session protocol, its errors and decoding helpers
+│   │   ├── logs.py      log files and address hashing
 │   │   └── models.py    what IMAP sessions return: folders, header rows, messages
 │   ├── demo/
 │   │   └── fake_server.py  an in-memory IMAP server, for tests and --demo
@@ -166,8 +310,28 @@ If you installed it as a tool:
 uv tool uninstall mail-archive
 ```
 
-The app writes nothing outside this folder yet. When Phase 1 adds the vault, config and app
-data, this section will list where they live and how to remove them.
+Outside this folder, the app keeps a config file, an app data directory, and a keychain item for
+each account whose password it saved. First run `mail-archive account remove <id>` for each
+account in `mail-archive account list`, which deletes its keychain password. Then:
+
+```bash
+# The config file: accounts and settings
+rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/mail-archive"
+
+# The app data directory: logs and the log salt
+rm -rf "$HOME/Library/Application Support/mail-archive"     # macOS
+rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/mail-archive"  # Linux, or anywhere XDG_DATA_HOME is set
+```
+
+To delete a keychain password that was left behind:
+
+```bash
+security delete-generic-password -s mail-archive -a <id>    # macOS
+secret-tool clear service mail-archive username <id>        # Linux
+```
+
+The vault (`~/MailArchive` by default) doesn't exist yet. When the app starts archiving mail,
+this section will say how to remove it.
 
 ---
 
@@ -180,5 +344,10 @@ data, this section will list where they live and how to remove them.
   it. Only its behavior and layout are mimicked, and its name is not used.
 - **No mail in the repository.** `.gitignore` excludes `*.eml`, `*.mbox`, `Maildir/` and
   SQLite files. Tests generate the mail they need.
+- **No secrets in files.** Passwords live in the OS keychain or come from a `password_cmd`.
+  The config file, the logs and error messages never hold them, and the tests use an in-memory
+  keychain and throwaway directories.
+- **The keychain needs a desktop session on Linux.** keyring stores passwords through the
+  Secret Service. On a server without one, use a `password_cmd`.
 - **The databases need no setup.** From Phase 1 the app keeps two SQLite files that it
   creates and migrates itself ([decisions D8](docs/decisions.md#d8-databases)).
