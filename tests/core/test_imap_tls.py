@@ -139,14 +139,18 @@ def test_what_arrives_before_tls_is_forgotten(
     assert fetched == []
 
 
-class _NoTls:
-    """A context that claims to verify, but leaves the socket as it was."""
+def wrapping_with(wrap: Callable[..., object]) -> ssl.SSLContext:
+    """Make a context set to make both checks, with its wrap_socket replaced, as by a mistake.
 
-    verify_mode = ssl.CERT_REQUIRED
-    check_hostname = True
+    Args:
+        wrap: What wraps the socket instead.
 
-    def wrap_socket(self, sock: object, server_hostname: str | None = None) -> object:
-        return sock
+    Returns:
+        The context.
+    """
+    context = verified_context()
+    context.wrap_socket = wrap  # type: ignore[method-assign]
+    return context
 
 
 @pytest.mark.parametrize("tls", ["implicit", "starttls"])
@@ -155,9 +159,32 @@ def test_no_login_unless_tls_is_up(monkeypatch: pytest.MonkeyPatch, tls: str) ->
     server = ScriptedServer()
     monkeypatch.setattr(socket, "create_connection", server.accept)
     with pytest.raises(ImapConnectionError, match="TLS"):
-        connect(HOST, tls=tls, login=LOGIN, ssl_context=_NoTls())  # type: ignore[arg-type]
+        connect(HOST, tls=tls, login=LOGIN, ssl_context=wrapping_with(lambda sock, **kwargs: sock))
     assert "LOGIN" not in server.commands
     assert PASSWORD.encode() not in server.received
+
+
+@pytest.mark.parametrize("tls", ["implicit", "starttls"])
+def test_no_login_unless_tls_verified_the_server(
+    certificates: Certificates, tls_server: Callable[..., TlsImapServer], tls: str
+) -> None:
+    """The context that wrapped the socket is the one checked: if it made neither check, the
+    login isn't sent, however the context passed in was set."""
+    unverified = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    unverified.check_hostname = False
+    unverified.verify_mode = ssl.CERT_NONE
+    server = tls_server(certificates.server, starttls=tls == "starttls")
+    with pytest.raises(ImapConnectionError, match="verified"):
+        connect(
+            HOST,
+            server.port,
+            tls=tls,  # type: ignore[arg-type]
+            login=LOGIN,
+            ssl_context=wrapping_with(unverified.wrap_socket),
+        )
+    assert server.tls_from is not None
+    assert "LOGIN" not in server.script.commands
+    assert PASSWORD.encode() not in server.script.received
 
 
 def test_a_client_whose_connection_has_no_guard_fails_closed(

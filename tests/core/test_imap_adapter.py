@@ -236,8 +236,19 @@ def test_the_client_never_runs_a_command_as_its_connection() -> None:
         GuardedIMAPClient("openssl s_client -connect imap.example.test:993", ssl=False, stream=True)
 
 
+class _WrapsUnverified(ssl.SSLContext):
+    """A context set to make both checks, whose wrap_socket uses one that makes neither."""
+
+    def wrap_socket(self, sock: socket.socket, **kwargs: object) -> ssl.SSLSocket:  # type: ignore[override]
+        unverified = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        unverified.check_hostname = False
+        unverified.verify_mode = ssl.CERT_NONE
+        return unverified.wrap_socket(sock, **kwargs)  # type: ignore[arg-type]
+
+
 def test_connect_refuses_a_context_that_skips_a_check(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A TLS context that doesn't check the certificate or the host name is refused at once."""
+    """A TLS context that doesn't check the certificate or the host name is refused at once, and
+    so is any context other than an ssl.SSLContext itself, whose settings could mislead."""
     attempts: list[object] = []
     monkeypatch.setattr(socket, "create_connection", lambda *args, **kwargs: attempts.append(args))
     no_host_check = ssl.create_default_context()
@@ -245,7 +256,10 @@ def test_connect_refuses_a_context_that_skips_a_check(monkeypatch: pytest.Monkey
     no_checks = ssl.create_default_context()
     no_checks.check_hostname = False
     no_checks.verify_mode = ssl.CERT_NONE
-    for context in (no_host_check, no_checks):
+    subclass = _WrapsUnverified(ssl.PROTOCOL_TLS_CLIENT)
+    assert subclass.verify_mode == ssl.CERT_REQUIRED
+    assert subclass.check_hostname
+    for context in (no_host_check, no_checks, subclass):
         with pytest.raises(ValueError, match="never skips"):
             connect(HOST, login=PasswordLogin("ines", PASSWORD), ssl_context=context)
     with pytest.raises(ValueError, match="tls must be"):

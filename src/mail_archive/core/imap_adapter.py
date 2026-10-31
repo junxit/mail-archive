@@ -168,6 +168,26 @@ def verified_context(cafile: str | os.PathLike[str] | None = None) -> ssl.SSLCon
     return ssl.create_default_context(cafile=cafile)
 
 
+def _verifies(context: object) -> bool:
+    """Say whether a TLS context checks the server's certificate and host name.
+
+    Only an ``ssl.SSLContext`` itself counts: a subclass or another object could report both
+    checks and make neither.
+
+    Args:
+        context: The context.
+
+    Returns:
+        Whether it is an ``ssl.SSLContext`` that requires a valid certificate and checks the
+        host name.
+    """
+    return (
+        type(context) is ssl.SSLContext
+        and context.verify_mode == ssl.CERT_REQUIRED
+        and context.check_hostname
+    )
+
+
 class _PlainConnection(GuardedConnection, imap4.IMAP4WithTimeout):
     """A guarded connection that starts in plain text, to be upgraded with STARTTLS."""
 
@@ -304,20 +324,21 @@ def connect(
         The logged-in session.
 
     Raises:
-        ValueError: If ``tls`` isn't one of the two modes, or ``ssl_context`` doesn't verify the
-            certificate and the host name.
+        ValueError: If ``tls`` isn't one of the two modes, or ``ssl_context`` isn't an
+            ``ssl.SSLContext`` that verifies the certificate and the host name.
         ImapConnectionError: If the server can't be reached, its certificate doesn't verify, it
-            doesn't offer STARTTLS, or the connection drops.
+            doesn't offer STARTTLS, the connection isn't TLS that verified the server when the
+            time comes to log in, or the connection drops.
         ImapLoginError: If the server refuses the login.
     """
     if tls not in DEFAULT_PORTS:
         raise ValueError(f"tls must be 'implicit' or 'starttls', not {tls!r}")
     if ssl_context is None:
         ssl_context = verified_context()
-    elif ssl_context.verify_mode != ssl.CERT_REQUIRED or not ssl_context.check_hostname:
+    elif not _verifies(ssl_context):
         raise ValueError(
-            "the TLS context must verify the server's certificate and host name; "
-            "mail-archive never skips either check"
+            "the TLS context must be an ssl.SSLContext that verifies the server's certificate "
+            "and host name; mail-archive never skips either check"
         )
     if port is None:
         port = DEFAULT_PORTS[tls]
@@ -335,9 +356,14 @@ def connect(
     try:
         if tls == "starttls":
             _start_tls(client, ssl_context, where)
-        if not isinstance(client.socket(), ssl.SSLSocket):
-            # Checked, not assumed: the login goes only over TLS.
-            raise ImapConnectionError(f"the connection to {where} isn't TLS, so no login is sent")
+        sock = client.socket()
+        if not (isinstance(sock, ssl.SSLSocket) and _verifies(sock.context)):
+            # Checked, not assumed: the login goes only over TLS that checked the server, and
+            # what counts is the context that wrapped the socket, not the one passed in.
+            raise ImapConnectionError(
+                f"the connection to {where} isn't TLS that verified the server's certificate "
+                "and host name, so no login is sent"
+            )
         _log_in(client, login, where)
         session = ReadOnlyImapSession(client)
     except BaseException:
