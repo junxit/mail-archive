@@ -1,4 +1,8 @@
 [Unreleased]
+- Added: docs/ORCHESTRATION.md, the protocol for one session to run the tickets through ticket agents in parallel worktrees, with the owner's approval before each batch starts and before each merge
+- Changed: decision D13 and CONTRIBUTING.md: an orchestrating session may squash-merge a pull request once the owner approves it
+- Added: .gitattributes keeps both sides of changelog.txt conflicts when parallel branches rebase
+- Added: .gitignore covers .claude/worktrees/, where ticket agents' worktrees live
 - Added: CLAUDE.md, which Claude Code loads into every session in this repo: what to read first, the rules that are easy to break, and the commands
 - Added: docs/ROADMAP.md, the approach and the steps: every ticket in order with what it builds on, the lanes that can run in parallel, and how a ticket gets done
 - Added: pytest markers `bench` and `integration`, both left out of the default run (`uv run pytest -m bench`, `-m integration`)

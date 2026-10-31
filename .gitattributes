@@ -1,0 +1,3 @@
+# Every pull request adds lines under [Unreleased]. When parallel branches rebase, keep both
+# sides' lines instead of stopping on a conflict (docs/ORCHESTRATION.md).
+changelog.txt merge=union

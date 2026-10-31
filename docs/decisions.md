@@ -257,8 +257,10 @@ list, `space` selects.
   ticket's first comment is the handoff prompt for whoever picks it up.
 - **Labels.** `P1` marks Phases 1–4; `P2` marks Phase 5's optional extras.
 - **Pull requests.** Branches, commits, the changelog and reviews follow
-  [CONTRIBUTING.md](../CONTRIBUTING.md). Agents open the pull request and stop; the owner
-  merges.
+  [CONTRIBUTING.md](../CONTRIBUTING.md). Agents open the pull request and stop.
+- **Merging.** The owner reviews every pull request. Nothing merges without the owner's explicit
+  approval of that pull request. The owner either merges it, or approves it in an orchestrating
+  session, which then squash-merges it ([ORCHESTRATION.md](ORCHESTRATION.md)).
 - **Reading a ticket.** `gh issue view <n>` shows the body: Scope and acceptance criteria.
   `gh issue view <n> --comments` shows only the comments, including the handoff prompt.
 - **Owner checks.** Acceptance criteria marked "(owner check)" need a real account or a GUI.
