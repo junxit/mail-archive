@@ -186,7 +186,8 @@ Orchestration rules for this ticket:
 - Don't merge, don't close the issue, and don't edit other issues.
 - If your branch needs main's changes, rebase it onto origin/main and push with
   git push --force-with-lease origin <branch>, run exactly like that. If that push is refused,
-  merge origin/main in instead, push normally, and say so in your report.
+  start a new local branch from origin/<branch>, merge origin/main into it, rerun lint and the
+  tests, push it with git push origin HEAD:<branch>, and say so in your report.
 - End with this report:
   PR: <url>
   Changed: three to six bullets
@@ -211,14 +212,15 @@ The owner prefers rebasing onto `main` whenever possible. Auto mode blocks force
 
 - Before gate 2, and after every merge, ask the pull request's own ticket agent, with
   SendMessage, to do this in its worktree:
-  1. `git fetch origin && git rebase origin/main`.
+  1. `git fetch origin && git rebase origin/main`. For a branch outside `feature/`, go straight
+     to step 4.
   2. `changelog.txt` merges by itself through `merge=union`. Check that it reads sensibly.
      Resolve any other conflict by keeping both sides' intent, and change nothing else.
   3. Run lint and the tests, then `git push --force-with-lease origin <branch>`.
   4. If that push is refused, or the branch isn't a `feature/` one, merge instead. Start a new
      local branch from `origin/<branch>`, run
-     `git merge origin/main -m "chore: merge main into <branch>"`, and push it as a
-     fast-forward: `git push origin HEAD:<branch>`.
+     `git merge origin/main -m "chore: merge main into <branch>"`, rerun lint and the tests,
+     and push it as a fast-forward: `git push origin HEAD:<branch>`.
   5. Wait for CI, and for `gh pr view <pr> --json mergeable,mergeStateStatus` to show
      `MERGEABLE` and `CLEAN`.
 - Then check the result before merging:
