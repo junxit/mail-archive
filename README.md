@@ -238,16 +238,24 @@ Logs go to the `logs/` folder of the app data directory:
 ## How to Test
 
 ```bash
-# Tests
+# Tests: the fast suite
 uv run pytest
+
+# Benchmarks, which the fast suite leaves out
+uv run pytest -m bench
 
 # Lint and formatting, as CI runs them
 uv run ruff check .
 uv run ruff format --check .
 ```
 
-The suite needs no network, no credentials and no Docker. CI runs the same three commands on
-every push to `main` and on every pull request.
+The suite needs no network, no credentials and no Docker. Tests and benchmarks generate the mail
+they need with `mail_archive.demo.generator`, which builds realistic, deterministic mailboxes in
+two shapes, Gmail-style and plain IMAP, with the edge cases listed in its docstring.
+
+CI runs the lint, format and test commands on every push to `main` and on every pull request.
+Its `bench` job runs the benchmarks alongside them. Benchmark timings on a shared machine mean
+little, so judge them by CI's run.
 
 The IMAP contract suite, in `tests/contract/`, runs the same tests against every
 implementation of the IMAP session: today the in-memory fake server, in plain and Gmail mode.
@@ -272,9 +280,10 @@ mail-archive/
 │   │   ├── logs.py      log files and address hashing
 │   │   └── models.py    what IMAP sessions return: folders, header rows, messages
 │   ├── demo/
-│   │   └── fake_server.py  an in-memory IMAP server, for tests and --demo
+│   │   ├── fake_server.py  an in-memory IMAP server, for tests and --demo
+│   │   └── generator.py    synthetic mail for the tests, benchmarks and demo mailbox
 │   └── tui/app.py       the Textual app
-├── tests/               pytest suite: core/, demo/, and the IMAP contract suite in contract/
+├── tests/               pytest suite: core/, demo/, the IMAP contract suite in contract/, and the benchmarks in bench/
 ├── docs/                design and decisions
 ├── .github/             CI workflow and Dependabot configuration
 ├── pyproject.toml       metadata and exact dependency pins
