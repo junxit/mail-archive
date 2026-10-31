@@ -54,11 +54,14 @@ Read your mail, keep your mail, with nothing able to change a server. Exit crite
 | [#27](https://github.com/junxit/mail-archive/issues/27) | Synthetic mail generator | Phase 0 | [#5](https://github.com/junxit/mail-archive/issues/5), [#6](https://github.com/junxit/mail-archive/issues/6) |
 | [#45](https://github.com/junxit/mail-archive/issues/45) | Fail on bidirectional control characters in the repository | Phase 0 | nothing yet |
 | [#28](https://github.com/junxit/mail-archive/issues/28) | IMAPClient read-only adapter, wire guard and Dovecot harness | [#2](https://github.com/junxit/mail-archive/issues/2) | [#3](https://github.com/junxit/mail-archive/issues/3), [#44](https://github.com/junxit/mail-archive/issues/44), [#46](https://github.com/junxit/mail-archive/issues/46), [#47](https://github.com/junxit/mail-archive/issues/47) |
-| [#3](https://github.com/junxit/mail-archive/issues/3) | Sync engine | [#1](https://github.com/junxit/mail-archive/issues/1), [#2](https://github.com/junxit/mail-archive/issues/2), [#28](https://github.com/junxit/mail-archive/issues/28) | [#4](https://github.com/junxit/mail-archive/issues/4) |
+| [#3](https://github.com/junxit/mail-archive/issues/3) | Sync engine | [#1](https://github.com/junxit/mail-archive/issues/1), [#2](https://github.com/junxit/mail-archive/issues/2), [#28](https://github.com/junxit/mail-archive/issues/28) | [#4](https://github.com/junxit/mail-archive/issues/4), [#56](https://github.com/junxit/mail-archive/issues/56), [#57](https://github.com/junxit/mail-archive/issues/57) |
 | [#44](https://github.com/junxit/mail-archive/issues/44) | Ban unguarded network I/O outside the IMAP guard | [#28](https://github.com/junxit/mail-archive/issues/28) | nothing yet |
-| [#46](https://github.com/junxit/mail-archive/issues/46) | Log in with non-ASCII passwords through AUTHENTICATE PLAIN | [#28](https://github.com/junxit/mail-archive/issues/28) | nothing yet |
+| [#46](https://github.com/junxit/mail-archive/issues/46) | Log in with non-ASCII passwords through AUTHENTICATE PLAIN | [#28](https://github.com/junxit/mail-archive/issues/28) | [#55](https://github.com/junxit/mail-archive/issues/55) |
 | [#47](https://github.com/junxit/mail-archive/issues/47) | Let Dependabot update the Dovecot test image | [#28](https://github.com/junxit/mail-archive/issues/28) | nothing yet |
 | [#4](https://github.com/junxit/mail-archive/issues/4) | .eml vault: writer, archive job, doctor and rebuild-index | [#3](https://github.com/junxit/mail-archive/issues/3) | [#5](https://github.com/junxit/mail-archive/issues/5), [#6](https://github.com/junxit/mail-archive/issues/6) |
+| [#55](https://github.com/junxit/mail-archive/issues/55) | Login: honor LOGINDISABLED, keep password_cmd output intact and credentials out of tracebacks | [#46](https://github.com/junxit/mail-archive/issues/46) | nothing yet |
+| [#56](https://github.com/junxit/mail-archive/issues/56) | Sync: count a message whose headers can't be read | [#3](https://github.com/junxit/mail-archive/issues/3) | nothing yet |
+| [#57](https://github.com/junxit/mail-archive/issues/57) | One-line fields: replace line breaks in subjects, names and folder names | [#3](https://github.com/junxit/mail-archive/issues/3) | nothing yet |
 | [#5](https://github.com/junxit/mail-archive/issues/5) | Demo mailbox mode | [#4](https://github.com/junxit/mail-archive/issues/4), [#27](https://github.com/junxit/mail-archive/issues/27) | [#7](https://github.com/junxit/mail-archive/issues/7) |
 | [#6](https://github.com/junxit/mail-archive/issues/6) | Per-message state and search | [#4](https://github.com/junxit/mail-archive/issues/4), [#27](https://github.com/junxit/mail-archive/issues/27) | [#7](https://github.com/junxit/mail-archive/issues/7) |
 | [#7](https://github.com/junxit/mail-archive/issues/7) | TUI: panes, message list and keys | [#5](https://github.com/junxit/mail-archive/issues/5), [#6](https://github.com/junxit/mail-archive/issues/6) | [#8](https://github.com/junxit/mail-archive/issues/8), [#29](https://github.com/junxit/mail-archive/issues/29), [#30](https://github.com/junxit/mail-archive/issues/30) |
@@ -131,6 +134,9 @@ flowchart LR
         T46["46. Non-ASCII passwords"]
         T47["47. Dovecot image updates"]
         T4["4. .eml vault and archive"]
+        T55["55. Login fixes"]
+        T56["56. Unreadable headers"]
+        T57["57. One-line fields"]
         T5["5. Demo mailbox"]
         T6["6. State and search"]
         T7["7. TUI panes and keys"]
@@ -211,6 +217,9 @@ flowchart LR
     T28 --> T44
     T28 --> T46
     T28 --> T47
+    T46 --> T55
+    T3 --> T56
+    T3 --> T57
 ```
 
 ## Order of work
@@ -223,7 +232,7 @@ tables above, and the steps below, do.
 1. #1, #2 and #27, in parallel.
 2. #28, once #2 is merged.
 3. #3, #44, #46 and #47, in parallel.
-4. #4.
+4. #4, #55, #56 and #57, in parallel.
 5. #5 and #6, in parallel.
 6. #7.
 7. #29, #30 and #8, in parallel.
@@ -250,7 +259,8 @@ merged. A phase is done only when its manual checks (below) pass.
 - Give each ticket its own worktree or clone.
 - Tickets that change the same screens are safer in sequence:
   - #29 and #30 both extend #7's app;
-  - #11 and #12 both change the sidebar and the message list.
+  - #11 and #12 both change the sidebar and the message list;
+  - #56 and #57 both change what `mail-archive sync` prints.
 
 ## How a step gets done
 
