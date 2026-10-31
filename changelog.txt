@@ -5,6 +5,14 @@
 - Added: Logs in the app data directory's `logs/`, rotated daily and kept for 7 days. At the default level every email address is replaced by a salted hash; the global `--verbose` flag logs at DEBUG with addresses unhashed. Other libraries stay at WARNING, so mail never reaches the logs
 - Added: Dependencies keyring 25.7.0, tomlkit 0.15.2 and platformdirs 4.14.0, all MIT, pinned exactly
 - Changed: docs/PLAN.md lists core/files.py and core/logs.py, and the log salt in the app data directory
+- Added: `mail_archive.core.imap`, the `ImapSession` protocol that sync and archive use to read a server: capabilities, the folder list with SPECIAL-USE flags, `STATUS`, a read-only `EXAMINE`, `UID SEARCH ALL`, header rows (ENVELOPE, BODYSTRUCTURE, References, List-Unsubscribe, Precedence, Auto-Submitted and Gmail's X-GM-* values), flags, flags changed since a MODSEQ, and whole messages through `BODY.PEEK[]`; plus its errors and the header-decoding helpers every implementation shares
+- Added: `mail_archive.core.models`, the dataclasses sessions return: folder info, folder status, select info, envelopes, MIME trees with attachment detection, and header, flag and raw-message rows
+- Added: `mail_archive.demo.fake_server`, an in-memory IMAP server for the tests and `--demo`. It loads plain data, counts every call by method and IMAP command, scripts new mail, expunges, flag changes with MODSEQ and UIDVALIDITY resets between or during calls, models Gmail's labels and folders, can leave out capabilities such as CONDSTORE, MOVE and UIDPLUS, and fails any call on request
+- Added: the IMAP session contract suite in `tests/contract/`, run against the fake server in plain and Gmail mode; #28 adds the IMAPClient adapter on Dovecot
+- Added: a test that imports `mail_archive.core` and `mail_archive.demo` with Textual blocked
+- Changed: docs/PLAN.md §5.5 lists the header fields that sync fetches, and §5.2 the new test directories
+- Changed: docs/ORCHESTRATION.md: the owner reviews pull requests on GitHub, where each is assigned to them, and merges them there or leaves inline comments that the orchestrator relays to the ticket agent; the orchestrator watches waiting pull requests and cleans up after the owner's merges
+- Changed: the repository allows only squash merges, and deletes a pull request's branch once it merges
 - Added: docs/ORCHESTRATION.md, the protocol for one session to run the tickets through ticket agents in parallel worktrees, with the owner's approval before each batch starts and before each merge
 - Changed: decision D13 and CONTRIBUTING.md: an orchestrating session may squash-merge a pull request once the owner approves it
 - Added: .gitattributes keeps both sides of changelog.txt conflicts when parallel branches rebase

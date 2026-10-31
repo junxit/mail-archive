@@ -249,6 +249,11 @@ uv run ruff format --check .
 The suite needs no network, no credentials and no Docker. CI runs the same three commands on
 every push to `main` and on every pull request.
 
+The IMAP contract suite, in `tests/contract/`, runs the same tests against every
+implementation of the IMAP session: today the in-memory fake server, in plain and Gmail mode.
+The fake server's own scenarios (new mail, expunges, flag changes, UIDVALIDITY resets, missing
+capabilities and injected failures) are tested in `tests/demo/`.
+
 ---
 
 ## Project layout
@@ -261,11 +266,15 @@ mail-archive/
 │   ├── cli.py           command-line entry point and the account commands
 │   ├── config.py        config.toml: where things live, accounts, presets, comment-keeping edits
 │   ├── credentials.py   passwords: the keychain, or a password_cmd
-│   ├── core/
+│   ├── core/            the library under the TUI and CLI; never imports Textual
 │   │   ├── files.py     replacing a file in one step
-│   │   └── logs.py      log files and address hashing
+│   │   ├── imap.py      the IMAP session protocol, its errors and decoding helpers
+│   │   ├── logs.py      log files and address hashing
+│   │   └── models.py    what IMAP sessions return: folders, header rows, messages
+│   ├── demo/
+│   │   └── fake_server.py  an in-memory IMAP server, for tests and --demo
 │   └── tui/app.py       the Textual app
-├── tests/               pytest suite
+├── tests/               pytest suite: core/, demo/, and the IMAP contract suite in contract/
 ├── docs/                design and decisions
 ├── .github/             CI workflow and Dependabot configuration
 ├── pyproject.toml       metadata and exact dependency pins
