@@ -342,7 +342,9 @@ Every string that comes from mail or a server passes through one sanitizer befor
 terminal. That includes subjects, names, addresses, bodies, folder names and file names.
 
 - **The sanitizer** is `safe_text()` in `core/text.py`. It strips C0 and C1 control characters,
-  keeping newlines and tabs.
+  keeping newlines and tabs. It also strips the Unicode bidirectional controls U+202A–U+202E and
+  U+2066–U+2069, which can make a subject or a name display reordered.
+  - Extended 2026-10-31 to the bidirectional controls.
 - **Rendering.** The TUI renders such strings as Rich `Text`, never as markup built from mail
   content.
 - **Owner.** #3 adds the sanitizer, because sync is the first code that prints server-supplied
