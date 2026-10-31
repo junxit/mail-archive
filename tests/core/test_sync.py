@@ -1,0 +1,1169 @@
+"""Sync against the fake server: the header cache, folder by folder, and complete sweeps.
+
+The partial-sweep tests come first. Completeness is a safety input: only a complete account
+sweep may make a message "only copy" (decisions D9, invariant 3), so every way a sweep can fall
+short must leave the account's sweep unmarked.
+"""
+
+import dataclasses
+import json
+import sqlite3
+import subprocess
+import sys
+import textwrap
+from collections.abc import Callable, Iterable, Iterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from mail_archive.core.db import CACHE, connect
+from mail_archive.core.identity import message_identity
+from mail_archive.core.imap import ImapCommandError, ImapSession
+from mail_archive.core.models import FolderInfo, HeaderRow
+from mail_archive.core.sync import (
+    FULL_FLAGS_INTERVAL,
+    MAX_SWEEP_ROUNDS,
+    AccountResult,
+    FolderFinished,
+    FolderStarted,
+    HeadersFetched,
+    SyncAlreadyRunning,
+    SyncEvent,
+    account_lock,
+    sync_account,
+)
+from mail_archive.demo.fake_server import FakeImapServer, FakeImapSession
+from tests.messages import INVOICE, NEWSLETTER, PLAIN, note
+
+ACCOUNT = "work"
+WHEN = datetime(2026, 9, 24, 7, 30, tzinfo=UTC)
+
+
+class Clock:
+    """A clock that tests move by hand."""
+
+    def __init__(self) -> None:
+        """Start at a fixed time."""
+        self.now = datetime(2026, 10, 31, 12, 0, tzinfo=UTC)
+
+    def __call__(self) -> datetime:
+        """Tell the time.
+
+        Returns:
+            The current fake time.
+        """
+        return self.now
+
+    def advance(self, delta: timedelta) -> None:
+        """Move the clock on.
+
+        Args:
+            delta: How far.
+        """
+        self.now += delta
+
+
+class Doctored:
+    """A fake session with some of its answers changed, for what the fake server can't do.
+
+    Every call the doctored methods don't cover goes to the real fake session.
+    """
+
+    def __init__(
+        self,
+        session: FakeImapSession,
+        *,
+        hide: Iterable[str] = (),
+        drop_rows: Iterable[int] = (),
+        search: Callable[[list[int]], list[int]] | None = None,
+        rows: Callable[[HeaderRow], HeaderRow] | None = None,
+    ) -> None:
+        """Wrap a session.
+
+        Args:
+            session: The fake session.
+            hide: Folders that LIST leaves out.
+            drop_rows: UIDs whose header rows can't be read, as the adapter leaves them out.
+            search: Rewrites what ``UID SEARCH ALL`` returns.
+            rows: Rewrites each header row.
+        """
+        self._session = session
+        self._hide = set(hide)
+        self._drop = set(drop_rows)
+        self._search = search
+        self._rows = rows
+
+    def __getattr__(self, name: str) -> object:
+        """Pass any other call to the fake session.
+
+        Args:
+            name: The attribute.
+
+        Returns:
+            The fake session's attribute.
+        """
+        return getattr(self._session, name)
+
+    def __enter__(self) -> Doctored:
+        """Use the session in a ``with`` block, as the real ones are.
+
+        Returns:
+            This session.
+        """
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        """Log the fake session out.
+
+        Args:
+            *exc_info: The exception that ended the block, if any.
+        """
+        self._session.__exit__(None, None, None)
+
+    def list_folders(self) -> list[FolderInfo]:
+        """List the folders, without the hidden ones.
+
+        Returns:
+            The folders.
+        """
+        return [f for f in self._session.list_folders() if f.name not in self._hide]
+
+    def search_all_uids(self) -> list[int]:
+        """Search, then rewrite the answer.
+
+        Returns:
+            The UIDs.
+        """
+        uids = self._session.search_all_uids()
+        return uids if self._search is None else self._search(uids)
+
+    def fetch_headers(self, uids: Iterable[int]) -> list[HeaderRow]:
+        """Fetch header rows, dropping and rewriting some.
+
+        Args:
+            uids: The UIDs.
+
+        Returns:
+            The rows.
+        """
+        rows = [row for row in self._session.fetch_headers(uids) if row.uid not in self._drop]
+        return rows if self._rows is None else [self._rows(row) for row in rows]
+
+
+@pytest.fixture
+def cache(tmp_path: Path) -> Iterator[sqlite3.Connection]:
+    """An empty header cache.
+
+    Yields:
+        Its connection.
+    """
+    connection = connect(tmp_path / "cache.db", CACHE)
+    yield connection
+    connection.close()
+
+
+@pytest.fixture
+def clock() -> Clock:
+    """A clock for the sync.
+
+    Returns:
+        The clock.
+    """
+    return Clock()
+
+
+def plain_server(**options: object) -> FakeImapServer:
+    """A plain IMAP server: INBOX, Archive, Sent, Junk and Trash, in that LIST order.
+
+    Args:
+        **options: Passed to :class:`FakeImapServer`, such as ``without``.
+
+    Returns:
+        The server, with no mail yet.
+    """
+    server = FakeImapServer(**options)
+    server.add_folder("Archive")
+    server.add_folder("Sent", special_use="\\Sent")
+    server.add_folder("Junk", special_use="\\Junk")
+    server.add_folder("Trash", special_use="\\Trash")
+    return server
+
+
+def run(
+    server: FakeImapServer,
+    cache: sqlite3.Connection,
+    clock: Clock,
+    *,
+    doctor: Callable[[FakeImapSession], ImapSession] | None = None,
+    **options: object,
+) -> AccountResult:
+    """Sync the account once, in a session of its own.
+
+    Args:
+        server: The server.
+        cache: The cache.
+        clock: The clock.
+        doctor: Wraps the session, to change some of its answers.
+        **options: Passed to :func:`sync_account`.
+
+    Returns:
+        What the sync reports.
+    """
+    with server.connect() as session:
+        used = session if doctor is None else doctor(session)
+        return sync_account(used, cache, ACCOUNT, clock=clock, **options)
+
+
+def query(cache: sqlite3.Connection, sql: str, *args: object) -> list[sqlite3.Row]:
+    """Run a query, with rows readable by column name.
+
+    Args:
+        cache: The cache.
+        sql: The query.
+        *args: Its parameters.
+
+    Returns:
+        The rows.
+    """
+    cursor = cache.cursor()
+    cursor.row_factory = sqlite3.Row
+    return cursor.execute(sql, args).fetchall()
+
+
+def folder_row(cache: sqlite3.Connection, name: str) -> sqlite3.Row:
+    """Read a folder's row.
+
+    Args:
+        cache: The cache.
+        name: The folder.
+
+    Returns:
+        The row.
+    """
+    (row,) = query(cache, "SELECT * FROM folders WHERE account = ? AND name = ?", ACCOUNT, name)
+    return row
+
+
+def messages(cache: sqlite3.Connection, folder: str, *, present: bool = True) -> list[sqlite3.Row]:
+    """Read a folder's message rows, by UID.
+
+    Args:
+        cache: The cache.
+        folder: The folder.
+        present: Only the messages present on the server, or only those that aren't.
+
+    Returns:
+        The rows.
+    """
+    return query(
+        cache,
+        "SELECT m.* FROM server_messages m JOIN folders f ON f.id = m.folder_id "
+        "WHERE f.account = ? AND f.name = ? AND m.present = ? ORDER BY m.uid",
+        ACCOUNT,
+        folder,
+        int(present),
+    )
+
+
+def uids(cache: sqlite3.Connection, folder: str) -> list[int]:
+    """List the UIDs present in a folder, by the cache.
+
+    Args:
+        cache: The cache.
+        folder: The folder.
+
+    Returns:
+        The UIDs, ascending.
+    """
+    return [row["uid"] for row in messages(cache, folder)]
+
+
+def account_sweep(cache: sqlite3.Connection) -> int | None:
+    """Read when the account's last complete sweep finished.
+
+    Args:
+        cache: The cache.
+
+    Returns:
+        The Unix time, or None if there has been none.
+    """
+    (row,) = query(cache, "SELECT last_complete_sweep FROM accounts WHERE id = ?", ACCOUNT)
+    return row["last_complete_sweep"]
+
+
+def stamp(clock: Clock) -> int:
+    """The clock's time, as the cache stores times.
+
+    Args:
+        clock: The clock.
+
+    Returns:
+        Unix seconds.
+    """
+    return int(clock().timestamp())
+
+
+def failed(result: AccountResult) -> set[str]:
+    """Name the folders that failed.
+
+    Args:
+        result: A sync's result.
+
+    Returns:
+        Their names.
+    """
+    return {folder.folder for folder in result.folders if folder.error is not None}
+
+
+def interrupt() -> None:
+    """Stand in for Ctrl-C.
+
+    Raises:
+        KeyboardInterrupt: Always.
+    """
+    raise KeyboardInterrupt
+
+
+# --- Partial sweeps: none of these may complete the account's sweep -------------------------
+
+
+def test_a_failed_folder_is_never_marked_complete(cache: sqlite3.Connection, clock: Clock) -> None:
+    """A folder that fails stays stale, unswept, and keeps the account's sweep unmarked."""
+    server = plain_server()
+    server.add_message("INBOX", note(1), internal_date=WHEN)
+    server.add_message("Archive", note(2), internal_date=WHEN)
+    server.fail("fetch_headers", folder="Archive", error=ImapCommandError)
+
+    result = run(server, cache, clock)
+
+    assert failed(result) == {"Archive"}
+    assert not result.swept
+    assert result.incomplete is not None
+    assert folder_row(cache, "Archive")["last_complete_sweep"] is None
+    assert folder_row(cache, "Archive")["stale"] == 1
+    assert folder_row(cache, "INBOX")["last_complete_sweep"] == stamp(clock)
+    assert folder_row(cache, "INBOX")["stale"] == 0
+    assert account_sweep(cache) is None
+
+
+def test_a_later_failure_keeps_the_last_complete_sweep(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """After a complete sweep, a failed one neither moves its time forward nor clears it."""
+    server = plain_server()
+    server.add_message("Trash", note(1), internal_date=WHEN)
+    assert run(server, cache, clock).swept
+    swept_at = account_sweep(cache)
+    clock.advance(timedelta(minutes=5))
+    server.add_message("Trash", note(2), internal_date=WHEN)
+    server.fail("status", folder="Trash", error=ImapCommandError)
+
+    result = run(server, cache, clock)
+
+    assert failed(result) == {"Trash"}
+    assert not result.swept
+    assert account_sweep(cache) == swept_at
+    assert folder_row(cache, "Trash")["stale"] == 1
+
+
+def test_a_failure_mid_folder_keeps_the_batches_already_written(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """Batches written before a failure stay; the folder stays incomplete; a rerun finishes it."""
+    server = plain_server()
+    for number in range(7):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    server.fail("fetch_headers", folder="INBOX", nth=2, error=ImapCommandError)
+
+    result = run(server, cache, clock, batch_size=3)
+
+    assert failed(result) == {"INBOX"}
+    assert uids(cache, "INBOX") == [1, 2, 3]
+    assert folder_row(cache, "INBOX")["last_complete_sweep"] is None
+    assert account_sweep(cache) is None
+
+    again = run(server, cache, clock, batch_size=3)
+
+    assert again.swept
+    assert uids(cache, "INBOX") == [1, 2, 3, 4, 5, 6, 7]
+    assert len(query(cache, "SELECT * FROM server_messages")) == 7
+
+
+def test_a_dropped_connection_ends_the_sweep(cache: sqlite3.Connection, clock: Clock) -> None:
+    """A connection that drops mid-sweep stops it there, and the sweep isn't complete."""
+    server = plain_server()
+    server.add_message("Junk", note(1), internal_date=WHEN)
+    server.fail("status", folder="Sent")  # A dropped connection, by default.
+
+    result = run(server, cache, clock)
+
+    assert result.error is not None
+    assert not result.swept
+    assert failed(result) == {"Sent"}
+    assert folder_row(cache, "Sent")["stale"] == 1
+    assert folder_row(cache, "Junk")["last_complete_sweep"] is None  # Never reached.
+    assert account_sweep(cache) is None
+
+
+def test_a_failed_list_marks_nothing(cache: sqlite3.Connection, clock: Clock) -> None:
+    """Without the folder list there is no sweep at all."""
+    server = plain_server()
+    server.fail("list_folders", error=ImapCommandError)
+
+    result = run(server, cache, clock)
+
+    assert result.error is not None
+    assert not result.swept
+    assert server.calls.count("STATUS") == 0
+    assert account_sweep(cache) is None
+
+
+def test_syncing_one_folder_never_completes_the_account_sweep(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """Even on a server with only INBOX, syncing that one folder isn't an account sweep."""
+    server = FakeImapServer()
+    server.add_message("INBOX", note(1), internal_date=WHEN)
+
+    result = run(server, cache, clock, folder="INBOX")
+
+    assert not failed(result)
+    assert not result.swept
+    assert uids(cache, "INBOX") == [1]
+    assert folder_row(cache, "INBOX")["last_complete_sweep"] == stamp(clock)
+    assert account_sweep(cache) is None
+
+    assert run(server, cache, clock).swept
+    swept_at = account_sweep(cache)
+    clock.advance(timedelta(minutes=5))
+    assert not run(server, cache, clock, folder="inbox").swept
+    assert account_sweep(cache) == swept_at
+
+
+def test_an_interrupted_sweep_leaves_the_cache_consistent(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """Ctrl-C mid-sweep rolls back the batch in hand; a rerun finishes without duplicates."""
+    server = plain_server()
+    for number in range(5):
+        server.add_message("Archive", note(number), internal_date=WHEN)
+    server.before("fetch_headers", interrupt, folder="Archive", nth=2)
+
+    with pytest.raises(KeyboardInterrupt):
+        run(server, cache, clock, batch_size=2)
+
+    assert cache.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    assert not cache.in_transaction
+    assert uids(cache, "Archive") == [1, 2]
+    assert folder_row(cache, "Archive")["stale"] == 1
+    assert folder_row(cache, "Archive")["last_complete_sweep"] is None
+    assert account_sweep(cache) is None
+
+    assert run(server, cache, clock, batch_size=2).swept
+    assert uids(cache, "Archive") == [1, 2, 3, 4, 5]
+    assert len(query(cache, "SELECT * FROM server_messages")) == 5
+
+
+def test_unreadable_headers_keep_the_folder_incomplete(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A message on the server whose header row can't be read is unknown, never absent."""
+    server = plain_server()
+    for number in range(3):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+
+    result = run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2}))
+
+    (inbox,) = [folder for folder in result.folders if folder.folder == "INBOX"]
+    assert inbox.unreadable == 1
+    assert inbox.error is not None
+    assert uids(cache, "INBOX") == [1, 3]
+    assert folder_row(cache, "INBOX")["last_complete_sweep"] is None
+    assert not result.swept
+
+
+def test_a_message_expunged_mid_fetch_is_not_unreadable(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A UID missing from a fetch because another client expunged it is just gone."""
+    server = plain_server()
+    for number in range(3):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    server.before("fetch_headers", lambda: server.expunge("INBOX", [2]), folder="INBOX")
+
+    result = run(server, cache, clock)
+
+    assert not failed(result)
+    assert result.swept
+    assert uids(cache, "INBOX") == [1, 3]
+
+
+def test_mail_moved_during_a_sweep_is_found_before_the_sweep_completes(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A message moved into a folder already checked is found by another round of STATUS.
+
+    INBOX is checked before Archive. The move happens between the two, so this round finds the
+    message in neither folder. Without another round, the sweep would call it gone.
+    """
+    server = plain_server()
+    uid = server.add_message("Archive", INVOICE, internal_date=WHEN)
+    assert run(server, cache, clock).swept
+
+    def move() -> None:
+        server.expunge("Archive", [uid])
+        server.add_message("INBOX", INVOICE, internal_date=WHEN)
+
+    server.before("status", move, folder="Archive")
+    server.calls.clear()
+
+    result = run(server, cache, clock)
+
+    assert result.swept
+    assert uids(cache, "Archive") == []
+    assert [row["message_id"] for row in messages(cache, "INBOX")] == [
+        "<invoice-0917@larkspur.example>"
+    ]
+    assert server.calls.count("LIST") == 3  # The sweep, then two rounds that check it.
+
+
+def test_mail_that_keeps_moving_leaves_the_sweep_incomplete(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """When every round finds new movement, the sweep gives up rather than guess."""
+    server = plain_server()
+    assert run(server, cache, clock).swept
+    swept_at = account_sweep(cache)
+    for round_number in range(1, MAX_SWEEP_ROUNDS + 1):
+        message = note(100 + round_number)
+        server.before(
+            "status",
+            lambda message=message: server.add_message("INBOX", message, internal_date=WHEN),
+            folder="INBOX",
+            nth=round_number,
+        )
+    clock.advance(timedelta(minutes=5))
+
+    result = run(server, cache, clock)
+
+    assert not failed(result)
+    assert not result.swept
+    assert result.incomplete is not None
+    assert account_sweep(cache) == swept_at
+    assert len(uids(cache, "INBOX")) == MAX_SWEEP_ROUNDS  # What it saw is still cached.
+
+
+def test_a_server_whose_search_contradicts_its_status_never_completes(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A folder STATUS says holds mail, but whose search finds none, is never taken as empty."""
+    server = plain_server()
+    server.add_message("Archive", note(1), internal_date=WHEN)
+    assert run(server, cache, clock).swept
+    swept_at = account_sweep(cache)
+    server.add_message("Archive", note(2), internal_date=WHEN)
+    clock.advance(timedelta(minutes=5))
+
+    result = run(server, cache, clock, doctor=lambda s: Doctored(s, search=lambda found: []))
+
+    assert not result.swept
+    assert account_sweep(cache) == swept_at
+
+
+def test_a_list_without_inbox_is_not_trusted(cache: sqlite3.Connection, clock: Clock) -> None:
+    """Every server has INBOX, so a folder list without it can't vouch for a complete sweep."""
+    server = plain_server()
+
+    result = run(server, cache, clock, doctor=lambda s: Doctored(s, hide={"INBOX"}))
+
+    assert not result.swept
+    assert result.incomplete is not None
+    assert "INBOX" in result.incomplete
+
+
+@pytest.mark.parametrize(
+    ("hidden", "named"), [("[Gmail]/Trash", "Trash"), ("[Gmail]/Spam", "Spam")]
+)
+def test_gmail_without_trash_or_spam_in_imap_never_completes(
+    cache: sqlite3.Connection, clock: Clock, hidden: str, named: str
+) -> None:
+    """Gmail can hide Trash or Spam from IMAP; mail there would be unknown, so no sweep."""
+    server = FakeImapServer(gmail=True)
+    server.add_message("INBOX", PLAIN, internal_date=WHEN)
+
+    result = run(server, cache, clock, doctor=lambda s: Doctored(s, hide={hidden}))
+
+    assert not failed(result)
+    assert not result.swept
+    assert result.incomplete is not None
+    assert named in result.incomplete
+    assert account_sweep(cache) is None
+
+
+def test_gmail_without_all_mail_in_imap_syncs_nothing(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """Without All Mail there's nothing Gmail sync can read."""
+    server = FakeImapServer(gmail=True)
+
+    result = run(server, cache, clock, doctor=lambda s: Doctored(s, hide={"[Gmail]/All Mail"}))
+
+    assert result.error is not None
+    assert "All Mail" in result.error
+    assert not result.swept
+    assert server.calls.count("STATUS") == 0
+
+
+def test_an_id_too_big_to_store_costs_only_its_message(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A server's number too big for SQLite makes that message unreadable, not the sync crash."""
+    server = FakeImapServer(gmail=True)
+    for number in range(2):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+
+    def huge(row: HeaderRow) -> HeaderRow:
+        return dataclasses.replace(row, gm_msgid=2**64) if row.uid == 1 else row
+
+    result = run(server, cache, clock, doctor=lambda s: Doctored(s, rows=huge))
+
+    assert failed(result) == {"[Gmail]/All Mail"}
+    assert uids(cache, "[Gmail]/All Mail") == [2]
+    assert not result.swept
+
+
+# --- What a sync caches ---------------------------------------------------------------------
+
+
+def test_a_first_sync_caches_every_message_with_its_headers(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """Each row holds the identity, flags, dates, addresses and header fields sync keeps."""
+    server = plain_server()
+    server.add_message("INBOX", NEWSLETTER, flags={"\\Seen", "$Forwarded"}, internal_date=WHEN)
+    server.add_message("Archive", INVOICE, internal_date=WHEN + timedelta(hours=1))
+
+    result = run(server, cache, clock)
+
+    assert result.swept
+    assert result.error is None
+    assert account_sweep(cache) == stamp(clock)
+    (newsletter,) = messages(cache, "INBOX")
+    assert newsletter["uid"] == 1
+    assert newsletter["message_id"] == "<menu-october@lea.example.net>"
+    assert newsletter["identity"] == message_identity(
+        gm_msgid=None, message_id="<menu-october@lea.example.net>", size=len(NEWSLETTER)
+    )
+    assert newsletter["size"] == len(NEWSLETTER)
+    assert json.loads(newsletter["flags"]) == ["$Forwarded", "\\Seen"]
+    assert newsletter["labels"] is None
+    assert newsletter["internal_date"] == int(WHEN.timestamp())
+    assert newsletter["date"] == int(datetime(2026, 9, 24, 9, 12, tzinfo=UTC).timestamp())
+    assert newsletter["subject"] == "Café menu for October"
+    assert newsletter["from_name"] == "Boulangerie Léa"
+    assert newsletter["from_address"] == "news@lea.example.net"
+    assert json.loads(newsletter["to_names"]) == ["Tobias Klein", "Moreau, Ines"]
+    assert json.loads(newsletter["to_addresses"]) == ["tobias@example.org", "ines@example.com"]
+    assert json.loads(newsletter["cc_names"]) == ["Renée Faure"]
+    assert json.loads(newsletter["cc_addresses"]) == ["renee@example.net"]
+    assert newsletter["in_reply_to"] == "<menu-september@lea.example.net>"
+    assert newsletter["refs"] == ("<menu-august@lea.example.net> <menu-september@lea.example.net>")
+    assert newsletter["list_unsubscribe"] == (
+        "<mailto:leave@lea.example.net>, <https://lea.example.net/leave>"
+    )
+    assert newsletter["precedence"] == "bulk"
+    assert newsletter["auto_submitted"] == "auto-generated"
+    assert newsletter["has_attachment"] == 0
+    (invoice,) = messages(cache, "Archive")
+    assert invoice["has_attachment"] == 1
+    assert json.loads(invoice["flags"]) == []
+    assert json.loads(invoice["cc_names"]) == []
+
+    folders = {row["name"]: row for row in query(cache, "SELECT * FROM folders")}
+    assert set(folders) == {"INBOX", "Archive", "Sent", "Junk", "Trash"}
+    assert folders["Trash"]["special_use"] == "\\Trash"
+    assert folders["INBOX"]["delimiter"] == "/"
+    assert all(row["swept"] and row["listed"] and not row["stale"] for row in folders.values())
+    assert folders["INBOX"]["messages"] == 1
+    assert folders["INBOX"]["uidnext"] == 2
+
+
+def test_a_quiet_second_sync_costs_one_status_per_folder(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """With nothing changed, a sync sends LIST and one STATUS per folder, and fetches nothing."""
+    server = plain_server()
+    for number in range(4):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    server.add_message("Sent", PLAIN, internal_date=WHEN)
+    assert run(server, cache, clock).swept
+    server.calls.clear()
+    clock.advance(timedelta(minutes=5))
+
+    result = run(server, cache, clock)
+
+    assert result.swept
+    assert account_sweep(cache) == stamp(clock)
+    assert all(folder.unchanged for folder in result.folders)
+    assert server.calls.count("STATUS") == 5
+    assert {call.folder for call in server.calls.matching("STATUS")} == {
+        "INBOX",
+        "Archive",
+        "Sent",
+        "Junk",
+        "Trash",
+    }
+    assert server.calls.count("UID FETCH") == 0
+    assert server.calls.count("EXAMINE") == 0
+    assert server.calls.count("UID SEARCH") == 0
+    assert server.calls.count("LIST") == 1
+
+
+def test_new_mail_is_fetched_in_batches_written_one_transaction_each(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """1,100 new messages take three fetches of at most 500, and a handful of transactions."""
+    server = plain_server()
+    for number in range(1_100):
+        server.add_message("Archive", note(number), internal_date=WHEN)
+    commits: list[str] = []
+    cache.set_trace_callback(lambda sql: commits.append(sql) if sql == "COMMIT" else None)
+
+    result = run(server, cache, clock)
+
+    cache.set_trace_callback(None)
+    assert result.swept
+    fetches = server.calls.matching("fetch_headers")
+    assert [len(call.uids) for call in fetches] == [500, 500, 100]
+    assert len(uids(cache, "Archive")) == 1_100
+    assert len(commits) < 40  # Per batch and per folder, never per message.
+
+
+def test_new_mail_between_syncs_is_added(cache: sqlite3.Connection, clock: Clock) -> None:
+    """Mail delivered after a sync appears after the next one, fetched by explicit UID."""
+    server = plain_server()
+    server.add_message("INBOX", note(1), internal_date=WHEN)
+    assert run(server, cache, clock).swept
+    server.add_message("INBOX", note(2), internal_date=WHEN)
+    server.add_message("INBOX", note(3), internal_date=WHEN)
+    server.calls.clear()
+
+    result = run(server, cache, clock)
+
+    assert result.swept
+    assert uids(cache, "INBOX") == [1, 2, 3]
+    (inbox,) = [folder for folder in result.folders if folder.folder == "INBOX"]
+    assert inbox.new == 2
+    (fetch,) = server.calls.matching("fetch_headers")
+    assert fetch.uids == (2, 3)
+
+
+def test_new_mail_during_a_sync_is_found_by_the_next_round(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """Mail delivered after a folder's search is caught before the sweep is complete."""
+    server = plain_server()
+    server.add_message("INBOX", note(1), internal_date=WHEN)
+    server.before(
+        "fetch_headers",
+        lambda: server.add_message("INBOX", note(2), internal_date=WHEN),
+        folder="INBOX",
+    )
+
+    result = run(server, cache, clock)
+
+    assert result.swept
+    assert uids(cache, "INBOX") == [1, 2]
+
+
+def test_flag_changes_with_condstore_come_from_changedsince(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """With CONDSTORE, a flag change costs one CHANGEDSINCE fetch from the last HIGHESTMODSEQ."""
+    server = plain_server()
+    for number in range(3):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    assert run(server, cache, clock).swept
+    modseq = folder_row(cache, "INBOX")["highest_modseq"]
+    server.set_flags("INBOX", 2, {"\\Seen", "\\Flagged"})
+    server.calls.clear()
+
+    result = run(server, cache, clock)
+
+    assert result.swept
+    (inbox,) = [folder for folder in result.folders if folder.folder == "INBOX"]
+    assert inbox.changed == 1
+    assert inbox.new == 0
+    (changed,) = server.calls.matching("fetch_changed_since")
+    assert changed.modseq == modseq
+    assert server.calls.count("fetch_flags") == 0
+    assert server.calls.count("fetch_headers") == 0
+    assert server.calls.count("UID SEARCH") == 0  # Nothing arrived or left.
+    assert [json.loads(row["flags"]) for row in messages(cache, "INBOX")] == [
+        [],
+        ["\\Flagged", "\\Seen"],
+        [],
+    ]
+
+
+def test_flag_changes_without_condstore_wait_for_the_hourly_flags_fetch(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """Without CONDSTORE, STATUS can't see flag changes, so every flag is fetched each hour."""
+    server = plain_server(without={"CONDSTORE"})
+    for number in range(3):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    server.add_message("Sent", PLAIN, internal_date=WHEN)
+    assert run(server, cache, clock).swept
+    server.set_flags("INBOX", 1, {"\\Seen"})
+
+    clock.advance(FULL_FLAGS_INTERVAL - timedelta(minutes=1))
+    server.calls.clear()
+    assert run(server, cache, clock).swept
+    assert server.calls.count("UID FETCH") == 0
+    assert json.loads(messages(cache, "INBOX")[0]["flags"]) == []
+
+    clock.advance(timedelta(minutes=1))
+    server.calls.clear()
+    result = run(server, cache, clock)
+
+    assert result.swept
+    flag_fetches = server.calls.matching("fetch_flags")
+    assert {call.folder for call in flag_fetches} == {"INBOX", "Sent"}  # The rest are empty.
+    assert [call.uids for call in flag_fetches if call.folder == "INBOX"] == [(1, 2, 3)]
+    assert server.calls.count("EXAMINE") == 2
+    assert json.loads(messages(cache, "INBOX")[0]["flags"]) == ["\\Seen"]
+    assert server.calls.count("fetch_changed_since") == 0
+
+    server.calls.clear()
+    assert run(server, cache, clock).swept
+    assert server.calls.count("UID FETCH") == 0  # Not due again for an hour.
+
+
+def test_new_mail_without_condstore_doesnt_bring_the_flags_fetch_forward(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """New mail is fetched at once; the other messages' flags still wait for the hour."""
+    server = plain_server(without={"CONDSTORE"})
+    server.add_message("INBOX", note(1), internal_date=WHEN)
+    assert run(server, cache, clock).swept
+    server.add_message("INBOX", note(2), internal_date=WHEN)
+    server.calls.clear()
+
+    assert run(server, cache, clock).swept
+
+    assert server.calls.count("fetch_flags") == 0
+    assert uids(cache, "INBOX") == [1, 2]
+
+
+def test_expunges_are_found_by_diffing_uid_search(cache: sqlite3.Connection, clock: Clock) -> None:
+    """A message another client expunged stays in the cache, no longer present."""
+    server = plain_server()
+    for number in range(4):
+        server.add_message("Archive", note(number), internal_date=WHEN)
+    assert run(server, cache, clock).swept
+    server.expunge("Archive", [2, 3])
+
+    result = run(server, cache, clock)
+
+    assert result.swept
+    (archive,) = [folder for folder in result.folders if folder.folder == "Archive"]
+    assert archive.removed == 2
+    assert uids(cache, "Archive") == [1, 4]
+    assert [row["uid"] for row in messages(cache, "Archive", present=False)] == [2, 3]
+    assert folder_row(cache, "Archive")["messages"] == 2
+
+
+def test_a_uidvalidity_reset_supersedes_the_old_rows_and_fetches_again(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """After a reset, every message is fetched under the new UIDVALIDITY, with no duplicates."""
+    server = plain_server()
+    for number in range(3):
+        server.add_message("Archive", note(number), internal_date=WHEN)
+    server.add_message("Archive", INVOICE, internal_date=WHEN)
+    assert run(server, cache, clock).swept
+    old = folder_row(cache, "Archive")["uidvalidity"]
+    identities = {row["identity"] for row in messages(cache, "Archive")[1:]}
+    server.expunge("Archive", [1])  # Gone before the reset; three messages are left.
+    new = server.reset_uidvalidity("Archive")
+
+    result = run(server, cache, clock)
+
+    assert result.swept
+    (archive,) = [folder for folder in result.folders if folder.folder == "Archive"]
+    assert archive.reset
+    assert archive.new == 3
+    rows = messages(cache, "Archive")
+    assert [(row["uidvalidity"], row["uid"]) for row in rows] == [(new, 1), (new, 2), (new, 3)]
+    assert {row["identity"] for row in rows} == identities
+    assert folder_row(cache, "Archive")["uidvalidity"] == new != old
+    # The old copies of messages fetched again are dropped. The one that left the server stays,
+    # no longer present, as an expunged message would.
+    gone = messages(cache, "Archive", present=False)
+    assert [(row["uidvalidity"], row["uid"], row["superseded"]) for row in gone] == [(old, 1, 1)]
+
+
+def test_a_reset_left_half_done_is_finished_without_duplicates(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A reset interrupted mid-fetch is finished by the next sync, still without duplicates."""
+    server = plain_server()
+    for number in range(5):
+        server.add_message("Archive", note(number), internal_date=WHEN)
+    assert run(server, cache, clock).swept
+    new = server.reset_uidvalidity("Archive")
+    server.fail("fetch_headers", folder="Archive", nth=2, error=ImapCommandError)
+
+    assert not run(server, cache, clock, batch_size=2).swept
+    assert uids(cache, "Archive") == [1, 2]
+
+    assert run(server, cache, clock, batch_size=2).swept
+    rows = messages(cache, "Archive")
+    assert [(row["uidvalidity"], row["uid"]) for row in rows] == [(new, n) for n in range(1, 6)]
+    assert len(query(cache, "SELECT * FROM server_messages")) == 5
+
+
+def test_a_folder_gone_from_the_list_takes_its_messages_with_it(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A folder deleted on the server is no longer listed, and its mail no longer present."""
+    server = plain_server()
+    server.add_message("Archive", note(1), internal_date=WHEN)
+    assert run(server, cache, clock).swept
+
+    result = run(server, cache, clock, doctor=lambda s: Doctored(s, hide={"Archive"}))
+
+    assert result.swept
+    assert folder_row(cache, "Archive")["listed"] == 0
+    assert uids(cache, "Archive") == []
+
+    # Back again, it is fetched afresh rather than trusted from before.
+    server.calls.clear()
+    assert run(server, cache, clock).swept
+    assert uids(cache, "Archive") == [1]
+    assert folder_row(cache, "Archive")["listed"] == 1
+
+
+def test_a_folder_name_with_escape_sequences_is_stored_as_sent(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """The cache keeps a folder's real name; only what reaches a terminal is sanitized."""
+    server = plain_server()
+    name = "Red\x1b[31mAlert\x1b]0;owned\x07"
+    server.add_folder(name)
+    server.add_message(name, note(1), internal_date=WHEN)
+
+    assert run(server, cache, clock).swept
+
+    assert uids(cache, name) == [1]
+
+
+# --- Gmail ------------------------------------------------------------------------------------
+
+
+def test_gmail_sweeps_only_all_mail_trash_and_spam(cache: sqlite3.Connection, clock: Clock) -> None:
+    """INBOX and labels are views of All Mail on Gmail, so only three folders are swept."""
+    server = FakeImapServer(gmail=True)
+    msgid = 1_800_000_000_000_000_111
+    server.add_message(
+        "INBOX", PLAIN, labels={"Receipts"}, gm_msgid=msgid, gm_thrid=7, internal_date=WHEN
+    )
+    server.add_message("[Gmail]/Trash", note(1), internal_date=WHEN)
+    server.add_message("[Gmail]/Spam", note(2), internal_date=WHEN)
+
+    result = run(server, cache, clock)
+
+    assert result.swept
+    assert {call.folder for call in server.calls.matching("STATUS")} == {
+        "[Gmail]/All Mail",
+        "[Gmail]/Spam",
+        "[Gmail]/Trash",
+    }
+    assert {call.folder for call in server.calls.matching("EXAMINE")} == {
+        "[Gmail]/All Mail",
+        "[Gmail]/Spam",
+        "[Gmail]/Trash",
+    }
+    (row,) = messages(cache, "[Gmail]/All Mail")
+    assert row["gm_msgid"] == msgid
+    assert row["gm_thrid"] == 7
+    assert row["identity"] == f"gm:{msgid}"
+    assert json.loads(row["labels"]) == ["Receipts", "\\Inbox"]
+    swept = {r["name"]: r["swept"] for r in query(cache, "SELECT name, swept FROM folders")}
+    assert swept["INBOX"] == swept["Receipts"] == swept["[Gmail]"] == 0
+    assert swept["[Gmail]/All Mail"] == swept["[Gmail]/Trash"] == swept["[Gmail]/Spam"] == 1
+    assert messages(cache, "INBOX") == []
+
+
+def test_gmail_label_changes_arrive_with_the_flag_changes(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """Labeling a message in Gmail changes its row, through CHANGEDSINCE."""
+    server = FakeImapServer(gmail=True)
+    msgid = 1_800_000_000_000_000_222
+    server.add_message("INBOX", PLAIN, gm_msgid=msgid, internal_date=WHEN)
+    assert run(server, cache, clock).swept
+    server.set_labels(msgid, {"\\Inbox", "Travel"})
+    server.calls.clear()
+
+    result = run(server, cache, clock)
+
+    assert result.swept
+    (all_mail,) = [f for f in result.folders if f.folder == "[Gmail]/All Mail"]
+    assert all_mail.changed == 1
+    assert json.loads(messages(cache, "[Gmail]/All Mail")[0]["labels"]) == ["Travel", "\\Inbox"]
+    assert server.calls.count("fetch_changed_since") == 1
+
+
+def test_gmail_trash_counts_as_on_the_server(cache: sqlite3.Connection, clock: Clock) -> None:
+    """Mail deleted in Gmail moves to Trash, where the sweep still finds it."""
+    server = FakeImapServer(gmail=True)
+    msgid = 1_800_000_000_000_000_333
+    server.add_message("INBOX", PLAIN, gm_msgid=msgid, internal_date=WHEN)
+    assert run(server, cache, clock).swept
+    (row,) = messages(cache, "[Gmail]/All Mail")
+    server.expunge("[Gmail]/All Mail", [row["uid"]])  # Gmail moves it to Trash.
+
+    assert run(server, cache, clock).swept
+
+    assert messages(cache, "[Gmail]/All Mail") == []
+    (trashed,) = messages(cache, "[Gmail]/Trash")
+    assert trashed["identity"] == f"gm:{msgid}"
+
+
+@pytest.mark.parametrize("folder", ["INBOX", "Receipts", "[Gmail]/Sent Mail"])
+def test_gmail_views_cant_be_synced_alone(
+    cache: sqlite3.Connection, clock: Clock, folder: str
+) -> None:
+    """On Gmail, sync --folder takes only the swept folders, and says which those are."""
+    server = FakeImapServer(gmail=True)
+    server.add_folder("Receipts")
+
+    result = run(server, cache, clock, folder=folder)
+
+    assert result.error is not None
+    assert "[Gmail]/All Mail" in result.error
+    assert server.calls.count("STATUS") == 0
+
+
+def test_an_unknown_folder_cant_be_synced(cache: sqlite3.Connection, clock: Clock) -> None:
+    """A folder the server doesn't list is an error, not an empty folder."""
+    server = plain_server()
+
+    result = run(server, cache, clock, folder="Nope")
+
+    assert result.error is not None
+    assert "Nope" in result.error
+    assert server.calls.count("STATUS") == 0
+
+
+# --- Progress and cancelling ------------------------------------------------------------------
+
+
+def test_progress_is_reported_through_a_callback(cache: sqlite3.Connection, clock: Clock) -> None:
+    """Each folder reports its start, each batch of headers, and its end."""
+    server = FakeImapServer()
+    for number in range(5):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    events: list[SyncEvent] = []
+
+    run(server, cache, clock, folder="INBOX", progress=events.append, batch_size=2)
+
+    assert events[0] == FolderStarted(ACCOUNT, "INBOX", 1, 1)
+    assert events[1:4] == [
+        HeadersFetched(ACCOUNT, "INBOX", 2, 5),
+        HeadersFetched(ACCOUNT, "INBOX", 4, 5),
+        HeadersFetched(ACCOUNT, "INBOX", 5, 5),
+    ]
+    (finished,) = events[4:]
+    assert isinstance(finished, FolderFinished)
+    assert finished.result.new == 5
+
+
+def test_a_progress_callback_can_cancel_the_sync(cache: sqlite3.Connection, clock: Clock) -> None:
+    """An exception from the callback stops the sync, as Ctrl-C does, leaving no partial batch."""
+    server = FakeImapServer()
+    for number in range(5):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+
+    class Cancelled(Exception):
+        """The user cancelled."""
+
+    def cancel_after_first_batch(event: SyncEvent) -> None:
+        if isinstance(event, HeadersFetched):
+            raise Cancelled
+
+    with pytest.raises(Cancelled):
+        run(server, cache, clock, progress=cancel_after_first_batch, batch_size=2)
+
+    assert uids(cache, "INBOX") == [1, 2]
+    assert folder_row(cache, "INBOX")["stale"] == 1
+    assert account_sweep(cache) is None
+    assert run(server, cache, clock).swept
+    assert uids(cache, "INBOX") == [1, 2, 3, 4, 5]
+
+
+def test_the_batch_size_must_be_positive(cache: sqlite3.Connection, clock: Clock) -> None:
+    """A batch of no messages would never finish."""
+    with pytest.raises(ValueError, match="batch"):
+        run(FakeImapServer(), cache, clock, batch_size=0)
+
+
+# --- The per-account lock ---------------------------------------------------------------------
+
+
+def test_a_second_sync_of_an_account_is_refused_at_once(tmp_path: Path) -> None:
+    """While one sync holds an account's lock, another can't take it, but other accounts can."""
+    with account_lock(tmp_path, "work"):
+        with pytest.raises(SyncAlreadyRunning, match="work"):
+            with account_lock(tmp_path, "work"):
+                pass
+        with account_lock(tmp_path, "personal"):
+            pass
+    with account_lock(tmp_path, "work"):  # Free again.
+        pass
+    assert (tmp_path / "work.lock").stat().st_mode & 0o777 == 0o600
+
+
+def test_the_lock_holds_across_processes(tmp_path: Path) -> None:
+    """The TUI and the CLI are separate processes; the lock keeps them apart."""
+    script = textwrap.dedent(
+        f"""
+        import sys
+        from pathlib import Path
+        from mail_archive.core.sync import account_lock
+        with account_lock(Path({str(tmp_path)!r}), "work"):
+            print("held", flush=True)
+            sys.stdin.readline()
+        """
+    )
+    holder = subprocess.Popen(  # noqa: S603 - this interpreter, on a fixed script
+        [sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    )
+    try:
+        assert holder.stdout is not None and holder.stdin is not None
+        assert holder.stdout.readline().strip() == "held"
+        with pytest.raises(SyncAlreadyRunning):
+            with account_lock(tmp_path, "work"):
+                pass
+        holder.stdin.write("\n")
+        holder.stdin.flush()
+        assert holder.wait(timeout=30) == 0
+    finally:
+        holder.kill()
+        holder.wait()
+        for stream in (holder.stdin, holder.stdout):
+            if stream is not None:
+                stream.close()
+    with account_lock(tmp_path, "work"):
+        pass
+
+
+@pytest.mark.parametrize("bad", ["", "../work", "Work", ".hidden", "a/b"])
+def test_the_lock_takes_only_account_ids(tmp_path: Path, bad: str) -> None:
+    """An account id is a slug; anything else could name a file outside the lock directory."""
+    with pytest.raises(ValueError, match="account id"):
+        with account_lock(tmp_path, bad):
+            pass

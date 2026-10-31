@@ -1337,13 +1337,15 @@ def _folder_name(wire: bytes | str) -> str:
 
     Returns:
         The decoded name, with any spelling of INBOX as ``"INBOX"``. A name that isn't valid
-        modified UTF-7 is read as plain text instead.
+        modified UTF-7 is read as plain text instead, including one that decodes to an
+        unpaired surrogate, which isn't text: it couldn't be stored or printed.
     """
     if isinstance(wire, str):
         name = wire
     else:
         try:
             name = imap_utf7.decode(wire)
+            name.encode("utf-8")  # Raises for an unpaired surrogate, such as from "&2AA-".
         except UnicodeError, ValueError:
             name = _text(wire)
     return "INBOX" if name.upper() == "INBOX" else name

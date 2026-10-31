@@ -34,6 +34,7 @@ from mail_archive.core.imap_adapter import (
     _body_part,
     _envelope,
     _esearch_uids,
+    _folder_name,
     _internal_date,
     _labels,
     _log_in,
@@ -1256,6 +1257,18 @@ def test_labels_are_decoded() -> None:
     for broken in (None, ((b"nested",),)):
         with pytest.raises(_Unreadable):
             _labels(broken)
+
+
+def test_a_name_that_decodes_to_an_unpaired_surrogate_is_read_as_written() -> None:
+    """IMAPClient decodes "&2AA-" to a lone surrogate, which isn't text; the name stays as sent.
+
+    Such a string can't go into SQLite or out to a terminal, so sync would trip over it.
+    """
+    assert _folder_name(b"Odd &2AA-") == "Odd &2AA-"
+    assert _folder_name(b"&2DzcAA-") == chr(0x1F000)  # A valid surrogate pair still decodes.
+    assert _labels((b"&2AA-",)) == {"&2AA-"}
+    for name in (_folder_name(b"&2AA-x"), *_labels((b"x&3AA-",))):
+        name.encode("utf-8")
 
 
 def test_esearch_ranges_are_expanded_within_a_limit() -> None:

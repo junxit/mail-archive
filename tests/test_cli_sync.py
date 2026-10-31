@@ -1,0 +1,481 @@
+"""The sync and account test commands, against the fake server."""
+
+import io
+import sqlite3
+import subprocess
+import sys
+import textwrap
+import time
+from datetime import UTC, datetime
+
+import pytest
+
+from mail_archive import cli
+from mail_archive.cli import main
+from mail_archive.config import Account, data_dir, load_config
+from mail_archive.core.db import CACHE_FILE
+from mail_archive.core.imap import (
+    ImapCommandError,
+    ImapConnectionError,
+    ImapLoginError,
+    ImapSession,
+)
+from mail_archive.core.sync import LOCK_DIR, account_lock
+from mail_archive.credentials import store_password
+from mail_archive.demo.fake_server import FakeImapServer, FakeImapSession
+from tests.core.test_sync import Doctored, plain_server
+from tests.messages import INVOICE, PLAIN, note
+from tests.test_config import write_config
+
+WHEN = datetime(2026, 9, 24, 7, 30, tzinfo=UTC)
+ESC = chr(0x1B)
+BEL = chr(0x07)
+RLO = chr(0x202E)
+
+WORK = """\
+[[accounts]]
+id = "work"
+email = "jade@work.example"
+host = "mail.work.example"
+"""
+
+PERSONAL = """\
+[[accounts]]
+id = "personal"
+email = "jade@example.com"
+host = "imap.gmail.com"
+"""
+
+
+class Terminal(io.StringIO):
+    """A stand-in for stderr when it is a terminal."""
+
+    def isatty(self) -> bool:
+        """Claim to be a terminal."""
+        return True
+
+
+@pytest.fixture
+def servers(monkeypatch: pytest.MonkeyPatch) -> dict[str, FakeImapServer]:
+    """Route each account's sessions to a fake server of its own.
+
+    Returns:
+        The servers by account id; tests add the ones they need.
+    """
+    found: dict[str, FakeImapServer] = {}
+
+    def fake_session(account: Account) -> ImapSession:
+        return found[account.id].connect()
+
+    monkeypatch.setattr(cli, "open_session", fake_session)
+    return found
+
+
+def cache_rows(sql: str, *args: object) -> list[tuple[object, ...]]:
+    """Read the CLI's header cache.
+
+    Args:
+        sql: The query.
+        *args: Its parameters.
+
+    Returns:
+        The rows.
+    """
+    connection = sqlite3.connect(data_dir() / CACHE_FILE)
+    try:
+        return connection.execute(sql, args).fetchall()
+    finally:
+        connection.close()
+
+
+def test_sync_reports_what_changed_and_exits_0(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A sync prints each folder that changed, then a summary, and fills the cache."""
+    write_config(WORK)
+    servers["work"] = server = plain_server()
+    server.add_message("INBOX", PLAIN, internal_date=WHEN)
+    server.add_message("INBOX", note(1), internal_date=WHEN)
+    server.add_message("Archive", INVOICE, internal_date=WHEN)
+
+    assert main(["sync"]) == 0
+
+    captured = capsys.readouterr()
+    assert captured.out.splitlines() == [
+        "Syncing work (mail.work.example)",
+        "  INBOX: 2 new",
+        "  Archive: 1 new",
+        "Synced work: 5 folders, 3 new.",
+    ]
+    assert captured.err == ""
+    assert cache_rows("SELECT count(*) FROM server_messages WHERE present = 1") == [(3,)]
+    assert cache_rows("SELECT last_complete_sweep IS NOT NULL FROM accounts") == [(1,)]
+
+    server.expunge("INBOX", [1])
+    server.set_flags("Archive", 1, {"\\Seen"})
+    assert main(["sync"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "Syncing work (mail.work.example)",
+        "  INBOX: 1 removed",
+        "  Archive: 1 changed",
+        "Synced work: 5 folders, 1 changed, 1 removed.",
+    ]
+
+    assert main(["sync"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "Syncing work (mail.work.example)",
+        "Synced work: 5 folders, nothing changed.",
+    ]
+
+
+def test_sync_of_one_folder(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--folder syncs just that folder, and needs no warning that it isn't a sweep."""
+    write_config(WORK)
+    servers["work"] = server = plain_server()
+    server.add_message("Archive", INVOICE, internal_date=WHEN)
+
+    assert main(["sync", "--folder", "Archive"]) == 0
+
+    captured = capsys.readouterr()
+    assert captured.out.splitlines() == [
+        "Syncing work (mail.work.example)",
+        "  Archive: 1 new",
+        "Synced work: 1 folder, 1 new.",
+    ]
+    assert captured.err == ""
+    assert cache_rows("SELECT last_complete_sweep FROM accounts") == [(None,)]
+
+
+def test_sync_exits_2_when_a_folder_fails(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A folder that fails is named with its reason, and the sync finishes the rest."""
+    write_config(WORK)
+    servers["work"] = server = plain_server()
+    server.add_message("Archive", INVOICE, internal_date=WHEN)
+    server.add_message("Trash", PLAIN, internal_date=WHEN)
+    server.fail("fetch_headers", folder="Archive", error=ImapCommandError)
+
+    assert main(["sync"]) == 2
+
+    out = capsys.readouterr().out.splitlines()
+    assert "  Archive: failed: injected failure in fetch_headers" in out
+    assert "  Trash: 1 new" in out
+    assert out[-1] == "Synced work: 4 folders, 1 new; 1 failed."
+    assert cache_rows("SELECT last_complete_sweep FROM accounts") == [(None,)]
+
+
+def test_sync_exits_1_when_it_cannot_log_in(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A refused login is an error for the account, with the reason; nothing was synced."""
+    write_config(WORK)
+
+    def refuse(account: Account) -> ImapSession:
+        raise ImapLoginError("mail.work.example:993 refused the login: [AUTHENTICATIONFAILED]")
+
+    monkeypatch.setattr(cli, "open_session", refuse)
+
+    assert main(["sync"]) == 1
+
+    err = capsys.readouterr().err
+    assert "mail-archive: error: work: mail.work.example:993 refused the login" in err
+
+
+def test_one_failed_account_of_two_exits_2(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """When one account syncs and another can't, the run finished with failures."""
+    write_config(WORK + "\n" + PERSONAL)
+    servers["work"] = plain_server()
+    servers["personal"] = gmail = FakeImapServer(gmail=True)
+    gmail.fail("list_folders")
+
+    assert main(["sync"]) == 2
+
+    captured = capsys.readouterr()
+    assert "Synced work: 5 folders, nothing changed." in captured.out
+    assert "mail-archive: error: personal: injected failure in list_folders" in captured.err
+
+
+def test_a_dropped_connection_mid_sweep_exits_2(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Folders synced before the connection dropped count; the rest are for next time."""
+    write_config(WORK)
+    servers["work"] = server = plain_server()
+    server.add_message("INBOX", PLAIN, internal_date=WHEN)
+    server.fail("status", folder="Junk")
+
+    assert main(["sync"]) == 2
+
+    captured = capsys.readouterr()
+    assert "  INBOX: 1 new" in captured.out
+    assert "  Junk: failed: injected failure in status" in captured.out
+    assert "mail-archive: error: work: injected failure in status" in captured.err
+
+
+def test_a_concurrent_sync_of_the_account_exits_at_once(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """While another process syncs the account, a second sync says so and stops, unconnected."""
+    write_config(WORK)
+    servers["work"] = server = plain_server()
+    script = textwrap.dedent(
+        f"""
+        import sys
+        from mail_archive.config import data_dir
+        from mail_archive.core.sync import account_lock
+        with account_lock(data_dir() / {LOCK_DIR!r}, "work"):
+            print("held", flush=True)
+            sys.stdin.readline()
+        """
+    )
+    holder = subprocess.Popen(  # noqa: S603 - this interpreter, on a fixed script
+        [sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    )
+    try:
+        assert holder.stdout is not None and holder.stdin is not None
+        assert holder.stdout.readline().strip() == "held"
+        started = time.monotonic()
+        code = main(["sync", "--account", "work"])
+        elapsed = time.monotonic() - started
+        holder.stdin.write("\n")
+        holder.stdin.flush()
+        assert holder.wait(timeout=30) == 0
+    finally:
+        holder.kill()
+        holder.wait()
+        for stream in (holder.stdin, holder.stdout):
+            if stream is not None:
+                stream.close()
+
+    assert code == 1
+    assert elapsed < 5
+    assert "a sync of account 'work' is already running" in capsys.readouterr().err
+    assert len(server.calls) == 0  # It never connected.
+    assert main(["sync", "--account", "work"]) == 0  # Free again.
+
+
+def test_interrupting_a_sync_exits_130_and_keeps_the_cache_consistent(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Ctrl-C mid-sweep returns 130, frees the lock, and leaves the cache fit to resume."""
+    write_config(WORK)
+    servers["work"] = server = plain_server()
+    server.add_message("INBOX", PLAIN, internal_date=WHEN)
+    server.add_message("Archive", INVOICE, internal_date=WHEN)
+
+    def interrupt() -> None:
+        raise KeyboardInterrupt
+
+    server.before("fetch_headers", interrupt, folder="Archive")
+
+    assert main(["sync"]) == 130
+
+    assert cache_rows("PRAGMA integrity_check") == [("ok",)]
+    assert cache_rows(
+        "SELECT f.name, f.stale, f.last_complete_sweep IS NOT NULL, count(m.id) "
+        "FROM folders f LEFT JOIN server_messages m ON m.folder_id = f.id "
+        "WHERE f.name IN ('INBOX', 'Archive') GROUP BY f.name ORDER BY f.name"
+    ) == [("Archive", 1, 0, 0), ("INBOX", 0, 1, 1)]
+    assert cache_rows("SELECT last_complete_sweep FROM accounts") == [(None,)]
+    with account_lock(data_dir() / LOCK_DIR, "work"):
+        pass  # Released.
+
+    capsys.readouterr()
+    assert main(["sync"]) == 0
+    assert cache_rows("SELECT count(*) FROM server_messages WHERE present = 1") == [(2,)]
+    assert cache_rows("SELECT last_complete_sweep IS NOT NULL FROM accounts") == [(1,)]
+
+
+def test_a_folder_name_with_escape_sequences_prints_inert(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Escape sequences and bidirectional controls in a folder name reach the terminal inert."""
+    write_config(WORK)
+    servers["work"] = server = plain_server()
+    name = f"Bills{ESC}[2J{ESC}]0;owned{BEL}{RLO}fdp.exe"
+    server.add_folder(name)
+    server.add_message(name, INVOICE, internal_date=WHEN)
+    server.add_folder(f"Late{ESC}[31m")
+    server.fail("fetch_headers", folder=f"Late{ESC}[31m", error=ImapCommandError(f"NO {ESC}[5m"))
+    server.add_message(f"Late{ESC}[31m", PLAIN, internal_date=WHEN)
+
+    assert main(["sync"]) == 2
+
+    captured = capsys.readouterr()
+    for text in (captured.out, captured.err):
+        assert ESC not in text
+        assert BEL not in text
+        assert RLO not in text
+    assert "  Bills[2J]0;ownedfdp.exe: 1 new" in captured.out
+    assert "  Late[31m: failed: NO [5m" in captured.out
+
+
+def test_account_test_reports_capabilities_and_folders(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """account test logs in and prints what the server offers, changing nothing."""
+    write_config(WORK)
+    servers["work"] = server = plain_server()
+
+    assert main(["account", "test", "work"]) == 0
+
+    out = capsys.readouterr().out.splitlines()
+    assert out == [
+        "work: logged in to mail.work.example:993 with TLS.",
+        f"  Capabilities: {' '.join(sorted(server.capabilities))}",
+        "  Folders: 5",
+    ]
+    assert {call.command for call in server.calls} <= {None, "LIST", "LOGOUT"}
+
+
+def test_account_test_prints_server_strings_inert(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A capability name from the server is sanitized before it is printed."""
+    write_config(WORK)
+    server = plain_server()
+
+    class Hostile(Doctored):
+        def capabilities(self) -> frozenset[str]:
+            return frozenset({f"IMAP4REV1{ESC}]0;owned{BEL}"})
+
+    def hostile(account: Account) -> ImapSession:
+        session: FakeImapSession = server.connect()
+        return Hostile(session)
+
+    monkeypatch.setattr(cli, "open_session", hostile)
+
+    assert main(["account", "test"]) == 0
+
+    out = capsys.readouterr().out
+    assert ESC not in out and BEL not in out
+    assert "  Capabilities: IMAP4REV1]0;owned" in out
+
+
+def test_account_test_exits_1_when_a_login_fails(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Each account is tried; one that fails is named with the reason."""
+    write_config(WORK + "\n" + PERSONAL)
+    server = plain_server()
+
+    def open_session(account: Account) -> ImapSession:
+        if account.id == "personal":
+            raise ImapConnectionError(f"couldn't connect to imap.gmail.com:993: {ESC}[1mno")
+        return server.connect()
+
+    monkeypatch.setattr(cli, "open_session", open_session)
+
+    assert main(["account", "test"]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out.startswith("work: logged in to mail.work.example:993 with TLS.")
+    assert "error: personal: couldn't connect to imap.gmail.com:993: [1mno" in captured.err
+
+
+def test_sync_warns_when_a_sweep_cant_be_complete(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """When Gmail hides Trash from IMAP, the sync works but says why it isn't a full sweep."""
+    write_config(PERSONAL)
+    server = FakeImapServer(gmail=True)
+    server.add_message("INBOX", PLAIN, internal_date=WHEN)
+    monkeypatch.setattr(
+        cli, "open_session", lambda account: Doctored(server.connect(), hide={"[Gmail]/Trash"})
+    )
+
+    assert main(["sync"]) == 0
+
+    captured = capsys.readouterr()
+    assert "Synced personal: 2 folders, 1 new." in captured.out
+    assert "mail-archive: warning: personal: Gmail's Trash is not shown over IMAP" in captured.err
+    assert "'Show in IMAP'" in captured.err
+
+
+@pytest.mark.parametrize(
+    ("config", "argv", "code", "message"),
+    [
+        (WORK, ["sync", "--account", "nope"], 1, "there's no account with the id 'nope'"),
+        (WORK + "\n" + PERSONAL, ["sync", "--folder", "INBOX"], 2, "--folder needs --account"),
+        ("", ["sync"], 1, "No accounts yet"),
+        ("", ["account", "test"], 1, "No accounts yet"),
+        (WORK, ["account", "test", "nope"], 1, "there's no account with the id 'nope'"),
+    ],
+)
+def test_sync_and_account_test_refuse_what_they_cant_do(
+    servers: dict[str, FakeImapServer],
+    capsys: pytest.CaptureFixture[str],
+    config: str,
+    argv: list[str],
+    code: int,
+    message: str,
+) -> None:
+    """Unknown accounts, an ambiguous --folder and an empty config are each explained."""
+    write_config(config)
+
+    assert main(argv) == code
+
+    assert message in capsys.readouterr().err
+
+
+def test_a_folder_the_server_lacks_is_an_error(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--folder with a name the server doesn't list fails, saying which folders exist."""
+    write_config(WORK)
+    servers["work"] = plain_server()
+
+    assert main(["sync", "--folder", "Nope"]) == 1
+
+    err = capsys.readouterr().err
+    assert "can't sync folder 'Nope'" in err
+    assert "Archive" in err
+
+
+def test_sync_shows_progress_on_a_terminal(
+    servers: dict[str, FakeImapServer],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """On a terminal, progress goes to stderr on one rewritten line, and is cleared after."""
+    write_config(WORK)
+    servers["work"] = server = plain_server()
+    for number in range(3):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    terminal = Terminal()
+    monkeypatch.setattr("sys.stderr", terminal)
+
+    assert main(["sync", "--folder", "INBOX"]) == 0
+
+    shown = terminal.getvalue()
+    assert "\r  INBOX (1 of 1)" in shown
+    assert "\r  INBOX: fetched 3 of 3" in shown
+    assert shown.endswith("\r")
+    assert "fetched" not in capsys.readouterr().out
+
+
+def test_open_session_logs_in_as_the_account(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The CLI's session uses the account's server, TLS mode, username and stored password."""
+    write_config(WORK + 'tls = "starttls"\nusername = "jade"\n')
+    (account,) = load_config().accounts
+    store_password("work", "app-" + "pass")
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    def fake_connect(*args: object, **kwargs: object) -> str:
+        calls.append((args, kwargs))
+        return "session"
+
+    monkeypatch.setattr("mail_archive.core.imap_adapter.connect", fake_connect)
+
+    assert cli.open_session(account) == "session"
+
+    ((args, kwargs),) = calls
+    assert args == ("mail.work.example", 143)
+    assert kwargs["tls"] == "starttls"
+    login = kwargs["login"]
+    assert (login.username, login.password) == ("jade", "app-" + "pass")
