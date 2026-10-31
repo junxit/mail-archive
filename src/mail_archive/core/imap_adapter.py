@@ -482,11 +482,11 @@ def _log_in(client: GuardedIMAPClient, login: PasswordLogin | SaslLogin, where: 
         unreadable = True
     except (OSError, imaplib.IMAP4.error) as error:
         failed = _reason(error)
-    if plain is not None and plain.cancelled:
+    if plain is not None and plain.canceled:
         # The server broke PLAIN's one-message rule, so the login failed, whatever the server
         # said after the cancel.
         raise ImapConnectionError(
-            f"{where} asked for more than PLAIN's one message, so mail-archive cancelled the login"
+            f"{where} asked for more than PLAIN's one message, so mail-archive canceled the login"
         )
     if refused is not None:
         raise ImapLoginError(f"{where} refused the login: {refused}")
@@ -507,7 +507,7 @@ class _Plain:
     which imaplib sends as ``*`` to cancel the login.
 
     Attributes:
-        cancelled: Whether a second challenge came, so the login was cancelled.
+        canceled: Whether a second challenge came, so the login was canceled.
     """
 
     def __init__(self, login: PasswordLogin) -> None:
@@ -518,7 +518,7 @@ class _Plain:
         """
         self._login = login
         self._answered = False
-        self.cancelled = False
+        self.canceled = False
 
     def __call__(self, challenge: bytes) -> bytes | None:
         """Answer a challenge from the server.
@@ -530,7 +530,7 @@ class _Plain:
             The message the first time, and None after that, which cancels the login.
         """
         if self._answered:
-            self.cancelled = True
+            self.canceled = True
             return None
         self._answered = True
         return b"\0" + self._login.username.encode() + b"\0" + self._login.password.encode()

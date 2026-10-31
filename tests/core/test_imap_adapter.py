@@ -493,13 +493,13 @@ def test_a_plain_login_cant_send_is_refused_unsent(
 
 def test_plain_answers_one_challenge_and_cancels_any_other() -> None:
     """PLAIN has one message, so a second challenge gets None, which imaplib sends as ``*``,
-    and the responder notes that it cancelled."""
+    and the responder notes that it canceled."""
     respond = _Plain(PasswordLogin("inés", NON_ASCII_PASSWORD))
     assert respond(b"") == "\0inés\0".encode() + NON_ASCII_PASSWORD.encode()
-    assert not respond.cancelled
+    assert not respond.canceled
     assert respond(b"") is None
     assert respond(b"more") is None
-    assert respond.cancelled
+    assert respond.canceled
 
 
 def test_a_challenge_that_isnt_base64_ends_the_login(server: ScriptedServer) -> None:
@@ -572,7 +572,7 @@ def test_a_reply_the_login_cant_read_is_a_connection_error(
 
 
 @pytest.mark.parametrize(
-    "answer", [b"BAD AUTHENTICATE cancelled", b"OK Logged in"], ids=["BAD", "OK"]
+    "answer", [b"BAD AUTHENTICATE canceled", b"OK Logged in"], ids=["BAD", "OK"]
 )
 def test_a_second_plain_challenge_cancels_the_login(server: ScriptedServer, answer: bytes) -> None:
     """PLAIN has one message, so the client answers a second challenge with ``*``. Whatever the
