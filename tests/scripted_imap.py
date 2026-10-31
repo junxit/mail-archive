@@ -267,7 +267,11 @@ class ScriptedServer:
                 b'* LIST (\\HasNoChildren \\Sent) "/" Sent\r\n' + ok
             )
         if name == "STATUS":
-            return b"* STATUS INBOX (MESSAGES 2 UIDNEXT 9 UIDVALIDITY 7 HIGHESTMODSEQ 40)\r\n" + ok
+            folder = _first_argument(command.partition(b" STATUS ")[2])
+            return (
+                b"* STATUS %s (MESSAGES 2 UIDNEXT 9 UIDVALIDITY 7 HIGHESTMODSEQ 40)\r\n" % (folder)
+                + ok
+            )
         if name == "EXAMINE":
             return (
                 b"* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)\r\n"
@@ -282,6 +286,23 @@ class ScriptedServer:
                 return b'* ESEARCH (TAG "%s") UID ALL 3,5:6\r\n' % _b(tag) + ok
             return b"* SEARCH 6 3 5\r\n" + ok
         return ok
+
+
+def _first_argument(args: bytes) -> bytes:
+    """Take a command's first argument, as it was written: a quoted string or an atom.
+
+    Args:
+        args: The arguments.
+
+    Returns:
+        The first one, its quotes included.
+    """
+    if not args.startswith(b'"'):
+        return args.partition(b" ")[0]
+    end = 1
+    while end < len(args) and args[end : end + 1] != b'"':
+        end += 2 if args[end : end + 1] == b"\\" else 1
+    return args[: end + 1]
 
 
 def _b(text: str) -> bytes:

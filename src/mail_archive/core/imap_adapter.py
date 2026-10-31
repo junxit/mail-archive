@@ -100,6 +100,9 @@ logger = logging.getLogger(__name__)
 # The start of an untagged FETCH reply in imaplib's data: its sequence number. The rest of a
 # reply that holds literals comes in further items, which start with a space or ")".
 _REPLY_START = re.compile(rb"[0-9]+(?: |\Z)")
+# Control characters a folder name can't carry back to the server in a quoted string; a tab
+# can.
+_CONTROL = re.compile(rb"[\x00-\x08\x0a-\x1f\x7f]")
 _HEADER_FIELDS_ITEM = f"BODY.PEEK[HEADER.FIELDS ({' '.join(HEADER_FIELDS)})]"
 _GMAIL_ITEMS = ("X-GM-MSGID", "X-GM-THRID", "X-GM-LABELS")
 # What Dovecot and UW-IMAP put in an envelope for an address that has no domain.
@@ -478,6 +481,9 @@ class ReadOnlyImapSession:
     def status(self, folder: str) -> FolderStatus:
         """Read a folder's counters with ``STATUS``.
 
+        Only the reply that names this folder counts, so an unsolicited STATUS for another one
+        can't stand in for it.
+
         Args:
             folder: The folder's name.
 
@@ -489,7 +495,12 @@ class ReadOnlyImapSession:
         items = ["MESSAGES", "UIDNEXT", "UIDVALIDITY"]
         if self._condstore:
             items.append("HIGHESTMODSEQ")
-        reply = self._call(lambda: self._client.folder_status(wire, items))
+        reply = self._call(
+            lambda: _status_reply(
+                self._command("STATUS", _quoted(wire), f"({' '.join(items)})", reply="STATUS"),
+                wire,
+            )
+        )
         return FolderStatus(
             messages=_count(reply, b"MESSAGES"),
             uidnext=_count(reply, b"UIDNEXT"),
@@ -682,9 +693,10 @@ class ReadOnlyImapSession:
             What it returns.
 
         Raises:
-            ImapConnectionError: If the connection fails, or the server breaks the protocol.
-                The session is over.
-            ImapCommandError: If the server refuses a command. The session goes on.
+            ImapConnectionError: If the connection fails, the server breaks the protocol, or a
+                reply can't be read. The session is over.
+            ImapCommandError: If the server refuses a command with a tagged ``NO`` or ``BAD``,
+                or a command can't be sent. The session goes on.
             ReadOnlyViolation: If the guard refuses something. The session is over.
         """
         self._require_open()
@@ -697,15 +709,34 @@ class ReadOnlyImapSession:
             self._drop()
             raise ImapConnectionError(str(error)) from error
         except imaplib.IMAP4.error as error:
+            if self._unanswered():
+                # The command never got its tagged reply, as when a line was too long to
+                # read: whatever is left of the reply would be read as the next one's.
+                self._drop()
+                raise ImapConnectionError(str(error)) from error
             raise ImapCommandError(str(error)) from error
         except OSError as error:
             self._drop()
             raise ImapConnectionError(_reason(error)) from error
+        except ImapError:
+            raise  # This class's own check, already the right kind of error.
+        except ValueError, LookupError, TypeError:
+            # IMAPClient couldn't read a reply, such as [UIDVALIDITY abc].
+            self._drop()
+            raise ImapConnectionError("the server sent a reply that couldn't be read") from None
         except BaseException:
             # The guard refused something, the user interrupted, or a bug: either way the
             # connection may be out of step with the server, so it isn't used again.
             self._drop()
             raise
+
+    def _unanswered(self) -> bool:
+        """Whether a command sent on the connection is still waiting for its tagged reply.
+
+        Returns:
+            True if imaplib holds a tag with no reply.
+        """
+        return any(reply is None for reply in self._client._imap.tagged_commands.values())
 
     def _drop(self) -> None:
         """End the session and close its connection, without logging out."""
@@ -745,7 +776,7 @@ class ReadOnlyImapSession:
 
         Raises:
             ImapCommandError: If the name can't be sent, because the server listed it in raw
-                8-bit bytes.
+                8-bit bytes or with control characters.
         """
         if folder.upper() == "INBOX":
             return b"INBOX"
@@ -754,6 +785,11 @@ class ReadOnlyImapSession:
             wire = imap_utf7.encode(folder)
         if not wire.isascii():
             raise ImapCommandError("the server listed this folder's name in a form it can't take")
+        if _CONTROL.search(wire):
+            raise ImapCommandError(
+                "the server listed this folder's name with control characters, so it can't be "
+                "sent back"
+            )
         return wire
 
     def _flag_items(self) -> list[str]:
@@ -980,6 +1016,46 @@ def _split_replies(data: list[object]) -> list[list[object]]:
         else:
             replies[-1].append(item)
     return replies
+
+
+def _quoted(wire: bytes) -> str:
+    """Write a folder name as an IMAP quoted string.
+
+    Args:
+        wire: The name, in ASCII without control characters, as :meth:`_wire_name` gives it.
+
+    Returns:
+        The quoted string.
+    """
+    return '"' + wire.decode("ascii").replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _status_reply(data: list[object], wire: bytes) -> dict[bytes, object]:
+    """Find the STATUS reply about one folder, among any about others.
+
+    Args:
+        data: The untagged STATUS data, as imaplib holds it.
+        wire: The folder's name as it was sent.
+
+    Returns:
+        The reply's items, keyed by name in uppercase.
+
+    Raises:
+        ImapCommandError: If no reply names the folder.
+        ProtocolError: If the replies can't be parsed.
+    """
+    parsed = parse_response(data)
+    wanted = _folder_name(wire)
+    for name, items in zip(parsed[::2], parsed[1::2], strict=False):
+        if not isinstance(items, tuple) or not isinstance(name, bytes | str | int):
+            continue
+        if _folder_name(name if isinstance(name, bytes | str) else str(name)) == wanted:
+            return {
+                key.upper(): value
+                for key, value in zip(items[::2], items[1::2], strict=False)
+                if isinstance(key, bytes)
+            }
+    raise ImapCommandError("the server's STATUS reply was about another folder")
 
 
 def _esearch_uids(data: list[object]) -> list[int]:

@@ -800,6 +800,78 @@ def test_a_failed_examine_leaves_no_folder_open(
         session.search_all_uids()
 
 
+@pytest.mark.parametrize("name", [b"ab\r\ncd", b"ab\x00cd", b"ab\x1bcd", b"ab\x7fcd"])
+def test_a_folder_name_with_control_characters_isnt_sent_back(
+    server: ScriptedServer, session: ReadOnlyImapSession, name: bytes
+) -> None:
+    """A name LIST gave with control characters can't be sent: ImapCommandError, and the
+    session goes on."""
+    server.replies["LIST"] = reply(b'* LIST () "/" %s\r\n' % literal(name))
+    (folder,) = session.list_folders()
+    sent = bytes(server.received)
+    with pytest.raises(ImapCommandError, match="control"):
+        session.status(folder.name)
+    with pytest.raises(ImapCommandError, match="control"):
+        session.examine(folder.name)
+    assert bytes(server.received) == sent
+    assert session.status("INBOX").messages == 2
+
+
+def test_a_tab_in_a_listed_name_is_sent_back(
+    server: ScriptedServer, session: ReadOnlyImapSession
+) -> None:
+    """A tab can go in a quoted string, so a name holding one still works."""
+    server.replies["LIST"] = reply(b'* LIST () "/" "Tab\tbed"\r\n')
+    (folder,) = session.list_folders()
+    server.replies["STATUS"] = reply(
+        b'* STATUS "Tab\tbed" (MESSAGES 1 UIDNEXT 2 UIDVALIDITY 3 HIGHESTMODSEQ 4)\r\n'
+    )
+    assert session.status(folder.name) == FolderStatus(1, 2, 3, 4)
+
+
+def test_a_malformed_reply_ends_the_session(
+    server: ScriptedServer, session: ReadOnlyImapSession
+) -> None:
+    """A reply IMAPClient can't read, such as a UIDVALIDITY that isn't a number, raises
+    ImapConnectionError, not a bare ValueError."""
+    server.replies["EXAMINE"] = lambda tag, command: (
+        b"* 1 EXISTS\r\n* OK [UIDVALIDITY abc] UIDs valid\r\n"
+        b"%s OK [READ-ONLY] Examine completed\r\n" % tag.encode()
+    )
+    with pytest.raises(ImapConnectionError):
+        session.examine("INBOX")
+    with pytest.raises(ImapConnectionError):
+        session.list_folders()
+
+
+def test_a_line_too_long_to_read_ends_the_session(
+    server: ScriptedServer, session: ReadOnlyImapSession
+) -> None:
+    """imaplib stops reading a line over its limit, so the rest is left unread and the
+    connection is out of step: ImapConnectionError, and the session is over."""
+    server.replies["LIST"] = reply(b'* LIST () "/" "%s"\r\n' % (b"x" * 1_100_000))
+    with pytest.raises(ImapConnectionError):
+        session.list_folders()
+    assert server.closed
+    with pytest.raises(ImapConnectionError):
+        session.status("INBOX")
+
+
+def test_status_reads_the_reply_for_the_folder_asked_about(
+    server: ScriptedServer, session: ReadOnlyImapSession
+) -> None:
+    """Another folder's STATUS reply, before or after, isn't taken for the one asked about."""
+    other = b"* STATUS Other (MESSAGES 99 UIDNEXT 99 UIDVALIDITY 99 HIGHESTMODSEQ 99)\r\n"
+    inbox = b"* STATUS INBOX (MESSAGES 2 UIDNEXT 9 UIDVALIDITY 7 HIGHESTMODSEQ 40)\r\n"
+    for data in (inbox + other, other + inbox):
+        server.replies["STATUS"] = reply(data)
+        assert session.status("INBOX") == FolderStatus(2, 9, 7, 40)
+    server.replies["STATUS"] = reply(other)
+    with pytest.raises(ImapCommandError, match="another folder"):
+        session.status("INBOX")
+    assert session.list_folders()
+
+
 def test_logout_ends_the_session(server: ScriptedServer) -> None:
     """LOGOUT is sent once; afterwards every call raises ImapConnectionError."""
     session = ReadOnlyImapSession(plain_client())
