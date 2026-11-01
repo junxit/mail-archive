@@ -345,11 +345,12 @@ terminal. That includes subjects, names, addresses, bodies, folder names and fil
   keeping newlines and tabs. It also strips the Unicode bidirectional controls U+202A–U+202E and
   U+2066–U+2069, which can make a subject or a name display reordered. It strips DEL (U+007F)
   too, and replaces an unpaired surrogate, which can't be printed, with U+FFFD.
-  - One-line fields (subjects, names, addresses, folder names and file names) also have each
-    line break (CR, LF, U+0085, U+2028 and U+2029) replaced with a space, so text from mail or a
-    server can't forge extra lines of output. Bodies keep newlines and tabs. #57 implements it.
+  - One-line fields (subjects, names, addresses, folder names, file names and server messages)
+    also have each line break (CR, LF, U+0085, U+2028 and U+2029) replaced with a space, so text
+    from mail or a server can't forge extra lines of output. Bodies keep newlines and tabs.
+    #57 implements it.
   - Extended 2026-10-31 to the bidirectional controls, DEL, unpaired surrogates and one-line
-    fields.
+    fields, and, on 2026-11-01, to server messages.
 - **Rendering.** The TUI renders such strings as Rich `Text`, never as markup built from mail
   content.
 - **Owner.** #3 adds the sanitizer, because sync is the first code that prints server-supplied
