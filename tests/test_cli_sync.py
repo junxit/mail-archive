@@ -1,6 +1,9 @@
 """The sync and account test commands, against the fake server."""
 
+import dataclasses
 import io
+import logging
+import re
 import sqlite3
 import subprocess
 import sys
@@ -20,11 +23,12 @@ from mail_archive.core.imap import (
     ImapLoginError,
     ImapSession,
 )
-from mail_archive.core.models import FolderInfo
+from mail_archive.core.logs import LOG_FILE
+from mail_archive.core.models import FolderInfo, IdentityRow
 from mail_archive.core.sync import LOCK_DIR, account_lock
 from mail_archive.credentials import store_password
 from mail_archive.demo.fake_server import FakeImapServer, FakeImapSession
-from tests.core.test_sync import Doctored, plain_server
+from tests.core.test_sync import LONE_SURROGATE, Doctored, plain_server, unstorable_subject
 from tests.messages import INVOICE, PLAIN, note
 from tests.test_config import write_config
 
@@ -671,6 +675,137 @@ def test_the_cli_prints_server_strings_through_safe_line_alone() -> None:
     """
     assert not hasattr(cli, "safe_text")
     assert callable(cli.safe_line)
+
+
+# --- Log messages (D20): line breaks in server strings can't forge lines of the log -----------
+
+# How each record starts in the log file: its time, its level and its logger.
+RECORD_START = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} [A-Z]+ [\w.]+: ")
+
+
+def logged(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """Check that each record a command logged is one line, in the log file too.
+
+    Python's str.splitlines() splits at every line break D20 names, and at a few more.
+
+    Args:
+        caplog: The records.
+
+    Returns:
+        Each record's message.
+    """
+    messages = [record.getMessage() for record in caplog.records]
+    for message in messages:
+        assert message.splitlines() == [message]
+    lines = (data_dir() / "logs" / LOG_FILE).read_bytes().decode().splitlines()
+    assert len(lines) == len(messages)
+    for line in lines:
+        assert RECORD_START.match(line), line
+    return messages
+
+
+def test_folder_names_and_their_errors_log_on_one_line(
+    servers: dict[str, FakeImapServer], caplog: pytest.LogCaptureFixture
+) -> None:
+    """A folder's name, its error from the server, and the error that stops a sync each log on
+    one line, however they break."""
+    write_config(WORK)
+    servers["work"] = server = plain_server()
+    bills, late, lost = f"Bills {SEVEN_LINES}", f"Late {SEVEN_LINES}", f"Lost {SEVEN_LINES}"
+    for name, message in ((bills, INVOICE), (late, PLAIN), (lost, note(1))):
+        server.add_folder(name)
+        server.add_message(name, message, internal_date=WHEN)
+    server.fail("fetch_headers", folder=late, error=ImapCommandError(f"NO {SEVEN_LINES}"))
+    server.fail("status", folder=lost, error=ImapConnectionError(f"lost {SEVEN_LINES}"))
+
+    with caplog.at_level(logging.INFO, logger="mail_archive"):
+        assert main(["sync"]) == 2
+
+    messages = logged(caplog)
+    assert f"synced Bills {ONE_LINE}: 1 new, 0 changed, 0 removed" in messages
+    assert f"couldn't sync Late {ONE_LINE}: NO {ONE_LINE}" in messages
+    assert f"sync of work stopped: lost {ONE_LINE}" in messages
+
+
+def test_messages_whose_headers_cant_be_read_log_on_one_line(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Each message whose header row can't be read or stored is named on one line, with its
+    folder's name, and so is the server's refusal of the minimal fetch.
+
+    In one folder, UID 1's header row can't be read, and UID 2's and UID 3's can't be stored, so
+    they get minimal rows, except that UID 3's can't be stored either. In the other, the server
+    refuses the minimal fetch.
+    """
+    write_config(WORK)
+    server = plain_server()
+    odd, refused = f"Odd {SEVEN_LINES}", f"Refused {SEVEN_LINES}"
+    for name in (odd, refused):
+        server.add_folder(name)
+    for number in range(3):
+        server.add_message(odd, note(number), internal_date=WHEN)
+    server.add_message(refused, note(3), internal_date=WHEN)
+    server.fail("fetch_identities", folder=refused, error=ImapCommandError(f"NO {SEVEN_LINES}"))
+
+    def unstorable_id(row: IdentityRow) -> IdentityRow:
+        if row.uid != 3:
+            return row
+        return dataclasses.replace(row, message_id=f"<{LONE_SURROGATE}@example.com>")
+
+    def doctor(account: Account) -> Doctored:
+        return Doctored(
+            server.connect(),
+            drop_rows={1},
+            rows=lambda row: unstorable_subject(3)(unstorable_subject(2)(row)),
+            identities=unstorable_id,
+        )
+
+    monkeypatch.setattr(cli, "open_session", doctor)
+
+    with caplog.at_level(logging.INFO, logger="mail_archive"):
+        assert main(["sync"]) == 2
+
+    messages = logged(caplog)
+    unicode = "since it holds text that isn't valid Unicode"
+    for line in (
+        f"left out UID 2 of Odd {ONE_LINE}: its header row can't be stored, {unicode}",
+        f"left out UID 3 of Odd {ONE_LINE}: its header row can't be stored, {unicode}",
+        f"cached UID 1 of Odd {ONE_LINE} by its identity alone: its header row can't be read "
+        "or stored",
+        f"cached UID 2 of Odd {ONE_LINE} by its identity alone: its header row can't be read "
+        "or stored",
+        f"left out UID 3 of Odd {ONE_LINE}: its minimal row can't be stored either, {unicode}",
+        f"couldn't read UID 3 of Odd {ONE_LINE}, not even enough to identify it",
+        f"the server refused the minimal fetch in Refused {ONE_LINE}: NO {ONE_LINE}",
+        f"couldn't read UID 1 of Refused {ONE_LINE}, not even enough to identify it",
+    ):
+        assert line in messages
+    assert LONE_SURROGATE not in "".join(messages)
+
+
+def test_why_a_sweep_isnt_complete_logs_on_one_line(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Why a sweep isn't complete can name a folder, and logs on one line, however that breaks."""
+    write_config(WORK)
+    server = plain_server()
+    name = f"Bills {SEVEN_LINES}"
+    server.add_folder(name)
+
+    def twice(listed: list[FolderInfo]) -> list[FolderInfo]:
+        return [*listed, *(folder for folder in listed if folder.name == name)]
+
+    monkeypatch.setattr(
+        cli, "open_session", lambda account: Doctored(server.connect(), folders=twice)
+    )
+
+    with caplog.at_level(logging.INFO, logger="mail_archive"):
+        assert main(["sync"]) == 0
+
+    (warning,) = [line for line in logged(caplog) if line.startswith("no complete sweep")]
+    assert warning.startswith(
+        f"no complete sweep of work: the server lists more than one folder named 'Bills {ONE_LINE}'"
+    )
 
 
 @pytest.mark.parametrize(

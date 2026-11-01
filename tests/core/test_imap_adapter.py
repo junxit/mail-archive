@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 import imapclient
 import pytest
 import rich
+from imapclient import imap_utf7
 from imapclient.exceptions import LoginError
 from imapclient.imapclient import Quota
 from rich.console import Console
@@ -647,6 +648,20 @@ def test_capabilities_that_cant_be_read_are_a_connection_error(server: ScriptedS
     assert caught.value.__context__ is None
 
 
+def test_an_attribute_error_from_the_guard_at_login_stays_a_bug(
+    server: ScriptedServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The CAPABILITY that IMAPClient sends before login, after STARTTLS, goes through the
+    guard. An AttributeError there is a bug in mail-archive, not capabilities that couldn't be
+    read, so it isn't an ImapConnectionError, and nothing reaches the server."""
+    client = plain_client(login=False)
+    client._starttls_done = True  # As after STARTTLS, so the capabilities are asked for again.
+    monkeypatch.setattr(client._imap, "wire_guard", None)  # A bug: the guard is gone.
+    with pytest.raises(AttributeError, match="'outgoing'"):
+        _log_in(client, PasswordLogin("ines", PASSWORD), "x:143")
+    assert server.commands == []
+
+
 @pytest.mark.parametrize(
     ("password", "command"),
     [(PASSWORD, "LOGIN"), (NON_ASCII_PASSWORD, "AUTHENTICATE")],
@@ -963,6 +978,90 @@ def test_the_session_reads_capabilities_and_enables_condstore(
     assert server.commands == before
 
 
+def test_capabilities_that_cant_be_read_after_login_end_the_session(
+    server: ScriptedServer,
+) -> None:
+    """When the login's reply carries no capabilities, the session asks for them. If the server
+    answers with only the tagged OK, IMAPClient raises AttributeError, which is an
+    ImapConnectionError instead, raised from None as for any reply that can't be read, and the
+    connection is closed.
+
+    imaplib 3.15 asks for them itself as the login completes, so here only the session's own
+    CAPABILITY gets the bare OK.
+    """
+    server.replies["LOGIN"] = lambda tag, command: b"%s OK Logged in\r\n" % tag.encode()
+    client = plain_client()
+    server.replies["CAPABILITY"] = lambda tag, command: b"%s OK done\r\n" % tag.encode()
+    with pytest.raises(ImapConnectionError, match="couldn't be read") as caught:
+        ReadOnlyImapSession(client)
+    assert server.commands[0] == "LOGIN"
+    assert server.commands[-1] == "CAPABILITY"
+    assert caught.value.__suppress_context__
+    assert server.closed
+
+
+def a_bug_in_this_module(
+    monkeypatch: pytest.MonkeyPatch, session: ReadOnlyImapSession
+) -> Callable[[], object]:
+    """Pass folder names on as text, unencoded, as a bug would, so _quoted() calls decode() on a
+    str, inside the session's _call().
+
+    Args:
+        monkeypatch: For the session.
+        session: The session.
+
+    Returns:
+        A call that reaches the bug.
+    """
+    monkeypatch.setattr(session, "_wire_name", lambda folder: folder)
+    return lambda: session.status("INBOX")
+
+
+def a_bug_in_the_guard(
+    monkeypatch: pytest.MonkeyPatch, session: ReadOnlyImapSession
+) -> Callable[[], object]:
+    """Lose the connection's guard, as a bug would, so the guard's send(), which runs inside
+    IMAPClient's command, reaches for an attribute of None.
+
+    Args:
+        monkeypatch: For the session's connection.
+        session: The session.
+
+    Returns:
+        A call that reaches the bug.
+    """
+    monkeypatch.setattr(session._client._imap, "wire_guard", None)
+    return session.list_folders
+
+
+@pytest.mark.parametrize(
+    ("bug", "message"),
+    [
+        (a_bug_in_this_module, "'str' object has no attribute 'decode'"),
+        (a_bug_in_the_guard, "'NoneType' object has no attribute 'outgoing'"),
+    ],
+    ids=["this module", "the guard"],
+)
+def test_an_attribute_error_from_mail_archive_stays_a_bug(
+    server: ScriptedServer,
+    session: ReadOnlyImapSession,
+    monkeypatch: pytest.MonkeyPatch,
+    bug: Callable[[pytest.MonkeyPatch, ReadOnlyImapSession], Callable[[], object]],
+    message: str,
+) -> None:
+    """Only an AttributeError from IMAPClient's own code reads as a reply that couldn't be read.
+
+    One from mail-archive's code, in this module or in the guard, inside an IMAPClient command,
+    is a bug, so it stays an AttributeError. The session is over all the same.
+    """
+    call = bug(monkeypatch, session)
+    with pytest.raises(AttributeError, match=re.escape(message)):
+        call()
+    assert server.closed
+    with pytest.raises(ImapConnectionError):
+        session.list_folders()
+
+
 def test_the_session_reads_folders_status_and_examine(session: ReadOnlyImapSession) -> None:
     """LIST, STATUS and EXAMINE replies become the models."""
     assert session.list_folders() == [
@@ -1064,6 +1163,32 @@ def test_inbox_in_another_spelling_is_listed_too(
     assert "rename the folder that isn't INBOX in another mail client" in caplog.text
     session.status("Inbox")
     assert b'STATUS "INBOX" (' in server.received
+
+
+def test_a_warning_about_names_that_decode_alike_logs_on_one_line(
+    server: ScriptedServer, session: ReadOnlyImapSession, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The warning names the folders on one line, however their name breaks (D20).
+
+    Both names decode to one with each line break: one is all modified UTF-7, and the other, in
+    a literal, carries CR, LF and NEXT LINE raw, which decode as Latin-1, and LINE SEPARATOR and
+    PARAGRAPH SEPARATOR in modified UTF-7, the only way they can come.
+    """
+    cr, lf, nel, ls, ps = map(chr, (0x0D, 0x0A, 0x85, 0x2028, 0x2029))
+    name = f"one{cr}two{lf}three{cr}{lf}four{nel}five{ls}six{ps}seven"
+    separators = (imap_utf7.encode(ls), imap_utf7.encode(ps))
+    raw = b"one\rtwo\nthree\r\nfour\x85five%ssix%sseven" % separators
+    listed = b"".join(
+        b'* LIST () "/" %s\r\n' % literal(wire) for wire in (imap_utf7.encode(name), raw)
+    )
+    server.replies["LIST"] = reply(b'* LIST () "/" INBOX\r\n' + listed)
+    with caplog.at_level(logging.WARNING, logger="mail_archive"):
+        names = [folder.name for folder in session.list_folders()]
+
+    assert names == ["INBOX", name, name]
+    (warning,) = [record.getMessage() for record in caplog.records]
+    assert warning.splitlines() == [warning]
+    assert "more than one folder named one two three four five six seven;" in warning
 
 
 def test_search_reads_esearch_ranges_and_plain_search(monkeypatch: pytest.MonkeyPatch) -> None:

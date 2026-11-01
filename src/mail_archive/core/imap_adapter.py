@@ -90,7 +90,7 @@ from mail_archive.core.models import (
     SelectInfo,
     normalize_flags,
 )
-from mail_archive.core.text import safe_text
+from mail_archive.core.text import safe_line
 
 #: How a session encrypts its connection, spelled as the config's ``tls`` key spells it.
 type TlsMode = Literal["implicit", "starttls"]
@@ -664,6 +664,8 @@ def _announced(client: GuardedIMAPClient, where: str) -> frozenset[bytes]:
 
     Raises:
         ImapConnectionError: If the connection fails while asking, or the reply can't be read.
+        AttributeError: If anything but IMAPClient's own code raises one, such as a bug in the
+            guard. One that IMAPClient raises reading the reply is an ``ImapConnectionError``.
     """
     try:
         return frozenset(client.capabilities())
@@ -671,10 +673,12 @@ def _announced(client: GuardedIMAPClient, where: str) -> frozenset[bytes]:
         raise ImapConnectionError(
             f"the connection to {where} failed while logging in: {_reason(error)}"
         ) from error
-    except ValueError, LookupError, TypeError, AttributeError:
-        # IMAPClient couldn't read the reply, such as a tagged OK without the CAPABILITY line,
-        # which makes it raise AttributeError.
-        pass
+    except ValueError, LookupError, TypeError:
+        pass  # IMAPClient couldn't read the reply.
+    except AttributeError as error:
+        if not _raised_by_imapclient(error):
+            raise  # Not a reply IMAPClient couldn't read: a bug, such as in the guard.
+        # IMAPClient couldn't read the reply, such as a tagged OK without the CAPABILITY line.
     raise ImapConnectionError(f"couldn't read the capabilities {where} announced while logging in")
 
 
@@ -692,6 +696,29 @@ def _reason(error: BaseException) -> str:
     if isinstance(error, TimeoutError):
         return "it timed out"
     return str(error) or type(error).__name__
+
+
+def _raised_by_imapclient(error: BaseException) -> bool:
+    """Tell whether IMAPClient's own code raised an exception, rather than code it ran.
+
+    IMAPClient raises ``AttributeError`` for some replies it can't read: given a CAPABILITY
+    reply of only the tagged OK, it calls ``upper()`` on None. The frame that raised the
+    exception tells whose it is, so one from mail-archive's code, the guard's included, which
+    runs inside IMAPClient's commands, isn't taken for the server's fault.
+
+    Args:
+        error: The exception, as caught.
+
+    Returns:
+        True if the innermost frame of its traceback runs code from the ``imapclient`` package.
+    """
+    trace = error.__traceback__
+    if trace is None:
+        return False
+    while trace.tb_next is not None:
+        trace = trace.tb_next
+    module = trace.tb_frame.f_globals.get("__name__", "")
+    return module.partition(".")[0] == "imapclient"
 
 
 def _close(client: GuardedIMAPClient) -> None:
@@ -805,13 +832,13 @@ class ReadOnlyImapSession:
                 "complete while the server lists more than one, so rename the folder that isn't "
                 "INBOX in another mail client",
                 len(inboxes),
-                ", ".join(safe_text(_text(raw)) for raw in inboxes),
+                ", ".join(safe_line(_text(raw)) for raw in inboxes),
             )
         for name in sorted(ambiguous):
             logger.warning(
                 "the server lists more than one folder named %s; they can't be told apart, so "
                 "neither can be opened until one is renamed in another mail client",
-                safe_text(name),
+                safe_line(name),
             )
         self._wire_names.update(listed)
         self._ambiguous = ambiguous
@@ -1039,6 +1066,12 @@ class ReadOnlyImapSession:
     def _call[T](self, action: Callable[[], T]) -> T:
         """Run something that talks to the server, turning its errors into session errors.
 
+        An ``AttributeError`` counts as a reply that can't be read only when IMAPClient's own
+        code raised it (:func:`_raised_by_imapclient`), as it does for a CAPABILITY reply of
+        only the tagged OK. One raised anywhere else stays an ``AttributeError``: from this
+        module, or from the guard, which runs inside IMAPClient's commands, it is a bug in
+        mail-archive, and isn't taken for the server's fault.
+
         Args:
             action: What to run.
 
@@ -1051,6 +1084,8 @@ class ReadOnlyImapSession:
             ImapCommandError: If the server refuses a command with a tagged ``NO`` or ``BAD``,
                 or a command can't be sent. The session goes on.
             ReadOnlyViolation: If the guard refuses something. The session is over.
+            AttributeError: If anything but IMAPClient's own code raises one, such as a bug in
+                mail-archive. The session is over.
         """
         self._require_open()
         try:
@@ -1076,6 +1111,12 @@ class ReadOnlyImapSession:
         except ValueError, LookupError, TypeError:
             # IMAPClient couldn't read a reply, such as [UIDVALIDITY abc].
             self._drop()
+            raise ImapConnectionError("the server sent a reply that couldn't be read") from None
+        except AttributeError as error:
+            self._drop()
+            if not _raised_by_imapclient(error):
+                raise  # Not a reply IMAPClient couldn't read: a bug, such as in the guard.
+            # IMAPClient couldn't read a reply, such as a CAPABILITY reply of only the tagged OK.
             raise ImapConnectionError("the server sent a reply that couldn't be read") from None
         except BaseException:
             # The guard refused something, the user interrupted, or a bug: either way the

@@ -47,7 +47,9 @@ examples.
 - ``userinfo-link``: links with userinfo before the host.
 - ``non-web-link``: ``javascript:``, ``data:``, ``file:``, ``ftp:`` and ``mailto:`` links.
 - ``control-characters``: escape sequences (CSI, OSC) and C0 and C1 control characters in the
-  subject, the From name and the body.
+  subject, the From name and the body; and in the subject's encoded words, every bidirectional
+  control (U+202A to U+202E and U+2066 to U+2069), among them an override that makes a file
+  name display with its extension reversed.
 - ``mailing-list``: a newsletter with List-Id, List-Unsubscribe, List-Unsubscribe-Post,
   List-Archive, ``Precedence: bulk``, and a Reply-To on its own domain.
 - ``auto-submitted``: an out-of-office reply with ``Auto-Submitted: auto-replied``. Ordinary
@@ -208,7 +210,9 @@ EDGE_CASES: Mapping[str, str] = MappingProxyType(
         "ip-literal-link": "links to IPv4, IPv6 and decimal IPv4 hosts",
         "userinfo-link": "links with userinfo before the host",
         "non-web-link": "javascript:, data:, file:, ftp: and mailto: links",
-        "control-characters": "escape sequences and control characters in headers and body",
+        "control-characters": (
+            "escape sequences, control characters and bidirectional controls in headers and body"
+        ),
         "mailing-list": "list headers and Precedence: bulk",
         "auto-submitted": "an out-of-office reply with Auto-Submitted: auto-replied",
         "auth-pass": "Authentication-Results in which SPF, DKIM and DMARC pass",
@@ -1824,11 +1828,25 @@ class _Mailbox:
         return _message(head, self._edge_text(s, text, f"{_HTML_HEAD}{anchors}{_HTML_TAIL}"))
 
     def _edge_control_characters(self, s: _Slot) -> bytes:
-        # The name hides an OSC 8 hyperlink in encoded words; the subject carries raw ESC and BEL.
+        # The name hides an OSC 8 hyperlink in encoded words. The subject carries raw ESC and
+        # BEL, then every bidirectional control, in encoded words, since headers stay 7-bit.
         name = "IT Support \x1b]8;;https://203.0.113.9/\x1b\\Help Desk\x1b]8;;\x1b\\"
+        # From their code points, so none sits in this file: LRE, RLE, PDF, LRO and RLO, then
+        # LRI, RLI, FSI and PDI. Each embedding, override and isolate ends with its pop, and the
+        # right-to-left override makes "invoicefdp.exe" display as "invoiceexe.pdf".
+        lre, rle, pdf, lro, rlo = map(chr, range(0x202A, 0x202F))
+        lri, rli, fsi, pdi = map(chr, range(0x2066, 0x206A))
+        reordered = (
+            f"for {lre}your{pdf} {rle}account{pdf}: {lro}open{pdf} {lri}the{pdi} {rli}reset{pdi} "
+            f"{fsi}form{pdi} invoice{rlo}fdp.exe{pdf}"
+        )
+        subject = (
+            "Password reset \x1b[2J\x1b[Hrequired\x07 \x1b[31mnow\x1b[0m\r\n "
+            + _encoded_words(reordered, 75, q=True)
+        )
         head = self._edge_head(
             s, f"{_encoded_words(name, 64, q=True)}\r\n <helpdesk@example.org>", "example.org",
-            "Password reset \x1b[2J\x1b[Hrequired\x07 \x1b[31mnow\x1b[0m",
+            subject,
         )  # fmt: skip
         # Written as quoted-printable by hand: an encoder would pass the lone CR through raw.
         body = (

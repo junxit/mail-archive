@@ -1,16 +1,27 @@
-"""Tests for logging: daily files in the data dir, hashed addresses, and quiet libraries."""
+"""Tests for logging: daily files in the data dir, hashed addresses, quiet libraries, and server
+strings on one line."""
 
+import ast
 import hashlib
 import logging
 import os
 import re
 import time
 from logging.handlers import TimedRotatingFileHandler
+from pathlib import Path
 
 from mail_archive.config import data_dir
 from mail_archive.core.logs import KEEP_DAYS, LOG_FILE, SALT_FILE, address_hash, configure_logging
 
 log = logging.getLogger("mail_archive.tests")
+
+#: The package's source, which the scan for logging calls reads.
+SOURCE = Path(__file__).resolve().parents[1] / "src" / "mail_archive"
+
+#: The methods of a logger, and of the logging module, that log a message.
+LOG_METHODS = frozenset(
+    {"debug", "info", "warning", "warn", "error", "exception", "critical", "fatal", "log"}
+)
 
 
 def log_text() -> str:
@@ -132,3 +143,102 @@ def test_rotated_logs_older_than_seven_days_are_removed() -> None:
         os.utime(path, (now - days * 86400, now - days * 86400))
     configure_logging(data_dir())
     assert sorted(path.name for path in logs.iterdir()) == [f"{LOG_FILE}.2026-10-29", "notes.txt"]
+
+
+def _is_get_logger(node: ast.expr) -> bool:
+    """Say whether code is a call to ``getLogger``, such as ``logging.getLogger(__name__)``.
+
+    Args:
+        node: The code.
+
+    Returns:
+        True if it is.
+    """
+    return isinstance(node, ast.Call) and (
+        (isinstance(node.func, ast.Attribute) and node.func.attr == "getLogger")
+        or (isinstance(node.func, ast.Name) and node.func.id == "getLogger")
+    )
+
+
+def _log_calls(tree: ast.Module) -> list[ast.Call]:
+    """Find the calls in a module that log a message.
+
+    They go through a name the module binds to ``getLogger()``, such as ``logger``, through a
+    ``getLogger()`` call itself, or through the logging module.
+
+    Args:
+        tree: The module's code.
+
+    Returns:
+        The calls.
+    """
+    loggers = {"logging"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and _is_get_logger(node.value):
+            loggers |= {target.id for target in node.targets if isinstance(target, ast.Name)}
+    calls = []
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in LOG_METHODS
+        ):
+            continue
+        receiver = node.func.value
+        if (isinstance(receiver, ast.Name) and receiver.id in loggers) or _is_get_logger(receiver):
+            calls.append(node)
+    return calls
+
+
+def _passes_through(call: ast.Call, function: str) -> bool:
+    """Say whether a call passes any of its arguments through a function, however deep inside.
+
+    Args:
+        call: The call.
+        function: The function's name, such as ``"safe_text"``, called bare or as an attribute.
+
+    Returns:
+        True if an argument holds a call to it.
+    """
+    arguments = [*call.args, *(keyword.value for keyword in call.keywords)]
+    return any(
+        isinstance(node, ast.Call)
+        and (
+            (isinstance(node.func, ast.Name) and node.func.id == function)
+            or (isinstance(node.func, ast.Attribute) and node.func.attr == function)
+        )
+        for argument in arguments
+        for node in ast.walk(argument)
+    )
+
+
+def test_log_messages_take_server_strings_through_safe_line_alone() -> None:
+    """No logging call in the package passes anything through safe_text(), which keeps line breaks.
+
+    Logs never hold message contents (D16), so a server string in a log message, such as a
+    folder name or an error, is a one-line field, which goes through safe_line() (D20). Through
+    safe_text(), a line break in it could forge a line of the log. A tripwire for logging calls
+    added later, as test_cli_sync.py has one for the CLI: it reads each call's arguments, so it
+    can't see text that went through safe_text() before the call.
+    """
+    offenders = []
+    sanitized = set()
+    for path in sorted(SOURCE.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for call in _log_calls(tree):
+            if _passes_through(call, "safe_text"):
+                offenders.append(f"{path.relative_to(SOURCE.parent).as_posix()}:{call.lineno}")
+            if _passes_through(call, "safe_line"):
+                sanitized.add(path.relative_to(SOURCE).as_posix())
+
+    assert offenders == []
+    # The scan sees the calls that log server strings, one inside a generator included.
+    assert {"core/sync.py", "core/imap_adapter.py"} <= sanitized
+    # And it would catch one that used safe_text().
+    caught = ast.parse(
+        "import logging\n"
+        "logger = logging.getLogger(__name__)\n"
+        "logger.warning('folders: %s', ', '.join(safe_text(name) for name in names))\n"
+        "logging.getLogger(__name__).info('%s', safe_text(name))\n"
+    )
+    assert [_passes_through(call, "safe_text") for call in _log_calls(caught)] == [True, True]
