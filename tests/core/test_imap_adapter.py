@@ -626,6 +626,20 @@ def test_a_connection_lost_asking_for_auth_plain_is_a_connection_error(
     assert server.commands == ["CAPABILITY"]
 
 
+def test_capabilities_that_cant_be_read_are_a_connection_error(server: ScriptedServer) -> None:
+    """After STARTTLS, IMAPClient asks for the capabilities again before any login, an ASCII one
+    included. If the server answers with only the tagged OK, IMAPClient raises AttributeError.
+    That is an ImapConnectionError instead, chaining nothing, before anything of the login is
+    sent."""
+    client = plain_client(login=False)
+    client._starttls_done = True  # As after STARTTLS, so the capabilities are asked for again.
+    server.replies["CAPABILITY"] = lambda tag, command: b"%s OK done\r\n" % tag.encode()
+    with pytest.raises(ImapConnectionError, match="couldn't read the capabilities") as caught:
+        _log_in(client, PasswordLogin("ines", PASSWORD), "x:143")
+    assert server.commands == ["CAPABILITY"]
+    assert caught.value.__context__ is None
+
+
 @pytest.mark.parametrize(
     ("password", "command"),
     [(PASSWORD, "LOGIN"), (NON_ASCII_PASSWORD, "AUTHENTICATE")],

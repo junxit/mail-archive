@@ -656,7 +656,7 @@ def _announced(client: GuardedIMAPClient, where: str) -> frozenset[bytes]:
         The capabilities, in uppercase.
 
     Raises:
-        ImapConnectionError: If the connection fails while asking.
+        ImapConnectionError: If the connection fails while asking, or the reply can't be read.
     """
     try:
         return frozenset(client.capabilities())
@@ -664,6 +664,11 @@ def _announced(client: GuardedIMAPClient, where: str) -> frozenset[bytes]:
         raise ImapConnectionError(
             f"the connection to {where} failed while logging in: {_reason(error)}"
         ) from error
+    except ValueError, LookupError, TypeError, AttributeError:
+        # IMAPClient couldn't read the reply, such as a tagged OK without the CAPABILITY line,
+        # which makes it raise AttributeError.
+        pass
+    raise ImapConnectionError(f"couldn't read the capabilities {where} announced while logging in")
 
 
 def _reason(error: BaseException) -> str:
