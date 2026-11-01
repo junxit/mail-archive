@@ -42,14 +42,24 @@ name or logo.
 
 **Writing**
 
-- Files are written in `tmp/` and renamed into `cur/`. `new/` exists but stays empty.
+- Files are written in `tmp/`, then placed in `cur/` by a hard link, and the `tmp/` name is
+  removed, so an existing file is never replaced.
+- On a file system without hard links, such as exFAT or FAT32, a file is placed by a rename
+  instead, once its name is checked to be free, under the vault's lock.
+- `new/` still exists but stays empty.
+- Changed 2026-10-31. Files used to be renamed into `cur/`, and a rename replaces a file that
+  already has the name (PR #64).
 
 **Folder directories**
 
 - The IMAP name is decoded from modified UTF-7, and the hierarchy delimiter becomes nested
   directories.
-- These characters are percent-encoded in each name segment: `%`, `\`, `:`, `*`, `?`, `"`, `<`,
-  `>`, `|`, control characters, and a leading `.`.
+- These characters are percent-encoded in each name segment: `%`, `/`, `\`, `:`, `*`, `?`, `"`,
+  `<`, `>`, `|`, control characters, the bidirectional controls U+202A–U+202E and U+2066–U+2069,
+  U+2028 and U+2029, unpaired surrogates, and a leading `.`. That way a `/` inside a folder name
+  can't create a nested directory, and every vault path prints safely.
+  - Changed 2026-10-31 to add `/`, the bidirectional controls, U+2028, U+2029 and unpaired
+    surrogates (PR #64).
 - A segment named `cur`, `new` or `tmp` (in any letter case) has its first character
   percent-encoded, so it can't collide with the Maildir subdirectories.
 - Two sibling folders whose names differ only by case are detected and given distinct
@@ -173,6 +183,15 @@ the trigram tokenizer, `hashlib` and `tomllib`.
 
 Account ids are lowercase slugs (`[a-z0-9-]+`). They name vault directories, so they cannot
 change once mail has been archived.
+
+- Removing an account whose mail is archived keeps that mail, and records the id as retired in
+  `vault.db`.
+- Loading the config skips a retired id: an id with mail in the vault but no config entry fails
+  the load, unless it is retired.
+- Adding the same account under that id again resumes it.
+- #4 builds it.
+- Added 2026-10-31. Without it, every load would fail once such an account was removed
+  (PR #64).
 
 ## D8. Databases
 
@@ -345,11 +364,12 @@ terminal. That includes subjects, names, addresses, bodies, folder names and fil
   keeping newlines and tabs. It also strips the Unicode bidirectional controls U+202A–U+202E and
   U+2066–U+2069, which can make a subject or a name display reordered. It strips DEL (U+007F)
   too, and replaces an unpaired surrogate, which can't be printed, with U+FFFD.
-  - One-line fields (subjects, names, addresses, folder names and file names) also have each
-    line break (CR, LF, U+0085, U+2028 and U+2029) replaced with a space, so text from mail or a
-    server can't forge extra lines of output. Bodies keep newlines and tabs. #57 implements it.
-  - Extended 2026-10-31 to the bidirectional controls, DEL, unpaired surrogates and one-line
-    fields.
+  - One-line fields (subjects, names, addresses, folder names, file names and server messages)
+    also have each line break (CR, LF, U+0085, U+2028 and U+2029) replaced with a space, so text
+    from mail or a server can't forge extra lines of output. Bodies keep newlines and tabs.
+    #57 implements it.
+  - Extended 2026-10-31 to the bidirectional controls, DEL, unpaired surrogates, one-line fields
+    and server messages.
 - **Rendering.** The TUI renders such strings as Rich `Text`, never as markup built from mail
   content.
 - **Owner.** #3 adds the sanitizer, because sync is the first code that prints server-supplied
