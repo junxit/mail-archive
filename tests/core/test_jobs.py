@@ -51,7 +51,7 @@ from tests.archiving import (
     temporary_files,
     vault_files,
 )
-from tests.messages import INVOICE, NEWSLETTER, PLAIN, note
+from tests.messages import INVOICE, MESSAGE_ID_CASES, NEWSLETTER, PLAIN, note
 
 WHEN = datetime(2026, 9, 24, 7, 30, tzinfo=UTC)
 
@@ -266,6 +266,37 @@ def test_each_vault_row_records_where_the_file_came_from(
     )
     cached = cache.execute("SELECT identity FROM server_messages").fetchone()
     assert cached == (row[7],)  # The vault copy's identity matches the server copy's.
+
+
+@pytest.mark.parametrize("gmail", [False, True], ids=["imap", "gmail"])
+def test_a_vault_copy_has_its_header_rows_message_id_whichever_one_envelope_reports(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection, gmail: bool
+) -> None:
+    """Each vault row holds the Message-ID and the identity of its message's cache row.
+
+    The server's ENVELOPE reports the last of two Message-ID fields, as Dovecot's does, but the
+    header rows take the first, as the vault reads it from the bytes, so they agree for every
+    way of writing the fields, and "only copy" (#6) can match each copy to its server copy. On
+    Gmail the identity is the X-GM-MSGID, and the Message-ID columns agree too.
+    """
+    server = FakeImapServer(gmail=gmail, envelope_message_id="last")
+    for raw, _ in MESSAGE_ID_CASES.values():
+        server.add_message("INBOX", raw, internal_date=WHEN)
+    assert sync(server, cache).swept
+
+    result = archive(server, cache, vault, vault_db)
+
+    assert result is not None
+    assert (result.archived, result.failed) == (len(MESSAGE_ID_CASES), 0)
+    folder = "[Gmail]/All Mail" if gmail else "INBOX"
+    cached = cache.execute(
+        "SELECT m.uid, m.message_id, m.identity FROM server_messages m "
+        "JOIN folders f ON f.id = m.folder_id WHERE f.name = ? ORDER BY m.uid",
+        (folder,),
+    ).fetchall()
+    assert rows(vault_db, "SELECT uid, message_id, identity FROM messages ORDER BY uid") == cached
+    expected = [message_id for _, message_id in MESSAGE_ID_CASES.values()]
+    assert [message_id for _, message_id, _ in cached] == expected
 
 
 @pytest.mark.parametrize("shape", [AccountShape.IMAP, AccountShape.GMAIL])

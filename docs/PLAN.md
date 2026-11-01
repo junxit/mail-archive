@@ -273,8 +273,8 @@ mail-archive/
   normalization is weighed on all the row's files, so that one odd message never decides: it
   agrees with a file by the same numbers and Message-ID (or by the Message-ID alone, as after a
   UIDVALIDITY change), and disagrees by another Message-ID under the file's numbers, as another
-  message has, or one with two Message-ID fields until #68; a size alone never disagrees, since
-  servers report sizes that differ from the bytes (§10). A folder whose disagreements are at
+  message has (the cache and the file both take a message's first Message-ID field, §5.5); a
+  size alone never disagrees, since servers report sizes that differ from the bytes (§10). A folder whose disagreements are at
   least as many as its agreements is ruled out; of the rest, the one with the most agreements,
   less its disagreements, owns the row, and a tie leaves it to none. With no agreement at all,
   as for a level with no files of its own, the row is the listed folder's with exactly its
@@ -363,32 +363,43 @@ each folder in an account:
    are never renamed or deleted because of a UIDVALIDITY change.
 3. **New mail.** When UIDNEXT or MESSAGES moved, `UID SEARCH ALL`, then `UID FETCH <new UIDs>
    (FLAGS INTERNALDATE RFC822.SIZE ENVELOPE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (REFERENCES
-   LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED)])` in batches of 500, each batch written in one
-   transaction. Gmail also gets `X-GM-MSGID X-GM-THRID X-GM-LABELS`. References feeds threading,
-   and the other three fields let Insights tell automated mail apart. The session takes explicit
-   UIDs rather than `<last+1>:*`, which returns the newest message even when nothing is new.
+   LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED MESSAGE-ID)])` in batches of 500, each batch
+   written in one transaction. Gmail also gets `X-GM-MSGID X-GM-THRID X-GM-LABELS`. References
+   feeds threading, and List-Unsubscribe, Precedence and Auto-Submitted let Insights tell
+   automated mail apart. The session takes explicit UIDs rather than `<last+1>:*`, which returns
+   the newest message even when nothing is new.
 
-   A message whose header row can't be read, because its reply can't be parsed, or can't be
-   stored, because it holds a number too large or text that isn't valid Unicode, such as an
-   unpaired surrogate, gets a minimal row instead. Each row is checked before its batch is
-   written, so it costs only its own message. One more `UID FETCH <those UIDs> (RFC822.SIZE
-   BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])`, with `X-GM-MSGID` on Gmail, gets what its identity
-   and presence need, and the row, written with its batch, is marked `unreadable_headers`. A
-   reply whose header section is missing, or doesn't end in the blank line that ends a header,
-   as an empty one or one cut short doesn't, even at the end of a line, can't say what the
-   Message-ID is, so it gives no row. Nor does a message with two Message-ID fields: servers
-   differ on which one their `ENVELOPE` reports, Dovecot's the last, so its minimal row could
-   disagree with its header rows. RFC 3501 includes that blank line in every header fetch,
-   except for a message with no body and no blank line. Dovecot sends it even then, as the
-   contract suite checks, unless such a message's last line is its Message-ID, without a line
-   break, and Dovecot answers from its cache. A message whose section lacks the line gets no
-   minimal row, so on a server that leaves it out, the folders holding mail whose header rows
-   can't be read fail, as they did before #56. A minimal row holds no flags, dates or addresses,
-   flag changes leave it alone, the hourly flags fetch (step 4) doesn't ask for its flags, and
-   only the daily retry (step 6) fetches it again;
-   `migrations/cache/0002_unreadable_headers.sql` says what it holds. Its identity is computed
-   as any row's is, so it matches the message's other rows and its vault copy. Sync's output says
-   how many such messages each folder holds, on every run.
+   A row's Message-ID, and with it the row's identity, is the message's first Message-ID field
+   in that header section, as the vault reads it from the message's bytes (`message_id_of()` in
+   `core/vault.py`): folded, it is unfolded; empty, or holding no ID that can be read, it means
+   none, even when another field follows. `ENVELOPE` reports a Message-ID too, kept for display,
+   but RFC 5322 allows one, and with two, servers differ on which one `ENVELOPE` reports,
+   Dovecot's the last. So a message's header rows, its minimal rows and its vault copy share one
+   identity on every server (#68), and the field costs no command more. A header section that
+   is missing, or doesn't end in the blank line that ends a header, as an empty one or one cut
+   short doesn't, even at the end of a line, may have lost the Message-ID or the end of it, so
+   its header row can't be read.
+
+   A message whose header row can't be read, because its reply can't be parsed or its header
+   section isn't whole, or can't be stored, because it holds a number too large or text that
+   isn't valid Unicode, such as an unpaired surrogate, gets a minimal row instead. Each row is
+   checked before its batch is written, so it costs only its own message. One more `UID FETCH
+   <those UIDs> (RFC822.SIZE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])`, with `X-GM-MSGID` on
+   Gmail, gets what its identity and presence need, its first Message-ID field included, and
+   the row, written with its batch, is marked `unreadable_headers`. A reply to it whose header
+   section isn't whole gives no row either. RFC 3501 includes that blank line in every header
+   fetch, except for a message with no body and no blank line. Dovecot sends it even then, as
+   the contract suite checks, unless such a message's last line, without a line break, is one
+   of the fields asked for, and Dovecot answers from its cache: then the message's header row
+   can't be read, and if that line is its Message-ID, nor can its minimal row. A server that
+   left the line out of every header fetch would give no header rows and no minimal rows, so
+   every folder holding mail would fail there, where before #68 only those holding mail whose
+   header rows couldn't be read did. A minimal row holds no flags, dates or addresses, flag
+   changes leave it alone, the hourly flags fetch (step 4) doesn't ask for its flags, and only
+   the daily retry (step 6) fetches it again; `migrations/cache/0002_unreadable_headers.sql`
+   says what it holds. Its identity is computed as any row's is, so it matches the message's
+   other rows and its vault copy. Sync's output says how many such messages each folder holds,
+   on every run.
 4. **Flag changes.** `UID FETCH 1:* (FLAGS) (CHANGEDSINCE <modseq>)` when the server has CONDSTORE,
    from the HIGHESTMODSEQ the cache holds. Without it, `STATUS` can't see flag changes, so every
    message's flags are fetched once an hour, even when `STATUS` shows nothing changed.
@@ -463,9 +474,11 @@ sweep is complete, and sync names the folder; one that really holds that many wa
 count changes. Trash matters as much as All Mail here, since mail in it is still on the server.
 
 **Identity.** `core/identity.py` holds the one definition of a message's identity: its
-`X-GM-MSGID` on Gmail, else its normalized Message-ID plus its RFC822.SIZE. Each cached row
-carries that key, a minimal row included, and state (#6) and tags (#32) match on it. The same
-module normalizes addresses, for Explorer's sender groups (#11).
+`X-GM-MSGID` on Gmail, else its normalized Message-ID plus its RFC822.SIZE. The Message-ID is
+the message's first Message-ID field, which header rows, minimal rows and the vault all read
+the same way (step 3), whichever field the server's `ENVELOPE` reports. Each cached row carries
+that key, a minimal row included, and state (#6) and tags (#32) match on it. The same module
+normalizes addresses, for Explorer's sender groups (#11).
 
 ### 5.6 Archive-then-delete
 

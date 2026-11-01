@@ -1589,9 +1589,8 @@ def _owner(
       Message-ID (or, neither having one, the same size), or, failing a message under those
       numbers, one with the same Message-ID, as after a UIDVALIDITY change;
     - it disagrees with a file when the cache has a message with another Message-ID under the
-      file's numbers: another message, or the same one with two Message-ID fields, since until
-      #68 the cache takes the one ENVELOPE reports, Dovecot's the last, and the file's is read
-      from the first;
+      file's numbers: another message, since the cache and the file both take a message's first
+      Message-ID field, whichever one ENVELOPE reports (#68);
     - a size alone never disagrees, since servers report sizes that differ from the bytes
       (docs/PLAN.md §10);
     - a folder whose disagreements are at least as many as its agreements is ruled out; of the

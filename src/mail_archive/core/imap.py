@@ -25,8 +25,9 @@ separate class (docs/decisions.md, D9, invariant 7).
 can also raise :class:`ImapLoginError`.
 
 The helpers at the end (:func:`decode_text`, :func:`unfold`, :func:`parse_date`,
-:func:`parse_header_fields` and :func:`message_id_fields`) turn header values as servers send
-them into model values. Every implementation uses them, so they all decode the same way.
+:func:`parse_header_fields`, :func:`message_id_fields` and :func:`first_message_id`) turn header
+values as servers send them into model values. Every implementation uses them, so they all
+decode the same way.
 """
 
 import codecs
@@ -51,9 +52,11 @@ from mail_archive.core.models import (
 from mail_archive.core.text import replace_surrogates
 
 #: The header fields that :meth:`ImapSession.fetch_headers` fetches beyond ``ENVELOPE``, as
-#: ``BODY.PEEK[HEADER.FIELDS (...)]``. References feeds threading; the other three tell
-#: automated mail apart, for Insights.
-HEADER_FIELDS = ("REFERENCES", "LIST-UNSUBSCRIBE", "PRECEDENCE", "AUTO-SUBMITTED")
+#: ``BODY.PEEK[HEADER.FIELDS (...)]``. References feeds threading; List-Unsubscribe, Precedence
+#: and Auto-Submitted tell automated mail apart, for Insights; and Message-ID gives the message
+#: its identity, from its first field, as the vault reads it (:func:`first_message_id`).
+#: ``ENVELOPE`` reports one field too, but with two the server chooses which: Dovecot's the last.
+HEADER_FIELDS = ("REFERENCES", "LIST-UNSUBSCRIBE", "PRECEDENCE", "AUTO-SUBMITTED", "MESSAGE-ID")
 
 
 class ImapError(Exception):
@@ -184,13 +187,20 @@ class ImapSession(Protocol):
         :data:`HEADER_FIELDS`, plus ``X-GM-MSGID X-GM-THRID X-GM-LABELS`` when the server has
         ``X-GM-EXT-1``. It never sets ``\\Seen``.
 
+        A row's :attr:`~mail_archive.core.models.HeaderRow.message_id`, which its identity uses,
+        is the message's first Message-ID field, from the header section
+        (:func:`first_message_id`), as :meth:`fetch_identities` and the vault read it, whichever
+        field ``ENVELOPE`` reports.
+
         Args:
             uids: The UIDs to fetch, in any order. Repeats are fetched once.
 
         Returns:
             One row per message, in ascending UID order. UIDs that aren't in the folder, for
-            example because the message was expunged, are left out. No UIDs means no command
-            and no rows.
+            example because the message was expunged, are left out, and so is a message whose
+            reply lacks what was asked for, or may have lost part of it: its header section
+            must end in the blank line that ends a header, as :meth:`fetch_identities`'s must.
+            No UIDs means no command and no rows.
 
         Raises:
             ImapCommandError: If no folder is open.
@@ -202,7 +212,8 @@ class ImapSession(Protocol):
 
         Sync uses it for a message whose header row can't be read. One ``UID FETCH`` of
         ``RFC822.SIZE`` and ``BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]``, plus ``X-GM-MSGID`` when
-        the server has ``X-GM-EXT-1``. It never sets ``\\Seen``.
+        the server has ``X-GM-EXT-1``. It never sets ``\\Seen``. A row's Message-ID is the
+        message's first Message-ID field (:func:`first_message_id`), as in its header rows.
 
         Args:
             uids: The UIDs to fetch, in any order. Repeats are fetched once.
@@ -211,10 +222,8 @@ class ImapSession(Protocol):
             One row per message, in ascending UID order. UIDs that aren't in the folder are left
             out, and so is a message whose reply lacks what was asked for, or may have lost part
             of it: its header section must end in the blank line that ends a header, which a
-            message without a Message-ID still has, as its whole section. So is a message
-            with more than one Message-ID field (:func:`message_id_fields`), since its row
-            couldn't promise the Message-ID its header rows hold, and off Gmail its identity
-            with it. No UIDs means no command and no rows.
+            message without a Message-ID still has, as its whole section. No UIDs means no
+            command and no rows.
 
         Raises:
             ImapCommandError: If no folder is open.
@@ -509,8 +518,8 @@ def message_id_fields(header: bytes) -> list[str]:
     """List a header's Message-ID fields, as ``BODY[HEADER.FIELDS (MESSAGE-ID)]`` holds them.
 
     RFC 5322 allows one. With more, servers differ on which one their ``ENVELOPE`` reports
-    (Dovecot's reports the last), so which one a header row holds depends on the server, and
-    :meth:`ImapSession.fetch_identities` leaves such a message out.
+    (Dovecot's reports the last), so a message's identity takes the first
+    (:func:`first_message_id`).
 
     Args:
         header: The header lines, or the whole message.
@@ -522,3 +531,24 @@ def message_id_fields(header: bytes) -> list[str]:
     return [
         unfold(value) or "" for name, value in iter_header_fields(header) if name == "message-id"
     ]
+
+
+def first_message_id(header: bytes) -> str | None:
+    """Read a header's first Message-ID field: the one a message's identity uses.
+
+    The vault reads a message's Message-ID from its bytes the same way
+    (:func:`mail_archive.core.vault.message_id_of`), so a message's header rows, its identity
+    rows and its vault copy agree, whichever field the server's ``ENVELOPE`` reports when there
+    are two.
+
+    Args:
+        header: The header lines, as ``BODY[HEADER.FIELDS (...)]`` holds them, or the whole
+            message.
+
+    Returns:
+        The first field's value, unfolded by :func:`unfold`, or None when there is no field or
+        the first is empty, even if another follows. It isn't normalized:
+        :func:`~mail_archive.core.identity.message_identity` does that.
+    """
+    found = message_id_fields(header)
+    return (found[0] or None) if found else None

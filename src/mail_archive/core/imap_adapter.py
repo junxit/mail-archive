@@ -71,7 +71,7 @@ from mail_archive.core.imap import (
     ImapError,
     ImapLoginError,
     decode_text,
-    message_id_fields,
+    first_message_id,
     parse_date,
     parse_header_fields,
     unfold,
@@ -1300,6 +1300,10 @@ class ReadOnlyImapSession:
     def _header_row(self, uid: int, reply: dict[bytes, object]) -> HeaderRow:
         """Build a header row from a FETCH reply.
 
+        Its Message-ID, which its identity uses, is the first Message-ID field in the header
+        section, so the section must be whole (:func:`_header_section`). ``ENVELOPE`` reports
+        one too, but with two fields the server chooses which, Dovecot the last.
+
         Args:
             uid: The message's UID.
             reply: Its FETCH items.
@@ -1308,13 +1312,10 @@ class ReadOnlyImapSession:
             The row.
 
         Raises:
-            _Unreadable: If an item is missing or malformed.
+            _Unreadable: If an item is missing or malformed, the header section included.
         """
-        block = next(
-            (value for key, value in reply.items() if key.startswith(b"BODY[HEADER.FIELDS")),
-            None,
-        )
-        fields = parse_header_fields(block) if isinstance(block, bytes) else {}
+        block = _header_section(reply, "header fields section")
+        fields = parse_header_fields(block)
         return HeaderRow(
             uid=uid,
             flags=_flags(reply.get(b"FLAGS")),
@@ -1322,6 +1323,7 @@ class ReadOnlyImapSession:
             size=_size(reply.get(b"RFC822.SIZE")),
             envelope=_envelope(reply.get(b"ENVELOPE")),
             body=_body_part(reply.get(b"BODYSTRUCTURE")),
+            message_id=first_message_id(block),
             references=fields.get("references"),
             list_unsubscribe=fields.get("list-unsubscribe"),
             precedence=fields.get("precedence"),
@@ -1334,22 +1336,8 @@ class ReadOnlyImapSession:
     def _identity_row(self, uid: int, reply: dict[bytes, object]) -> IdentityRow:
         """Build an identity row from a FETCH reply.
 
-        The header section is required, and must end in the blank line that ends a header
-        (:func:`_ends_header`). Without the section, the reply can't say whether the message
-        has a Message-ID. Without the blank line, it may have been cut short, even at the end
-        of a line: after a folded Message-ID's first line, inside the ID, or before a second
-        Message-ID field. Either way, a row that claimed none, an ID cut short, or one of two,
-        would give the message the wrong identity. A message without a Message-ID still has a
-        section, the blank line alone, which RFC 3501, section 6.4.5, includes in every header
-        fetch, except for a message with no body and no blank line. If a server leaves it out
-        even so, the message is left out too, which is the safe side. Dovecot adds the line for
-        such a message, but drops it when it answers from its cache and the message's last
-        line is its Message-ID, without a line break.
-
-        A section with more than one Message-ID field can't say which one the message's header
-        rows hold: servers differ on which one their ``ENVELOPE`` reports, Dovecot the last. So
-        a row could disagree with them, and off Gmail give the message another identity. That
-        message is left out too.
+        The header section must be whole (:func:`_header_section`), and its first Message-ID
+        field is the row's, as in a header row: a message with two gets the first.
 
         Args:
             uid: The message's UID.
@@ -1359,22 +1347,13 @@ class ReadOnlyImapSession:
             The row.
 
         Raises:
-            _Unreadable: If an item is missing or malformed, the header section included, or
-                the section holds more than one Message-ID field.
+            _Unreadable: If an item is missing or malformed, the header section included.
         """
-        block = next(
-            (value for key, value in reply.items() if key.startswith(b"BODY[HEADER.FIELDS")),
-            None,
-        )
-        if not isinstance(block, bytes) or not _ends_header(block):
-            raise _Unreadable("Message-ID header section")
-        found = message_id_fields(block)
-        if len(found) > 1:
-            raise _Unreadable("Message-ID, since the header holds more than one")
+        block = _header_section(reply, "Message-ID header section")
         return IdentityRow(
             uid=uid,
             size=_size(reply.get(b"RFC822.SIZE")),
-            message_id=(found[0] or None) if found else None,
+            message_id=first_message_id(block),
             gm_msgid=_gmail_id(reply.get(b"X-GM-MSGID")) if self._gmail else None,
         )
 
@@ -1418,6 +1397,39 @@ def _raw_message(uid: int, reply: dict[bytes, object]) -> RawMessage:
     return RawMessage(
         uid=uid, flags=_flags(reply.get(b"FLAGS")), size=_size(reply.get(b"RFC822.SIZE")), data=data
     )
+
+
+def _header_section(reply: dict[bytes, object], what: str) -> bytes:
+    """Find a FETCH reply's ``BODY[HEADER.FIELDS (...)]`` section, and check that it is whole.
+
+    It must end in the blank line that ends a header (:func:`_ends_header`). Without the
+    section, the reply can't say whether the message has a Message-ID. Without the blank line,
+    the section may have been cut short, even at the end of a line: before the Message-ID, after
+    a folded Message-ID's first line, or inside the ID. Either way, a row that claimed none, or
+    an ID cut short, would give the message the wrong identity. A message without a Message-ID
+    still has a section, the blank line alone, which RFC 3501, section 6.4.5, includes in every
+    header fetch, except for a message with no body and no blank line. If a server leaves it out
+    even so, the message is left out too, which is the safe side. Dovecot adds the line for such
+    a message, but not when it answers from its cache and the message's last line, without a
+    line break, is one of the fields asked for.
+
+    Args:
+        reply: The message's FETCH items.
+        what: What the section is, to say what was unreadable.
+
+    Returns:
+        The section.
+
+    Raises:
+        _Unreadable: If the section is missing, NIL, or doesn't end in the blank line.
+    """
+    block = next(
+        (value for key, value in reply.items() if key.startswith(b"BODY[HEADER.FIELDS")),
+        None,
+    )
+    if not isinstance(block, bytes) or not _ends_header(block):
+        raise _Unreadable(what)
+    return block
 
 
 def _ends_header(section: bytes) -> bool:

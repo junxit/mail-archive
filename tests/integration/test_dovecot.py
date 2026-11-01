@@ -109,6 +109,7 @@ def test_fetches_mail_byte_for_byte_without_marking_it_read(
     for row, want in zip(rows, expected, strict=True):
         assert (row.size, row.internal_date) == (want.size, want.internal_date)
         assert row.envelope.message_id == want.envelope.message_id
+        assert row.message_id == want.message_id
         assert [part.content_type for part in row.body.walk()] == [
             part.content_type for part in want.body.walk()
         ]

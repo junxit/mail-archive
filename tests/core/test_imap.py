@@ -5,18 +5,21 @@ from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
+from mail_archive.core.identity import normalize_message_id
 from mail_archive.core.imap import (
     HEADER_FIELDS,
     ImapCommandError,
     ImapConnectionError,
     ImapError,
     decode_text,
+    first_message_id,
     iter_header_fields,
     message_id_fields,
     parse_date,
     parse_header_fields,
     unfold,
 )
+from mail_archive.core.vault import message_id_of
 
 
 def test_errors_share_one_base_class() -> None:
@@ -26,9 +29,15 @@ def test_errors_share_one_base_class() -> None:
     assert not issubclass(ImapCommandError, ImapConnectionError)
 
 
-def test_header_fields_cover_threading_and_automated_mail() -> None:
-    """References feeds threading; the other three tell automated mail apart."""
-    assert HEADER_FIELDS == ("REFERENCES", "LIST-UNSUBSCRIBE", "PRECEDENCE", "AUTO-SUBMITTED")
+def test_header_fields_cover_threading_automated_mail_and_identity() -> None:
+    """References feeds threading, three tell automated mail apart, and Message-ID identifies."""
+    assert HEADER_FIELDS == (
+        "REFERENCES",
+        "LIST-UNSUBSCRIBE",
+        "PRECEDENCE",
+        "AUTO-SUBMITTED",
+        "MESSAGE-ID",
+    )
 
 
 @pytest.mark.parametrize(
@@ -227,3 +236,75 @@ def test_message_id_fields_lists_every_message_id_field() -> None:
     assert message_id_fields(message) == ["<a@example.com>", "<b@example.com>", ""]
     assert message_id_fields(b"Subject: Hi\r\n\r\n") == []
     assert message_id_fields(b"\r\n") == []
+
+
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        (b"Message-ID: <a@example.com>\r\nMessage-ID: <b@example.com>\r\n\r\n", "<a@example.com>"),
+        (b"Message-ID:\r\n <folded@example.com>\r\n\r\n", "<folded@example.com>"),
+        (b"Message-ID:\r\nMessage-ID: <b@example.com>\r\n\r\n", None),
+        (b"Message-ID: \t\r\nMessage-ID: <b@example.com>\r\n\r\n", None),
+        (b"Message-ID: <>\r\nMessage-ID: <b@example.com>\r\n\r\n", "<>"),
+        (b"Subject: Hi\r\n\r\nMessage-ID: <in-the-body@example.com>\r\n", None),
+        (b"\r\n", None),
+        (b"Message-ID: <no-blank-line@example.com>", "<no-blank-line@example.com>"),
+    ],
+)
+def test_first_message_id_takes_the_first_field_empty_or_not(
+    header: bytes, expected: str | None
+) -> None:
+    """The first Message-ID field wins, unfolded but not normalized; an empty one means none.
+
+    A second field never stands in for a first that is empty, as the vault reads it too. The
+    body is never read.
+    """
+    assert first_message_id(header) == expected
+
+
+# Pieces of headers that read their Message-ID fields in different ways: names in any letter
+# case or with white space before the colon, values empty, folded, bare, broken or 8-bit,
+# other fields between them, and line endings of CRLF or LF alone.
+_NAMES = (
+    b"Message-ID",
+    b"message-id",
+    b"MESSAGE-ID",
+    b"Message-Id ",
+    b"Message-IDs",
+    b"X-Message-ID",
+)
+_VALUES = (
+    b"",
+    b" ",
+    b" <a@example.com>",
+    b"<b@example.com>",
+    b" <>",
+    b" bare@example.com",
+    b" <c@example.com> (a comment)",
+    b"\r\n <folded@example.com>",
+    b"\n\t<lf-folded@example.com>",
+    b" <d@\r\n example.com>",
+    " <é@example.com>".encode(),
+    " <é@example.com>".encode("latin-1"),
+)
+_OTHERS = (b"Subject: Hi", b"References: <r@example.com>", b"not a field", b" stray continuation")
+
+
+def test_first_message_id_reads_any_header_as_the_vault_does() -> None:
+    """A few thousand random headers: first_message_id() and the vault agree on each.
+
+    Normalized, the first Message-ID field is what core/vault.py's message_id_of() reads from
+    the same bytes. The rows read it from the header section a server returns, which the
+    contract suite checks gives the same Message-ID as BODY.PEEK[] does, on every server.
+    """
+    rng = random.Random(68)  # noqa: S311 - test data, not secrets
+    for _ in range(3_000):
+        ending = rng.choice((b"\r\n", b"\n"))
+        lines = [
+            rng.choice(_NAMES) + b":" + rng.choice(_VALUES)
+            if rng.random() < 0.6
+            else rng.choice(_OTHERS)
+            for _ in range(rng.randint(0, 5))
+        ]
+        message = ending.join(lines) + ending + ending + b"Message-ID: <body@example.com>" + ending
+        assert normalize_message_id(first_message_id(message)) == message_id_of(message), message

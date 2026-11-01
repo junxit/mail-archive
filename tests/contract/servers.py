@@ -12,7 +12,7 @@ runs it (``tests/integration/harness.py``).
 
 from collections.abc import Iterable
 from datetime import datetime
-from typing import Protocol
+from typing import Literal, Protocol
 
 import pytest
 
@@ -87,13 +87,16 @@ class ContractServer(Protocol):
 class FakeContractServer:
     """The in-memory fake server, in plain or Gmail mode."""
 
-    def __init__(self, *, gmail: bool = False) -> None:
+    def __init__(
+        self, *, gmail: bool = False, envelope_message_id: Literal["first", "last"] = "first"
+    ) -> None:
         """Start a fake server with the folders the suite expects.
 
         Args:
             gmail: Use Gmail mode, which has those folders already.
+            envelope_message_id: Which of two Message-ID fields ``ENVELOPE`` reports.
         """
-        self.server = FakeImapServer(gmail=gmail)
+        self.server = FakeImapServer(gmail=gmail, envelope_message_id=envelope_message_id)
         if not gmail:
             for name in ("Drafts", "Junk", "Sent", "Trash"):
                 self.server.add_folder(name, special_use=f"\\{name}")
@@ -162,9 +165,22 @@ def _fake_gmail() -> FakeContractServer:
     return FakeContractServer(gmail=True)
 
 
+def _fake_last_message_id() -> FakeContractServer:
+    """Build the fake server with an ``ENVELOPE`` that reports the last of two Message-ID fields.
+
+    Dovecot's does, so the default run shows what only the Dovecot run would otherwise: that a
+    message's identity doesn't depend on which field ``ENVELOPE`` reports.
+
+    Returns:
+        The server.
+    """
+    return FakeContractServer(envelope_message_id="last")
+
+
 #: Every server the contract suite runs against.
 SERVERS = [
     pytest.param(FakeContractServer, id="fake"),
     pytest.param(_fake_gmail, id="fake-gmail"),
+    pytest.param(_fake_last_message_id, id="fake-last-message-id"),
     pytest.param(DovecotContractServer, id="dovecot", marks=pytest.mark.integration),
 ]
