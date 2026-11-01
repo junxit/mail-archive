@@ -316,10 +316,11 @@ each folder in an account:
    one doesn't, can't say what the Message-ID is, so it gives no row. Nor does a message with
    two Message-ID fields: servers differ on which one their `ENVELOPE` reports, Dovecot's the
    last, so its minimal row could disagree with its header rows. A minimal row holds no flags,
-   dates or addresses, flag changes leave it alone, and sync doesn't fetch it again while it
-   stays; `migrations/cache/0002_unreadable_headers.sql` says what it holds. Its identity is
-   computed as any row's is, so it matches the message's other rows and its vault copy. Sync's
-   output says how many such messages each folder holds, on every run.
+   dates or addresses, flag changes leave it alone, the hourly flags fetch (step 4) doesn't ask
+   for its flags, and sync doesn't fetch it again while it stays;
+   `migrations/cache/0002_unreadable_headers.sql` says what it holds. Its identity is computed
+   as any row's is, so it matches the message's other rows and its vault copy. Sync's output says
+   how many such messages each folder holds, on every run.
 4. **Flag changes.** `UID FETCH 1:* (FLAGS) (CHANGEDSINCE <modseq>)` when the server has CONDSTORE,
    from the HIGHESTMODSEQ the cache holds. Without it, `STATUS` can't see flag changes, so every
    message's flags are fetched once an hour, even when `STATUS` shows nothing changed.

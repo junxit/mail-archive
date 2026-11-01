@@ -930,14 +930,16 @@ class _AccountSync:
                     (folder_id,),
                 )
         result.reset = superseded > 0 or snapshot.uidvalidity not in (None, uidvalidity)
-        known = {
-            uid
-            for (uid,) in self.cache.execute(
-                "SELECT uid FROM server_messages "
-                "WHERE folder_id = ? AND uidvalidity = ? AND present = 1",
-                (folder_id, uidvalidity),
-            )
-        }
+        known: set[int] = set()
+        minimal: set[int] = set()  # The minimal rows among them, which never hold flags.
+        for uid, unreadable in self.cache.execute(
+            "SELECT uid, unreadable_headers FROM server_messages "
+            "WHERE folder_id = ? AND uidvalidity = ? AND present = 1",
+            (folder_id, uidvalidity),
+        ):
+            known.add(uid)
+            if unreadable:
+                minimal.add(uid)
         fresh = not known
         moved = (
             moved
@@ -966,7 +968,8 @@ class _AccountSync:
                 result.changed += self._apply_flags(folder_id, uidvalidity, changes)
         elif flags_due or folder_condstore:
             # Hourly without CONDSTORE; with it, once, when there's no mod-sequence to start from.
-            for batch in _batches(sorted(known - gone), FLAGS_BATCH_SIZE):
+            # A minimal row's flags would never be stored, so they aren't asked for.
+            for batch in _batches(sorted(known - gone - minimal), FLAGS_BATCH_SIZE):
                 rows = self.session.fetch_flags(batch)
                 result.changed += self._apply_flags(folder_id, uidvalidity, rows)
             flags_swept = True

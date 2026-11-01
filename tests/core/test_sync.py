@@ -1768,6 +1768,30 @@ def test_flag_changes_leave_a_minimal_row_alone(cache: sqlite3.Connection, clock
     assert flags_of(messages(cache, "INBOX")) == [["\\Seen"], [], None]
 
 
+def test_the_hourly_flags_fetch_doesnt_ask_for_a_minimal_rows_flags(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """Without CONDSTORE, every message's flags are fetched each hour, but a minimal row's.
+
+    It never stores flags, so asking the server for them would be wasted.
+    """
+    server = plain_server(without={"CONDSTORE"})
+    for number in range(3):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2})).swept
+    server.set_flags("INBOX", 1, {"\\Seen"})
+    server.set_flags("INBOX", 2, {"\\Flagged"})
+    clock.advance(FULL_FLAGS_INTERVAL)
+    server.calls.clear()
+
+    result = run(server, cache, clock)
+
+    assert result.swept
+    flag_fetches = server.calls.matching("fetch_flags")
+    assert [call.uids for call in flag_fetches if call.folder == "INBOX"] == [(1, 3)]
+    assert flags_of(messages(cache, "INBOX")) == [["\\Seen"], None, []]
+
+
 def test_a_reset_refetches_a_minimal_row_without_duplicates(
     cache: sqlite3.Connection, clock: Clock
 ) -> None:
