@@ -23,7 +23,9 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from mail_archive.core.text import safe_line, safe_text
 from mail_archive.demo import generator
+from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.demo.generator import (
     BROKEN_CASES,
     DEFAULT_END,
@@ -44,6 +46,9 @@ DOCUMENTATION_NETWORKS = [
     for network in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32")
 ]
 ROOT = Path(__file__).resolve().parents[1]
+# The bidirectional controls: LRE, RLE, PDF, LRO and RLO, then LRI, RLI, FSI and PDI. Made from
+# their code points, so none sits in this file.
+BIDI = [chr(code) for code in (*range(0x202A, 0x202F), *range(0x2066, 0x206A))]
 
 type Parsed = tuple[tuple[GeneratedMessage, EmailMessage], ...]
 
@@ -462,15 +467,36 @@ def test_non_web_link(parsed: Parsed) -> None:
 
 
 def test_control_characters(parsed: Parsed) -> None:
-    """Escape sequences and control characters in the subject, the From name and the body."""
+    """Escape sequences and control characters in the subject, the From name and the body, and
+    every bidirectional control in the subject."""
     ((_, message),) = edge(parsed, "control-characters")
     subject = str(message["Subject"])
     assert "\x1b[2J" in subject
     assert "\x07" in subject
+    for control in BIDI:
+        assert control in subject
     assert "\x1b]8;;" in str(message["From"])
     text = body(message)
     for sequence in ("\x1b[31m", "\x9b", "\x08", "well\rYour", "\x00", "\x7f", "\x0c", "\x07"):
         assert sequence in text
+
+
+def test_control_characters_print_inert(parsed: Parsed) -> None:
+    """The subject, as the fake server decodes it for sync and the demo, holds ESC, BEL and
+    every bidirectional control, and safe_text() and safe_line() strip them all (D20)."""
+    ((generated, _),) = edge(parsed, "control-characters")
+    server = FakeImapServer()
+    uid = server.add_message("INBOX", generated.raw, internal_date=generated.internal_date)
+    with server.connect() as session:
+        session.examine("INBOX")
+        (row,) = session.fetch_headers([uid])
+    subject = row.envelope.subject
+    assert subject is not None
+    controls = {"\x1b", "\x07", *BIDI}
+    assert controls <= set(subject)
+    inert = "".join(char for char in subject if char not in controls)
+    assert safe_text(subject) == safe_line(subject) == inert
+    assert inert.startswith("Password reset [2J[Hrequired [31mnow[0m for your account: ")
 
 
 def test_mailing_list(parsed: Parsed) -> None:
