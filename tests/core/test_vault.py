@@ -992,8 +992,10 @@ def test_a_vault_not_made_yet_on_a_mounted_label_directory_is_no_unplugged_drive
 
 
 def test_fstab_is_read_as_mount_reads_it(fstab: Path) -> None:
-    """Comments, blank lines, swap and entries with no real mount point are skipped; fields are
-    split at spaces and tabs; and octal escapes are decoded to the bytes they stand for."""
+    """As libmount reads it: comments, blank lines, swap and entries with no real mount point
+    are skipped; lines end at a line feed, less a carriage return before it, and fields are
+    split at spaces and tabs alone; and each octal escape is decoded to its value modulo 256,
+    the path ending at a NUL, as libmount's does."""
     fstab.parent.mkdir()
     fstab.write_bytes(
         b"# /etc/fstab: static file system information.\n"
@@ -1011,11 +1013,16 @@ def test_fstab_is_read_as_mount_reads_it(fstab: Path) -> None:
         b"LABEL=Slash /mnt/back\\134slash ext4 noauto 0 2\n"
         b"LABEL=Escaped /mnt/caf\\303\\251 ext4 noauto 0 2\n"
         b"LABEL=Raw /mnt/caf\xc3\xa9-raw ext4 noauto 0 2\n"
-        b"LABEL=Nul /mnt/nul\\000 ext4 noauto 0 2\n"
+        b"LABEL=Nul /mnt/nul\\000after ext4 noauto 0 2\n"
+        b"LABEL=Wraps /mnt/wraps\\400after ext4 noauto 0 2\n"
+        b"LABEL=High /mnt/high\\777 ext4 noauto 0 2\n"
+        b"LABEL=Spaces /mnt/v\x0bt\x0cf\rr ext4 noauto 0 2\n"
         b"LABEL=Relative relative/dir ext4 noauto 0 2\n"
         b"LABEL=Trailing /media/data/ ext4 defaults 0 2\n"
         b"/dev/sdc1\n"
         b"/dev/sdd1 /mnt/dos vfat defaults 0 0\r\n"
+        b"/dev/sde1 /mnt/crlf\r\n"
+        b"/dev/sdf1 /mnt/last ext4 defaults 0 2"
     )
     assert vault_module._fstab_mount_points(fstab) == [
         "/",
@@ -1026,8 +1033,14 @@ def test_fstab_is_read_as_mount_reads_it(fstab: Path) -> None:
         "/mnt/back\\slash",
         "/mnt/caf" + chr(0xE9),
         "/mnt/caf" + chr(0xE9) + "-raw",
+        "/mnt/nul",
+        "/mnt/wraps",  # \400 is 256: a NUL, once stored in a byte.
+        "/mnt/high" + os.fsdecode(b"\xff"),  # \777 is 511: 0xff.
+        "/mnt/v\x0bt\x0cf\rr",  # A vertical tab, form feed or lone CR splits nothing.
         "/media/data/",
         "/mnt/dos",
+        "/mnt/crlf",
+        "/mnt/last",
     ]
 
 

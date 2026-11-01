@@ -736,17 +736,37 @@ _FSTAB = Path("/etc/fstab")
 #: Tests replace it.
 _ismount: Callable[[Path], bool] = os.path.ismount
 
-# fstab's octal escapes: a backslash and three octal digits stand for one byte, as \040 does
-# for a space and \011 for a tab in a mount point. mount(8) reads every byte value this way.
-_FSTAB_ESCAPE = re.compile(rb"\\([0-3][0-7]{2})")
+# The octal escapes of fstab: a backslash and three octal digits stand for one byte, as \040
+# does for a space and \011 for a tab in a mount point.
+_ESCAPE = re.compile(rb"\\([0-7]{3})")
+
+# What separates an fstab line's fields for libmount, which mount(8) uses: spaces and tabs.
+_FIELDS = re.compile(rb"[ \t]+")
+
+
+def _unescape(field: bytes) -> bytes:
+    """Decode the octal escapes in a path from fstab, as libmount does.
+
+    Each stands for its value modulo 256, the byte libmount stores, and the path ends at a NUL
+    byte, as libmount's C string does: one written ``\\000``, or ``\\400``, which is 256.
+
+    Args:
+        field: The path, as the file spells it.
+
+    Returns:
+        Its bytes.
+    """
+    decoded = _ESCAPE.sub(lambda match: bytes([int(match[1], 8) & 0xFF]), field)
+    return decoded.partition(b"\0")[0]
 
 
 def _fstab_mount_points(path: Path) -> list[str]:
-    """List the mount points an fstab file gives, as mount(8) reads them.
+    """List the mount points an fstab file gives, as libmount, which mount(8) uses, reads them.
 
-    Comments and blank lines are skipped, and so are entries with no real mount point: swap's,
-    and any whose mount point isn't an absolute path, such as ``none``. Octal escapes, such as
-    ``\\040`` for a space, are decoded.
+    A line ends at a line feed, less a carriage return just before it, and its fields are split
+    at spaces and tabs alone. Comments and blank lines are skipped, and so are entries with no
+    real mount point: swap's, and any whose mount point isn't an absolute path, such as
+    ``none``. Octal escapes, such as ``\\040`` for a space, are decoded (:func:`_unescape`).
 
     Args:
         path: The file: ``/etc/fstab``, or a test's.
@@ -763,15 +783,14 @@ def _fstab_mount_points(path: Path) -> list[str]:
     except FileNotFoundError:
         return []
     mount_points = []
-    for line in data.splitlines():
-        fields = line.split()
+    for line in data.split(b"\n"):
+        fields = _FIELDS.split(line.removesuffix(b"\r").strip(b" \t"))
         if len(fields) < 2 or fields[0].startswith(b"#"):
             continue  # A blank line, a comment, or no mount point at all.
         if len(fields) > 2 and fields[2] == b"swap":
             continue
-        decoded = _FSTAB_ESCAPE.sub(lambda match: bytes([int(match[1], 8)]), fields[1])
-        mount_point = os.fsdecode(decoded)
-        if mount_point.startswith("/") and "\0" not in mount_point:
+        mount_point = os.fsdecode(_unescape(fields[1]))
+        if mount_point.startswith("/"):
             mount_points.append(mount_point)
     return mount_points
 
