@@ -195,8 +195,8 @@ class ImapSession(Protocol):
         Returns:
             One row per message, in ascending UID order. UIDs that aren't in the folder are left
             out, and so is a message whose reply lacks what was asked for, or may have lost part
-            of it: its header section must end in a line break, and a message without a
-            Message-ID still has one, the blank line that ends its header. So is a message
+            of it: its header section must end in the blank line that ends a header, which a
+            message without a Message-ID still has, as its whole section. So is a message
             with more than one Message-ID field (:func:`message_id_fields`), since its row
             couldn't promise the Message-ID its header rows hold, and off Gmail its identity
             with it. No UIDs means no command and no rows.

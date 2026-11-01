@@ -1241,14 +1241,15 @@ class ReadOnlyImapSession:
     def _identity_row(self, uid: int, reply: dict[bytes, object]) -> IdentityRow:
         """Build an identity row from a FETCH reply.
 
-        The header section is required, and must end in a line break. Without it, the reply
-        can't say whether the message has a Message-ID; and a section that is empty or stops
-        mid-line may have lost it, or the end of it. Either way, a row that claimed none, or an
-        ID cut short, would give the message the wrong identity. A message without a Message-ID
-        still has a section: the blank line that ends its header, which RFC 3501, section
-        6.4.5, includes in every header fetch, except for a message with no body and no blank
-        line. If that leaves such a message's section without a line break at the end, it is
-        left out too, which is the safe side.
+        The header section is required, and must end in the blank line that ends a header
+        (:func:`_ends_header`). Without the section, the reply can't say whether the message
+        has a Message-ID. Without the blank line, it may have been cut short, even at the end
+        of a line: after a folded Message-ID's first line, inside the ID, or before a second
+        Message-ID field. Either way, a row that claimed none, an ID cut short, or one of two,
+        would give the message the wrong identity. A message without a Message-ID still has a
+        section, the blank line alone, which RFC 3501, section 6.4.5, includes in every header
+        fetch, except for a message with no body and no blank line. If a server leaves it out
+        even so, the message is left out too, which is the safe side.
 
         A section with more than one Message-ID field can't say which one the message's header
         rows hold: servers differ on which one their ``ENVELOPE`` reports, Dovecot the last. So
@@ -1270,7 +1271,7 @@ class ReadOnlyImapSession:
             (value for key, value in reply.items() if key.startswith(b"BODY[HEADER.FIELDS")),
             None,
         )
-        if not isinstance(block, bytes) or not block.endswith(b"\n"):
+        if not isinstance(block, bytes) or not _ends_header(block):
             raise _Unreadable("Message-ID header section")
         found = message_id_fields(block)
         if len(found) > 1:
@@ -1322,6 +1323,22 @@ def _raw_message(uid: int, reply: dict[bytes, object]) -> RawMessage:
     return RawMessage(
         uid=uid, flags=_flags(reply.get(b"FLAGS")), size=_size(reply.get(b"RFC822.SIZE")), data=data
     )
+
+
+def _ends_header(section: bytes) -> bool:
+    """Tell whether a header section ends in the blank line that ends a header.
+
+    A header ends at its first empty line, so a whole section ends in one: it is only that line,
+    or its last field's line break comes just before it. Any section cut short lacks it, even
+    one cut at the end of a line. Lines may end in CRLF or in LF alone.
+
+    Args:
+        section: The section, as ``BODY[HEADER.FIELDS (...)]`` returned it.
+
+    Returns:
+        True if it ends in the blank line.
+    """
+    return section in (b"\n", b"\r\n") or section.endswith((b"\n\n", b"\n\r\n"))
 
 
 def _wanted(uids: Iterable[int]) -> list[int]:

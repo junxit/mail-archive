@@ -1327,10 +1327,13 @@ def test_an_identity_reply_without_its_header_section_is_left_out(
     Message-ID, so the message is left out, with a warning, rather than given an identity it
     may not have. So is one without its size.
 
-    A section that doesn't end in a line break may have lost its Message-ID, or the end of it:
-    an empty one, as a quoted string or as a literal, and one cut off mid-line, which would
-    otherwise read as ``<ab>``. Those are left out too. A section of just the blank line is
-    whole, and means there is no Message-ID.
+    A section that doesn't end in the blank line that ends a header may have been cut short,
+    and lost its Message-ID or the end of it. That holds for an empty one, as a quoted string or
+    as a literal, and one cut off mid-line, which would otherwise read as ``<ab>``. It holds as
+    well for one cut at the end of a line: after a folded Message-ID's first line, which would
+    read as none; after ``<ab``; or after the first of two Message-ID fields, which would read
+    as one. Those are left out too. A section of just the blank line is whole, and means there
+    is no Message-ID, with lines ending in CRLF or in LF alone.
     """
     server.replies["UID FETCH"] = reply(
         b"* 1 FETCH (UID 3 RFC822.SIZE 12)\r\n"
@@ -1340,13 +1343,29 @@ def test_an_identity_reply_without_its_header_section_is_left_out(
         b'* 5 FETCH (UID 7 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] "")\r\n'
         b"* 6 FETCH (UID 8 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] {0}\r\n)\r\n"
         b"* 7 FETCH (UID 9 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] %s)\r\n"
-        % literal(b"Message-ID: <ab")
+        b"* 8 FETCH (UID 10 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] %s)\r\n"
+        b"* 9 FETCH (UID 11 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] %s)\r\n"
+        b"* 10 FETCH (UID 12 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] %s)\r\n"
+        b"* 11 FETCH (UID 13 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] %s)\r\n"
+        b"* 12 FETCH (UID 14 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] %s)\r\n"
+        % (
+            literal(b"Message-ID: <ab"),
+            literal(b"Message-ID:\r\n"),  # A folded Message-ID, cut after its first line.
+            literal(b"Message-ID: <ab\r\n"),
+            literal(b"Message-ID: <first@example.com>\r\n"),  # Cut before a second field.
+            literal(b"\n"),
+            literal(b"Message-ID: <lf@example.com>\n\n"),
+        )
     )
     session.examine("INBOX")
     with caplog.at_level(logging.WARNING, logger="mail_archive"):
-        rows = session.fetch_identities([3, 4, 5, 6, 7, 8, 9])
-    assert rows == [IdentityRow(6, 12, None)]
-    for uid in (3, 4, 5, 7, 8, 9):
+        rows = session.fetch_identities(range(3, 15))
+    assert rows == [
+        IdentityRow(6, 12, None),
+        IdentityRow(13, 12, None),
+        IdentityRow(14, 12, "<lf@example.com>"),
+    ]
+    for uid in (3, 4, 5, 7, 8, 9, 10, 11, 12):
         assert f"left out UID {uid}" in caplog.text
 
 
