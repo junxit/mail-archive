@@ -14,10 +14,11 @@
 -- Cc columns, date, has_attachment, in_reply_to, refs, list_unsubscribe, precedence and
 -- auto_submitted. Labels and flags are unknown, not empty, and sync never fills them in later.
 --
--- A row with unreadable_headers = 0 is a header row, as before: a CHECK keeps the columns that
--- 0001 made NOT NULL filled in for it. SQLite can't drop a NOT NULL constraint in place, so both
--- sections rebuild the table: the old one is renamed aside, and the new one is created under
--- the real name, so its stored definition is exactly what is written here.
+-- unreadable_headers is 0 or 1, and a row with 0 is a header row, as before. Two CHECKs hold
+-- each kind of row to that: a header row has every column that 0001 made NOT NULL, and a
+-- minimal row has every column listed above NULL. SQLite can't drop a NOT NULL constraint in
+-- place, so both sections rebuild the table: the old one is renamed aside, and the new one is
+-- created under the real name, so its stored definition is exactly what is written here.
 
 -- Up
 
@@ -55,15 +56,27 @@ CREATE TABLE server_messages (
     -- 1 for a minimal row: the message's header row couldn't be read, so the row holds only
     -- where the message is, its identity, message_id and size, and gm_msgid on Gmail. Its
     -- other columns are NULL, flags and internal_date included (see the top of this file).
-    unreadable_headers INTEGER NOT NULL DEFAULT 0,
+    unreadable_headers INTEGER NOT NULL DEFAULT 0 CHECK (unreadable_headers IN (0, 1)),
     present INTEGER NOT NULL DEFAULT 1,     -- 0 once expunged, superseded, or its folder is gone
     superseded INTEGER NOT NULL DEFAULT 0,  -- 1 once the folder's UIDVALIDITY has changed
     UNIQUE (folder_id, uidvalidity, uid),
+    -- A header row has every column that 0001 made NOT NULL.
     CHECK (
         unreadable_headers = 1 OR (
             flags IS NOT NULL AND internal_date IS NOT NULL AND to_names IS NOT NULL
             AND to_addresses IS NOT NULL AND cc_names IS NOT NULL AND cc_addresses IS NOT NULL
             AND has_attachment IS NOT NULL
+        )
+    ),
+    -- A minimal row has none of the columns that only a header row fills.
+    CHECK (
+        unreadable_headers = 0 OR (
+            gm_thrid IS NULL AND labels IS NULL AND flags IS NULL AND internal_date IS NULL
+            AND subject IS NULL AND from_name IS NULL AND from_address IS NULL
+            AND to_names IS NULL AND to_addresses IS NULL AND cc_names IS NULL
+            AND cc_addresses IS NULL AND date IS NULL AND has_attachment IS NULL
+            AND in_reply_to IS NULL AND refs IS NULL AND list_unsubscribe IS NULL
+            AND precedence IS NULL AND auto_submitted IS NULL
         )
     )
 ) STRICT;

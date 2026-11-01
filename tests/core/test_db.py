@@ -294,6 +294,86 @@ def test_rolling_back_minimal_rows_leaves_their_accounts_unswept(
     assert blank.execute("SELECT last_complete_sweep, dirty FROM accounts").fetchall() == [(1, 1)]
 
 
+#: The columns that only a header row fills, each with a value of its type.
+HEADER_ONLY = {
+    "gm_thrid": 7,
+    "labels": "[]",
+    "flags": "[]",
+    "internal_date": 0,
+    "subject": "Hello",
+    "from_name": "Ines Moreau",
+    "from_address": "ines@example.com",
+    "to_names": "[]",
+    "to_addresses": "[]",
+    "cc_names": "[]",
+    "cc_addresses": "[]",
+    "date": 0,
+    "has_attachment": 0,
+    "in_reply_to": "<a@example.com>",
+    "refs": "<a@example.com>",
+    "list_unsubscribe": "<mailto:leave@example.com>",
+    "precedence": "bulk",
+    "auto_submitted": "auto-generated",
+}
+
+#: The columns a minimal row holds.
+MINIMAL_COLUMNS = {
+    "id",
+    "account",
+    "folder_id",
+    "uidvalidity",
+    "uid",
+    "identity",
+    "message_id",
+    "gm_msgid",
+    "size",
+    "unreadable_headers",
+    "present",
+    "superseded",
+}
+
+#: A minimal row, with a value by name for its UID and each column that only a header row fills.
+MINIMAL_ROW_WITH = (
+    "INSERT INTO server_messages (account, folder_id, uidvalidity, uid, identity, size, "
+    "unreadable_headers, gm_thrid, labels, flags, internal_date, subject, from_name, "
+    "from_address, to_names, to_addresses, cc_names, cc_addresses, date, has_attachment, "
+    "in_reply_to, refs, list_unsubscribe, precedence, auto_submitted) "
+    "VALUES ('work', 1, 7, :uid, 'mid:5:<b@example.com>', 5, 1, :gm_thrid, :labels, :flags, "
+    ":internal_date, :subject, :from_name, :from_address, :to_names, :to_addresses, :cc_names, "
+    ":cc_addresses, :date, :has_attachment, :in_reply_to, :refs, :list_unsubscribe, "
+    ":precedence, :auto_submitted)"
+)
+
+
+def test_a_minimal_row_holds_none_of_a_header_rows_columns(blank: sqlite3.Connection) -> None:
+    """0002 refuses a minimal row with any column filled that only a header row fills.
+
+    The migration says a minimal row leaves them NULL, and #6 and the TUI rely on that. Nor can
+    unreadable_headers be anything but 0 or 1.
+    """
+    migrate(blank, load_migrations(CACHE), 2)
+    blank.execute("INSERT INTO accounts (id) VALUES ('work')")
+    blank.execute(FOLDER, (1, "INBOX", 7))
+    names = {column[1] for column in blank.execute("PRAGMA table_info(server_messages)")}
+    assert names - MINIMAL_COLUMNS == set(HEADER_ONLY)
+    blank.execute(MINIMAL_ROW_WITH, {"uid": 1, **dict.fromkeys(HEADER_ONLY)})
+
+    for uid, (column, value) in enumerate(HEADER_ONLY.items(), start=2):
+        with pytest.raises(sqlite3.IntegrityError, match="unreadable_headers = 0 OR"):
+            blank.execute(
+                MINIMAL_ROW_WITH, {"uid": uid, **dict.fromkeys(HEADER_ONLY), column: value}
+            )
+    for flag in (-1, 2, 7):
+        with pytest.raises(sqlite3.IntegrityError, match=r"unreadable_headers IN \(0, 1\)"):
+            blank.execute(
+                "INSERT INTO server_messages (account, folder_id, uidvalidity, uid, size, "
+                "unreadable_headers) VALUES ('work', 1, 7, 99, 5, ?)",
+                (flag,),
+            )
+
+    assert blank.execute("SELECT uid FROM server_messages").fetchall() == [(1,)]
+
+
 def test_the_cache_uses_wal_a_busy_timeout_and_foreign_keys(tmp_path: Path) -> None:
     """connect() sets the cache up as D8 says, and migrates it to the newest schema."""
     cache = connect(tmp_path / "cache.db", CACHE)
