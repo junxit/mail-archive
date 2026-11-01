@@ -12,7 +12,8 @@
 -- - present and superseded, kept as for any row.
 -- Every other column is NULL: gm_thrid, labels, flags, internal_date, subject, the From, To and
 -- Cc columns, date, has_attachment, in_reply_to, refs, list_unsubscribe, precedence and
--- auto_submitted. Labels and flags are unknown, not empty, and sync never fills them in later.
+-- auto_submitted. Labels and flags are unknown, not empty, until the daily retry (0003) reads the
+-- message's header row and replaces the minimal row with it.
 --
 -- unreadable_headers is 0 or 1, and a row with 0 is a header row, as before. Two CHECKs hold
 -- each kind of row to that: a header row has every column that 0001 made NOT NULL, and a

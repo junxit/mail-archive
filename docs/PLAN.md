@@ -325,10 +325,25 @@ each folder in an account:
    minimal row, so on a server that leaves it out, the folders holding mail whose header rows
    can't be read fail, as they did before #56. A minimal row holds no flags, dates or addresses,
    flag changes leave it alone, the hourly flags fetch (step 4) doesn't ask for its flags, and
-   sync doesn't fetch it again while it stays;
+   only the daily retry (below) fetches it again;
    `migrations/cache/0002_unreadable_headers.sql` says what it holds. Its identity is computed
    as any row's is, so it matches the message's other rows and its vault copy. Sync's output says
    how many such messages each folder holds, on every run.
+
+   **The daily retry.** At most once a day per folder, a sync that examines the folder anyway,
+   because something changed there or its hourly flags fetch (step 4) is due, fetches the header
+   rows of the folder's minimal rows again, once its other steps are done. A header row that
+   reads now, and can be stored, replaces its minimal row in place, as long as it gives the
+   message the same identity, so the row still matches the message's other rows and its vault
+   copy. It isn't new mail, so it isn't counted as new. A header row that still can't be read or
+   stored, or that would give the message another identity, leaves its minimal row as it was,
+   and so does a fetch the server refuses: the message stays present, and the folder's result is
+   the same as if no retry had been due. `folders.last_header_retry`, added by
+   `migrations/cache/0003_header_retry.sql`, says when the folder last retried. It is written as
+   the retry starts, so a retry that drops the connection, and so ends the sync, waits a day for
+   the next one too. A quiet sync stops after `STATUS`, so it never retries, and still costs one
+   `STATUS` per folder. With CONDSTORE, a folder where nothing changes is never examined, so its
+   minimal rows wait for the first sync that finds it changed.
 4. **Flag changes.** `UID FETCH 1:* (FLAGS) (CHANGEDSINCE <modseq>)` when the server has CONDSTORE,
    from the HIGHESTMODSEQ the cache holds. Without it, `STATUS` can't see flag changes, so every
    message's flags are fetched once an hour, even when `STATUS` shows nothing changed.
