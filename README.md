@@ -219,15 +219,25 @@ saved, and 130 when interrupted.
 - **Picks up where it stopped.** Ctrl-C, a crash or a lost connection leaves the archive to be
   finished: run the same command again and it carries on, without saving anything twice. A file
   is only ever half-written in a folder's `tmp/`, never where your mail is, and the next archive
-  removes it.
+  removes it. A file a crash left in the vault before the vault recorded it is recorded by the
+  next archive, never written again, even if the message has since left the server or the
+  server has renumbered the folder. Another archive of the account finishes an interrupted one
+  whose mail it saved.
+- **One failure costs only itself.** A message the server won't send, or leaves out of its
+  reply, fails alone, and so do the messages of a folder whose directory can't be made, such as
+  one whose name is too long for a directory; the rest are saved, and a later archive tries the
+  failed ones again. A full or read-only disk stops the archive, to be carried on later.
 - **Gmail.** Each message is saved once, from All Mail, with its labels recorded in the vault:
   INBOX and labels are views of All Mail. `--folder` can only name All Mail itself, by the name
   Gmail gives it in your language. Mail in Trash or Spam isn't archived.
 - **Sizes.** Some servers, Gmail among them, report a message size that doesn't match the bytes
-  they send. Archive then fetches the message a second time: if the bytes come back the same,
-  they are saved as sent, and the log notes it.
+  they send. Archive then fetches the message a second time. If the bytes come back the same,
+  they are saved as sent, and the log notes it; if only the second fetch's bytes match the size,
+  those are saved. If they differ each time and neither matches, the message isn't saved: it is
+  named as failed, and a later archive tries it again.
 - **One at a time.** While `archive`, `doctor` or `rebuild-index` runs, another of them on the
-  same vault says the vault is in use and stops.
+  same vault says the vault is in use and stops. That lock is on this machine, so the vault is
+  for one machine at a time: two machines sharing a vault on a network drive aren't kept apart.
 
 Check and repair the vault:
 
@@ -241,15 +251,30 @@ uv run mail-archive rebuild-index
 ```
 
 `doctor` exits with 0 when it finds no problem and 2 when it finds one; it lists each file by its
-path in the vault. Files that an interrupted archive left in a folder's `tmp/` are mentioned, but
-aren't problems.
+path in the vault, and a folder directory renamed since in letter case. Files that an
+interrupted archive left in a folder's `tmp/` are mentioned, but aren't problems.
 
 `rebuild-index` re-derives each file's record from its name, its place and its bytes, and keeps
-what those can't tell from the record it had: when it was archived, its size on the server, its
-Gmail id and labels. A file whose bytes changed gets its new checksum, so run `doctor` first to
-see which those are; records of files that are gone are removed; and anything that isn't a vault
-file is left out and named, which makes it exit with 2. The files themselves never change. A
-vault whose `vault.db` is missing refuses every other command until `rebuild-index` has run.
+what those can't tell from the record it had: when it was archived, its size and date on the
+server, its Gmail id and labels. It never deletes a record, and never replaces the record of what
+the server sent:
+
+- a file whose bytes changed keeps the checksum of the bytes the server sent, so `doctor` still
+  reports it;
+- a file that is gone keeps its record, marked missing; the record is whole again once the file
+  is back, and the next archive fetches the message again if the server still has it;
+- a file moved to another folder's `cur/`, under the same name, takes its record along;
+- a folder directory renamed only in letter case keeps its records, which take the new name.
+
+Anything that isn't a vault file is left out and named. It exits with 0 when every file was
+indexed and every record's file is there, unchanged, and with 2 otherwise. The files themselves
+never change. A vault whose `vault.db` is missing refuses every other command until
+`rebuild-index` has run; then the next archive of each account fills in, from the header cache,
+what the files couldn't tell, with nothing fetched.
+
+If `vault.db` can't be read at all ("file is not a database"), the commands say so: move it
+aside, such as by renaming it `vault.db.broken`, and keep it, since it may still hold records the
+files can't give back, then run `rebuild-index`.
 
 ---
 
@@ -406,19 +431,25 @@ can be on an external drive. Unlike the header cache, it is not disposable.
   The name ends in the message's flags, using only the letters `D F P R S T` (draft, flagged,
   forwarded, replied, seen, deleted), in that order. A program on Windows would write `;`
   instead of `:`, and the vault reads both.
-- **Written safely.** A file is written in `tmp/`, flushed to the disk itself (on macOS with
-  `F_FULLFSYNC`), then linked into `cur/`, which never replaces a file; then `cur/` is flushed
-  too. It is read back and checked against the bytes the server sent before `vault.db` records
-  it. So `cur/` never holds half a message, even after a crash.
+- **Written safely.** A file is written in `tmp/`, kept out of the system's memory cache, and
+  flushed to the disk itself (on macOS with `F_FULLFSYNC`); then it is linked into `cur/`, which
+  never replaces a file, and `cur/` is flushed too. It is read back from the disk and checked
+  against the bytes the server sent before `vault.db` records it, so a disk that lost or changed
+  them is caught. So `cur/` never holds half a message, even after a crash.
 - **Folder names.** A folder's name becomes nested directories, split where the server's
   hierarchy delimiter is, such as `/` or `.`. In each level, `%`, `\`, `:`, `*`, `?`, `"`, `<`,
   `>`, `|`, `/`, control characters, the invisible characters that reorder or break lines, and a
   leading `.` are written as `%XX` (their UTF-8 bytes in hex), as is the first letter of a level
-  named `cur`, `new` or `tmp`. So a folder named `A:B` is the directory `A%3AB`.
+  named `cur`, `new` or `tmp`. So a folder named `A:B` is the directory `A%3AB`. A level too
+  long for a directory name once encoded (over 255 bytes) can't be archived, and archive names
+  its messages as failed. Every level is a directory of its own: the vault never writes through
+  a symbolic link, and doctor and rebuild-index don't look through one.
 - **Folders that differ only by case.** macOS's disks usually treat `Work` and `work` as one name,
   so when a server has both, the second gets a directory with each of its letters written as
-  `%XX`, such as `%77%6F%72%6B`. Which directory each folder has is recorded in `vault.db`, and
-  never changes.
+  `%XX`, such as `%77%6F%72%6B`. The same goes for names that differ only in Unicode
+  normalization, or by an invisible character that HFS+ ignores. Which directory each folder has
+  is recorded in `vault.db`; it changes only when you rename a directory in letter case and
+  `rebuild-index` records the new name.
 - **`vault.db`** records where each file came from (account, folder, UIDVALIDITY, UID, and on
   Gmail the message's id and labels), its checksum and when it was archived; the ids of accounts
   removed while their mail is here (see Account ids never change, below); and the journal of
@@ -426,7 +457,12 @@ can be on an external drive. Unlike the header cache, it is not disposable.
   rollback journal rather than WAL, so it stays safe on an external or network drive.
 - **External drives.** The vault is made only in a directory that is new or empty, and only when
   the directory above it exists. So if the vault is on a drive that isn't connected, archive says
-  so instead of quietly making a new vault on your internal disk.
+  so instead of quietly making a new vault on your internal disk. What macOS or Linux puts in a
+  directory by themselves, such as `.DS_Store`, the `._` files on exFAT, a drive's `.Trashes`,
+  `.fseventsd` and `.Spotlight-V100`, or ext4's `lost+found`, still counts as empty. A vault can
+  be on APFS, HFS+, exFAT or FAT32: HFS+, exFAT and FAT32 give back a folder name with an
+  accented letter, or a Korean or Japanese one, in decomposed form, and `doctor`,
+  `rebuild-index` and archive all take it for the name it was written as.
 - **Reserved.** `Local/` and `.bin/`, at the vault's top, are reserved for mail that exists only
   on this machine and for files removed from the vault, in later versions.
 
@@ -673,7 +709,8 @@ secret-tool clear service mail-archive username <id>        # Linux
 - **The databases need no setup.** The app keeps two SQLite files that it creates and migrates
   itself ([decisions D8](docs/decisions.md#d8-databases)). The header cache, from `sync`, is
   disposable and safe to delete. The vault's `vault.db`, from `archive`, isn't: it records where
-  each file came from, though `rebuild-index` can restore most of it from the files.
+  each file came from, though `rebuild-index` can restore most of it from the files, and the next
+  archive most of the rest from the header cache.
 - **Archiving never changes the server.** It reads through the same read-only session as sync,
   with `BODY.PEEK[]`, so not even a message's read flag changes.
 - **Server text is untrusted.** Folder names, subjects and anything else from a server or from
