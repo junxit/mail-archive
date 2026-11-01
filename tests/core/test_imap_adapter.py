@@ -6,6 +6,7 @@ and replies that a well-behaved server never sends.
 """
 
 import base64
+import contextlib
 import io
 import logging
 import re
@@ -154,7 +155,9 @@ def shown(error: BaseException) -> str:
     The crash screen renders the traceback with every frame's local variables, through Rich, as
     ``App._fatal_error`` does. To that this adds the repr of each exception in the chain,
     followed through ``__cause__`` and ``__context__`` whether or not the context is suppressed,
-    and of the locals of every frame in each one's traceback.
+    and of the locals of every frame in each one's traceback. For an IMAP client among those
+    locals, it adds the client's attributes and its connection's too, such as imaplib's record
+    of the lines it sent.
 
     Args:
         error: The error.
@@ -185,7 +188,13 @@ def shown(error: BaseException) -> str:
         parts.append(repr(link))
         trace = link.__traceback__
         while trace is not None:
-            parts.append(repr(dict(trace.tb_frame.f_locals)))
+            frame_locals = dict(trace.tb_frame.f_locals)
+            parts.append(repr(frame_locals))
+            parts += [
+                repr(vars(value)) + repr(vars(value._imap))
+                for value in frame_locals.values()
+                if isinstance(value, imapclient.IMAPClient)
+            ]
             trace = trace.tb_next
         chain += [link.__cause__, link.__context__]
     return "\n".join(parts)
@@ -683,6 +692,26 @@ def test_a_second_plain_challenge_cancels_the_login(server: ScriptedServer, answ
     assert "b'" not in str(caught.value)
     assert leaked(str(caught.value), "ines", NON_ASCII_PASSWORD) == []
     assert caught.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    ("password", "refused"),
+    [(PASSWORD, False), ("wrong horse", True)],
+    ids=["accepted", "refused"],
+)
+def test_the_connection_keeps_no_record_of_a_login(
+    server: ScriptedServer, password: str, refused: bool
+) -> None:
+    """imaplib keeps the last lines a connection sent and read, for print_log(), and LOGIN's line
+    holds the password in clear. It would stay there while the session lasts, and an exception
+    whose frames hold the client would reach it. The adapter's connections keep no such record.
+    """
+    client = plain_client(login=False)
+    with pytest.raises(ImapLoginError) if refused else contextlib.nullcontext():
+        _log_in(client, PasswordLogin("ines", password), "x:143")
+    assert server.commands == ["LOGIN"]
+    kept = repr(vars(client)) + repr(vars(client._imap))
+    assert leaked(kept, "ines", password) == []
 
 
 def guard_refuses(

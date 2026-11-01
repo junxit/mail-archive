@@ -216,7 +216,24 @@ def _verifies(context: object) -> bool:
     )
 
 
-class _PlainConnection(GuardedConnection, imap4.IMAP4WithTimeout):
+class _Unrecorded:
+    """A mixin for an imaplib connection that keeps no record of the lines it sends and reads.
+
+    imaplib keeps the last ten, for ``print_log()`` to show at a debug level this app never sets.
+    The ``LOGIN`` line among them holds the password in clear, and imaplib records it before
+    sending it, so even a line the guard refuses would stay, while the connection lasts, where
+    anything holding the client could reach it (D16). Other lines can hold mail.
+    """
+
+    def _log(self, line: str) -> None:
+        """Keep nothing, where imaplib would keep the line.
+
+        Args:
+            line: The line, which is dropped.
+        """
+
+
+class _PlainConnection(GuardedConnection, _Unrecorded, imap4.IMAP4WithTimeout):
     """A guarded connection that starts in plain text, to be upgraded with STARTTLS."""
 
     def _simple_command(self, name: str, *args: object) -> tuple[str, list[object]]:
@@ -252,7 +269,7 @@ class _PlainConnection(GuardedConnection, imap4.IMAP4WithTimeout):
         return reply
 
 
-class _TLSConnection(GuardedConnection, imapclient_tls.IMAP4_TLS):
+class _TLSConnection(GuardedConnection, _Unrecorded, imapclient_tls.IMAP4_TLS):
     """A guarded connection that speaks TLS from the first byte."""
 
 
