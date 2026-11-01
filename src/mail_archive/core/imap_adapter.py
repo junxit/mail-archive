@@ -652,11 +652,16 @@ class ReadOnlyImapSession:
         """List every folder, with ``LIST "" "*"``.
 
         A folder listed twice under the same name, byte for byte, is one folder, and listed
-        once; so is INBOX in any spelling, which names the one INBOX (RFC 3501, section 5.1).
-        But two folders can have names that decode alike, such as ``&2AA-``, which isn't valid
-        modified UTF-7 and so is read as written, and ``&-2AA-``. Both are listed, with a
+        once. But two folders can have names that decode alike, such as ``&2AA-``, which isn't
+        valid modified UTF-7 and so is read as written, and ``&-2AA-``. Both are listed, with a
         warning, and until a LIST no longer shows both, a command naming them raises
         :class:`ImapCommandError` rather than pick one.
+
+        INBOX in two spellings, such as ``INBOX`` and ``Inbox``, is listed twice too, with a
+        warning. INBOX still opens, since any spelling of it names INBOX (RFC 3501, section
+        5.1). But a server that breaks that rule can keep a folder ``Inbox`` apart from INBOX,
+        which nothing here could open, so both reach sync, whose check for repeated names then
+        completes no sweep.
 
         Returns:
             The folders, as the server listed them.
@@ -666,15 +671,16 @@ class ReadOnlyImapSession:
         listed: dict[str, bytes] = {}
         sent: set[bytes] = set()
         ambiguous: set[str] = set()
+        inboxes: list[bytes] = []
         for attributes, delimiter, wire in rows:
-            name = _folder_name(wire)
             raw = wire.encode() if isinstance(wire, str) else wire
-            if name == "INBOX":
-                raw = b"INBOX"  # Commands call it that, however LIST spells it (_wire_name).
             if raw in sent:
                 continue  # The same folder, listed again.
             sent.add(raw)
-            if listed.setdefault(name, raw) != raw:
+            name = _folder_name(wire)
+            if name == "INBOX":
+                inboxes.append(raw)  # Commands send INBOX however LIST spells it (_wire_name).
+            elif listed.setdefault(name, raw) != raw:
                 ambiguous.add(name)
             folders.append(
                 FolderInfo(
@@ -682,6 +688,14 @@ class ReadOnlyImapSession:
                     delimiter=None if delimiter is None else _text(delimiter),
                     attributes=frozenset(_text(attribute) for attribute in attributes or ()),
                 )
+            )
+        if len(inboxes) > 1:
+            logger.warning(
+                "the server lists INBOX under %d spellings, %s; INBOX opens, but no sweep can "
+                "complete while the server lists more than one, so rename the folder that isn't "
+                "INBOX in another mail client",
+                len(inboxes),
+                ", ".join(safe_text(_text(raw)) for raw in inboxes),
             )
         for name in sorted(ambiguous):
             logger.warning(

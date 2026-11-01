@@ -324,7 +324,9 @@ run:
 
 - `LIST` succeeds, lists INBOX, and gives no folder that sync sweeps a name it also gives another
   folder, as `&2AA-` and `&-2AA-` would be once decoded. The adapter then refuses to open either,
-  rather than guess, and asks for one to be renamed in another mail client. A folder listed twice
+  rather than guess, and asks for one to be renamed in another mail client. INBOX and `Inbox`
+  count as such a pair too: INBOX still opens, as any spelling of it does, but a server that
+  keeps a folder `Inbox` apart from INBOX would hide the mail in it. A folder listed twice
   under the same name, byte for byte, is one folder, and a repeated name that no swept folder
   has, such as a Gmail label's, holds no mail of its own, so it doesn't count;
 - every swept folder succeeds, Trash and Junk included;

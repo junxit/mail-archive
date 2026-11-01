@@ -814,6 +814,31 @@ def test_two_folders_listed_under_one_name_never_complete(
     assert account_sweep(cache) is None
 
 
+def test_inbox_listed_in_two_spellings_never_completes(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """INBOX and "Inbox" both decode to INBOX, and only INBOX itself opens.
+
+    On a server that keeps "Inbox" apart from INBOX, the mail in it would be found nowhere, so
+    no sweep completes while both are listed, though INBOX syncs.
+    """
+    server = plain_server()
+    server.add_message("INBOX", PLAIN, internal_date=WHEN)
+
+    def twice(listed: list[FolderInfo]) -> list[FolderInfo]:
+        return [*listed, *(folder for folder in listed if folder.name == "INBOX")]
+
+    result = run(server, cache, clock, doctor=lambda s: Doctored(s, folders=twice))
+
+    assert not failed(result)
+    assert not result.swept
+    assert result.incomplete is not None
+    assert "INBOX itself syncs" in result.incomplete
+    assert "rename that folder in another mail client" in result.incomplete
+    assert present_in(cache, PLAIN_ID) == ["INBOX"]
+    assert account_sweep(cache) is None
+
+
 def test_a_repeated_name_that_is_never_swept_doesnt_stop_a_sweep(
     cache: sqlite3.Connection, clock: Clock
 ) -> None:

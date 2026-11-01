@@ -702,19 +702,25 @@ def test_a_folder_listed_twice_as_sent_is_one_folder(
     assert b'STATUS "Archive" (' in server.received
 
 
-def test_inbox_in_any_spelling_is_one_folder(
+def test_inbox_in_another_spelling_is_listed_too(
     server: ScriptedServer, session: ReadOnlyImapSession, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """INBOX in any case names the one INBOX (RFC 3501, section 5.1), which opens as INBOX."""
+    """INBOX in any case opens as INBOX (RFC 3501, section 5.1), yet both spellings are listed.
+
+    A server that breaks the rule can keep a folder "Inbox" apart from INBOX, which nothing
+    here could open. Listed, it reaches sync, whose check for repeated names then completes no
+    sweep. The warning says that INBOX opens, and to rename the other folder.
+    """
     server.replies["LIST"] = reply(
         b'* LIST (\\HasNoChildren) "/" INBOX\r\n* LIST () "/" Inbox\r\n* LIST () "/" Sent\r\n'
     )
     with caplog.at_level(logging.WARNING, logger="mail_archive"):
-        folders = session.list_folders()
+        names = [folder.name for folder in session.list_folders()]
 
-    assert [folder.name for folder in folders] == ["INBOX", "Sent"]
-    assert folders[0].attributes == {"\\HasNoChildren"}
-    assert caplog.text == ""
+    assert names == ["INBOX", "INBOX", "Sent"]
+    assert "Inbox" in caplog.text
+    assert "INBOX opens" in caplog.text
+    assert "rename the folder that isn't INBOX in another mail client" in caplog.text
     session.status("Inbox")
     assert b'STATUS "INBOX" (' in server.received
 

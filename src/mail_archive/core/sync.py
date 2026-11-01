@@ -704,6 +704,14 @@ class _AccountSync:
         if repeated := sorted(name for name in swept if counts[name] > 1):
             # Such as "&2AA-" and "&-2AA-", which decode alike: only one of them can be synced.
             # A name that no swept folder has, such as a Gmail label's, holds no mail of its own.
+            if "INBOX" in repeated:
+                # Such as INBOX and "Inbox": any spelling opens as INBOX, so a folder a server
+                # keeps apart under another one can't be opened at all.
+                return (
+                    "the server also lists a folder whose name is INBOX spelled another way, "
+                    "such as 'Inbox'; INBOX itself syncs, but that folder can't be told apart "
+                    "from it, so no sweep can complete; rename that folder in another mail client"
+                )
             return (
                 f"the server lists more than one folder named '{repeated[0]}', which can't be "
                 "told apart, so not all of their mail can be synced; rename one of them in "
