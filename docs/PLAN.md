@@ -226,13 +226,13 @@ mail-archive/
 ~/MailArchive/                        the vault: you choose it, and it can live on an external drive
 ├── .mail-archive-vault               marker: format version, vault id
 ├── vault.db                          custody: folder directories, provenance, server-gone dates,
-│                                     retired accounts, job journal, tags, views
+│                                     backup checks, retired accounts, job journal, tags, views
 ├── Maildir/<account>/<folder>/       cur/ new/ tmp/
 │   └── cur/<uidvalidity>-<uid>:2,<FLAGS>.eml
 └── .bin/                             anything removed from the vault, kept for N days
 
 <data dir>/mail-archive/              ~/Library/Application Support on macOS, the XDG data dir on Linux
-├── cache.db                          header cache, folder sync state, FTS5 index; safe to drop
+├── cache.db                          header cache, folder sync state, FTS5 indexes; safe to drop
 ├── bodies/                           On Demand cache; evictable, never counted as a vault copy
 ├── locks/                            <account>.lock, so two syncs of one account never run at once;
 │                                     vault-<id>.lock, so archive, doctor and rebuild-index never do
@@ -379,6 +379,39 @@ stateDiagram-v2
   completes (§5.5). Unknown never counts as absent; gmail-archiver's tombstone pass and MailVault's
   database rules both work this way.
 - **When offline, the list header says how old the state is:** "as of 09:14".
+
+`core/state.py` holds the rule as one pure function, `message_state()`, of what the cache and
+`vault.db` say about a message, and set-based SQL that gathers the same evidence for many rows at
+once, over the cache's connection with `vault.db` attached as `vault`; per-folder counts ("in
+your vault 790/812") take two queries per account, never one per message.
+
+- **Matching a vault copy to the server's.** By identity (§5.5), by provenance (folder,
+  UIDVALIDITY, UID), which is how mail without a Message-ID is matched, and by the archive
+  journal: an archive that finds a message's bytes already in the vault, as after a UIDVALIDITY
+  change, links the UID it found the message under to that copy. A row whose file `rebuild-index`
+  found missing is no copy.
+- **Unknown is shown as such:** ▣ with "server copy unknown", never ⊘, while the account doesn't
+  read as completely swept, while a superseded row of the message stands (it may be on the server
+  under a new UID), and for mail without a Message-ID whose folder is unconfirmed or renumbered.
+  The last two yield to `server_gone_at`: an earlier complete sweep that found the message on no
+  folder can't be undone by a renumbering. Mail without a Message-ID that is still on the server
+  when its folder is renumbered shows twice, its vault copy unknown and its server copy server
+  only, until the next archive of the folder matches the two by their bytes.
+- **Recorded with the mail.** After each complete sweep, `record_server_gone()` sets `vault.db`'s
+  `server_gone_at` to the sweep's time on each vault copy whose message it found on no folder,
+  and clears it on one found again. `vault.db` travels with the vault; the cache doesn't.
+- **The backup flag** is `vault.db`'s `backed_up_at`, which the backup mirror (#16) sets once it
+  has verified a copy.
+
+**Search** (`core/search.py`) finds each message the server has, once per folder holding it,
+and each vault copy the server has none of, with its state, newest first by INTERNALDATE. Its
+indexes are contentless FTS5 tables in `cache.db`, with the trigram tokenizer and
+`remove_diacritics 1`: `header_index`, over each cached row's subject, sender and recipients, kept
+in step by triggers on `server_messages`, so sync indexes headers as it writes them; and
+`body_index`, over what each message's own bytes say, keyed by identity, else by where it was
+fetched from, filled through `index_body()`: by `index_vault()` from archived files' text/plain
+parts, and by #8 from HTML. A text term finds its candidates through the indexes; one shorter
+than three characters falls back to `LIKE` over headers.
 
 ### 5.5 Sync
 
@@ -961,7 +994,7 @@ mail-archive backup --to PATH                              Phase 3
 mail-archive export --mbox|--eml ...  /  import mbox|eml PATH              Phase 3
 mail-archive bin list|restore|purge                        Phase 2
 mail-archive send FILE                                     Phase 4
-mail-archive search QUERY
+mail-archive search [--account A] [--limit N] QUERY
 mail-archive doctor  /  rebuild-index
 mail-archive service install|uninstall                     Phase 5
 ```
