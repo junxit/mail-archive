@@ -320,8 +320,11 @@ each folder in an account:
 state ([D9](decisions.md#d9-safety-invariants), invariant 3). A sweep is complete when, in one
 run:
 
-- `LIST` succeeds, lists INBOX, and lists no two folders under one name, as `&2AA-` and `&-2AA-`
-  would be once decoded (the adapter then refuses to open either, rather than guess);
+- `LIST` succeeds, lists INBOX, and gives no folder that sync sweeps a name it also gives another
+  folder, as `&2AA-` and `&-2AA-` would be once decoded. The adapter then refuses to open either,
+  rather than guess, and asks for one to be renamed in another mail client. A folder listed twice
+  under the same name, byte for byte, is one folder, and a repeated name that no swept folder
+  has, such as a Gmail label's, holds no mail of its own, so it doesn't count;
 - every swept folder succeeds, Trash and Junk included;
 - a last round of `STATUS` over every folder finds no mail arrived in or left any of them.
 

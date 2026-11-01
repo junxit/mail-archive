@@ -810,7 +810,26 @@ def test_two_folders_listed_under_one_name_never_complete(
     assert not result.swept
     assert result.incomplete is not None
     assert "'Archive'" in result.incomplete
+    assert "rename one of them in another mail client" in result.incomplete
     assert account_sweep(cache) is None
+
+
+def test_a_repeated_name_that_is_never_swept_doesnt_stop_a_sweep(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A Gmail label or a \\Noselect folder holds no mail of its own, so a repeat costs nothing."""
+    server = FakeImapServer(gmail=True)
+    server.add_folder("Receipts")
+    server.add_message("INBOX", PLAIN, labels={"Receipts"}, internal_date=WHEN)
+
+    def twice(listed: list[FolderInfo]) -> list[FolderInfo]:
+        repeated = [folder for folder in listed if folder.name in {"Receipts", "[Gmail]"}]
+        return [*listed, *repeated]
+
+    result = run(server, cache, clock, doctor=lambda s: Doctored(s, folders=twice))
+
+    assert result.swept
+    assert present_in(cache, PLAIN_ID) == ["[Gmail]/All Mail"]
 
 
 def test_a_list_without_inbox_is_not_trusted(cache: sqlite3.Connection, clock: Clock) -> None:

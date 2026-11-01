@@ -675,7 +675,7 @@ def test_two_folders_whose_names_decode_alike_are_never_guessed_between(
     assert "more than one folder" in caplog.text
     before = list(server.commands)
     for command in (session.status, session.examine):
-        with pytest.raises(ImapCommandError, match="more than one folder"):
+        with pytest.raises(ImapCommandError, match="rename one of them in another mail client"):
             command("&2AA-")
     assert server.commands == before
     session.status("INBOX")
@@ -684,6 +684,22 @@ def test_two_folders_whose_names_decode_alike_are_never_guessed_between(
     assert [folder.name for folder in session.list_folders()] == ["INBOX", "&2AA-"]
     session.status("&2AA-")
     assert b'STATUS "&-2AA-" (' in server.received
+
+
+def test_a_folder_listed_twice_as_sent_is_one_folder(
+    server: ScriptedServer, session: ReadOnlyImapSession, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The same name, byte for byte, is the same folder: listed again, it is one entry."""
+    server.replies["LIST"] = reply(
+        b'* LIST () "/" INBOX\r\n* LIST () "/" Archive\r\n* LIST () "/" Archive\r\n'
+    )
+    with caplog.at_level(logging.WARNING, logger="mail_archive"):
+        names = [folder.name for folder in session.list_folders()]
+
+    assert names == ["INBOX", "Archive"]
+    assert caplog.text == ""
+    session.status("Archive")
+    assert b'STATUS "Archive" (' in server.received
 
 
 def test_search_reads_esearch_ranges_and_plain_search(monkeypatch: pytest.MonkeyPatch) -> None:

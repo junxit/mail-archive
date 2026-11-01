@@ -22,12 +22,12 @@ folder it sweeps:
 
 **Complete sweeps.** "Only copy" may come only from a complete sweep of the account (decisions
 D9, invariant 3), so :attr:`AccountResult.swept` is set only when all of this holds in one run:
-LIST succeeded, listed INBOX, and listed no two folders under one name; every folder it swept
-succeeded, Trash and Junk included; and a final round of ``STATUS`` found no mail had arrived in
-or left any folder. That last round is there because a message moved during the sweep, into a
-folder already checked, would otherwise be found nowhere. A sweep keeps going round, up to
-:data:`MAX_SWEEP_ROUNDS` times, until a round finds nothing moved. Syncing one folder never
-completes an account sweep.
+LIST succeeded, listed INBOX, and listed no folder it sweeps under a name it gave another one;
+every folder it swept succeeded, Trash and Junk included; and a final round of ``STATUS`` found
+no mail had arrived in or left any folder. That last round is there because a message moved
+during the sweep, into a folder already checked, would otherwise be found nowhere. A sweep keeps
+going round, up to :data:`MAX_SWEEP_ROUNDS` times, until a round finds nothing moved. Syncing
+one folder never completes an account sweep.
 
 A run that doesn't complete a sweep can still mark messages no longer present: one that left a
 folder may be in another the run never reached. So every such write also sets the account's
@@ -691,11 +691,14 @@ class _AccountSync:
             text, since it can name a folder.
         """
         counts = Counter(folder.name for folder in listed)
-        if repeated := sorted(name for name, count in counts.items() if count > 1):
+        swept = {folder.name for folder in listed if self._sweeps(folder)}
+        if repeated := sorted(name for name in swept if counts[name] > 1):
             # Such as "&2AA-" and "&-2AA-", which decode alike: only one of them can be synced.
+            # A name that no swept folder has, such as a Gmail label's, holds no mail of its own.
             return (
                 f"the server lists more than one folder named '{repeated[0]}', which can't be "
-                "told apart, so not all of their mail can be synced"
+                "told apart, so not all of their mail can be synced; rename one of them in "
+                "another mail client"
             )
         if self.gmail:
             uses = {folder.special_use for folder in listed if folder.selectable}

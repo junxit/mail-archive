@@ -651,9 +651,10 @@ class ReadOnlyImapSession:
     def list_folders(self) -> list[FolderInfo]:
         """List every folder, with ``LIST "" "*"``.
 
-        Two folders can have names that decode alike, such as ``&2AA-``, which isn't valid
-        modified UTF-7 and so is read as written, and ``&-2AA-``. Both are listed, with a warning,
-        and until a LIST no longer shows both, a command naming them raises
+        A folder listed twice under the same name, byte for byte, is one folder, and listed
+        once. But two folders can have names that decode alike, such as ``&2AA-``, which isn't
+        valid modified UTF-7 and so is read as written, and ``&-2AA-``. Both are listed, with a
+        warning, and until a LIST no longer shows both, a command naming them raises
         :class:`ImapCommandError` rather than pick one.
 
         Returns:
@@ -662,10 +663,14 @@ class ReadOnlyImapSession:
         rows = self._call(self._client.list_folders)
         folders = []
         listed: dict[str, bytes] = {}
+        sent: set[bytes] = set()
         ambiguous: set[str] = set()
         for attributes, delimiter, wire in rows:
-            name = _folder_name(wire)
             raw = wire.encode() if isinstance(wire, str) else wire
+            if raw in sent:
+                continue  # The same folder, listed again.
+            sent.add(raw)
+            name = _folder_name(wire)
             if listed.setdefault(name, raw) != raw:
                 ambiguous.add(name)
             folders.append(
@@ -678,7 +683,7 @@ class ReadOnlyImapSession:
         for name in sorted(ambiguous):
             logger.warning(
                 "the server lists more than one folder named %s; they can't be told apart, so "
-                "neither can be opened until one is renamed",
+                "neither can be opened until one is renamed in another mail client",
                 safe_text(name),
             )
         self._wire_names.update(listed)
@@ -990,7 +995,7 @@ class ReadOnlyImapSession:
         if folder in self._ambiguous:
             raise ImapCommandError(
                 "the server lists more than one folder with this name, so it can't tell which "
-                "one is meant"
+                "one is meant; rename one of them in another mail client"
             )
         wire = self._wire_names.get(folder)
         if wire is None:
