@@ -349,8 +349,8 @@ terminal. That includes subjects, names, addresses, bodies, folder names and fil
     also have each line break (CR, LF, U+0085, U+2028 and U+2029) replaced with a space, so text
     from mail or a server can't forge extra lines of output. Bodies keep newlines and tabs.
     #57 implements it.
-  - Extended 2026-10-31 to the bidirectional controls, DEL, unpaired surrogates and one-line
-    fields, and, on 2026-11-01, to server messages.
+  - Extended 2026-10-31 to the bidirectional controls, DEL, unpaired surrogates, one-line fields
+    and server messages.
 - **Rendering.** The TUI renders such strings as Rich `Text`, never as markup built from mail
   content.
 - **Owner.** #3 adds the sanitizer, because sync is the first code that prints server-supplied
