@@ -1855,6 +1855,33 @@ def test_the_split_breaker_comes_back_on_once_the_server_sends_again(
     assert sorted(uid for _, uid, _ in result.problems) == [1, 2, 3, 4, 10]
 
 
+def test_the_log_names_each_message_that_failed_or_was_skipped(
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The CLI prints the first problems and says the log has them all, so it has, by UID."""
+    server = plain_server(3)
+    server.add_message("Archive", INVOICE, internal_date=WHEN)
+    sync(server, cache)
+    server.fail("examine", folder="Archive", error=ImapCommandError("NO not today"))
+    server.expunge("INBOX", [3])
+    caplog.set_level(logging.INFO, logger="mail_archive.core.jobs")
+    with server.connect() as session:
+        refusing = Scripted(session, refuse=lambda uids: 2 in uids)
+        result = archive_with(refusing, cache, vault, vault_db)
+    assert (result.archived, result.failed, result.skipped) == (1, 2, 1)
+    lines = [record.getMessage() for record in caplog.records]
+    for expected in (
+        "1 messages of Archive, UIDs 1, failed: the server won't open it: NO not today",
+        "UID 2 of INBOX failed: the server refused the fetch",
+        "UID 3 of INBOX skipped: it is no longer on the server",
+    ):
+        assert any(line.startswith(expected) for line in lines), expected
+    assert jobs_module._uid_set([7, 1, 2, 3, 5, 6, 9]) == "1:3,5:7,9"
+
+
 def test_one_search_a_folder_tells_what_left_for_every_batch(
     cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
 ) -> None:
