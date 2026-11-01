@@ -273,21 +273,21 @@ mail-archive/
   normalization is weighed on all the row's files, so that one odd message never decides: it
   agrees with a file by the same numbers and Message-ID (or by the Message-ID alone, as after a
   UIDVALIDITY change), and disagrees by another Message-ID under the file's numbers, as another
-  message has (the cache and the file both take a message's first Message-ID field, §5.5); a
-  size alone never disagrees, since servers report sizes that differ from the bytes (§10). A folder whose disagreements are at
-  least as many as its agreements is ruled out; of the rest, the one with the most agreements,
-  less its disagreements, owns the row, and a tie leaves it to none. With no agreement at all,
-  as for a level with no files of its own, the row is the listed folder's with exactly its
-  levels, unless that one was ruled out, or the row has files and the cache knows another
-  folder, listed or not, with the same levels but for Unicode normalization, whose directory a
-  disk that lists names decomposed spells the same, so the spelling alone tells nothing; and a
-  level with no files belongs to the one listed folder like it, if there is just one. A folder
-  whose messages all lack a Message-ID and differ in size from what the server reports keeps
-  its directory by its spelling, then, unless such a twin is known. The owner confirms the row
-  in its own spelling and keeps its files; any other folder gets a directory of its own, so
-  mail is never counted as archived from another folder's files. The archive's selection and
-  its writer apply the same rule (`ArchivePlan.server`, which `run_archive` takes with the
-  plan), and nothing is confirmed when the cache lists none of the account's folders. The
+  message has (the cache and the file both take a message's first Message-ID field, §5.5); a size
+  alone never disagrees, since servers report sizes that differ from the bytes (§10). A folder
+  whose disagreements are at least as many as its agreements is ruled out; of the rest, the one
+  with the most agreements, less its disagreements, owns the row, and a tie leaves it to none. With
+  no agreement at all, as for a level with no files of its own, the row is the listed folder's with
+  exactly its levels, unless that one was ruled out, or the row has files and the cache knows
+  another folder, listed or not, with the same levels but for Unicode normalization, whose
+  directory a disk that lists names decomposed spells the same, so the spelling alone tells
+  nothing; and a level with no files belongs to the one listed folder like it, if there is just
+  one. A folder whose messages all lack a Message-ID and differ in size from what the server
+  reports keeps its directory by its spelling, then, unless such a twin is known. The owner
+  confirms the row in its own spelling and keeps its files; any other folder gets a directory of
+  its own, so mail is never counted as archived from another folder's files. The archive's
+  selection and its writer apply the same rule (`ArchivePlan.server`, which `run_archive` takes
+  with the plan), and nothing is confirmed when the cache lists none of the account's folders. The
   fill-in takes a recorded row's missing size, date and identity only from its owner's cache
   rows, never from a folder that is merely like it, so a twin can't give it another message's
   size and date where no Message-ID tells them apart; a directory no listed folder owns, as a
