@@ -1229,6 +1229,41 @@ def test_a_vault_under_an_fstab_mount_point_with_nothing_mounted_is_out_of_reach
     assert archived_accounts(root, strict=True) == frozenset()
 
 
+@pytest.mark.parametrize("where", ["top", "folder"])
+def test_a_command_that_makes_no_vault_names_a_mount_point_with_nothing_mounted(
+    tmp_path: Path, fstab: Path, mounted: set[Path], where: str
+) -> None:
+    """doctor and rebuild-index don't make a vault, and archive wouldn't make one there either,
+    so rather than say archive makes one, they name the mount point and say to mount the drive
+    (the review of #75), or say that fstab can't be read. Once the drive is mounted, they say
+    there's no vault yet, as before."""
+    mount_point = tmp_path / "mnt" / "backup"
+    mount_point.mkdir(parents=True)
+    write_fstab(fstab, mount_point)
+    root = mount_point if where == "top" else mount_point / "MailArchive"
+    for rebuilding in (False, True):
+        with pytest.raises(VaultError) as caught:
+            open_vault(root, rebuilding=rebuilding)
+        assert str(caught.value) == (
+            f"can't find the vault at {root}: {fstab} mounts its drive at {mount_point}, and "
+            "nothing is mounted there; mount the drive, then try again"
+        )
+    mounted.add(mount_point)
+    with pytest.raises(VaultError) as caught:
+        open_vault(root)
+    assert str(caught.value) == f"there's no vault at {root} yet; mail-archive archive makes one"
+    fstab.unlink()
+    fstab.mkdir()  # Reading it fails, as for a file that can't be read.
+    with pytest.raises(VaultError) as caught:
+        open_vault(root)
+    assert str(caught.value) == (
+        f"can't find the vault at {root}: {fstab}, which says where drives are mounted, can't be "
+        "read (Is a directory), so it can't be told whether the vault's drive is mounted; make "
+        "it readable, then try again"
+    )
+    assert list(mount_point.iterdir()) == []
+
+
 @pytest.mark.parametrize("code", [errno.ENOENT, errno.ENODEV], ids=["ENOENT", "ENODEV"])
 def test_an_automount_point_counts_as_mounted_only_once_its_drive_mounts(
     tmp_path: Path,

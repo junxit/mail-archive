@@ -494,7 +494,8 @@ can be on an external drive. Unlike the header cache, it is not disposable.
   empty directory while the drive isn't mounted, so archive also reads `/etc/fstab`: if the
   deepest mount point listed there that holds the vault's directory, or is that directory, has
   nothing mounted on it, archive refuses to make the vault, names the mount point, and says to
-  mount the drive. `/` always counts as mounted, and a vault that is already there opens as
+  mount the drive; `doctor` and `rebuild-index`, which never make one, say so too when they find
+  no vault there. `/` always counts as mounted, and a vault that is already there opens as
   before.
   - An `x-systemd.automount` entry counts as mounted only once its drive is. Archive looks
     inside the mount point, which has systemd mount the drive; while the drive isn't plugged in,

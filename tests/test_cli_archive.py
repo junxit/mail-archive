@@ -1403,6 +1403,27 @@ def test_archive_makes_the_vault_as_before_under_no_fstab_mount_point_but_root(
     assert len(cur_files()) == 3
 
 
+@pytest.mark.parametrize("command", ["doctor", "rebuild-index"])
+def test_doctor_and_rebuild_index_name_a_mount_point_with_nothing_mounted(
+    tmp_path: Path,
+    fstab: Path,
+    mounted: set[Path],
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+) -> None:
+    """Rather than say that archive makes a vault, which it would refuse to there, they say to
+    mount the drive, and make nothing (the review of #75)."""
+    mount_point, root = _fstab_vault(tmp_path, fstab, "folder")
+
+    assert main([command]) == 1
+
+    assert capsys.readouterr().err == (
+        f"mail-archive: error: can't find the vault at {root}: {fstab} mounts its drive at "
+        f"{mount_point}, and nothing is mounted there; mount the drive, then try again\n"
+    )
+    assert list(mount_point.iterdir()) == []
+
+
 @pytest.mark.parametrize("kind", ["folder", "top"])
 def test_remove_refuses_while_the_vaults_fstab_mount_point_has_nothing_mounted(
     servers: dict[str, FakeImapServer],

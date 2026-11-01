@@ -304,18 +304,20 @@ def open_vault(root: Path, *, create: bool = False, rebuilding: bool = False) ->
         The vault.
 
     Raises:
-        VaultError: If there's no vault and ``create`` is false; the directory isn't empty and
-            isn't a vault; its marker can't be read or is from a newer version; the directory
-            above it doesn't exist; the drive ``/etc/fstab`` mounts it on isn't mounted, or
-            ``/etc/fstab`` is there but can't be read, when the vault would be made; or
-            ``vault.db`` is missing while the vault holds mail.
+        VaultError: If there's no vault and ``create`` is false, naming the mount point when
+            that is because the drive ``/etc/fstab`` mounts it on isn't mounted
+            (:func:`_no_vault`); the directory isn't empty and isn't a vault; its marker can't
+            be read or is from a newer version; the directory above it doesn't exist; the drive
+            ``/etc/fstab`` mounts it on isn't mounted, or ``/etc/fstab`` is there but can't be
+            read, when the vault would be made; or ``vault.db`` is missing while the vault holds
+            mail.
     """
     marker = root / MARKER
     if create and not marker.exists():
         _refuse_unmounted(root)  # Before anything is made, and before the checks it explains.
     if not root.exists():
         if not create:
-            raise VaultError(f"there's no vault at {root} yet; mail-archive archive makes one")
+            raise VaultError(_no_vault(root))
         if not root.parent.is_dir():
             raise VaultError(
                 f"can't make the vault at {root}, because {root.parent} doesn't exist; if the "
@@ -345,7 +347,7 @@ def open_vault(root: Path, *, create: bool = False, rebuilding: bool = False) ->
                 "config file)"
             )
         if not create:
-            raise VaultError(f"there's no vault at {root} yet; mail-archive archive makes one")
+            raise VaultError(_no_vault(root))
         vault_id = _write_marker(root)
     if create:
         _remove_stale_marker_files(root)
@@ -378,6 +380,31 @@ def _refuse_unmounted(root: Path) -> None:
             "nothing is mounted there, so the vault would be made on the disk that holds that "
             "directory instead; mount the drive, then try again"
         )
+
+
+def _no_vault(root: Path) -> str:
+    """Say there's no vault at a directory, for a command that doesn't make one.
+
+    While nothing is mounted where ``/etc/fstab`` mounts the directory's drive, that is why,
+    and archive would refuse to make the vault there too, so the mount point is named instead
+    (:func:`_unmounted`); so is an ``/etc/fstab`` that can't be read.
+
+    Args:
+        root: The vault's directory, from the config file, which holds no vault.
+
+    Returns:
+        The message, for a :class:`VaultError`.
+    """
+    try:
+        mount_point = _unmounted(root)
+    except VaultError as error:
+        return f"can't find the vault at {root}: {error}, then try again"
+    if mount_point is None:
+        return f"there's no vault at {root} yet; mail-archive archive makes one"
+    return (
+        f"can't find the vault at {root}: {_FSTAB} mounts its drive at {mount_point}, and "
+        "nothing is mounted there; mount the drive, then try again"
+    )
 
 
 def _harmless(name: str) -> bool:
