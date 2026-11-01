@@ -229,6 +229,56 @@ x
     assert bare_row.envelope.sender == ()
 
 
+@pytest.mark.parametrize(
+    ("parameter", "expected"),
+    [
+        # Before #5, the first two raised from the fetch, and the next two decoded the escape
+        # into U+202E, a bidirectional control.
+        ("name*=undefined''abc.txt", "abc.txt"),
+        ("name*=idna''abc.txt", "abc.txt"),
+        ("name*=unicode-escape''%5Cu202e.txt", "\\u202e.txt"),
+        ("name*=raw-unicode-escape''%5Cu202e.txt", "\\u202e.txt"),
+        ("name*0*=undefined''ab; name*1=c.txt", "abc.txt"),
+        ("name*=utf-7''%2B2AA-.txt", chr(0xFFFD) + ".txt"),
+        ("name*=x-unknown''caf%C3%A9.txt", "café.txt"),
+        ("name*=''caf%C3%A9.txt", "café.txt"),
+        ("name*=zlib''abc.txt", "abc.txt"),
+        ("name*=iso-8859-1'fr'r%E9sum%E9.txt", "résumé.txt"),
+        ('name="plain.txt"', "plain.txt"),
+    ],
+)
+def test_parameters_in_hostile_charsets_decode_as_header_text_does(
+    parameter: str, expected: str
+) -> None:
+    """An RFC 2231 parameter's charset falls back as decode_text's does, and never raises.
+
+    A charset that can't decode, or that would turn escape sequences into the characters they
+    stand for, is read as UTF-8, as in an encoded word (review of #42).
+    """
+    server = FakeImapServer()
+    message = crlf(
+        f"""\
+Subject: Hostile parameters
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="b"
+
+--b
+Content-Type: text/plain; {parameter}
+Content-Disposition: attachment; {parameter.replace("name", "filename")}
+
+x
+--b--
+"""
+    )
+    server.add_message("INBOX", message, internal_date=WHEN)
+    with server.connect() as session:
+        session.examine("INBOX")
+        (row,) = session.fetch_headers([1])
+    (part,) = row.body.parts
+    assert part.params["name"] == expected
+    assert part.disposition_params["filename"] == expected
+
+
 @pytest.mark.parametrize("reported", ["first", "last"])
 def test_the_server_reads_a_message_id_as_servers_do(reported: Literal["first", "last"]) -> None:
     """Header rows and identity rows take the first Message-ID field, unfolded; empty is none.

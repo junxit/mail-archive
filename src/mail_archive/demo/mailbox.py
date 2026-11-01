@@ -1,0 +1,632 @@
+"""The demo mailbox: two made-up accounts on in-memory servers, with a vault of their own.
+
+``mail-archive --demo`` runs every command, and the TUI, against it, so that anyone can try the
+app without an account (docs/decisions.md, D12). A :class:`DemoMailbox` lives in one directory,
+which holds its config file, its app data dir and its vault; :func:`temporary_demo` makes that
+directory fresh for a run and removes it at the end, on Ctrl-C too. Its
+:attr:`~DemoMailbox.backends` are what the run works on (:mod:`mail_archive.backends`):
+sessions on its servers, and passwords kept in memory. So a demo run never reads or writes the
+user's own config, app data, vault or keychain.
+
+**The accounts** (:data:`ACCOUNTS`):
+
+- ``personal``, Gmail-style, with labels (:attr:`AccountShape.GMAIL`);
+- ``work``, on a plain IMAP server, with nested folders and ``.`` between their levels
+  (:attr:`AccountShape.IMAP`).
+
+Each server holds the generator's mail (:mod:`mail_archive.demo.generator`), and the two share
+the demo's size, ``personal`` taking the odd message.
+
+**What it starts with.** :meth:`DemoMailbox.build` takes each account through the same code as
+the commands do:
+
+1. Its server is loaded with its mail, but for the newest messages.
+2. It is synced into the header cache, as ``mail-archive sync`` does.
+3. Some of its mail is archived, through the archive job that ``mail-archive archive`` runs: up
+   to :data:`ARCHIVED` messages, picked across its folders and years, never from Trash, Junk or
+   Drafts.
+4. The oldest third of those are deleted from its server for good (on Gmail, from Trash too),
+   and it is synced again, in a complete sweep. That mail is then only in the vault, which
+   shows as only copy (⊘) once per-message state lands (#6).
+5. Its newest messages, up to :data:`NEW`, arrive after that sync, so the next one finds new
+   mail.
+
+The generator's mail has unread and starred messages, threads that run across folders,
+attachments, and the edge cases its docstring lists.
+
+**Deterministic.** The same size and seed give the same mailbox: each server's folders,
+UIDVALIDITY values, UIDs, flags, labels and bytes, and the vault's files, name for name and
+byte for byte. Only what the app records of time, such as when a file was archived or a sweep
+ended, differs from one build to the next.
+
+Typical usage example:
+
+    with temporary_demo(size=5_000, seed=1) as demo:
+        demo.build()
+        config = load_config(demo.backends.config_path)
+"""
+
+import dataclasses
+import random
+import shutil
+import sqlite3
+import tempfile
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+import tomlkit
+
+from mail_archive.backends import Backends
+from mail_archive.config import COLORS, Account, load_config, make_account
+from mail_archive.core.db import CACHE, CACHE_FILE
+from mail_archive.core.db import connect as connect_database
+from mail_archive.core.files import write_atomically
+from mail_archive.core.imap import ImapConnectionError, ImapSession
+from mail_archive.core.jobs import ArchiveProgress, run_archive, start_archive
+from mail_archive.core.models import SPECIAL_USE
+from mail_archive.core.sync import (
+    GMAIL_FOLDER_LIMITS,
+    LOCK_DIR,
+    AccountResult,
+    SyncEvent,
+    account_lock,
+    sync_account,
+)
+from mail_archive.core.vault import open_vault, vault_lock
+from mail_archive.demo import generator
+from mail_archive.demo.fake_server import FakeImapServer
+from mail_archive.demo.generator import AccountShape, GeneratedMessage, account_spec, generate
+
+#: How many messages the demo holds when no size is given (D12).
+DEFAULT_SIZE = 5_000
+
+#: The most messages the demo holds, for the benchmarks (D12).
+MAX_SIZE = 100_000
+
+#: The fewest messages the demo holds: enough for each account's edge cases.
+MIN_SIZE = 2 * generator.MIN_SIZE
+
+#: The seed when none is given.
+DEFAULT_SEED = 1
+
+#: The most messages archived from each account as the demo starts: few enough to start in a few
+#: seconds, since each file is flushed to the disk itself as it is written. A small demo
+#: archives a quarter of the mail it can.
+ARCHIVED = 100
+
+#: The most messages that arrive in each account after the demo's last sync: one in a hundred
+#: of a small demo's, and at least one.
+NEW = 20
+
+#: The directory that :func:`temporary_demo` makes, in the system's temporary directory, starts
+#: with this.
+TEMPORARY_PREFIX = "mail-archive-demo-"
+
+#: The demo's directory holds its config file, its app data dir and its vault, by these names.
+CONFIG_FILE = "config.toml"
+DATA_DIR = "data"
+VAULT_DIR = "vault"
+
+_CONFIG_COMMENT = (
+    "The demo mailbox's settings, for mail-archive --demo. This file, the vault beside it and the",
+    "app data are deleted when the demo run ends.",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class DemoAccount:
+    """One of the demo's accounts.
+
+    Attributes:
+        id: Its account id.
+        name: What the app calls it.
+        shape: The shape of its mail and of its server.
+        host: Its server's name in the config file. It is a reserved name, and nothing
+            connects to it: sessions go to the in-memory server.
+        color: Its color.
+    """
+
+    id: str
+    name: str
+    shape: AccountShape
+    host: str
+    color: str
+
+
+#: The demo's accounts, in the config file's order.
+ACCOUNTS = (
+    DemoAccount("personal", "Personal", AccountShape.GMAIL, "imap.example.com", COLORS[0]),
+    DemoAccount("work", "Work", AccountShape.IMAP, "imap.fennick.test", COLORS[1]),
+)
+
+
+class MemoryPasswords:
+    """Passwords kept in memory for one demo run, so that the keychain is never used.
+
+    Attributes:
+        where: ``"the demo's memory"``, for messages.
+    """
+
+    where = "the demo's memory"
+
+    def __init__(self) -> None:
+        """Start with no passwords."""
+        self._passwords: dict[str, str] = {}
+
+    def store(self, user: str, password: str) -> None:
+        """Keep a password, replacing any kept before for the same user.
+
+        Args:
+            user: The account id.
+            password: The password.
+        """
+        self._passwords[user] = password
+
+    def delete(self, user: str) -> bool:
+        """Forget a password.
+
+        Args:
+            user: The account id.
+
+        Returns:
+            True if there was one to forget.
+        """
+        return self._passwords.pop(user, None) is not None
+
+
+def check_size(size: int) -> int:
+    """Check a demo size.
+
+    Args:
+        size: How many messages the demo is to hold.
+
+    Returns:
+        The size.
+
+    Raises:
+        ValueError: If it isn't from :data:`MIN_SIZE` to :data:`MAX_SIZE`.
+    """
+    if not MIN_SIZE <= size <= MAX_SIZE:
+        raise ValueError(f"the demo holds from {MIN_SIZE:,} to {MAX_SIZE:,} messages, not {size:,}")
+    return size
+
+
+def account_sizes(size: int) -> dict[str, int]:
+    """Share a demo size between the accounts.
+
+    Args:
+        size: How many messages the demo holds.
+
+    Returns:
+        How many each account gets, by id: half each, ``personal`` taking the odd one.
+    """
+    return {"personal": size - size // 2, "work": size // 2}
+
+
+class DemoMailbox:
+    """The demo mailbox, in a directory of its own.
+
+    Attributes:
+        root: The directory. It holds the config file, the app data dir and the vault.
+        size: How many messages the demo holds.
+        seed: The generator's seed.
+        servers: Each account's in-memory server, by account id, once :meth:`build` has made
+            them. Tests may change their mail as another client would.
+        backends: What a run on the demo works on: its config file, its app data dir, sessions
+            on its servers, and passwords kept in memory.
+    """
+
+    def __init__(self, root: Path, *, size: int = DEFAULT_SIZE, seed: int = DEFAULT_SEED) -> None:
+        """Lay out a demo mailbox in a directory, making nothing yet.
+
+        Args:
+            root: The directory: one that doesn't exist yet, or holds no demo mailbox. Its
+                app data dir may be there already, as when logging was set up first.
+            size: How many messages the demo is to hold.
+            seed: The generator's seed: any integer.
+
+        Raises:
+            ValueError: If the size isn't from :data:`MIN_SIZE` to :data:`MAX_SIZE`.
+        """
+        self.root = root
+        self.size = check_size(size)
+        self.seed = seed
+        self.servers: dict[str, FakeImapServer] = {}
+        self.backends = Backends(
+            config_path=root / CONFIG_FILE,
+            data_dir=root / DATA_DIR,
+            open_session=self._open_session,
+            passwords=MemoryPasswords(),
+            demo=True,
+        )
+
+    @property
+    def vault_root(self) -> Path:
+        """The vault's directory, which the config file names."""
+        return self.root / VAULT_DIR
+
+    def build(
+        self, *, progress: Callable[[SyncEvent | ArchiveProgress], object] | None = None
+    ) -> None:
+        """Make the demo mailbox: its servers, config file, header cache and vault.
+
+        The steps are in the module's docstring. The servers' call logs are cleared at the end,
+        so that they hold only what the run does.
+
+        Args:
+            progress: Called with each sync's events and the archive's progress, as the
+                ``sync`` and ``archive`` commands report them.
+
+        Raises:
+            ValueError: If the directory holds a config file, a vault or a header cache
+                already, as when it was built before.
+            OSError: If the directory or a file in it can't be written.
+        """
+        made = (self.backends.config_path, self.vault_root, self.backends.data_dir / CACHE_FILE)
+        if any(path.exists() for path in made):
+            raise ValueError(f"{self.root} holds a demo mailbox already")
+        self.backends.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sizes = account_sizes(self.size)
+        plans = {demo.id: _plan(demo, sizes[demo.id], self.seed) for demo in ACCOUNTS}
+        self._write_config()
+        accounts = {
+            account.id: account for account in load_config(self.backends.config_path).accounts
+        }
+        uids: dict[str, dict[int, int]] = {}
+        for demo in ACCOUNTS:
+            plan = plans[demo.id]
+            self.servers[demo.id] = server = _server(demo.shape)
+            later = set(plan.new) | plan.left_out
+            uids[demo.id] = _deliver(
+                server, plan.messages, (n for n in range(len(plan.messages)) if n not in later)
+            )
+        data_dir = self.backends.data_dir
+        vault = open_vault(self.vault_root, create=True)
+        with (
+            closing(connect_database(data_dir / CACHE_FILE, CACHE)) as cache,
+            vault_lock(data_dir / LOCK_DIR, vault),
+            closing(vault.open_db()) as vault_db,
+        ):
+            for demo in ACCOUNTS:
+                account, plan, server = accounts[demo.id], plans[demo.id], self.servers[demo.id]
+                self._sync(account, cache, progress)
+                found = _cache_ids(cache, account.id)
+                ids = [found[plan.messages[n].folder, uids[demo.id][n]] for n in plan.archived]
+                job = start_archive(vault, vault_db, cache, account.id, ids=ids)
+                with self.backends.open_session(account) as session:
+                    archived = run_archive(session, vault, vault_db, job, progress=progress)
+                if archived.archived != len(ids) or archived.error is not None:
+                    raise RuntimeError(
+                        f"the demo archived {archived.archived:,} of {len(ids):,} messages of "
+                        f"{account.id}: {archived.error or archived.problems}"
+                    )
+                _delete(server, plan, uids[demo.id])
+                swept = self._sync(account, cache, progress)
+                if not swept.swept:
+                    raise RuntimeError(
+                        f"the demo's sync of {account.id} didn't complete a sweep, which only "
+                        f"copy needs: {swept.incomplete}"
+                    )
+                _deliver(server, plan.messages, plan.new)
+        for server in self.servers.values():
+            server.calls.clear()
+
+    def _sync(
+        self,
+        account: Account,
+        cache: sqlite3.Connection,
+        progress: Callable[[SyncEvent | ArchiveProgress], object] | None,
+    ) -> AccountResult:
+        """Sweep an account into the header cache, as the ``sync`` command does.
+
+        Args:
+            account: The account.
+            cache: The header cache.
+            progress: Called with the sync's events.
+
+        Returns:
+            What the sync did.
+        """
+        with account_lock(self.backends.data_dir / LOCK_DIR, account.id):
+            with self.backends.open_session(account) as session:
+                return sync_account(session, cache, account.id, progress=progress)
+
+    def _write_config(self) -> None:
+        """Write the demo's config file: its vault and its accounts, private to the user."""
+        document = tomlkit.document()
+        for line in _CONFIG_COMMENT:
+            document.add(tomlkit.comment(line))
+        document.add(tomlkit.nl())
+        document["vault"] = str(self.vault_root)
+        tables = tomlkit.aot()
+        for demo in ACCOUNTS:
+            account = make_account(
+                {
+                    "id": demo.id,
+                    "name": demo.name,
+                    "email": account_spec(demo.shape).owner_address,
+                    "color": demo.color,
+                    "host": demo.host,
+                }
+            )
+            fields = dataclasses.asdict(account)
+            tables.append({name: value for name, value in fields.items() if value is not None})
+        document["accounts"] = tables
+        write_atomically(self.backends.config_path, tomlkit.dumps(document).encode(), mode=0o600)
+
+    def _open_session(self, account: Account) -> ImapSession:
+        """Open a session on an account's in-memory server: the demo's session factory.
+
+        Args:
+            account: The account.
+
+        Returns:
+            The session.
+
+        Raises:
+            ImapConnectionError: If the demo has no server for the account, as for one added
+                during the run.
+        """
+        server = self.servers.get(account.id)
+        if server is None:
+            have = ", ".join(sorted(self.servers)) or "none yet"
+            raise ImapConnectionError(
+                f"the demo mailbox has no server for account {account.id!r}; the accounts it "
+                f"has servers for: {have}"
+            )
+        return server.connect()
+
+
+@contextmanager
+def temporary_demo(*, size: int = DEFAULT_SIZE, seed: int = DEFAULT_SEED) -> Iterator[DemoMailbox]:
+    """Lay out a demo mailbox in a new temporary directory, which is removed when the block ends.
+
+    The directory is made fresh, private to the user, in the system's temporary directory, its
+    name starting with :data:`TEMPORARY_PREFIX`. It is removed however the block ends: normally,
+    by an exception, or by Ctrl-C, even a second one while it is being removed.
+
+    Args:
+        size: How many messages the demo is to hold.
+        seed: The generator's seed.
+
+    Yields:
+        The demo mailbox, not yet built.
+
+    Raises:
+        ValueError: If the size isn't from :data:`MIN_SIZE` to :data:`MAX_SIZE`.
+    """
+    check_size(size)
+    root = Path(tempfile.mkdtemp(prefix=TEMPORARY_PREFIX))
+    try:
+        yield DemoMailbox(root, size=size, seed=seed)
+    finally:
+        _remove(root)
+
+
+def _remove(root: Path) -> None:
+    """Remove the demo's directory and everything in it.
+
+    Args:
+        root: The directory.
+    """
+    try:
+        shutil.rmtree(root, ignore_errors=True)
+    except KeyboardInterrupt:
+        shutil.rmtree(root, ignore_errors=True)  # Ctrl-C again: finish, then stop.
+        raise
+
+
+@dataclass(frozen=True, slots=True)
+class _Plan:
+    """What the demo does with one account's mail, by place in ``messages``.
+
+    Attributes:
+        messages: The account's mail, oldest first, as the generator made it.
+        new: The messages that arrive after the last sync.
+        archived: The messages archived, oldest first.
+        deleted: The archived messages deleted from the server.
+        left_out: Messages never delivered: on Gmail, the fewest of Trash's or Spam's oldest
+            that keep it from holding exactly a count that Gmail's folder size limits cut a
+            folder to, which would keep every sync from completing a sweep. Usually none.
+    """
+
+    messages: tuple[GeneratedMessage, ...]
+    new: tuple[int, ...]
+    archived: tuple[int, ...]
+    deleted: tuple[int, ...]
+    left_out: frozenset[int]
+
+
+def _plan(demo: DemoAccount, size: int, seed: int) -> _Plan:
+    """Generate an account's mail, and choose which is new, archived, deleted or left out.
+
+    Args:
+        demo: The account.
+        size: How many messages it holds.
+        seed: The generator's seed.
+
+    Returns:
+        The plan.
+    """
+    messages = tuple(generate(demo.shape, seed=seed, size=size))
+    uses = {folder.name: set(folder.flags) for folder in account_spec(demo.shape).folders}
+    gmail = demo.shape is AccountShape.GMAIL
+
+    def placed(message: GeneratedMessage, *wanted: str) -> bool:
+        return not uses[message.folder].isdisjoint(wanted)
+
+    # On Gmail, sync completes no sweep while All Mail, Trash or Spam holds exactly a count that
+    # Gmail's "Folder size limits" cut a folder to (GMAIL_FOLDER_LIMITS). So each sync of the
+    # build, and the next one, finds none: Trash and Spam leave out their oldest ordinary
+    # messages, the first sync waits for one more new message, and the second has one more
+    # message deleted, until each count is clear.
+    left_out: set[int] = set()
+    new_count = min(NEW, max(1, size // 100))
+    all_mail = sum(1 for m in messages if placed(m, "\\All"))
+    if gmail:
+        for use in ("\\Trash", "\\Junk"):
+            held = [n for n, m in enumerate(messages) if placed(m, use)]
+            spare = iter(n for n in held if messages[n].case is None)
+            count = len(held)
+            while count in GMAIL_FOLDER_LIMITS:
+                left_out.add(next(spare))
+                count -= 1
+        while all_mail - new_count in GMAIL_FOLDER_LIMITS:
+            new_count += 1
+    arriving = [n for n, m in enumerate(messages) if not placed(m, "\\Trash", "\\Junk")]
+    candidates = [
+        n
+        for n in arriving[: len(arriving) - new_count]
+        if not placed(messages[n], "\\Drafts") and "\\Draft" not in messages[n].flags
+    ]
+    archived = _pick(candidates, min(ARCHIVED, len(candidates) // 4), seed=f"{demo.id}/{seed}")
+    deleted_count = len(archived) // 3
+    if gmail:
+        while {all_mail - deleted_count - new_count, all_mail - deleted_count} & (
+            GMAIL_FOLDER_LIMITS
+        ):
+            deleted_count += 1
+        if deleted_count > len(archived):
+            raise RuntimeError("the demo can't keep Gmail's All Mail clear of its size limits")
+    return _Plan(
+        messages=messages,
+        new=tuple(arriving[len(arriving) - new_count :]),
+        archived=archived,
+        deleted=archived[:deleted_count],
+        left_out=frozenset(left_out),
+    )
+
+
+def _pick(candidates: list[int], count: int, *, seed: str) -> tuple[int, ...]:
+    """Pick some of the candidates at random, the same ones for the same seed.
+
+    A partial Fisher-Yates shuffle that uses only ``random()``, whose output for a seed is the
+    same in every version of Python, as the generator's shuffle does.
+
+    Args:
+        candidates: Places in an account's mail.
+        count: How many to pick.
+        seed: The seed.
+
+    Returns:
+        The places picked, in ascending order: oldest first.
+    """
+    r = random.Random(f"mail-archive demo/{seed}").random  # noqa: S311 - demo data, not secrets
+    pool = list(candidates)
+    for i in range(count):
+        j = i + int(r() * (len(pool) - i))
+        pool[i], pool[j] = pool[j], pool[i]
+    return tuple(sorted(pool[:count]))
+
+
+def _server(shape: AccountShape) -> FakeImapServer:
+    """Make an account's in-memory server, with every folder its shape lists.
+
+    Args:
+        shape: The account's shape.
+
+    Returns:
+        The server, holding no mail yet.
+    """
+    spec = account_spec(shape)
+    if shape is AccountShape.GMAIL:
+        server = FakeImapServer(gmail=True)
+        for folder in spec.folders:
+            # INBOX and Gmail's own folders are there already; the rest are labels.
+            if folder.name != "INBOX" and not folder.name.startswith("[Gmail]"):
+                server.add_folder(folder.name)
+        return server
+    server = FakeImapServer(delimiter=spec.folders[0].delimiter)
+    for folder in spec.folders:
+        if folder.name != "INBOX":
+            use = next((flag for flag in folder.flags if flag in SPECIAL_USE), None)
+            server.add_folder(folder.name, special_use=use)
+    return server
+
+
+def _deliver(
+    server: FakeImapServer, messages: tuple[GeneratedMessage, ...], places: Iterable[int]
+) -> dict[int, int]:
+    """Deliver some of an account's mail to its server, in order.
+
+    Args:
+        server: The server.
+        messages: The account's mail.
+        places: Which of it to deliver.
+
+    Returns:
+        Each message's UID in its folder, by its place. On Gmail its folder is All Mail, Trash
+        or Spam.
+    """
+    uids = {}
+    for n in places:
+        message = messages[n]
+        uids[n] = server.add_message(
+            message.folder,
+            message.raw,
+            flags=message.flags,
+            internal_date=message.internal_date,
+            labels=message.gm_labels,
+            gm_msgid=message.gm_msgid,
+            gm_thrid=message.gm_thrid,
+        )
+    return uids
+
+
+def _cache_ids(cache: sqlite3.Connection, account: str) -> dict[tuple[str, int], int]:
+    """Find the header cache's rows for an account's messages on the server.
+
+    Args:
+        cache: The header cache.
+        account: The account id.
+
+    Returns:
+        Each row's id, by its folder's name and its UID.
+    """
+    rows = cache.execute(
+        "SELECT f.name, m.uid, m.id FROM server_messages m JOIN folders f ON f.id = m.folder_id "
+        "WHERE m.account = ? AND m.present = 1",
+        (account,),
+    )
+    return {(name, uid): row_id for name, uid, row_id in rows}
+
+
+def _delete(server: FakeImapServer, plan: _Plan, uids: dict[int, int]) -> None:
+    """Delete the plan's archived messages from the server for good, as another client would.
+
+    On Gmail, deleting from All Mail moves a message to Trash, so it is deleted from Trash too.
+
+    Args:
+        server: The server.
+        plan: The plan.
+        uids: Each delivered message's UID in its folder, by its place.
+    """
+    folders: dict[str, list[int]] = {}
+    for n in plan.deleted:
+        folders.setdefault(plan.messages[n].folder, []).append(uids[n])
+    if not server.gmail:
+        for folder, gone in sorted(folders.items()):
+            server.expunge(folder, gone)
+        return
+    trash = server.special_folder("\\Trash")
+    before = set(_uids(server, trash))
+    for folder, gone in sorted(folders.items()):
+        server.expunge(folder, gone)
+    server.expunge(trash, sorted(set(_uids(server, trash)) - before))
+
+
+def _uids(server: FakeImapServer, folder: str) -> list[int]:
+    """List the UIDs in one of a server's folders.
+
+    Args:
+        server: The server.
+        folder: The folder.
+
+    Returns:
+        The UIDs, ascending.
+    """
+    with server.connect() as session:
+        session.examine(folder)
+        return session.search_all_uids()

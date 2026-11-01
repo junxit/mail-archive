@@ -184,6 +184,8 @@ mail-archive/
 ├── .github/workflows/ci.yml  .github/dependabot.yml
 ├── src/mail_archive/
 │   ├── __main__.py  cli.py     TUI by default; subcommands for headless use
+│   ├── backends.py             what a run works on: config file, data dir, passwords, sessions;
+│   │                           the CLI picks them once, the user's own or with --demo the demo's
 │   ├── config.py               TOML config, accounts, key overrides
 │   ├── credentials.py          keyring and password_cmd
 │   ├── core/
@@ -208,7 +210,8 @@ mail-archive/
 │   │   ├── safety.py           link checks, Authentication-Results, impersonation, trackers
 │   │   ├── exchange.py         MBOX and .eml export, imports
 │   │   └── send.py             SMTP, outbox, drafts (Phase 4)
-│   ├── demo/                   in-memory fake IMAP server and mail generator (--demo, tests)
+│   ├── demo/                   in-memory fake IMAP server, mail generator and the demo mailbox,
+│   │                           which --demo makes in a temporary directory (D12; tests too)
 │   └── tui/
 │       ├── app.py              App, key chords, command palette provider
 │       ├── theme.py            dark and light themes, state colors, glyph sets

@@ -1,0 +1,311 @@
+"""``mail-archive --demo``: every command, and the TUI, on the demo mailbox (#5, decisions D12).
+
+A demo run works in a temporary directory of its own, made for the run and removed at its end,
+on Ctrl-C too, and never touches the user's config, app data, vault or keychain.
+"""
+
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import keyring
+import pytest
+from keyring.backend import KeyringBackend
+
+from mail_archive.cli import main
+from mail_archive.core.db import CACHE_FILE
+from mail_archive.demo import mailbox
+from mail_archive.demo.mailbox import (
+    ACCOUNTS,
+    DATA_DIR,
+    DEFAULT_SEED,
+    MAX_SIZE,
+    MIN_SIZE,
+    TEMPORARY_PREFIX,
+    account_sizes,
+)
+from mail_archive.tui.app import MailArchiveApp
+
+ROOT = Path(__file__).resolve().parents[1]
+
+#: A demo with a little of everything, for the commands' own output.
+SMALL = 200
+#: The smallest demo, for runs that only need one.
+TINY = ["--demo", "--demo-size", str(MIN_SIZE)]
+
+
+@pytest.fixture
+def system_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Point the system's temporary directory, where a demo run makes its own, at the test's.
+
+    Returns:
+        The directory, which holds nothing once a run has ended.
+    """
+    path = tmp_path / "tmp"
+    path.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(path))
+    return path
+
+
+class FailingKeyring(KeyringBackend):
+    """A keychain that fails the test whenever it is used."""
+
+    priority = 1
+
+    def get_password(self, service: str, username: str) -> str | None:
+        """Fail: a demo run never reads the keychain."""
+        raise AssertionError("a demo run read the keychain")
+
+    def set_password(self, service: str, username: str, password: str) -> None:
+        """Fail: a demo run never writes to the keychain."""
+        raise AssertionError("a demo run wrote to the keychain")
+
+    def delete_password(self, service: str, username: str) -> None:
+        """Fail: a demo run never deletes from the keychain."""
+        raise AssertionError("a demo run deleted from the keychain")
+
+
+@pytest.fixture
+def real_locations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Turn the user's own config, app data, vault, keychain and servers into sentinels that
+    fail the test if a run uses them.
+
+    The functions that name the real locations raise, and so does the keychain, the password
+    sources and a session on a real server. The home and XDG directories point at a directory
+    that a run must never make.
+
+    Returns:
+        That directory.
+    """
+    real = tmp_path / "real"
+    for name in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+        monkeypatch.setenv(name, str(real / name.lower()))
+
+    def used(*args: object, **kwargs: object) -> None:
+        raise AssertionError("a demo run used a real location, the keychain or a real server")
+
+    for target in (
+        "mail_archive.config.config_path",
+        "mail_archive.config.data_dir",
+        "mail_archive.config.default_vault",
+        "mail_archive.cli.config_path",
+        "mail_archive.cli.data_dir",
+        "mail_archive.cli.open_session",
+        "mail_archive.cli.get_password",
+        "mail_archive.credentials.get_password",
+        "mail_archive.credentials.store_password",
+        "mail_archive.credentials.delete_password",
+        "mail_archive.credentials.run_password_cmd",
+        "mail_archive.core.imap_adapter.connect",
+        "platformdirs.user_data_dir",
+        "platformdirs.user_config_dir",
+        "pathlib.Path.home",
+    ):
+        monkeypatch.setattr(target, used)
+    keyring.set_keyring(FailingKeyring())
+    return real
+
+
+# The acceptance criteria.
+
+
+def test_demo_sync_works_end_to_end(system_tmp: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """mail-archive --demo sync syncs both accounts, finding the mail that arrived since the
+    demo's last sync, and says it is a demo."""
+    assert main(["--demo", "--demo-size", str(SMALL), "sync"]) == 0
+
+    captured = capsys.readouterr()
+    assert captured.err.startswith(
+        f"mail-archive: DEMO: {SMALL} made-up messages (seed {DEFAULT_SEED}) in two accounts, "
+        "personal and work, on in-memory servers"
+    )
+    out = captured.out.splitlines()
+    assert out[0] == "Syncing personal (imap.example.com)"
+    assert "Synced personal: 3 folders, 1 new." in out
+    assert "Syncing work (imap.fennick.test)" in out
+    assert out[-1] == "Synced work: 14 folders, 1 new."
+    assert list(system_tmp.iterdir()) == []
+
+
+def test_demo_archive_of_personal_works_end_to_end(
+    system_tmp: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """mail-archive --demo archive --account personal saves every message the demo's last sync
+    found in All Mail that isn't in the vault yet."""
+    assert main(["--demo", "--demo-size", str(SMALL), "archive", "--account", "personal"]) == 0
+
+    (personal, _) = ACCOUNTS
+    plan = mailbox._plan(personal, account_sizes(SMALL)["personal"], DEFAULT_SEED)
+    all_mail = sum(1 for m in plan.messages if m.folder == "[Gmail]/All Mail")
+    expected = all_mail - len(plan.new) - len(plan.archived)
+    out = capsys.readouterr().out.splitlines()
+    assert re.fullmatch(
+        rf"Archiving personal \(imap\.example\.com\) into .+/{TEMPORARY_PREFIX}[^/]+/vault: "
+        rf"{expected} messages, .+",
+        out[0],
+    )
+    assert out[1:-1] == [f"  [Gmail]/All Mail: {expected} archived"]
+    assert re.fullmatch(rf"Archived personal: {expected} messages, [0-9.]+ [KM]B\.", out[-1])
+    assert list(system_tmp.iterdir()) == []
+
+
+def test_a_demo_run_touches_no_real_location_and_not_the_keychain(
+    real_locations: Path,
+    system_tmp: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Every command, and the TUI, works on the demo's own config, data dir, vault, passwords
+    and servers, so none of the sentinels for the real ones is ever used."""
+    opened: list[MailArchiveApp] = []
+    monkeypatch.setattr(MailArchiveApp, "run", lambda app: opened.append(app))
+    monkeypatch.setattr("getpass.getpass", lambda prompt="": "app-" + "pass")
+    for argv in (
+        [],
+        ["sync"],
+        ["sync", "--account", "work", "--folder", "INBOX"],
+        ["archive", "--account", "work"],
+        ["doctor"],
+        ["rebuild-index"],
+        ["account", "list"],
+        ["account", "test"],
+        ["account", "add", "--preset", "fastmail", "--id", "extra", "--email", "r@example.org"],
+        ["account", "remove", "personal"],
+    ):
+        assert main([*TINY, *argv]) == 0, argv
+    assert main(["--verbose", *TINY, "sync"]) == 0
+
+    (app,) = opened
+    assert app.backends.demo
+    out = capsys.readouterr().out
+    assert "Its password is in the demo's memory." in out
+    assert "The demo's memory had no password for it." in out
+    assert "keychain" not in out
+    assert not real_locations.exists()
+    assert list(system_tmp.iterdir()) == []
+
+
+# The temporary directory.
+
+
+def test_demo_without_a_command_opens_the_tui_on_the_demo_mailbox(
+    system_tmp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The TUI gets the demo's backends, whose directory lasts until the TUI quits."""
+    seen: list[tuple[bool, bool, str]] = []
+
+    def run(app: MailArchiveApp) -> None:
+        config = app.backends.config_path
+        seen.append((app.backends.demo, config.is_file(), config.parent.name))
+
+    monkeypatch.setattr(MailArchiveApp, "run", run)
+    assert main(TINY) == 0
+    ((demo, there, directory),) = seen
+    assert demo and there
+    assert directory.startswith(TEMPORARY_PREFIX)
+    assert list(system_tmp.iterdir()) == []
+
+
+def test_each_run_gets_a_demo_of_its_own(system_tmp: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The directory is made fresh for every run, and what one run did is gone in the next."""
+    roots: list[Path] = []
+    real_build = mailbox.DemoMailbox.build
+
+    def build(demo: mailbox.DemoMailbox, **options: object) -> None:
+        roots.append(demo.root)
+        real_build(demo, **options)
+
+    monkeypatch.setattr(mailbox.DemoMailbox, "build", build)
+    assert main([*TINY, "archive", "--account", "work"]) == 0
+    assert main([*TINY, "archive", "--account", "work"]) == 0
+    assert len(set(roots)) == 2
+    assert not any(root.exists() for root in roots)
+
+
+@pytest.mark.parametrize(
+    "target", ["mail_archive.demo.mailbox.run_archive", "mail_archive.cli.sync_account"]
+)
+def test_ctrl_c_removes_the_demo(
+    system_tmp: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    target: str,
+) -> None:
+    """Ctrl-C while the demo is made, or while the command runs, still removes it, and exits 130."""
+
+    def interrupt(*args: object, **kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(target, interrupt)
+    assert main([*TINY, "sync"]) == 130
+    assert list(system_tmp.iterdir()) == []
+
+
+def test_ctrl_c_in_a_real_run_removes_the_demo(tmp_path: Path) -> None:
+    """A real SIGINT, while the demo's first sync runs, ends the run with 130 and no trace."""
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    environment = {**os.environ, "TMPDIR": str(tmp)}
+    process = subprocess.Popen(  # noqa: S603 - runs this interpreter's own package
+        [sys.executable, "-m", "mail_archive", "--demo", "--demo-size", "20000", "sync"],
+        cwd=ROOT,
+        env=environment,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not list(tmp.glob(f"{TEMPORARY_PREFIX}*/{DATA_DIR}/{CACHE_FILE}")):
+            assert process.poll() is None, process.communicate()
+            assert time.monotonic() < deadline, "the demo's first sync never started"
+            time.sleep(0.01)
+        process.send_signal(signal.SIGINT)
+        _, err = process.communicate(timeout=60)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    assert process.returncode == 130, err
+    assert "Traceback" not in err
+    assert list(tmp.iterdir()) == []
+
+
+# Usage.
+
+
+@pytest.mark.parametrize("argv", [["--demo-size", "500", "sync"], ["--demo-seed", "3"]])
+def test_the_demo_options_need_demo(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    """--demo-size and --demo-seed alone are a usage error, rather than ignored."""
+    with pytest.raises(SystemExit) as exit_info:
+        main(argv)
+    assert exit_info.value.code == 2
+    assert "--demo-size and --demo-seed need --demo" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("size", [str(MIN_SIZE - 1), str(MAX_SIZE + 1), "lots", "1e4", ""])
+def test_the_demo_size_is_one_it_can_hold(
+    size: str, system_tmp: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """From each account's edge cases to 100,000 messages; anything else makes no demo."""
+    with pytest.raises(SystemExit) as exit_info:
+        main(["--demo", "--demo-size", size, "sync"])
+    assert exit_info.value.code == 2
+    assert f"isn't a whole number from {MIN_SIZE:,} to {MAX_SIZE:,}" in capsys.readouterr().err
+    assert list(system_tmp.iterdir()) == []
+
+
+def test_the_seed_picks_the_mailbox(system_tmp: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """The same seed gives the same run; the notice says which seed it was."""
+    outputs = []
+    for _ in range(2):
+        assert main([*TINY, "--demo-seed", "7", "archive", "--account", "work"]) == 0
+        captured = capsys.readouterr()
+        assert "(seed 7)" in captured.err
+        outputs.append(re.sub(r"/[^ ]+/vault", "VAULT", captured.out))
+    assert outputs[0] == outputs[1]

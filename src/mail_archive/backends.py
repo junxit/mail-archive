@@ -1,0 +1,92 @@
+"""What a run of mail-archive works on: its config file, app data dir and vault, where it keeps
+passwords, and how it opens IMAP sessions.
+
+Every command and the TUI reach these only through a :class:`Backends`, which the command line
+picks once per run, so ``--demo`` is one swap rather than a test in each command
+(docs/decisions.md, D12):
+
+- **The user's own**, built by :func:`mail_archive.cli.main`: the config file at
+  :func:`~mail_archive.config.config_path`, the app data dir at
+  :func:`~mail_archive.config.data_dir`, the vault the config names, the OS keychain
+  (:class:`~mail_archive.credentials.Keychain`), and read-only sessions on real servers.
+- **The demo mailbox's**, from :class:`mail_archive.demo.mailbox.DemoMailbox`: a config file,
+  data dir and vault in a temporary directory, passwords kept in memory, and sessions on
+  in-memory servers. A demo run never reads or writes the user's own config, app data, vault or
+  keychain.
+
+The vault is where the config file says, so swapping the config file swaps the vault too.
+
+Typical usage example:
+
+    with backends.open_session(account) as session:
+        result = sync_account(session, cache, account.id)
+"""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+
+from mail_archive.config import Account
+from mail_archive.core.imap import ImapSession
+
+
+class PasswordStore(Protocol):
+    """Where the account commands keep the passwords of accounts without a ``password_cmd``.
+
+    Attributes:
+        where: Where that is, for messages, such as ``"the keychain"``: what follows "in" in
+            "Its password is in the keychain."
+    """
+
+    where: str
+
+    def store(self, user: str, password: str) -> None:
+        """Save a password, replacing any saved before for the same user.
+
+        Args:
+            user: The account id.
+            password: The password.
+
+        Raises:
+            CredentialError: If it can't be saved. The message never holds the password.
+        """
+        ...
+
+    def delete(self, user: str) -> bool:
+        """Delete a password.
+
+        Args:
+            user: The account id.
+
+        Returns:
+            True if a password was deleted, False if there was none to delete.
+
+        Raises:
+            CredentialError: If the store can't be used.
+        """
+        ...
+
+
+@dataclass(frozen=True, kw_only=True)
+class Backends:
+    """What a run works on.
+
+    Attributes:
+        config_path: The config file, which lists the accounts and names the vault. It may not
+            exist yet.
+        data_dir: The app data dir, for ``cache.db``, ``locks/``, ``logs/`` and the log salt.
+        open_session: Logs in to an account's server, read-only, and returns the session, to be
+            used in a ``with`` block. It raises ``ImapError`` if the server can't be reached or
+            refuses the login, and ``CredentialError`` if the password can't be had.
+        passwords: Where ``account add`` and ``account remove`` keep and delete passwords.
+        demo: Whether this is the demo mailbox, so that the command line and the TUI can say so.
+            It is for display only: everything a demo run does differently comes from the
+            other attributes.
+    """
+
+    config_path: Path
+    data_dir: Path
+    open_session: Callable[[Account], ImapSession]
+    passwords: PasswordStore
+    demo: bool = False

@@ -683,7 +683,7 @@ def add_account(account: Account, path: Path | None = None) -> RetiredAccount | 
 
 
 def remove_account(
-    account_id: str, path: Path | None = None
+    account_id: str, path: Path | None = None, *, lock_dir: Path | None = None
 ) -> tuple[Account, RetiredAccount | None]:
     """Remove an account from the config file, leaving the keychain alone.
 
@@ -699,6 +699,8 @@ def remove_account(
     Args:
         account_id: The id of the account to remove.
         path: The config file; the default is :func:`config_path`.
+        lock_dir: The directory of the vault's lock file; the default is the app data dir's
+            ``locks/``, under :func:`data_dir`.
 
     Returns:
         The account that was removed, and its id's retirement if the vault holds mail under
@@ -717,8 +719,10 @@ def remove_account(
     if index is None:
         raise ConfigError(path, "accounts", f"there's no account with the id {account_id!r}")
     removed = config.accounts[index]
+    if lock_dir is None:
+        lock_dir = data_dir() / LOCK_DIR
     try:
-        with hold_vault_lock(config.vault, data_dir() / LOCK_DIR):
+        with hold_vault_lock(config.vault, lock_dir):
             # Retired before the file is saved, so the id is never both unlisted and not retired.
             retired = None
             if account_id in archived_accounts(config.vault, strict=True):
