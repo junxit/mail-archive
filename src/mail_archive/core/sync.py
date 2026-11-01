@@ -305,6 +305,27 @@ class HeadersFetched:
 
 
 @dataclass(frozen=True, slots=True)
+class HeadersFetchedAgain:
+    """Another batch of a folder's minimal rows has had its header rows fetched again.
+
+    The daily retry reports one per batch, as the fetch of new mail reports
+    :class:`HeadersFetched`, whatever the batch's header rows held, and even when the server
+    refused the batch.
+
+    Attributes:
+        account: The account id.
+        folder: The folder's name. Untrusted text (D20).
+        fetched: How many of the folder's minimal rows the retry has asked for so far.
+        total: How many it asks for in all.
+    """
+
+    account: str
+    folder: str
+    fetched: int
+    total: int
+
+
+@dataclass(frozen=True, slots=True)
 class FolderFinished:
     """A folder's sync has ended, in this round.
 
@@ -319,7 +340,7 @@ class FolderFinished:
 
 
 #: What sync reports to its progress callback.
-type SyncEvent = FolderStarted | HeadersFetched | FolderFinished
+type SyncEvent = FolderStarted | HeadersFetched | HeadersFetchedAgain | FolderFinished
 
 
 def _now() -> datetime:
@@ -1276,6 +1297,9 @@ class _AccountSync:
         so does a fetch the server refuses. Either way the message stays present. A row that
         something else changed during the sync, such as the TUI, is left as it is.
 
+        Each batch reports :class:`HeadersFetchedAgain` once it is done, outside any
+        transaction, so the progress callback can cancel the retry between batches.
+
         Args:
             folder_id: The folder's id in the cache.
             name: Its name.
@@ -1290,6 +1314,7 @@ class _AccountSync:
             self.cache.execute(
                 "UPDATE folders SET last_header_retry = ? WHERE id = ?", (now, folder_id)
             )
+        done = 0
         for batch in _batches(uids, self.batch_size):
             try:
                 rows = self.session.fetch_headers(batch)
@@ -1299,60 +1324,80 @@ class _AccountSync:
                     safe_line(name),
                     safe_line(str(error)),
                 )
-                continue
-            values = []
-            for row in rows:
-                try:
-                    values.append(_storable(self._row_values(folder_id, uidvalidity, row)))
-                except _UNSTORABLE as error:
-                    logger.info(
-                        "UID %d of %s keeps its minimal row: its header row still can't be "
-                        "stored, since %s",
-                        row.uid,
-                        safe_line(name),
-                        _why(error),
-                    )
-            # Each row was a present minimal row when the folder's sync began. One the statement
-            # leaves as it was is read back in the same transaction, since the account's lock
-            # keeps out other syncs, not other writers, such as the TUI once it changes mail.
-            read: set[int] = set()
-            other: set[int] = set()  # Still minimal, with a header row of another identity.
-            if values:
-                with transaction(self.cache):
-                    for value in values:
-                        if self.cache.execute(_READ_AGAIN, value).rowcount:
-                            read.add(value["uid"])
-                        elif self.cache.execute(_ANOTHER_IDENTITY, value).fetchone():
-                            other.add(value["uid"])
-            returned = {row.uid for row in rows}
-            storable = {value["uid"] for value in values}
-            for uid in batch:
-                if uid in read:
-                    logger.info(
-                        "read the header row of UID %d of %s, which had only a minimal row",
-                        uid,
-                        safe_line(name),
-                    )
-                elif uid in other:
-                    logger.warning(
-                        "UID %d of %s keeps its minimal row: its header row gives it another "
-                        "identity",
-                        uid,
-                        safe_line(name),
-                    )
-                elif uid in storable:
-                    logger.info(
-                        "UID %d of %s wasn't read again: its row changed during the sync, so it "
-                        "stays as it is",
-                        uid,
-                        safe_line(name),
-                    )
-                elif uid not in returned:
-                    logger.info(
-                        "UID %d of %s keeps its minimal row: its header row still can't be read",
-                        uid,
-                        safe_line(name),
-                    )
+            else:
+                self._replace_minimal_rows(folder_id, name, uidvalidity, batch, rows)
+            done += len(batch)
+            self._emit(HeadersFetchedAgain(self.account, name, done, len(uids)))
+
+    def _replace_minimal_rows(
+        self,
+        folder_id: int,
+        name: str,
+        uidvalidity: int,
+        batch: Sequence[int],
+        rows: Sequence[HeaderRow],
+    ) -> None:
+        """Replace a batch's minimal rows with the header rows the retry fetched, where it can.
+
+        Args:
+            folder_id: The folder's id in the cache.
+            name: Its name.
+            uidvalidity: The UIDVALIDITY the UIDs belong to.
+            batch: The UIDs of the minimal rows the batch asked for.
+            rows: The header rows the server returned for them.
+        """
+        values = []
+        for row in rows:
+            try:
+                values.append(_storable(self._row_values(folder_id, uidvalidity, row)))
+            except _UNSTORABLE as error:
+                logger.info(
+                    "UID %d of %s keeps its minimal row: its header row still can't be stored, "
+                    "since %s",
+                    row.uid,
+                    safe_line(name),
+                    _why(error),
+                )
+        # Each row was a present minimal row when the folder's sync began. One the statement
+        # leaves as it was is read back in the same transaction, since the account's lock keeps
+        # out other syncs, not other writers, such as the TUI once it changes mail.
+        read: set[int] = set()
+        other: set[int] = set()  # Still minimal, with a header row of another identity.
+        if values:
+            with transaction(self.cache):
+                for value in values:
+                    if self.cache.execute(_READ_AGAIN, value).rowcount:
+                        read.add(value["uid"])
+                    elif self.cache.execute(_ANOTHER_IDENTITY, value).fetchone():
+                        other.add(value["uid"])
+        returned = {row.uid for row in rows}
+        storable = {value["uid"] for value in values}
+        for uid in batch:
+            if uid in read:
+                logger.info(
+                    "read the header row of UID %d of %s, which had only a minimal row",
+                    uid,
+                    safe_line(name),
+                )
+            elif uid in other:
+                logger.warning(
+                    "UID %d of %s keeps its minimal row: its header row gives it another identity",
+                    uid,
+                    safe_line(name),
+                )
+            elif uid in storable:
+                logger.info(
+                    "UID %d of %s wasn't read again: its row changed during the sync, so it stays "
+                    "as it is",
+                    uid,
+                    safe_line(name),
+                )
+            elif uid not in returned:
+                logger.info(
+                    "UID %d of %s keeps its minimal row: its header row still can't be read",
+                    uid,
+                    safe_line(name),
+                )
 
     def _row_values(self, folder_id: int, uidvalidity: int, row: HeaderRow) -> dict[str, object]:
         """Turn a header row into the values of its cache row.

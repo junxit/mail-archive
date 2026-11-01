@@ -39,6 +39,7 @@ from mail_archive.core.sync import (
     FolderFinished,
     FolderStarted,
     HeadersFetched,
+    HeadersFetchedAgain,
     SyncAlreadyRunning,
     SyncEvent,
     account_lock,
@@ -2516,6 +2517,63 @@ def test_a_progress_callback_can_cancel_the_sync(cache: sqlite3.Connection, cloc
     assert account_sweep(cache) is None
     assert run(server, cache, clock).swept
     assert uids(cache, "INBOX") == [1, 2, 3, 4, 5]
+
+
+def test_the_retry_reports_each_batch(cache: sqlite3.Connection, clock: Clock) -> None:
+    """The daily retry reports each batch as it is done, after the new mail's, as that fetch does.
+
+    So a retry over many batches keeps the progress moving, a batch the server refuses included.
+    """
+    server = plain_server()
+    for number in range(5):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2, 3, 4})).swept
+    server.add_message("INBOX", note(5), internal_date=WHEN)
+    server.fail("fetch_headers", folder="INBOX", nth=3, error=ImapCommandError)  # The last batch.
+    events: list[SyncEvent] = []
+
+    run(server, cache, clock, folder="INBOX", progress=events.append, batch_size=2)
+
+    assert events[:-1] == [
+        FolderStarted(ACCOUNT, "INBOX", 1, 1),
+        HeadersFetched(ACCOUNT, "INBOX", 1, 1),
+        HeadersFetchedAgain(ACCOUNT, "INBOX", 2, 3),
+        HeadersFetchedAgain(ACCOUNT, "INBOX", 3, 3),
+    ]
+    assert isinstance(events[-1], FolderFinished)
+    assert [call.uids for call in server.calls.matching("fetch_headers")][-2:] == [(2, 3), (4,)]
+    assert the_minimal_row(cache)["uid"] == 4
+
+
+def test_a_progress_callback_can_cancel_the_retry(cache: sqlite3.Connection, clock: Clock) -> None:
+    """An exception from the callback stops the retry between batches, as it stops any fetch.
+
+    The batch done before it keeps its header rows, the rest stay minimal, and the folder stays
+    stale. The retry already counts as the day's, so the next sync completes without it.
+    """
+    server = plain_server()
+    for number in range(5):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2, 3, 4})).swept
+    server.add_message("INBOX", note(5), internal_date=WHEN)
+
+    class Cancelled(Exception):
+        """The user cancelled."""
+
+    def cancel_after_first_retry_batch(event: SyncEvent) -> None:
+        if isinstance(event, HeadersFetchedAgain):
+            raise Cancelled
+
+    with pytest.raises(Cancelled):
+        run(server, cache, clock, progress=cancel_after_first_retry_batch, batch_size=2)
+
+    assert [row["unreadable_headers"] for row in messages(cache, "INBOX")] == [0, 0, 0, 1, 0, 0]
+    assert folder_row(cache, "INBOX")["stale"] == 1
+    assert folder_row(cache, "INBOX")["last_header_retry"] == stamp(clock)
+    server.calls.clear()
+    assert run(server, cache, clock).swept
+    assert server.calls.count("fetch_headers") == 0
+    assert the_minimal_row(cache)["uid"] == 4
 
 
 def test_the_batch_size_must_be_positive(cache: sqlite3.Connection, clock: Clock) -> None:
