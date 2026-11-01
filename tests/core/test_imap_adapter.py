@@ -709,6 +709,73 @@ def test_a_reply_the_login_cant_read_is_a_connection_error(
 
 
 @pytest.mark.parametrize(
+    ("answer", "said"),
+    [
+        (b"OK done", "couldn't read a reply from x:143 while logging in"),
+        (b"BAD Not now", "couldn't read a reply from x:143 while logging in"),
+        (b"", "the connection to x:143 failed while logging in: .*EOF"),
+    ],
+    ids=["only the tagged OK", "a tagged BAD", "the connection drops"],
+)
+@pytest.mark.parametrize(
+    ("login", "command"),
+    [
+        (PasswordLogin("ines", PASSWORD), "LOGIN"),
+        (PasswordLogin("ines", NON_ASCII_PASSWORD), "AUTHENTICATE"),
+    ],
+    ids=["LOGIN", "PLAIN"],
+)
+def test_capabilities_that_cant_be_read_as_the_login_completes_are_a_connection_error(
+    server: ScriptedServer, login: PasswordLogin, command: str, answer: bytes, said: str
+) -> None:
+    """When the server accepts the login with a reply that carries no capabilities, imaplib asks
+    for them before the login returns, and IMAPClient reports anything that goes wrong then as a
+    refused login. The server accepted the password, though: an answer imaplib can't use, such
+    as only the tagged OK, is a reply that couldn't be read, and a dropped connection a failed
+    one, both ImapConnectionError. Neither chains anything, and Textual's crash screen, which
+    shows every frame's locals, would show nothing of the login.
+
+    The test's own locals hold the login only as a PasswordLogin, whose repr leaves the password
+    out, so that whatever the check finds came from the login code.
+    """
+    server.replies["LOGIN"] = lambda tag, sent: b"%s OK Logged in\r\n" % tag.encode()
+    server.sasl_replies = [server.replies["LOGIN"]]
+    server.replies["CAPABILITY"] = lambda tag, sent: (
+        b"%s %s\r\n" % (tag.encode(), answer) if answer else b""
+    )
+    with pytest.raises(ImapConnectionError, match=f"^{said}$") as caught:
+        _log_in(plain_client(login=False), login, "x:143")
+    assert server.commands == [command, "CAPABILITY"]
+    text = shown(caught.value)
+    assert "where = 'x:143'" in text  # The crash screen shows the frames' locals...
+    assert leaked(text, login.username, login.password) == []  # ...and nothing of the login.
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    "login",
+    [PasswordLogin("ines", PASSWORD), PasswordLogin("ines", NON_ASCII_PASSWORD)],
+    ids=["LOGIN", "PLAIN"],
+)
+def test_a_login_after_a_preauth_greeting_isnt_taken_for_one_the_server_accepted(
+    monkeypatch: pytest.MonkeyPatch, login: PasswordLogin
+) -> None:
+    """A PREAUTH greeting puts imaplib in AUTH before any login, and imaplib then won't send one,
+    which IMAPClient reports as a refused login. Only a login that takes imaplib from NONAUTH to
+    AUTH is one the server accepted, so this stays an ImapLoginError, and nothing of the login is
+    sent."""
+    greeting = b"* PREAUTH [CAPABILITY %s] Logged in already\r\n" % CAPABILITIES.encode()
+    server = ScriptedServer(greeting=greeting)
+    monkeypatch.setattr(socket, "create_connection", server.accept)
+    with pytest.raises(ImapLoginError):
+        _log_in(plain_client(login=False), login, "x:143")
+    assert "LOGIN" not in server.commands
+    assert "AUTHENTICATE" not in server.commands
+    assert leaked(bytes(server.received).decode("latin-1"), login.username, login.password) == []
+
+
+@pytest.mark.parametrize(
     "answer", [b"BAD AUTHENTICATE canceled", b"OK Logged in"], ids=["BAD", "OK"]
 )
 def test_a_second_plain_challenge_cancels_the_login(server: ScriptedServer, answer: bytes) -> None:

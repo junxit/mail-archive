@@ -470,6 +470,12 @@ def _log_in(client: GuardedIMAPClient, login: PasswordLogin | SaslLogin, where: 
     as base64. What counts is what the server announces once TLS is up: a server can announce
     ``LOGINDISABLED`` in plain text and drop it after STARTTLS.
 
+    IMAPClient reports every imaplib error from the login as a refused login. The server refused
+    it only if the error came before imaplib moved from NONAUTH to AUTH, which it does once the
+    server accepts the login. After that, if the reply carried no capabilities, imaplib asks for
+    them, and an answer it can't use, such as only the tagged OK, is a reply that couldn't be
+    read. A dropped connection is a failed one, before or after.
+
     The errors are raised outside the ``except`` blocks, so none of them chains an exception
     whose traceback saw the password. An exception this doesn't expect while the login is sent,
     such as a refusal by the guard, comes up through imaplib's frames, and their locals hold the
@@ -530,6 +536,9 @@ def _log_in(client: GuardedIMAPClient, login: PasswordLogin | SaslLogin, where: 
     refused = garbled = unreadable = failed = None
     unexpected: type[BaseException] | None = None
     status: int | None = None  # An exit's status.
+    # imaplib's state before the login. A server that greets with PREAUTH puts it in AUTH
+    # already, and imaplib then won't send the login.
+    before = client._imap.state
     try:
         try:
             if isinstance(login, PasswordLogin):
@@ -542,6 +551,11 @@ def _log_in(client: GuardedIMAPClient, login: PasswordLogin | SaslLogin, where: 
                 # connection included. Only the reason is kept: the abort's traceback holds
                 # imaplib's frames, and with them the login.
                 failed = _reason(error.__context__)
+            elif before == "NONAUTH" and client._imap.state == "AUTH":
+                # imaplib moves to AUTH only once the server accepts the login. Then, if the
+                # reply carried no capabilities, it asks for them, so this is an answer to that
+                # it couldn't use, such as only the tagged OK.
+                unreadable = True
             else:
                 refused = str(error)
         except binascii.Error:
