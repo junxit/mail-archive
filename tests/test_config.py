@@ -202,6 +202,7 @@ ACCOUNT = '[[accounts]]\nid = "a"\nemail = "a@example.com"\nhost = "imap.example
     [
         ("vault = 5", "vault", "must be a string, not a whole number"),
         ('vault = "Mail"', "vault", "must be an absolute path, or start with ~"),
+        ('vault = "/Mail\\u0000Archive"', "vault", "holds a NUL character, which no path can"),
         ('colour = "red"', "colour", "unknown key"),
         ('accounts = "personal"', "accounts", "must be [[accounts]] tables, not a string"),
         ("accounts = [1]", "accounts[0]", "must be a table, not a whole number"),

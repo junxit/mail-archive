@@ -1051,6 +1051,15 @@ def test_without_fstab_no_mount_point_is_checked(tmp_path: Path, fstab: Path) ->
     assert vault_module._unmounted(tmp_path / "mnt" / "backup") is None
 
 
+def test_without_fstab_the_vaults_path_isnt_even_looked_at(tmp_path: Path, fstab: Path) -> None:
+    """So a path no file can have, with a NUL in it, fails as it did before the fstab check,
+    rather than with the ValueError that following its links would raise."""
+    root = tmp_path / "Back\0up" / "MailArchive"
+    assert vault_module._unmounted(root) is None
+    with pytest.raises(VaultError, match="doesn't exist; if the vault is on an external drive"):
+        open_vault(root, create=True)
+
+
 def test_the_deepest_fstab_mount_point_that_holds_a_directory_decides(
     tmp_path: Path, fstab: Path, mounted: set[Path]
 ) -> None:

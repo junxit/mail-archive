@@ -1450,3 +1450,19 @@ def test_remove_refuses_while_the_vaults_fstab_mount_point_has_nothing_mounted(
     assert main(["account", "remove", "work"]) == 0
     assert retired_rows() == [ORIGINAL]
     assert memory_keyring.passwords == {}
+
+
+def test_a_vault_path_with_a_nul_is_refused_when_the_config_loads(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """No file can have such a path, so the config file is refused, naming the key, before the
+    vault is looked for: following the path's links, as the fstab check does, would raise a
+    ValueError, which ends the command in a traceback."""
+    path = write_config('vault = "/Volumes/Back\\u0000up"\n' + WORK)
+
+    assert main(["archive", "--account", "work"]) == 1
+
+    assert capsys.readouterr().err == (
+        f"mail-archive: error: {path}: vault: '/Volumes/Back\\x00up' holds a NUL character, "
+        "which no path can\n"
+    )

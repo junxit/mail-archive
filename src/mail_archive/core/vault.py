@@ -814,9 +814,12 @@ def _unmounted(directory: Path) -> str | None:
     Raises:
         OSError: If ``/etc/fstab`` is there but can't be read.
     """
+    listed = _fstab_mount_points(_FSTAB)
+    if not listed:
+        return None  # As on a usual macOS install: the directory isn't even looked at.
     target = Path(os.path.realpath(directory))
     deepest: tuple[Path, str] | None = None
-    for mount_point in _fstab_mount_points(_FSTAB):
+    for mount_point in listed:
         resolved = Path(os.path.realpath(mount_point))
         if target.is_relative_to(resolved) and (
             deepest is None or len(resolved.parts) > len(deepest[0].parts)

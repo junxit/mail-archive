@@ -789,6 +789,8 @@ def _vault(value: object, path: Path) -> Path:
         text = _string(value)
     except _Invalid as error:
         raise ConfigError(path, "vault", str(error)) from None
+    if "\0" in text:
+        raise ConfigError(path, "vault", f"{text!r} holds a NUL character, which no path can")
     vault = Path(text).expanduser()
     if not vault.is_absolute():
         raise ConfigError(path, "vault", f"{text!r} must be an absolute path, or start with ~")
