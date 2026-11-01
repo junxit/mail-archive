@@ -55,13 +55,17 @@ import errno
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
 import sqlite3
+import stat
 import string
+import time
 import tomllib
 import unicodedata
+from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, closing
 from dataclasses import dataclass, field
@@ -80,6 +84,13 @@ MARKER = ".mail-archive-vault"
 
 #: The custody records, at the vault's root.
 DB_FILE = "vault.db"
+
+#: What to do with a ``vault.db`` that SQLite can't read at all, as the commands advise.
+MOVE_ASIDE = (
+    f"move it aside, such as by renaming it {DB_FILE}.broken, and keep it, since it may still "
+    "hold records the files can't give back; then run mail-archive rebuild-index, which "
+    f"rebuilds {DB_FILE} from the files"
+)
 
 #: The directory of mail archived from servers, one directory per account inside it.
 MAILDIR = "Maildir"
@@ -122,22 +133,70 @@ _FILE_NAME = re.compile(
 )
 _INT64 = 2**63 - 1
 
-# What a new vault's directory may hold besides nothing at all: Finder's view settings.
-_HARMLESS = frozenset({".DS_Store"})
+# What a new vault's directory may hold besides nothing at all: what macOS and Linux put in a
+# directory, or at the top of a drive, by themselves. Names starting "._" are the AppleDouble
+# files that macOS writes beside a file on a drive without extended attributes, such as exFAT.
+_HARMLESS = frozenset(
+    {
+        ".DS_Store",
+        ".DocumentRevisions-V100",
+        ".Spotlight-V100",
+        ".TemporaryItems",
+        ".Trashes",
+        ".fseventsd",
+        "lost+found",
+    }
+)
 
 # The errors with which a file system says it has no hard links, such as exFAT and FAT32.
 _NO_HARD_LINKS = frozenset(
     {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EMLINK, errno.ENOSYS}
 )
 
+# The errors with which a file system says it can't do F_FULLFSYNC. Any other error, such as
+# EIO, is a flush that failed, never a reason to settle for a weaker one.
+_NO_FULL_FSYNC = frozenset(
+    {errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOTTY, errno.ENOSYS}
+)
+
+# The longest name a directory can have: 255 bytes of UTF-8 on Linux, and 255 UTF-16 units of
+# its decomposed form on HFS+, which stores names decomposed.
+_NAME_MAX = 255
+
+# How long a new vault's marker can be empty: between the moment another process makes it, and
+# the moment that process writes it. Readers wait that long before calling it broken.
+_MARKER_TRIES = 20
+_MARKER_WAIT = 0.05
+
+# What HFS+ ignores when it compares two names (Apple's Technical Note TN1150): the zero-width
+# and directional format characters and the byte order mark. APFS, exFAT and FAT32 keep them.
+_IGNORED_BY_HFS = dict.fromkeys(
+    (*range(0x200C, 0x2010), *range(0x202A, 0x202F), *range(0x206A, 0x2070), 0xFEFF)
+)
+
 # Where a message's header ends: the first empty line, with CRLF or bare LF line endings.
 _HEADER_END = re.compile(rb"\r?\n\r?\n")
+
+# The random prefix FolderWriter gives each file it writes in tmp/, before the file's name.
+_TEMPORARY_NAME = re.compile(r"[0-9a-f]{16}-(?P<name>.+)")
+
+logger = logging.getLogger(__name__)
+
+# Waits, between looks at a marker that is still being written. Tests replace it.
+_sleep = time.sleep
 
 
 class VaultError(Exception):
     """The vault can't be used: it's missing, isn't a vault, is too new, or is out of order.
 
     The message can name a folder's directory, which comes from a server: untrusted text (D20).
+    """
+
+
+class VaultGone(VaultError):
+    """The vault's directory is gone, as when its drive was disconnected: nothing more can be done.
+
+    Unlike other vault errors, which cost one folder or one message, this one stops a run.
     """
 
 
@@ -242,7 +301,7 @@ def open_vault(root: Path, *, create: bool = False, rebuilding: bool = False) ->
     if marker.exists():
         vault_id = _read_marker(root)
     else:
-        if any(name not in _HARMLESS for name in os.listdir(root)):
+        if not all(_harmless(name) for name in os.listdir(root)):
             raise VaultError(
                 f"{root} isn't empty, and it isn't a mail-archive vault: it has no {MARKER} "
                 "file. Choose an empty or new directory for the vault (the vault key in the "
@@ -260,8 +319,23 @@ def open_vault(root: Path, *, create: bool = False, rebuilding: bool = False) ->
     return vault
 
 
+def _harmless(name: str) -> bool:
+    """Say whether a new vault's directory may hold a file or directory.
+
+    Args:
+        name: Its name.
+
+    Returns:
+        True for what macOS or Linux made there by themselves.
+    """
+    return name in _HARMLESS or name.startswith("._")
+
+
 def _read_marker(root: Path) -> str:
     """Read the vault's marker.
+
+    A marker that is empty may be one that another process has just made and is writing, so
+    it is read again, for up to a second, before it is called broken.
 
     Args:
         root: The vault's directory.
@@ -274,7 +348,12 @@ def _read_marker(root: Path) -> str:
     """
     path = root / MARKER
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        for attempt in range(1, _MARKER_TRIES + 1):
+            text = path.read_text(encoding="utf-8")
+            if text or attempt == _MARKER_TRIES:
+                break
+            _sleep(_MARKER_WAIT)
+        data = tomllib.loads(text)
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
         raise VaultError(f"the vault's marker, {path}, can't be read: {error}") from None
     form, vault_id = data.get("format"), data.get("id")
@@ -382,9 +461,12 @@ def _query(root: Path, sql: str, *args: object) -> list[tuple]:
     if not path.is_file():
         return []
     # Read-write but never created (mode=rw), so that a transaction a crash left unfinished can
-    # be rolled back before the read; a read-only connection would fail on it instead.
+    # be rolled back before the read; a read-only connection would fail on it instead. That
+    # rollback writes vault.db, so it is flushed to the disk itself, as every writer's is.
     uri = f"{path.resolve().as_uri()}?mode=rw"
     with closing(sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT)) as connection:
+        connection.execute("PRAGMA synchronous = FULL")
+        connection.execute("PRAGMA fullfsync = ON")  # Does nothing off macOS.
         if connection.execute("PRAGMA user_version").fetchone()[0] == 0:
             return []
         return connection.execute(sql, args).fetchall()
@@ -784,7 +866,10 @@ def fold_key(text: str) -> str:
     """Fold a name the way a case-insensitive, normalization-insensitive disk compares it.
 
     macOS's file systems usually ignore case, and APFS and HFS+ ignore Unicode normalization,
-    so ``Work`` and ``work``, or ``Café`` composed and decomposed, are one name there.
+    so ``Work`` and ``work``, or ``Café`` composed and decomposed, are one name there. HFS+
+    also ignores zero-width and directional format characters and the byte order mark, so
+    ``Work`` with a zero-width joiner is ``Work`` there; they are dropped first, so that no
+    combining mark is left out of its canonical order.
 
     Args:
         text: The name.
@@ -792,7 +877,8 @@ def fold_key(text: str) -> str:
     Returns:
         Its canonical caseless form: equal for two names such a disk takes for one.
     """
-    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", text).casefold())
+    kept = text.translate(_IGNORED_BY_HFS)
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", kept).casefold())
 
 
 def _json(values: Iterable[object]) -> str:
@@ -837,7 +923,14 @@ def vault_folder(
     directory. A new level gets the plain form of its name, unless a sibling already has a
     directory that a case-insensitive disk would take for that one, in ``vault.db`` or on the
     disk; then it gets the distinct form (:func:`encode_segment`). The choice is recorded in
-    ``vault.db``, and never changes.
+    ``vault.db``.
+
+    A level that :func:`rebuild_index` recorded from a directory, whose name no server has
+    confirmed since, is this one's if the disk takes its directory for this level's plain
+    form: HFS+, exFAT and FAT32 list a composed name decomposed, so the levels read back from
+    such a disk can differ from the server's in normalization, or after a case-only rename in
+    case. The row then takes the server's spelling, so the folder keeps its files rather than
+    getting a second directory.
 
     Args:
         connection: ``vault.db``.
@@ -850,7 +943,8 @@ def vault_folder(
         The folder.
 
     Raises:
-        ValueError: If the name has an empty level, or ``account`` isn't an account id.
+        ValueError: If the name has an empty level, a level too long to be a directory name,
+            or ``account`` isn't an account id.
         VaultError: If no directory name is free for a level, which only directories made by
             something else can cause.
     """
@@ -864,16 +958,19 @@ def vault_folder(
         for depth in range(1, len(segments) + 1):
             prefix = segments[:depth]
             level_name = (delimiter or "").join(prefix)
-            row = connection.execute(
-                "SELECT id, path FROM folders WHERE account = ? AND segments = ?",
-                (account, _json(prefix)),
-            ).fetchone()
-            if row is not None:
-                folder_id, path = row
-                connection.execute(
-                    "UPDATE folders SET name = ? WHERE id = ? AND name IS NOT ?",
-                    (level_name, folder_id, level_name),
-                )
+            found = _match_level(connection, account, folder_id, path, prefix)
+            if found is not None:
+                folder_id, path, adopted = found
+                if adopted:
+                    connection.execute(
+                        "UPDATE folders SET segments = ?, name = ? WHERE id = ?",
+                        (_json(prefix), level_name, folder_id),
+                    )
+                else:
+                    connection.execute(
+                        "UPDATE folders SET name = ? WHERE id = ? AND name IS NOT ?",
+                        (level_name, folder_id, level_name),
+                    )
                 continue
             parent_dir = account_dir / path if path else account_dir
             component = _new_component(connection, account, folder_id, parent_dir, prefix[-1])
@@ -888,6 +985,96 @@ def vault_folder(
     if folder_id is None:  # folder_segments() never returns no levels.
         raise ValueError(f"the folder name {name!r} has no levels")
     return VaultFolder(folder_id, account, segments, path)
+
+
+def find_vault_folder(
+    connection: sqlite3.Connection, account: str, name: str, delimiter: str | None
+) -> int | None:
+    """Find the folder row that stands for a server folder, changing nothing.
+
+    It matches as :func:`vault_folder` does, a row that rebuild-index recorded included, but
+    neither adopts that row nor makes any.
+
+    Args:
+        connection: ``vault.db``.
+        account: The account id.
+        name: The folder's full name, as sync lists it.
+        delimiter: The server's hierarchy delimiter, or None.
+
+    Returns:
+        The row's id, or None if the vault has no directory for the folder yet.
+    """
+    try:
+        segments = folder_segments(name, delimiter)
+    except ValueError:
+        return None
+    folder_id: int | None = None
+    path = ""
+    for depth in range(1, len(segments) + 1):
+        found = _match_level(connection, account, folder_id, path, segments[:depth])
+        if found is None:
+            return None
+        folder_id, path, _ = found
+    return folder_id
+
+
+def _match_level(
+    connection: sqlite3.Connection,
+    account: str,
+    parent_id: int | None,
+    parent_path: str,
+    prefix: tuple[str, ...],
+) -> tuple[int, str, bool] | None:
+    """Find the row that stands for one level of a server folder's name.
+
+    The row with exactly these levels is it. Failing that, a row that rebuild-index recorded
+    (its ``name`` is still NULL) under the same parent is it, when its directory is the one a
+    case- and normalization-insensitive disk takes for this level's plain form, and its level
+    folds to this one: that is how a composed name reads back from HFS+, exFAT or FAT32, or a
+    directory renamed only in case. A row a server has confirmed is never taken for another
+    spelling, so two sibling folders that differ only by case each keep their own.
+
+    Args:
+        connection: ``vault.db``.
+        account: The account id.
+        parent_id: The level above's row, or None at the top.
+        parent_path: Its directory, relative to ``Maildir/<account>/``; empty at the top.
+        prefix: The levels, down to this one.
+
+    Returns:
+        The row's id, its path, and whether it is a rebuilt row to adopt; or None.
+    """
+    row = connection.execute(
+        "SELECT id, path FROM folders WHERE account = ? AND segments = ?",
+        (account, _json(prefix)),
+    ).fetchone()
+    if row is not None:
+        return row[0], row[1], False
+    plain = encode_segment(prefix[-1])
+    candidate = f"{parent_path}/{plain}" if parent_path else plain
+    row = connection.execute(
+        "SELECT id, path, segments FROM folders WHERE account = ? AND path_key = ? "
+        "AND parent_id IS ? AND name IS NULL",
+        (account, fold_key(candidate), parent_id),
+    ).fetchone()
+    if row is None or fold_key(json.loads(row[2])[-1]) != fold_key(prefix[-1]):
+        return None
+    return row[0], row[1], True
+
+
+def _too_long(component: str) -> bool:
+    """Say whether a directory name is too long for some disk the vault can be on.
+
+    Args:
+        component: The directory name.
+
+    Returns:
+        True if it is over 255 bytes of UTF-8, as Linux counts, or over 255 UTF-16 units once
+        decomposed, as HFS+ counts.
+    """
+    utf8 = len(component.encode("utf-8", "surrogatepass"))
+    decomposed = unicodedata.normalize("NFD", component).encode("utf-16-le", "surrogatepass")
+    return max(utf8, len(decomposed) // 2) > _NAME_MAX
 
 
 def _inserted(cursor: sqlite3.Cursor) -> int:
@@ -927,6 +1114,7 @@ def _new_component(
         The plain form of its name, or else its distinct form.
 
     Raises:
+        ValueError: If the form it needs is too long to be a directory name.
         VaultError: If a sibling has each form already.
     """
     siblings = {
@@ -940,6 +1128,13 @@ def _new_component(
     except FileNotFoundError:
         on_disk = []
     for candidate in (encode_segment(segment), encode_segment(segment, distinct=True)):
+        # The distinct form is never shorter than the plain one, so a plain form too long
+        # leaves no name to try.
+        if _too_long(candidate):
+            raise ValueError(
+                "a level of its name is too long to be a directory name once encoded: disks "
+                f"allow {_NAME_MAX} bytes, or on HFS+ {_NAME_MAX} characters once decomposed"
+            )
         key = fold_key(candidate)
         if key in siblings:
             continue
@@ -961,22 +1156,24 @@ def full_fsync(descriptor: int) -> None:
     """Flush an open file or directory to the disk itself.
 
     On macOS ``fsync()`` only hands the data to the drive, which may hold it in a cache that a
-    power cut loses, so ``F_FULLFSYNC`` is used where it exists. Where the file system refuses
-    it, a plain ``fsync()`` is the next best.
+    power cut loses, so ``F_FULLFSYNC`` is used where it exists. Where the file system says it
+    can't do that, a plain ``fsync()`` is the next best. Any other error, such as an I/O error,
+    is a flush that failed, and is raised.
 
     Args:
         descriptor: The open file's descriptor.
 
     Raises:
-        OSError: If neither can flush it.
+        OSError: If the file can't be flushed.
     """
     full = getattr(fcntl, "F_FULLFSYNC", None)
     if full is not None:
         try:
             fcntl.fcntl(descriptor, full)
             return
-        except OSError:
-            pass
+        except OSError as error:
+            if error.errno not in _NO_FULL_FSYNC:
+                raise
     os.fsync(descriptor)
 
 
@@ -996,8 +1193,63 @@ def fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
+def _uncached(descriptor: int) -> None:
+    """Keep a file about to be written out of the system's cache, where the system allows it.
+
+    Otherwise the re-read that verifies a file comes from the cache, which still holds the
+    pages just written, and checks memory rather than the disk. On macOS ``F_NOCACHE`` keeps
+    the pages out. It is a request: a file system that refuses it only narrows the check.
+
+    Args:
+        descriptor: The new file's descriptor, before anything is written to it.
+    """
+    nocache = getattr(fcntl, "F_NOCACHE", None)
+    if nocache is None:
+        return
+    try:
+        fcntl.fcntl(descriptor, nocache, 1)
+    except OSError as error:
+        logger.debug("F_NOCACHE refused (%s); a re-read may come from the cache", error.strerror)
+
+
+def _drop_cached(descriptor: int) -> None:
+    """Drop a flushed file's pages from the system's cache, where the system allows it.
+
+    On Linux ``posix_fadvise(POSIX_FADV_DONTNEED)`` drops them once they are on disk, so the
+    re-read that verifies the file comes from the disk. It is a request, as :func:`_uncached`
+    is.
+
+    Args:
+        descriptor: The file's descriptor, after it was flushed.
+    """
+    advise = getattr(os, "posix_fadvise", None)
+    if advise is None:
+        return
+    try:
+        advise(descriptor, 0, 0, os.POSIX_FADV_DONTNEED)
+    except OSError as error:
+        logger.debug("posix_fadvise refused (%s); a re-read may come from the cache", error)
+
+
+def read_file(path: Path) -> bytes:
+    """Read a vault file's bytes, never through a symbolic link.
+
+    Args:
+        path: The file.
+
+    Returns:
+        Its bytes.
+
+    Raises:
+        OSError: If it can't be read, or is a symbolic link.
+    """
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, "rb") as file:
+        return file.read()
+
+
 def sha256_file(path: Path) -> str:
-    """Hash a file's bytes as they are on disk.
+    """Hash a file's bytes as they are on disk, never through a symbolic link.
 
     Args:
         path: The file.
@@ -1006,9 +1258,10 @@ def sha256_file(path: Path) -> str:
         The sha256, in lowercase hex.
 
     Raises:
-        OSError: If the file can't be read.
+        OSError: If the file can't be read, or is a symbolic link.
     """
-    with path.open("rb") as file:
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, "rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
@@ -1056,7 +1309,12 @@ def _place(temp: Path, target: Path) -> bool:
     A hard link fails if the name is taken, so it can't replace anything. A file system
     without hard links, such as exFAT, gets a rename instead, after a check that the name is
     free. Between the check and the rename another process could take the name, so the
-    commands that write to the vault hold :func:`vault_lock`.
+    commands that write to the vault hold :func:`vault_lock`. That lock is in the app data
+    dir, so it keeps apart the commands of one machine, not two machines sharing a vault on a
+    network drive; the vault is for one machine at a time. A rename that refuses to replace,
+    ``renamex_np(RENAME_EXCL)`` on macOS or ``renameat2(RENAME_NOREPLACE)`` on Linux, would
+    close the gap, but Python reaches neither without ``ctypes``, which the I/O scan
+    (``tests/core/test_no_unguarded_io.py``) refuses.
 
     Args:
         temp: The file in ``tmp/``.
@@ -1085,55 +1343,104 @@ def _place(temp: Path, target: Path) -> bool:
 def _make_directories(path: Path, root: Path) -> None:
     """Make a directory and any missing ones above it, inside the vault, for this user only.
 
+    Every level below the vault's directory must be a directory of its own, never a symbolic
+    link: a link would put mail outside the vault, where doctor and rebuild-index don't look,
+    and they would take its files for missing. The vault's directory itself can be a link.
     Each new directory's name is flushed to disk in its parent.
 
     Args:
-        path: The directory.
+        path: The directory, inside ``root``.
         root: The vault's directory, which must still exist.
 
     Raises:
-        VaultError: If the vault's directory is gone, as when its drive was disconnected.
+        VaultGone: If the vault's directory is gone, as when its drive was disconnected.
+        VaultError: If a level is a symbolic link, or something other than a directory.
+        OSError: If a directory can't be made.
     """
-    missing: list[Path] = []
-    probe = path
-    while not probe.is_dir():
-        if probe == root or root not in probe.parents:
-            raise VaultError(f"the vault's directory, {root}, is gone; is its drive connected?")
-        missing.append(probe)
-        probe = probe.parent
-    for directory in reversed(missing):
+    if not root.is_dir():
+        raise VaultGone(f"the vault's directory, {root}, is gone; is its drive connected?")
+    current = root
+    for part in path.relative_to(root).parts:
+        current = current / part
         try:
-            directory.mkdir(mode=0o700)
-        except FileExistsError:
-            if not directory.is_dir():
-                raise
-        else:
-            fsync_directory(directory.parent)
+            mode = os.lstat(current).st_mode
+        except FileNotFoundError:
+            try:
+                current.mkdir(mode=0o700)
+            except FileExistsError:
+                mode = os.lstat(current).st_mode
+            else:
+                fsync_directory(current.parent)
+                continue
+        if stat.S_ISLNK(mode):
+            raise VaultError(
+                f"{current} is a symbolic link, and the vault keeps mail only in directories "
+                "of its own; put the directory itself there"
+            )
+        if not stat.S_ISDIR(mode):
+            raise VaultError(f"{current} is in the way of a folder's directory: it isn't one")
 
 
-def clean_temporary_files(tmp: Path) -> int:
+def clean_temporary_files(tmp: Path, cur: Path) -> tuple[int, list[Path]]:
     """Remove what interrupted writes left in a folder's ``tmp/``.
 
-    A file there never reached ``cur/``, so it isn't a vault file, and its message is still on
-    the server. The caller holds :func:`vault_lock`, so no other write is under way.
+    A file there that never reached ``cur/`` isn't a vault file, and its message is still on
+    the server, so it is removed. One whose name, less the random prefix the writer gave it,
+    is in ``cur/`` is removed only if it is another hard link to that very file, which a crash
+    between the link and the removal of its ``tmp/`` name leaves. Otherwise it is left as it
+    is, and reported: after a crash in a rename on exFAT or FAT32 it could share the ``cur/``
+    file's data, which removing it would free, and on a drive shared with another machine it
+    could be that machine's write under way. The caller holds :func:`vault_lock`, so no other
+    write by this machine is.
 
     Args:
         tmp: The folder's ``tmp/``.
+        cur: Its ``cur/``.
 
     Returns:
-        How many files were removed. Hidden files, such as Finder's, are left alone.
+        How many files were removed, and the ones left in place. Hidden files, such as
+        Finder's, are left alone, and not counted.
     """
     try:
         entries = list(os.scandir(tmp))
     except FileNotFoundError:
-        return 0
+        return 0, []
     removed = 0
+    kept: list[Path] = []
     for entry in entries:
         if entry.name.startswith(".") or entry.is_dir(follow_symlinks=False):
             continue
+        match = _TEMPORARY_NAME.fullmatch(entry.name)
+        if match is not None and not _second_link(entry, cur / match["name"]):
+            kept.append(Path(entry.path))
+            continue
         os.unlink(entry.path)
         removed += 1
-    return removed
+    return removed, kept
+
+
+def _second_link(entry: os.DirEntry[str], placed: Path) -> bool:
+    """Say whether a ``tmp/`` file can go, because ``cur/`` holds no file of its name, or this one.
+
+    Args:
+        entry: The file in ``tmp/``.
+        placed: Where the writer would have put it in ``cur/``.
+
+    Returns:
+        True if nothing in ``cur/`` has the name, or the two names are hard links to one
+        file, which the file system counts as such; False if removing it could cost
+        ``cur/``'s file.
+    """
+    try:
+        there = os.lstat(placed)
+    except FileNotFoundError:
+        return True
+    here = entry.stat(follow_symlinks=False)
+    return (
+        stat.S_ISREG(here.st_mode)
+        and (here.st_dev, here.st_ino) == (there.st_dev, there.st_ino)
+        and here.st_nlink > 1
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1164,6 +1471,8 @@ class FolderWriter:
     Attributes:
         directory: The folder's directory.
         removed: How many leftover temporary files opening it removed.
+        kept: The leftover temporary files it left in place, since ``cur/`` holds a file of
+            the same name (:func:`clean_temporary_files`).
     """
 
     def __init__(self, vault: Vault, folder: VaultFolder) -> None:
@@ -1174,7 +1483,8 @@ class FolderWriter:
             folder: The folder, from :func:`vault_folder`.
 
         Raises:
-            VaultError: If the vault's directory is gone.
+            VaultGone: If the vault's directory is gone.
+            VaultError: If a level of the folder's directory is a symbolic link, or a file.
             OSError: If a directory can't be made or read.
         """
         self.directory = vault.folder_directory(folder)
@@ -1182,21 +1492,75 @@ class FolderWriter:
         self._tmp = self.directory / "tmp"
         for name in ("cur", "new", "tmp"):
             _make_directories(self.directory / name, vault.root)
-        self.removed = clean_temporary_files(self._tmp)
+        self.removed, self.kept = clean_temporary_files(self._tmp, self._cur)
         self._names: dict[str, str] = {}
         for entry in os.scandir(self._cur):
+            # Only plain files are messages, as doctor and rebuild-index see it too.
+            if not entry.is_file(follow_symlinks=False):
+                continue
             parsed = parse_file_name(entry.name)
             if parsed is not None:
                 self._names.setdefault(parsed.base, entry.name)
         self._unsynced = False
+
+    def files(self) -> dict[str, str]:
+        """List the message files in ``cur/``, as noted when it opened and written since.
+
+        Returns:
+            Each file's name, by what stays the same when its flags change
+            (:attr:`FileName.base`).
+        """
+        return dict(self._names)
+
+    def existing(self, base: str) -> str | None:
+        """Find a message's file in ``cur/``, under any flags.
+
+        Args:
+            base: Its :attr:`FileName.base`, such as ``1700000001-5``.
+
+        Returns:
+            The file's name, or None.
+        """
+        return self._names.get(base)
+
+    def read(self, name: str) -> bytes:
+        """Read a file in ``cur/``.
+
+        Args:
+            name: Its name.
+
+        Returns:
+            Its bytes.
+
+        Raises:
+            OSError: If it can't be read.
+        """
+        return read_file(self._cur / name)
+
+    def accept(self, name: str, data: bytes) -> Written:
+        """Take a file already in ``cur/`` as a message's copy, as read with :meth:`read`.
+
+        Its name may not be on disk yet, if a crash came between its link and the flush of
+        ``cur/``, so the next :meth:`sync` flushes ``cur/`` again.
+
+        Args:
+            name: Its name.
+            data: Its bytes.
+
+        Returns:
+            The file, as not new.
+        """
+        self._unsynced = True
+        return Written(name, hashlib.sha256(data).hexdigest(), len(data), new=False)
 
     def write(self, name: str, data: bytes, sha256: str) -> Written:
         """Put a message in ``cur/``, unless it is there already.
 
         If ``cur/`` already has a file for the message (the same ``<uidvalidity>-<uid>``, under
         any flags) it is left as it is, provided it holds the same bytes. Otherwise the bytes go
-        to a new file in ``tmp/``, flushed to disk, which is then linked into ``cur/`` under
-        ``name``. Call :meth:`sync` and :meth:`verify` before relying on the file.
+        to a new file in ``tmp/``, kept out of the system's cache and flushed to disk, which is
+        then linked into ``cur/`` under ``name``. Call :meth:`sync` and :meth:`verify` before
+        relying on the file.
 
         Args:
             name: The file's name, from :func:`message_file_name` or :func:`local_file_name`.
@@ -1218,15 +1582,25 @@ class FolderWriter:
         if existing is not None:
             return self._already(existing, sha256, len(data))
         temp = self._tmp / f"{secrets.token_hex(8)}-{name}"
+        left = True
         try:
             descriptor = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            _uncached(descriptor)
             with os.fdopen(descriptor, "wb") as file:
                 file.write(data)
                 file.flush()
                 full_fsync(file.fileno())
-            placed = _place(temp, self._cur / name)
+                _drop_cached(file.fileno())
+                # Placed, and its tmp/ name gone, before it closes: on macOS a small file that
+                # is renamed, or loses its first name, once closed has its pages cached again,
+                # and verify() would read those rather than the disk (as disk images of HFS+,
+                # exFAT, FAT32 and APFS showed).
+                placed = _place(temp, self._cur / name)
+                temp.unlink(missing_ok=True)
+                left = False
         finally:
-            temp.unlink(missing_ok=True)
+            if left:
+                temp.unlink(missing_ok=True)
         if not placed:
             return self._already(name, sha256, len(data))
         self._names[parsed.base] = name
@@ -1234,13 +1608,16 @@ class FolderWriter:
         return Written(name, sha256, len(data), new=True)
 
     def sync(self) -> None:
-        """Flush ``cur/`` to disk, so the names written since the last call last."""
+        """Flush ``cur/`` to disk, so the names written or relied on since the last call last."""
         if self._unsynced:
             fsync_directory(self._cur)
             self._unsynced = False
 
     def verify(self, written: Written) -> None:
         """Re-read a file from disk, and check that it holds the bytes it was meant to.
+
+        The file was written out of the system's cache, or dropped from it once flushed, where
+        the system allows that, so the re-read comes from the disk rather than from memory.
 
         Args:
             written: The file, from :meth:`write`.
@@ -1259,6 +1636,9 @@ class FolderWriter:
     def _already(self, name: str, sha256: str, size: int) -> Written:
         """Accept a file already in ``cur/``, if it holds the same bytes.
 
+        Its name may not be on disk yet, if a crash came between its link and the flush of
+        ``cur/``, so the next :meth:`sync` flushes ``cur/`` again.
+
         Args:
             name: Its name.
             sha256: The sha256 it should have.
@@ -1268,13 +1648,19 @@ class FolderWriter:
             The file, as not new.
 
         Raises:
-            WriteConflict: If it holds different bytes.
+            WriteConflict: If it holds different bytes, or isn't a plain file.
         """
-        found = sha256_file(self._cur / name)
+        path = self._cur / name
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            raise WriteConflict(
+                f"{name} is in the vault, but isn't a plain file; it is left as it is"
+            )
+        found = sha256_file(path)
         if found != sha256:
             raise WriteConflict(
                 f"{name} is already in the vault, holding different bytes; it is left as it is"
             )
+        self._unsynced = True
         return Written(name, sha256, size, new=False)
 
 
@@ -1292,7 +1678,6 @@ class _Found:
         relative: Its path under the vault's directory, with ``/`` between levels.
         account: The account directory it is in, for a message.
         components: Its folder's directory names, under the account's, for a message.
-        segments: What they decode to.
         name: Its file name, read, for a message.
     """
 
@@ -1301,72 +1686,91 @@ class _Found:
     relative: str
     account: str | None = None
     components: tuple[str, ...] = ()
-    segments: tuple[str, ...] = ()
     name: FileName | None = None
 
 
-def _scan(vault: Vault) -> Iterator[_Found]:
-    """Walk ``Maildir/`` and classify every file in it, leaving out hidden ones.
+@dataclass(slots=True)
+class _Scan:
+    """What :func:`_scan` found under ``Maildir/``.
+
+    Attributes:
+        files: Every file, in name order, hidden ones left out.
+        directories: Every folder directory: what its names, under the account's directory,
+            decode to, by account and those names.
+    """
+
+    files: list[_Found] = field(default_factory=list)
+    directories: dict[tuple[str, tuple[str, ...]], tuple[str, ...]] = field(default_factory=dict)
+
+
+def _scan(vault: Vault) -> _Scan:
+    """Walk ``Maildir/`` and classify everything in it, leaving out hidden files.
 
     Hidden files and directories, whose names start with ``.``, are not messages in Maildir,
-    and macOS makes some of its own, such as ``.DS_Store``.
+    and macOS makes some of its own, such as ``.DS_Store``, and ``._`` files on exFAT. A
+    symbolic link is never followed: it isn't the vault's, as the writer never writes through
+    one.
 
     Args:
         vault: The vault.
 
-    Yields:
-        Each file, in name order.
+    Returns:
+        What it found.
     """
+    scan = _Scan()
+    if vault.maildir.is_symlink():
+        scan.files.append(_Found("other", vault.maildir, MAILDIR))
+        return scan
     try:
         entries = sorted(os.scandir(vault.maildir), key=lambda entry: entry.name)
     except FileNotFoundError:
-        return
+        return scan
     for entry in entries:
         if entry.name.startswith("."):
             continue
         path = Path(entry.path)
         if entry.is_dir(follow_symlinks=False) and _ACCOUNT_ID.fullmatch(entry.name):
-            yield from _scan_folder(vault, entry.name, path, (), ())
+            _scan_folder(vault, scan, entry.name, path, (), ())
         else:
-            yield from _others(vault, path)
+            scan.files.extend(_others(vault, path))
+    return scan
 
 
 def _scan_folder(
     vault: Vault,
+    scan: _Scan,
     account: str,
     directory: Path,
     components: tuple[str, ...],
     segments: tuple[str, ...],
-) -> Iterator[_Found]:
+) -> None:
     """Walk an account's directory, or a folder's, and what is below it.
 
     Args:
         vault: The vault.
+        scan: Where to note what it finds.
         account: The account id.
         directory: The directory.
         components: Its folder's directory names, under the account's; none for the account's.
         segments: What they decode to.
-
-    Yields:
-        Each file below it.
     """
     for entry in sorted(os.scandir(directory), key=lambda entry: entry.name):
         if entry.name.startswith("."):
             continue
         path = Path(entry.path)
         if not entry.is_dir(follow_symlinks=False):
-            yield from _others(vault, path)
+            scan.files.extend(_others(vault, path))
         elif components and entry.name in _MAILDIR_SUBDIRECTORIES:
-            yield from _scan_maildir(vault, account, path, components, segments)
+            scan.files.extend(_scan_maildir(vault, account, path, components))
         else:
             try:
                 segment = decode_segment(entry.name)
             except ValueError:
-                yield from _others(vault, path)
+                scan.files.extend(_others(vault, path))
                 continue
-            yield from _scan_folder(
-                vault, account, path, (*components, entry.name), (*segments, segment)
-            )
+            below = (*components, entry.name)
+            scan.directories[(account, below)] = (*segments, segment)
+            _scan_folder(vault, scan, account, path, below, (*segments, segment))
 
 
 def _scan_maildir(
@@ -1374,7 +1778,6 @@ def _scan_maildir(
     account: str,
     directory: Path,
     components: tuple[str, ...],
-    segments: tuple[str, ...],
 ) -> Iterator[_Found]:
     """Classify the files in a folder's ``cur/``, ``new/`` or ``tmp/``.
 
@@ -1383,7 +1786,6 @@ def _scan_maildir(
         account: The account id.
         directory: The ``cur/``, ``new/`` or ``tmp/``.
         components: The folder's directory names.
-        segments: What they decode to.
 
     Yields:
         Each file in it, and anything below it as ``"other"``.
@@ -1398,7 +1800,7 @@ def _scan_maildir(
         elif directory.name == "tmp":
             yield _Found("temporary", path, relative)
         elif directory.name == "cur" and (name := parse_file_name(entry.name)) is not None:
-            yield _Found("message", path, relative, account, components, segments, name)
+            yield _Found("message", path, relative, account, components, name)
         else:
             yield _Found("other", path, relative)
 
@@ -1424,36 +1826,158 @@ def _others(vault: Vault, path: Path) -> Iterator[_Found]:
                 yield _Found("other", file, file.relative_to(vault.root).as_posix())
 
 
-def _path_key(relative: str) -> str:
-    """Compare paths as a disk that ignores normalization does, as HFS+ rewrites names.
+def _nfd(text: str) -> str:
+    """Compare names as a disk that rewrites them decomposed does: HFS+, exFAT and FAT32.
 
     Args:
-        relative: A path under the vault.
+        text: A name or a path.
 
     Returns:
         Its NFD form.
     """
-    return unicodedata.normalize("NFD", relative)
+    return unicodedata.normalize("NFD", text)
 
 
-def _recorded_paths(connection: sqlite3.Connection) -> dict[str, tuple[int, str]]:
-    """List the files ``vault.db`` records.
+@dataclass(frozen=True, slots=True)
+class _FolderRow:
+    """A row of ``vault.db``'s folders.
+
+    Attributes:
+        id: Its id.
+        account: Its account.
+        parent_id: The level above's row, or None at the top.
+        segments: The folder name's levels.
+        path: Its directory under ``Maildir/<account>/``, as recorded.
+    """
+
+    id: int
+    account: str
+    parent_id: int | None
+    segments: tuple[str, ...]
+    path: str
+
+    @property
+    def component(self) -> str:
+        """The last level's directory name."""
+        return self.path.rpartition("/")[2]
+
+
+def _folder_rows(connection: sqlite3.Connection) -> list[_FolderRow]:
+    """Read every folder row.
 
     Args:
         connection: ``vault.db``.
 
     Returns:
-        Each file's path under the vault, as :func:`_path_key` keys it, mapped to its row id
-        and its sha256.
+        The rows, by id.
     """
-    rows = connection.execute(
-        "SELECT m.id, m.account, f.path, m.file_name, m.sha256 "
-        "FROM messages m JOIN folders f ON f.id = m.folder_id"
-    )
-    return {
-        _path_key(f"{MAILDIR}/{account}/{path}/cur/{file_name}"): (row_id, sha256)
-        for row_id, account, path, file_name, sha256 in rows
-    }
+    return [
+        _FolderRow(row_id, account, parent_id, tuple(json.loads(segments)), path)
+        for row_id, account, parent_id, segments, path in connection.execute(
+            "SELECT id, account, parent_id, segments, path FROM folders ORDER BY id"
+        )
+    ]
+
+
+@dataclass(slots=True)
+class _Matching:
+    """Which folder row each folder directory on disk stands for.
+
+    Attributes:
+        rows: Each matched directory's row, by account and its names under the account's.
+        renamed: The directory name the disk gives a matched row's last level, where it
+            differs from the recorded one beyond Unicode normalization, by row id.
+    """
+
+    rows: dict[tuple[str, tuple[str, ...]], _FolderRow] = field(default_factory=dict)
+    renamed: dict[int, str] = field(default_factory=dict)
+
+
+#: Makes a folder row for a directory that none stands for, for rebuild-index: given the
+#: account, the parent row, the directory's names and what they decode to.
+_AddFolder = Callable[[str, _FolderRow | None, tuple[str, ...], tuple[str, ...]], _FolderRow | None]
+
+
+def _match_folders(
+    rows: list[_FolderRow], scan: _Scan, *, add: _AddFolder | None = None
+) -> _Matching:
+    """Match the folder directories on disk to ``vault.db``'s folders, level by level.
+
+    A directory stands for its parent's child row with:
+
+    1. the same directory name, exactly;
+    2. failing that, the same name once both are decomposed, as HFS+, exFAT and FAT32 list a
+       composed name decomposed;
+    3. failing that, a name a case- and normalization-insensitive disk takes for this one, if
+       the row's own spelling isn't on disk beside it: a directory renamed only in case, or by
+       a format character HFS+ ignores.
+
+    A row stands for one directory at most, so of two directories that a case-sensitive disk
+    keeps apart, the one spelled as recorded is the folder's. With ``add``, a directory no row
+    stands for gets one, names that no disk can have rewritten (ASCII) first.
+
+    Args:
+        rows: The folder rows; rows that ``add`` makes join it.
+        scan: What is on disk.
+        add: Makes a row for a directory that none stands for, or returns None.
+
+    Returns:
+        The matching.
+    """
+    children: dict[tuple[str, int | None], list[_FolderRow]] = defaultdict(list)
+    for row in rows:
+        children[(row.account, row.parent_id)].append(row)
+    on_disk: dict[tuple[str, tuple[str, ...]], list[tuple[str, ...]]] = defaultdict(list)
+    for account, components in scan.directories:
+        on_disk[(account, components[:-1])].append(components)
+    matching = _Matching()
+    taken: set[int] = set()
+
+    def walk(account: str, parent: _FolderRow | None, components: tuple[str, ...]) -> None:
+        here = sorted(
+            on_disk.get((account, components), []),
+            key=lambda entry: (not entry[-1].isascii(), entry[-1]),
+        )
+        kids = children[(account, None if parent is None else parent.id)]
+        names = {entry[-1] for entry in here}
+        decomposed = {_nfd(entry[-1]) for entry in here}
+        chosen: dict[tuple[str, ...], _FolderRow] = {}
+
+        def claim(entry: tuple[str, ...], row: _FolderRow | None) -> None:
+            if row is not None and entry not in chosen and row.id not in taken:
+                taken.add(row.id)
+                chosen[entry] = row
+
+        exact = {row.component: row for row in kids}
+        for entry in here:
+            claim(entry, exact.get(entry[-1]))
+        by_nfd = {_nfd(row.component): row for row in kids if row.component not in names}
+        for entry in here:
+            claim(entry, by_nfd.get(_nfd(entry[-1])))
+        folded = {
+            fold_key(row.component): row for row in kids if _nfd(row.component) not in decomposed
+        }
+        for entry in here:
+            claim(entry, folded.get(fold_key(entry[-1])))
+        if add is not None:
+            for entry in here:
+                if entry not in chosen:
+                    row = add(account, parent, entry, scan.directories[(account, entry)])
+                    if row is not None:
+                        kids.append(row)
+                        claim(entry, row)
+        for entry in here:
+            row = chosen.get(entry)
+            if row is None:
+                continue  # Not the vault's, nor anything below it.
+            matching.rows[(account, entry)] = row
+            if _nfd(row.component) != _nfd(entry[-1]):
+                matching.renamed[row.id] = entry[-1]
+            walk(account, row, entry)
+
+    for account in sorted({account for account, _ in scan.directories}):
+        walk(account, None, ())
+    return matching
 
 
 @dataclass(frozen=True, slots=True)
@@ -1482,8 +2006,12 @@ class DoctorReport:
         missing: Files ``vault.db`` records that aren't on disk.
         changed: Files whose bytes no longer match the sha256 ``vault.db`` records.
         orphans: Files under ``Maildir/`` that ``vault.db`` doesn't record.
+        renamed: Folder directories renamed on disk, in letter case or by a character a disk
+            ignores, from what ``vault.db`` records: each as recorded, then as on disk.
+            ``rebuild-index`` records the new name.
         temporary: Files that interrupted writes left in a folder's ``tmp/``. They are harmless,
-            and the next archive of that folder removes them.
+            and the next archive of that folder removes them, unless ``cur/`` holds a file of
+            the same name.
     """
 
     files: int = 0
@@ -1491,12 +2019,13 @@ class DoctorReport:
     missing: list[str] = field(default_factory=list)
     changed: list[str] = field(default_factory=list)
     orphans: list[str] = field(default_factory=list)
+    renamed: list[tuple[str, str]] = field(default_factory=list)
     temporary: list[str] = field(default_factory=list)
 
     @property
     def problems(self) -> int:
-        """How many missing, changed and orphan files there are."""
-        return len(self.missing) + len(self.changed) + len(self.orphans)
+        """How many missing, changed and orphan files, and renamed directories, there are."""
+        return len(self.missing) + len(self.changed) + len(self.orphans) + len(self.renamed)
 
 
 def doctor(
@@ -1507,8 +2036,10 @@ def doctor(
 ) -> DoctorReport:
     """Re-hash every vault file against ``vault.db``, and find what's missing, changed or stray.
 
-    It only reads: nothing in the vault changes. The caller holds :func:`vault_lock`, so that an
-    archive under way can't make a file look stray before its row is written.
+    Each folder directory on disk is matched to its row as :func:`rebuild_index` matches it,
+    so a disk that lists names decomposed, as HFS+, exFAT and FAT32 do, finds nothing wrong.
+    It only reads: nothing in the vault changes. The caller holds :func:`vault_lock`, so that
+    an archive under way can't make a file look stray before its row is written.
 
     Args:
         vault: The vault.
@@ -1521,36 +2052,66 @@ def doctor(
     Raises:
         OSError: If a directory can't be read.
     """
-    recorded = _recorded_paths(connection)
+    scan = _scan(vault)
+    rows = _folder_rows(connection)
+    matching = _match_folders(rows, scan)
+    by_id = {row.id: row for row in rows}
     report = DoctorReport()
-    found = list(_scan(vault))
-    seen: set[str] = set()
-    hashable = [entry for entry in found if _path_key(entry.relative) in recorded]
-    done = 0
-    for entry in found:
-        key = _path_key(entry.relative)
+    for row_id, name in sorted(matching.renamed.items()):
+        row = by_id[row_id]
+        parent = row.path.rpartition("/")[0]
+        on_disk = f"{parent}/{name}" if parent else name
+        report.renamed.append(
+            (f"{MAILDIR}/{row.account}/{row.path}", f"{MAILDIR}/{row.account}/{on_disk}")
+        )
+    recorded = {
+        (folder_id, file_name): sha256
+        for folder_id, file_name, sha256 in connection.execute(
+            "SELECT folder_id, file_name, sha256 FROM messages"
+        )
+    }
+    keyed = [(entry, _file_key(matching, entry)) for entry in scan.files]
+    hashable = sum(1 for _, key in keyed if key in recorded)
+    seen: set[tuple[int, str]] = set()
+    for entry, key in keyed:
         if entry.kind == "temporary":
             report.temporary.append(entry.relative)
-        elif key not in recorded:
+        elif key is None or key not in recorded:
             report.orphans.append(entry.relative)
         else:
             seen.add(key)
             report.files += 1
             report.bytes += entry.path.stat().st_size
-            if sha256_file(entry.path) != recorded[key][1]:
+            if sha256_file(entry.path) != recorded[key]:
                 report.changed.append(entry.relative)
-            done += 1
             if progress is not None:
-                progress(Checked(done, len(hashable)))
+                progress(Checked(report.files, hashable))
     report.missing = sorted(
         f"{MAILDIR}/{account}/{path}/cur/{file_name}"
-        for account, path, file_name in connection.execute(
-            "SELECT m.account, f.path, m.file_name FROM messages m "
+        for folder_id, account, path, file_name in connection.execute(
+            "SELECT m.folder_id, m.account, f.path, m.file_name FROM messages m "
             "JOIN folders f ON f.id = m.folder_id"
         )
-        if _path_key(f"{MAILDIR}/{account}/{path}/cur/{file_name}") not in seen
+        if (folder_id, file_name) not in seen
     )
     return report
+
+
+def _file_key(matching: _Matching, entry: _Found) -> tuple[int, str] | None:
+    """Key a message file as ``vault.db`` records it: its folder's row, and its name.
+
+    Args:
+        matching: Which row each folder directory stands for.
+        entry: The file.
+
+    Returns:
+        The row's id and the file's name, or None if it isn't a message in a folder the
+        vault knows.
+    """
+    if entry.kind != "message" or entry.account is None:
+        return None
+    row = matching.rows.get((entry.account, entry.components))
+    return None if row is None else (row.id, entry.path.name)
 
 
 # --- rebuild-index ----------------------------------------------------------------------------
@@ -1563,9 +2124,16 @@ class RebuildReport:
     Attributes:
         files: Message files indexed.
         added: Rows added, for files ``vault.db`` didn't record.
-        updated: Rows whose values were re-derived differently from the file.
-        changed: Files whose sha256 differed from the one recorded; the row now has the new one.
-        removed: Rows removed, because their files are gone.
+        updated: Rows that now say something new about their file: its name or place, or
+            that it is back.
+        changed: Files whose bytes no longer match the sha256 recorded. Their rows keep it,
+            as the record of the bytes the server sent.
+        missing: Files recorded but not on disk. Their rows are kept, marked missing.
+        found: Files marked missing before, that are back.
+        moved: Files found in another folder from the one their rows record, with the same
+            bytes and name, whose rows follow them: each as recorded, then as found.
+        renamed: Folder directories renamed on disk in letter case or by a character a disk
+            ignores, whose rows follow them: each as recorded, then as on disk.
         skipped: Files left out: they aren't vault files, or their place is taken.
     """
 
@@ -1573,8 +2141,16 @@ class RebuildReport:
     added: int = 0
     updated: int = 0
     changed: list[str] = field(default_factory=list)
-    removed: list[str] = field(default_factory=list)
+    missing: list[str] = field(default_factory=list)
+    found: list[str] = field(default_factory=list)
+    moved: list[tuple[str, str]] = field(default_factory=list)
+    renamed: list[tuple[str, str]] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
+
+    @property
+    def problems(self) -> int:
+        """How many files it left out, found changed, or found missing."""
+        return len(self.skipped) + len(self.changed) + len(self.missing)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1598,28 +2174,63 @@ class _Derived:
     archived_at: int
 
 
+@dataclass(frozen=True, slots=True)
+class _MessageRow:
+    """A row of ``vault.db``'s messages, as rebuild-index weighs it."""
+
+    id: int
+    account: str
+    folder_id: int
+    file_name: str
+    sha256: str
+    message_id: str | None
+    identity: str | None
+    gm_msgid: int | None
+    rfc822_size: int | None
+    missing_since: int | None
+
+    @property
+    def base(self) -> str | None:
+        """What stays the same in its file's name when the flags change."""
+        parsed = parse_file_name(self.file_name)
+        return None if parsed is None else parsed.base
+
+
 def rebuild_index(
     vault: Vault,
     connection: sqlite3.Connection,
     *,
     progress: Callable[[Checked], object] | None = None,
+    clock: Callable[[], datetime] = _now,
 ) -> RebuildReport:
-    """Rebuild ``vault.db``'s folder and message rows from the files.
+    """Rebuild ``vault.db``'s folder and message rows from the files, losing no record.
 
-    From each file in a folder's ``cur/`` it re-derives the account, the folder, UIDVALIDITY,
-    UID, the sha256, the size and the Message-ID. What it can't re-derive, it keeps from the
-    file's row when there is one: when it was archived, when its server copy went, X-GM-MSGID,
-    RFC822.SIZE, INTERNALDATE and Gmail labels, and the folder's name as the server spells it.
-    A file without a row takes its modification time as when it was archived, and leaves the
-    rest unknown. Rows whose files are gone are removed, and the job journal is left alone.
+    Each folder directory is matched to its row as :func:`doctor` matches it; a directory
+    renamed in letter case, or by a character a disk ignores, keeps its row, which records the
+    new name. From each file in a folder's ``cur/`` it re-derives the account, the folder,
+    UIDVALIDITY, UID, the sha256, the size and the Message-ID. What it can't re-derive it
+    keeps from the file's row: when it was archived, when its server copy went, X-GM-MSGID,
+    RFC822.SIZE, INTERNALDATE and Gmail labels, and the folder's name as the server spells
+    it. A file without a row gets one, which takes its modification time as when it was
+    archived and leaves the rest unknown; an archive later fills that in from the header
+    cache.
 
-    Files are never touched, and a file whose bytes changed gets its new sha256 in its row: run
-    :func:`doctor` first to see which those are. The caller holds :func:`vault_lock`.
+    No row is ever deleted, and no record of what the server sent is replaced:
+
+    - a file whose bytes changed keeps the sha256 of the bytes the server sent, so
+      :func:`doctor` still reports it;
+    - a row whose file isn't there is kept, marked missing, until the file is back;
+    - a file found in another folder, with the same bytes and name as one missing, takes that
+      row along, with all it records.
+
+    The files themselves are never touched, and the job journal is left alone. The caller
+    holds :func:`vault_lock`.
 
     Args:
         vault: The vault, opened with ``rebuilding=True`` if ``vault.db`` was lost.
         connection: ``vault.db``.
         progress: Called after each file is hashed.
+        clock: Tells the time, for when a row was found missing.
 
     Returns:
         What it did.
@@ -1628,114 +2239,174 @@ def rebuild_index(
         OSError: If a directory or file can't be read.
     """
     report = RebuildReport()
-    found = list(_scan(vault))
-    messages = [entry for entry in found if entry.kind == "message"]
-    report.skipped = [entry.relative for entry in found if entry.kind == "other"]
+    scan = _scan(vault)
+    messages = [entry for entry in scan.files if entry.kind == "message"]
+    report.skipped = [entry.relative for entry in scan.files if entry.kind == "other"]
     hashed: list[tuple[_Found, str, int, str | None, int]] = []
     for done, entry in enumerate(messages, start=1):
-        data = entry.path.read_bytes()
-        stat = entry.path.stat()
+        data = read_file(entry.path)
+        modified = int(entry.path.stat(follow_symlinks=False).st_mtime)
         digest = hashlib.sha256(data).hexdigest()
-        hashed.append((entry, digest, len(data), message_id_of(data), int(stat.st_mtime)))
+        hashed.append((entry, digest, len(data), message_id_of(data), modified))
         if progress is not None:
             progress(Checked(done, len(messages)))
+    now = int(clock().timestamp())
     with transaction(connection):
-        folders = _rebuild_folders(connection, [entry for entry, *_ in hashed], report)
-        derived = [
-            _Derived(entry, folders[(entry.account, entry.segments)], *rest)
-            for entry, *rest in hashed
-            if (entry.account, entry.segments) in folders
-        ]
+        rows = _folder_rows(connection)
+        matching = _match_folders(rows, scan, add=_folder_adder(connection, rows))
+        _follow_renames(connection, rows, matching, report)
+        derived = []
+        for entry, *rest in hashed:
+            row = (
+                None
+                if entry.account is None
+                else matching.rows.get((entry.account, entry.components))
+            )
+            if row is None:
+                report.skipped.append(entry.relative)  # Another directory stands for its folder.
+            else:
+                derived.append(_Derived(entry, row.id, *rest))
         kept = _rebuild_messages(connection, derived, report)
-        for row_id, account, path, file_name in connection.execute(
-            "SELECT m.id, m.account, f.path, m.file_name FROM messages m "
+        for row_id, account, path, file_name, missing_since in connection.execute(
+            "SELECT m.id, m.account, f.path, m.file_name, m.missing_since FROM messages m "
             "JOIN folders f ON f.id = m.folder_id"
         ).fetchall():
-            if row_id not in kept:
-                connection.execute("DELETE FROM messages WHERE id = ?", (row_id,))
-                report.removed.append(f"{MAILDIR}/{account}/{path}/cur/{file_name}")
+            if row_id in kept:
+                continue
+            if missing_since is None:
+                connection.execute(
+                    "UPDATE messages SET missing_since = ? WHERE id = ?", (now, row_id)
+                )
+            report.missing.append(f"{MAILDIR}/{account}/{path}/cur/{file_name}")
     report.files = len(kept)
-    report.removed.sort()
+    for paths in (report.changed, report.missing, report.found, report.skipped):
+        paths.sort()
+    report.moved.sort()
+    report.renamed.sort()
     return report
 
 
-def _rebuild_folders(
-    connection: sqlite3.Connection,
-    entries: list[_Found],
-    report: RebuildReport,
-) -> dict[tuple[str | None, tuple[str, ...]], int]:
-    """Make sure each folder the files are in has its row, and every level above it.
-
-    A folder keeps its row, and its name as the server spells it, when its directory is the
-    one recorded. A new one's name stays unknown until it is archived again, since the
-    directories don't say what the server's hierarchy delimiter is.
+def _folder_adder(connection: sqlite3.Connection, rows: list[_FolderRow]) -> _AddFolder:
+    """Make the callback with which :func:`_match_folders` adds rows for rebuild-index.
 
     Args:
         connection: ``vault.db``, in a transaction.
-        entries: The message files.
-        report: Where to note files left out, when another directory already stands for
-            their folder.
+        rows: The folder rows, which each new row joins.
 
     Returns:
-        Each folder's row id, by account and levels.
+        The callback.
     """
-    known = {
-        (account, tuple(json.loads(segments))): (row_id, path)
-        for row_id, account, segments, path in connection.execute(
-            "SELECT id, account, segments, path FROM folders"
-        )
-    }
-    result: dict[tuple[str | None, tuple[str, ...]], int] = {}
-    refused: set[tuple[str | None, tuple[str, ...]]] = set()
-    for entry in entries:
-        key = (entry.account, entry.segments)
-        if key not in result and key not in refused:
-            folder_id = _rebuild_folder(connection, known, entry)
-            if folder_id is None:
-                refused.add(key)
-            else:
-                result[key] = folder_id
-        if key in refused:
-            report.skipped.append(entry.relative)
-    return result
+
+    def add(
+        account: str,
+        parent: _FolderRow | None,
+        components: tuple[str, ...],
+        segments: tuple[str, ...],
+    ) -> _FolderRow | None:
+        row = _add_folder(connection, account, parent, components, segments)
+        if row is not None:
+            rows.append(row)
+        return row
+
+    return add
 
 
-def _rebuild_folder(
+def _add_folder(
     connection: sqlite3.Connection,
-    known: dict[tuple[str | None, tuple[str, ...]], tuple[int, str]],
-    entry: _Found,
-) -> int | None:
-    """Find or add the rows of a message file's folder, and every level above it.
+    account: str,
+    parent: _FolderRow | None,
+    components: tuple[str, ...],
+    segments: tuple[str, ...],
+) -> _FolderRow | None:
+    """Record a folder directory that no row stands for.
+
+    Its levels are what its name decodes to. A disk that lists names decomposed may have
+    rewritten a composed one, so if another directory's levels already have that spelling, the
+    composed and then the decomposed spelling are tried. The name as the server spells it stays
+    unknown until the folder is archived again, since the directories don't say what the
+    server's hierarchy delimiter is; :func:`vault_folder` then adopts the row.
 
     Args:
         connection: ``vault.db``, in a transaction.
-        known: Each folder row's id and path, by account and levels; new rows join it.
-        entry: The message file.
+        account: The account id.
+        parent: The level above's row, or None at the top.
+        components: The directory's names, under the account's.
+        segments: What they decode to.
 
     Returns:
-        The folder's row id, or None if another directory already stands for a level of it.
+        The new row, or None if another row has its levels, or a directory a
+        case-insensitive disk takes for its own.
     """
-    parent_id: int | None = None
-    for depth in range(1, len(entry.segments) + 1):
-        level = (entry.account, entry.segments[:depth])
-        path = "/".join(entry.components[:depth])
-        row = known.get(level)
-        if row is None:
-            try:
-                row_id = _inserted(
-                    connection.execute(
-                        "INSERT INTO folders (account, parent_id, segments, path, path_key) "
-                        "VALUES (?, ?, ?, ?, ?)",
-                        (entry.account, parent_id, _json(level[1]), path, fold_key(path)),
-                    )
+    component = components[-1]
+    path = component if parent is None else f"{parent.path}/{component}"
+    above = () if parent is None else parent.segments
+    spellings = [segments[-1]]
+    if not component.isascii():
+        for form in ("NFC", "NFD"):
+            spelling = unicodedata.normalize(form, segments[-1])
+            if spelling not in spellings:
+                spellings.append(spelling)
+    for spelling in spellings:
+        levels = (*above, spelling)
+        try:
+            row_id = _inserted(
+                connection.execute(
+                    "INSERT INTO folders (account, parent_id, segments, path, path_key) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (
+                        account,
+                        None if parent is None else parent.id,
+                        _json(levels),
+                        path,
+                        fold_key(path),
+                    ),
                 )
-            except sqlite3.IntegrityError:
-                return None  # Another directory folds to the same name.
-            row = known[level] = (row_id, path)
-        if _path_key(row[1]) != _path_key(path):
-            return None  # Another directory stands for this folder.
-        parent_id = row[0]
-    return parent_id
+            )
+        except sqlite3.IntegrityError:
+            continue
+        return _FolderRow(row_id, account, None if parent is None else parent.id, levels, path)
+    return None
+
+
+def _follow_renames(
+    connection: sqlite3.Connection,
+    rows: list[_FolderRow],
+    matching: _Matching,
+    report: RebuildReport,
+) -> None:
+    """Record the names that renamed folder directories have now, and their subfolders' paths.
+
+    A name that differs from the recorded one only in Unicode normalization is left as
+    recorded: the disk that lists it decomposed takes either for the same.
+
+    Args:
+        connection: ``vault.db``, in a transaction.
+        rows: Every folder row.
+        matching: Which directory each row was matched to.
+        report: Where to list the renamed directories.
+    """
+    by_id = {row.id: row for row in rows}
+    paths: dict[int, str] = {}
+
+    def new_path(row: _FolderRow) -> str:
+        if row.id not in paths:
+            name = matching.renamed.get(row.id, row.component)
+            parent = None if row.parent_id is None else by_id.get(row.parent_id)
+            paths[row.id] = name if parent is None else f"{new_path(parent)}/{name}"
+        return paths[row.id]
+
+    for row in rows:
+        path = new_path(row)
+        if path == row.path:
+            continue
+        connection.execute(
+            "UPDATE folders SET path = ?, path_key = ? WHERE id = ?",
+            (path, fold_key(path), row.id),
+        )
+        if row.id in matching.renamed:
+            report.renamed.append(
+                (f"{MAILDIR}/{row.account}/{row.path}", f"{MAILDIR}/{row.account}/{path}")
+            )
 
 
 def _rebuild_messages(
@@ -1751,71 +2422,139 @@ def _rebuild_messages(
     Returns:
         The ids of the rows that now stand for a file.
     """
-    by_name: dict[tuple[int, str], tuple] = {}
-    by_uid: dict[tuple[int, int | None, int | None], tuple] = {}
-    for row in connection.execute(
-        "SELECT id, folder_id, uidvalidity, uid, file_name, sha256, size, message_id, identity, "
-        "gm_msgid, rfc822_size FROM messages"
+    rows: dict[int, _MessageRow] = {}
+    by_name: dict[tuple[int, str], _MessageRow] = {}
+    by_base: dict[tuple[int, str], _MessageRow] = {}
+    for values in connection.execute(
+        "SELECT id, account, folder_id, file_name, sha256, message_id, identity, gm_msgid, "
+        "rfc822_size, missing_since FROM messages ORDER BY id"
     ):
-        by_name[(row[1], row[4])] = row
-        if row[2] is not None:
-            by_uid[(row[1], row[2], row[3])] = row
+        row = _MessageRow(*values)
+        rows[row.id] = row
+        by_name[(row.folder_id, row.file_name)] = row
+        if row.base is not None:
+            by_base.setdefault((row.folder_id, row.base), row)
+    places = {
+        folder_id: f"{MAILDIR}/{account}/{path}/cur"
+        for folder_id, account, path in connection.execute("SELECT id, account, path FROM folders")
+    }
     kept: set[int] = set()
+    unrecorded: list[_Derived] = []
     for item in derived:
         name = item.found.name
         if name is None:  # _scan() reads every message's name.
             continue
         file_name = item.found.path.name
-        row = by_name.get((item.folder_id, file_name))
-        if row is None and name.uidvalidity is not None:
-            row = by_uid.get((item.folder_id, name.uidvalidity, name.uid))
-        if row is not None and row[0] in kept:
+        row = by_name.get((item.folder_id, file_name)) or by_base.get((item.folder_id, name.base))
+        if row is None:
+            unrecorded.append(item)
+            continue
+        if row.id in kept:
             report.skipped.append(item.found.relative)  # Two files for one message.
             continue
-        if row is None:
-            try:
-                row_id = _inserted(
-                    connection.execute(
-                        "INSERT INTO messages (account, folder_id, uidvalidity, uid, message_id, "
-                        "size, sha256, file_name, archived_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (
-                            item.found.account,
-                            item.folder_id,
-                            name.uidvalidity,
-                            name.uid,
-                            item.message_id,
-                            item.size,
-                            item.sha256,
-                            file_name,
-                            item.archived_at,
-                        ),
-                    )
-                )
-            except sqlite3.IntegrityError:
-                report.skipped.append(item.found.relative)
-                continue
-            kept.add(row_id)
-            report.added += 1
-            continue
-        row_id, _, _, _, old_name, old_sha256, old_size, old_message_id, old_identity = row[:9]
-        identity = vault_identity(row[9], item.message_id, row[10])
-        values = (
-            name.uidvalidity,
-            name.uid,
-            file_name,
-            item.sha256,
-            item.size,
-            item.message_id,
-            identity,
-        )
-        if values != (row[2], row[3], old_name, old_sha256, old_size, old_message_id, old_identity):
+        kept.add(row.id)
+        changes: dict[str, object] = {}
+        if file_name != row.file_name:
+            changes["file_name"] = file_name
+        if row.missing_since is not None:
+            changes["missing_since"] = None
+            report.found.append(item.found.relative)
+        if item.sha256 != row.sha256:
+            report.changed.append(item.found.relative)  # The row keeps what the server sent.
+        else:
+            identity = vault_identity(row.gm_msgid, item.message_id, row.rfc822_size)
+            if item.message_id != row.message_id:
+                changes["message_id"] = item.message_id
+            if identity != row.identity:
+                changes["identity"] = identity
+        if changes:
+            assignments = ", ".join(f"{column} = ?" for column in changes)
             connection.execute(
-                "UPDATE messages SET uidvalidity = ?, uid = ?, file_name = ?, sha256 = ?, "
-                "size = ?, message_id = ?, identity = ? WHERE id = ?",
-                (*values, row_id),
+                f"UPDATE messages SET {assignments} WHERE id = ?",  # noqa: S608 - fixed names
+                (*changes.values(), row.id),
             )
             report.updated += 1
-            if item.sha256 != old_sha256:
-                report.changed.append(item.found.relative)
-        kept.add(row_id)
+    _attach(connection, rows, kept, unrecorded, places, report)
     return kept
+
+
+def _attach(
+    connection: sqlite3.Connection,
+    rows: dict[int, _MessageRow],
+    kept: set[int],
+    unrecorded: list[_Derived],
+    places: dict[int, str],
+    report: RebuildReport,
+) -> None:
+    """Give each file without a row the row of the same file moved, or a new one.
+
+    A file is the one a row records, moved, when the row's file is missing and the two have
+    the same account, bytes and name but for its flags, and no other missing row or new file
+    has those too. The row then follows it, with all it records.
+
+    Args:
+        connection: ``vault.db``, in a transaction.
+        rows: Every message row, by id.
+        kept: The rows that stand for a file so far; rows given to a file join it.
+        unrecorded: The files without a row.
+        places: Each folder's ``cur/``, under the vault's directory, by row id.
+        report: Where to count and list what changed.
+    """
+
+    def key(account: str | None, sha256: str, base: str | None) -> tuple[object, ...]:
+        return (account, sha256, base)
+
+    lost: dict[tuple[object, ...], list[_MessageRow]] = defaultdict(list)
+    for row in rows.values():
+        if row.id not in kept:
+            lost[key(row.account, row.sha256, row.base)].append(row)
+    arrivals: dict[tuple[object, ...], int] = defaultdict(int)
+    for item in unrecorded:
+        if item.found.name is not None:
+            arrivals[key(item.found.account, item.sha256, item.found.name.base)] += 1
+    for item in unrecorded:
+        name = item.found.name
+        if name is None:
+            continue
+        file_name = item.found.path.name
+        same = lost.get(key(item.found.account, item.sha256, name.base), [])
+        if len(same) == 1 and arrivals[key(item.found.account, item.sha256, name.base)] == 1:
+            row = same[0]
+            try:
+                connection.execute(
+                    "UPDATE messages SET folder_id = ?, file_name = ?, missing_since = NULL "
+                    "WHERE id = ?",
+                    (item.folder_id, file_name, row.id),
+                )
+            except sqlite3.IntegrityError:
+                pass  # Recorded as a new row below, if it can be.
+            else:
+                kept.add(row.id)
+                report.updated += 1
+                report.moved.append(
+                    (f"{places[row.folder_id]}/{row.file_name}", item.found.relative)
+                )
+                continue
+        try:
+            row_id = _inserted(
+                connection.execute(
+                    "INSERT INTO messages (account, folder_id, uidvalidity, uid, message_id, "
+                    "size, sha256, file_name, archived_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        item.found.account,
+                        item.folder_id,
+                        name.uidvalidity,
+                        name.uid,
+                        item.message_id,
+                        item.size,
+                        item.sha256,
+                        file_name,
+                        item.archived_at,
+                    ),
+                )
+            )
+        except sqlite3.IntegrityError:
+            report.skipped.append(item.found.relative)
+            continue
+        kept.add(row_id)
+        report.added += 1

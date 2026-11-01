@@ -52,9 +52,11 @@ from tomlkit.container import Container
 from tomlkit.items import AoT, Comment, Item, Null, Table, Whitespace
 from tomlkit.toml_document import TOMLDocument
 
+from mail_archive.core.db import is_corrupt
 from mail_archive.core.files import write_atomically
 from mail_archive.core.vault import (
     DB_FILE,
+    MOVE_ASIDE,
     RetiredAccount,
     VaultError,
     archived_accounts,
@@ -500,8 +502,9 @@ def check_vault_accounts(config: Config) -> None:
         held = archived_accounts(config.vault)
         retired = retired_accounts(config.vault)
     except sqlite3.Error as error:
+        advice = f"; {MOVE_ASIDE}" if is_corrupt(error) else ""
         raise ConfigError(
-            config.path, "vault", f"{config.vault / DB_FILE} can't be read: {error}"
+            config.path, "vault", f"{config.vault / DB_FILE} can't be read: {error}{advice}"
         ) from None
     missing = sorted(held - retired.keys() - {account.id for account in config.accounts})
     if not missing:

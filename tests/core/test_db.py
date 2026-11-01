@@ -401,6 +401,7 @@ def test_the_first_vault_migration_creates_the_custody_tables(blank: sqlite3.Con
         "labels",
         "archived_at",
         "server_gone_at",
+        "missing_since",
     } <= columns
     with pytest.raises(sqlite3.IntegrityError):  # STRICT: types are checked.
         blank.execute(

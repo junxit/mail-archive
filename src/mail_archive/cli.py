@@ -55,7 +55,7 @@ from mail_archive.config import (
     remove_account,
     unused_color,
 )
-from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError
+from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError, is_corrupt
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.imap import ImapError, ImapSession
 from mail_archive.core.jobs import ArchiveProgress, ArchiveResult, run_archive, start_archive
@@ -73,6 +73,7 @@ from mail_archive.core.sync import (
 )
 from mail_archive.core.text import safe_line
 from mail_archive.core.vault import (
+    MOVE_ASIDE,
     Checked,
     Vault,
     VaultBusy,
@@ -245,8 +246,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="check every vault file against the vault's records",
         description=(
             "Re-read every file in the vault, and check it against vault.db: report files that "
-            "are missing, whose bytes have changed, or that vault.db doesn't know. Nothing "
-            "changes. Exits 0 when it finds no problem, and 2 when it finds one."
+            "are missing, whose bytes have changed, or that vault.db doesn't know, and folder "
+            "directories renamed since. Nothing changes. Exits 0 when it finds no problem, and "
+            "2 when it finds one."
         ),
     )
     check.set_defaults(handler=_doctor)
@@ -257,9 +259,10 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Rebuild vault.db's records from the vault's files, such as after vault.db was "
             "lost. It keeps what the files can't tell, such as when each was archived, from "
-            "the records it has, and removes the records of files that are gone. The files "
-            "themselves never change; run mail-archive doctor first to see what will. Exits 0 "
-            "when every file was indexed, and 2 when some were left out."
+            "the records it has, and never deletes one: a file that is gone keeps its record, "
+            "marked missing, and a file whose bytes changed keeps the checksum of the bytes "
+            "the server sent. The files themselves never change. Exits 0 when every file was "
+            "indexed and every record's file is there, unchanged, and 2 otherwise."
         ),
     )
     rebuild.set_defaults(handler=_rebuild_index)
@@ -590,17 +593,17 @@ def _archive(args: argparse.Namespace, path: Path) -> int:
                 after=args.after,
                 before=args.before,
             )
+            selected = args.folder is not None or args.after is not None or args.before is not None
             if plan.job is None:
-                print(
-                    f"Nothing to archive from {account.id}: the vault already holds all the "
-                    "mail that the last sync found there."
-                )
+                print(_nothing_to_archive(account.id, plan.matched, selected=selected))
+                _report_filled(plan.filled)
                 return 0
             noun = "message" if plan.pending == 1 else "messages"
             print(
                 f"Archiving {account.id} ({account.host}) into {vault.root}: "
                 f"{plan.pending:,} {noun}, {_size(plan.pending_bytes)}"
             )
+            _report_filled(plan.filled)
             if plan.resumed:
                 print(f"  Carrying on with archive job {plan.job.id}, which a run didn't finish.")
             progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
@@ -618,16 +621,44 @@ def _archive(args: argparse.Namespace, path: Path) -> int:
     return _report_archive(account.id, result)
 
 
+def _nothing_to_archive(account: str, matched: int, *, selected: bool) -> str:
+    """Say why an archive found nothing to do: no mail matched, or the vault holds it all."""
+    if not matched:
+        what = "no mail that matches" if selected else "no mail there"
+        return f"Nothing to archive from {account}: the last sync found {what}."
+    if not selected:
+        return (
+            f"Nothing to archive from {account}: the vault already holds all the mail that the "
+            "last sync found there."
+        )
+    noun = "message that matches" if matched == 1 else "messages that match"
+    return f"Nothing to archive from {account}: the vault already holds the {matched:,} {noun}."
+
+
+def _report_filled(filled: int) -> None:
+    """Say how many vault records an archive filled in from the header cache, if any."""
+    if filled:
+        noun = "record" if filled == 1 else "records"
+        print(
+            f"  Filled in {filled:,} vault {noun} from the header cache, with what rebuild-index "
+            "couldn't restore from the files, such as each message's size and date on the "
+            "server."
+        )
+
+
 @contextlib.contextmanager
 def _vault_db(vault: Vault) -> Iterator[sqlite3.Connection]:
     """Open ``vault.db`` for a command, and close it at the end.
 
     Raises:
-        VaultError: If it can't be opened or migrated, naming it.
+        VaultError: If it can't be opened or migrated, naming it, and saying what to do if
+            it isn't a database SQLite can read.
     """
     try:
         connection = vault.open_db()
     except (DatabaseError, sqlite3.Error) as error:
+        if isinstance(error, sqlite3.Error) and is_corrupt(error):
+            raise VaultError(f"{vault.db_path} can't be read ({error}): {MOVE_ASIDE}") from None
         raise VaultError(f"{vault.db_path}: {error}") from None
     with contextlib.closing(connection):
         yield connection
@@ -711,6 +742,13 @@ def _report_archive(account: str, result: ArchiveResult) -> int:
             f"  Removed {result.temporary_removed:,} temporary files that an interrupted "
             "archive had left."
         )
+    for kept in result.temporary_kept:
+        print(
+            f"mail-archive: warning: {account}: left {safe_line(kept)} as it is, since its "
+            "folder's cur/ holds a file of the same name, whose data it may share; check the "
+            "drive, such as with Disk Utility's First Aid, before removing it",
+            file=sys.stderr,
+        )
     for folder, uid, reason in result.problems[:_MAX_PROBLEMS]:
         print(
             f"mail-archive: warning: {account}: {safe_line(folder)}, UID {uid}: "
@@ -750,24 +788,32 @@ def _doctor(args: argparse.Namespace, path: Path) -> int:
     ):
         for found in paths:
             print(f"  {what}: {safe_line(found)}")
+    for recorded, on_disk in report.renamed:
+        print(
+            f"  renamed: {safe_line(recorded)} is {safe_line(on_disk)} on disk; rebuild-index "
+            "records the new name"
+        )
     if report.temporary:
         print(
             f"  {len(report.temporary):,} temporary files that an interrupted archive left; the "
-            "next archive of their folders removes them"
+            "next archive of their folders removes them, unless cur/ holds a file of the same "
+            "name"
         )
     if not report.problems:
         print("No problems found.")
         return 0
     noun = "problem" if report.problems == 1 else "problems"
+    renamed = f", {len(report.renamed):,} renamed" if report.renamed else ""
     print(
         f"Found {report.problems:,} {noun}: {len(report.missing):,} missing, "
-        f"{len(report.changed):,} changed, {len(report.orphans):,} not in vault.db."
+        f"{len(report.changed):,} changed, {len(report.orphans):,} not in vault.db{renamed}."
     )
     return 2
 
 
 def _rebuild_index(args: argparse.Namespace, path: Path) -> int:
-    vault = open_vault(_load(path).vault, rebuilding=True)
+    # Not checked against the vault: a vault.db that can't be read is what rebuild-index is for.
+    vault = open_vault(_load(path, check_vault=False).vault, rebuilding=True)
     progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
     with vault_lock(data_dir() / LOCK_DIR, vault), _vault_db(vault) as vault_db:
         try:
@@ -777,18 +823,27 @@ def _rebuild_index(args: argparse.Namespace, path: Path) -> int:
                 progress.clear()
     for found in report.changed:
         print(
-            f"  changed since it was archived; its record has its new checksum: {safe_line(found)}"
+            "  changed since it was archived; its record keeps the checksum of the bytes the "
+            f"server sent: {safe_line(found)}"
         )
-    for found in report.removed:
-        print(f"  gone, so its record was removed: {safe_line(found)}")
+    for found in report.missing:
+        print(f"  missing; its record is kept, marked missing: {safe_line(found)}")
+    for found in report.found:
+        print(f"  back, after it was missing: {safe_line(found)}")
+    for recorded, now in report.moved:
+        print(f"  moved, with its record, from {safe_line(recorded)} to: {safe_line(now)}")
+    for recorded, now in report.renamed:
+        print(
+            f"  renamed, with its folder's record, from {safe_line(recorded)} to: {safe_line(now)}"
+        )
     for found in report.skipped:
         print(f"  left out, as not a vault file or a second file for one: {safe_line(found)}")
     print(
         f"Rebuilt vault.db from {_count(report.files, 'file')} in {vault.root}: "
         f"{report.added:,} records added, {report.updated:,} updated, "
-        f"{len(report.removed):,} removed."
+        f"{len(report.missing):,} missing."
     )
-    return 2 if report.skipped else 0
+    return 2 if report.problems else 0
 
 
 def _count(count: int, noun: str) -> str:

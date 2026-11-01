@@ -1,7 +1,8 @@
 -- The vault's custody records (docs/PLAN.md §5.3): which directory each server folder maps to,
 -- where each vault file came from, the accounts retired with mail in the vault, and the journal
--- of the jobs that wrote them (decisions D9, invariant 6). Unlike the header cache this file isn't disposable; rebuild-index restores
--- what it can from the files. Times are Unix seconds, UTC; lists are JSON arrays.
+-- of the jobs that wrote them (decisions D9, invariant 6). Unlike the header cache this file
+-- isn't disposable; rebuild-index restores what it can from the files, and never deletes a row.
+-- Times are Unix seconds, UTC; lists are JSON arrays.
 
 -- Up
 
@@ -15,7 +16,10 @@ CREATE TABLE folders (
     account TEXT NOT NULL,
     parent_id INTEGER REFERENCES folders (id),  -- the level above; NULL at the top
     segments TEXT NOT NULL,     -- the name split at the server's hierarchy delimiter
-    name TEXT,                  -- the name as the server lists it; NULL until it is seen again
+    -- The name as the server lists it. NULL for a row that rebuild-index made from a directory,
+    -- until a server folder confirms it; such a row's segments are what its directory decodes
+    -- to, which a disk that lists names decomposed (HFS+, exFAT, FAT32) may have rewritten.
+    name TEXT,
     path TEXT NOT NULL,         -- the directory, relative to Maildir/<account>/, "/" between levels
     path_key TEXT NOT NULL,     -- the path as a case- and normalization-insensitive disk sees it
     UNIQUE (account, segments),
@@ -33,13 +37,19 @@ CREATE TABLE messages (
     message_id TEXT,            -- normalize_message_id() of the file's Message-ID header
     identity TEXT,              -- message_identity(), when what it needs is known
     rfc822_size INTEGER,        -- RFC822.SIZE as the server reported it; NULL when unknown
-    size INTEGER NOT NULL,      -- the file's length in bytes
-    sha256 TEXT NOT NULL,       -- of the file's bytes, in lowercase hex
+    size INTEGER NOT NULL,      -- the file's length in bytes, when written
+    -- Of the bytes the file held when written, which are the bytes the server sent, in lowercase
+    -- hex. Nothing replaces it, so a file changed since still reads as changed.
+    sha256 TEXT NOT NULL,
     file_name TEXT NOT NULL,    -- in the folder's cur/
     internal_date INTEGER,      -- INTERNALDATE (D18); NULL when unknown
     labels TEXT,                -- X-GM-LABELS when archived, sorted; NULL off Gmail
     archived_at INTEGER NOT NULL,
     server_gone_at INTEGER,     -- when a complete sweep last found no server copy (#6)
+    -- When rebuild-index first found the file gone; NULL while it is there. Such a row is kept,
+    -- since what it records can't be re-derived, but it is no copy: archiving fetches the
+    -- message again, and the copy written takes the row back.
+    missing_since INTEGER,
     CHECK ((uidvalidity IS NULL) = (uid IS NULL)),
     UNIQUE (folder_id, file_name),
     UNIQUE (folder_id, uidvalidity, uid)
@@ -87,7 +97,7 @@ CREATE TABLE job_items (
     uid INTEGER NOT NULL,
     gm_msgid INTEGER,
     size INTEGER NOT NULL,      -- RFC822.SIZE, as sync cached it
-    internal_date INTEGER NOT NULL,
+    internal_date INTEGER,      -- INTERNALDATE, as sync cached it; NULL when it couldn't read it
     labels TEXT,
     -- pending -> fetched -> written -> verified -> deleted -> done, or failed or skipped.
     -- Archiving goes from pending to done; #14's delete steps use the states between.
@@ -123,6 +133,15 @@ BEGIN
     SELECT RAISE(ABORT, 'items can join only an active job');
 END;
 
+-- Items move only while their job is active: a finished or cancelled job does nothing more.
+-- Only a change of state counts, so ON DELETE SET NULL on message still works.
+CREATE TRIGGER job_items_move_in_active_jobs
+BEFORE UPDATE OF state ON job_items
+WHEN NEW.state IS NOT OLD.state AND (SELECT state FROM jobs WHERE id = NEW.job_id) IS NOT 'active'
+BEGIN
+    SELECT RAISE(ABORT, 'items move only while their job is active');
+END;
+
 -- A job finishes once: done or cancelled, it stays so.
 CREATE TRIGGER jobs_finish_once
 BEFORE UPDATE OF state ON jobs
@@ -134,6 +153,7 @@ END;
 -- Down
 
 DROP TRIGGER jobs_finish_once;
+DROP TRIGGER job_items_move_in_active_jobs;
 DROP TRIGGER job_items_join_active_jobs;
 DROP TRIGGER job_items_move_forward;
 DROP INDEX job_items_by_state;

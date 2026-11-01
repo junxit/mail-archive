@@ -349,6 +349,60 @@ def test_fold_key_folds_case_and_unicode_normalization() -> None:
     assert fold_key("Work") != fold_key("%57%6F%72%6B")
 
 
+@pytest.mark.parametrize(
+    "code", [0x200C, 0x200D, 0x200E, 0x200F, 0x202A, 0x202E, 0x206A, 0x206F, 0xFEFF]
+)
+def test_fold_key_drops_what_hfs_plus_ignores(code: int) -> None:
+    """HFS+ takes Work, and Work with a zero-width or directional format character, for one name.
+
+    Apple's Technical Note TN1150 lists them, and a disk image confirmed each of these.
+    """
+    assert fold_key(f"Wo{chr(code)}rk") == fold_key("Work")
+    composed = unicodedata.normalize("NFC", "Café")
+    assert fold_key(f"Cafe{chr(code)}{chr(0x301)}") == fold_key(composed)
+
+
+def test_siblings_that_hfs_plus_would_merge_get_distinct_directories(
+    vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """Work, and Work with a zero-width joiner, would share one directory on HFS+."""
+    joined = f"Wo{chr(0x200D)}rk"
+    first = vault_folder(vault_db, vault, ACCOUNT, "Work", "/")
+    second = vault_folder(vault_db, vault, ACCOUNT, joined, "/")
+    assert (first.path, second.path) == ("Work", "%57%6F%E2%80%8D%72%6B")
+    assert decode_segment(second.path) == joined
+
+
+@pytest.mark.parametrize(
+    ("name", "delimiter"),
+    [
+        ("a" * 256, "/"),  # Over 255 bytes as it is.
+        (":" * 100, "/"),  # Encoded, 300 bytes.
+        (chr(0x1D6) * 127, "/"),  # 254 bytes, but 381 characters decomposed, as HFS+ counts.
+        ("Top/" + "日" * 86, "/"),  # 258 bytes at the second level.
+    ],
+    ids=["ascii", "encoded", "decomposed", "nested"],
+)
+def test_a_level_too_long_for_a_directory_name_is_refused(
+    vault: Vault, vault_db: sqlite3.Connection, name: str, delimiter: str
+) -> None:
+    """No disk makes a directory whose name is over 255 bytes (or, on HFS+, decomposed
+    characters), so the folder fails at once, with the reason, and records nothing."""
+    with pytest.raises(ValueError, match="too long to be a directory name"):
+        vault_folder(vault_db, vault, ACCOUNT, name, delimiter)
+    assert vault_db.execute("SELECT count(*) FROM folders").fetchone() == (0,)
+
+
+def test_a_case_sibling_too_long_in_its_distinct_form_is_refused(
+    vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """86 letters fit in their plain form, but not as the 258 bytes of the distinct one."""
+    vault_folder(vault_db, vault, ACCOUNT, "W" * 86, "/")
+    with pytest.raises(ValueError, match="too long"):
+        vault_folder(vault_db, vault, ACCOUNT, "w" * 86, "/")
+    vault_folder(vault_db, vault, ACCOUNT, "a" * 255, "/")  # As long as a name can be.
+
+
 def _folder_dirs(vault: Vault, vault_db: sqlite3.Connection, account: str) -> list[Path]:
     """List the folder directories vault.db records for an account."""
     return [
@@ -505,12 +559,55 @@ def test_a_directory_with_other_files_is_never_taken_for_a_vault(tmp_path: Path)
     assert sorted(path.name for path in (tmp_path / "Documents").iterdir()) == ["notes.txt"]
 
 
-def test_an_empty_directory_with_finders_file_becomes_a_vault(tmp_path: Path) -> None:
-    """A directory made in Finder holds .DS_Store; it is still empty enough."""
+@pytest.mark.parametrize(
+    "names",
+    [
+        [".DS_Store"],
+        [".DS_Store", "._.DS_Store"],  # A folder made in Finder on exFAT or FAT32.
+        [".Trashes", ".fseventsd", ".Spotlight-V100", ".TemporaryItems"],  # A drive's top.
+        [".DocumentRevisions-V100"],
+        ["lost+found"],  # The top of an ext4 drive.
+    ],
+    ids=["finder", "finder-on-exfat", "drive", "revisions", "ext4"],
+)
+def test_a_directory_holding_only_what_the_system_made_becomes_a_vault(
+    tmp_path: Path, names: list[str]
+) -> None:
+    """What macOS or Linux put there by themselves leaves a directory empty enough."""
     (tmp_path / "vault").mkdir()
-    (tmp_path / "vault" / ".DS_Store").write_bytes(b"\x00")
+    for name in names:
+        if name.endswith(".DS_Store"):
+            (tmp_path / "vault" / name).write_bytes(b"\x00")
+        else:
+            (tmp_path / "vault" / name).mkdir()
     open_vault(tmp_path / "vault", create=True)
     assert (tmp_path / "vault" / MARKER).exists()
+
+
+def test_a_marker_still_being_written_is_waited_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another process makes a new vault's marker, then writes it: an empty one is read again."""
+    root = tmp_path / "vault"
+    root.mkdir()
+    (root / MARKER).write_text("")
+    text = f'format = 1\nid = "{"ab" * 16}"\n'
+    waits: list[float] = []
+
+    def wait(seconds: float) -> None:
+        waits.append(seconds)
+        if len(waits) == 3:
+            (root / MARKER).write_text(text)
+
+    monkeypatch.setattr(vault_module, "_sleep", wait)
+    assert open_vault(root).id == "ab" * 16
+    assert len(waits) == 3
+    (root / MARKER).write_text("")
+    waits.clear()
+    monkeypatch.setattr(vault_module, "_sleep", waits.append)
+    with pytest.raises(VaultError, match="isn't a mail-archive vault marker"):
+        open_vault(root)
+    assert len(waits) == vault_module._MARKER_TRIES - 1
 
 
 @pytest.mark.parametrize(
@@ -610,6 +707,24 @@ def test_retiring_an_account_never_makes_a_vault_db(tmp_path: Path) -> None:
     assert resume_account(tmp_path / "vault", ACCOUNT) is False
     assert retired_accounts(tmp_path / "vault") == {}
     assert not (tmp_path / "vault").exists()
+
+
+def test_reading_vault_db_flushes_a_rollback_to_the_disk_itself(
+    vault: Vault, vault_db: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first reader rolls back what a crash left unfinished, which writes vault.db: that
+    write gets the full flush that every writer's commit does (D8)."""
+    statements: list[str] = []
+    real = vault_module.sqlite3.connect
+
+    def tracing(*args: object, **kwargs: object) -> sqlite3.Connection:
+        connection = real(*args, **kwargs)  # type: ignore[arg-type]
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(vault_module.sqlite3, "connect", tracing)
+    archived_accounts(vault.root)
+    assert statements[:2] == ["PRAGMA synchronous = FULL", "PRAGMA fullfsync = ON"]
 
 
 def test_archived_accounts_can_insist_on_knowing(tmp_path: Path, vault: Vault) -> None:
@@ -753,10 +868,11 @@ def test_files_and_directories_are_flushed_to_the_disk_itself(
     writer.write("1-1:2,.eml", PLAIN, _sha(PLAIN))
     writer.sync()
     assert ("open cur", os.O_RDONLY) in calls
+    flushes = [call for call in calls if call == ("fcntl", full) or call[0] == "fsync"]
     if full is not None:
-        assert [call for call in calls if call[0] != "open cur"] == [("fcntl", full)] * 2
+        assert flushes == [("fcntl", full)] * 2
     else:
-        assert [name for name, _ in calls if name == "fsync"] == ["fsync", "fsync"]
+        assert [name for name, _ in flushes] == ["fsync", "fsync"]
 
 
 def test_a_file_system_that_refuses_f_fullfsync_gets_fsync(
@@ -781,13 +897,170 @@ def test_a_file_system_that_refuses_f_fullfsync_gets_fsync(
     assert len(synced) == 2
 
 
-def test_verification_rereads_the_file_from_disk(writer: FolderWriter) -> None:
-    """A file whose bytes on disk differ from those fetched fails, and stays where it is."""
+def test_verification_rereads_the_file(writer: FolderWriter) -> None:
+    """A file whose bytes differ from those fetched fails, and stays where it is.
+
+    This shows that verify() reads the file again; whether that read reaches the disk, rather
+    than the system's cache, is the next test's, and only a disk image can show the media
+    itself (the pull request for #4 says how it was checked on HFS+).
+    """
     written = writer.write("1-1:2,.eml", PLAIN, _sha(PLAIN))
     (writer.directory / "cur" / "1-1:2,.eml").write_bytes(PLAIN.replace(b"river", b"rover"))
     with pytest.raises(VerificationError, match="reads back"):
         writer.verify(written)
     assert (writer.directory / "cur" / "1-1:2,.eml").exists()
+
+
+@pytest.mark.parametrize("system", ["macOS", "Linux"])
+def test_files_are_written_out_of_the_cache_so_verification_reads_the_disk(
+    writer: FolderWriter, monkeypatch: pytest.MonkeyPatch, system: str
+) -> None:
+    """F_NOCACHE before writing on macOS, POSIX_FADV_DONTNEED once flushed on Linux, and the
+    file linked into cur/, its tmp/ name gone, before it closes.
+
+    Without the first two, the re-read that verifies a file comes from the pages just written,
+    still in the cache, and a disk that lost or changed the bytes would pass. Disk images of
+    HFS+, exFAT, FAT32 and APFS showed the third: a small file placed after it closed had its
+    pages cached again.
+    """
+    calls: list[tuple[str, int, int]] = []
+    real_fcntl = fcntl.fcntl
+    real_link, real_unlink = vault_module.os.link, vault_module.os.unlink
+    nocache, full = 48, 51
+
+    def recording_link(source: object, target: object, **kwargs: object) -> None:
+        calls.append(("link", -1, 0))
+        real_link(source, target, **kwargs)  # type: ignore[arg-type]
+
+    def recording_unlink(path: object, **kwargs: object) -> None:
+        calls.append(("unlink", -1, 0))
+        real_unlink(path, **kwargs)  # type: ignore[arg-type]
+
+    def recording_fcntl(fd: int, command: int, *args: object) -> object:
+        calls.append(("fcntl", fd, command))
+        return 0 if command == nocache else real_fcntl(fd, fcntl.F_GETFD)
+
+    def recording_fadvise(fd: int, offset: int, length: int, advice: int) -> None:
+        calls.append(("fadvise", fd, advice))
+
+    real_fdopen = vault_module.os.fdopen
+
+    class Recording:
+        """A file whose writes are noted, with its descriptor."""
+
+        def __init__(self, file: object, fd: int) -> None:
+            self._file, self._fd = file, fd
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._file, name)
+
+        def __enter__(self) -> Recording:
+            self._file.__enter__()  # type: ignore[attr-defined]
+            return self
+
+        def __exit__(self, *exc_info: object) -> None:
+            calls.append(("close", self._fd, 0))
+            self._file.__exit__(*exc_info)  # type: ignore[attr-defined]
+
+        def write(self, data: bytes) -> int:
+            calls.append(("write", self._fd, len(data)))
+            return self._file.write(data)  # type: ignore[attr-defined]
+
+    def recording_fdopen(fd: int, *args: object, **kwargs: object) -> Recording:
+        return Recording(real_fdopen(fd, *args, **kwargs), fd)
+
+    monkeypatch.setattr(vault_module.fcntl, "fcntl", recording_fcntl)
+    monkeypatch.setattr(vault_module.fcntl, "F_FULLFSYNC", full, raising=False)
+    monkeypatch.setattr(vault_module.os, "fdopen", recording_fdopen)
+    monkeypatch.setattr(vault_module.os, "link", recording_link)
+    monkeypatch.setattr(vault_module.os, "unlink", recording_unlink)
+    if system == "macOS":
+        monkeypatch.setattr(vault_module.fcntl, "F_NOCACHE", nocache, raising=False)
+        monkeypatch.delattr(vault_module.os, "posix_fadvise", raising=False)
+    else:
+        monkeypatch.delattr(vault_module.fcntl, "F_NOCACHE", raising=False)
+        monkeypatch.setattr(vault_module.os, "posix_fadvise", recording_fadvise, raising=False)
+        monkeypatch.setattr(vault_module.os, "POSIX_FADV_DONTNEED", 4, raising=False)
+
+    writer.write("1-1:2,.eml", PLAIN, _sha(PLAIN))
+
+    (fd,) = {fd for kind, fd, _ in calls if kind == "write"}
+    steps = [(kind, value) for kind, used, value in calls if used in (fd, -1)]
+    if system == "macOS":
+        cached = [("fcntl", nocache), ("write", len(PLAIN)), ("fcntl", full)]
+    else:
+        cached = [("write", len(PLAIN)), ("fcntl", full), ("fadvise", 4)]
+    assert steps == [*cached, ("link", 0), ("unlink", 0), ("close", 0)]
+    assert _cur(writer) == {"1-1:2,.eml": PLAIN}
+    assert list((writer.directory / "tmp").iterdir()) == []
+
+
+def test_a_file_system_that_refuses_the_cache_rules_still_gets_the_file(
+    writer: FolderWriter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F_NOCACHE and fadvise are requests: refused, the file is still written and flushed."""
+    real_fcntl = fcntl.fcntl
+
+    def refusing(fd: int, command: int, *args: object) -> object:
+        if command == getattr(fcntl, "F_NOCACHE", None):
+            raise OSError(errno.ENOTSUP, "not here")
+        return real_fcntl(fd, command, *args)
+
+    def refusing_fadvise(*args: object) -> None:
+        raise OSError(errno.ENOSYS, "not here")
+
+    monkeypatch.setattr(vault_module.fcntl, "fcntl", refusing)
+    monkeypatch.setattr(vault_module.os, "posix_fadvise", refusing_fadvise, raising=False)
+    monkeypatch.setattr(vault_module.os, "POSIX_FADV_DONTNEED", 4, raising=False)
+    written = writer.write("1-1:2,.eml", PLAIN, _sha(PLAIN))
+    writer.sync()
+    writer.verify(written)
+    assert _cur(writer) == {"1-1:2,.eml": PLAIN}
+
+
+def test_an_io_error_from_f_fullfsync_is_a_failed_flush(
+    writer: FolderWriter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a file system that can't do F_FULLFSYNC falls back to fsync(); EIO raises."""
+    fsynced: list[int] = []
+
+    def failing(fd: int, command: int, *args: object) -> object:
+        if command == 51:
+            raise OSError(errno.EIO, "Input/output error")
+        return 0
+
+    monkeypatch.setattr(vault_module.fcntl, "F_FULLFSYNC", 51, raising=False)
+    monkeypatch.setattr(vault_module.fcntl, "fcntl", failing)
+    monkeypatch.setattr(vault_module.os, "fsync", fsynced.append)
+    with pytest.raises(OSError, match="Input/output"):
+        writer.write("1-1:2,.eml", PLAIN, _sha(PLAIN))
+    assert fsynced == []
+    assert _cur(writer) == {}
+    assert list((writer.directory / "tmp").iterdir()) == []
+
+
+def test_a_file_found_already_in_cur_is_flushed_before_it_is_relied_on(
+    vault: Vault, vault_db: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A crash between a link and the flush of cur/ leaves a name that may not last; a rerun
+    that finds the file flushes cur/ again before vault.db records it."""
+    place = vault_folder(vault_db, vault, ACCOUNT, "INBOX", "/")
+    FolderWriter(vault, place).write("1-1:2,.eml", PLAIN, _sha(PLAIN))  # And then a crash.
+    rerun = FolderWriter(vault, place)
+    flushed: list[str] = []
+    real = vault_module.fsync_directory
+    monkeypatch.setattr(
+        vault_module, "fsync_directory", lambda path: (flushed.append(Path(path).name), real(path))
+    )
+    found = rerun.write("1-1:2,S.eml", PLAIN, _sha(PLAIN))
+    assert not found.new
+    rerun.sync()
+    assert flushed == ["cur"]
+    data = rerun.read(found.name)
+    flushed.clear()
+    assert rerun.accept(found.name, data) == found
+    rerun.sync()
+    assert flushed == ["cur"]
 
 
 def test_opening_a_writer_removes_what_interrupted_writes_left(
@@ -797,10 +1070,50 @@ def test_opening_a_writer_removes_what_interrupted_writes_left(
     place = vault_folder(vault_db, vault, ACCOUNT, "INBOX", "/")
     tmp = FolderWriter(vault, place).directory / "tmp"
     (tmp / "0123abcd-1-1:2,.eml").write_bytes(PLAIN[:40])
+    (tmp / "0123456789abcdef-1-2:2,.eml").write_bytes(PLAIN[:40])
     (tmp / ".DS_Store").write_bytes(b"\x00")
     writer = FolderWriter(vault, place)
-    assert writer.removed == 1
+    assert (writer.removed, writer.kept) == (2, [])
     assert sorted(path.name for path in tmp.iterdir()) == [".DS_Store"]
+
+
+def test_a_temporary_file_whose_name_is_in_cur_is_left_and_reported(
+    vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """After a crash in a rename on exFAT or FAT32 it could share cur/'s file's data, or on a
+    shared drive be another machine's write: removing it could cost that file."""
+    place = vault_folder(vault_db, vault, ACCOUNT, "INBOX", "/")
+    writer = FolderWriter(vault, place)
+    writer.write("1-1:2,.eml", PLAIN, _sha(PLAIN))
+    tmp = writer.directory / "tmp"
+    left = tmp / "0123456789abcdef-1-1:2,.eml"
+    left.write_bytes(PLAIN)
+
+    again = FolderWriter(vault, place)
+
+    assert (again.removed, again.kept) == (0, [left])
+    assert left.read_bytes() == PLAIN
+    assert _cur(again) == {"1-1:2,.eml": PLAIN}
+
+
+def test_a_second_hard_link_left_in_tmp_is_removed(
+    vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A crash between the link into cur/ and the removal of the tmp/ name leaves two names for
+    one file; the tmp/ one can go, and the file stays."""
+    place = vault_folder(vault_db, vault, ACCOUNT, "INBOX", "/")
+    writer = FolderWriter(vault, place)
+    writer.write("1-1:2,.eml", PLAIN, _sha(PLAIN))
+    os.link(
+        writer.directory / "cur" / "1-1:2,.eml",
+        writer.directory / "tmp" / ("f" * 16 + "-1-1:2,.eml"),
+    )
+
+    again = FolderWriter(vault, place)
+
+    assert (again.removed, again.kept) == (1, [])
+    assert list((writer.directory / "tmp").iterdir()) == []
+    assert _cur(again) == {"1-1:2,.eml": PLAIN}
 
 
 def test_a_writer_never_makes_a_vault_whose_directory_is_gone(
@@ -911,7 +1224,7 @@ def test_rebuild_index_restores_the_rows_of_a_deleted_vault_db(
     with closing(reopened.open_db()) as rebuilt:
         report = rebuild_index(reopened, rebuilt)
         assert (report.files, report.added, report.updated) == (3, 3, 0)
-        assert (report.changed, report.removed, report.skipped) == ([], [], [])
+        assert (report.changed, report.missing, report.skipped) == ([], [], [])
         assert _rows(rebuilt) == before
         unknown = rebuilt.execute(
             "SELECT DISTINCT gm_msgid, rfc822_size, identity, internal_date, labels FROM messages"
@@ -938,11 +1251,16 @@ def test_rebuild_index_keeps_what_it_cant_re_derive(
     ]
 
 
-def test_rebuild_index_follows_the_files(
+def test_rebuild_index_follows_the_files_and_keeps_every_record(
     archived: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
 ) -> None:
-    """New flags in a name, a changed file, a ;2, name, a missing file and a stray one."""
-    vault_db.execute("UPDATE messages SET archived_at = 99")
+    """New flags in a ;2, name, a changed file, a missing file and a stray one: no row goes.
+
+    The changed file keeps the sha256 of the bytes the server sent, so doctor still reports it,
+    and the missing one keeps its row, marked missing, with the job item that archived it.
+    """
+    vault_db.execute("UPDATE messages SET archived_at = 99, labels = '[\"kept\"]'")
+    sent = dict(vault_db.execute("SELECT file_name, sha256 FROM messages").fetchall())
     inbox = vault.maildir / ACCOUNT / "INBOX" / "cur"
     seen, newsletter = sorted(inbox.iterdir())
     renamed = inbox / seen.name.replace(":2,S", ";2,FS")
@@ -951,20 +1269,343 @@ def test_rebuild_index_follows_the_files(
     (missing,) = (vault.maildir / ACCOUNT / "Archive" / "cur").iterdir()
     missing.unlink()
     (inbox / "README").write_text("not mail")
+    when = datetime(2026, 10, 31, 12, 0, tzinfo=UTC)
 
-    report = rebuild_index(vault, vault_db)
+    report = rebuild_index(vault, vault_db, clock=lambda: when)
 
     assert report.files == 2
     assert report.changed == [newsletter.relative_to(vault.root).as_posix()]
-    assert report.removed == [missing.relative_to(vault.root).as_posix()]
+    assert report.missing == [missing.relative_to(vault.root).as_posix()]
     assert report.skipped == [f"{MAILDIR}/{ACCOUNT}/INBOX/cur/README"]
-    rows = dict(vault_db.execute("SELECT file_name, archived_at FROM messages").fetchall())
-    assert rows == {renamed.name: 99, newsletter.name: 99}
+    assert report.problems == 3
+    rows = vault_db.execute(
+        "SELECT file_name, archived_at, labels, sha256, missing_since FROM messages ORDER BY id"
+    ).fetchall()
+    assert sorted(rows) == sorted(
+        [
+            (renamed.name, 99, '["kept"]', sent[seen.name], None),
+            (newsletter.name, 99, '["kept"]', sent[newsletter.name], None),
+            (missing.name, 99, '["kept"]', sent[missing.name], int(when.timestamp())),
+        ]
+    )
+    linked = vault_db.execute("SELECT count(*) FROM job_items WHERE message IS NOT NULL")
+    assert linked.fetchone() == (3,)
     parsed = parse_file_name(renamed.name)
     assert parsed is not None and parsed.flags == {"\\Flagged", "\\Seen"}
     report = doctor(vault, vault_db)
-    assert (report.missing, report.changed) == ([], [])
+    assert report.missing == [missing.relative_to(vault.root).as_posix()]
+    assert report.changed == [newsletter.relative_to(vault.root).as_posix()]
     assert report.orphans == [f"{MAILDIR}/{ACCOUNT}/INBOX/cur/README"]
+    later = rebuild_index(vault, vault_db, clock=lambda: when + timedelta(days=1))
+    assert later.missing == report.missing  # Still missing, and since the first time.
+    assert vault_db.execute("SELECT max(missing_since) FROM messages").fetchone() == (
+        int(when.timestamp()),
+    )
+
+
+def test_a_file_back_where_it_was_is_found_again(
+    archived: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A file moved away and back keeps its row, and everything the row records."""
+    vault_db.execute("UPDATE messages SET archived_at = 99, server_gone_at = 7")
+    before = vault_db.execute("SELECT * FROM messages ORDER BY id").fetchall()
+    (file,) = (vault.maildir / ACCOUNT / "Archive" / "cur").iterdir()
+    aside = vault.root.parent / "aside.eml"
+    file.rename(aside)
+    assert rebuild_index(vault, vault_db).missing == [file.relative_to(vault.root).as_posix()]
+    aside.rename(file)
+
+    report = rebuild_index(vault, vault_db)
+
+    assert report.found == [file.relative_to(vault.root).as_posix()]
+    assert (report.missing, report.problems, report.updated) == ([], 0, 1)
+    assert vault_db.execute("SELECT * FROM messages ORDER BY id").fetchall() == before
+
+
+def test_a_file_moved_to_another_folder_takes_its_record_along(
+    archived: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """The same bytes under the same name in another folder are the file, moved: its row
+    follows it, with when it was archived, its size on the server and the rest."""
+    vault_db.execute("UPDATE messages SET archived_at = 99, labels = '[\"kept\"]'")
+    (file,) = (vault.maildir / ACCOUNT / "Archive" / "cur").iterdir()
+    moved = vault.maildir / ACCOUNT / "INBOX" / "cur" / file.name
+    file.rename(moved)
+
+    report = rebuild_index(vault, vault_db)
+
+    assert report.moved == [
+        (file.relative_to(vault.root).as_posix(), moved.relative_to(vault.root).as_posix())
+    ]
+    assert (report.added, report.missing, report.problems) == (0, [], 0)
+    row = vault_db.execute(
+        "SELECT f.path, m.archived_at, m.labels, m.rfc822_size IS NOT NULL FROM messages m "
+        "JOIN folders f ON f.id = m.folder_id WHERE m.file_name = ?",
+        (file.name,),
+    ).fetchall()
+    assert row == [("INBOX", 99, '["kept"]', 1)]
+    assert doctor(vault, vault_db).problems == 0
+
+
+def test_rebuild_index_never_changes_a_file(
+    archived: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """Whatever it finds, every file under the vault stays as it was: bytes, name and inode."""
+    inbox = vault.maildir / ACCOUNT / "INBOX" / "cur"
+    seen, newsletter = sorted(inbox.iterdir())
+    seen.rename(inbox / seen.name.replace(":2,S", ";2,FS"))
+    newsletter.write_bytes(b"changed")
+    (vault.maildir / ACCOUNT / "Archive" / "cur").rename(vault.root.parent / "elsewhere")
+    (inbox / "notes.txt").write_text("mine")
+    (vault.maildir / ACCOUNT / "Bills" / "cur").mkdir(parents=True)
+    (vault.maildir / ACCOUNT / "Bills" / "cur" / "5-5:2,.eml").write_bytes(note(5))
+    (vault.maildir / ACCOUNT / "INBOX" / "tmp" / ("0" * 16 + "-9-9:2,.eml")).write_bytes(b"half")
+
+    def snapshot() -> dict[str, tuple[bytes, int, int]]:
+        return {
+            path.relative_to(vault.root).as_posix(): (
+                path.read_bytes(),
+                path.stat().st_ino,
+                path.stat().st_mtime_ns,
+            )
+            for path in sorted(vault.root.rglob("*"))
+            if path.is_file() and not path.name.startswith(DB_FILE)
+        }
+
+    before = snapshot()
+    rebuild_index(vault, vault_db)
+    rebuild_index(vault, vault_db)
+    assert snapshot() == before
+
+
+# --- rebuild-index on disks that rewrite names ------------------------------------------------
+
+CAFE = unicodedata.normalize("NFC", "Café")
+
+
+@pytest.fixture
+def cafe(vault: Vault, vault_db: sqlite3.Connection, cache: sqlite3.Connection) -> FakeImapServer:
+    """A vault holding two messages from a folder whose name has a composed letter, and one more.
+
+    Gmail labels are kept in vault.db, so that their loss would show.
+
+    Returns:
+        The server.
+    """
+    server = FakeImapServer()
+    server.add_folder(CAFE)
+    server.add_message(CAFE, PLAIN, flags={"\\Seen"})
+    server.add_message(CAFE, INVOICE)
+    server.add_message("INBOX", NEWSLETTER)
+    sync(server, cache)
+    result = archive(server, cache, vault, vault_db)
+    assert result is not None and result.archived == 3
+    vault_db.execute("UPDATE messages SET archived_at = 99, labels = '[\"kept\"]'")
+    return server
+
+
+def _as_a_decomposing_disk_lists_it(vault: Vault, name: str) -> Path:
+    """Rename a folder's directory to its decomposed spelling, as HFS+, exFAT and FAT32 list it.
+
+    Args:
+        vault: The vault.
+        name: The directory's name under the account's.
+
+    Returns:
+        The directory, renamed.
+    """
+    account = vault.maildir / ACCOUNT
+    (composed,) = [path for path in account.iterdir() if _nfc(path.name) == _nfc(name)]
+    decomposed = account / unicodedata.normalize("NFD", name)
+    composed.rename(decomposed)
+    assert [path.name for path in account.iterdir() if _nfc(path.name) == _nfc(name)] == [
+        decomposed.name
+    ]
+    return decomposed
+
+
+def _nfc(text: str) -> str:
+    """Compose a name."""
+    return unicodedata.normalize("NFC", text)
+
+
+def _kept(vault_db: sqlite3.Connection) -> int:
+    """Count the rows that still have what only vault.db knew."""
+    return vault_db.execute(
+        "SELECT count(*) FROM messages WHERE archived_at = 99 AND labels = '[\"kept\"]' "
+        "AND missing_since IS NULL"
+    ).fetchone()[0]
+
+
+def test_rebuild_index_keeps_a_folder_the_disk_lists_decomposed(
+    cafe: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """HFS+, exFAT and FAT32 give back a composed name decomposed: nothing is lost or left out.
+
+    This is the regression test for the review of #4, which found rebuild-index deleting the
+    rows of a Café folder's files on all three. Renaming the directory to its decomposed
+    spelling makes any disk list it as they do.
+    """
+    _as_a_decomposing_disk_lists_it(vault, CAFE)
+    assert doctor(vault, vault_db).problems == 0
+
+    report = rebuild_index(vault, vault_db)
+
+    assert (report.files, report.missing, report.skipped, report.renamed) == (3, [], [], [])
+    assert _kept(vault_db) == 3
+    assert doctor(vault, vault_db).problems == 0
+    paths = vault_db.execute("SELECT path FROM folders ORDER BY path").fetchall()
+    assert paths == [(CAFE,), ("INBOX",)]  # Recorded as made: the disk takes either for one.
+
+
+def test_after_vault_db_is_lost_a_decomposed_folder_is_never_archived_twice(
+    cafe: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    cache: sqlite3.Connection,
+) -> None:
+    """rebuild-index records the levels as the disk lists them; the server's composed name then
+    adopts that row, and its files, rather than making a second directory."""
+    _as_a_decomposing_disk_lists_it(vault, CAFE)
+    vault_db.close()
+    vault.db_path.unlink()
+    with closing(open_vault(vault.root, rebuilding=True).open_db()) as rebuilt:
+        report = rebuild_index(vault, rebuilt)
+        assert (report.added, report.skipped) == (3, [])
+        cafe.calls.clear()
+        assert archive(cafe, cache, vault, rebuilt) is None  # All in the vault already.
+        assert cafe.calls.count("fetch_messages") == 0
+        assert len(vault_files(vault)) == 3
+        place = vault_folder(rebuilt, vault, ACCOUNT, CAFE, "/")
+        assert place.segments == (CAFE,)
+        row = rebuilt.execute("SELECT segments, name FROM folders WHERE id = ?", (place.id,))
+        assert row.fetchone() == (json.dumps([CAFE], ensure_ascii=False), CAFE)
+        assert doctor(vault, rebuilt).problems == 0
+
+
+def test_rebuild_index_follows_a_folder_renamed_in_letter_case(
+    vault: Vault, vault_db: sqlite3.Connection, cache: sqlite3.Connection
+) -> None:
+    """A directory renamed only in case keeps its folder's row, which records the new name;
+    doctor reports the rename, not missing files and strays."""
+    server = FakeImapServer()
+    server.add_folder("Work/Projects")
+    server.add_message("Work", PLAIN)
+    server.add_message("Work/Projects", INVOICE)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    vault_db.execute("UPDATE messages SET archived_at = 99, labels = '[\"kept\"]'")
+    (vault.maildir / ACCOUNT / "Work").rename(vault.maildir / ACCOUNT / "work")
+
+    checked = doctor(vault, vault_db)
+    assert (checked.missing, checked.orphans, checked.changed) == ([], [], [])
+    assert checked.renamed == [(f"{MAILDIR}/{ACCOUNT}/Work", f"{MAILDIR}/{ACCOUNT}/work")]
+
+    report = rebuild_index(vault, vault_db)
+
+    assert report.renamed == [(f"{MAILDIR}/{ACCOUNT}/Work", f"{MAILDIR}/{ACCOUNT}/work")]
+    assert (report.files, report.missing, report.skipped) == (2, [], [])
+    assert _kept(vault_db) == 2
+    paths = vault_db.execute("SELECT path FROM folders ORDER BY id").fetchall()
+    assert paths == [("work",), ("work/Projects",)]
+    assert doctor(vault, vault_db).problems == 0
+    server.add_message("Work", NEWSLETTER)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    assert sorted(path.name for path in (vault.maildir / ACCOUNT).iterdir()) == ["work"]
+    assert len(vault_files(vault)) == 3
+
+
+def test_after_vault_db_is_lost_a_folder_renamed_in_case_is_never_archived_twice(
+    vault: Vault, vault_db: sqlite3.Connection, cache: sqlite3.Connection
+) -> None:
+    """The rebuilt row has the disk's spelling until the server's, which a disk takes for the
+    same name, adopts it."""
+    server = FakeImapServer()
+    server.add_folder("Work")
+    server.add_message("Work", PLAIN)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    (vault.maildir / ACCOUNT / "Work").rename(vault.maildir / ACCOUNT / "work")
+    vault_db.close()
+    vault.db_path.unlink()
+    with closing(open_vault(vault.root, rebuilding=True).open_db()) as rebuilt:
+        rebuild_index(vault, rebuilt)
+        assert archive(server, cache, vault, rebuilt) is None
+        assert sorted(path.name for path in (vault.maildir / ACCOUNT).iterdir()) == ["work"]
+        assert vault_folder(rebuilt, vault, ACCOUNT, "Work", "/").path == "work"
+
+
+def test_two_folders_differing_only_in_normalization_rebuild_apart(
+    vault: Vault, vault_db: sqlite3.Connection, cache: sqlite3.Connection
+) -> None:
+    """The composed one's directory reads back decomposed, like its decomposed sibling's name:
+    the sibling's distinct form decodes exactly, so it keeps that spelling, and the other gets
+    the composed one."""
+    server = FakeImapServer()
+    decomposed = unicodedata.normalize("NFD", CAFE)
+    server.add_folder(CAFE)
+    server.add_folder(decomposed)
+    server.add_message(CAFE, PLAIN)
+    server.add_message(decomposed, INVOICE)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    _as_a_decomposing_disk_lists_it(vault, CAFE)
+    vault_db.close()
+    vault.db_path.unlink()
+    with closing(open_vault(vault.root, rebuilding=True).open_db()) as rebuilt:
+        report = rebuild_index(vault, rebuilt)
+        assert (report.added, report.skipped) == (2, [])
+        assert archive(server, cache, vault, rebuilt) is None
+        assert len(vault_files(vault)) == 2
+        assert doctor(vault, rebuilt).problems == 0
+
+
+def test_a_symlinked_folder_is_never_written_through_and_keeps_its_records(
+    vault: Vault, vault_db: sqlite3.Connection, cache: sqlite3.Connection, tmp_path: Path
+) -> None:
+    """The writer and the scans agree: a folder directory replaced by a link isn't the vault's.
+
+    The writer refuses to write through it, so its messages fail and the rest archive; doctor
+    calls its files missing and the link a stray; rebuild-index keeps their rows, marked
+    missing, and finds them again once the directory is back.
+    """
+    server = FakeImapServer()
+    server.add_folder("Archive")
+    server.add_message("Archive", INVOICE)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    vault_db.execute("UPDATE messages SET archived_at = 99, labels = '[\"kept\"]'")
+    real = vault.maildir / ACCOUNT / "Archive"
+    elsewhere = tmp_path / "elsewhere"
+    real.rename(elsewhere)
+    real.symlink_to(elsewhere, target_is_directory=True)
+    place = vault_folder(vault_db, vault, ACCOUNT, "Archive", "/")
+    with pytest.raises(VaultError, match="symbolic link"):
+        FolderWriter(vault, place)
+    server.add_message("Archive", note(1))
+    server.add_message("INBOX", PLAIN)
+    sync(server, cache)
+    result = archive(server, cache, vault, vault_db)
+    assert result is not None
+    assert (result.folders["Archive"].failed, result.folders["INBOX"].archived) == (1, 1)
+    assert "symbolic link" in result.problems[0][2]
+    assert sorted(path.name for path in elsewhere.iterdir()) == ["cur", "new", "tmp"]
+    assert len(list((elsewhere / "cur").iterdir())) == 1  # Nothing written through the link.
+
+    checked = doctor(vault, vault_db)
+    assert len(checked.missing) == 1
+    assert checked.orphans == [f"{MAILDIR}/{ACCOUNT}/Archive"]
+    report = rebuild_index(vault, vault_db)
+    assert len(report.missing) == 1
+    assert vault_db.execute("SELECT count(*) FROM messages").fetchone() == (2,)
+
+    real.unlink()
+    elsewhere.rename(real)
+    report = rebuild_index(vault, vault_db)
+    assert (len(report.found), report.missing) == (1, [])
+    assert _kept(vault_db) == 1
+    assert doctor(vault, vault_db).problems == 0
 
 
 def test_rebuild_index_leaves_out_directories_the_vault_never_makes(

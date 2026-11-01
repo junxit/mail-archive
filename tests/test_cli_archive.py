@@ -420,11 +420,149 @@ def test_rebuild_index_restores_a_deleted_vault_db(
 
     assert main(["rebuild-index"]) == 0
     assert capsys.readouterr().out == (
-        f"Rebuilt vault.db from 3 files in {vault_root()}: 3 records added, 0 updated, 0 removed.\n"
+        f"Rebuilt vault.db from 3 files in {vault_root()}: 3 records added, 0 updated, 0 missing.\n"
     )
     assert main(["doctor"]) == 0
+    capsys.readouterr()
     assert main(["archive", "--account", "work"]) == 0  # Nothing archived twice.
+    assert capsys.readouterr().out.splitlines() == [
+        "Nothing to archive from work: the vault already holds all the mail that the last sync "
+        "found there.",
+        "  Filled in 3 vault records from the header cache, with what rebuild-index couldn't "
+        "restore from the files, such as each message's size and date on the server.",
+    ]
     assert len(cur_files()) == 3
+
+
+def test_rebuild_index_keeps_the_records_of_missing_and_changed_files(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """It says what it kept and why, and exits 2 while a file is missing or changed."""
+    assert main(["archive", "--account", "work"]) == 0
+    inbox = vault_root() / MAILDIR / "work" / "INBOX" / "cur"
+    (inbox / "1700000001-1:2,S.eml").write_bytes(b"changed")
+    (vault_root() / MAILDIR / "work" / "Archive" / "cur" / "1700000002-1:2,.eml").unlink()
+    capsys.readouterr()
+    assert main(["rebuild-index"]) == 2
+    assert capsys.readouterr().out.splitlines() == [
+        "  changed since it was archived; its record keeps the checksum of the bytes the server "
+        "sent: Maildir/work/INBOX/cur/1700000001-1:2,S.eml",
+        "  missing; its record is kept, marked missing: "
+        "Maildir/work/Archive/cur/1700000002-1:2,.eml",
+        f"Rebuilt vault.db from 2 files in {vault_root()}: 0 records added, 0 updated, 1 missing.",
+    ]
+    assert main(["doctor"]) == 2  # Still reported: the records weren't changed to match.
+
+
+def test_doctor_and_rebuild_index_follow_a_folder_renamed_in_case(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """doctor names the rename, and rebuild-index records it."""
+    assert main(["archive", "--account", "work"]) == 0
+    account = vault_root() / MAILDIR / "work"
+    (account / "Archive").rename(account / "archive")
+    capsys.readouterr()
+    assert main(["doctor"]) == 2
+    out = capsys.readouterr().out
+    assert (
+        "  renamed: Maildir/work/Archive is Maildir/work/archive on disk; rebuild-index records "
+        "the new name"
+    ) in out
+    assert out.endswith("Found 1 problem: 0 missing, 0 changed, 0 not in vault.db, 1 renamed.\n")
+    assert main(["rebuild-index"]) == 0
+    assert (
+        "  renamed, with its folder's record, from Maildir/work/Archive to: Maildir/work/archive"
+    ) in capsys.readouterr().out
+    assert main(["doctor"]) == 0
+
+
+def test_rebuild_index_runs_even_when_vault_db_cant_be_read(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """rebuild-index skips the config's check against the vault, and says what to do; so does
+    every command that does check, rather than just saying it can't read the file."""
+    assert main(["archive", "--account", "work"]) == 0
+    (vault_root() / DB_FILE).write_bytes(b"not a database, but long enough to look like one" * 3)
+    capsys.readouterr()
+    for command in (["rebuild-index"], ["doctor"], ["archive", "--account", "work"]):
+        assert main(command) == 1
+        err = capsys.readouterr().err
+        assert "file is not a database" in err
+        assert "move it aside, such as by renaming it vault.db.broken, and keep it" in err
+    (vault_root() / DB_FILE).rename(vault_root() / "vault.db.broken")
+    assert main(["rebuild-index"]) == 0
+    assert main(["doctor"]) == 0
+
+
+def test_an_archive_with_nothing_matching_says_so(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """No mail in the range is told apart from mail that is all in the vault already."""
+    capsys.readouterr()
+    assert main(["archive", "--account", "work", "--after", "2030-01-01"]) == 0
+    assert capsys.readouterr().out == (
+        "Nothing to archive from work: the last sync found no mail that matches.\n"
+    )
+    assert main(["archive", "--account", "work", "--folder", "Archive"]) == 0
+    capsys.readouterr()
+    assert main(["archive", "--account", "work", "--folder", "Archive"]) == 0
+    assert capsys.readouterr().out == (
+        "Nothing to archive from work: the vault already holds the 1 message that matches.\n"
+    )
+
+
+def test_a_job_with_nothing_left_is_finished_without_logging_in(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run stopped after its last batch leaves a job with nothing pending: the next archive
+    finishes it, and never connects to the server."""
+
+    def interrupt_after_the_last_batch(*args: object, **kwargs: object) -> object:
+        real_run(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    real_run = cli.run_archive
+    monkeypatch.setattr(cli, "run_archive", interrupt_after_the_last_batch)
+    assert main(["archive", "--account", "work"]) == 130
+    monkeypatch.setattr(cli, "run_archive", real_run)
+    work.calls.clear()
+    capsys.readouterr()
+    assert main(["archive", "--account", "work"]) == 0
+    assert "Nothing to archive from work" in capsys.readouterr().out
+    assert len(work.calls) == 0
+
+
+@pytest.fixture
+def chicago(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Run in Chicago's time zone, six hours behind UTC in winter.
+
+    Yields:
+        Nothing; the zone is restored afterwards.
+    """
+    monkeypatch.setenv("TZ", "America/Chicago")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+def test_dates_are_days_in_the_local_time_zone(
+    servers: dict[str, FakeImapServer], chicago: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--after 2024-01-01 starts at midnight in Chicago, 06:00 UTC (D18): mail the server got at
+    03:00 UTC that day is the evening before there."""
+    write_config(WORK)
+    server = servers["work"] = FakeImapServer()
+    server.add_message("INBOX", note(1), internal_date=datetime(2024, 1, 1, 3, 0, tzinfo=UTC))
+    server.add_message("INBOX", note(2), internal_date=datetime(2024, 1, 1, 7, 0, tzinfo=UTC))
+    server.add_message("INBOX", note(3), internal_date=datetime(2024, 1, 2, 7, 0, tzinfo=UTC))
+    assert main(["sync"]) == 0
+    assert (
+        main(["archive", "--account", "work", "--after", "2024-01-01", "--before", "2024-01-02"])
+        == 0
+    )
+    assert [path.split("/")[-1] for path in cur_files()] == ["1700000001-2:2,.eml"]
+    assert cli._day("2024-01-01") == datetime(2024, 1, 1, 6, 0, tzinfo=UTC)
 
 
 def test_rebuild_index_reports_what_it_couldnt_index(

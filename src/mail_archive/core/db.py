@@ -54,6 +54,21 @@ class DatabaseError(Exception):
     """A database can't be used: its schema is newer than this app, or a migration is bad."""
 
 
+def is_corrupt(error: sqlite3.Error) -> bool:
+    """Say whether an error means the file isn't a database SQLite can read at all.
+
+    Such a file won't read better by waiting, unlike a busy or locked one.
+
+    Args:
+        error: The error.
+
+    Returns:
+        True for ``file is not a database`` and ``database disk image is malformed``.
+    """
+    code = getattr(error, "sqlite_errorcode", None)
+    return code is not None and code & 0xFF in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+
+
 @dataclass(frozen=True, slots=True)
 class Schema:
     """A kind of database: where its migrations live, and its journal mode.
