@@ -67,12 +67,12 @@ import tomllib
 import unicodedata
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import AbstractContextManager, closing
+from contextlib import AbstractContextManager, closing, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from mail_archive.core.db import BUSY_TIMEOUT, VAULT, connect, transaction
+from mail_archive.core.db import BUSY_TIMEOUT, VAULT, connect, is_corrupt, transaction
 from mail_archive.core.identity import message_identity, normalize_message_id
 from mail_archive.core.imap import iter_header_fields, unfold
 from mail_archive.core.locks import hold_lock
@@ -245,8 +245,17 @@ class Vault:
 
         Returns:
             The connection, in rollback-journal mode, for the thread that opened it.
+
+        Raises:
+            VaultError: If an earlier build of mail-archive made it, with another schema.
         """
-        return connect(self.db_path, VAULT)
+        connection = connect(self.db_path, VAULT)
+        try:
+            check_records(connection, self.db_path)
+        except BaseException:
+            connection.close()
+            raise
+        return connection
 
     def folder_directory(self, folder: VaultFolder) -> Path:
         """Find a folder's directory.
@@ -475,36 +484,200 @@ def _query(root: Path, sql: str, *args: object) -> list[tuple]:
 def archived_accounts(root: Path, *, strict: bool = False) -> frozenset[str]:
     """List the accounts whose mail the vault holds, reading ``vault.db`` without changing it.
 
-    The config file must keep listing them, unless they are retired, since an account id names
-    the account's directories in the vault and so can't change (D7).
+    An account's mail is there when ``vault.db`` records a file or a job of it (a job is
+    journaled before its first file is written, D9 invariant 6), or when its directory under
+    ``Maildir/`` holds anything, as files a crash left before their rows do. The config file
+    must keep listing such an account, unless it is retired, since an account id names the
+    account's directories in the vault and so can't change (D7).
 
     Args:
         root: The vault's directory, from the config file.
-        strict: Refuse to answer when the vault's records can't be read: when the directory
-            above the vault is gone, as when its drive isn't connected, or when a vault (with
-            its marker) holds mail but ``vault.db`` is missing.
+        strict: Refuse to answer when the vault's records can't be read: when the vault is on
+            a drive that isn't connected, which :func:`_unreachable` tells, or when a vault
+            (with its marker) holds mail but ``vault.db`` is missing or has no records.
 
     Returns:
-        The account ids, or none when there's no ``vault.db``, as when the vault doesn't exist
-        yet or, unless ``strict``, is on a drive that isn't connected.
+        The account ids, or none when there's no vault, as when it doesn't exist yet or,
+        unless ``strict``, is on a drive that isn't connected.
 
     Raises:
         VaultError: If ``strict``, and the vault's records can't be read.
         sqlite3.Error: If ``vault.db`` can't be read.
     """
-    if strict and not (root / DB_FILE).is_file():
-        if not root.parent.is_dir():
-            raise VaultError(
-                f"can't tell which accounts' mail the vault at {root} holds, because "
-                f"{root.parent} doesn't exist; if the vault is on an external drive, connect it"
-            )
-        if (root / MARKER).is_file() and _holds_mail(root / MAILDIR):
-            raise VaultError(
-                f"the vault at {root} holds mail, but its {DB_FILE} is missing, so it can't "
-                "tell whose; run mail-archive rebuild-index to rebuild it from the files"
-            )
-    rows = _query(root, "SELECT DISTINCT account FROM messages")
-    return frozenset(account for (account,) in rows)
+    if strict:
+        _check_records_readable(root)
+    rows = _query(root, "SELECT account FROM messages UNION SELECT account FROM jobs")
+    held = {account for (account,) in rows}
+    if (root / MARKER).is_file():  # Only a vault's directories are an account's.
+        held |= _account_directories(root / MAILDIR)
+    return frozenset(held)
+
+
+def _account_directories(maildir: Path) -> set[str]:
+    """List the account directories under ``Maildir/`` that hold anything.
+
+    Args:
+        maildir: The vault's ``Maildir/``.
+
+    Returns:
+        Their names, each an account id; none when ``Maildir/`` isn't there.
+    """
+    try:
+        entries = list(os.scandir(maildir))
+    except FileNotFoundError, NotADirectoryError:
+        return set()
+    held = set()
+    for entry in entries:
+        if entry.name.startswith(".") or not _ACCOUNT_ID.fullmatch(entry.name):
+            continue
+        try:
+            if entry.is_dir() and any(not name.startswith(".") for name in os.listdir(entry.path)):
+                held.add(entry.name)
+        except OSError:
+            held.add(entry.name)  # It is there, though it can't be read: count it, to be safe.
+    return held
+
+
+#: The directories that drives are mounted in: a vault directly in one is at a drive's top, so
+#: when it is missing, its drive isn't connected (macOS's /Volumes, and Linux's /mnt and /media).
+_DRIVE_ROOTS: tuple[Path, ...] = (Path("/Volumes"), Path("/mnt"), Path("/media"))
+
+#: The directories that hold one directory of mounted drives per user, as Linux's udisks does.
+_USER_DRIVE_ROOTS: tuple[Path, ...] = (Path("/media"), Path("/run/media"))
+
+
+def _unreachable(root: Path) -> str | None:
+    """Say why the vault at a directory can't be reached, as when its drive isn't connected.
+
+    Args:
+        root: The vault's directory, from the config file.
+
+    Returns:
+        Why, or None when it is there, or when it has never been made.
+    """
+    if os.path.lexists(root) and not root.exists():
+        return f"it is a link to {os.readlink(root)}, which isn't there"
+    if root.exists():
+        return None
+    parent = Path(os.path.abspath(root)).parent
+    if not parent.is_dir():
+        return f"{parent} doesn't exist"
+    if parent in _DRIVE_ROOTS or parent.parent in _USER_DRIVE_ROOTS:
+        return f"it isn't there, and {parent} is where drives are mounted"
+    return None
+
+
+def _check_records_readable(root: Path) -> None:
+    """Make sure the vault's records can be read, for a question that can't wait for them.
+
+    Args:
+        root: The vault's directory, from the config file.
+
+    Raises:
+        VaultError: If the vault is on a drive that isn't connected, or holds mail while
+            ``vault.db`` is missing or has no records.
+        sqlite3.Error: If ``vault.db`` can't be read.
+    """
+    why = _unreachable(root)
+    if why is not None:
+        raise VaultError(
+            f"can't tell which accounts' mail the vault at {root} holds: {why}; if the vault is "
+            "on an external drive, connect it, and if that vault is gone for good, point the "
+            "vault key elsewhere, or take the account out of the config file by hand"
+        )
+    if not (root / MARKER).is_file() or not _holds_mail(root / MAILDIR):
+        return
+    if not (root / DB_FILE).is_file():
+        raise VaultError(
+            f"the vault at {root} holds mail, but its {DB_FILE} is missing, so it can't tell "
+            "whose; run mail-archive rebuild-index to rebuild it from the files"
+        )
+    if not _has_records(root / DB_FILE):
+        raise VaultError(
+            f"the vault at {root} holds mail, but its {DB_FILE} has no records (it is empty, or "
+            f"was never set up), so it can't tell whose; {MOVE_ASIDE}"
+        )
+
+
+def _has_records(path: Path) -> bool:
+    """Say whether a ``vault.db`` has its schema, reading it without changing what it records.
+
+    Args:
+        path: The file.
+
+    Returns:
+        True unless it is at schema version 0, as an empty file or one never migrated is.
+
+    Raises:
+        sqlite3.Error: If it can't be read.
+    """
+    uri = f"{path.resolve().as_uri()}?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT)) as connection:
+        connection.execute("PRAGMA synchronous = FULL")
+        connection.execute("PRAGMA fullfsync = ON")  # Does nothing off macOS.
+        return connection.execute("PRAGMA user_version").fetchone()[0] != 0
+
+
+def records_advice(error: BaseException) -> str:
+    """Say what to do about an error reading ``vault.db``, when moving it aside is the way on.
+
+    Args:
+        error: The error.
+
+    Returns:
+        ``"; "`` and :data:`MOVE_ASIDE`, when SQLite can't read the file at all or its schema
+        isn't this mail-archive's, as with one made by an earlier build; else an empty string.
+    """
+    if isinstance(error, sqlite3.Error) and (
+        is_corrupt(error) or str(error).startswith(("no such table", "no such column"))
+    ):
+        return f"; {MOVE_ASIDE}"
+    return ""
+
+
+def check_records(connection: sqlite3.Connection, path: Path) -> None:
+    """Make sure an open ``vault.db`` has the schema this mail-archive writes.
+
+    Its first migration changed before it was released, so a ``vault.db`` that an earlier build
+    made is at the same schema version with fewer tables and columns.
+
+    Args:
+        connection: ``vault.db``, migrated.
+        path: Its path, for the message.
+
+    Raises:
+        VaultError: If a table or column is missing.
+    """
+    tables = {
+        name
+        for (name,) in connection.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")
+    }
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(messages)")}
+    if "retired_accounts" not in tables or "missing_since" not in columns:
+        raise VaultError(
+            f"{path} was made by an earlier build of mail-archive, whose records differ from "
+            f"this one's: {MOVE_ASIDE}"
+        )
+
+
+def hold_vault_lock(root: Path, lock_dir: Path) -> AbstractContextManager[None]:
+    """Hold the lock of the vault at a directory, when there is a vault there.
+
+    Args:
+        root: The vault's directory, from the config file.
+        lock_dir: The app data dir's lock directory.
+
+    Returns:
+        A context manager that holds the vault's lock for its block, or does nothing when the
+        directory holds no vault.
+
+    Raises:
+        VaultError: If the vault's marker can't be read.
+        VaultBusy: If another command holds the lock, once the block is entered.
+    """
+    if not (root / MARKER).is_file():
+        return nullcontext()
+    return vault_lock(lock_dir, Vault(root, _read_marker(root)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -527,13 +700,37 @@ class RetiredAccount:
         """Say whether an account is this one: the same user on the same server.
 
         Args:
-            host: The account's IMAP server. Host names ignore case.
+            host: The account's IMAP server, compared as DNS compares names
+                (:func:`normal_host`).
             username: Its login, compared exactly, since a server may tell case apart.
 
         Returns:
             True if it is.
         """
-        return self.host.lower() == host.lower() and self.username == username
+        return normal_host(self.host) == normal_host(host) and self.username == username
+
+
+def normal_host(host: str) -> str:
+    """Spell a server's name the way DNS compares it, so two spellings of one name are equal.
+
+    Surrounding spaces and one trailing dot go, a name in Unicode becomes its ASCII form
+    (punycode, through IDNA, which also folds composed and decomposed letters together), and
+    letters are lowercased. Two names for one mailbox, such as ``imap.googlemail.com`` and
+    ``imap.gmail.com``, stay apart: only the server knows they are one.
+
+    Args:
+        host: The name, as given.
+
+    Returns:
+        Its comparable form.
+    """
+    text = host.strip()
+    text = text.removesuffix(".")
+    try:
+        text = text.encode("idna").decode("ascii")
+    except UnicodeError:
+        pass  # Not a name IDNA can encode; compared as it is.
+    return text.lower()
 
 
 def retired_accounts(root: Path) -> dict[str, RetiredAccount]:
@@ -562,8 +759,10 @@ def retire_account(
 ) -> RetiredAccount:
     """Record an account as retired, keeping its id for its mail in the vault (D7).
 
-    Nothing in the vault changes but this record. Retiring an account already retired records
-    it again, as of now.
+    Nothing in the vault changes but this record. Retiring an account already retired, as one
+    listed again whose resume didn't finish, records it again as of now, keeping the server and
+    user name first recorded. Another account can't take over that record: the id stays the
+    first account's.
 
     Args:
         root: The vault's directory.
@@ -576,18 +775,36 @@ def retire_account(
         What was recorded.
 
     Raises:
-        VaultError: If there's no ``vault.db``, which a vault that holds mail always has.
+        VaultError: If there's no ``vault.db``, which a vault that holds mail always has, or
+            the id is retired already for another user or server.
         sqlite3.Error: If ``vault.db`` can't be written.
     """
     path = root / DB_FILE
     if not path.is_file():
         raise VaultError(f"there's no vault.db in {root}, so there's no mail to retire")
-    retired = RetiredAccount(account, host, username, int(clock().timestamp()))
+    now = int(clock().timestamp())
     with closing(connect(path, VAULT)) as connection, transaction(connection):
+        row = connection.execute(
+            "SELECT host, username FROM retired_accounts WHERE account = ?", (account,)
+        ).fetchone()
+        if row is not None:
+            existing = RetiredAccount(account, row[0], row[1], now)
+            if not existing.matches(host, username):
+                raise VaultError(
+                    f"its id is retired already, for user {existing.username!r} on "
+                    f"{existing.host!r}, not {username!r} on {host!r}, so this isn't the account "
+                    "whose mail the vault keeps under it; that record stays as it is. Set the "
+                    "entry's host and user name back to the recorded ones, or take the entry "
+                    "out of the config file by hand"
+                )
+            connection.execute(
+                "UPDATE retired_accounts SET retired_at = ? WHERE account = ?", (now, account)
+            )
+            return existing
+        retired = RetiredAccount(account, host, username, now)
         connection.execute(
             "INSERT INTO retired_accounts (account, host, username, retired_at) "
-            "VALUES (?, ?, ?, ?) ON CONFLICT (account) DO UPDATE SET host = excluded.host, "
-            "username = excluded.username, retired_at = excluded.retired_at",
+            "VALUES (?, ?, ?, ?)",
             (retired.account, retired.host, retired.username, retired.retired_at),
         )
     return retired

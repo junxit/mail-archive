@@ -53,6 +53,7 @@ from mail_archive.config import (
     load_config,
     make_account,
     remove_account,
+    retirement_conflict,
     unused_color,
 )
 from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError, is_corrupt
@@ -73,11 +74,14 @@ from mail_archive.core.sync import (
 )
 from mail_archive.core.text import safe_line
 from mail_archive.core.vault import (
+    DB_FILE,
     MOVE_ASIDE,
     Checked,
+    RetiredAccount,
     Vault,
     VaultBusy,
     VaultError,
+    archived_accounts,
     doctor,
     open_vault,
     rebuild_index,
@@ -309,7 +313,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"mail-archive: error: {safe_line(str(error))}", file=sys.stderr)
         return 1
     except (ConfigError, CredentialError, OSError) as error:
-        print(f"mail-archive: error: {error}", file=sys.stderr)
+        # Through safe_line() as well (D20): a message can quote what vault.db records, such as
+        # a retired account's server, and a path can hold a folder's name.
+        print(f"mail-archive: error: {safe_line(str(error))}", file=sys.stderr)
         return 1
     except (DatabaseError, sqlite3.Error) as error:
         print(f"mail-archive: error: database: {error}", file=sys.stderr)
@@ -369,14 +375,15 @@ def _account_list(args: argparse.Namespace, path: Path) -> int:
 
 def _account_remove(args: argparse.Namespace, path: Path) -> int:
     config = _load(path, check_vault=False)
-    account = remove_account(args.id, path)  # Retires its id if the vault holds its mail (D7).
+    # Retires its id if the vault holds its mail (D7).
+    account, retired = remove_account(args.id, path)
     print(f"Removed account {account.id!r} from {path}.")
     if account.password_cmd is None:
         if delete_password(account.id):
             print("Deleted its password from the keychain.")
         else:
             print("The keychain had no password for it.")
-    if account.id in retired_accounts(config.vault):
+    if retired is not None:
         print(
             f"Its mail stays in the vault at {config.vault}, and the id {account.id!r} is "
             "retired: an account added with that id again, for the same user on the same "
@@ -813,7 +820,8 @@ def _doctor(args: argparse.Namespace, path: Path) -> int:
 
 def _rebuild_index(args: argparse.Namespace, path: Path) -> int:
     # Not checked against the vault: a vault.db that can't be read is what rebuild-index is for.
-    vault = open_vault(_load(path, check_vault=False).vault, rebuilding=True)
+    config = _load(path, check_vault=False)
+    vault = open_vault(config.vault, rebuilding=True)
     progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
     with vault_lock(data_dir() / LOCK_DIR, vault), _vault_db(vault) as vault_db:
         try:
@@ -821,6 +829,13 @@ def _rebuild_index(args: argparse.Namespace, path: Path) -> int:
         finally:
             if progress is not None:
                 progress.clear()
+    # vault.db's retirements can't be rebuilt from the files: name each id that now holds mail
+    # but is neither listed nor retired, as after vault.db was lost, so it can be retired again.
+    unlisted = sorted(
+        archived_accounts(vault.root)
+        - retired_accounts(vault.root).keys()
+        - {account.id for account in config.accounts}
+    )
     for found in report.changed:
         print(
             "  changed since it was archived; its record keeps the checksum of the bytes the "
@@ -843,7 +858,27 @@ def _rebuild_index(args: argparse.Namespace, path: Path) -> int:
         f"{report.added:,} records added, {report.updated:,} updated, "
         f"{len(report.missing):,} missing."
     )
-    return 2 if report.problems else 0
+    if unlisted:
+        print(safe_line(_to_retire_again(unlisted)))
+    return 2 if report.problems or unlisted else 0
+
+
+def _to_retire_again(unlisted: list[str]) -> str:
+    """Say which ids hold mail but are neither listed nor retired, and how to put each right."""
+    names = ", ".join(repr(account) for account in unlisted)
+    try:
+        example = check_account_field("id", unlisted[0])
+    except FieldError:
+        example = "<id>"  # Not an id the config could hold, as from a damaged vault.db.
+    return (
+        f"The vault holds mail of {names}, which the config file doesn't list and {DB_FILE} "
+        "doesn't record as retired. Every command but rebuild-index and the account commands "
+        "refuses until each is listed or retired again: for an account you removed, add it "
+        "again with the server "
+        f"and user name its mail came from (mail-archive account add --id {example}), then "
+        f"remove it (mail-archive account remove {example}), which retires its id again; for "
+        "an id you changed, change it back."
+    )
 
 
 def _count(count: int, noun: str) -> str:
@@ -882,11 +917,23 @@ def _account_add(args: argparse.Namespace, path: Path) -> int:
                 path, "accounts", f"there's already an account with the id {account_id!r}"
             )
         print(f"  {account_id!r} is already taken.")
+    retired = _retirement(config, account_id)
+    if retired is not None and interactive:
+        print(
+            f"  The id {account_id!r} is retired: its mail in the vault came from user "
+            f"{retired.username!r} on {retired.host!r}, and only that user on that server can "
+            "carry on with it."
+        )
     name = field(
         "name", args.name, label="Name", default=preset.name if preset.host else account_id
     )
     if preset.host is None:
-        host = field("host", args.host, label="IMAP server")
+        host = field(
+            "host",
+            args.host,
+            label="IMAP server",
+            default=None if retired is None else retired.host,
+        )
         tls = field("tls", args.tls, label="TLS: implicit or starttls", default="implicit")
         port = field("port", args.port, label="Port", default=str(DEFAULT_PORTS[tls]), parse=_port)
     else:  # The preset's server, unless an option overrides it.
@@ -894,7 +941,10 @@ def _account_add(args: argparse.Namespace, path: Path) -> int:
         tls = "implicit" if args.tls is None else args.tls
         port = DEFAULT_PORTS[tls] if args.port is None else args.port
     username = field(
-        "username", args.username, label="Username", default=preset.username_for(email)
+        "username",
+        args.username,
+        label="Username",
+        default=preset.username_for(email) if retired is None else retired.username,
     )
     color = field("color", args.color, label="Color", default=unused_color(config.accounts))
     password_cmd = args.password_cmd
@@ -918,6 +968,9 @@ def _account_add(args: argparse.Namespace, path: Path) -> int:
         account = make_account(fields)
     except FieldError as error:
         raise _UsageError(f"--{error.field.replace('_', '-')}: {error.problem}") from None
+    conflict = retirement_conflict(account, retired, config.vault)
+    if conflict is not None:  # Refused before the password is asked for, rather than after.
+        raise ConfigError(path, "accounts", conflict)
 
     if account.password_cmd is None:
         if preset.hint:
@@ -946,6 +999,14 @@ def _account_add(args: argparse.Namespace, path: Path) -> int:
             f"vault at {config.vault}."
         )
     return 0
+
+
+def _retirement(config: Config, account_id: str) -> RetiredAccount | None:
+    """Find an id's retirement, if the vault's records can be read; add checks it again."""
+    try:
+        return retired_accounts(config.vault).get(account_id)
+    except sqlite3.Error:
+        return None  # add_account reports what's wrong with vault.db.
 
 
 def _field[T](

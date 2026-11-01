@@ -266,11 +266,15 @@ the server sent:
 - a file moved to another folder's `cur/`, under the same name, takes its record along;
 - a folder directory renamed only in letter case keeps its records, which take the new name.
 
-Anything that isn't a vault file is left out and named. It exits with 0 when every file was
-indexed and every record's file is there, unchanged, and with 2 otherwise. The files themselves
-never change. A vault whose `vault.db` is missing refuses every other command until
-`rebuild-index` has run; then the next archive of each account fills in, from the header cache,
-what the files couldn't tell, with nothing fetched.
+Anything that isn't a vault file is left out and named. The ids of removed accounts (see Account
+ids never change, below) are kept only in `vault.db`, so the files can't give them back: it names
+each account whose mail the vault holds that the config file doesn't list, and says how to retire
+its id again, which is to add the account with the server and user name its mail came from, then
+remove it. It exits with 0 when every file was indexed, every record's file is there, unchanged,
+and every account is listed or retired, and with 2 otherwise. The files themselves never change.
+A vault whose `vault.db` is missing refuses every other command until `rebuild-index` has run;
+then the next archive of each account fills in, from the header cache, what the files couldn't
+tell, with nothing fetched.
 
 If `vault.db` can't be read at all ("file is not a database"), the commands say so: move it
 aside, such as by renaming it `vault.db.broken`, and keep it, since it may still hold records the
@@ -480,12 +484,29 @@ archived (decision D7).
   Its mail stays in the vault at /Users/me/MailArchive, and the id 'work' is retired: an account added with that id again, for the same user on the same server, carries on with it.
   ```
 
-  If it can't read the vault's records, because the vault is on a drive that isn't connected
-  or `vault.db` is missing, it refuses, rather than leave the id neither listed nor retired.
+  The vault holds an account's mail once `vault.db` records a file or an archive of it, or its
+  directory in `Maildir/` holds anything, such as files an interrupted archive left. When it
+  can't tell, `account remove` refuses, rather than leave the id neither listed nor retired:
+  while the vault's drive isn't connected (a folder on the drive, the drive's top such as
+  `/Volumes/Backup`, or a symbolic link to either), while `vault.db` is missing or has no
+  records, or while another command is using the vault. If the drive is gone for good, point
+  the `vault` key elsewhere, or take the entry out of the config file by hand. A drive mounted
+  anywhere but `/Volumes`, `/mnt`, `/media` or `/run/media/<user>`, such as at a mount point
+  from `/etc/fstab`, can leave an empty directory behind when it isn't connected, which looks
+  like a vault not made yet: then the removal goes through without retiring the id, and once the
+  drive is back, every command names the id; add the account again and remove it, which retires
+  it.
 - **Adding the id again resumes it.** `mail-archive account add --id <id>` for the same user on
   the same server carries on with the mail already in the vault, and the id is no longer
   retired. For another server or user name it refuses, naming both, so that two accounts' mail
-  never mixes under one id; choose another id for that account.
+  never mixes under one id; choose another id for that account. Server names compare the way the
+  connection spells them, so letter case, a trailing dot, and a Unicode name or its punycode
+  form all name one server; user names must match exactly, letter case included. In a terminal,
+  `account add` says so as soon as you give a retired id, and offers its server and user name as
+  the answers. While the vault's drive isn't connected, `account add` can't check, so the check
+  is made each time the config file is loaded as well: once the drive is back, an entry under a
+  retired id for another server or user, whether added then or written in by hand, makes every
+  command but `rebuild-index` and the `account` commands refuse, naming both.
 - **Every other id the vault holds must stay in the config file.** If the file leaves out an
   account whose mail is in the vault and whose id isn't retired, as after changing its id or
   deleting its entry by hand, every command that uses the config refuses to run and names the

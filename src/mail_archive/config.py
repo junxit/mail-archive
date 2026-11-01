@@ -52,14 +52,18 @@ from tomlkit.container import Container
 from tomlkit.items import AoT, Comment, Item, Null, Table, Whitespace
 from tomlkit.toml_document import TOMLDocument
 
-from mail_archive.core.db import is_corrupt
+from mail_archive.core.db import DatabaseError
 from mail_archive.core.files import write_atomically
+from mail_archive.core.sync import LOCK_DIR
+from mail_archive.core.text import safe_line
 from mail_archive.core.vault import (
     DB_FILE,
-    MOVE_ASIDE,
     RetiredAccount,
+    VaultBusy,
     VaultError,
     archived_accounts,
+    hold_vault_lock,
+    records_advice,
     resume_account,
     retire_account,
     retired_accounts,
@@ -332,6 +336,15 @@ def _check_id(value: object) -> str:
     return text
 
 
+def _check_host(value: object) -> str:
+    # A server name must print as itself, since messages show it (D20): no white space, no
+    # "/", and nothing that safe_line() would strip or replace, such as ESC or U+202E.
+    text = _string(value)
+    if not _HOST.fullmatch(text) or safe_line(text) != text:
+        raise _Invalid(f"{text!r} isn't a server name, such as imap.example.com")
+    return text
+
+
 def _check_port(value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise _Invalid(f"must be a whole number, not {_kind(value)}")
@@ -365,7 +378,7 @@ _FIELDS: Mapping[str, Callable[[object], object]] = {
     "name": _string,
     "email": _matching(_EMAIL, "an email address"),
     "color": _matching(_COLOR, "a color written as #rrggbb"),
-    "host": _matching(_HOST, "a server name, such as imap.example.com"),
+    "host": _check_host,
     "port": _check_port,
     "tls": _check_tls,
     "username": _string,
@@ -490,36 +503,110 @@ def check_vault_accounts(config: Config) -> None:
     An account id names its directories in the vault, so it can't change once mail is
     archived (D7). An id the vault knows, but that the config doesn't list and the vault doesn't
     record as retired, means one was changed, or the account was taken out of the file by hand
-    rather than with :func:`remove_account`, which retires it.
+    rather than with :func:`remove_account`, which retires it. And a listed account whose id is
+    retired must be the account it was retired for: the same user on the same server. However
+    it was listed again (with ``account add`` while the vault's drive wasn't connected, or by
+    hand), another would mix two accounts' mail under one id.
 
     Args:
         config: The settings.
 
     Raises:
-        ConfigError: If an account is missing, naming it, or ``vault.db`` can't be read.
+        ConfigError: If an account is missing, or listed under an id retired for another,
+            naming it; or if ``vault.db`` can't be read.
     """
     try:
         held = archived_accounts(config.vault)
         retired = retired_accounts(config.vault)
     except sqlite3.Error as error:
-        advice = f"; {MOVE_ASIDE}" if is_corrupt(error) else ""
         raise ConfigError(
-            config.path, "vault", f"{config.vault / DB_FILE} can't be read: {error}{advice}"
+            config.path,
+            "vault",
+            f"{config.vault / DB_FILE} can't be read: {error}{records_advice(error)}",
         ) from None
+    for account in config.accounts:
+        record = retired.get(account.id)
+        if record is not None and not record.matches(account.host, account.username):
+            raise ConfigError(config.path, "accounts", _not_retired_one(account, record, config))
     missing = sorted(held - retired.keys() - {account.id for account in config.accounts})
     if not missing:
         return
     names = ", ".join(repr(account) for account in missing)
+    add = (
+        f"add it back, with mail-archive account add --id {missing[0]}"
+        if _ACCOUNT_ID.fullmatch(missing[0])
+        else "add it back"
+    )
     raise ConfigError(
         config.path,
         "accounts",
         f"the vault at {config.vault} holds mail archived from "
         f"{'accounts' if len(missing) > 1 else 'account'} {names}, which this file doesn't "
         "list. An account id can't change once its mail is archived (decision D7): if you "
-        "changed an id, change it back; if you took an account out of the file, add it back, "
-        f"with mail-archive account add --id {missing[0]}. To stop using an account and keep "
-        "its mail, take it out with mail-archive account remove, which retires its id",
+        f"changed an id, change it back; if you took an account out of the file, {add}. To "
+        "stop using an account and keep its mail, take it out with mail-archive account "
+        "remove, which retires its id",
     )
+
+
+def retirement_conflict(
+    account: Account, retired: RetiredAccount | None, vault: Path
+) -> str | None:
+    """Say why an account can't be added under a retired id, if it can't.
+
+    Args:
+        account: The account to add.
+        retired: Its id's retirement, if the id is retired.
+        vault: The vault's directory, for the message.
+
+    Returns:
+        Why, if the account isn't the one the id was retired for; else None.
+    """
+    if retired is None or retired.matches(account.host, account.username):
+        return None
+    return (
+        f"can't add account {account.id!r}: the id is retired, and its mail in the vault at "
+        f"{vault} came from user {retired.username!r} on {retired.host!r}, not "
+        f"{account.username!r} on {account.host!r}"
+        f"{_user_case_note(retired.username, account.username)}. Add that user on that server "
+        "to carry on with that mail, or choose another id, so that two accounts' mail never "
+        "mixes under one (decision D7)"
+    )
+
+
+def _not_retired_one(account: Account, record: RetiredAccount, config: Config) -> str:
+    """Say that a listed account isn't the one its id was retired for.
+
+    Args:
+        account: The account in the config file.
+        record: Its id's retirement.
+        config: The settings.
+
+    Returns:
+        The message.
+    """
+    return (
+        f"account {account.id!r} is user {account.username!r} on {account.host!r}, but its id "
+        f"is retired for user {record.username!r} on {record.host!r}, whose mail the vault at "
+        f"{config.vault} keeps under it{_user_case_note(record.username, account.username)}. "
+        "Two accounts' mail must never mix under one id (decision D7): set this entry's host "
+        "and user name back to the recorded ones, or give this account another id"
+    )
+
+
+def _user_case_note(recorded: str, given: str) -> str:
+    """Point out user names that differ only in letter case, which a server may tell apart.
+
+    Args:
+        recorded: The user name recorded.
+        given: The one given.
+
+    Returns:
+        A clause to add to a message, or an empty string.
+    """
+    if recorded != given and recorded.casefold() == given.casefold():
+        return " (the user names differ only in letter case, which a server may tell apart)"
+    return ""
 
 
 def add_account(account: Account, path: Path | None = None) -> RetiredAccount | None:
@@ -551,18 +638,13 @@ def add_account(account: Account, path: Path | None = None) -> RetiredAccount | 
         retired = retired_accounts(config.vault).get(account.id)
     except sqlite3.Error as error:
         raise ConfigError(
-            path, "vault", f"{config.vault / DB_FILE} can't be read: {error}"
-        ) from None
-    if retired is not None and not retired.matches(account.host, account.username):
-        raise ConfigError(
             path,
-            "accounts",
-            f"can't add account {account.id!r}: the id is retired, and its mail in the vault at "
-            f"{config.vault} came from user {retired.username!r} on {retired.host}, not "
-            f"{account.username!r} on {account.host}. Add that user on that server to carry "
-            "on with that mail, or choose another id, so that two accounts' mail never mixes "
-            "under one (decision D7)",
-        )
+            "vault",
+            f"{config.vault / DB_FILE} can't be read: {error}{records_advice(error)}",
+        ) from None
+    conflict = retirement_conflict(account, retired, config.vault)
+    if conflict is not None:
+        raise ConfigError(path, "accounts", conflict)
     fields = {
         name: value for name, value in dataclasses.asdict(account).items() if value is not None
     }
@@ -571,34 +653,39 @@ def add_account(account: Account, path: Path | None = None) -> RetiredAccount | 
     logger.info("added account %s (%s) to %s", account.id, account.email, path)
     if retired is not None:
         # After the file is saved, so that the id is never both unlisted and not retired. If
-        # this fails, the id is listed and retired at once, which no check minds.
+        # this fails, the id is listed and retired at once, which the check allows, since the
+        # account is the one retired; and the add itself has succeeded, so it isn't undone.
         try:
             resume_account(config.vault, account.id)
-        except sqlite3.Error as error:
+        except (sqlite3.Error, DatabaseError) as error:
             logger.warning("couldn't take %s off the retired list: %s", account.id, error)
     return retired
 
 
-def remove_account(account_id: str, path: Path | None = None) -> Account:
+def remove_account(
+    account_id: str, path: Path | None = None
+) -> tuple[Account, RetiredAccount | None]:
     """Remove an account from the config file, leaving the keychain alone.
 
     An account whose mail is in the vault is retired first (D7). Its mail stays as it is, and
     ``vault.db`` records the id as retired, with the account's server and login, so that
     loading no longer asks for it, and only that user on that server can carry on with its mail
-    (:func:`add_account`).
+    (:func:`add_account`). The vault's lock is held meanwhile, so an archive under way can't
+    write the account's first records between the check and the save.
 
     Args:
         account_id: The id of the account to remove.
         path: The config file; the default is :func:`config_path`.
 
     Returns:
-        The account that was removed.
+        The account that was removed, and its id's retirement if the vault holds its mail.
 
     Raises:
         ConfigError: If the file isn't valid, has no account with this id, or can't be
-            written; or if it can't be told whether the vault holds the account's mail, as
-            when the vault's drive isn't connected or ``vault.db`` is lost. The file is left as
-            it was.
+            written; if it can't be told whether the vault holds the account's mail, as when
+            the vault's drive isn't connected or ``vault.db`` is lost; if another command is
+            using the vault; or if the id is retired already for another account. The file is
+            left as it was.
     """
     path = path or config_path()
     document, before, config, existed = _open_for_edit(path)
@@ -606,25 +693,34 @@ def remove_account(account_id: str, path: Path | None = None) -> Account:
     if index is None:
         raise ConfigError(path, "accounts", f"there's no account with the id {account_id!r}")
     removed = config.accounts[index]
-    # Retired before the file is saved, so that the id is never both unlisted and not retired.
     try:
-        if account_id in archived_accounts(config.vault, strict=True):
-            retire_account(config.vault, account_id, host=removed.host, username=removed.username)
-    except VaultError as error:
+        with hold_vault_lock(config.vault, data_dir() / LOCK_DIR):
+            # Retired before the file is saved, so the id is never both unlisted and not retired.
+            retired = None
+            if account_id in archived_accounts(config.vault, strict=True):
+                retired = retire_account(
+                    config.vault, account_id, host=removed.host, username=removed.username
+                )
+            _remove_account_entry(document, index)
+            expected = dict(before)
+            if "accounts" in document:
+                expected["accounts"] = [
+                    *before["accounts"][:index],
+                    *before["accounts"][index + 1 :],
+                ]
+            else:
+                del expected["accounts"]
+            _save(document, path, expected, existed)
+    except (VaultError, VaultBusy) as error:
         raise ConfigError(path, "vault", f"can't remove account {account_id!r}: {error}") from None
-    except sqlite3.Error as error:
+    except (sqlite3.Error, DatabaseError) as error:
         raise ConfigError(
-            path, "vault", f"{config.vault / DB_FILE} can't be read or written: {error}"
+            path,
+            "vault",
+            f"{config.vault / DB_FILE} can't be read or written: {error}{records_advice(error)}",
         ) from None
-    _remove_account_entry(document, index)
-    expected = dict(before)
-    if "accounts" in document:
-        expected["accounts"] = [*before["accounts"][:index], *before["accounts"][index + 1 :]]
-    else:
-        del expected["accounts"]
-    _save(document, path, expected, existed)
     logger.info("removed account %s (%s) from %s", removed.id, removed.email, path)
-    return removed
+    return removed, retired
 
 
 def _read(path: Path) -> str | None:

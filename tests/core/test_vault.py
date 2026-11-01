@@ -739,6 +739,143 @@ def test_archived_accounts_can_insist_on_knowing(tmp_path: Path, vault: Vault) -
         archived_accounts(vault.root, strict=True)
 
 
+def test_a_job_or_a_directory_is_an_accounts_mail_too(
+    tmp_path: Path, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A job is journaled before its first file, and a crash can leave files before their
+    rows: either one keeps the account's id its own (D7)."""
+    vault_db.execute(
+        "INSERT INTO jobs (kind, account, params, created_at, updated_at) "
+        "VALUES ('archive', 'journaled', '{}', 0, 0)"
+    )
+    vault_db.commit()
+    (vault.maildir / "left" / "INBOX" / "cur").mkdir(parents=True)
+    (vault.maildir / "empty").mkdir()
+    (vault.maildir / ".hidden" / "INBOX").mkdir(parents=True)
+    (vault.maildir / "Not an id" / "INBOX").mkdir(parents=True)
+
+    assert archived_accounts(vault.root) == {"journaled", "left"}
+
+    elsewhere = tmp_path / "not-a-vault"
+    (elsewhere / MAILDIR / "someone" / "INBOX").mkdir(parents=True)
+    assert archived_accounts(elsewhere) == frozenset()  # Without a marker, no account's.
+
+
+@pytest.mark.parametrize("empty", [True, False], ids=["zero bytes", "never set up"])
+def test_a_vault_db_without_records_cant_say_whose_mail_the_vault_holds(
+    vault: Vault, empty: bool
+) -> None:
+    """vault.db at schema version 0 reads as no mail, so a vault holding mail refuses."""
+    if empty:
+        (vault.root / DB_FILE).write_bytes(b"")
+    else:
+        with closing(sqlite3.connect(vault.root / DB_FILE)) as connection:
+            connection.execute("CREATE TABLE unrelated (x)")
+    assert archived_accounts(vault.root, strict=True) == frozenset()  # No mail yet: fine.
+    (vault.maildir / ACCOUNT / "INBOX" / "cur").mkdir(parents=True)
+    with pytest.raises(VaultError, match="has no records") as caught:
+        archived_accounts(vault.root, strict=True)
+    assert "move it aside" in str(caught.value)
+
+
+def test_a_vault_out_of_reach_is_told_from_one_never_made(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dangling link, a missing folder above, or a missing vault at a drive's top each mean
+    the drive isn't connected; a missing vault in a folder that is there was never made."""
+    volumes = tmp_path / "Volumes"
+    media = tmp_path / "run" / "media"
+    (media / "jade").mkdir(parents=True)
+    volumes.mkdir()
+    monkeypatch.setattr(vault_module, "_DRIVE_ROOTS", (volumes,))
+    monkeypatch.setattr(vault_module, "_USER_DRIVE_ROOTS", (media,))
+    (tmp_path / "link").symlink_to(volumes / "Backup" / "MailArchive")
+    unreachable = vault_module._unreachable
+
+    assert "is a link to" in str(unreachable(tmp_path / "link"))
+    assert "doesn't exist" in str(unreachable(volumes / "Backup" / "MailArchive"))
+    assert "where drives are mounted" in str(unreachable(volumes / "Backup"))
+    assert "where drives are mounted" in str(unreachable(media / "jade" / "Backup"))
+    assert unreachable(tmp_path / "MailArchive") is None
+    (tmp_path / "MailArchive").mkdir()
+    assert unreachable(tmp_path / "MailArchive") is None
+    for root in (tmp_path / "link", volumes / "Backup", media / "jade" / "Backup"):
+        with pytest.raises(VaultError, match="point the vault key elsewhere"):
+            archived_accounts(root, strict=True)
+
+
+U_LABEL = "mail.b" + chr(0xFC) + "cher.example"
+
+
+@pytest.mark.parametrize(
+    ("recorded", "given", "same"),
+    [
+        ("mail.work.example", "MAIL.Work.Example", True),
+        ("mail.work.example", "mail.work.example.", True),
+        ("mail.work.example", " mail.work.example ", True),
+        (U_LABEL, "mail.xn--bcher-kva.example", True),
+        (U_LABEL, "mail.bu" + chr(0x308) + "cher.example", True),
+        ("mail.stra" + chr(0xDF) + "e.example", "MAIL.STRASSE.EXAMPLE", True),
+        ("mail.work.example", "mail.work.example..", False),
+        ("mail.work.example", "imap.work.example", False),
+        ("imap.gmail.com", "imap.googlemail.com", False),
+    ],
+    ids=[
+        "letter case",
+        "trailing dot",
+        "spaces",
+        "punycode",
+        "decomposed",
+        "sharp s",
+        "two dots",
+        "another server",
+        "another name for one server",
+    ],
+)
+def test_a_server_name_compares_as_the_connection_spells_it(
+    recorded: str, given: str, same: bool
+) -> None:
+    """Python's connection encodes a name through IDNA, so spellings it makes one are one;
+    names only the server knows are one stay apart (D7: never mix two accounts' mail)."""
+    assert RetiredAccount(ACCOUNT, recorded, "jade", 0).matches(given, "jade") is same
+
+
+@pytest.mark.parametrize("username", ["Jade", "ja.de", "jade ", "jade@work.example"])
+def test_a_user_name_must_be_exactly_the_recorded_one(username: str) -> None:
+    """A server may tell user names apart by case, dots or spaces, so only the same one is."""
+    assert not RetiredAccount(ACCOUNT, "mail.work.example", "jade", 0).matches(
+        "mail.work.example", username
+    )
+
+
+def test_a_retirement_keeps_its_first_record(vault: Vault, vault_db: sqlite3.Connection) -> None:
+    """Retired again under another spelling of its server, it keeps the first spelling; for
+    another user or server, it refuses, so the record of where the mail came from stays."""
+    first = retire_account(vault.root, ACCOUNT, host="mail.work.example", username="jade")
+    again = retire_account(vault.root, ACCOUNT, host="MAIL.work.example.", username="jade")
+    assert (again.host, again.username) == ("mail.work.example", "jade")
+    for host, username in (("imap.other.example", "jade"), ("mail.work.example", "Jade")):
+        with pytest.raises(VaultError, match="its id is retired already, for user 'jade'"):
+            retire_account(vault.root, ACCOUNT, host=host, username=username)
+    assert retired_accounts(vault.root)[ACCOUNT].host == first.host
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["DROP TABLE retired_accounts", "ALTER TABLE messages DROP COLUMN missing_since"],
+    ids=["table", "column"],
+)
+def test_a_vault_db_from_an_earlier_build_is_refused_with_advice(
+    vault: Vault, vault_db: sqlite3.Connection, change: str
+) -> None:
+    """Migration 0001 changed before release; such a vault.db is moved aside and rebuilt."""
+    vault_db.execute(change)
+    vault_db.commit()
+    with pytest.raises(VaultError, match="earlier build of mail-archive") as caught:
+        vault.open_db()
+    assert "rebuild-index" in str(caught.value)
+
+
 def test_message_id_of_reads_only_the_header() -> None:
     """The Message-ID comes from the first header of that name, never from the body."""
     assert message_id_of(PLAIN) == "<lunch-friday@example.com>"
