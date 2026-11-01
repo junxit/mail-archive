@@ -333,7 +333,10 @@ run:
 That last round is there because a message moved during the sweep, into a folder already checked,
 would otherwise be found in no folder at all. When a round finds movement, the folders that moved
 are synced again and another round checks; after three rounds with movement in each, the sweep is
-left incomplete for the next sync to finish. `sync --folder` never completes a sweep.
+left incomplete for the next sync to finish. A `LIST` that leaves out a folder marks its mail no
+longer present, and that counts as movement too, so the next round's `LIST` has to agree before
+the sweep completes; a folder missing from one `LIST` and back in the next is fetched afresh.
+`sync --folder` never completes a sweep.
 
 **A sync that doesn't complete a sweep** keeps what it wrote: the mail it fetched, and the mail it
 found gone. A message gone from one folder may be in another the run never reached, so every write

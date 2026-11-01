@@ -28,8 +28,9 @@ LIST succeeded, listed INBOX, and listed no folder it sweeps under a name it gav
 every folder it swept succeeded, Trash and Junk included; and a final round of ``STATUS`` found
 no mail had arrived in or left any folder. That last round is there because a message moved
 during the sweep, into a folder already checked, would otherwise be found nowhere. A sweep keeps
-going round, up to :data:`MAX_SWEEP_ROUNDS` times, until a round finds nothing moved. Syncing
-one folder never completes an account sweep.
+going round, up to :data:`MAX_SWEEP_ROUNDS` times, until a round finds nothing moved. A LIST
+that leaves out a folder makes its mail gone, which counts as movement too, so another round's
+LIST has to agree. Syncing one folder never completes an account sweep.
 
 A run that doesn't complete a sweep can still mark messages no longer present: one that left a
 folder may be in another the run never reached. So every such write also sets the account's
@@ -490,6 +491,9 @@ class _AccountSync:
         self.clock = clock
         self.gmail = False
         self.condstore = False
+        # Whether the last LIST left out a folder and so made mail gone, which another must
+        # confirm: a folder missing from one LIST may be back in the next.
+        self.dropped = False
 
     # --- The account ------------------------------------------------------------------------
 
@@ -542,7 +546,9 @@ class _AccountSync:
                 return
             problem = self._missing(listed)
             swept = self._swept(listed)
-            moved = False
+            # Mail made gone by the LIST before this round counts as movement, so another
+            # round, with another LIST, has to agree before the sweep can complete.
+            moved, self.dropped = self.dropped, False
             for number, (folder_id, name) in enumerate(swept, start=1):
                 moved = self._sync_folder(folder_id, name, number, len(swept), result) or moved
             if result.failed:
@@ -639,6 +645,7 @@ class _AccountSync:
             ).rowcount
             if gone:
                 self._mark_dirty()
+                self.dropped = True
             self.cache.execute(
                 "UPDATE folders SET uidvalidity = NULL, uidnext = NULL, messages = NULL, "
                 "highest_modseq = NULL, last_complete_sweep = NULL, last_flags_sweep = NULL "

@@ -159,7 +159,8 @@ leaves the cache consistent, and the next sync carries on from there.
   account: every folder synced without an error in one run, Trash and Junk included. A failed
   folder, Ctrl-C, or `--folder` never completes one. If such a sync finds mail gone from a folder,
   no message shows as "only copy" until a sweep completes again, since that mail may have moved
-  to a folder the sync didn't reach.
+  to a folder the sync didn't reach. A folder that drops out of the server's folder list counts
+  as gone only once the list has been read again and agrees.
 - **Gmail.** Sync reads All Mail, Spam and Trash; INBOX and labels are views of All Mail. If
   Gmail's settings hide Spam or Trash from IMAP, sync warns, because it can't complete a sweep
   without them. Turn on "Show in IMAP" for both, in Gmail's settings under Labels.

@@ -1305,14 +1305,19 @@ def test_flags_after_a_reset_left_half_done_are_fetched_in_full(
 def test_a_folder_gone_from_the_list_takes_its_messages_with_it(
     cache: sqlite3.Connection, clock: Clock
 ) -> None:
-    """A folder deleted on the server is no longer listed, and its mail no longer present."""
+    """A folder deleted on the server is no longer listed, and its mail no longer present.
+
+    That takes a second LIST, which agrees, before the sweep completes.
+    """
     server = plain_server()
     server.add_message("Archive", note(1), internal_date=WHEN)
     assert run(server, cache, clock).swept
+    server.calls.clear()
 
     result = run(server, cache, clock, doctor=lambda s: Doctored(s, hide={"Archive"}))
 
     assert result.swept
+    assert server.calls.count("LIST") == 2
     assert folder_row(cache, "Archive")["listed"] == 0
     assert uids(cache, "Archive") == []
 
@@ -1321,6 +1326,33 @@ def test_a_folder_gone_from_the_list_takes_its_messages_with_it(
     assert run(server, cache, clock).swept
     assert uids(cache, "Archive") == [1]
     assert folder_row(cache, "Archive")["listed"] == 1
+
+
+def test_a_folder_missing_from_one_list_needs_another_to_agree(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A LIST that leaves a folder out makes its mail gone, which another LIST must confirm.
+
+    Here the folder is back in the next LIST, as after a passing fault on the server, so its
+    mail is present again before the sweep completes, rather than looking like the only copy.
+    """
+    server = plain_server()
+    server.add_message("Archive", INVOICE, internal_date=WHEN)
+    assert run(server, cache, clock).swept
+    lists: list[list[FolderInfo]] = []
+
+    def flaky(listed: list[FolderInfo]) -> list[FolderInfo]:
+        lists.append(listed)
+        if len(lists) > 1:
+            return listed
+        return [folder for folder in listed if folder.name != "Archive"]
+
+    result = run(server, cache, clock, doctor=lambda s: Doctored(s, folders=flaky))
+
+    assert result.swept
+    assert len(lists) > 1
+    assert present_in(cache, INVOICE_ID) == ["Archive"]
+    assert complete_sweep(cache) == stamp(clock)
 
 
 def test_a_folder_name_with_escape_sequences_is_stored_as_sent(
