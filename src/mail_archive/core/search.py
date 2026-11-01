@@ -61,12 +61,14 @@ from mail_archive.core.identity import normalize_address
 from mail_archive.core.state import (
     SERVER_BACKED_UP,
     SERVER_IN_VAULT,
+    UNMATCHED,
     VAULT_FOLDER_NAME,
     VAULT_ON_SERVER,
     VAULT_ONLY_COPY,
     VAULT_SCHEMA,
     MessageState,
     server_row_states,
+    unmatched_vault_rows,
     vault_row_states,
 )
 from mail_archive.core.text import replace_surrogates, safe_line
@@ -1050,11 +1052,31 @@ _FTS_COLUMNS = {
 #: The shortest text the trigram index can match.
 _TRIGRAM = 3
 
-#: Of a server row "s" in its folder "f": its body's row, when it has one.
+
+def _fts(term_field: Field, text: str) -> str:
+    """Write a text term as FTS5 syntax: a quoted string, with its column filter.
+
+    Quoting makes the text a string to find, whatever it holds: FTS5 reads nothing in it as
+    syntax, such as ``AND``, ``NEAR`` or ``*``.
+
+    Args:
+        term_field: Where the text must appear.
+        text: The text.
+
+    Returns:
+        The expression, such as ``sender : "kaur"``.
+    """
+    column = _FTS_COLUMNS[term_field]
+    phrase = '"' + text.replace('"', '""') + '"'
+    return phrase if column is None else f"{column} : {phrase}"
+
+
+#: Of a server row "s": its body's row, when it has one. It reads the folder's name itself
+#: rather than through "f", so that a term holding it can be tested before any folder is read.
 _SERVER_BODY = """b.account = s.account AND (
     (s.identity IS NOT NULL AND b.identity = s.identity)
-    OR (s.identity IS NULL AND b.folder = f.name AND b.uidvalidity = s.uidvalidity
-        AND b.uid = s.uid)
+    OR (s.identity IS NULL AND b.uidvalidity = s.uidvalidity AND b.uid = s.uid
+        AND b.folder = (SELECT name FROM folders WHERE id = s.folder_id))
 )"""
 
 #: Where a vault row "v" comes from, for a search: its folder "vf", its body "b" if indexed, and
@@ -1148,6 +1170,7 @@ def search(
     if isinstance(query, str):
         query = parse_query(query)
     sql, params = _Plan(query, account, tz).sql()
+    unmatched_vault_rows(cache)
     rows = cache.execute(sql, {**params, "limit": limit + 1, "offset": offset}).fetchall()
     page = rows[:limit]
     found = _hits(cache, [kind for kind, _ in page], [row_id for _, row_id in page])
@@ -1157,11 +1180,21 @@ def search(
 class _Plan:
     """A query's SQL: which rows each of its terms lets through, on each side of the union.
 
-    The server side reads header cache rows ``s`` in their folders ``f``; the vault side reads
-    vault rows ``v`` in their folders ``vf``, with their bodies ``b`` and the cache's rows ``o``
-    of them where they were archived from (:data:`_VAULT_ROWS`). A text term the trigram index
-    can match first finds its candidates through the index, as a CTE of each side's ids, so a
-    search never reads every row to find a word.
+    The server side reads header cache rows ``s``, in their folders ``f`` when a term needs
+    them; the vault side reads vault rows ``v`` in their folders ``vf``, with their bodies ``b``
+    and the cache's rows ``o`` of them where they were archived from (:data:`_VAULT_ROWS`).
+
+    - **Words find their candidates through the indexes**, so a search never reads every row to
+      find one. The words that must appear are looked up together, in one lookup of each index:
+      a message matches them when its cached headers hold them all, or its own bytes do, which
+      hold its headers too. That is every word in either, but for a message whose headers the
+      server decodes otherwise than its bytes say, such as one in a charset no decoder knows,
+      whose words are found only where they are all on one side. A negated word is looked up
+      on its own, since it leaves out a message that holds it in either.
+    - **The vault side** reads only vault rows that can lack a present server copy
+      (:func:`~mail_archive.core.state.unmatched_vault_rows`): those its words match, or all of
+      them for a query without words to look up. So it reads as many rows as match, however
+      many only copies the vault holds, and :data:`VAULT_ON_SERVER` tells each exactly.
     """
 
     def __init__(self, query: Query, account: str | None, tz: tzinfo | None) -> None:
@@ -1177,38 +1210,35 @@ class _Plan:
         self.server: list[str] = []
         self.vault: list[str] = []
         self.tz = tz
-        self.indexed = 0  # How many terms go through the index, which numbers their CTEs.
+        self.indexed = 0  # How many lookups go through the index, which numbers their CTEs.
+        self.folders = False  # Whether a term reads the server row's folder, "f".
+        # The terms the index finds together, in one lookup of each index: a message matches
+        # them all when its headers do, or its own bytes do, which hold its headers too. Each
+        # negated one is looked up on its own, as it must leave out a message that holds it in
+        # either.
+        together = [
+            term
+            for term in query.terms
+            if isinstance(term, TextTerm) and not term.negated and len(term.text) >= _TRIGRAM
+        ]
+        if together:
+            expression = " AND ".join(_fts(term.field, term.text) for term in together)
+            server, vault = self._indexed(expression, drive=True)
+            self.server.append(server)
+            self.vault.append(vault)
+        else:
+            # The vault side reads only the vault rows that can lack a present server copy,
+            # which search() keeps current (state.unmatched_vault_rows()), rather than test
+            # every vault row; VAULT_ON_SERVER then tells exactly.
+            self.vault.append(f"v.id IN temp.{UNMATCHED}")
         for term in query.terms:
+            if any(term is found for found in together):
+                continue
             server, vault = self._term(term)
             if term.negated:
                 server, vault = f"NOT ({server})", f"NOT ({vault})"
             self.server.append(server)
             self.vault.append(vault)
-        driven = any(
-            isinstance(term, TextTerm) and not term.negated and len(term.text) >= _TRIGRAM
-            for term in query.terms
-        )
-        if not driven:
-            # No term finds its candidates through the index, so the vault side would test
-            # every vault row for a present server copy. The vault rows that can lack one are
-            # fewer: those whose identity the server has no present row of, set against each
-            # other in one pass of each side's index, and those without an identity. Rows whose
-            # file is missing come too, and the vault side leaves them out.
-            self.ctes.append(
-                f"""gone AS MATERIALIZED (
-                    SELECT v.id FROM (
-                        SELECT account, identity FROM {VAULT_SCHEMA}.messages
-                        WHERE identity IS NOT NULL
-                        EXCEPT
-                        SELECT account, identity FROM server_messages
-                        WHERE identity IS NOT NULL AND present = 1
-                    ) AS absent CROSS JOIN {VAULT_SCHEMA}.messages v
-                        ON v.account = absent.account AND v.identity = absent.identity
-                    UNION ALL
-                    SELECT id FROM {VAULT_SCHEMA}.messages WHERE identity IS NULL
-                )"""  # noqa: S608 - a constant
-            )
-            self.vault.insert(0, "v.id IN gone")
 
     def sql(self) -> tuple[str, dict[str, object]]:
         """Write the statement.
@@ -1219,6 +1249,7 @@ class _Plan:
         server = " AND ".join(self.server)
         vault = " AND ".join(self.vault)
         with_ctes = f"WITH {', '.join(self.ctes)}" if self.ctes else ""
+        folders = "CROSS JOIN folders f ON f.id = s.folder_id" if self.folders else ""
         # "+s.present" keeps SQLite from reading the rows through the index of present rows
         # by identity, which holds nearly all of them: it would fetch each row on its own. A
         # term that goes through the trigram index drives this side by row id instead.
@@ -1226,7 +1257,7 @@ class _Plan:
             {with_ctes}
             SELECT kind, id FROM (
                 SELECT 0 AS kind, s.id AS id, s.internal_date AS sort_date
-                FROM server_messages s CROSS JOIN folders f ON f.id = s.folder_id
+                FROM server_messages s {folders}
                 WHERE +s.present = 1 AND (:account IS NULL OR s.account = :account)
                     AND {server}
                 UNION ALL
@@ -1266,7 +1297,7 @@ class _Plan:
         match term:
             case TextTerm(field=term_field, text=text):
                 if len(text) >= _TRIGRAM:
-                    return self._indexed(term_field, text)
+                    return self._indexed(_fts(term_field, text))
                 return self._like(term_field, text)
             case FlagTerm(flag=flag):
                 return self._flag(flag)
@@ -1289,24 +1320,26 @@ class _Plan:
                     f"coalesce(v.internal_date, o.internal_date, b.date) {operator} {moment}",
                 )
 
-    def _indexed(self, term_field: Field, text: str) -> tuple[str, str]:
-        """Match a text term through the trigram index.
+    def _indexed(self, fts: str, *, drive: bool = False) -> tuple[str, str]:
+        """Match text terms through the trigram indexes.
 
         The server side's candidates are the rows whose headers match, and the rows whose
-        message's body matches, by identity or by where it was fetched from. The vault side's
-        are the vault rows whose body matches, by the same keys or by their bytes, and those
-        whose header cache row, where they were archived from, matches.
+        message's body matches, by identity or by where it was fetched from. A vault row
+        matches by its own body, or, until its file is indexed, by the header cache's row of it
+        where it was archived from.
 
         Args:
-            term_field: Where the text must appear.
-            text: The text, three characters or more.
+            fts: An FTS5 expression of quoted strings (:func:`_fts`), ANDed when several.
+            drive: Whether these terms find the vault side's candidates, too: the vault rows
+                they match among those that can lack a present server copy, so that the vault
+                side reads as few rows as the matches, however many only copies the vault
+                holds. Otherwise the condition tests the body and the header row that the
+                vault side has joined.
 
         Returns:
             The two conditions.
         """
-        column = _FTS_COLUMNS[term_field]
-        phrase = '"' + text.replace('"', '""') + '"'
-        expression = self._param(phrase if column is None else f"{column} : {phrase}")
+        expression = self._param(fts)
         n = self.indexed
         self.indexed += 1
         # Each index is read once: the header rows that match, and the bodies that match. The
@@ -1318,7 +1351,7 @@ class _Plan:
         )
         self.ctes.append(
             f"""b{n} AS MATERIALIZED (
-                SELECT b.account, b.identity, b.folder, b.uidvalidity, b.uid, b.sha256
+                SELECT b.id, b.account, b.identity, b.folder, b.uidvalidity, b.uid, b.sha256
                 FROM body_index CROSS JOIN bodies b ON b.id = body_index.rowid
                 WHERE body_index MATCH {expression}
             )"""  # noqa: S608 - the value is a placeholder
@@ -1338,35 +1371,43 @@ class _Plan:
                 WHERE b{n}.folder IS NOT NULL AND s.identity IS NULL
             )"""  # noqa: S608 - names this plan made
         )
-        # A vault row matches by its body, or, until its file is indexed, by the cache's row of
-        # it where it was archived from. That row is no longer present for any vault row that
-        # the vault side can find, which has no present server copy.
+        if not drive:
+            body = f"ifnull(b.id IN (SELECT id FROM b{n}), 0)"  # noqa: S608 - a name this made
+            return f"s.id IN s{n}", f"({body} OR ifnull(o.id IN h{n}, 0))"
+        # The vault rows whose body matches, by its key (BodyKey.of), or whose header row where
+        # they were archived from, no longer present, does: only those that can lack a present
+        # server copy, as no other is on the vault side.
         self.ctes.append(
             f"""v{n} AS MATERIALIZED (
-                SELECT v.id FROM b{n} CROSS JOIN {VAULT_SCHEMA}.messages v
-                    ON v.account = b{n}.account AND v.identity = b{n}.identity
-                WHERE b{n}.identity IS NOT NULL
-                UNION
-                SELECT v.id FROM b{n}
-                    CROSS JOIN {VAULT_SCHEMA}.folders vf
-                        ON vf.account = b{n}.account AND vf.name = b{n}.folder
-                    CROSS JOIN {VAULT_SCHEMA}.messages v ON v.folder_id = vf.id
-                        AND v.uidvalidity = b{n}.uidvalidity AND v.uid = b{n}.uid
-                WHERE b{n}.folder IS NOT NULL AND v.identity IS NULL
-                UNION
-                SELECT v.id FROM b{n}
-                    CROSS JOIN {VAULT_SCHEMA}.folders vf ON vf.account = b{n}.account
-                    CROSS JOIN {VAULT_SCHEMA}.messages v
-                        ON v.folder_id = vf.id AND v.sha256 = b{n}.sha256
-                WHERE b{n}.sha256 IS NOT NULL
-                UNION
-                SELECT v.id FROM h{n} CROSS JOIN server_messages o ON o.id = h{n}.id
-                    CROSS JOIN folders g ON g.id = o.folder_id
-                    CROSS JOIN {VAULT_SCHEMA}.folders vf
-                        ON vf.account = g.account AND vf.name = g.name
-                    CROSS JOIN {VAULT_SCHEMA}.messages v ON v.folder_id = vf.id
-                        AND v.uidvalidity = o.uidvalidity AND v.uid = o.uid
-                WHERE o.present = 0
+                SELECT id FROM (
+                    SELECT v.id FROM b{n} CROSS JOIN {VAULT_SCHEMA}.messages v
+                        ON v.account = b{n}.account AND v.identity = b{n}.identity
+                    WHERE b{n}.identity IS NOT NULL
+                    UNION
+                    SELECT v.id FROM b{n}
+                        CROSS JOIN {VAULT_SCHEMA}.folders vf
+                            ON vf.account = b{n}.account AND vf.name = b{n}.folder
+                        CROSS JOIN {VAULT_SCHEMA}.messages v ON v.folder_id = vf.id
+                            AND v.uidvalidity = b{n}.uidvalidity AND v.uid = b{n}.uid
+                    WHERE b{n}.folder IS NOT NULL AND v.identity IS NULL
+                    UNION
+                    SELECT v.id FROM b{n}
+                        CROSS JOIN {VAULT_SCHEMA}.folders vf ON vf.account = b{n}.account
+                        CROSS JOIN {VAULT_SCHEMA}.messages v
+                            ON v.folder_id = vf.id AND v.sha256 = b{n}.sha256
+                    WHERE b{n}.sha256 IS NOT NULL
+                    UNION
+                    SELECT v.id FROM h{n} CROSS JOIN server_messages o ON o.id = h{n}.id
+                        CROSS JOIN folders g ON g.id = o.folder_id
+                        CROSS JOIN {VAULT_SCHEMA}.folders vf
+                            ON vf.account = g.account AND vf.name = g.name
+                        CROSS JOIN {VAULT_SCHEMA}.messages v ON v.folder_id = vf.id
+                            AND v.uidvalidity = o.uidvalidity AND v.uid = o.uid
+                    WHERE o.present = 0
+                )
+                -- "+": a filter of each match. As an index constraint, SQLite would try every
+                -- row of the table against each match.
+                WHERE +id IN temp.{UNMATCHED}
             )"""  # noqa: S608 - names this plan made
         )
         return f"s.id IN s{n}", f"v.id IN v{n}"
@@ -1427,6 +1468,7 @@ class _Plan:
             The two conditions. A server row is never only copy; a vault row the server has no
             copy of is never server only.
         """
+        self.folders = True  # SERVER_IN_VAULT matches by the folder's name.
         match state:
             case "server":
                 return f"NOT {SERVER_IN_VAULT}", "0"
@@ -1446,6 +1488,7 @@ class _Plan:
         Returns:
             The two conditions.
         """
+        self.folders = True
         use, label = _ROLES.get(name.lower(), (None, None))
         typed = self._param(name)
         special = self._param(use)

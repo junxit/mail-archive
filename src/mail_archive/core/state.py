@@ -49,7 +49,9 @@ and "only copy" as of the account's last complete sweep (:class:`Sweep`).
 **Connections.** The SQL here reads the header cache's connection with ``vault.db`` attached as
 the schema ``vault`` (:func:`attach_vault`), so one statement can join the two. Writing
 ``vault.db`` goes through its own connection, which keeps the vault's durability settings
-(:func:`record_server_gone`).
+(:func:`record_server_gone`). Each such connection keeps the vault rows that can lack a present
+server copy in a temp table (:func:`unmatched_vault_rows`), filled again whenever either
+database has changed, so that what reads the vault's side reads only those.
 
 Typical usage example:
 
@@ -440,11 +442,80 @@ def attach_vault(cache: sqlite3.Connection, vault: Vault | None) -> Iterator[sql
             vault.open_db().close()
         cache.execute(f"ATTACH DATABASE ? AS {VAULT_SCHEMA}", (str(path),))
         try:
+            _forget_unmatched(cache)
             cache.execute(f"PRAGMA main.cache_size = -{CACHE_PAGES_KIB:d}")
             cache.execute(f"PRAGMA {VAULT_SCHEMA}.cache_size = -{VAULT_PAGES_KIB:d}")
             yield cache
         finally:
+            _forget_unmatched(cache)
             cache.execute(f"DETACH DATABASE {VAULT_SCHEMA}")
+
+
+#: The temp table of :func:`unmatched_vault_rows`, in the connection's temp schema.
+UNMATCHED = "unmatched_vault_rows"
+
+#: When each connection's :data:`UNMATCHED` was filled, by ``id()``: both databases'
+#: ``PRAGMA data_version`` then, and the connection's ``total_changes`` once it was filled.
+#: :func:`attach_vault` forgets a connection's on both sides of its block, so an id that a
+#: closed connection's successor takes never finds one.
+_unmatched_as_of: dict[int, tuple[int, int, int]] = {}
+
+
+def _forget_unmatched(cache: sqlite3.Connection) -> None:
+    """Drop a connection's :data:`UNMATCHED`, so that the next search fills it afresh.
+
+    Args:
+        cache: The connection.
+    """
+    _unmatched_as_of.pop(id(cache), None)
+    cache.execute(f"DROP TABLE IF EXISTS temp.{UNMATCHED}")
+
+
+def unmatched_vault_rows(cache: sqlite3.Connection) -> str:
+    """Name a temp table holding every vault row that can lack a present server copy.
+
+    It holds the vault rows whose identity no present server row has, and those without an
+    identity, found in one pass that sets the vault's identities against the server's. Every
+    vault row the server has no present copy of is among them, with few others, so a search's
+    vault side tests only these, with :data:`VAULT_ON_SERVER`.
+
+    The table is filled again whenever either database may have changed since it was filled:
+    a commit by another connection, such as a sync's, changes the database's
+    ``PRAGMA data_version``, and a write by this connection its ``total_changes``. Each version
+    is read before the table is filled, so a commit during the fill only fills it again.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached (:func:`attach_vault`).
+
+    Returns:
+        The table's qualified name.
+    """
+    name = f"temp.{UNMATCHED}"
+    main = cache.execute("PRAGMA main.data_version").fetchone()[0]
+    attached = cache.execute(f"PRAGMA {VAULT_SCHEMA}.data_version").fetchone()[0]
+    filled = cache.execute(
+        "SELECT 1 FROM temp.sqlite_schema WHERE type = 'table' AND name = ?", (UNMATCHED,)
+    ).fetchone()
+    if filled and _unmatched_as_of.get(id(cache)) == (main, attached, cache.total_changes):
+        return name
+    cache.execute(f"CREATE TEMP TABLE IF NOT EXISTS {UNMATCHED} (id INTEGER PRIMARY KEY)")
+    cache.execute(f"DELETE FROM {name}")  # noqa: S608 - a constant
+    cache.execute(
+        f"""
+        INSERT OR IGNORE INTO {name} (id)
+        SELECT v.id FROM (
+            SELECT account, identity FROM {VAULT_SCHEMA}.messages WHERE identity IS NOT NULL
+            EXCEPT
+            SELECT account, identity FROM server_messages
+            WHERE identity IS NOT NULL AND present = 1
+        ) AS absent CROSS JOIN {VAULT_SCHEMA}.messages v
+            ON v.account = absent.account AND v.identity = absent.identity
+        UNION ALL
+        SELECT id FROM {VAULT_SCHEMA}.messages WHERE identity IS NULL
+        """  # noqa: S608 - built from constants
+    )
+    _unmatched_as_of[id(cache)] = (main, attached, cache.total_changes)
+    return name
 
 
 @dataclass(frozen=True, slots=True)
@@ -628,13 +699,15 @@ def folder_counts(cache: sqlite3.Connection, account: str) -> list[FolderCounts]
         counts[name] = FolderCounts(
             account, name, messages, in_vault, backed_up, as_of=as_of, stale=bool(stale)
         )
+    unmatched = unmatched_vault_rows(cache)
     for name, only_copy, unconfirmed in cache.execute(
         f"""
         SELECT name, sum(only), count(*) - sum(only) FROM (
             SELECT vf.id AS folder, {VAULT_FOLDER_NAME} AS name, {VAULT_ONLY_COPY} AS only
             FROM {VAULT_SCHEMA}.messages v
                 JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id
-            WHERE v.account = ? AND v.missing_since IS NULL AND NOT {VAULT_ON_SERVER}
+            WHERE v.id IN {unmatched} AND v.account = ? AND v.missing_since IS NULL
+                AND NOT {VAULT_ON_SERVER}
         )
         GROUP BY folder
         """,  # noqa: S608 - the fragments are constants

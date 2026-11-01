@@ -410,8 +410,13 @@ indexes are contentless FTS5 tables in `cache.db`, with the trigram tokenizer an
 in step by triggers on `server_messages`, so sync indexes headers as it writes them; and
 `body_index`, over what each message's own bytes say, keyed by identity, else by where it was
 fetched from, filled through `index_body()`: by `index_vault()` from archived files' text/plain
-parts, and by #8 from HTML. A text term finds its candidates through the indexes; one shorter
-than three characters falls back to `LIKE` over headers.
+parts, and by #8 from HTML. The words a query needs find their candidates together, in one
+lookup of each index: a message matches when its cached headers hold them all, or its own bytes
+do, which hold its headers too. A negated word is looked up on its own; one shorter than three
+characters falls back to `LIKE` over headers. The vault side reads only the vault rows that can
+lack a present server copy: the vault's identities set against the server's present ones in one
+pass, which each connection keeps until either database changes (`PRAGMA data_version`, or its
+own writes).
 
 ### 5.5 Sync
 

@@ -291,6 +291,10 @@ def test_field_operators_look_in_their_field(box: Mailbox) -> None:
 def test_every_term_must_match_and_negation_leaves_out(box: Mailbox) -> None:
     """Terms are ANDed; '-' leaves out what its term matches."""
     assert subjects(box, "cafe river") == [LUNCH_SUBJECT]
+    assert subjects(box, "river brisket") == [LUNCH_SUBJECT]  # A subject's word and a body's.
+    assert subjects(box, "from:ines brisket") == [LUNCH_SUBJECT]
+    assert subjects(box, "invoice attached") == []  # Not archived: its body isn't indexed.
+    assert subjects(box, "river -brisket") == []  # Left out by a word of its body.
     assert subjects(box, "cafe -river") == [MENU]
     assert subjects(box, "cafe -from:ines") == [MENU]
     assert subjects(box, "-cafe") == [ODD, NOTES, INVOICE_SUBJECT]
@@ -430,6 +434,36 @@ def test_results_come_newest_first_in_pages(box: Mailbox) -> None:
     ]
     dates = [hit.internal_date for hit in first.hits + second.hits + last.hits]
     assert dates == sorted(dates, reverse=True)
+
+
+def test_a_reader_sees_what_other_connections_commit(box: Mailbox, tmp_path: Path) -> None:
+    """A connection that stays open, as the TUI's does, never searches what it read before:
+    another connection's sync, or an archive into vault.db, shows in its next search."""
+    from mail_archive.core.db import CACHE, connect
+
+    reader = connect(tmp_path / "cache.db", CACHE)
+    try:
+        with attach_vault(reader, box.vault):
+            index_vault(reader, box.vault)
+            assert [h.state.glyph for h in search(reader, "zeppelin").hits] == ["▣"]
+            assert search(reader, "state:only").hits == []
+
+            box.server.expunge("INBOX", [2])  # The notes, archived.
+            box.sync()  # Through the other connection.
+            assert [h.state.glyph for h in search(reader, "zeppelin").hits] == ["⊘"]
+            assert [h.subject for h in search(reader, "state:only").hits] == [NOTES]
+
+            box.archive(folder="Archive")  # vault.db, through its own connection.
+            assert [h.state.glyph for h in search(reader, "has:attachment").hits] == ["▣"]
+
+            box.server.expunge("Archive", [1])
+            box.sync()
+            assert [h.subject for h in search(reader, "state:only").hits] == [
+                NOTES,
+                INVOICE_SUBJECT,
+            ]
+    finally:
+        reader.close()
 
 
 def test_a_search_can_keep_to_one_account(box: Mailbox) -> None:
