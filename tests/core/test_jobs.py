@@ -38,6 +38,7 @@ from mail_archive.core.jobs import (
     start_archive,
 )
 from mail_archive.core.models import RawMessage
+from mail_archive.core.sync import sync_account
 from mail_archive.core.vault import MAILDIR, Vault, doctor, open_vault, rebuild_index
 from mail_archive.demo.fake_server import FakeImapServer, FakeImapSession
 from mail_archive.demo.generator import AccountShape
@@ -2014,3 +2015,91 @@ def test_a_new_file_is_verified_right_after_its_write_and_a_found_one_isnt_read_
         "verify 1700000001-2:2,.eml",
         "write 1700000001-3:2,.eml",
     ]
+
+
+# --- Messages whose headers sync couldn't read (#56's minimal rows) ---------------------------
+
+
+class Unreadable:
+    """A session whose header rows for some messages can't be read, as the adapter leaves out a
+    reply it can't parse, so that sync gives those messages minimal rows (#56)."""
+
+    def __init__(self, session: object, uids: frozenset[int]) -> None:
+        """Wrap a session.
+
+        Args:
+            session: The session.
+            uids: The UIDs whose header rows can't be read.
+        """
+        self._session = session
+        self._uids = uids
+
+    def __getattr__(self, name: str) -> object:
+        """Pass every other call to the wrapped session.
+
+        Args:
+            name: The attribute.
+
+        Returns:
+            The wrapped session's attribute.
+        """
+        return getattr(self._session, name)
+
+    def fetch_headers(self, uids: Iterable[int]) -> list:
+        """Fetch header rows, leaving out the unreadable ones.
+
+        Args:
+            uids: The UIDs.
+
+        Returns:
+            The rows.
+        """
+        rows = self._session.fetch_headers(uids)  # type: ignore[attr-defined]
+        return [row for row in rows if row.uid not in self._uids]
+
+
+@pytest.mark.parametrize("gmail", [False, True], ids=["imap", "gmail"])
+def test_a_message_whose_headers_cant_be_read_is_archived_without_a_date(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection, gmail: bool
+) -> None:
+    """Its minimal row has no INTERNALDATE, so a date range leaves it out, and the account or its
+    folder saves it: its vault row has no date, nor on Gmail its labels, and the minimal row's
+    identity, so the next archive finds it in the vault, and so does rebuild-index's fill-in."""
+    if gmail:
+        server = FakeImapServer(gmail=True)
+        for gm_msgid, message in ((101, PLAIN), (102, INVOICE), (103, NEWSLETTER)):
+            server.add_message("INBOX", message, gm_msgid=gm_msgid, internal_date=WHEN)
+        folder = "[Gmail]/All Mail"
+    else:
+        server = plain_server(3)
+        folder = "INBOX"
+    with server.connect() as session:
+        assert sync_account(Unreadable(session, frozenset({2})), cache, ACCOUNT).swept
+    ((identity, size),) = cache.execute(
+        "SELECT m.identity, m.size FROM server_messages m JOIN folders f ON f.id = m.folder_id "
+        "WHERE f.name = ? AND m.unreadable_headers = 1 AND m.internal_date IS NULL",
+        (folder,),
+    ).fetchall()
+
+    dated = start_archive(vault, vault_db, cache, ACCOUNT, after=WHEN - timedelta(days=1))
+    assert dated.matched == 2  # Left out: it has no date to compare.
+    result = archive(server, cache, vault, vault_db)
+
+    assert result is not None and (result.archived, result.failed) == (3, 0)
+    row = rows(
+        vault_db, "SELECT internal_date, labels, identity, rfc822_size FROM messages WHERE uid = 2"
+    )
+    assert row == [(None, None, identity, size)]
+    again = start_archive(vault, vault_db, cache, ACCOUNT)
+    assert (again.job, again.matched, again.filled) == (None, 3, 0)
+    assert rows(vault_db, "SELECT count(*) FROM jobs WHERE state = 'active'") == [(0,)]
+    columns = "uid, gm_msgid, rfc822_size, identity, internal_date, labels"
+    before = rows(vault_db, f"SELECT {columns} FROM messages ORDER BY uid")  # noqa: S608
+    vault_db.close()
+    vault.db_path.unlink()
+    with closing(open_vault(vault.root, rebuilding=True).open_db()) as rebuilt:
+        rebuild_index(vault, rebuilt)
+        assert start_archive(vault, rebuilt, cache, ACCOUNT).filled == 3
+        assert rows(rebuilt, f"SELECT {columns} FROM messages ORDER BY uid") == before  # noqa: S608
+        assert start_archive(vault, rebuilt, cache, ACCOUNT).filled == 0
+        assert doctor(vault, rebuilt).problems == 0
