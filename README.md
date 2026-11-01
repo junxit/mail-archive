@@ -10,9 +10,10 @@ and reimplemented from scratch for the terminal in Python and [Textual](https://
 
 > **Proprietary.** All rights reserved. See [LICENSE](LICENSE).
 
-**Status:** Phase 1 has begun. You can add, list and remove accounts with `mail-archive account`,
-and `mail-archive` opens an empty three-pane shell. Phases 1–5 are planned as
-[GitHub milestones](https://github.com/junxit/mail-archive/milestones).
+**Status:** Phase 1 has begun. You can add, list, test and remove accounts with
+`mail-archive account`, and keep a local cache of every message's headers in step with the server
+with `mail-archive sync`. `mail-archive` opens an empty three-pane shell. Phases 1–5 are planned
+as [GitHub milestones](https://github.com/junxit/mail-archive/milestones).
 
 ---
 
@@ -115,6 +116,11 @@ uv run mail-archive account add --preset fastmail --id work --email me@fastmail.
 # List the accounts. Passwords never show
 uv run mail-archive account list
 
+# Log in to every account's server, or to one, and show its capabilities and folder count.
+# Nothing on the server changes
+uv run mail-archive account test
+uv run mail-archive account test personal
+
 # Remove an account from the config, and its password from the keychain.
 # Mail already archived from it stays in the vault
 uv run mail-archive account remove personal
@@ -126,6 +132,44 @@ uv run mail-archive --verbose account list
 `mail-archive account add --help` lists every option; each one sets the config key of the same
 name. Commands exit with 0 on success, 1 on an error, 2 on a usage error and 130 when
 interrupted.
+
+Sync:
+
+```bash
+# Bring the header cache up to date with every account's folders. Sync only reads the
+# server; it never changes anything there
+uv run mail-archive sync
+
+# One account, or one folder of it
+uv run mail-archive sync --account personal
+uv run mail-archive sync --account work --folder INBOX
+```
+
+A sync prints each folder where something changed, then a summary per account; on a terminal it
+also shows its progress. It exits with 0 when everything synced, 2 when it finished but an
+account or a folder failed, 1 when nothing could be synced, and 130 when interrupted. Ctrl-C
+leaves the cache consistent, and the next sync carries on from there.
+
+- **Cheap when quiet.** A folder where nothing changed costs one `STATUS` command. New mail is
+  fetched as headers only, 500 messages at a time. On a server without CONDSTORE, flag changes
+  are picked up by fetching every message's flags once an hour.
+- **One at a time.** Only one sync of an account runs at once, across the TUI and the command
+  line. A second one says a sync is already running and stops.
+- **Complete sweeps.** A message can only ever show as "only copy" after a complete sweep of its
+  account: every folder synced without an error in one run, Trash and Junk included. A failed
+  folder, Ctrl-C, or `--folder` never completes one. If such a sync finds mail gone from a folder,
+  no message shows as "only copy" until a sweep completes again, since that mail may have moved
+  to a folder the sync didn't reach. A folder that drops out of the server's folder list counts
+  as gone only once the list has been read again and agrees.
+- **Gmail.** Sync reads All Mail, Spam and Trash; INBOX and labels are views of All Mail. If
+  Gmail's settings hide Spam or Trash from IMAP, sync warns, because it can't complete a sweep
+  without them. Turn on "Show in IMAP" for both, in Gmail's settings under Labels.
+- **Gmail's folder size limits.** Gmail's "Folder size limits" setting, under Forwarding and
+  POP/IMAP, can show each IMAP folder only its newest 1,000, 2,000, 5,000 or 10,000 messages,
+  which hides older mail from sync. Leave it at "Do not limit the number of messages in an IMAP
+  folder". When All Mail, Trash or Spam shows exactly one of those counts, sync warns, naming the
+  folder, and doesn't complete the sweep, even if the folder really holds that many, until its
+  count changes. Trash matters as much as All Mail: mail there is still on the server.
 
 ---
 
@@ -239,6 +283,18 @@ Logs go to the `logs/` folder of the app data directory:
 - Passwords and message contents are never logged, even with `--verbose`.
 - The app creates the app data directory and `logs/` so that only you can open them.
 
+### The header cache
+
+`mail-archive sync` keeps its cache in the same app data directory:
+
+| Path | What it holds |
+|---|---|
+| `cache.db` | Each account's folders and the headers of their messages: senders, subjects, dates, flags and Gmail labels. SQLite, in WAL mode |
+| `locks/<account>.lock` | One empty file per account, which a running sync locks so that no second sync of that account starts |
+
+The cache is disposable. Deleting `cache.db` loses nothing but time: the next sync fetches every
+header again. It never holds message bodies, and it isn't the vault.
+
 ---
 
 ## How to Test
@@ -326,12 +382,17 @@ mail-archive/
 │   ├── config.py        config.toml: where things live, accounts, presets, comment-keeping edits
 │   ├── credentials.py   passwords: the keychain, or a password_cmd
 │   ├── core/            the library under the TUI and CLI; never imports Textual
+│   │   ├── db.py        SQLite connections, transactions and the migration runner
 │   │   ├── files.py     replacing a file in one step
+│   │   ├── identity.py  message identity, and Message-ID and address normalization
 │   │   ├── imap.py      the IMAP session protocol, its errors and decoding helpers
 │   │   ├── imap_adapter.py  the read-only session for real servers, over IMAPClient and TLS
 │   │   ├── imap_guard.py    the wire guard: refuses any command that could change a server
 │   │   ├── logs.py      log files and address hashing
-│   │   └── models.py    what IMAP sessions return: folders, header rows, messages
+│   │   ├── migrations/  the databases' schemas, as numbered SQL files (cache/ for cache.db)
+│   │   ├── models.py    what IMAP sessions return: folders, header rows, messages
+│   │   ├── sync.py      sync: the header cache, complete sweeps and the per-account lock
+│   │   └── text.py      safe_text(), which makes mail and server text safe to print
 │   ├── demo/
 │   │   ├── fake_server.py  an in-memory IMAP server, for tests and --demo
 │   │   └── generator.py    synthetic mail for the tests, benchmarks and demo mailbox
@@ -383,7 +444,7 @@ account in `mail-archive account list`, which deletes its keychain password. The
 # The config file: accounts and settings
 rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/mail-archive"
 
-# The app data directory: logs and the log salt
+# The app data directory: the header cache, the sync locks, the logs and the log salt
 rm -rf "$HOME/Library/Application Support/mail-archive"     # macOS
 rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/mail-archive"  # Linux, or anywhere XDG_DATA_HOME is set
 ```
@@ -423,4 +484,8 @@ this section will say how to remove it.
 - **The keychain needs a desktop session on Linux.** keyring stores passwords through the
   Secret Service. On a server without one, use a `password_cmd`.
 - **The databases need no setup.** From Phase 1 the app keeps two SQLite files that it
-  creates and migrates itself ([decisions D8](docs/decisions.md#d8-databases)).
+  creates and migrates itself ([decisions D8](docs/decisions.md#d8-databases)). The first,
+  the header cache, arrives with `sync`; it is disposable, and safe to delete.
+- **Server text is untrusted.** Folder names, subjects and anything else from a server or from
+  mail can hold escape sequences and other control characters. They are stripped before such
+  text reaches the terminal ([decisions D20](docs/decisions.md#d20-untrusted-text)).

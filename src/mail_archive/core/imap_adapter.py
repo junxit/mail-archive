@@ -21,8 +21,9 @@ into a log, a message, or an error's context.
 
 **Commands.** After login the session enables CONDSTORE where the server offers it, so that
 ``EXAMINE`` reports HIGHESTMODSEQ. It searches with ESEARCH where offered, so a folder's UIDs come
-back as ranges, not one long line. It never sends a non-synchronizing literal (LITERAL+), which the
-guard would refuse.
+back as ranges, not one long line. A fetch sends its UIDs as ranges too, and when they can't be
+joined into a set short enough for one command line, it sends several commands. It never sends a
+non-synchronizing literal (LITERAL+), which the guard would refuse.
 
 **Replies** are parsed with IMAPClient's parser, then decoded with the helpers in
 :mod:`mail_archive.core.imap` that the fake server uses too. FETCH replies are matched to their
@@ -39,13 +40,14 @@ Typical usage example:
 
 import binascii
 import contextlib
+import functools
 import imaplib
 import logging
 import operator
 import os
 import re
 import ssl
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from types import TracebackType
@@ -81,6 +83,7 @@ from mail_archive.core.models import (
     SelectInfo,
     normalize_flags,
 )
+from mail_archive.core.text import safe_text
 
 #: How a session encrypts its connection, spelled as the config's ``tls`` key spells it.
 type TlsMode = Literal["implicit", "starttls"]
@@ -98,6 +101,11 @@ MAX_SEARCH_UIDS = 10_000_000
 #: The deepest MIME tree a header row may describe. Real mail nests a few levels; a message
 #: whose tree goes deeper is left out as unreadable, so it can't exhaust the stack.
 MAX_MIME_DEPTH = 100
+
+#: The longest UID set one ``UID FETCH`` carries, in octets. RFC 7162, section 4, advises
+#: clients to keep a command line to about 8,192 octets; this leaves room for the rest of the
+#: line. A longer set, as UIDs that can't be joined into ranges make, goes in several commands.
+MAX_UID_SET_LENGTH = 7_000
 
 logger = logging.getLogger(__name__)
 
@@ -620,6 +628,8 @@ class ReadOnlyImapSession:
         self._selected: str | None = None
         # Each folder's name as the server sent it in LIST, so commands spell it the same way.
         self._wire_names: dict[str, bytes] = {}
+        # Names that the last LIST gave to more than one folder, so commands can't use them.
+        self._ambiguous: set[str] = set()
         # Folder names pass through IMAPClient as the server spells them; this class decodes.
         client.folder_encode = False
         names = self._call(client.capabilities)
@@ -641,14 +651,37 @@ class ReadOnlyImapSession:
     def list_folders(self) -> list[FolderInfo]:
         """List every folder, with ``LIST "" "*"``.
 
+        A folder listed twice under the same name, byte for byte, is one folder, and listed
+        once. But two folders can have names that decode alike, such as ``&2AA-``, which isn't
+        valid modified UTF-7 and so is read as written, and ``&-2AA-``. Both are listed, with a
+        warning, and until a LIST no longer shows both, a command naming them raises
+        :class:`ImapCommandError` rather than pick one.
+
+        INBOX in two spellings, such as ``INBOX`` and ``Inbox``, is listed twice too, with a
+        warning. INBOX still opens, since any spelling of it names INBOX (RFC 3501, section
+        5.1). But a server that breaks that rule can keep a folder ``Inbox`` apart from INBOX,
+        which nothing here could open, so both reach sync, whose check for repeated names then
+        completes no sweep.
+
         Returns:
-            The folders.
+            The folders, as the server listed them.
         """
         rows = self._call(self._client.list_folders)
         folders = []
+        listed: dict[str, bytes] = {}
+        sent: set[bytes] = set()
+        ambiguous: set[str] = set()
+        inboxes: list[bytes] = []
         for attributes, delimiter, wire in rows:
+            raw = wire.encode() if isinstance(wire, str) else wire
+            if raw in sent:
+                continue  # The same folder, listed again.
+            sent.add(raw)
             name = _folder_name(wire)
-            self._wire_names[name] = wire.encode() if isinstance(wire, str) else wire
+            if name == "INBOX":
+                inboxes.append(raw)  # Commands send INBOX however LIST spells it (_wire_name).
+            elif listed.setdefault(name, raw) != raw:
+                ambiguous.add(name)
             folders.append(
                 FolderInfo(
                     name=name,
@@ -656,6 +689,22 @@ class ReadOnlyImapSession:
                     attributes=frozenset(_text(attribute) for attribute in attributes or ()),
                 )
             )
+        if len(inboxes) > 1:
+            logger.warning(
+                "the server lists INBOX under %d spellings, %s; INBOX opens, but no sweep can "
+                "complete while the server lists more than one, so rename the folder that isn't "
+                "INBOX in another mail client",
+                len(inboxes),
+                ", ".join(safe_text(_text(raw)) for raw in inboxes),
+            )
+        for name in sorted(ambiguous):
+            logger.warning(
+                "the server lists more than one folder named %s; they can't be told apart, so "
+                "neither can be opened until one is renamed in another mail client",
+                safe_text(name),
+            )
+        self._wire_names.update(listed)
+        self._ambiguous = ambiguous
         return folders
 
     def status(self, folder: str) -> FolderStatus:
@@ -956,10 +1005,15 @@ class ReadOnlyImapSession:
 
         Raises:
             ImapCommandError: If the name can't be sent, because the server listed it in raw
-                8-bit bytes or with control characters.
+                8-bit bytes or with control characters, or under it listed more than one folder.
         """
         if folder.upper() == "INBOX":
             return b"INBOX"
+        if folder in self._ambiguous:
+            raise ImapCommandError(
+                "the server lists more than one folder with this name, so it can't tell which "
+                "one is meant; rename one of them in another mail client"
+            )
         wire = self._wire_names.get(folder)
         if wire is None:
             wire = imap_utf7.encode(folder)
@@ -1007,19 +1061,23 @@ class ReadOnlyImapSession:
         if uids == []:
             return []
         self._require_selected()
-        args = ["1:*" if uids is None else _uid_set(uids), f"({' '.join(items)})"]
-        if modifier is not None:
-            args.append(f"({modifier})")
-        data = self._call(lambda: self._command("UID", "FETCH", *args, reply="FETCH"))
         rows = []
-        for uid, reply in _fetch_replies(data, None if uids is None else set(uids)):
-            try:
-                rows.append(build(uid, reply))
-            except Exception as error:
-                # Whatever stops one message's reply being read costs only that message. The log
-                # names the problem, never the reply's contents.
-                why = f"no readable {error}" if isinstance(error, _Unreadable) else type(error)
-                logger.warning("left out UID %d, whose reply couldn't be read: %s", uid, why)
+        # One command per batch of UIDs short enough to send (MAX_UID_SET_LENGTH).
+        for batch in [None] if uids is None else _uid_batches(uids):
+            args = ["1:*" if batch is None else _uid_set(batch), f"({' '.join(items)})"]
+            if modifier is not None:
+                args.append(f"({modifier})")
+            data = self._call(
+                functools.partial(self._command, "UID", "FETCH", *args, reply="FETCH")
+            )
+            for uid, reply in _fetch_replies(data, None if batch is None else set(batch)):
+                try:
+                    rows.append(build(uid, reply))
+                except Exception as error:
+                    # Whatever stops one message's reply being read costs only that message. The
+                    # log names the problem, never the reply's contents.
+                    why = f"no readable {error}" if isinstance(error, _Unreadable) else type(error)
+                    logger.warning("left out UID %d, whose reply couldn't be read: %s", uid, why)
         return rows
 
     def _header_row(self, uid: int, reply: dict[bytes, object]) -> HeaderRow:
@@ -1135,6 +1193,32 @@ def _uid_set(uids: list[int]) -> str:
         previous = uid
     ranges.append((start, previous))
     return ",".join(str(low) if low == high else f"{low}:{high}" for low, high in ranges)
+
+
+def _uid_batches(uids: list[int]) -> Iterator[list[int]]:
+    """Split UIDs into batches whose sets, as :func:`_uid_set` writes them, fit in one command.
+
+    Args:
+        uids: The UIDs, ascending, without repeats, at least one.
+
+    Yields:
+        Consecutive runs of ``uids``, in order, each written in at most
+        :data:`MAX_UID_SET_LENGTH` octets. A range is never split.
+    """
+    start = 0  # Where the batch in hand starts.
+    length = 0  # How long its set is so far.
+    first = 0  # Where the range in hand starts.
+    for index in range(1, len(uids) + 1):
+        if index < len(uids) and uids[index] == uids[index - 1] + 1:
+            continue
+        low, high = uids[first], uids[index - 1]
+        size = len(str(low)) + (0 if low == high else 1 + len(str(high)))
+        if length and length + 1 + size > MAX_UID_SET_LENGTH:
+            yield uids[start:first]
+            start, length = first, 0
+        length += size + (1 if length else 0)
+        first = index
+    yield uids[start:]
 
 
 def _fetch_replies(data: list[object], wanted: set[int] | None) -> list[tuple[int, dict]]:
@@ -1337,13 +1421,15 @@ def _folder_name(wire: bytes | str) -> str:
 
     Returns:
         The decoded name, with any spelling of INBOX as ``"INBOX"``. A name that isn't valid
-        modified UTF-7 is read as plain text instead.
+        modified UTF-7 is read as plain text instead, including one that decodes to an
+        unpaired surrogate, which isn't text: it couldn't be stored or printed.
     """
     if isinstance(wire, str):
         name = wire
     else:
         try:
             name = imap_utf7.decode(wire)
+            name.encode("utf-8")  # Raises for an unpaired surrogate, such as from "&2AA-".
         except UnicodeError, ValueError:
             name = _text(wire)
     return "INBOX" if name.upper() == "INBOX" else name

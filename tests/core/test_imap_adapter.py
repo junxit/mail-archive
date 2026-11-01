@@ -34,6 +34,7 @@ from mail_archive.core.imap_adapter import (
     _body_part,
     _envelope,
     _esearch_uids,
+    _folder_name,
     _internal_date,
     _labels,
     _log_in,
@@ -656,6 +657,74 @@ def test_folder_names_are_decoded_and_sent_back_as_listed(
     assert b'STATUS "INBOX" (' in server.received
 
 
+def test_two_folders_whose_names_decode_alike_are_never_guessed_between(
+    server: ScriptedServer, session: ReadOnlyImapSession, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``&2AA-`` isn't modified UTF-7, so it reads as written; ``&-2AA-`` decodes to the same.
+
+    Both are listed, with a warning, and a command that names them raises instead of sending
+    one, for either could be meant. A later LIST that no longer shows both clears that.
+    """
+    server.replies["LIST"] = reply(
+        b'* LIST () "/" INBOX\r\n* LIST () "/" "&2AA-"\r\n* LIST () "/" "&-2AA-"\r\n'
+    )
+    with caplog.at_level(logging.WARNING, logger="mail_archive"):
+        names = [folder.name for folder in session.list_folders()]
+
+    assert names == ["INBOX", "&2AA-", "&2AA-"]
+    assert "more than one folder" in caplog.text
+    before = list(server.commands)
+    for command in (session.status, session.examine):
+        with pytest.raises(ImapCommandError, match="rename one of them in another mail client"):
+            command("&2AA-")
+    assert server.commands == before
+    session.status("INBOX")
+
+    server.replies["LIST"] = reply(b'* LIST () "/" INBOX\r\n* LIST () "/" "&-2AA-"\r\n')
+    assert [folder.name for folder in session.list_folders()] == ["INBOX", "&2AA-"]
+    session.status("&2AA-")
+    assert b'STATUS "&-2AA-" (' in server.received
+
+
+def test_a_folder_listed_twice_as_sent_is_one_folder(
+    server: ScriptedServer, session: ReadOnlyImapSession, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The same name, byte for byte, is the same folder: listed again, it is one entry."""
+    server.replies["LIST"] = reply(
+        b'* LIST () "/" INBOX\r\n* LIST () "/" Archive\r\n* LIST () "/" Archive\r\n'
+    )
+    with caplog.at_level(logging.WARNING, logger="mail_archive"):
+        names = [folder.name for folder in session.list_folders()]
+
+    assert names == ["INBOX", "Archive"]
+    assert caplog.text == ""
+    session.status("Archive")
+    assert b'STATUS "Archive" (' in server.received
+
+
+def test_inbox_in_another_spelling_is_listed_too(
+    server: ScriptedServer, session: ReadOnlyImapSession, caplog: pytest.LogCaptureFixture
+) -> None:
+    """INBOX in any case opens as INBOX (RFC 3501, section 5.1), yet both spellings are listed.
+
+    A server that breaks the rule can keep a folder "Inbox" apart from INBOX, which nothing
+    here could open. Listed, it reaches sync, whose check for repeated names then completes no
+    sweep. The warning says that INBOX opens, and to rename the other folder.
+    """
+    server.replies["LIST"] = reply(
+        b'* LIST (\\HasNoChildren) "/" INBOX\r\n* LIST () "/" Inbox\r\n* LIST () "/" Sent\r\n'
+    )
+    with caplog.at_level(logging.WARNING, logger="mail_archive"):
+        names = [folder.name for folder in session.list_folders()]
+
+    assert names == ["INBOX", "INBOX", "Sent"]
+    assert "Inbox" in caplog.text
+    assert "INBOX opens" in caplog.text
+    assert "rename the folder that isn't INBOX in another mail client" in caplog.text
+    session.status("Inbox")
+    assert b'STATUS "INBOX" (' in server.received
+
+
 def test_search_reads_esearch_ranges_and_plain_search(monkeypatch: pytest.MonkeyPatch) -> None:
     """With ESEARCH the UIDs come as ranges; without it, as a list. Both come back sorted."""
     for after_login in (AFTER_LOGIN, AFTER_LOGIN.replace(" ESEARCH", "")):
@@ -712,6 +781,38 @@ def test_uids_are_sent_as_ranges_of_what_was_asked(
     assert b"UID FETCH 1:3,7,9:10 (FLAGS MODSEQ)" in server.received
     assert _uid_set([5]) == "5"
     assert _uid_set([1, 3, 5]) == "1,3,5"
+
+
+def test_a_long_uid_set_goes_in_several_commands(
+    server: ScriptedServer, session: ReadOnlyImapSession
+) -> None:
+    """RFC 7162, section 4, advises keeping a command line to about 8,192 octets.
+
+    UIDs that aren't next to each other can't be joined into ranges, so a fetch of many of them
+    goes in several commands, each within that, and their rows come back as one list.
+    """
+    uids = list(range(1_000_001, 1_020_001, 2))  # 10,000 UIDs, no two adjacent.
+
+    def flags(tag: str, command: bytes) -> bytes:
+        asked: list[int] = []
+        for part in command.split(b" ")[3].split(b","):
+            low, _, high = part.partition(b":")
+            asked += range(int(low), int(high or low) + 1)
+        found = b"".join(
+            b"* %d FETCH (UID %d FLAGS () MODSEQ (1))\r\n" % (number, uid)
+            for number, uid in enumerate(asked, start=1)
+        )
+        return found + b"%s OK done\r\n" % tag.encode()
+
+    server.replies["UID FETCH"] = flags
+    session.examine("INBOX")
+
+    rows = session.fetch_flags(uids)
+
+    sent = [line for line in bytes(server.received).split(b"\r\n") if b" UID FETCH " in line]
+    assert len(sent) > 1
+    assert all(len(line) + len(b"\r\n") <= 8_192 for line in sent)
+    assert [row.uid for row in rows] == uids
 
 
 def test_fetch_messages_returns_the_exact_bytes(
@@ -1256,6 +1357,18 @@ def test_labels_are_decoded() -> None:
     for broken in (None, ((b"nested",),)):
         with pytest.raises(_Unreadable):
             _labels(broken)
+
+
+def test_a_name_that_decodes_to_an_unpaired_surrogate_is_read_as_written() -> None:
+    """IMAPClient decodes "&2AA-" to a lone surrogate, which isn't text; the name stays as sent.
+
+    Such a string can't go into SQLite or out to a terminal, so sync would trip over it.
+    """
+    assert _folder_name(b"Odd &2AA-") == "Odd &2AA-"
+    assert _folder_name(b"&2DzcAA-") == chr(0x1F000)  # A valid surrogate pair still decodes.
+    assert _labels((b"&2AA-",)) == {"&2AA-"}
+    for name in (_folder_name(b"&2AA-x"), *_labels((b"x&3AA-",))):
+        name.encode("utf-8")
 
 
 def test_esearch_ranges_are_expanded_within_a_limit() -> None:

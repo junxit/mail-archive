@@ -193,7 +193,9 @@ mail-archive/
 │   │   ├── imap.py             session protocol, its errors and decoding helpers
 │   │   ├── imap_adapter.py     read-only IMAPClient adapter: verified TLS, login, the session
 │   │   ├── imap_guard.py       the wire guard, which refuses any command that changes a server
-│   │   ├── sync.py             folder sync: UIDVALIDITY, CONDSTORE, expunge detection
+│   │   ├── identity.py         message identity; Message-ID and address normalization
+│   │   ├── text.py             safe_text(), the sanitizer for untrusted text (D20)
+│   │   ├── sync.py             folder sync, complete account sweeps, the per-account lock
 │   │   ├── vault.py            Maildir naming, atomic write, verify, rebuild
 │   │   ├── state.py            per-message state derivation
 │   │   ├── jobs.py             journaled archive, delete, archive and delete
@@ -227,6 +229,7 @@ mail-archive/
 <data dir>/mail-archive/              ~/Library/Application Support on macOS, the XDG data dir on Linux
 ├── cache.db                          header cache, folder sync state, FTS5 index; safe to drop
 ├── bodies/                           On Demand cache; evictable, never counted as a vault copy
+├── locks/                            <account>.lock, so two syncs of one account never run at once
 ├── log-salt                          salt for hashing addresses in logs; kept out of logs/
 └── logs/                             mail-archive.log, rotated daily, kept for 7 days
 
@@ -270,37 +273,101 @@ stateDiagram-v2
 | ⊘ | Only copy | A vault copy exists, and the last **complete** sweep of the account found the message in no folder. Matching is by `X-GM-MSGID`, or by Message-ID plus size. The server's Trash counts as a folder: archived mail waiting there shows ▣ with "server copy in Trash" until Trash is emptied |
 | • | On backup drive | Independent of the other three: a verified copy exists in the backup mirror |
 
-- **A partial or failed sweep never produces "only copy".** It keeps the previous state and marks
-  the folder stale. Unknown never counts as absent; gmail-archiver's tombstone pass and MailVault's
+- **A partial or failed sweep never produces "only copy".** The folder it was syncing stays stale.
+  A message it found gone from one folder may be in another it never reached, so once it marks any
+  message no longer present, the account stops reading as completely swept until a sweep
+  completes (§5.5). Unknown never counts as absent; gmail-archiver's tombstone pass and MailVault's
   database rules both work this way.
 - **When offline, the list header says how old the state is:** "as of 09:14".
 
 ### 5.5 Sync
 
-For each folder in an account:
+`core/sync.py` keeps `cache.db` in step with the server, through the read-only session alone. For
+each folder in an account:
 
-1. **`STATUS (UIDVALIDITY UIDNEXT MESSAGES HIGHESTMODSEQ)`.** If nothing changed, stop there. A
-   quiet mailbox costs one `STATUS` per folder.
-2. **`EXAMINE` (read-only).** If UIDVALIDITY changed, refetch the headers and rematch vault copies by
-   identity. Vault files are never renamed or deleted because of a UIDVALIDITY change.
-3. **New mail.** `UID FETCH <new UIDs> (FLAGS INTERNALDATE RFC822.SIZE ENVELOPE BODYSTRUCTURE
-   BODY.PEEK[HEADER.FIELDS (REFERENCES LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED)])` in
-   batches. Gmail also gets `X-GM-MSGID X-GM-THRID X-GM-LABELS`. References feeds threading, and
-   the other three fields let Insights tell automated mail apart. The session takes explicit UIDs
-   rather than `<last+1>:*`, which returns the newest message even when nothing is new.
-4. **Flag changes.** `UID FETCH 1:* (FLAGS) (CHANGEDSINCE <modseq>)` when the server has CONDSTORE.
-   Without it, a full `FLAGS` fetch runs on a slower schedule.
-5. **Expunges.** Diff `UID SEARCH ALL` against the known UIDs. (QRESYNC `VANISHED` can come later if
-   it's worth it.) A sweep that finishes without errors is marked complete. Only complete sweeps
-   can produce the "only copy" state.
-6. **Live updates.** IDLE on INBOX while the TUI is open (Phase 2).
+1. **`STATUS (UIDVALIDITY UIDNEXT MESSAGES HIGHESTMODSEQ)`.** The folder's row in the cache holds
+   what its last complete sweep left: the UIDVALIDITY of its rows, UIDNEXT and HIGHESTMODSEQ from
+   the `STATUS` that began that sweep, and how many of its messages are present. If all four
+   match, stop there: a quiet mailbox costs one `STATUS` per folder. MESSAGES is compared with
+   what the cache holds rather than with an earlier `STATUS`, so a server whose search
+   contradicts its own count is never taken at its word.
+2. **`EXAMINE` (read-only).** If UIDVALIDITY changed, the folder's old rows are marked superseded,
+   and every message is fetched again under the new one. In the same transaction the folder's
+   UIDNEXT, MESSAGES and HIGHESTMODSEQ are forgotten. So if the fetch fails, a later `STATUS`
+   that matches the old values, as one can after a glitch, can't pass the folder as unchanged,
+   and its flags are fetched in full rather than `CHANGEDSINCE` a mod-sequence that the new
+   UIDVALIDITY may have restarted. If UIDVALIDITY changed between `STATUS` and `EXAMINE`, the
+   folder keeps neither of `STATUS`'s UIDNEXT and HIGHESTMODSEQ, which count in the old
+   numbering, so the next sync starts it afresh. Once the fetch completes, the superseded copies
+   of messages found again are dropped, and vault copies are rematched by identity. Vault files
+   are never renamed or deleted because of a UIDVALIDITY change.
+3. **New mail.** When UIDNEXT or MESSAGES moved, `UID SEARCH ALL`, then `UID FETCH <new UIDs>
+   (FLAGS INTERNALDATE RFC822.SIZE ENVELOPE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (REFERENCES
+   LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED)])` in batches of 500, each batch written in one
+   transaction. Gmail also gets `X-GM-MSGID X-GM-THRID X-GM-LABELS`. References feeds threading,
+   and the other three fields let Insights tell automated mail apart. The session takes explicit
+   UIDs rather than `<last+1>:*`, which returns the newest message even when nothing is new.
+4. **Flag changes.** `UID FETCH 1:* (FLAGS) (CHANGEDSINCE <modseq>)` when the server has CONDSTORE,
+   from the HIGHESTMODSEQ the cache holds. Without it, `STATUS` can't see flag changes, so every
+   message's flags are fetched once an hour, even when `STATUS` shows nothing changed.
+5. **Expunges.** The UIDs the cache has that the search didn't return. Their rows stay, marked no
+   longer present. (QRESYNC `VANISHED` can come later if it's worth it.)
+6. **Done.** Only when every step succeeded does the folder get its new state and the time of its
+   last complete sweep. A folder that fails stays stale, and the next sync does it again. So does
+   one holding a message whose header row can't be read: that message is unknown, and unknown
+   never counts as absent.
+7. **Live updates.** IDLE on INBOX while the TUI is open (Phase 2).
+
+**Complete account sweeps.** Only a complete sweep of the account can produce the "only copy"
+state ([D9](decisions.md#d9-safety-invariants), invariant 3). A sweep is complete when, in one
+run:
+
+- `LIST` succeeds, lists INBOX, and gives no folder that sync sweeps a name it also gives another
+  folder, as `&2AA-` and `&-2AA-` would be once decoded. The adapter then refuses to open either,
+  rather than guess, and asks for one to be renamed in another mail client. INBOX and `Inbox`
+  count as such a pair too: INBOX still opens, as any spelling of it does, but a server that
+  keeps a folder `Inbox` apart from INBOX would hide the mail in it. A folder listed twice
+  under the same name, byte for byte, is one folder, and a repeated name that no swept folder
+  has, such as a Gmail label's, holds no mail of its own, so it doesn't count;
+- every swept folder succeeds, Trash and Junk included;
+- a last round of `STATUS` over every folder finds no mail arrived in or left any of them.
+
+That last round is there because a message moved during the sweep, into a folder already checked,
+would otherwise be found in no folder at all. When a round finds movement, the folders that moved
+are synced again and another round checks; after three rounds with movement in each, the sweep is
+left incomplete for the next sync to finish. A `LIST` that leaves out a folder marks its mail no
+longer present, and that counts as movement too, so the next round's `LIST` has to agree before
+the sweep completes; a folder missing from one `LIST` and back in the next is fetched afresh.
+`sync --folder` never completes a sweep.
+
+**A sync that doesn't complete a sweep** keeps what it wrote: the mail it fetched, and the mail it
+found gone. A message gone from one folder may be in another the run never reached, so every write
+that marks a message no longer present also sets the account's `dirty` flag, in the same
+transaction, and only a complete sweep clears it. The cache reads as completely swept only while
+`accounts.last_complete_sweep` is set and `dirty` is 0, and that is what "only copy" (#6) reads. A
+run that only adds mail leaves the last sweep standing: the cache still holds all that sweep found.
+
+**One sync per account.** A lock file per account, `locks/<account>.lock` in the app data dir
+(through filelock), keeps the TUI's sync and the CLI's apart. Whichever starts second says a sync
+is running and stops at once, before connecting.
 
 Folders are identified by SPECIAL-USE (`\Sent \Trash \Drafts \Junk \All \Archive`).
 
 For Gmail, sync sweeps the folders flagged `\All`, `\Trash` and `\Junk`. INBOX and user labels
 are views over `X-GM-LABELS`, not separately synced folders
 ([D2](decisions.md#d2-vault-file-format-eml-files-with-mailvault-style-names)). Because Trash and
-Spam are swept too, "only copy" means the message is gone from every folder.
+Spam are swept too, "only copy" means the message is gone from every folder. Gmail can be set not
+to show Trash or Spam over IMAP; then the mail there can't be counted, and no sweep is complete
+until it shows them again. Its "Folder size limits" setting can also cut each IMAP folder to its
+newest 1,000, 2,000, 5,000 or 10,000 messages, and `STATUS` and `SEARCH` agree with the cut, so
+older mail would look gone. While All Mail, Trash or Spam shows exactly one of those counts, no
+sweep is complete, and sync names the folder; one that really holds that many waits until its
+count changes. Trash matters as much as All Mail here, since mail in it is still on the server.
+
+**Identity.** `core/identity.py` holds the one definition of a message's identity: its
+`X-GM-MSGID` on Gmail, else its normalized Message-ID plus its RFC822.SIZE. Each cached row
+carries that key, and state (#6) and tags (#32) match on it. The same module normalizes addresses,
+for Explorer's sender groups (#11).
 
 ### 5.6 Archive-then-delete
 

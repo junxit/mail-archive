@@ -1,0 +1,1166 @@
+"""Sync: keep the header cache in step with every folder of an account, without changing anything.
+
+:func:`sync_account` reads a server through an :class:`~mail_archive.core.imap.ImapSession`,
+which can't change mail, and writes what it finds to ``cache.db`` (docs/PLAN.md §5.5). For each
+folder it sweeps:
+
+1. ``STATUS``. If UIDVALIDITY, UIDNEXT, MESSAGES and HIGHESTMODSEQ all match what the cache
+   holds, the folder is unchanged and the sync of it stops there, so a quiet mailbox costs one
+   ``STATUS`` per folder.
+2. ``EXAMINE``, read-only. Rows under any other UIDVALIDITY are marked superseded: their UIDs
+   are void, and the folder's messages are fetched again. Its UIDNEXT, MESSAGES and
+   HIGHESTMODSEQ are forgotten with them, so a fetch that fails is redone in full, flags
+   included. And if UIDVALIDITY changed between ``STATUS`` and ``EXAMINE``, the folder keeps
+   neither of ``STATUS``'s UIDNEXT and HIGHESTMODSEQ, which count in the old numbering. Vault
+   files are never touched.
+3. When mail arrived or left, ``UID SEARCH ALL``. UIDs the cache lacks are fetched as header
+   rows, by explicit UID, in batches (:data:`DEFAULT_BATCH_SIZE`); each batch is written in one
+   transaction. UIDs the cache has but the server doesn't were expunged, and are marked so.
+4. Flag changes: with CONDSTORE, ``CHANGEDSINCE`` the HIGHESTMODSEQ the cache holds. Without it,
+   ``STATUS`` can't see flag changes, so every message's flags are fetched once an hour
+   (:data:`FULL_FLAGS_INTERVAL`), even when ``STATUS`` shows nothing changed.
+5. Only when every step succeeded does the folder get its new state and its time of last
+   complete sweep. A folder that fails stays ``stale``, and the next sync does it again.
+
+**Complete sweeps.** "Only copy" may come only from a complete sweep of the account (decisions
+D9, invariant 3), so :attr:`AccountResult.swept` is set only when all of this holds in one run:
+LIST succeeded, listed INBOX, and listed no folder it sweeps under a name it gave another one;
+every folder it swept succeeded, Trash and Junk included; and a final round of ``STATUS`` found
+no mail had arrived in or left any folder. That last round is there because a message moved
+during the sweep, into a folder already checked, would otherwise be found nowhere. A sweep keeps
+going round, up to :data:`MAX_SWEEP_ROUNDS` times, until a round finds nothing moved. A LIST
+that leaves out a folder makes its mail gone, which counts as movement too, so another round's
+LIST has to agree. Syncing one folder never completes an account sweep.
+
+A run that doesn't complete a sweep can still mark messages no longer present: one that left a
+folder may be in another the run never reached. So every such write also sets the account's
+``dirty`` flag, in the same transaction, and only a complete sweep clears it. The cache reads as
+completely swept only while ``accounts.last_complete_sweep`` is set and ``dirty`` is 0.
+
+**Gmail.** INBOX and labels are views of All Mail, so only the ``\\All``, ``\\Trash`` and
+``\\Junk`` folders are swept, and labels come from ``X-GM-LABELS`` (D2). If Gmail is set not to
+show Trash or Spam over IMAP, mail there can't be counted, and no sweep is complete. Nor is one
+while All Mail, Trash or Spam holds exactly one of :data:`GMAIL_FOLDER_LIMITS`, the counts that
+Gmail's "Folder size limits" setting can cut a folder to, hiding its older mail.
+
+**Interruptions.** Every write is a transaction, so Ctrl-C, or an exception raised by the
+progress callback to cancel, leaves the cache consistent. What was fetched stays; the folder
+in hand stays stale and is finished by the next sync.
+
+**One sync per account.** :func:`account_lock` holds a per-account file lock, which the caller
+takes before connecting, so the TUI's sync and the CLI's never run at once for one account.
+
+**Progress.** Core never prints. Sync reports :data:`SyncEvent` values to a callback, which the
+CLI and the TUI each display in their own way.
+
+Typical usage example:
+
+    with account_lock(data_dir() / LOCK_DIR, account.id):
+        with open_session(account) as session:
+            result = sync_account(session, cache, account.id, progress=show)
+"""
+
+import json
+import logging
+import re
+import sqlite3
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import filelock
+
+from mail_archive.core.db import transaction
+from mail_archive.core.identity import message_identity, normalize_address, normalize_message_id
+from mail_archive.core.imap import ImapCommandError, ImapConnectionError, ImapError, ImapSession
+from mail_archive.core.models import Address, FlagRow, FolderInfo, FolderStatus, HeaderRow
+from mail_archive.core.text import safe_text
+
+#: How many header rows one ``UID FETCH`` asks for.
+DEFAULT_BATCH_SIZE = 500
+
+#: How many messages' flags one ``UID FETCH (FLAGS)`` asks for, in the hourly flags fetch.
+FLAGS_BATCH_SIZE = 5_000
+
+#: Without CONDSTORE, how often every message's flags are fetched to find flag changes.
+FULL_FLAGS_INTERVAL = timedelta(hours=1)
+
+#: The most rounds of ``STATUS`` an account sweep takes to find a round where nothing moved.
+MAX_SWEEP_ROUNDS = 3
+
+#: The lock files' directory, in the app data dir.
+LOCK_DIR = "locks"
+
+#: The folders sync sweeps on Gmail, by SPECIAL-USE. The rest are views of All Mail (D2).
+GMAIL_SWEPT = ("\\All", "\\Trash", "\\Junk")
+
+#: The counts Gmail's "Folder size limits" setting can cut each IMAP folder to, keeping the
+#: newest messages. STATUS and SEARCH agree with the cut, so a swept folder (All Mail, Trash or
+#: Spam) at exactly one of them may be hiding older mail, and no sweep is complete.
+GMAIL_FOLDER_LIMITS = frozenset({1_000, 2_000, 5_000, 10_000})
+
+_GMAIL_NAMES = {"\\All": "All Mail", "\\Trash": "Trash", "\\Junk": "Spam"}
+_ACCOUNT_ID = re.compile(r"[a-z0-9][a-z0-9-]*")
+_INT64 = 2**63 - 1
+
+logger = logging.getLogger(__name__)
+
+
+class SyncAlreadyRunning(Exception):
+    """Another sync of the account, in this process or another, holds its lock."""
+
+
+@contextmanager
+def account_lock(lock_dir: Path, account: str) -> Iterator[None]:
+    """Hold an account's sync lock for a block, or fail at once if another sync holds it.
+
+    The lock is a file, ``<lock_dir>/<account>.lock``, locked with ``flock`` through filelock,
+    so it holds across processes and threads, and the system releases it if the process dies.
+    The file itself stays, empty, for the next sync. Where the filesystem has no ``flock``,
+    taking the lock fails: filelock's fallback, a soft lock, would outlive a crash and stop
+    every later sync.
+
+    Args:
+        lock_dir: The directory for lock files: the app data dir's :data:`LOCK_DIR`. It is
+            created if it doesn't exist.
+        account: The account id.
+
+    Yields:
+        Nothing; the lock is held until the block ends.
+
+    Raises:
+        SyncAlreadyRunning: If another sync holds the lock.
+        ValueError: If ``account`` isn't an account id.
+        OSError: If the lock can't be taken, as where the filesystem has no ``flock``.
+    """
+    if not _ACCOUNT_ID.fullmatch(account):
+        raise ValueError(f"not an account id: {account!r}")
+    lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = filelock.FileLock(lock_dir / f"{account}.lock", mode=0o600, fallback_to_soft=False)
+    try:
+        lock.acquire(blocking=False)
+    except filelock.Timeout:
+        raise SyncAlreadyRunning(f"a sync of account {account!r} is already running") from None
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+@dataclass(slots=True)
+class FolderResult:
+    """What syncing one folder found, over every round of a sweep.
+
+    Attributes:
+        folder: The folder's name, as the server spells it. Untrusted text (D20).
+        new: Messages added to the cache.
+        changed: Messages whose flags or labels changed.
+        removed: Messages no longer on the server.
+        reset: Whether the folder's UIDVALIDITY changed, so it was fetched again.
+        unreadable: Messages on the server whose header row couldn't be read.
+        unchanged: Whether ``STATUS`` showed nothing had changed, every time.
+        error: Why the folder couldn't be synced, or None if it was. Untrusted text, since it
+            can quote the server.
+    """
+
+    folder: str
+    new: int = 0
+    changed: int = 0
+    removed: int = 0
+    reset: bool = False
+    unreadable: int = 0
+    unchanged: bool = True
+    error: str | None = None
+
+    def absorb(self, other: FolderResult) -> None:
+        """Add a later round's result for the same folder to this one.
+
+        Args:
+            other: The later result.
+        """
+        self.new += other.new
+        self.changed += other.changed
+        self.removed += other.removed
+        self.reset = self.reset or other.reset
+        self.unreadable = other.unreadable
+        self.unchanged = self.unchanged and other.unchanged
+        self.error = other.error
+
+
+@dataclass(slots=True)
+class AccountResult:
+    """What syncing an account did.
+
+    Attributes:
+        account: The account id.
+        folders: Each folder synced, in order.
+        swept: Whether this run completed a sweep of the account, which "only copy" needs.
+        error: Why the sync stopped early, such as a dropped connection, or None. Untrusted
+            text, since it can quote the server.
+        incomplete: Why no account sweep was completed, or None when one was. Untrusted text,
+            since it can name the server's folders or quote the server.
+    """
+
+    account: str
+    folders: list[FolderResult] = field(default_factory=list)
+    swept: bool = False
+    error: str | None = None
+    incomplete: str | None = None
+
+    @property
+    def failed(self) -> list[FolderResult]:
+        """The folders that couldn't be synced."""
+        return [folder for folder in self.folders if folder.error is not None]
+
+    def record(self, result: FolderResult) -> None:
+        """Add a folder's result, merging it with that folder's earlier rounds.
+
+        Args:
+            result: The result.
+        """
+        for earlier in self.folders:
+            if earlier.folder == result.folder:
+                earlier.absorb(result)
+                return
+        self.folders.append(result)
+
+
+@dataclass(frozen=True, slots=True)
+class FolderStarted:
+    """A folder's sync has begun.
+
+    Attributes:
+        account: The account id.
+        folder: The folder's name. Untrusted text (D20).
+        number: Its place in this round, from 1.
+        count: How many folders this round syncs.
+    """
+
+    account: str
+    folder: str
+    number: int
+    count: int
+
+
+@dataclass(frozen=True, slots=True)
+class HeadersFetched:
+    """Another batch of a folder's new header rows is in the cache.
+
+    Attributes:
+        account: The account id.
+        folder: The folder's name. Untrusted text (D20).
+        fetched: How many of the folder's new messages have been fetched so far.
+        total: How many there are to fetch.
+    """
+
+    account: str
+    folder: str
+    fetched: int
+    total: int
+
+
+@dataclass(frozen=True, slots=True)
+class FolderFinished:
+    """A folder's sync has ended, in this round.
+
+    Attributes:
+        account: The account id.
+        result: What this round found in the folder: a copy of its own, which later rounds
+            don't change.
+    """
+
+    account: str
+    result: FolderResult
+
+
+#: What sync reports to its progress callback.
+type SyncEvent = FolderStarted | HeadersFetched | FolderFinished
+
+
+def _now() -> datetime:
+    """Tell the time.
+
+    Returns:
+        The current time, in UTC.
+    """
+    return datetime.now(UTC)
+
+
+def sync_account(
+    session: ImapSession,
+    cache: sqlite3.Connection,
+    account: str,
+    *,
+    folder: str | None = None,
+    progress: Callable[[SyncEvent], object] | None = None,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    clock: Callable[[], datetime] = _now,
+) -> AccountResult:
+    """Sync an account's folders into the header cache, and sweep the account if asked.
+
+    The caller holds the account's :func:`account_lock`, and owns the session and the cache:
+    this function neither opens nor closes them. Server errors don't raise: they end up in the
+    result, a folder's in its :class:`FolderResult` and a dropped connection's in
+    :attr:`AccountResult.error`.
+
+    Args:
+        session: A logged-in session on the account's server.
+        cache: The cache, from :func:`mail_archive.core.db.connect` with the ``CACHE`` schema.
+        account: The account id.
+        folder: Sync only this folder, which never completes an account sweep. None sweeps
+            the whole account. ``INBOX`` matches in any case.
+        progress: Called with each :data:`SyncEvent`, outside any transaction. To cancel the
+            sync, raise from it; the exception comes out of this function, with the cache left
+            consistent.
+        batch_size: How many header rows each ``UID FETCH`` asks for.
+        clock: Tells the time, for the cache's timestamps and the hourly flags fetch.
+
+    Returns:
+        What the sync did, folder by folder, and whether it completed an account sweep.
+
+    Raises:
+        ValueError: If ``batch_size`` is below 1.
+        sqlite3.Error: If the cache can't be written.
+    """
+    if batch_size < 1:
+        raise ValueError(f"the batch size must be at least 1, not {batch_size}")
+    return _AccountSync(session, cache, account, progress, batch_size, clock).run(folder)
+
+
+class _OutOfRange(ValueError):
+    """A number from the server doesn't fit in an SQLite integer."""
+
+
+def _int64(value: int | None) -> int | None:
+    """Check that a number from the server fits in an SQLite integer.
+
+    Args:
+        value: The number, or None.
+
+    Returns:
+        The number.
+
+    Raises:
+        _OutOfRange: If it is negative or doesn't fit.
+    """
+    if value is not None and not 0 <= value <= _INT64:
+        raise _OutOfRange(value)
+    return value
+
+
+def _json(values: Iterable[object]) -> str:
+    """Write a list as compact JSON, keeping non-ASCII characters as they are.
+
+    Args:
+        values: The items.
+
+    Returns:
+        The JSON array.
+    """
+    return json.dumps(list(values), ensure_ascii=False, separators=(",", ":"))
+
+
+def _batches[T](items: Sequence[T], size: int) -> Iterator[Sequence[T]]:
+    """Split a sequence into runs of at most ``size`` items.
+
+    Args:
+        items: The items.
+        size: The most in one run.
+
+    Yields:
+        Each run, in order.
+    """
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
+
+
+@dataclass(slots=True)
+class _Snapshot:
+    """What the cache holds for a folder, as of its last complete sweep.
+
+    Attributes:
+        uidvalidity: The UIDVALIDITY of its rows.
+        uidnext: UIDNEXT from the STATUS that began that sweep.
+        messages: How many of its messages were present at the end of it.
+        highest_modseq: HIGHESTMODSEQ from that STATUS, or None without CONDSTORE.
+        last_flags_sweep: When every message's flags were last fetched, in Unix seconds.
+    """
+
+    uidvalidity: int | None
+    uidnext: int | None
+    messages: int | None
+    highest_modseq: int | None
+    last_flags_sweep: int | None
+
+    def same_mail(self, status: FolderStatus) -> bool:
+        """Whether the folder holds the mail the cache has: none arrived, left or was renumbered.
+
+        Arrivals move UIDNEXT on, and anything leaving without one lowers MESSAGES.
+
+        Args:
+            status: The folder's STATUS now.
+
+        Returns:
+            True if UIDVALIDITY, UIDNEXT and MESSAGES all match.
+        """
+        return (status.uidvalidity, status.uidnext, status.messages) == (
+            self.uidvalidity,
+            self.uidnext,
+            self.messages,
+        )
+
+
+# The columns of server_messages that a header row fills, in the order of _INSERT's values.
+_INSERT = """
+INSERT INTO server_messages (
+    account, folder_id, uidvalidity, uid, identity, message_id, gm_msgid, gm_thrid, labels,
+    flags, internal_date, size, subject, from_name, from_address, to_names, to_addresses,
+    cc_names, cc_addresses, date, has_attachment, in_reply_to, refs, list_unsubscribe,
+    precedence, auto_submitted
+) VALUES (
+    :account, :folder_id, :uidvalidity, :uid, :identity, :message_id, :gm_msgid, :gm_thrid,
+    :labels, :flags, :internal_date, :size, :subject, :from_name, :from_address, :to_names,
+    :to_addresses, :cc_names, :cc_addresses, :date, :has_attachment, :in_reply_to, :refs,
+    :list_unsubscribe, :precedence, :auto_submitted
+)
+ON CONFLICT (folder_id, uidvalidity, uid) DO UPDATE SET
+    identity = excluded.identity,
+    message_id = excluded.message_id,
+    gm_msgid = excluded.gm_msgid,
+    gm_thrid = excluded.gm_thrid,
+    labels = excluded.labels,
+    flags = excluded.flags,
+    internal_date = excluded.internal_date,
+    size = excluded.size,
+    subject = excluded.subject,
+    from_name = excluded.from_name,
+    from_address = excluded.from_address,
+    to_names = excluded.to_names,
+    to_addresses = excluded.to_addresses,
+    cc_names = excluded.cc_names,
+    cc_addresses = excluded.cc_addresses,
+    date = excluded.date,
+    has_attachment = excluded.has_attachment,
+    in_reply_to = excluded.in_reply_to,
+    refs = excluded.refs,
+    list_unsubscribe = excluded.list_unsubscribe,
+    precedence = excluded.precedence,
+    auto_submitted = excluded.auto_submitted,
+    present = 1,
+    superseded = 0
+"""
+
+# Changes a present message's flags and, on Gmail, labels, counting only real changes.
+_UPDATE_FLAGS = """
+UPDATE server_messages SET flags = :flags, labels = coalesce(:labels, labels)
+WHERE folder_id = :folder_id AND uidvalidity = :uidvalidity AND uid = :uid AND present = 1
+    AND (flags IS NOT :flags OR labels IS NOT coalesce(:labels, labels))
+"""
+
+
+class _AccountSync:
+    """One run of sync over one account: its folder list, then its folders, round by round."""
+
+    def __init__(
+        self,
+        session: ImapSession,
+        cache: sqlite3.Connection,
+        account: str,
+        progress: Callable[[SyncEvent], object] | None,
+        batch_size: int,
+        clock: Callable[[], datetime],
+    ) -> None:
+        """Set up the run.
+
+        Args:
+            session: The session.
+            cache: The cache.
+            account: The account id.
+            progress: The progress callback, if any.
+            batch_size: Header rows per fetch.
+            clock: The clock.
+        """
+        self.session = session
+        self.cache = cache
+        self.account = account
+        self.progress = progress
+        self.batch_size = batch_size
+        self.clock = clock
+        self.gmail = False
+        self.condstore = False
+        # Whether the last LIST left out a folder and so made mail gone, which another must
+        # confirm: a folder missing from one LIST may be back in the next.
+        self.dropped = False
+
+    # --- The account ------------------------------------------------------------------------
+
+    def run(self, only: str | None) -> AccountResult:
+        """Sync one folder, or sweep the account.
+
+        Args:
+            only: The one folder to sync, or None for a sweep.
+
+        Returns:
+            What the run did.
+        """
+        result = AccountResult(self.account)
+        with transaction(self.cache):
+            self.cache.execute(
+                "INSERT INTO accounts (id) VALUES (?) ON CONFLICT DO NOTHING", (self.account,)
+            )
+        try:
+            capabilities = self.session.capabilities()
+            self.gmail = "X-GM-EXT-1" in capabilities
+            self.condstore = "CONDSTORE" in capabilities
+            listed = self._list()
+            if only is None:
+                self._sweep(listed, result)
+            else:
+                self._one_folder(listed, only, result)
+        except ImapError as error:
+            # The connection is gone, or the server refused LIST: nothing more can be read.
+            result.error = str(error)
+            result.incomplete = result.incomplete or "the sync stopped early"
+            logger.warning("sync of %s stopped: %s", self.account, safe_text(result.error))
+        return result
+
+    def _sweep(self, listed: list[FolderInfo], result: AccountResult) -> None:
+        """Sync every folder the account sweeps, round after round until nothing moves.
+
+        Args:
+            listed: The folders from LIST.
+            result: Where to record what happens.
+        """
+        problem: str | None = None
+        for round_number in range(1, MAX_SWEEP_ROUNDS + 1):
+            if self.gmail and not any(
+                folder.selectable and folder.special_use == "\\All" for folder in listed
+            ):
+                result.error = result.incomplete = (
+                    "Gmail's All Mail isn't shown over IMAP, so there is nothing to sync; turn "
+                    "on 'Show in IMAP' for it in Gmail's settings, under Labels"
+                )
+                return
+            problem = self._missing(listed)
+            swept = self._swept(listed)
+            # Mail made gone by the LIST before this round counts as movement, so another
+            # round, with another LIST, has to agree before the sweep can complete.
+            moved, self.dropped = self.dropped, False
+            for number, (folder_id, name) in enumerate(swept, start=1):
+                moved = self._sync_folder(folder_id, name, number, len(swept), result) or moved
+            if result.failed:
+                count = len(result.failed)
+                result.incomplete = f"{count} folder{'s' if count > 1 else ''} couldn't be synced"
+                return
+            if not moved:
+                break
+            if round_number == MAX_SWEEP_ROUNDS:
+                result.incomplete = (
+                    "mail kept arriving or moving during the sync, so the sweep isn't complete; "
+                    "the next sync will finish it"
+                )
+                return
+            listed = self._list()
+        if problem is None and self.gmail:
+            problem = self._size_limited()
+        if problem is not None:
+            result.incomplete = problem
+            logger.warning("no complete sweep of %s: %s", self.account, safe_text(problem))
+            return
+        with transaction(self.cache):
+            self.cache.execute(
+                "UPDATE accounts SET last_complete_sweep = ?, dirty = 0 WHERE id = ?",
+                (self._stamp(), self.account),
+            )
+        result.swept = True
+        logger.info("completed a sweep of %s", self.account)
+
+    def _one_folder(self, listed: list[FolderInfo], name: str, result: AccountResult) -> None:
+        """Sync one folder, which never counts as a sweep of the account.
+
+        Args:
+            listed: The folders from LIST.
+            name: The folder asked for.
+            result: Where to record what happens.
+        """
+        wanted = "INBOX" if name.upper() == "INBOX" else name
+        swept = {folder_name: folder_id for folder_id, folder_name in self._swept(listed)}
+        if wanted not in swept:
+            if not any(folder.name == wanted for folder in listed):
+                why = "the server lists no such folder"
+            elif self.gmail:
+                why = "on Gmail, INBOX and labels are views of All Mail, which sync covers"
+            else:
+                why = "it can't hold messages"
+            choices = ", ".join(sorted(swept)) or "none"
+            result.error = f"can't sync folder {wanted!r}: {why}; the folders to sync: {choices}"
+            result.incomplete = result.error
+            return
+        self._sync_folder(swept[wanted], wanted, 1, 1, result)
+        result.incomplete = "only one folder was synced, which isn't a sweep of the account"
+
+    def _list(self) -> list[FolderInfo]:
+        """List the folders, and record them in the cache.
+
+        Folders the list no longer shows, or that sync no longer sweeps, lose their messages
+        and their state, so if they come back they are fetched afresh.
+
+        Returns:
+            The folders.
+        """
+        listed = self.session.list_folders()
+        rows = [
+            {
+                "account": self.account,
+                "name": folder.name,
+                "delimiter": folder.delimiter,
+                "special_use": folder.special_use,
+                "selectable": int(folder.selectable),
+                "swept": int(self._sweeps(folder)),
+            }
+            for folder in listed
+        ]
+        with transaction(self.cache):
+            self.cache.execute("UPDATE folders SET listed = 0 WHERE account = ?", (self.account,))
+            self.cache.executemany(
+                """
+                INSERT INTO folders (account, name, delimiter, special_use, selectable, swept)
+                VALUES (:account, :name, :delimiter, :special_use, :selectable, :swept)
+                ON CONFLICT (account, name) DO UPDATE SET
+                    delimiter = excluded.delimiter,
+                    special_use = excluded.special_use,
+                    selectable = excluded.selectable,
+                    swept = excluded.swept,
+                    listed = 1
+                """,
+                rows,
+            )
+            gone = self.cache.execute(
+                "UPDATE server_messages SET present = 0 WHERE present = 1 AND folder_id IN ("
+                "SELECT id FROM folders WHERE account = ? AND (listed = 0 OR swept = 0))",
+                (self.account,),
+            ).rowcount
+            if gone:
+                self._mark_dirty()
+                self.dropped = True
+            self.cache.execute(
+                "UPDATE folders SET uidvalidity = NULL, uidnext = NULL, messages = NULL, "
+                "highest_modseq = NULL, last_complete_sweep = NULL, last_flags_sweep = NULL "
+                "WHERE account = ? AND (listed = 0 OR swept = 0)",
+                (self.account,),
+            )
+        return listed
+
+    def _sweeps(self, folder: FolderInfo) -> bool:
+        """Whether sync sweeps a folder.
+
+        Args:
+            folder: The folder.
+
+        Returns:
+            True for every folder that can hold messages, except that on Gmail only the
+            ``\\All``, ``\\Trash`` and ``\\Junk`` folders are swept.
+        """
+        if not folder.selectable:
+            return False
+        return folder.special_use in GMAIL_SWEPT if self.gmail else True
+
+    def _swept(self, listed: list[FolderInfo]) -> list[tuple[int, str]]:
+        """Find the cache ids of the folders to sweep, in LIST order.
+
+        Args:
+            listed: The folders from LIST.
+
+        Returns:
+            ``(folder id, name)`` for each folder sync sweeps.
+        """
+        ids = dict(
+            self.cache.execute(
+                "SELECT name, id FROM folders WHERE account = ? AND listed = 1 AND swept = 1",
+                (self.account,),
+            ).fetchall()
+        )
+        swept: list[tuple[int, str]] = []
+        for folder in listed:
+            if folder.name in ids and all(name != folder.name for _, name in swept):
+                swept.append((ids[folder.name], folder.name))
+        return swept
+
+    def _missing(self, listed: list[FolderInfo]) -> str | None:
+        """Say what a complete sweep needs that the folder list lacks.
+
+        Args:
+            listed: The folders from LIST.
+
+        Returns:
+            The problem, or None. The folders that are listed can still be synced. Untrusted
+            text, since it can name a folder.
+        """
+        counts = Counter(folder.name for folder in listed)
+        swept = {folder.name for folder in listed if self._sweeps(folder)}
+        if repeated := sorted(name for name in swept if counts[name] > 1):
+            # Such as "&2AA-" and "&-2AA-", which decode alike: only one of them can be synced.
+            # A name that no swept folder has, such as a Gmail label's, holds no mail of its own.
+            if "INBOX" in repeated:
+                # Such as INBOX and "Inbox": any spelling opens as INBOX, so a folder a server
+                # keeps apart under another one can't be opened at all.
+                return (
+                    "the server also lists a folder whose name is INBOX spelled another way, "
+                    "such as 'Inbox'; INBOX itself syncs, but that folder can't be told apart "
+                    "from it, so no sweep can complete; rename that folder in another mail client"
+                )
+            return (
+                f"the server lists more than one folder named '{repeated[0]}', which can't be "
+                "told apart, so not all of their mail can be synced; rename one of them in "
+                "another mail client"
+            )
+        if self.gmail:
+            uses = {folder.special_use for folder in listed if folder.selectable}
+            hidden = [_GMAIL_NAMES[use] for use in GMAIL_SWEPT[1:] if use not in uses]
+            if not hidden:
+                return None
+            one = len(hidden) == 1
+            return (
+                f"Gmail's {' and '.join(hidden)} {'is' if one else 'are'} not shown over IMAP, "
+                f"so the mail there can't be counted; turn on 'Show in IMAP' for "
+                f"{'it' if one else 'them'} in Gmail's settings, under Labels"
+            )
+        if not any(folder.name == "INBOX" and folder.selectable for folder in listed):
+            return "the server's folder list has no INBOX, so it can't be trusted to be complete"
+        return None
+
+    def _size_limited(self) -> str | None:
+        """Say whether Gmail's folder size limit may be hiding mail from a swept folder.
+
+        The limit applies to every IMAP folder, and Trash and Spam count as much as All Mail:
+        mail in them is still on the server. Called once a sweep's rounds are done, when the
+        cache's count for each folder is the one that the last ``STATUS`` reported.
+
+        Returns:
+            The problem, naming each folder at a limit, or None.
+        """
+        counts = dict(
+            self.cache.execute(
+                "SELECT special_use, messages FROM folders "
+                "WHERE account = ? AND listed = 1 AND swept = 1",
+                (self.account,),
+            ).fetchall()
+        )
+        capped = [
+            f"{_GMAIL_NAMES[use]} ({counts[use]:,} messages)"
+            for use in GMAIL_SWEPT
+            if counts.get(use) in GMAIL_FOLDER_LIMITS
+        ]
+        if not capped:
+            return None
+        return (
+            f"Gmail's {' and '.join(capped)} {'shows' if len(capped) == 1 else 'each show'} "
+            "exactly a count that Gmail's 'Folder size limits' setting can cut an IMAP folder "
+            "to, so older mail may be hidden; choose 'Do not limit the number of messages in an "
+            "IMAP folder' in Gmail's settings, under Forwarding and POP/IMAP"
+        )
+
+    # --- One folder -------------------------------------------------------------------------
+
+    def _sync_folder(
+        self, folder_id: int, name: str, number: int, count: int, account: AccountResult
+    ) -> bool:
+        """Sync one folder, recording what happened, a failure included.
+
+        Args:
+            folder_id: Its id in the cache.
+            name: Its name.
+            number: Its place in this round.
+            count: How many folders this round syncs.
+            account: Where to record the folder's result.
+
+        Returns:
+            Whether mail arrived, left or was renumbered, which another round must check.
+
+        Raises:
+            ImapConnectionError: If the connection is gone. The folder is recorded as failed,
+                and marked stale, first.
+        """
+        self._emit(FolderStarted(self.account, name, number, count))
+        try:
+            result, moved = self._sync(folder_id, name)
+        except (ImapCommandError, _OutOfRange) as error:
+            self._mark_stale(folder_id)
+            why = str(error) if isinstance(error, ImapCommandError) else "a number is too large"
+            result, moved = FolderResult(name, unchanged=False, error=why), True
+        except ImapConnectionError as error:
+            self._mark_stale(folder_id)
+            failure = FolderResult(name, unchanged=False, error=str(error))
+            account.record(failure)
+            self._emit(FolderFinished(self.account, replace(failure)))
+            raise
+        account.record(result)
+        if result.error is not None:
+            logger.warning("couldn't sync %s: %s", safe_text(name), safe_text(result.error))
+        elif not result.unchanged:
+            logger.info(
+                "synced %s: %d new, %d changed, %d removed%s",
+                safe_text(name),
+                result.new,
+                result.changed,
+                result.removed,
+                ", after a UIDVALIDITY change" if result.reset else "",
+            )
+        # A copy: the account's result for the folder absorbs later rounds, and a listener in
+        # another thread must not see this event change.
+        self._emit(FolderFinished(self.account, replace(result)))
+        return moved
+
+    def _sync(self, folder_id: int, name: str) -> tuple[FolderResult, bool]:
+        """Do the steps of a folder's sync, from STATUS to marking it complete.
+
+        Args:
+            folder_id: Its id in the cache.
+            name: Its name.
+
+        Returns:
+            What happened, and whether mail arrived, left or was renumbered.
+
+        Raises:
+            ImapCommandError: If the server refuses a command.
+            ImapConnectionError: If the connection is gone.
+            _OutOfRange: If STATUS or EXAMINE reports a number too large to store.
+        """
+        snapshot = self._snapshot(folder_id)
+        status = self.session.status(name)
+        for value in (status.uidvalidity, status.uidnext, status.messages, status.highest_modseq):
+            _int64(value)
+        now = self._stamp()
+        # A CONDSTORE server reports HIGHESTMODSEQ 0 for a folder that keeps no mod-sequences.
+        folder_condstore = self.condstore and bool(status.highest_modseq)
+        flags_due = (
+            not folder_condstore
+            and bool(snapshot.messages)
+            and (
+                snapshot.last_flags_sweep is None
+                or now - snapshot.last_flags_sweep >= FULL_FLAGS_INTERVAL.total_seconds()
+            )
+        )
+        moved = not snapshot.same_mail(status)
+        if not moved and status.highest_modseq == snapshot.highest_modseq and not flags_due:
+            with transaction(self.cache):
+                self.cache.execute(
+                    "UPDATE folders SET stale = 0, last_complete_sweep = ? WHERE id = ?",
+                    (now, folder_id),
+                )
+            return FolderResult(name), False
+
+        self._mark_stale(folder_id)
+        result = FolderResult(name, unchanged=False)
+        select = self.session.examine(name)
+        uidvalidity = _int64(select.uidvalidity)
+        numbered_alike = status.uidvalidity == uidvalidity
+        with transaction(self.cache):
+            superseded = self.cache.execute(
+                "UPDATE server_messages SET present = 0, superseded = 1 "
+                "WHERE folder_id = ? AND uidvalidity <> ? AND superseded = 0",
+                (folder_id, uidvalidity),
+            ).rowcount
+            if superseded:
+                self._mark_dirty()
+                # The folder's state described the rows just superseded. Forgotten, a STATUS
+                # that matches it again, as one can after a glitch, can't pass the folder as
+                # unchanged, and its flags are fetched in full rather than CHANGEDSINCE an old
+                # mod-sequence, which a new UIDVALIDITY may have restarted. UIDVALIDITY stays,
+                # so the next sync still sees the reset and drops the superseded copies.
+                self.cache.execute(
+                    "UPDATE folders SET uidnext = NULL, messages = NULL, highest_modseq = NULL "
+                    "WHERE id = ?",
+                    (folder_id,),
+                )
+        result.reset = superseded > 0 or snapshot.uidvalidity not in (None, uidvalidity)
+        known = {
+            uid
+            for (uid,) in self.cache.execute(
+                "SELECT uid FROM server_messages "
+                "WHERE folder_id = ? AND uidvalidity = ? AND present = 1",
+                (folder_id, uidvalidity),
+            )
+        }
+        fresh = not known
+        moved = (
+            moved
+            or result.reset
+            or select.exists != snapshot.messages
+            or (select.uidnext is not None and select.uidnext != snapshot.uidnext)
+        )
+
+        gone: set[int] = set()
+        new: list[int] = []
+        if moved:
+            on_server = set(self.session.search_all_uids())
+            new = sorted(on_server - known)
+            gone = known - on_server
+        missing = self._fetch_new(folder_id, name, uidvalidity, new, result)
+
+        flags_swept = fresh
+        if fresh:
+            pass  # Every row was just fetched, flags and all.
+        elif folder_condstore and snapshot.highest_modseq is not None:
+            if snapshot.highest_modseq != status.highest_modseq or (
+                select.highest_modseq is not None
+                and select.highest_modseq != snapshot.highest_modseq
+            ):
+                changes = self.session.fetch_changed_since(snapshot.highest_modseq)
+                result.changed += self._apply_flags(folder_id, uidvalidity, changes)
+        elif flags_due or folder_condstore:
+            # Hourly without CONDSTORE; with it, once, when there's no mod-sequence to start from.
+            for batch in _batches(sorted(known - gone), FLAGS_BATCH_SIZE):
+                rows = self.session.fetch_flags(batch)
+                result.changed += self._apply_flags(folder_id, uidvalidity, rows)
+            flags_swept = True
+
+        if gone:
+            with transaction(self.cache):
+                self.cache.executemany(
+                    "UPDATE server_messages SET present = 0 "
+                    "WHERE folder_id = ? AND uidvalidity = ? AND uid = ?",
+                    [(folder_id, uidvalidity, uid) for uid in sorted(gone)],
+                )
+                self._mark_dirty()
+            result.removed = len(gone)
+
+        if missing:
+            # Gone because another client expunged them meanwhile, or there but unreadable.
+            result.unreadable = len(missing & set(self.session.search_all_uids()))
+            if result.unreadable:
+                result.error = (
+                    f"{result.unreadable} message{'s' if result.unreadable > 1 else ''} "
+                    "couldn't be read; the log says which"
+                )
+                return result, True
+
+        with transaction(self.cache):
+            self.cache.execute(
+                """
+                UPDATE folders SET
+                    uidvalidity = :uidvalidity,
+                    uidnext = :uidnext,
+                    messages = (
+                        SELECT count(*) FROM server_messages
+                        WHERE folder_id = :id AND present = 1
+                    ),
+                    highest_modseq = :highest_modseq,
+                    last_complete_sweep = :now,
+                    last_flags_sweep = CASE WHEN :flags_swept THEN :now ELSE last_flags_sweep END,
+                    stale = 0
+                WHERE id = :id
+                """,
+                {
+                    "id": folder_id,
+                    "uidvalidity": uidvalidity,
+                    # STATUS came before EXAMINE. If UIDVALIDITY changed in between, STATUS's
+                    # counters are in the old numbering, so the next sync starts afresh.
+                    "uidnext": status.uidnext if numbered_alike else None,
+                    "highest_modseq": status.highest_modseq if numbered_alike else None,
+                    "now": now,
+                    "flags_swept": int(flags_swept),
+                },
+            )
+            if result.reset:
+                # The old copies of messages fetched again are duplicates. Those that left the
+                # server at the reset stay, no longer present, like expunged mail.
+                self.cache.execute(
+                    """
+                    DELETE FROM server_messages
+                    WHERE folder_id = :id AND superseded = 1 AND identity IN (
+                        SELECT identity FROM server_messages
+                        WHERE folder_id = :id AND present = 1 AND identity IS NOT NULL
+                    )
+                    """,
+                    {"id": folder_id},
+                )
+        return result, moved
+
+    def _fetch_new(
+        self,
+        folder_id: int,
+        name: str,
+        uidvalidity: int,
+        new: list[int],
+        result: FolderResult,
+    ) -> set[int]:
+        """Fetch the header rows of new messages, in batches, writing each batch in one go.
+
+        Args:
+            folder_id: The folder's id in the cache.
+            name: Its name.
+            uidvalidity: The UIDVALIDITY the UIDs belong to.
+            new: The UIDs to fetch, ascending.
+            result: Where to count them.
+
+        Returns:
+            The UIDs asked for that got no row that could be stored.
+        """
+        missing: set[int] = set()
+        done = 0
+        for batch in _batches(new, self.batch_size):
+            rows = self.session.fetch_headers(batch)
+            values = []
+            for row in rows:
+                try:
+                    values.append(self._row_values(folder_id, uidvalidity, row))
+                except _OutOfRange:
+                    logger.warning(
+                        "left out UID %d of %s: a number in its reply is too large to store",
+                        row.uid,
+                        safe_text(name),
+                    )
+            with transaction(self.cache):
+                self.cache.executemany(_INSERT, values)
+            stored = {value["uid"] for value in values}
+            missing |= set(batch) - stored
+            result.new += len(stored)
+            done += len(batch)
+            self._emit(HeadersFetched(self.account, name, done, len(new)))
+        return missing
+
+    def _row_values(self, folder_id: int, uidvalidity: int, row: HeaderRow) -> dict[str, object]:
+        """Turn a header row into the values of its cache row.
+
+        Args:
+            folder_id: The folder's id in the cache.
+            uidvalidity: The UIDVALIDITY its UID belongs to.
+            row: The header row.
+
+        Returns:
+            The values, by column.
+
+        Raises:
+            _OutOfRange: If a number in it doesn't fit in an SQLite integer.
+        """
+        envelope = row.envelope
+        sender = envelope.from_[0] if envelope.from_ else None
+        return {
+            "account": self.account,
+            "folder_id": folder_id,
+            "uidvalidity": uidvalidity,
+            "uid": _int64(row.uid),
+            "identity": message_identity(
+                gm_msgid=_int64(row.gm_msgid), message_id=envelope.message_id, size=row.size
+            ),
+            "message_id": normalize_message_id(envelope.message_id),
+            "gm_msgid": row.gm_msgid,
+            "gm_thrid": _int64(row.gm_thrid),
+            "labels": None if row.gm_labels is None else _json(sorted(row.gm_labels)),
+            "flags": _json(sorted(row.flags)),
+            "internal_date": int(row.internal_date.timestamp()),
+            "size": _int64(row.size),
+            "subject": envelope.subject,
+            "from_name": None if sender is None else sender.name,
+            "from_address": None if sender is None else normalize_address(sender.email),
+            **_addresses("to", envelope.to),
+            **_addresses("cc", envelope.cc),
+            "date": None if envelope.date is None else int(envelope.date.timestamp()),
+            "has_attachment": int(row.body.has_attachment),
+            "in_reply_to": envelope.in_reply_to,
+            "refs": row.references,
+            "list_unsubscribe": row.list_unsubscribe,
+            "precedence": row.precedence,
+            "auto_submitted": row.auto_submitted,
+        }
+
+    def _apply_flags(self, folder_id: int, uidvalidity: int, rows: Sequence[FlagRow]) -> int:
+        """Write flag rows to the cache, in one transaction.
+
+        Rows for messages the cache doesn't have, such as mail that arrived after the search,
+        change nothing; the next sync fetches those whole.
+
+        Args:
+            folder_id: The folder's id in the cache.
+            uidvalidity: The UIDVALIDITY the UIDs belong to.
+            rows: The flag rows.
+
+        Returns:
+            How many messages' flags or labels changed.
+        """
+        values = [
+            {
+                "folder_id": folder_id,
+                "uidvalidity": uidvalidity,
+                "uid": row.uid,
+                "flags": _json(sorted(row.flags)),
+                "labels": None if row.gm_labels is None else _json(sorted(row.gm_labels)),
+            }
+            for row in rows
+            if row.uid <= _INT64
+        ]
+        if not values:
+            return 0
+        with transaction(self.cache):
+            return self.cache.executemany(_UPDATE_FLAGS, values).rowcount
+
+    def _snapshot(self, folder_id: int) -> _Snapshot:
+        """Read what the cache holds for a folder.
+
+        Args:
+            folder_id: The folder's id.
+
+        Returns:
+            Its state as of its last complete sweep.
+        """
+        row = self.cache.execute(
+            "SELECT uidvalidity, uidnext, messages, highest_modseq, last_flags_sweep "
+            "FROM folders WHERE id = ?",
+            (folder_id,),
+        ).fetchone()
+        return _Snapshot(*row)
+
+    def _mark_dirty(self) -> None:
+        """Note, in the caller's transaction, that a message stopped being present.
+
+        A message that left one folder may be in another this run hasn't reached, so until a
+        sweep completes the account doesn't read as completely swept, and can't make any message
+        "only copy".
+        """
+        self.cache.execute("UPDATE accounts SET dirty = 1 WHERE id = ?", (self.account,))
+
+    def _mark_stale(self, folder_id: int) -> None:
+        """Mark a folder stale: its rows may not match the server until a sync completes.
+
+        Args:
+            folder_id: The folder's id.
+        """
+        with transaction(self.cache):
+            self.cache.execute("UPDATE folders SET stale = 1 WHERE id = ?", (folder_id,))
+
+    def _emit(self, event: SyncEvent) -> None:
+        """Report progress, if anyone is listening.
+
+        Args:
+            event: What happened.
+        """
+        if self.progress is not None:
+            self.progress(event)
+
+    def _stamp(self) -> int:
+        """Tell the time as the cache stores it.
+
+        Returns:
+            Unix seconds.
+        """
+        return int(self.clock().timestamp())
+
+
+def _addresses(field_name: str, addresses: Sequence[Address]) -> dict[str, str]:
+    """Turn an address list into its two cache columns: names, and normalized addresses.
+
+    Args:
+        field_name: ``"to"`` or ``"cc"``.
+        addresses: The addresses.
+
+    Returns:
+        The two columns' values, as JSON arrays in step with each other.
+    """
+    return {
+        f"{field_name}_names": _json(address.name for address in addresses),
+        f"{field_name}_addresses": _json(normalize_address(address.email) for address in addresses),
+    }

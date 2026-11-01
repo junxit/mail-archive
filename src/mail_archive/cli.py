@@ -1,7 +1,11 @@
 """Command-line entry point for ``mail-archive``.
 
 With no command it opens the TUI. The commands work without it, for scripts and quick changes.
-Exit codes: 0 on success, 1 on an error, 2 on a usage error, and 130 when interrupted.
+Exit codes: 0 on success, 1 on an error, 2 on a usage error, and 130 when interrupted. For
+``sync`` (docs/PLAN.md §8), 2 means it finished but some account or folder failed.
+
+Every string from a server, folder names and error messages included, is printed through
+``safe_text()`` (docs/decisions.md, D20).
 
 Typical usage example:
 
@@ -10,22 +14,29 @@ Typical usage example:
     mail-archive account add         # in a terminal, asks for each field
     mail-archive account add --preset gmail --id personal --email me@gmail.com
     mail-archive account list
+    mail-archive account test personal
     mail-archive account remove personal
+    mail-archive sync
+    mail-archive sync --account personal --folder INBOX
 """
 
 import argparse
 import contextlib
 import functools
 import getpass
+import shutil
+import sqlite3
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Literal, TextIO
 
 from mail_archive import __version__
 from mail_archive.config import (
     DEFAULT_PORTS,
     PRESETS,
     TLS_MODES,
+    Account,
     Config,
     ConfigError,
     FieldError,
@@ -38,8 +49,27 @@ from mail_archive.config import (
     remove_account,
     unused_color,
 )
+from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError
+from mail_archive.core.db import connect as connect_database
+from mail_archive.core.imap import ImapError, ImapSession
 from mail_archive.core.logs import configure_logging
-from mail_archive.credentials import CredentialError, delete_password, store_password
+from mail_archive.core.sync import (
+    LOCK_DIR,
+    FolderResult,
+    FolderStarted,
+    HeadersFetched,
+    SyncAlreadyRunning,
+    SyncEvent,
+    account_lock,
+    sync_account,
+)
+from mail_archive.core.text import safe_text
+from mail_archive.credentials import (
+    CredentialError,
+    delete_password,
+    get_password,
+    store_password,
+)
 
 
 class _UsageError(Exception):
@@ -123,6 +153,38 @@ def build_parser() -> argparse.ArgumentParser:
     )
     remove.add_argument("id", help="the account's id")
     remove.set_defaults(handler=_account_remove)
+
+    test = actions.add_parser(
+        "test",
+        help="log in to an account's server and report what it offers",
+        description=(
+            "Log in to each account's IMAP server, or to the one named, and report its "
+            "capabilities and how many folders it has. Nothing on the server changes."
+        ),
+    )
+    test.add_argument("id", nargs="?", help="the account's id (default: every account)")
+    test.set_defaults(handler=_account_test)
+
+    sync = commands.add_parser(
+        "sync",
+        help="update the header cache from the server",
+        description=(
+            "Bring the local header cache up to date with each account's folders. It only reads "
+            "the server, never changing anything there. Exits 0 when everything synced, 2 when "
+            "it finished but something failed, 1 when nothing could be synced, and 130 when "
+            "interrupted."
+        ),
+    )
+    sync.add_argument("--account", metavar="A", help="sync only this account (default: every one)")
+    sync.add_argument(
+        "--folder",
+        metavar="F",
+        help=(
+            "sync only this folder; a sync of one folder never counts as a full sweep of the "
+            "account, so it can't show a message as only in your vault"
+        ),
+    )
+    sync.set_defaults(handler=_sync)
     return parser
 
 
@@ -146,6 +208,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     except (ConfigError, CredentialError, OSError) as error:
         print(f"mail-archive: error: {error}", file=sys.stderr)
+        return 1
+    except (DatabaseError, sqlite3.Error) as error:
+        print(f"mail-archive: error: the header cache: {error}", file=sys.stderr)
         return 1
     except EOFError:
         print("\nmail-archive: error: input ended, so nothing was saved", file=sys.stderr)
@@ -207,6 +272,167 @@ def _account_remove(args: argparse.Namespace, path: Path) -> int:
             print("The keychain had no password for it.")
     print(f"Any mail archived from it is still in {config.vault}.")
     return 0
+
+
+def open_session(account: Account) -> ImapSession:
+    """Log in to an account's IMAP server, read-only.
+
+    The password is fetched for the login and not kept. The TUI opens sessions the same way.
+
+    Args:
+        account: The account.
+
+    Returns:
+        The session. Use it in a ``with`` block, which logs out at the end.
+
+    Raises:
+        CredentialError: If the password can't be had.
+        ImapError: If the server can't be reached, its certificate doesn't verify, or it
+            refuses the login.
+    """
+    # Imported here, so that commands that never connect don't pay for loading IMAPClient.
+    from mail_archive.core.imap_adapter import PasswordLogin, connect
+
+    return connect(
+        account.host,
+        account.port,
+        tls=account.tls,
+        login=PasswordLogin(account.username, get_password(account)),
+    )
+
+
+def _chosen(config: Config, account_id: str | None, path: Path) -> list[Account]:
+    """Pick the accounts a command works on: the one named, or every one.
+
+    Raises:
+        ConfigError: If no account has the id.
+    """
+    if account_id is None:
+        return list(config.accounts)
+    for account in config.accounts:
+        if account.id == account_id:
+            return [account]
+    raise ConfigError(path, "accounts", f"there's no account with the id {account_id!r}")
+
+
+def _account_test(args: argparse.Namespace, path: Path) -> int:
+    accounts = _chosen(_load(path), args.id, path)
+    if not accounts:
+        print("No accounts yet. Add one with: mail-archive account add", file=sys.stderr)
+        return 1
+    passed = True
+    for account in accounts:
+        try:
+            with open_session(account) as session:
+                capabilities = sorted(session.capabilities())
+                folders = session.list_folders()
+        except (ImapError, CredentialError) as error:
+            print(f"mail-archive: error: {account.id}: {safe_text(str(error))}", file=sys.stderr)
+            passed = False
+            continue
+        how = "TLS" if account.tls == "implicit" else "STARTTLS"
+        print(f"{account.id}: logged in to {account.host}:{account.port} with {how}.")
+        print(f"  Capabilities: {safe_text(' '.join(capabilities))}")
+        print(f"  Folders: {len(folders):,}")
+    return 0 if passed else 1
+
+
+def _sync(args: argparse.Namespace, path: Path) -> int:
+    accounts = _chosen(_load(path), args.account, path)
+    if not accounts:
+        print("No accounts yet. Add one with: mail-archive account add", file=sys.stderr)
+        return 1
+    if args.folder is not None and len(accounts) > 1:
+        raise _UsageError("--folder needs --account, to say which account the folder is in")
+    progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
+    with contextlib.closing(connect_database(data_dir() / CACHE_FILE, CACHE)) as cache:
+        outcomes = [_sync_account(account, cache, args.folder, progress) for account in accounts]
+    if all(outcome == "ok" for outcome in outcomes):
+        return 0
+    if all(outcome == "failed" for outcome in outcomes):
+        return 1
+    return 2
+
+
+def _sync_account(
+    account: Account,
+    cache: sqlite3.Connection,
+    folder: str | None,
+    progress: _Progress | None,
+) -> Literal["ok", "partial", "failed"]:
+    """Sync one account and print what happened.
+
+    Returns:
+        ``ok`` if everything asked for synced, ``failed`` if nothing did, else ``partial``.
+    """
+    print(f"Syncing {account.id} ({account.host})")
+    try:
+        with account_lock(data_dir() / LOCK_DIR, account.id):
+            with open_session(account) as session:
+                result = sync_account(session, cache, account.id, folder=folder, progress=progress)
+    except SyncAlreadyRunning as error:
+        print(f"mail-archive: error: {error}", file=sys.stderr)
+        return "failed"
+    except (ImapError, CredentialError) as error:
+        print(f"mail-archive: error: {account.id}: {safe_text(str(error))}", file=sys.stderr)
+        return "failed"
+    synced = [one for one in result.folders if one.error is None]
+    for one in result.folders:
+        if one.error is not None:
+            print(f"  {safe_text(one.folder)}: failed: {safe_text(one.error)}")
+        elif one.new or one.changed or one.removed or one.reset:
+            print(f"  {safe_text(one.folder)}: {_changes([one])}")
+    if result.folders:
+        noun = "folder" if len(synced) == 1 else "folders"
+        line = f"Synced {account.id}: {len(synced):,} {noun}, {_changes(synced)}"
+        if result.failed:
+            line += f"; {len(result.failed):,} failed"
+        print(f"{line}.")
+    if result.error is not None:
+        print(f"mail-archive: error: {account.id}: {safe_text(result.error)}", file=sys.stderr)
+        return "partial" if synced else "failed"
+    if result.failed:
+        return "partial" if synced else "failed"
+    if folder is None and not result.swept and result.incomplete is not None:
+        warning = safe_text(result.incomplete)
+        print(f"mail-archive: warning: {account.id}: {warning}", file=sys.stderr)
+    return "ok"
+
+
+def _changes(folders: list[FolderResult]) -> str:
+    """Say what changed in some folders, such as ``3 new, 1 changed``."""
+    totals = [
+        (sum(one.new for one in folders), "new"),
+        (sum(one.changed for one in folders), "changed"),
+        (sum(one.removed for one in folders), "removed"),
+    ]
+    said = [f"{count:,} {what}" for count, what in totals if count]
+    if any(one.reset for one in folders):
+        said.append("UIDVALIDITY changed, so it was fetched again")
+    return ", ".join(said) or "nothing changed"
+
+
+class _Progress:
+    """Shows a sync's progress on one line of a terminal, rewriting it as the sync goes."""
+
+    def __init__(self, stream: TextIO) -> None:
+        self._stream = stream
+        self._width = 0
+
+    def __call__(self, event: SyncEvent) -> None:
+        if isinstance(event, FolderStarted):
+            self._show(f"  {safe_text(event.folder)} ({event.number:,} of {event.count:,})")
+        elif isinstance(event, HeadersFetched):
+            self._show(f"  {safe_text(event.folder)}: fetched {event.fetched:,} of {event.total:,}")
+        else:
+            self._show("")
+
+    def _show(self, text: str) -> None:
+        # Kept to one line, since a line that wraps can't be rewritten.
+        text = text[: shutil.get_terminal_size().columns - 1]
+        self._stream.write("\r" + text.ljust(self._width) + ("" if text else "\r"))
+        self._stream.flush()
+        self._width = len(text)
 
 
 def _account_add(args: argparse.Namespace, path: Path) -> int:
