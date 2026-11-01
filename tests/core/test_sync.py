@@ -2132,6 +2132,43 @@ def test_a_retry_that_fails_keeps_the_minimal_row_and_the_message_present(
     assert LONE_SURROGATE not in caplog.text
 
 
+def test_a_row_changed_during_its_retry_is_left_as_it_is(
+    cache: sqlite3.Connection, clock: Clock, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A minimal row that something else changes during the retry isn't written over, or blamed.
+
+    Here another connection to the cache marks it no longer present just before its header row is
+    fetched again, as a write from the TUI might once Phase 2 lets it change mail. The account's
+    lock keeps out other syncs, not other writers. The retry then writes nothing for it, and the
+    log says it changed, not that its header row gives it another identity.
+    """
+    server = plain_server(without={"CONDSTORE"})
+    for number in range(3):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2})).swept
+    elsewhere = connect(tmp_path / "cache.db", CACHE)
+    server.before(
+        "fetch_headers",
+        lambda: elsewhere.execute("UPDATE server_messages SET present = 0 WHERE uid = 2"),
+        folder="INBOX",
+    )
+    clock.advance(FULL_FLAGS_INTERVAL)
+    server.calls.clear()
+
+    try:
+        with caplog.at_level(logging.INFO, logger="mail_archive"):
+            result = run(server, cache, clock)
+    finally:
+        elsewhere.close()
+
+    assert not failed(result)
+    assert [call.uids for call in server.calls.matching("fetch_headers")] == [(2,)]
+    (row,) = messages(cache, "INBOX", present=False)
+    assert (row["uid"], row["unreadable_headers"], row["subject"]) == (2, 1, None)
+    assert "UID 2 of INBOX wasn't read again: its row changed during the sync" in caplog.text
+    assert "another identity" not in caplog.text
+
+
 def test_a_refused_retry_keeps_the_minimal_row_and_the_folder_completes(
     cache: sqlite3.Connection, clock: Clock, caplog: pytest.LogCaptureFixture
 ) -> None:

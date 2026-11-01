@@ -613,6 +613,15 @@ WHERE folder_id = :folder_id AND uidvalidity = :uidvalidity AND uid = :uid AND p
     AND unreadable_headers = 1 AND identity IS :identity
 """
 
+# Finds the row that _READ_AGAIN left as it was, if it is still a present minimal row whose
+# identity isn't the header row's. A row it doesn't find was changed during the folder's sync by
+# something else that writes the cache.
+_ANOTHER_IDENTITY = """
+SELECT 1 FROM server_messages
+WHERE folder_id = :folder_id AND uidvalidity = :uidvalidity AND uid = :uid AND present = 1
+    AND unreadable_headers = 1 AND identity IS NOT :identity
+"""
+
 
 class _AccountSync:
     """One run of sync over one account: its folder list, then its folders, round by round."""
@@ -1264,7 +1273,8 @@ class _AccountSync:
         minimal row in place (:data:`_READ_AGAIN`), as long as it gives the message the same
         identity. It isn't new mail, so nothing counts it as new. A header row that still can't
         be read or stored, or that gives another identity, leaves its minimal row as it was, and
-        so does a fetch the server refuses. Either way the message stays present.
+        so does a fetch the server refuses. Either way the message stays present. A row that
+        something else changed during the sync, such as the TUI, is left as it is.
 
         Args:
             folder_id: The folder's id in the cache.
@@ -1302,14 +1312,18 @@ class _AccountSync:
                         safe_line(name),
                         _why(error),
                     )
-            # Under the account's lock nothing else writes these rows, and each is a present
-            # minimal row, so one the statement leaves as it was has another identity.
+            # Each row was a present minimal row when the folder's sync began. One the statement
+            # leaves as it was is read back in the same transaction, since the account's lock
+            # keeps out other syncs, not other writers, such as the TUI once it changes mail.
             read: set[int] = set()
+            other: set[int] = set()  # Still minimal, with a header row of another identity.
             if values:
                 with transaction(self.cache):
                     for value in values:
                         if self.cache.execute(_READ_AGAIN, value).rowcount:
                             read.add(value["uid"])
+                        elif self.cache.execute(_ANOTHER_IDENTITY, value).fetchone():
+                            other.add(value["uid"])
             returned = {row.uid for row in rows}
             storable = {value["uid"] for value in values}
             for uid in batch:
@@ -1319,10 +1333,17 @@ class _AccountSync:
                         uid,
                         safe_line(name),
                     )
-                elif uid in storable:
+                elif uid in other:
                     logger.warning(
                         "UID %d of %s keeps its minimal row: its header row gives it another "
                         "identity",
+                        uid,
+                        safe_line(name),
+                    )
+                elif uid in storable:
+                    logger.info(
+                        "UID %d of %s wasn't read again: its row changed during the sync, so it "
+                        "stays as it is",
                         uid,
                         safe_line(name),
                     )
