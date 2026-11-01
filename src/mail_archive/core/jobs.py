@@ -978,7 +978,9 @@ def _writer_for(
         _stop_if_vault_wide(vault, error)
         return None
     if writer.removed:
-        logger.info("removed %d files an interrupted write left in %s", writer.removed, path)
+        logger.info(
+            "removed %d files an interrupted write left in %s", writer.removed, safe_line(path)
+        )
     return writer
 
 
@@ -1035,7 +1037,7 @@ def _record_left_file(
         now=now,
     )
     if row is None:
-        logger.warning("UID %d of %s: %s", item.uid, safe_line(item.folder), reason)
+        logger.warning("UID %d of %s: %s", item.uid, safe_line(item.folder), safe_line(str(reason)))
         return None
     logger.info(
         "UID %d of %s: recorded %s, which an interrupted run had written, from the file",
