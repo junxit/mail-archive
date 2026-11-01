@@ -296,9 +296,11 @@ each folder in an account:
    UIDNEXT, MESSAGES and HIGHESTMODSEQ are forgotten. So if the fetch fails, a later `STATUS`
    that matches the old values, as one can after a glitch, can't pass the folder as unchanged,
    and its flags are fetched in full rather than `CHANGEDSINCE` a mod-sequence that the new
-   UIDVALIDITY may have restarted. Once the fetch completes, the superseded copies of messages
-   found again are dropped, and vault copies are rematched by identity. Vault files are never
-   renamed or deleted because of a UIDVALIDITY change.
+   UIDVALIDITY may have restarted. If UIDVALIDITY changed between `STATUS` and `EXAMINE`, the
+   folder keeps neither of `STATUS`'s UIDNEXT and HIGHESTMODSEQ, which count in the old
+   numbering, so the next sync starts it afresh. Once the fetch completes, the superseded copies
+   of messages found again are dropped, and vault copies are rematched by identity. Vault files
+   are never renamed or deleted because of a UIDVALIDITY change.
 3. **New mail.** When UIDNEXT or MESSAGES moved, `UID SEARCH ALL`, then `UID FETCH <new UIDs>
    (FLAGS INTERNALDATE RFC822.SIZE ENVELOPE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (REFERENCES
    LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED)])` in batches of 500, each batch written in one

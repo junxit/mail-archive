@@ -10,7 +10,9 @@ folder it sweeps:
 2. ``EXAMINE``, read-only. Rows under any other UIDVALIDITY are marked superseded: their UIDs
    are void, and the folder's messages are fetched again. Its UIDNEXT, MESSAGES and
    HIGHESTMODSEQ are forgotten with them, so a fetch that fails is redone in full, flags
-   included. Vault files are never touched.
+   included. And if UIDVALIDITY changed between ``STATUS`` and ``EXAMINE``, the folder keeps
+   neither of ``STATUS``'s UIDNEXT and HIGHESTMODSEQ, which count in the old numbering. Vault
+   files are never touched.
 3. When mail arrived or left, ``UID SEARCH ALL``. UIDs the cache lacks are fetched as header
    rows, by explicit UID, in batches (:data:`DEFAULT_BATCH_SIZE`); each batch is written in one
    transaction. UIDs the cache has but the server doesn't were expunged, and are marked so.
@@ -840,6 +842,7 @@ class _AccountSync:
         result = FolderResult(name, unchanged=False)
         select = self.session.examine(name)
         uidvalidity = _int64(select.uidvalidity)
+        numbered_alike = status.uidvalidity == uidvalidity
         with transaction(self.cache):
             superseded = self.cache.execute(
                 "UPDATE server_messages SET present = 0, superseded = 1 "
@@ -939,8 +942,10 @@ class _AccountSync:
                 {
                     "id": folder_id,
                     "uidvalidity": uidvalidity,
-                    "uidnext": status.uidnext,
-                    "highest_modseq": status.highest_modseq,
+                    # STATUS came before EXAMINE. If UIDVALIDITY changed in between, STATUS's
+                    # counters are in the old numbering, so the next sync starts afresh.
+                    "uidnext": status.uidnext if numbered_alike else None,
+                    "highest_modseq": status.highest_modseq if numbered_alike else None,
                     "now": now,
                     "flags_swept": int(flags_swept),
                 },

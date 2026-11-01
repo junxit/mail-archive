@@ -1242,6 +1242,32 @@ def test_a_uidvalidity_that_changes_back_before_the_refetch_is_fetched_again(
     assert folder_row(cache, "Archive")["messages"] == 3
 
 
+def test_a_reset_between_status_and_examine_keeps_no_old_mod_sequence(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """UIDVALIDITY can change between a folder's STATUS and its EXAMINE.
+
+    STATUS's UIDNEXT and HIGHESTMODSEQ then count in the old numbering, so the folder keeps
+    neither, and its flags are next fetched in full rather than CHANGEDSINCE that old value,
+    which a server that restarts its mod-sequences would answer with nothing.
+    """
+    server = plain_server()
+    for number in range(3):
+        server.add_message("Archive", note(number), internal_date=WHEN)
+    assert run(server, cache, clock).swept
+    server.add_message("Archive", note(3), internal_date=WHEN)
+    with server.connect() as session:
+        stale = session.status("Archive").highest_modseq
+    server.before("examine", lambda: server.reset_uidvalidity("Archive"), folder="Archive")
+    server.calls.clear()
+
+    assert run(server, cache, clock).swept
+
+    assert stale not in [call.modseq for call in server.calls.matching("fetch_changed_since")]
+    assert "Archive" in {call.folder for call in server.calls.matching("fetch_flags")}
+    assert uids(cache, "Archive") == [1, 2, 3, 4]
+
+
 def test_flags_after_a_reset_left_half_done_are_fetched_in_full(
     cache: sqlite3.Connection, clock: Clock
 ) -> None:
