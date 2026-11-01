@@ -1300,6 +1300,10 @@ class _AccountSync:
         Each batch reports :class:`HeadersFetchedAgain` once it is done, outside any
         transaction, so the progress callback can cancel the retry between batches.
 
+        The log names each UID read, and each refusal or other identity, and says how many were
+        read in one line for the folder. A row that still can't be read or stored is named only
+        at DEBUG, since it would otherwise add a line of its own to every day's log.
+
         Args:
             folder_id: The folder's id in the cache.
             name: Its name.
@@ -1314,7 +1318,7 @@ class _AccountSync:
             self.cache.execute(
                 "UPDATE folders SET last_header_retry = ? WHERE id = ?", (now, folder_id)
             )
-        done = 0
+        done = read = 0
         for batch in _batches(uids, self.batch_size):
             try:
                 rows = self.session.fetch_headers(batch)
@@ -1325,9 +1329,12 @@ class _AccountSync:
                     safe_line(str(error)),
                 )
             else:
-                self._replace_minimal_rows(folder_id, name, uidvalidity, batch, rows)
+                read += self._replace_minimal_rows(folder_id, name, uidvalidity, batch, rows)
             done += len(batch)
             self._emit(HeadersFetchedAgain(self.account, name, done, len(uids)))
+        logger.info(
+            "retried the minimal rows in %s: read %d of %d", safe_line(name), read, len(uids)
+        )
 
     def _replace_minimal_rows(
         self,
@@ -1336,7 +1343,7 @@ class _AccountSync:
         uidvalidity: int,
         batch: Sequence[int],
         rows: Sequence[HeaderRow],
-    ) -> None:
+    ) -> int:
         """Replace a batch's minimal rows with the header rows the retry fetched, where it can.
 
         Args:
@@ -1345,13 +1352,16 @@ class _AccountSync:
             uidvalidity: The UIDVALIDITY the UIDs belong to.
             batch: The UIDs of the minimal rows the batch asked for.
             rows: The header rows the server returned for them.
+
+        Returns:
+            How many minimal rows were replaced.
         """
         values = []
         for row in rows:
             try:
                 values.append(_storable(self._row_values(folder_id, uidvalidity, row)))
             except _UNSTORABLE as error:
-                logger.info(
+                logger.debug(
                     "UID %d of %s keeps its minimal row: its header row still can't be stored, "
                     "since %s",
                     row.uid,
@@ -1393,11 +1403,12 @@ class _AccountSync:
                     safe_line(name),
                 )
             elif uid not in returned:
-                logger.info(
+                logger.debug(
                     "UID %d of %s keeps its minimal row: its header row still can't be read",
                     uid,
                     safe_line(name),
                 )
+        return len(read)
 
     def _row_values(self, folder_id: int, uidvalidity: int, row: HeaderRow) -> dict[str, object]:
         """Turn a header row into the values of its cache row.

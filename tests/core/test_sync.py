@@ -2106,7 +2106,9 @@ def test_a_retry_that_fails_keeps_the_minimal_row_and_the_message_present(
 
     The minimal row stays as it was, column for column, so the message keeps the identity that
     matches its other rows and its vault copy, and stays present: the folder and the account's
-    sweep complete. The log says why, without quoting the row, and the retry counts as the day's.
+    sweep complete. The log says why, without quoting the row: a row that still can't be read or
+    stored at DEBUG, another identity at WARNING. The folder's line says none was read, and the
+    retry counts as the day's.
     """
     server = plain_server()
     for number in range(3):
@@ -2116,7 +2118,7 @@ def test_a_retry_that_fails_keeps_the_minimal_row_and_the_message_present(
     server.add_message("INBOX", note(3), internal_date=WHEN)
     server.calls.clear()
 
-    with caplog.at_level(logging.INFO, logger="mail_archive"):
+    with caplog.at_level(logging.DEBUG, logger="mail_archive"):
         result = run(server, cache, clock, doctor=doctor)
 
     assert result.swept
@@ -2130,6 +2132,7 @@ def test_a_retry_that_fails_keeps_the_minimal_row_and_the_message_present(
     assert complete_sweep(cache) == stamp(clock)
     assert folder_row(cache, "INBOX")["last_header_retry"] == stamp(clock)
     assert logged in caplog.text
+    assert "retried the minimal rows in INBOX: read 0 of 1" in caplog.text
     assert LONE_SURROGATE not in caplog.text
 
 
@@ -2168,6 +2171,40 @@ def test_a_row_changed_during_its_retry_is_left_as_it_is(
     assert (row["uid"], row["unreadable_headers"], row["subject"]) == (2, 1, None)
     assert "UID 2 of INBOX wasn't read again: its row changed during the sync" in caplog.text
     assert "another identity" not in caplog.text
+
+
+def test_rows_that_still_cant_be_read_add_one_line_to_the_log_for_their_folder(
+    cache: sqlite3.Connection, clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """At the default level, a retry logs one line for its folder, however many rows stay unread.
+
+    So a minimal row that stays unreadable doesn't add a line of sync's own to every day's log.
+    At DEBUG, which --verbose sets, each one is named.
+    """
+    server = plain_server()
+    for number in range(4):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2, 3})).swept
+    server.add_message("INBOX", note(4), internal_date=WHEN)
+    caplog.clear()
+
+    with caplog.at_level(logging.DEBUG, logger="mail_archive"):
+        assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2, 3})).swept
+
+    logged = [
+        (record.levelno, record.getMessage())
+        for record in caplog.records
+        if record.name == "mail_archive.core.sync"
+    ]
+    assert [message for level, message in logged if level >= logging.INFO] == [
+        "retried the minimal rows in INBOX: read 0 of 2",
+        "synced INBOX: 1 new, 0 changed, 0 removed",
+        "completed a sweep of work",
+    ]
+    assert [message for level, message in logged if level == logging.DEBUG] == [
+        "UID 2 of INBOX keeps its minimal row: its header row still can't be read",
+        "UID 3 of INBOX keeps its minimal row: its header row still can't be read",
+    ]
 
 
 def test_a_refused_retry_keeps_the_minimal_row_and_the_folder_completes(
