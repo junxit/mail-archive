@@ -194,7 +194,7 @@ mail-archive/
 │   │   ├── imap_adapter.py     read-only IMAPClient adapter: verified TLS, login, the session
 │   │   ├── imap_guard.py       the wire guard, which refuses any command that changes a server
 │   │   ├── identity.py         message identity; Message-ID and address normalization
-│   │   ├── text.py             safe_text(), the sanitizer for untrusted text (D20)
+│   │   ├── text.py             safe_text() and safe_line(): the sanitizer for untrusted text (D20)
 │   │   ├── sync.py             folder sync, complete account sweeps, the per-account lock
 │   │   ├── vault.py            Maildir naming, atomic write, verify, rebuild
 │   │   ├── state.py            per-message state derivation

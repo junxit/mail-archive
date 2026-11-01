@@ -5,7 +5,7 @@ Exit codes: 0 on success, 1 on an error, 2 on a usage error, and 130 when interr
 ``sync`` (docs/PLAN.md §8), 2 means it finished but some account or folder failed.
 
 Every string from a server, folder names and error messages included, is printed through
-``safe_text()`` (docs/decisions.md, D20).
+``safe_line()``, which keeps it to one line (docs/decisions.md, D20).
 
 Typical usage example:
 
@@ -63,7 +63,7 @@ from mail_archive.core.sync import (
     account_lock,
     sync_account,
 )
-from mail_archive.core.text import safe_text
+from mail_archive.core.text import safe_line
 from mail_archive.credentials import (
     CredentialError,
     delete_password,
@@ -327,12 +327,12 @@ def _account_test(args: argparse.Namespace, path: Path) -> int:
                 capabilities = sorted(session.capabilities())
                 folders = session.list_folders()
         except (ImapError, CredentialError) as error:
-            print(f"mail-archive: error: {account.id}: {safe_text(str(error))}", file=sys.stderr)
+            print(f"mail-archive: error: {account.id}: {safe_line(str(error))}", file=sys.stderr)
             passed = False
             continue
         how = "TLS" if account.tls == "implicit" else "STARTTLS"
         print(f"{account.id}: logged in to {account.host}:{account.port} with {how}.")
-        print(f"  Capabilities: {safe_text(' '.join(capabilities))}")
+        print(f"  Capabilities: {safe_line(' '.join(capabilities))}")
         print(f"  Folders: {len(folders):,}")
     return 0 if passed else 1
 
@@ -374,14 +374,14 @@ def _sync_account(
         print(f"mail-archive: error: {error}", file=sys.stderr)
         return "failed"
     except (ImapError, CredentialError) as error:
-        print(f"mail-archive: error: {account.id}: {safe_text(str(error))}", file=sys.stderr)
+        print(f"mail-archive: error: {account.id}: {safe_line(str(error))}", file=sys.stderr)
         return "failed"
     synced = [one for one in result.folders if one.error is None]
     for one in result.folders:
         if one.error is not None:
-            print(f"  {safe_text(one.folder)}: failed: {safe_text(one.error)}")
+            print(f"  {safe_line(one.folder)}: failed: {safe_line(one.error)}")
         elif one.new or one.changed or one.removed or one.reset:
-            print(f"  {safe_text(one.folder)}: {_changes([one])}")
+            print(f"  {safe_line(one.folder)}: {_changes([one])}")
     if result.folders:
         noun = "folder" if len(synced) == 1 else "folders"
         line = f"Synced {account.id}: {len(synced):,} {noun}, {_changes(synced)}"
@@ -389,12 +389,12 @@ def _sync_account(
             line += f"; {len(result.failed):,} failed"
         print(f"{line}.")
     if result.error is not None:
-        print(f"mail-archive: error: {account.id}: {safe_text(result.error)}", file=sys.stderr)
+        print(f"mail-archive: error: {account.id}: {safe_line(result.error)}", file=sys.stderr)
         return "partial" if synced else "failed"
     if result.failed:
         return "partial" if synced else "failed"
     if folder is None and not result.swept and result.incomplete is not None:
-        warning = safe_text(result.incomplete)
+        warning = safe_line(result.incomplete)
         print(f"mail-archive: warning: {account.id}: {warning}", file=sys.stderr)
     return "ok"
 
@@ -421,9 +421,9 @@ class _Progress:
 
     def __call__(self, event: SyncEvent) -> None:
         if isinstance(event, FolderStarted):
-            self._show(f"  {safe_text(event.folder)} ({event.number:,} of {event.count:,})")
+            self._show(f"  {safe_line(event.folder)} ({event.number:,} of {event.count:,})")
         elif isinstance(event, HeadersFetched):
-            self._show(f"  {safe_text(event.folder)}: fetched {event.fetched:,} of {event.total:,}")
+            self._show(f"  {safe_line(event.folder)}: fetched {event.fetched:,} of {event.total:,}")
         else:
             self._show("")
 

@@ -32,6 +32,12 @@ WHEN = datetime(2026, 9, 24, 7, 30, tzinfo=UTC)
 ESC = chr(0x1B)
 BEL = chr(0x07)
 RLO = chr(0x202E)
+LF, CR = chr(0x0A), chr(0x0D)
+# NEXT LINE, LINE SEPARATOR and PARAGRAPH SEPARATOR.
+NEL, LS, PS = chr(0x85), chr(0x2028), chr(0x2029)
+# Each line break D20 names, a CRLF among them: from a server, this would print as seven lines.
+SEVEN_LINES = f"one{CR}two{LF}three{CR}{LF}four{NEL}five{LS}six{PS}seven"
+ONE_LINE = "one two three four five six seven"
 
 WORK = """\
 [[accounts]]
@@ -434,6 +440,150 @@ def test_a_warning_that_names_a_folder_prints_inert(
     assert ESC not in err
     assert RLO not in err
     assert "warning: work: the server lists more than one folder named 'Bills[2J'" in err
+
+
+# --- One-line fields (D20): line breaks in server strings can't forge lines of output ----------
+
+
+def test_folder_names_and_their_errors_print_on_one_line(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A folder's name, or its error from the server, prints on its own line however it breaks."""
+    write_config(WORK)
+    servers["work"] = server = plain_server()
+    bills, late = f"Bills {SEVEN_LINES}", f"Late {SEVEN_LINES}"
+    for name, message in ((bills, INVOICE), (late, PLAIN)):
+        server.add_folder(name)
+        server.add_message(name, message, internal_date=WHEN)
+    server.fail("fetch_headers", folder=late, error=ImapCommandError(f"NO {SEVEN_LINES}"))
+
+    assert main(["sync"]) == 2
+
+    assert capsys.readouterr().out.splitlines() == [
+        "Syncing work (mail.work.example)",
+        f"  Bills {ONE_LINE}: 1 new",
+        f"  Late {ONE_LINE}: failed: NO {ONE_LINE}",
+        "Synced work: 6 folders, 1 new; 1 failed.",
+    ]
+
+
+@pytest.mark.parametrize("argv", [["sync"], ["account", "test"]])
+def test_a_refused_login_prints_on_one_line(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], argv: list[str]
+) -> None:
+    """The server's reason for refusing the login stays on the line of its error."""
+    write_config(WORK)
+
+    def refuse(account: Account) -> ImapSession:
+        raise ImapLoginError(f"mail.work.example:993 refused the login: NO {SEVEN_LINES}")
+
+    monkeypatch.setattr(cli, "open_session", refuse)
+
+    assert main(argv) == 1
+
+    assert capsys.readouterr().err.splitlines() == [
+        f"mail-archive: error: work: mail.work.example:993 refused the login: NO {ONE_LINE}"
+    ]
+
+
+def test_an_error_that_stops_a_sync_prints_on_one_line(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The account's error is one line, whether it names the server's folders or quotes it."""
+    write_config(WORK)
+    servers["work"] = server = plain_server()
+    server.add_folder(f"Bills {SEVEN_LINES}")
+
+    assert main(["sync", "--folder", "Nope"]) == 1
+
+    assert capsys.readouterr().err.splitlines() == [
+        "mail-archive: error: work: can't sync folder 'Nope': the server lists no such folder; "
+        f"the folders to sync: Archive, Bills {ONE_LINE}, INBOX, Junk, Sent, Trash"
+    ]
+
+    server.fail("status", folder="Junk", error=ImapConnectionError(f"lost {SEVEN_LINES}"))
+
+    assert main(["sync"]) == 2
+
+    captured = capsys.readouterr()
+    assert f"  Junk: failed: lost {ONE_LINE}" in captured.out.splitlines()
+    assert captured.err.splitlines() == [f"mail-archive: error: work: lost {ONE_LINE}"]
+
+
+def test_a_warning_that_names_a_folder_prints_on_one_line(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Why a sweep isn't complete stays on one line, though it names a folder that breaks."""
+    write_config(WORK)
+    server = plain_server()
+    name = f"Bills {SEVEN_LINES}"
+    server.add_folder(name)
+
+    def twice(listed: list[FolderInfo]) -> list[FolderInfo]:
+        return [*listed, *(folder for folder in listed if folder.name == name)]
+
+    monkeypatch.setattr(
+        cli, "open_session", lambda account: Doctored(server.connect(), folders=twice)
+    )
+
+    assert main(["sync"]) == 0
+
+    (warning,) = capsys.readouterr().err.splitlines()
+    assert warning.startswith(
+        "mail-archive: warning: work: the server lists more than one folder named "
+        f"'Bills {ONE_LINE}'"
+    )
+
+
+def test_progress_prints_on_one_line(
+    servers: dict[str, FakeImapServer], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A folder name that breaks can't break the one line that sync's progress rewrites."""
+    write_config(WORK)
+    servers["work"] = server = plain_server()
+    name = f"Bills {SEVEN_LINES}"
+    server.add_folder(name)
+    server.add_message(name, INVOICE, internal_date=WHEN)
+    terminal = Terminal()
+    monkeypatch.setattr("sys.stderr", terminal)
+    monkeypatch.setenv("COLUMNS", "200")  # Wide enough that the line isn't cut short.
+
+    assert main(["sync", "--folder", name]) == 0
+
+    shown = terminal.getvalue()
+    assert f"{CR}  Bills {ONE_LINE} (1 of 1)" in shown
+    assert f"{CR}  Bills {ONE_LINE}: fetched 1 of 1" in shown
+
+
+def test_capabilities_print_on_one_line(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A capability name that breaks can't add lines to what account test reports."""
+    write_config(WORK)
+    server = plain_server()
+
+    class Hostile(Doctored):
+        def capabilities(self) -> frozenset[str]:
+            return frozenset({"IMAP4REV1", f"X-{SEVEN_LINES}"})
+
+    monkeypatch.setattr(cli, "open_session", lambda account: Hostile(server.connect()))
+
+    assert main(["account", "test"]) == 0
+
+    assert capsys.readouterr().out.splitlines() == [
+        "work: logged in to mail.work.example:993 with TLS.",
+        f"  Capabilities: IMAP4REV1 X-{ONE_LINE}",
+        "  Folders: 5",
+    ]
+
+
+def test_the_cli_prints_server_strings_through_safe_line_alone() -> None:
+    """The CLI prints no bodies, so it has no use for safe_text(), which keeps line breaks.
+
+    A tripwire for new commands: their one-line server strings take safe_line() too.
+    """
+    assert not hasattr(cli, "safe_text")
+    assert callable(cli.safe_line)
 
 
 @pytest.mark.parametrize(
