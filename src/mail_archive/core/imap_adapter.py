@@ -1249,7 +1249,9 @@ class ReadOnlyImapSession:
         would give the message the wrong identity. A message without a Message-ID still has a
         section, the blank line alone, which RFC 3501, section 6.4.5, includes in every header
         fetch, except for a message with no body and no blank line. If a server leaves it out
-        even so, the message is left out too, which is the safe side.
+        even so, the message is left out too, which is the safe side. Dovecot adds the line for
+        such a message, but drops it when it answers from its cache and the message's last
+        line is its Message-ID, without a line break.
 
         A section with more than one Message-ID field can't say which one the message's header
         rows hold: servers differ on which one their ``ENVELOPE`` reports, Dovecot the last. So

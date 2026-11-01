@@ -319,10 +319,13 @@ each folder in an account:
    Message-ID is, so it gives no row. Nor does a message with two Message-ID fields: servers
    differ on which one their `ENVELOPE` reports, Dovecot's the last, so its minimal row could
    disagree with its header rows. RFC 3501 includes that blank line in every header fetch,
-   except for a message with no body and no blank line, and Dovecot sends it even then; a
-   server that leaves it out gets no minimal rows, and its folders fail as they did before. A
-   minimal row holds no flags, dates or addresses, flag changes leave it alone, the hourly flags
-   fetch (step 4) doesn't ask for its flags, and sync doesn't fetch it again while it stays;
+   except for a message with no body and no blank line. Dovecot sends it even then, as the
+   contract suite checks, unless such a message's last line is its Message-ID, without a line
+   break, and Dovecot answers from its cache. A message whose section lacks the line gets no
+   minimal row, so on a server that leaves it out, the folders holding mail whose header rows
+   can't be read fail, as they did before #56. A minimal row holds no flags, dates or addresses,
+   flag changes leave it alone, the hourly flags fetch (step 4) doesn't ask for its flags, and
+   sync doesn't fetch it again while it stays;
    `migrations/cache/0002_unreadable_headers.sql` says what it holds. Its identity is computed
    as any row's is, so it matches the message's other rows and its vault copy. Sync's output says
    how many such messages each folder holds, on every run.

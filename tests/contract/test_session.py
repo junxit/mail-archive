@@ -12,7 +12,7 @@ import pytest
 
 from mail_archive.core.identity import message_identity, normalize_message_id
 from mail_archive.core.imap import ImapCommandError, ImapConnectionError, ImapSession
-from mail_archive.core.models import Address, FolderInfo
+from mail_archive.core.models import Address, FolderInfo, IdentityRow
 from tests.contract.servers import ContractServer
 from tests.messages import INVOICE, NEWSLETTER, PLAIN, crlf, note
 
@@ -290,6 +290,16 @@ Hello.
 """
 )
 
+#: A message with no body and no blank line, whose last line, its Subject, has no line break.
+#: RFC 3501 leaves the blank line that ends a header out of such a message's header fetches.
+NO_BODY = crlf(
+    "Date: Fri, 25 Sep 2026 08:00:00 +0000\n"
+    "From: Ines Moreau <ines@example.com>\n"
+    "To: tobias@example.org\n"
+    "Message-ID: <no-body@example.com>\n"
+    "Subject: No body"
+)
+
 #: A message with two Message-ID fields, where RFC 5322 allows one. Servers differ on which one
 #: their ENVELOPE reports: Dovecot's reports the last, and the fake server's the first.
 TWO_IDS = crlf(
@@ -347,6 +357,24 @@ def test_fetch_identities_agrees_with_fetch_headers(
         ) == message_identity(
             gm_msgid=header.gm_msgid, message_id=header.envelope.message_id, size=header.size
         )
+
+
+def test_a_message_with_no_body_and_no_blank_line_gets_an_identity_row(
+    server: ContractServer, session: ImapSession
+) -> None:
+    """The minimal fetch needs the blank line that ends a header, which this message lacks.
+
+    RFC 3501 leaves that line out of such a message's header fetches, but every server here
+    adds it, Dovecot included, so the message still gets its identity row. It gets the same one
+    when it is fetched again, as Dovecot may then answer from its cache.
+    """
+    assert not NO_BODY.endswith(b"\n")
+    uid = server.append("INBOX", NO_BODY, internal_date=WHEN)
+    session.examine("INBOX")
+    (header,) = session.fetch_headers([uid])
+    expected = IdentityRow(uid, header.size, "<no-body@example.com>", header.gm_msgid)
+    assert [session.fetch_identities([uid]) for _ in range(2)] == [[expected], [expected]]
+    assert header.envelope.message_id == "<no-body@example.com>"
 
 
 def test_fetches_come_back_ascending_without_missing_uids(
