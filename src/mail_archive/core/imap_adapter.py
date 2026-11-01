@@ -936,11 +936,49 @@ class ReadOnlyImapSession:
             )
             return _esearch_uids(data)
         data = self._call(lambda: self._command("UID", "SEARCH", "ALL", reply="SEARCH"))
-        try:
-            uids = {uid for chunk in data if chunk for uid in parse_message_list([chunk])}
-        except ValueError:
-            raise ImapCommandError("the server's SEARCH reply couldn't be read") from None
-        return sorted(uids)
+        return sorted(_search_uids(data))
+
+    def search_uids(self, uids: Iterable[int]) -> list[int]:
+        """Say which of some UIDs the open folder holds, with ``UID SEARCH UID <set>``.
+
+        A long set is searched in batches, as a fetch is; with ESEARCH the reply holds ranges.
+
+        Args:
+            uids: The UIDs.
+
+        Returns:
+            Those the folder holds, ascending. A UID the reply names that wasn't asked about is
+            left out.
+        """
+        wanted = _wanted(uids)
+        self._require_open()
+        if not wanted:
+            return []
+        self._require_selected()
+        found: set[int] = set()
+        for batch in _uid_batches(wanted):
+            if "ESEARCH" in self._capabilities:
+                data = self._call(
+                    functools.partial(
+                        self._command,
+                        "UID",
+                        "SEARCH",
+                        "RETURN",
+                        "(ALL)",
+                        "UID",
+                        _uid_set(batch),
+                        reply="ESEARCH",
+                    )
+                )
+                found.update(_esearch_uids(data))
+            else:
+                data = self._call(
+                    functools.partial(
+                        self._command, "UID", "SEARCH", "UID", _uid_set(batch), reply="SEARCH"
+                    )
+                )
+                found.update(_search_uids(data))
+        return sorted(found.intersection(wanted))
 
     def fetch_headers(self, uids: Iterable[int]) -> list[HeaderRow]:
         """Fetch what sync caches about some messages in the open folder.
@@ -1562,6 +1600,24 @@ def _status_reply(data: list[object], wire: bytes) -> dict[bytes, object]:
                 if isinstance(key, bytes)
             }
     raise ImapCommandError("the server's STATUS reply was about another folder")
+
+
+def _search_uids(data: list[object]) -> set[int]:
+    """Read the UIDs from a SEARCH reply.
+
+    Args:
+        data: The untagged SEARCH data, such as ``[b'1 2 7']``.
+
+    Returns:
+        The UIDs.
+
+    Raises:
+        ImapCommandError: If the reply can't be read.
+    """
+    try:
+        return {uid for chunk in data if chunk for uid in parse_message_list([chunk])}
+    except ValueError:
+        raise ImapCommandError("the server's SEARCH reply couldn't be read") from None
 
 
 def _esearch_uids(data: list[object]) -> list[int]:

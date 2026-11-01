@@ -10,9 +10,11 @@ import pytest
 from mail_archive.core.db import (
     BUSY_TIMEOUT,
     CACHE,
+    VAULT,
     Database,
     DatabaseError,
     Migration,
+    Schema,
     connect,
     load_migrations,
     migrate,
@@ -54,10 +56,11 @@ def schema(connection: sqlite3.Connection) -> list[tuple[str, str, str]]:
     )
 
 
-def test_every_cache_migration_applies_and_rolls_back(blank: sqlite3.Connection) -> None:
+@pytest.mark.parametrize("kind", [CACHE, VAULT], ids=["cache", "vault"])
+def test_every_migration_applies_and_rolls_back(blank: sqlite3.Connection, kind: Schema) -> None:
     """Each migration's Up and Down sections run, and Down leaves the schema as it found it."""
-    migrations = load_migrations(CACHE)
-    assert migrations, "the cache has no migrations"
+    migrations = load_migrations(kind)
+    assert migrations, f"the {kind.name} has no migrations"
     before = [schema(blank)]
     for migration in migrations:
         migrate(blank, migrations, migration.number)
@@ -372,6 +375,52 @@ def test_a_minimal_row_holds_none_of_a_header_rows_columns(blank: sqlite3.Connec
             )
 
     assert blank.execute("SELECT uid FROM server_messages").fetchall() == [(1,)]
+
+
+def test_the_first_vault_migration_creates_the_custody_tables(blank: sqlite3.Connection) -> None:
+    """Folders, provenance rows, retired accounts and the job journal, as strict tables."""
+    migrate(blank, load_migrations(VAULT), 1)
+    tables = {name for kind, name, _ in schema(blank) if kind == "table"}
+    assert tables == {"folders", "messages", "retired_accounts", "jobs", "job_items"}
+    columns = {row[1] for row in blank.execute("PRAGMA table_info(retired_accounts)")}
+    assert columns == {"account", "host", "username", "retired_at"}
+    columns = {row[1] for row in blank.execute("PRAGMA table_info(messages)")}
+    assert {
+        "account",
+        "folder_id",
+        "uidvalidity",
+        "uid",
+        "gm_msgid",
+        "message_id",
+        "identity",
+        "rfc822_size",
+        "size",
+        "sha256",
+        "file_name",
+        "internal_date",
+        "labels",
+        "archived_at",
+        "server_gone_at",
+        "missing_since",
+    } <= columns
+    with pytest.raises(sqlite3.IntegrityError):  # STRICT: types are checked.
+        blank.execute(
+            "INSERT INTO jobs (kind, account, params, created_at, updated_at) "
+            "VALUES ('archive', 'a', '{}', 'now', 1)"
+        )
+
+
+def test_the_vault_uses_a_rollback_journal_and_full_syncs(tmp_path: Path) -> None:
+    """vault.db is safe on an external drive, and a commit reaches the disk itself (D8)."""
+    vault = connect(tmp_path / "vault.db", VAULT)
+    try:
+        assert vault.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+        assert vault.execute("PRAGMA synchronous").fetchone() == (2,)  # FULL
+        assert vault.execute("PRAGMA fullfsync").fetchone() == (1,)
+        assert vault.execute("PRAGMA foreign_keys").fetchone() == (1,)
+        assert schema_version(vault) == len(load_migrations(VAULT))
+    finally:
+        vault.close()
 
 
 def test_the_cache_uses_wal_a_busy_timeout_and_foreign_keys(tmp_path: Path) -> None:

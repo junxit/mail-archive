@@ -30,6 +30,7 @@ CALLS: dict[str, Callable[[ImapSession], object]] = {
     "status": lambda session: session.status("INBOX"),
     "examine": lambda session: session.examine("INBOX"),
     "search_all_uids": lambda session: session.search_all_uids(),
+    "search_uids": lambda session: session.search_uids([1]),
     "fetch_headers": lambda session: session.fetch_headers([1]),
     "fetch_identities": lambda session: session.fetch_identities([1]),
     "fetch_flags": lambda session: session.fetch_flags([1]),

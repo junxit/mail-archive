@@ -196,9 +196,10 @@ mail-archive/
 │   │   ├── identity.py         message identity; Message-ID and address normalization
 │   │   ├── text.py             safe_text() and safe_line(): the sanitizer for untrusted text (D20)
 │   │   ├── sync.py             folder sync, complete account sweeps, the per-account lock
-│   │   ├── vault.py            Maildir naming, atomic write, verify, rebuild
+│   │   ├── locks.py            lock files: sync's per account, and the vault's
+│   │   ├── vault.py            file and folder names, atomic write, verify, doctor, rebuild-index
 │   │   ├── state.py            per-message state derivation
-│   │   ├── jobs.py             journaled archive, delete, archive and delete
+│   │   ├── jobs.py             the job journal; journaled archive, delete, archive and delete
 │   │   ├── db.py               connections and the migration runner for vault.db and cache.db
 │   │   ├── migrations/         vault/ and cache/: numbered SQL files with Up and Down sections
 │   │   ├── search.py           query parser to FTS5 and SQL
@@ -221,7 +222,8 @@ mail-archive/
 ```text
 ~/MailArchive/                        the vault: you choose it, and it can live on an external drive
 ├── .mail-archive-vault               marker: format version, vault id
-├── vault.db                          custody: provenance, server-gone dates, job journal, tags, views
+├── vault.db                          custody: folder directories, provenance, server-gone dates,
+│                                     retired accounts, job journal, tags, views
 ├── Maildir/<account>/<folder>/       cur/ new/ tmp/
 │   └── cur/<uidvalidity>-<uid>:2,<FLAGS>.eml
 └── .bin/                             anything removed from the vault, kept for N days
@@ -229,7 +231,8 @@ mail-archive/
 <data dir>/mail-archive/              ~/Library/Application Support on macOS, the XDG data dir on Linux
 ├── cache.db                          header cache, folder sync state, FTS5 index; safe to drop
 ├── bodies/                           On Demand cache; evictable, never counted as a vault copy
-├── locks/                            <account>.lock, so two syncs of one account never run at once
+├── locks/                            <account>.lock, so two syncs of one account never run at once;
+│                                     vault-<id>.lock, so archive, doctor and rebuild-index never do
 ├── log-salt                          salt for hashing addresses in logs; kept out of logs/
 └── logs/                             mail-archive.log, rotated daily, kept for 7 days
 
@@ -237,9 +240,66 @@ mail-archive/
 ```
 
 - **The vault holds only what cannot be re-derived.** `Maildir/` is the archive. `vault.db` holds
-  provenance (account, folder, UIDVALIDITY, UID, `X-GM-MSGID`, sha256, `archived_at`,
-  `server_gone_at`), the job journal, tags and saved views. It travels and is backed up with the
-  mail. `rebuild-index` reconstructs as much as it can from file names and contents alone.
+  each folder's directory, provenance (account, folder, UIDVALIDITY, UID, `X-GM-MSGID`, Message-ID,
+  RFC822.SIZE, sha256, size, file name, `archived_at`, `server_gone_at`, and Gmail labels), the
+  retired accounts, the job journal, tags and saved views. It travels and is backed up with the
+  mail. `rebuild-index` reconstructs as much as it can from file names and contents alone,
+  keeping what it can't re-derive from the rows it has, and the start of the next archive of
+  the account, whatever it selects, fills in most of the rest from the header cache's row for
+  each file's message, found by folder, UIDVALIDITY and UID, mail gone from the server included,
+  with nothing fetched; a vault whose `vault.db` is gone opens for nothing else. `rebuild-index`
+  never deletes a row, nor replaces the sha256 of what the server sent: a file that is gone keeps
+  its row, marked `missing_since`, which is no copy, so archiving fetches the message again and
+  the new file takes that row back if it holds the same bytes and is the same message (the same
+  UID, the same `X-GM-MSGID`, or a UID under another UIDVALIDITY), never another message with
+  the same bytes; a changed file stays changed for `doctor`; and a file moved to another folder's
+  `cur/`, under the same name and with the same bytes as one gone, takes that row along.
+- **A folder's directory is chosen once.** Its name's levels, percent-encoded as D2 says, become
+  nested directories; a sibling that a case- or normalization-insensitive disk would take for an
+  existing one, HFS+'s ignored format characters included, gets every letter encoded instead.
+  `vault.db` records each choice, keyed by the name's levels, and every directory decodes to its
+  folder's name. `doctor` and `rebuild-index` match each directory on disk to its row level by
+  level: by its name, by its name decomposed (HFS+, exFAT and FAT32 list a composed name
+  decomposed), then by how a case-insensitive disk compares it, for a directory renamed only in
+  case, whose new name `rebuild-index` records. A row that `rebuild-index` made from a directory
+  is unconfirmed (its `name` is NULL), its levels what the directory's name decodes to, until a
+  server folder confirms it; `vault.db` keeps confirmed rows' levels unique, so an unconfirmed
+  one may share a folder's levels until then. Its levels can't tell whose it is: a disk that
+  lists names decomposed rewrites a composed name into its decomposed twin's, a directory may be
+  renamed in case, and a folder the server no longer lists can keep its directory while another
+  takes a name like it. Its files tell (`_owner`): each name carries the UIDVALIDITY and UID its
+  message was fetched under, and the header cache knows each listed folder's messages by those,
+  with their Message-IDs. Each listed folder whose levels match the row's but for case and
+  normalization is weighed on all the row's files, so that one odd message never decides: it
+  agrees with a file by the same numbers and Message-ID (or by the Message-ID alone, as after a
+  UIDVALIDITY change), and disagrees by another Message-ID under the file's numbers, as another
+  message has, or one with two Message-ID fields until #68; a size alone never disagrees, since
+  servers report sizes that differ from the bytes (§10). A folder whose disagreements are at
+  least as many as its agreements is ruled out; of the rest, the one with the most agreements,
+  less its disagreements, owns the row, and a tie leaves it to none. With no agreement at all,
+  as for a level with no files of its own, the row is the listed folder's with exactly its
+  levels, unless that one was ruled out, or the row has files and the cache knows another
+  folder, listed or not, with the same levels but for Unicode normalization, whose directory a
+  disk that lists names decomposed spells the same, so the spelling alone tells nothing; and a
+  level with no files belongs to the one listed folder like it, if there is just one. A folder
+  whose messages all lack a Message-ID and differ in size from what the server reports keeps
+  its directory by its spelling, then, unless such a twin is known. The owner confirms the row
+  in its own spelling and keeps its files; any other folder gets a directory of its own, so
+  mail is never counted as archived from another folder's files. The archive's selection and
+  its writer apply the same rule (`ArchivePlan.server`, which `run_archive` takes with the
+  plan), and nothing is confirmed when the cache lists none of the account's folders. The
+  fill-in takes a recorded row's missing size, date and identity only from its owner's cache
+  rows, never from a folder that is merely like it, so a twin can't give it another message's
+  size and date where no Message-ID tells them apart; a directory no listed folder owns, as a
+  deleted folder's, takes them from the cache folder the server no longer lists that has
+  exactly its levels; and a cache row with another Message-ID is never taken. A level over 255
+  bytes once encoded, composed or decomposed (or 255 UTF-16 units decomposed, as HFS+ counts),
+  has no directory, and its messages fail. Every level
+  below the vault's directory is a directory of its own: the writer refuses a symbolic link, and
+  the scans don't follow one. An account's directory is its id exactly: the scans know it only
+  so, and the writer refuses one renamed in letter case until it is renamed back.
+- **The vault is made only where it is safe.** In a directory that is new or empty, and whose
+  parent exists, so a vault on a disconnected drive is never made again on the internal disk.
 - **`cache.db` is disposable.** A re-sync and re-index rebuild it, the same way gmail-archiver's
   index works.
 - **File names follow MailVault's style:** a Maildir info suffix, then `.eml`
@@ -422,7 +482,7 @@ sequenceDiagram
         J->>S: SELECT, check UIDVALIDITY is unchanged
         J->>S: UID FETCH BODY.PEEK[] RFC822.SIZE
         S-->>J: message bytes
-        J->>V: write to tmp/, fsync, rename into cur/, fsync the directory
+        J->>V: write to tmp/, fsync, hard-link into cur/, fsync the directory
         J->>V: re-read, sha256 must equal the fetched bytes
         J->>J: items verified
         opt re-fetch verification
@@ -435,12 +495,54 @@ sequenceDiagram
     Note over J,V: A crash resumes from the last recorded item state. Nothing unverified is deleted.
 ```
 
+**The job runner, as built for archiving (#4).** `core/jobs.py` journals a job's items in
+`vault.db` before any is fetched. An item's state moves only forward, `pending → fetched → written
+→ verified → deleted → done`, or to `failed` or `skipped`, and `vault.db`'s triggers refuse any
+other move, and any move once the job has finished; `run_archive` reads the job again from
+`vault.db` rather than trust the caller's copy. Archiving takes an item from `pending` to `done`
+once its file is written, verified and recorded; #14 adds the delete steps between. A run works
+folder by folder: `EXAMINE`, items whose UIDVALIDITY changed since the sync skipped, then batches
+of at most 200 messages and 32 MiB, each fetched with `BODY.PEEK[]`, written and verified, then
+recorded in one transaction. A fetch the server refuses is split in halves, down to single
+messages, so a message it won't send fails alone; once every message of a batch has been refused
+one by one, refusals aren't split again until the server sends a message. A message the reply
+leaves out is gone only if `UID SEARCH` says so: one `UID SEARCH ALL` of the folder a run,
+trusted only for what it didn't find, since a used UID never comes back, and a `UID SEARCH UID`
+of just the UIDs it did find, in case they left since; otherwise it fails, to be tried by a
+later job, since unknown never counts as absent. A file a crash left for a message left out is
+recorded either way, so it never stays unrecorded once its item ends. Each item that fails is
+logged with its UID and why, and quiet skips with their UIDs as a set, one line for many. A
+message whose RFC822.SIZE disagrees with its bytes is fetched again first
+(§10); if the server refuses that fetch, or sends different bytes again, matching neither, only
+that message fails. Mail already in the vault, by provenance or on Gmail by `X-GM-MSGID`, isn't
+fetched; after a UIDVALIDITY reset, its bytes' sha256 shows it is already there, and once a
+sync has the folder's new UIDs, the job's items under the old ones are skipped without being
+reported as problems. A crash, Ctrl-C or a lost connection leaves the job active, and the same
+selection resumes it; a cancelled job never resumes, and starting any archive rolls the
+account's active jobs forward, ending the items whose messages reached the vault since, and
+those whose messages the header cache shows gone from the server or renumbered since they were
+journaled (recorded from the file a crash left for one, else skipped), and the jobs left with
+none pending, so no job waits for its own selection again. A crash after a batch's files reach `cur/` but before their rows commit
+leaves files that their names alone tie to their messages: an item that can't be fetched any
+more, gone or renumbered, is recorded from its file, and a message fetched under a new
+UIDVALIDITY is matched to such a file by its bytes, so nothing is written twice. A folder whose
+directory can't be made, or a file that can't be written, fails only its messages; a full,
+read-only or failing disk, or a vault whose directory is gone, stops the run, the last checked
+before each folder and batch so that it is told as such rather than as `vault.db`'s error. A file
+written by the run is read back from the disk right after its write; a file found already in the
+vault, or recorded from a file a crash left, is hashed as it is read, maybe from the system's
+cache, and done without being compared with the server's bytes, so #14's delete steps must
+verify it, against the disk, in the same job.
+
 **Safety invariants.** Tests enforce these; they are not left to convention.
 
 1. **Archive & delete never removes mail without a verified vault copy.**
    - An archive & delete job, or any automatic removal, takes a message off the server only after
      a vault copy is verified in the same job: the sha256 of the fetched bytes must equal the
-     sha256 re-read from disk after fsync.
+     sha256 re-read from disk after fsync. The writer keeps the file out of the system's cache
+     (`F_NOCACHE` on macOS, `POSIX_FADV_DONTNEED` on Linux) and places it in `cur/` before it
+     closes, so that re-read reaches the disk, not memory; disk images of APFS, HFS+, exFAT and
+     FAT32 showed bytes changed behind the file system caught that way, and missed without it.
    - A plain delete (`#`, Bulk Delete, or discarding a draft) is the user's explicit choice and
      needs no vault copy. It moves the mail to Trash, or expunges it if the account opted in. It
      also records the mail in the deleted-mail bin, and its confirmation says the mail isn't in
@@ -645,6 +747,13 @@ server.
 - **Accounts.** Add accounts from the TUI form or `account add`, with presets for Gmail, iCloud,
   Fastmail, Yahoo and Forward Email. Passwords go to the Keychain or a `password_cmd`, and the form
   includes a connection test.
+  - An account id names the account's vault directories, so it never changes once mail is
+    archived (D7). Loading the config fails, naming the account, when the vault holds mail from
+    an account the config doesn't list, unless its id is retired.
+  - Removing an account whose mail is in the vault retires its id: the mail stays, untouched,
+    and `vault.db` records the id with the account's server and user name. Adding an account with
+    a retired id resumes it, but only for that user on that server, so two accounts' mail never
+    mixes under one id.
 - **Sync** as described in §5.5 (read-only), plus `mail-archive sync` for headless runs.
 - **Vault writer.** Atomic writes, sha256 verification, provenance recorded in `vault.db`. `e`
   archives a message, a selection, or a whole folder, with progress and cancel.
@@ -772,7 +881,7 @@ mail-archive                          launch the TUI
 mail-archive --demo [...]             any command, against the demo mailbox
 mail-archive account add|list|test|remove
 mail-archive sync [--account A] [--folder F]
-mail-archive archive --account A --folder F [--after D] [--before D]
+mail-archive archive --account A [--folder F] [--after D] [--before D]
 mail-archive archive-delete ... --dry-run                  Phase 3
 mail-archive jobs [resume|cancel ID]                       Phase 3
 mail-archive backup --to PATH                              Phase 3

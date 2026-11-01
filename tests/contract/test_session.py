@@ -137,6 +137,7 @@ def test_search_and_fetch_need_an_open_folder(session: ImapSession) -> None:
     """Every call that works on the open folder is refused when none is open."""
     calls: list[Callable[[], object]] = [
         session.search_all_uids,
+        lambda: session.search_uids([1]),
         lambda: session.fetch_headers([1]),
         lambda: session.fetch_identities([1]),
         lambda: session.fetch_flags([1]),
@@ -154,6 +155,17 @@ def test_search_lists_every_uid_ascending(server: ContractServer, session: ImapS
     uids = append_notes(server, 3)
     session.examine("INBOX")
     assert session.search_all_uids() == sorted(uids)
+
+
+def test_search_uids_lists_those_the_folder_holds(
+    server: ContractServer, session: ImapSession
+) -> None:
+    """UID SEARCH UID tells which of some UIDs are in the open folder, ascending."""
+    first, second, third = append_notes(server, 3)
+    server.expunge("INBOX", second)
+    session.examine("INBOX")
+    asked = [third, second, first, third, third + 100]
+    assert session.search_uids(asked) == [first, third]
 
 
 def test_fetch_headers_reads_flags_date_and_size(
@@ -391,10 +403,12 @@ def test_fetches_come_back_ascending_without_missing_uids(
 
 
 def test_fetching_no_uids_returns_nothing(session: ImapSession) -> None:
-    """An empty fetch returns no rows, whether or not a folder is open."""
+    """An empty fetch returns no rows, whether or not a folder is open; so does a search."""
     assert session.fetch_headers([]) == []
     assert session.fetch_identities([]) == []
+    assert session.search_uids([]) == []
     session.examine("INBOX")
+    assert session.search_uids([]) == []
     assert session.fetch_headers([]) == []
     assert session.fetch_identities([]) == []
     assert session.fetch_flags([]) == []
@@ -405,6 +419,7 @@ def test_fetches_reject_uids_below_one(session: ImapSession) -> None:
     """UIDs start at 1, and mod-sequences at 0."""
     session.examine("INBOX")
     fetches: list[Callable[[list[int]], object]] = [
+        session.search_uids,
         session.fetch_headers,
         session.fetch_identities,
         session.fetch_flags,
@@ -509,6 +524,7 @@ def test_an_expunged_message_leaves_the_folder(
     assert session.status("INBOX").messages == 1
     session.examine("INBOX")
     assert session.search_all_uids() == [kept]
+    assert session.search_uids([gone, kept]) == [kept]
     assert [row.uid for row in session.fetch_headers([gone, kept])] == [kept]
     assert [row.uid for row in session.fetch_identities([gone, kept])] == [kept]
 
@@ -550,6 +566,7 @@ def test_logout_ends_the_session(server: ContractServer) -> None:
         lambda: session.status("INBOX"),
         lambda: session.examine("INBOX"),
         session.search_all_uids,
+        lambda: session.search_uids([1]),
         lambda: session.fetch_headers([1]),
         lambda: session.fetch_identities([1]),
         lambda: session.fetch_flags([1]),

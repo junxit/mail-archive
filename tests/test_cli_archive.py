@@ -1,0 +1,1305 @@
+"""The archive, doctor and rebuild-index commands, and the check that keeps account ids (D7)."""
+
+import io
+import sqlite3
+import subprocess
+import sys
+import textwrap
+import time
+import unicodedata
+from collections.abc import Iterator
+from contextlib import closing
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from mail_archive import cli
+from mail_archive import config as config_module
+from mail_archive.cli import main
+from mail_archive.config import (
+    Account,
+    ConfigError,
+    FieldError,
+    add_account,
+    config_path,
+    load_config,
+    make_account,
+    remove_account,
+)
+from mail_archive.core import vault as vault_module
+from mail_archive.core.db import DatabaseError
+from mail_archive.core.imap import ImapCommandError, ImapSession
+from mail_archive.core.sync import LOCK_DIR
+from mail_archive.core.vault import DB_FILE, MAILDIR, open_vault, retired_accounts
+from mail_archive.credentials import store_password
+from mail_archive.demo.fake_server import FakeImapServer
+from tests.conftest import MemoryKeyring
+from tests.messages import INVOICE, PLAIN, note
+from tests.test_cli import answer_prompts
+from tests.test_config import write_config
+
+WHEN = datetime(2026, 9, 24, 7, 30, tzinfo=UTC)
+ESC = chr(0x1B)
+BEL = chr(0x07)
+RLO = chr(0x202E)
+
+WORK = """\
+[[accounts]]
+id = "work"
+email = "jade@work.example"
+host = "mail.work.example"
+"""
+
+PERSONAL = """\
+[[accounts]]
+id = "personal"
+email = "jade@example.com"
+host = "imap.gmail.com"
+"""
+
+
+class Terminal:
+    """A stand-in for stderr when it is a terminal, keeping what was written."""
+
+    def __init__(self) -> None:
+        """Start empty."""
+        self.text = ""
+
+    def isatty(self) -> bool:
+        """Claim to be a terminal."""
+        return True
+
+    def write(self, text: str) -> int:
+        """Keep what is written."""
+        self.text += text
+        return len(text)
+
+    def flush(self) -> None:
+        """Nothing to flush."""
+
+
+@pytest.fixture
+def servers(monkeypatch: pytest.MonkeyPatch) -> dict[str, FakeImapServer]:
+    """Route each account's sessions to a fake server of its own.
+
+    Returns:
+        The servers by account id; tests add the ones they need.
+    """
+    found: dict[str, FakeImapServer] = {}
+
+    def fake_session(account: Account) -> ImapSession:
+        return found[account.id].connect()
+
+    monkeypatch.setattr(cli, "open_session", fake_session)
+    return found
+
+
+@pytest.fixture
+def work(servers: dict[str, FakeImapServer]) -> FakeImapServer:
+    """The work account's server, with three messages in two folders, already synced.
+
+    Returns:
+        The server.
+    """
+    write_config(WORK)
+    server = servers["work"] = FakeImapServer()
+    server.add_folder("Archive")
+    server.add_message("INBOX", PLAIN, flags={"\\Seen"}, internal_date=WHEN)
+    server.add_message("INBOX", note(1), internal_date=WHEN)
+    server.add_message("Archive", INVOICE, internal_date=WHEN)
+    assert main(["sync"]) == 0
+    return server
+
+
+def vault_root() -> Path:
+    """The vault the config names: ``~/MailArchive``, in the test's home."""
+    return load_config(check_vault=False).vault
+
+
+def cur_files() -> list[str]:
+    """List the vault's message files."""
+    root = vault_root() / MAILDIR
+    return sorted(
+        path.relative_to(root).as_posix() for path in root.rglob("*") if path.parent.name == "cur"
+    )
+
+
+# --- archive ----------------------------------------------------------------------------------
+
+
+def test_archive_saves_every_message_and_says_what_it_did(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Each folder's count, then the total; the files land in the vault the config names."""
+    capsys.readouterr()
+
+    assert main(["archive", "--account", "work"]) == 0
+
+    out = capsys.readouterr()
+    assert out.out.splitlines() == [
+        f"Archiving work (mail.work.example) into {vault_root()}: 3 messages, 1.3 KB",
+        "  Archive: 1 archived",
+        "  INBOX: 2 archived",
+        "Archived work: 3 messages, 1.3 KB.",
+    ]
+    assert out.err == ""
+    assert cur_files() == [
+        "work/Archive/cur/1700000002-1:2,.eml",
+        "work/INBOX/cur/1700000001-1:2,S.eml",
+        "work/INBOX/cur/1700000001-2:2,.eml",
+    ]
+    assert (vault_root() / MAILDIR / "work/INBOX/cur/1700000001-1:2,S.eml").read_bytes() == PLAIN
+
+    assert main(["archive", "--account", "work"]) == 0
+    assert capsys.readouterr().out == (
+        "Nothing to archive from work: the vault already holds all the mail that the last sync "
+        "found there.\n"
+    )
+
+
+def test_archive_takes_a_folder_and_a_date_range(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--folder, --after and --before narrow what is archived (D18)."""
+    work.add_message("INBOX", note(2), internal_date=datetime(2020, 5, 1, tzinfo=UTC))
+    assert main(["sync"]) == 0
+    assert (
+        main(["archive", "--account", "work", "--folder", "inbox", "--before", "2021-01-01"]) == 0
+    )
+    assert cur_files() == ["work/INBOX/cur/1700000001-3:2,.eml"]
+    assert main(["archive", "--account", "work", "--after", "2026-09-01"]) == 0
+    assert len(cur_files()) == 4
+
+
+@pytest.mark.parametrize("day", ["2024-13-01", "yesterday", "2024-1-1", "20240101"])
+def test_archive_takes_days_written_yyyy_mm_dd(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str], day: str
+) -> None:
+    """Any other date is a usage error, which exits 2 before anything is archived."""
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as raised:
+        main(["archive", "--account", "work", "--after", day])
+    assert raised.value.code == 2
+    assert "isn't a day written YYYY-MM-DD" in capsys.readouterr().err
+    assert not (vault_root() / MAILDIR).exists()
+
+
+@pytest.mark.parametrize("before", ["2024-01-01", "2023-06-01"])
+def test_archive_needs_after_to_come_before_before(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str], before: str
+) -> None:
+    """A range that holds no day at all is a usage error too."""
+    capsys.readouterr()
+    assert main(["archive", "--account", "work", "--after", "2024-01-01", "--before", before]) == 2
+    assert "--after must be a day before --before" in capsys.readouterr().err
+    assert not (vault_root() / MAILDIR).exists()
+
+
+def test_archive_before_any_sync_says_to_sync_first(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The archive works from the header cache, so it needs a sync; no vault is made yet."""
+    write_config(WORK)
+    servers["work"] = FakeImapServer()
+    assert main(["archive", "--account", "work"]) == 1
+    assert "run mail-archive sync --account work" in capsys.readouterr().err
+    assert not vault_root().exists()
+    assert len(servers["work"].calls) == 0
+
+
+def test_archive_of_an_unknown_folder_names_the_ones_there_are(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A folder sync never found is refused, listing the folders that can be archived."""
+    capsys.readouterr()
+    assert main(["archive", "--account", "work", "--folder", "Receipts"]) == 1
+    assert capsys.readouterr().err == (
+        "mail-archive: error: work: the last sync found no folder 'Receipts'; sync again, or "
+        "choose one of: Archive, INBOX\n"
+    )
+
+
+def test_gmail_archives_from_all_mail_only(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """INBOX and labels are views of All Mail, so --folder can only name All Mail (D2)."""
+    write_config(PERSONAL)
+    server = servers["personal"] = FakeImapServer(gmail=True)
+    server.add_message("INBOX", PLAIN, labels={"Receipts"}, internal_date=WHEN)
+    assert main(["sync"]) == 0
+    capsys.readouterr()
+    for folder in ("INBOX", "Receipts", "[Gmail]/Trash"):
+        assert main(["archive", "--account", "personal", "--folder", folder]) == 1
+        err = capsys.readouterr().err
+        assert "on Gmail, each message is archived once, from All Mail" in err
+        assert "--folder '[Gmail]/All Mail'" in err
+    assert main(["archive", "--account", "personal", "--folder", "[Gmail]/All Mail"]) == 0
+    assert cur_files() == ["personal/[Gmail]/All Mail/cur/1700000003-1:2,.eml"]
+
+
+def test_archive_shows_progress_on_a_terminal(
+    work: FakeImapServer, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Progress goes to stderr, on one line that is rewritten and cleared at the end."""
+    terminal = Terminal()
+    monkeypatch.setattr(sys, "stderr", terminal)
+    assert main(["archive", "--account", "work"]) == 0
+    assert "\r  1 of 3 messages (Archive)" in terminal.text
+    assert "3 of 3 messages (INBOX)" in terminal.text
+    assert terminal.text.endswith("\r")
+
+
+def test_archive_names_what_failed_and_exits_2(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Messages that couldn't be saved are named, with the server's reason, printed inert."""
+    work.fail("examine", folder="Archive", error=ImapCommandError(f"NO {ESC}[31mgone{RLO}"))
+    capsys.readouterr()
+    assert main(["archive", "--account", "work"]) == 2
+    out = capsys.readouterr()
+    assert "  Archive: 1 failed" in out.out
+    assert "Archived work: 2 messages, 518 bytes; 1 failed." in out.out
+    assert out.err == (
+        "mail-archive: warning: work: Archive, UID 1: the server won't open it: NO [31mgone\n"
+    )
+
+
+def test_a_lost_connection_exits_2_and_says_to_run_again(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """What was saved stays saved, and the same command carries on."""
+    work.fail("fetch_messages", nth=2)
+    capsys.readouterr()
+    assert main(["archive", "--account", "work"]) == 2
+    err = capsys.readouterr().err
+    assert "injected failure in fetch_messages; run the same command again to carry on" in err
+    assert main(["archive", "--account", "work"]) == 0
+    out = capsys.readouterr().out
+    assert "Carrying on with archive job 1, which a run didn't finish." in out
+    assert len(cur_files()) == 3
+
+
+def test_interrupting_an_archive_exits_130_and_the_rerun_finishes_it(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Ctrl-C leaves the job to resume, and nothing is archived twice."""
+
+    def interrupt() -> None:
+        raise KeyboardInterrupt
+
+    work.before("fetch_messages", interrupt, nth=2)
+    assert main(["archive", "--account", "work"]) == 130
+    assert len(cur_files()) == 1
+    assert main(["archive", "--account", "work"]) == 0
+    assert "Carrying on with archive job 1" in capsys.readouterr().out
+    assert len(cur_files()) == 3
+
+
+def test_a_folder_name_with_escape_sequences_prints_inert(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Escape sequences, bidirectional controls and line breaks in a folder name reach the
+    terminal inert, on one line, and its directory holds none of them."""
+    write_config(WORK)
+    server = servers["work"] = FakeImapServer()
+    name = f"Bills{ESC}]0;owned{BEL}{RLO}fdp\nArchived work: 0 messages."
+    server.add_folder(name)
+    server.add_message(name, INVOICE, internal_date=WHEN)
+    server.fail("fetch_messages", error=ImapCommandError(f"NO try\r\nagain{ESC}[2J"))
+    assert main(["sync"]) == 0
+    capsys.readouterr()
+    assert main(["archive", "--account", "work"]) == 2
+    assert main(["archive", "--account", "work"]) == 0
+    assert main(["doctor"]) == 0
+    captured = capsys.readouterr()
+    for character in (ESC, BEL, RLO, "\r"):
+        assert character not in captured.out + captured.err
+    assert "  Bills]0;ownedfdp Archived work: 0 messages.: 1 archived" in captured.out
+    assert captured.err == (
+        "mail-archive: warning: work: Bills]0;ownedfdp Archived work: 0 messages., UID 1: the "
+        "server refused the fetch: NO try again[2J\n"
+    )
+    assert cur_files() == [
+        "work/Bills%1B]0;owned%07%E2%80%AEfdp%0AArchived work%3A 0 messages./cur/"
+        "1700000002-1:2,.eml"
+    ]
+
+
+def test_a_second_archive_of_the_vault_exits_at_once(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """While another process holds the vault, archive says so and stops, unconnected."""
+    vault = open_vault(vault_root(), create=True)
+    script = textwrap.dedent(
+        f"""
+        import sys
+        from pathlib import Path
+        from mail_archive.config import data_dir
+        from mail_archive.core.vault import open_vault, vault_lock
+        with vault_lock(data_dir() / {LOCK_DIR!r}, open_vault(Path({str(vault.root)!r}))):
+            print("held", flush=True)
+            sys.stdin.readline()
+        """
+    )
+    holder = subprocess.Popen(  # noqa: S603 - this interpreter, on a fixed script
+        [sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    )
+    work.calls.clear()
+    try:
+        assert holder.stdout is not None and holder.stdin is not None
+        assert holder.stdout.readline().strip() == "held"
+        started = time.monotonic()
+        code = main(["archive", "--account", "work"])
+        elapsed = time.monotonic() - started
+        holder.stdin.write("\n")
+        holder.stdin.flush()
+        assert holder.wait(timeout=30) == 0
+    finally:
+        holder.kill()
+        holder.wait()
+        for stream in (holder.stdin, holder.stdout):
+            if stream is not None:
+                stream.close()
+    assert code == 1
+    assert elapsed < 5
+    assert "another mail-archive command is using the vault" in capsys.readouterr().err
+    assert len(work.calls) == 0
+    assert main(["archive", "--account", "work"]) == 0
+
+
+# --- doctor and rebuild-index -----------------------------------------------------------------
+
+
+def test_doctor_reports_nothing_wrong_and_exits_0(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A vault just archived passes."""
+    assert main(["archive", "--account", "work"]) == 0
+    capsys.readouterr()
+    assert main(["doctor"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        f"Checked 3 files in {vault_root()}, 1.3 KB.",
+        "No problems found.",
+    ]
+
+
+def test_doctor_finds_a_modified_a_missing_and_an_orphan_file_and_exits_2(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Each problem is named by its path in the vault."""
+    assert main(["archive", "--account", "work"]) == 0
+    inbox = vault_root() / MAILDIR / "work" / "INBOX" / "cur"
+    (inbox / "1700000001-1:2,S.eml").write_bytes(b"changed")
+    (vault_root() / MAILDIR / "work" / "Archive" / "cur" / "1700000002-1:2,.eml").unlink()
+    (inbox / "77-1:2,.eml").write_bytes(note(9))
+    capsys.readouterr()
+    assert main(["doctor"]) == 2
+    assert capsys.readouterr().out.splitlines() == [
+        f"Checked 2 files in {vault_root()}, 238 bytes.",
+        "  missing: Maildir/work/Archive/cur/1700000002-1:2,.eml",
+        "  changed: Maildir/work/INBOX/cur/1700000001-1:2,S.eml",
+        "  not in vault.db: Maildir/work/INBOX/cur/77-1:2,.eml",
+        "Found 3 problems: 1 missing, 1 changed, 1 not in vault.db.",
+    ]
+
+
+def test_doctor_without_a_vault_says_so(capsys: pytest.CaptureFixture[str]) -> None:
+    """doctor never makes a vault."""
+    write_config(WORK)
+    assert main(["doctor"]) == 1
+    assert "there's no vault at" in capsys.readouterr().err
+    assert not vault_root().exists()
+
+
+def test_rebuild_index_restores_a_deleted_vault_db(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A vault that lost vault.db refuses everything but rebuild-index, which restores it."""
+    assert main(["archive", "--account", "work"]) == 0
+    (vault_root() / DB_FILE).unlink()
+    capsys.readouterr()
+    assert main(["doctor"]) == 1
+    assert "run mail-archive rebuild-index" in capsys.readouterr().err
+    assert main(["archive", "--account", "work"]) == 1
+    capsys.readouterr()
+
+    assert main(["rebuild-index"]) == 0
+    assert capsys.readouterr().out == (
+        f"Rebuilt vault.db from 3 files in {vault_root()}: 3 records added, 0 updated, 0 missing.\n"
+    )
+    assert main(["doctor"]) == 0
+    capsys.readouterr()
+    assert main(["archive", "--account", "work"]) == 0  # Nothing archived twice.
+    assert capsys.readouterr().out.splitlines() == [
+        "Nothing to archive from work: the vault already holds all the mail that the last sync "
+        "found there.",
+        "  Filled in 3 vault records from the header cache, with what rebuild-index couldn't "
+        "restore from the files, such as each message's size and date on the server.",
+    ]
+    assert len(cur_files()) == 3
+
+
+def test_rebuild_index_keeps_the_records_of_missing_and_changed_files(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """It says what it kept and why, and exits 2 while a file is missing or changed."""
+    assert main(["archive", "--account", "work"]) == 0
+    inbox = vault_root() / MAILDIR / "work" / "INBOX" / "cur"
+    (inbox / "1700000001-1:2,S.eml").write_bytes(b"changed")
+    (vault_root() / MAILDIR / "work" / "Archive" / "cur" / "1700000002-1:2,.eml").unlink()
+    capsys.readouterr()
+    assert main(["rebuild-index"]) == 2
+    assert capsys.readouterr().out.splitlines() == [
+        "  changed since it was archived; its record keeps the checksum of the bytes the server "
+        "sent: Maildir/work/INBOX/cur/1700000001-1:2,S.eml",
+        "  missing; its record is kept, marked missing: "
+        "Maildir/work/Archive/cur/1700000002-1:2,.eml",
+        f"Rebuilt vault.db from 2 files in {vault_root()}: 0 records added, 0 updated, 1 missing.",
+    ]
+    assert main(["doctor"]) == 2  # Still reported: the records weren't changed to match.
+
+
+def test_doctor_and_rebuild_index_follow_a_folder_renamed_in_case(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """doctor names the rename, and rebuild-index records it."""
+    assert main(["archive", "--account", "work"]) == 0
+    account = vault_root() / MAILDIR / "work"
+    (account / "Archive").rename(account / "archive")
+    capsys.readouterr()
+    assert main(["doctor"]) == 2
+    out = capsys.readouterr().out
+    assert (
+        "  renamed: Maildir/work/Archive is Maildir/work/archive on disk; rebuild-index records "
+        "the new name"
+    ) in out
+    assert out.endswith("Found 1 problem: 0 missing, 0 changed, 0 not in vault.db, 1 renamed.\n")
+    assert main(["rebuild-index"]) == 0
+    assert (
+        "  renamed, with its folder's record, from Maildir/work/Archive to: Maildir/work/archive"
+    ) in capsys.readouterr().out
+    assert main(["doctor"]) == 0
+
+
+def test_new_mail_after_vault_db_is_lost_goes_into_the_decomposed_directory(
+    servers: dict[str, FakeImapServer],
+) -> None:
+    """On a disk that lists a composed folder name decomposed, as HFS+, exFAT and FAT32 do: after
+    vault.db is lost and rebuilt, the next archive writes the folder's new mail into its own
+    directory, and fetches nothing already there."""
+    composed = unicodedata.normalize("NFC", "Caf" + chr(0xE9))
+    write_config(WORK)
+    server = servers["work"] = FakeImapServer()
+    server.add_folder(composed)
+    server.add_message(composed, PLAIN, internal_date=WHEN)
+    server.add_message(composed, INVOICE, internal_date=WHEN)
+    assert main(["sync"]) == 0
+    assert main(["archive", "--account", "work"]) == 0
+    account = vault_root() / MAILDIR / "work"
+    decomposed = account / unicodedata.normalize("NFD", composed)
+    (account / composed).rename(decomposed)  # How such a disk lists it.
+    (vault_root() / DB_FILE).unlink()
+    assert main(["rebuild-index"]) == 0
+    server.add_message(composed, note(4), internal_date=WHEN)
+    assert main(["sync"]) == 0
+    server.calls.clear()
+
+    assert main(["archive", "--account", "work"]) == 0
+
+    assert [call.uids for call in server.calls.matching("fetch_messages")] == [(3,)]
+    assert [path.name for path in account.iterdir()] == [decomposed.name]
+    assert len(list((decomposed / "cur").iterdir())) == 3
+    assert main(["doctor"]) == 0
+
+
+def test_rebuild_index_runs_even_when_vault_db_cant_be_read(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """rebuild-index skips the config's check against the vault, and says what to do; so does
+    every command that does check, rather than just saying it can't read the file."""
+    assert main(["archive", "--account", "work"]) == 0
+    (vault_root() / DB_FILE).write_bytes(b"not a database, but long enough to look like one" * 3)
+    capsys.readouterr()
+    for command in (["rebuild-index"], ["doctor"], ["archive", "--account", "work"]):
+        assert main(command) == 1
+        err = capsys.readouterr().err
+        assert "file is not a database" in err
+        assert "move it aside, such as by renaming it vault.db.broken, and keep it" in err
+    (vault_root() / DB_FILE).rename(vault_root() / "vault.db.broken")
+    assert main(["rebuild-index"]) == 0
+    assert main(["doctor"]) == 0
+    write_config(HOME)  # A config the check refuses, since the vault holds work's mail.
+    capsys.readouterr()
+    assert main(["doctor"]) == 1
+    assert "holds mail archived from account 'work'" in capsys.readouterr().err
+    assert main(["rebuild-index"]) == 2  # It runs, and names the id the config leaves out.
+    assert "The vault holds mail of 'work', which the config file doesn't list" in (
+        capsys.readouterr().out
+    )
+
+
+def test_an_archive_with_nothing_matching_says_so(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """No mail in the range is told apart from mail that is all in the vault already."""
+    capsys.readouterr()
+    assert main(["archive", "--account", "work", "--after", "2030-01-01"]) == 0
+    assert capsys.readouterr().out == (
+        "Nothing to archive from work: the last sync found no mail that matches.\n"
+    )
+    assert main(["archive", "--account", "work", "--folder", "Archive"]) == 0
+    capsys.readouterr()
+    assert main(["archive", "--account", "work", "--folder", "Archive"]) == 0
+    assert capsys.readouterr().out == (
+        "Nothing to archive from work: the vault already holds the 1 message that matches.\n"
+    )
+
+
+def test_a_job_with_nothing_left_is_finished_without_logging_in(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run stopped after its last batch leaves a job with nothing pending: the next archive
+    finishes it, and never connects to the server."""
+
+    def interrupt_after_the_last_batch(*args: object, **kwargs: object) -> object:
+        real_run(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    real_run = cli.run_archive
+    monkeypatch.setattr(cli, "run_archive", interrupt_after_the_last_batch)
+    assert main(["archive", "--account", "work"]) == 130
+    monkeypatch.setattr(cli, "run_archive", real_run)
+    work.calls.clear()
+    capsys.readouterr()
+    assert main(["archive", "--account", "work"]) == 0
+    assert "Nothing to archive from work" in capsys.readouterr().out
+    assert len(work.calls) == 0
+
+
+@pytest.fixture
+def chicago(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Run in Chicago's time zone, six hours behind UTC in winter.
+
+    Yields:
+        Nothing; the zone is restored afterwards.
+    """
+    monkeypatch.setenv("TZ", "America/Chicago")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+def test_dates_are_days_in_the_local_time_zone(
+    servers: dict[str, FakeImapServer], chicago: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--after 2024-01-01 starts at midnight in Chicago, 06:00 UTC (D18): mail the server got at
+    03:00 UTC that day is the evening before there."""
+    write_config(WORK)
+    server = servers["work"] = FakeImapServer()
+    server.add_message("INBOX", note(1), internal_date=datetime(2024, 1, 1, 3, 0, tzinfo=UTC))
+    server.add_message("INBOX", note(2), internal_date=datetime(2024, 1, 1, 7, 0, tzinfo=UTC))
+    server.add_message("INBOX", note(3), internal_date=datetime(2024, 1, 2, 7, 0, tzinfo=UTC))
+    assert main(["sync"]) == 0
+    assert (
+        main(["archive", "--account", "work", "--after", "2024-01-01", "--before", "2024-01-02"])
+        == 0
+    )
+    assert [path.split("/")[-1] for path in cur_files()] == ["1700000001-2:2,.eml"]
+    assert cli._day("2024-01-01") == datetime(2024, 1, 1, 6, 0, tzinfo=UTC)
+
+
+def test_rebuild_index_reports_what_it_couldnt_index(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Files that aren't the vault's are left out and named, and it exits 2."""
+    assert main(["archive", "--account", "work"]) == 0
+    (vault_root() / MAILDIR / "work" / "INBOX" / "cur" / "notes.txt").write_text("mine")
+    capsys.readouterr()
+    assert main(["rebuild-index"]) == 2
+    assert "  left out, as not a vault file or a second file for one: " in capsys.readouterr().out
+
+
+# --- Account ids can't change (D7) ------------------------------------------------------------
+
+
+def test_a_config_missing_an_account_the_vault_holds_fails_to_load(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Changing an account's id is caught at load, naming the account, for every vault command."""
+    assert main(["archive", "--account", "work"]) == 0
+    write_config(WORK.replace('"work"', '"office"'))
+    with pytest.raises(ConfigError, match="'work'") as raised:
+        load_config()
+    assert "account id can't change once its mail is archived" in str(raised.value)
+    capsys.readouterr()
+    for command in (["sync"], ["archive", "--account", "office"], ["doctor"]):
+        assert main(command) == 1
+        assert "holds mail archived from account 'work'" in capsys.readouterr().err
+    assert main(["account", "list"]) == 0  # The account commands still work, to put it right.
+    write_config(WORK)
+    assert main(["doctor"]) == 0
+
+
+def test_a_missing_config_file_with_a_vault_that_holds_mail_fails_too(
+    work: FakeImapServer,
+) -> None:
+    """Deleting the config file doesn't get round the check."""
+    assert main(["archive", "--account", "work"]) == 0
+    load_config(check_vault=False).path.unlink()
+    with pytest.raises(ConfigError, match="mail-archive account add --id work"):
+        load_config()
+
+
+HOME = """\
+[[accounts]]
+id = "home"
+email = "jade@home.example"
+host = "mail.home.example"
+"""
+
+READD = ["account", "add", "--id", "work", "--email", "jade@work.example"]
+
+
+def retired_rows() -> list[tuple[str, str, str]]:
+    """Read the accounts vault.db records as retired."""
+    with closing(sqlite3.connect(vault_root() / DB_FILE)) as connection:
+        return connection.execute(
+            "SELECT account, host, username FROM retired_accounts ORDER BY account"
+        ).fetchall()
+
+
+def vault_contents() -> dict[str, bytes]:
+    """Read every file in the vault but vault.db and its journal."""
+    root = vault_root()
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file() and not path.name.startswith(DB_FILE)
+    }
+
+
+@pytest.fixture
+def typed_password(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run account add as a script would, answering its password prompt."""
+    monkeypatch.setattr("sys.stdin", io.StringIO())
+    monkeypatch.setattr("getpass.getpass", lambda prompt="": "secret")
+
+
+def test_removing_an_account_whose_mail_is_in_the_vault_retires_its_id(
+    work: FakeImapServer, memory_keyring: MemoryKeyring, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Its config entry and password go, its mail stays untouched, and vault.db retires the id."""
+    assert main(["archive", "--account", "work"]) == 0
+    store_password("work", "secret")
+    before = vault_contents()
+    capsys.readouterr()
+
+    assert main(["account", "remove", "work"]) == 0
+
+    assert capsys.readouterr().out.splitlines() == [
+        f"Removed account 'work' from {config_path()}.",
+        "Deleted its password from the keychain.",
+        f"Its mail stays in the vault at {vault_root()}, and the id 'work' is retired: an "
+        "account added with that id again, for the same user on the same server, carries on "
+        "with it.",
+    ]
+    assert load_config().accounts == ()
+    assert memory_keyring.passwords == {}
+    assert vault_contents() == before
+    assert len(cur_files()) == 3
+    assert retired_rows() == [("work", "mail.work.example", "jade@work.example")]
+
+
+def test_loading_skips_retired_ids(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Once the id is retired, the config no longer has to list it, and every command runs."""
+    assert main(["archive", "--account", "work"]) == 0
+    assert main(["account", "remove", "work"]) == 0
+    assert load_config().accounts == ()
+    capsys.readouterr()
+    assert main(["doctor"]) == 0
+    assert "No problems found." in capsys.readouterr().out
+
+
+def test_an_id_neither_configured_nor_retired_still_fails(
+    servers: dict[str, FakeImapServer],
+) -> None:
+    """Retiring one account excuses only that one: another left out still fails, named."""
+    write_config(WORK + "\n" + HOME)
+    for account in ("work", "home"):
+        servers[account] = server = FakeImapServer()
+        server.add_message("INBOX", note(len(account)), internal_date=WHEN)
+    assert main(["sync"]) == 0
+    assert main(["archive", "--account", "work"]) == 0
+    assert main(["archive", "--account", "home"]) == 0
+    assert main(["account", "remove", "work"]) == 0
+    load_config()
+    write_config("")  # As if home's entry were deleted by hand.
+    with pytest.raises(ConfigError) as raised:
+        load_config()
+    assert "holds mail archived from account 'home'" in str(raised.value)
+    assert "'work'" not in str(raised.value)
+
+
+def test_adding_a_retired_id_again_resumes_it(
+    work: FakeImapServer, typed_password: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The account carries on with its mail, the id is no longer retired, and nothing repeats."""
+    assert main(["archive", "--account", "work"]) == 0
+    assert main(["account", "remove", "work"]) == 0
+    capsys.readouterr()
+
+    assert main([*READD, "--host", "mail.work.example"]) == 0
+
+    out = capsys.readouterr().out
+    assert (
+        f"The id 'work' was retired; this account carries on with its mail in the vault at "
+        f"{vault_root()}."
+    ) in out
+    assert retired_rows() == []
+    assert [account.id for account in load_config().accounts] == ["work"]
+    assert main(["archive", "--account", "work"]) == 0
+    assert "Nothing to archive from work" in capsys.readouterr().out
+    assert len(cur_files()) == 3
+
+
+def test_a_host_spelled_in_other_letter_case_is_the_same_server(
+    work: FakeImapServer, typed_password: None
+) -> None:
+    """Host names ignore case, so the account comes back."""
+    assert main(["archive", "--account", "work"]) == 0
+    assert main(["account", "remove", "work"]) == 0
+    assert main([*READD, "--host", "MAIL.Work.Example"]) == 0
+    assert retired_rows() == []
+
+
+@pytest.mark.parametrize(
+    ("options", "given", "recorded"),
+    [
+        (["--host", "imap.other.example"], "imap.other.example", "mail.work.example"),
+        (
+            ["--host", "mail.work.example", "--username", "jade.n@work.example"],
+            "jade.n@work.example",
+            "jade@work.example",
+        ),
+    ],
+    ids=["host", "username"],
+)
+def test_a_retired_id_comes_back_only_for_the_same_user_on_the_same_server(
+    work: FakeImapServer,
+    typed_password: None,
+    memory_keyring: MemoryKeyring,
+    capsys: pytest.CaptureFixture[str],
+    options: list[str],
+    given: str,
+    recorded: str,
+) -> None:
+    """Another server or user under a retired id is refused, so two accounts' mail never mixes."""
+    assert main(["archive", "--account", "work"]) == 0
+    assert main(["account", "remove", "work"]) == 0
+    capsys.readouterr()
+
+    assert main([*READD, *options]) == 1
+
+    err = capsys.readouterr().err
+    assert "can't add account 'work': the id is retired" in err
+    assert given in err and recorded in err
+    assert "choose another id" in err
+    assert load_config().accounts == ()
+    assert retired_rows() == [("work", "mail.work.example", "jade@work.example")]
+    assert memory_keyring.passwords == {}  # The password it was given isn't kept.
+
+
+def test_the_library_retires_on_remove_and_resumes_on_add(work: FakeImapServer) -> None:
+    """config.remove_account() and add_account() do it, for the TUI as for the CLI."""
+    assert main(["archive", "--account", "work"]) == 0
+    removed, returned = remove_account("work")
+    (retired,) = retired_accounts(vault_root()).values()
+    assert returned == retired
+    assert (retired.account, retired.host, retired.username) == (
+        "work",
+        "mail.work.example",
+        "jade@work.example",
+    )
+    assert add_account(removed) == retired
+    assert retired_accounts(vault_root()) == {}
+    assert add_account(make_account({"id": "home", "email": "a@b.example", "host": "h"})) is None
+
+
+def test_removing_an_account_with_no_mail_in_the_vault_retires_nothing(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An account never archived from just goes, as before; it has no mail to keep."""
+    open_vault(vault_root(), create=True).open_db().close()
+    capsys.readouterr()
+    assert main(["account", "remove", "work"]) == 0
+    assert "retired" not in capsys.readouterr().out
+    assert retired_rows() == []
+
+
+@pytest.mark.parametrize("problem", ["drive", "vault.db"])
+def test_removing_an_account_needs_a_vault_it_can_check(
+    work: FakeImapServer, tmp_path: Path, capsys: pytest.CaptureFixture[str], problem: str
+) -> None:
+    """Without the vault's records, remove can't tell whether to retire the id, so it refuses."""
+    if problem == "drive":
+        write_config(f'vault = "{tmp_path}/Volumes/Backup/MailArchive"\n' + WORK)
+        expected = "if the vault is on an external drive, connect it"
+    else:
+        assert main(["archive", "--account", "work"]) == 0
+        (vault_root() / DB_FILE).unlink()
+        expected = "run mail-archive rebuild-index"
+    capsys.readouterr()
+    assert main(["account", "remove", "work"]) == 1
+    assert expected in capsys.readouterr().err
+    assert [account.id for account in load_config(check_vault=False).accounts] == ["work"]
+
+
+def test_a_vault_db_that_cant_be_read_fails_the_check(work: FakeImapServer) -> None:
+    """The check never passes because it couldn't look."""
+    assert main(["archive", "--account", "work"]) == 0
+    (vault_root() / DB_FILE).write_bytes(b"not a database, but long enough to look like one" * 3)
+    with pytest.raises(ConfigError, match="can't be read"):
+        load_config()
+
+
+def test_the_check_never_makes_a_vault_db(servers: dict[str, FakeImapServer]) -> None:
+    """Loading the config only reads: a vault without vault.db stays without it."""
+    write_config(WORK)
+    open_vault(vault_root(), create=True)
+    load_config()
+    assert not (vault_root() / DB_FILE).exists()
+
+
+@pytest.fixture
+def vault_db() -> Iterator[sqlite3.Connection]:
+    """vault.db of the config's vault, made empty.
+
+    Yields:
+        Its connection.
+    """
+    write_config(WORK)
+    with closing(open_vault(vault_root(), create=True).open_db()) as connection:
+        yield connection
+
+
+def test_a_vault_without_messages_passes_the_check(vault_db: sqlite3.Connection) -> None:
+    """A vault that has folders recorded but no mail yet holds no account's mail."""
+    assert load_config().accounts[0].id == "work"
+
+
+# --- Retired ids on every path (the review of 7cfb642) ----------------------------------------
+
+ORIGINAL = ("work", "mail.work.example", "jade@work.example")
+
+
+def _drive_vault(tmp_path: Path, kind: str) -> tuple[Path, Path]:
+    """Put the vault on a drive under tmp_path/Volumes, as a folder on it or behind a link.
+
+    Args:
+        tmp_path: The test's directory.
+        kind: ``"folder"``, for ``vault = <drive>/MailArchive``; ``"link"``, for
+            ``~/MailArchive`` linked to that folder; or ``"top"``, for the drive's top.
+
+    Returns:
+        The drive, and where it goes while unplugged.
+    """
+    drive = tmp_path / "Volumes" / "Backup"
+    drive.mkdir(parents=True)
+    if kind == "folder":
+        write_config(f'vault = "{drive}/MailArchive"\n' + WORK)
+    elif kind == "link":
+        (drive / "MailArchive").mkdir()
+        (Path.home() / "MailArchive").symlink_to(drive / "MailArchive")
+        write_config(WORK)
+    else:
+        (drive / ".Trashes").mkdir()  # What macOS makes at a drive's top.
+        write_config(f'vault = "{drive}"\n' + WORK)
+    return drive, tmp_path / "Volumes" / "Unplugged"
+
+
+@pytest.fixture
+def drive_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make tmp_path/Volumes the directory drives are mounted in, as /Volumes is."""
+    monkeypatch.setattr(vault_module, "_DRIVE_ROOTS", (tmp_path / "Volumes",))
+
+
+@pytest.mark.parametrize("kind", ["folder", "link", "top"])
+def test_a_retired_id_added_again_while_its_drive_is_unplugged_is_caught_at_load(
+    servers: dict[str, FakeImapServer],
+    tmp_path: Path,
+    typed_password: None,
+    drive_roots: None,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+) -> None:
+    """With the vault unplugged, account add can't see the retirement, so the load checks it.
+
+    Once the drive is back, every command refuses the entry for another server, naming both,
+    and the other server's mail never reaches the retired id's directories.
+    """
+    drive, unplugged = _drive_vault(tmp_path, kind)
+    servers["work"] = server = FakeImapServer()
+    server.add_message("INBOX", PLAIN, internal_date=WHEN)
+    assert main(["sync"]) == 0
+    assert main(["archive", "--account", "work"]) == 0
+    assert main(["account", "remove", "work"]) == 0
+    drive.rename(unplugged)
+    assert main([*READD, "--host", "imap.other.example"]) == 0  # Nothing to check it against.
+    unplugged.rename(drive)
+    capsys.readouterr()
+
+    with pytest.raises(ConfigError, match="is retired for user 'jade@work.example' on"):
+        load_config()
+    servers["work"] = FakeImapServer()
+    servers["work"].add_message("INBOX", note(7), internal_date=WHEN)
+    for command in (["sync"], ["archive", "--account", "work"], ["doctor"]):
+        assert main(command) == 1
+        err = capsys.readouterr().err
+        assert "account 'work' is user 'jade@work.example' on 'imap.other.example'" in err
+        assert "'mail.work.example'" in err
+    assert retired_rows() == [ORIGINAL]
+    assert len(cur_files()) == 1
+
+
+def test_a_retired_id_written_back_by_hand_for_another_server_is_caught_at_load(
+    work: FakeImapServer,
+) -> None:
+    """A hand edit gets round account add, but not the load."""
+    assert main(["archive", "--account", "work"]) == 0
+    assert main(["account", "remove", "work"]) == 0
+    write_config(WORK.replace("mail.work.example", "imap.other.example"))
+    with pytest.raises(ConfigError, match="but its id is retired for user"):
+        load_config()
+
+
+def test_a_retirement_is_never_taken_over_by_another_account(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An entry for another server under a retired id, which every command refuses, can be
+    taken out with account remove: it never archived any mail, so it goes, and the record
+    stays as it was, for the account whose mail the vault keeps under the id."""
+    assert main(["archive", "--account", "work"]) == 0
+    assert main(["account", "remove", "work"]) == 0
+    write_config(WORK.replace("mail.work.example", "imap.other.example"))
+    capsys.readouterr()
+    assert main(["account", "remove", "work"]) == 0
+    out = capsys.readouterr().out
+    assert "The id 'work' stays retired for user 'jade@work.example' on 'mail.work.example'" in out
+    assert "the entry removed, for user 'jade@work.example' on 'imap.other.example'" in out
+    assert retired_rows() == [ORIGINAL]
+    assert load_config().accounts == ()
+
+
+@pytest.mark.parametrize(
+    ("kind", "why"),
+    [("link", "is a link to"), ("top", "is where drives are mounted")],
+)
+def test_remove_refuses_while_a_linked_or_drive_top_vault_is_unplugged(
+    servers: dict[str, FakeImapServer],
+    tmp_path: Path,
+    drive_roots: None,
+    memory_keyring: MemoryKeyring,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+    why: str,
+) -> None:
+    """Both look like no vault at all once the drive is gone, so remove can't tell, and refuses."""
+    drive, unplugged = _drive_vault(tmp_path, kind)
+    servers["work"] = server = FakeImapServer()
+    server.add_message("INBOX", PLAIN, internal_date=WHEN)
+    assert main(["sync"]) == 0
+    assert main(["archive", "--account", "work"]) == 0
+    store_password("work", "secret")
+    drive.rename(unplugged)
+    capsys.readouterr()
+
+    assert main(["account", "remove", "work"]) == 1
+
+    err = capsys.readouterr().err
+    assert why in err and "connect it" in err and "point the vault key elsewhere" in err
+    assert [account.id for account in load_config(check_vault=False).accounts] == ["work"]
+    assert memory_keyring.passwords == {("mail-archive", "work"): "secret"}
+    unplugged.rename(drive)
+    assert main(["account", "remove", "work"]) == 0
+    assert retired_rows() == [ORIGINAL]
+
+
+def test_remove_refuses_a_vault_db_with_no_records(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A zero-byte vault.db reads as no records at all, not as no mail."""
+    assert main(["archive", "--account", "work"]) == 0
+    (vault_root() / DB_FILE).write_bytes(b"")
+    capsys.readouterr()
+    assert main(["account", "remove", "work"]) == 1
+    err = capsys.readouterr().err
+    assert "has no records" in err and "move it aside" in err
+    assert [account.id for account in load_config(check_vault=False).accounts] == ["work"]
+
+
+def test_remove_waits_for_an_archive_under_way(
+    work: FakeImapServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before the account's first records commit, remove would find nothing to retire."""
+    refused: list[str] = []
+    real_run = cli.run_archive
+
+    def remove_then_run(*args: object, **kwargs: object) -> object:
+        try:
+            remove_account("work")
+        except ConfigError as error:
+            refused.append(str(error))
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "run_archive", remove_then_run)
+    assert main(["archive", "--account", "work"]) == 0
+    assert len(refused) == 1
+    assert "another mail-archive command is using the vault" in refused[0]
+    assert [account.id for account in load_config().accounts] == ["work"]
+
+
+def test_an_archive_stops_if_its_account_was_removed_before_it_took_the_lock(
+    work: FakeImapServer, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A remove between the archive's load of the config and its lock retires nothing, since the
+    vault holds no mail of the account yet: the archive sees that once it holds the lock, and
+    archives nothing, so no mail reaches the vault under an id neither listed nor retired."""
+    real_lock = cli.vault_lock
+
+    def remove_first(lock_dir: Path, vault: object) -> object:
+        remove_account("work")
+        return real_lock(lock_dir, vault)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli, "vault_lock", remove_first)
+    capsys.readouterr()
+    assert main(["archive", "--account", "work"]) == 1
+    assert "the account was removed from, or changed in, the config file" in capsys.readouterr().err
+    assert cur_files() == []
+    assert load_config().accounts == ()
+
+
+@pytest.mark.parametrize("left", ["a job", "files only"])
+def test_files_without_rows_are_the_accounts_mail_too(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str], left: str
+) -> None:
+    """A crash before an account's first rows leaves its job and files: both count as its mail,
+    for the load and for remove, so the id can't pass to another account."""
+    assert main(["archive", "--account", "work"]) == 0
+    with closing(sqlite3.connect(vault_root() / DB_FILE)) as connection:
+        connection.execute("PRAGMA foreign_keys = OFF")
+        connection.execute("UPDATE job_items SET message = NULL")
+        connection.execute("DELETE FROM messages")
+        if left == "files only":
+            connection.execute("DELETE FROM job_items")
+            connection.execute("DELETE FROM jobs")
+        connection.commit()
+    write_config("")
+    with pytest.raises(ConfigError, match="holds mail archived from account 'work'"):
+        load_config()
+    write_config(WORK)
+    assert main(["account", "remove", "work"]) == 0
+    assert retired_rows() == [ORIGINAL]
+    assert "the id 'work' is retired" in capsys.readouterr().out
+
+
+def test_rebuild_index_names_the_ids_to_retire_again(
+    work: FakeImapServer, typed_password: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """vault.db's retirements can't be rebuilt from the files; following what it says can."""
+    assert main(["archive", "--account", "work"]) == 0
+    assert main(["account", "remove", "work"]) == 0
+    (vault_root() / DB_FILE).unlink()
+    capsys.readouterr()
+
+    assert main(["rebuild-index"]) == 2
+
+    out = capsys.readouterr().out
+    assert "The vault holds mail of 'work', which the config file doesn't list" in out
+    assert "mail-archive account add --id work" in out
+    assert "mail-archive account remove work" in out
+    with pytest.raises(ConfigError, match="'work'"):
+        load_config()
+    assert main([*READD, "--host", "mail.work.example"]) == 0
+    assert main(["account", "remove", "work"]) == 0
+    assert retired_rows() == [ORIGINAL]
+    load_config()
+    assert main(["rebuild-index"]) == 0
+
+
+@pytest.mark.parametrize(
+    "host",
+    [f"mail{ESC}]0;x{BEL}.example", f"mail.{RLO}elpmaxe", f"mail{chr(0x7F)}.example"],
+    ids=["escape", "bidi", "delete"],
+)
+def test_a_server_name_must_print_as_itself(host: str) -> None:
+    """Messages show server names, so one with a control character is refused (D20)."""
+    with pytest.raises(FieldError, match="isn't a server name"):
+        make_account({"id": "work", "email": "a@b.example", "host": host})
+
+
+@pytest.mark.parametrize(
+    "username",
+    [f"jade{ESC}[31m", f"jade{RLO}moc", f"ja{chr(0x2028)}de", f"jade{chr(0x7F)}"],
+    ids=["escape", "bidi", "line-separator", "delete"],
+)
+def test_a_user_name_must_print_as_itself(username: str) -> None:
+    """Messages and prompts show user names too, so one that safe_line() would change is
+    refused (D20)."""
+    fields = {"id": "work", "email": "a@b.example", "host": "h.example", "username": username}
+    with pytest.raises(FieldError, match="can't be a user name"):
+        make_account(fields)
+
+
+def test_a_prompt_shows_a_default_from_vault_db_safely(
+    work: FakeImapServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A retired id's recorded user name is a prompt's default, so the prompt shows it through
+    safe_line(), never raw, and the raw one is refused if taken (D20)."""
+    assert main(["archive", "--account", "work"]) == 0
+    assert main(["account", "remove", "work"]) == 0
+    with closing(sqlite3.connect(vault_root() / DB_FILE)) as connection:
+        connection.execute("UPDATE retired_accounts SET username = ?", (f"jade{ESC}[31m",))
+        connection.commit()
+    monkeypatch.setattr("getpass.getpass", lambda prompt="": "secret")
+    answers = ["", "jade@work.example", "work", "", "", "", "", ""]  # Up to the user name.
+    prompts = answer_prompts(monkeypatch, *answers, "jade@work.example", *[""] * 5)
+    assert main(["account", "add"]) == 1  # That user isn't the one recorded.
+    asked = [prompt for prompt in prompts if prompt.startswith("Username [")]
+    assert asked == ["Username [jade[31m]: "] * 2  # The raw default, taken, was refused.
+
+
+def test_a_refusal_never_prints_what_vault_db_records_raw(
+    work: FakeImapServer, typed_password: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A retirement recorded with control characters, as in a vault.db from elsewhere, prints
+    escaped, and every error goes through safe_line() (D20)."""
+    assert main(["archive", "--account", "work"]) == 0
+    assert main(["account", "remove", "work"]) == 0
+    with closing(sqlite3.connect(vault_root() / DB_FILE)) as connection:
+        connection.execute(
+            "UPDATE retired_accounts SET host = ?", (f"mail{ESC}]0;owned{BEL}{RLO}.example",)
+        )
+        connection.commit()
+    capsys.readouterr()
+    assert main([*READD, "--host", "imap.other.example"]) == 1
+    err = capsys.readouterr().err
+    assert "can't add account 'work': the id is retired" in err
+    for character in (ESC, BEL, RLO):
+        assert character not in err
+
+
+def test_hosts_compare_as_the_connection_spells_them_and_user_names_exactly(
+    work: FakeImapServer, typed_password: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A trailing dot is the same server; a user name in other letter case may not be the same
+    user, and the refusal says so, showing the names as written."""
+    assert main(["archive", "--account", "work"]) == 0
+    assert main(["account", "remove", "work"]) == 0
+    capsys.readouterr()
+    assert main([*READD, "--host", "mail.work.example", "--username", "Jade@work.example"]) == 1
+    err = capsys.readouterr().err
+    assert "not 'Jade@work.example' on 'mail.work.example'" in err
+    assert "differ only in letter case" in err
+    assert main([*READD, "--host", "MAIL.Work.Example."]) == 0
+    assert retired_rows() == []
+
+
+def test_a_scripts_add_under_a_retired_id_takes_nothing_from_the_record(
+    work: FakeImapServer, typed_password: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Only a terminal is offered the recorded server and user name: a script that gives neither
+    is told the server is needed, rather than resuming the id with values it never gave, and a
+    refusal says where a value it didn't give came from."""
+    assert main(["archive", "--account", "work"]) == 0
+    assert main(["account", "remove", "work"]) == 0
+    capsys.readouterr()
+    script = ["account", "add", "--id", "work", "--email", "new@other.example"]
+    assert main(script) == 2
+    assert "--host" in capsys.readouterr().err
+    assert main([*script, "--host", "imap.other.example"]) == 1
+    err = capsys.readouterr().err
+    assert (
+        "not 'new@other.example' (from the email address, as no user name was given) on "
+        "'imap.other.example'"
+    ) in err
+    assert retired_rows() == [ORIGINAL]
+    assert load_config(check_vault=False).accounts == ()
+
+
+def test_a_resume_that_fails_after_the_save_keeps_the_account_and_its_password(
+    work: FakeImapServer,
+    typed_password: None,
+    memory_keyring: MemoryKeyring,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The add succeeded once the file was saved, so a failing resume costs only a log line."""
+    assert main(["archive", "--account", "work"]) == 0
+    assert main(["account", "remove", "work"]) == 0
+
+    def newer(root: Path, account: str) -> bool:
+        raise DatabaseError("the database is at schema version 9, newer than this mail-archive")
+
+    monkeypatch.setattr(config_module, "resume_account", newer)
+    assert main([*READD, "--host", "mail.work.example"]) == 0
+    assert [account.id for account in load_config().accounts] == ["work"]
+    assert memory_keyring.passwords == {("mail-archive", "work"): "secret"}
+    assert retired_rows() == [ORIGINAL]  # Listed and retired at once, which the load allows.
+
+
+def test_the_account_commands_say_to_move_an_unreadable_vault_db_aside(
+    work: FakeImapServer, typed_password: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """account remove and account add give the advice the load check gives."""
+    assert main(["archive", "--account", "work"]) == 0
+    (vault_root() / DB_FILE).write_bytes(b"not a database, but long enough to look like one" * 3)
+    capsys.readouterr()
+    assert main(["account", "remove", "work"]) == 1
+    assert "move it aside, such as by renaming it vault.db.broken" in capsys.readouterr().err
+    home = ["account", "add", "--id", "home", "--email", "a@home.example", "--host", "h.example"]
+    assert main(home) == 1
+    assert "move it aside, such as by renaming it vault.db.broken" in capsys.readouterr().err
+
+
+def test_a_vault_db_from_an_earlier_build_gets_the_same_advice(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Migration 0001 changed before release, so such a vault.db lacks a table or a column."""
+    assert main(["archive", "--account", "work"]) == 0
+    with closing(sqlite3.connect(vault_root() / DB_FILE)) as connection:
+        connection.execute("DROP TABLE retired_accounts")
+        connection.commit()
+    capsys.readouterr()
+    for command in (["doctor"], ["account", "remove", "work"], ["rebuild-index"]):
+        assert main(command) == 1
+        err = capsys.readouterr().err
+        assert "move it aside" in err and "rebuild-index" in err, command
+
+
+def test_interactive_add_says_an_id_is_retired_and_offers_its_server(
+    work: FakeImapServer, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Right after the id, before the other questions: the recorded server and user name are
+    the defaults, and another server is refused before the password is asked for."""
+    assert main(["archive", "--account", "work"]) == 0
+    assert main(["account", "remove", "work"]) == 0
+    asked: list[str] = []
+    monkeypatch.setattr("getpass.getpass", lambda prompt="": asked.append(prompt) or "secret")
+    capsys.readouterr()
+    answers = ["", "jade@work.example", "work", "", "imap.other.example", "", "", "", "", ""]
+    answer_prompts(monkeypatch, *answers)
+    assert main(["account", "add"]) == 1
+    assert asked == []
+    out = capsys.readouterr()
+    assert "The id 'work' is retired: its mail in the vault came from user" in out.out
+    assert "can't add account 'work': the id is retired" in out.err
+
+    prompts = answer_prompts(monkeypatch, "", "jade@work.example", "work", *[""] * 7)
+    assert main(["account", "add"]) == 0
+    assert "IMAP server [mail.work.example]: " in prompts
+    assert "Username [jade@work.example]: " in prompts
+    assert asked == ["Password for jade@work.example: "]
+    assert retired_rows() == []

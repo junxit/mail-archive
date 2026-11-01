@@ -11,9 +11,11 @@ and reimplemented from scratch for the terminal in Python and [Textual](https://
 > **Proprietary.** All rights reserved. See [LICENSE](LICENSE).
 
 **Status:** Phase 1 has begun. You can add, list, test and remove accounts with
-`mail-archive account`, and keep a local cache of every message's headers in step with the server
-with `mail-archive sync`. `mail-archive` opens an empty three-pane shell. Phases 1–5 are planned
-as [GitHub milestones](https://github.com/junxit/mail-archive/milestones).
+`mail-archive account`, keep a local cache of every message's headers in step with the server
+with `mail-archive sync`, save the mail to your vault as `.eml` files with
+`mail-archive archive`, and check or rebuild the vault with `mail-archive doctor` and
+`mail-archive rebuild-index`. `mail-archive` opens an empty three-pane shell. Phases 1–5 are
+planned as [GitHub milestones](https://github.com/junxit/mail-archive/milestones).
 
 ---
 
@@ -121,8 +123,8 @@ uv run mail-archive account list
 uv run mail-archive account test
 uv run mail-archive account test personal
 
-# Remove an account from the config, and its password from the keychain.
-# Mail already archived from it stays in the vault
+# Remove an account from the config, and its password from the keychain. Mail archived from it
+# stays in the vault, and its id is retired (see "Account ids never change", below)
 uv run mail-archive account remove personal
 
 # Any command, or the TUI, with detailed logs (see Logs, below)
@@ -190,6 +192,104 @@ from there.
   folder, and doesn't complete the sweep, even if the folder really holds that many, until its
   count changes. Trash matters as much as All Mail: mail there is still on the server.
 
+Archive:
+
+```bash
+# Save every message the last sync found on the server to the vault, as .eml files.
+# Nothing on the server changes
+uv run mail-archive archive --account work
+
+# One folder, or the mail the server received in a range of days (on or after --after,
+# before --before, in your time zone), or both
+uv run mail-archive archive --account work --folder INBOX
+uv run mail-archive archive --account work --after 2024-01-01 --before 2025-01-01
+```
+
+Archive works from the header cache, so run `sync` first; it saves what that sync found. A
+message whose headers sync couldn't read has no date in the header cache, so `--after` and
+`--before` leave it out; an archive of its account or folder saves it. Each message becomes one
+file holding exactly the bytes the server sent, which is read back from the disk and checked as
+soon as it is written, before the vault records it. It prints what it saved in each folder, then a summary, and
+on a terminal it shows its progress. It exits with 0 when it saved everything, 2 when it finished
+but some messages couldn't be saved (it names each one, with the reason), 1 when nothing could be
+saved, and 130 when interrupted.
+
+- **Harmless to repeat.** Mail already in the vault is left alone and isn't fetched again, so
+  archiving the same account twice saves only what is new. A file in the vault is never
+  overwritten, renamed or deleted, even when the server renumbers a folder (a UIDVALIDITY
+  change).
+- **Picks up where it stopped.** Ctrl-C, a crash or a lost connection leaves the archive to be
+  finished: run the same command again and it carries on, without saving anything twice. A file
+  is only ever half-written in a folder's `tmp/`, never where your mail is, and the next archive
+  removes it. A file a crash left in the vault before the vault recorded it is never written
+  again: the next archive that takes its message records it, even if the server has renumbered
+  the folder since, and once a sync has seen its message leave the server, the next archive of
+  the account records it, whatever it selects. Starting any archive of the account also finishes
+  an interrupted one whose messages have since all reached the vault or left the server.
+- **One failure costs only itself.** A message the server won't send, or leaves out of its
+  reply, fails alone, and so do the messages of a folder whose directory can't be made, such as
+  one whose name is too long for a directory; the rest are saved, and a later archive tries the
+  failed ones again. A full or read-only disk stops the archive, and so does a vault whose drive
+  is disconnected while it runs, to be carried on later. A message whose file went missing from
+  the vault, and whose bytes the server now sends differently from the ones its record keeps,
+  fails every time, so that record is never replaced: restore its file from a backup.
+- **Gmail.** Each message is saved once, from All Mail, with its labels recorded in the vault:
+  INBOX and labels are views of All Mail. A message whose headers sync couldn't read is saved
+  without its labels and date, which its record gets once the header cache has them. `--folder` can only name All Mail itself, by the name
+  Gmail gives it in your language. Mail in Trash or Spam isn't archived.
+- **Sizes.** Some servers, Gmail among them, report a message size that doesn't match the bytes
+  they send. Archive then fetches the message a second time. If the bytes come back the same,
+  they are saved as sent, and the log notes it; if only the second fetch's bytes match the size,
+  those are saved. If they differ each time and neither matches, the message isn't saved: it is
+  named as failed, and a later archive tries it again.
+- **One at a time.** While `archive`, `doctor` or `rebuild-index` runs, another of them on the
+  same vault says the vault is in use and stops. That lock is on this machine, so the vault is
+  for one machine at a time: two machines sharing a vault on a network drive aren't kept apart.
+
+Check and repair the vault:
+
+```bash
+# Re-read every file in the vault, and check it against the vault's records: report files that
+# are missing, whose bytes have changed, or that the records don't know. Nothing changes
+uv run mail-archive doctor
+
+# Rebuild the vault's records (vault.db) from the files, such as after vault.db was lost
+uv run mail-archive rebuild-index
+```
+
+`doctor` exits with 0 when it finds no problem and 2 when it finds one; it lists each file by its
+path in the vault, and a folder directory renamed since in letter case. Files that an
+interrupted archive left in a folder's `tmp/` are mentioned, but aren't problems.
+
+`rebuild-index` re-derives each file's record from its name, its place and its bytes, and keeps
+what those can't tell from the record it had: when it was archived, its size and date on the
+server, its Gmail id and labels. It never deletes a record, and never replaces the record of what
+the server sent:
+
+- a file whose bytes changed keeps the checksum of the bytes the server sent, so `doctor` still
+  reports it;
+- a file that is gone keeps its record, marked missing; the record is whole again once the file
+  is back, and the next archive fetches the message again if the server still has it;
+- a file moved to another folder's `cur/`, under the same name, takes its record along;
+- a folder directory renamed only in letter case keeps its records, which take the new name.
+
+Anything that isn't a vault file is left out and named. The ids of removed accounts (see Account
+ids never change, below) are kept only in `vault.db`, so the files can't give them back: it names
+each account whose mail the vault holds that the config file doesn't list, and says how to retire
+its id again, which is to add the account with the server and user name its mail came from, then
+remove it. It exits with 0 when every file was indexed, every record's file is there, unchanged,
+and every account is listed or retired, and with 2 otherwise. The files themselves never change.
+A vault whose `vault.db` is missing refuses every other command until `rebuild-index` has run;
+then the next archive of each account, whatever it selects, fills in what the files couldn't
+tell from the header cache's row for each message, with nothing fetched, for mail that has left
+the server since too. After a UIDVALIDITY change the cache keeps no old row for a message it
+found again under a new UID: the next archive of its folder finds it by its bytes, fetching it
+once, and fills in its record then.
+
+If `vault.db` can't be read at all ("file is not a database"), the commands say so: move it
+aside, such as by renaming it `vault.db.broken`, and keep it, since it may still hold records the
+files can't give back, then run `rebuild-index`.
+
 ---
 
 ## Configuration
@@ -240,15 +340,15 @@ archive = "e"            # saved now; the TUI starts using [keys] in Phase 1 (#7
 
 | Key | Meaning | Default |
 |---|---|---|
-| `vault` | The vault directory: an absolute path, or one that starts with `~` | `~/MailArchive` |
-| `accounts[].id` | Up to 64 lowercase letters, digits and hyphens, starting with a letter or digit, and unique. It names the account's folders in the vault, so it must never change once mail is archived. `imported` is reserved | required |
+| `vault` | The vault directory: an absolute path, or one that starts with `~`. It must be new or empty the first time you archive, and the directory above it must exist (see The vault, below) | `~/MailArchive` |
+| `accounts[].id` | Up to 64 lowercase letters, digits and hyphens, starting with a letter or digit, and unique. It names the account's folders in the vault, so it can't change once mail is archived: see Account ids never change, below. `imported` is reserved | required |
 | `accounts[].name` | The name the app shows | the id |
 | `accounts[].email` | The account's address | required |
 | `accounts[].color` | The account's color, as `#rrggbb` | one of six, chosen by the id |
-| `accounts[].host` | The IMAP server | required |
+| `accounts[].host` | The IMAP server, with no spaces, `/` or control characters | required |
 | `accounts[].port` | The IMAP port | 993, or 143 with STARTTLS |
 | `accounts[].tls` | `implicit` (TLS from the start) or `starttls`. Unencrypted IMAP isn't offered | `implicit` |
-| `accounts[].username` | The IMAP login | the email address |
+| `accounts[].username` | The IMAP login, with no control characters or line breaks | the email address |
 | `accounts[].password_cmd` | A command that prints the password (see Passwords) | none: the keychain |
 | `keys.<action>` | A key for a TUI action, such as `archive = "e"` | the built-in keys |
 
@@ -318,9 +418,127 @@ Logs go to the `logs/` folder of the app data directory:
 |---|---|
 | `cache.db` | Each account's folders and the headers of their messages: senders, subjects, dates, flags and Gmail labels; only the size and Message-ID of a message whose headers can't be read. SQLite, in WAL mode |
 | `locks/<account>.lock` | One empty file per account, which a running sync locks so that no second sync of that account starts |
+| `locks/vault-<id>.lock` | One empty file per vault, which `archive`, `doctor` and `rebuild-index` lock while they run |
 
 The cache is disposable. Deleting `cache.db` loses nothing but time: the next sync fetches every
 header again. It never holds message bodies, and it isn't the vault.
+
+### The vault
+
+The vault is where your mail is kept: `~/MailArchive` unless the `vault` key says otherwise. It
+can be on an external drive. Unlike the header cache, it is not disposable.
+
+```text
+~/MailArchive/
+├── .mail-archive-vault        says the directory is a vault: its format and its id
+├── vault.db                   the vault's records (SQLite)
+└── Maildir/
+    └── <account>/
+        └── <folder>/          one directory per level of the folder's name
+            ├── cur/           the messages: <uidvalidity>-<uid>:2,<flags>.eml
+            ├── new/           always empty
+            └── tmp/           a file only while it is being written
+```
+
+- **One plain file per message.** Each `.eml` file holds exactly the bytes the server sent, CRLF
+  line endings included, so it opens in Mail.app, Quick Look previews it, and `grep -rl` finds it.
+  The name ends in the message's flags, using only the letters `D F P R S T` (draft, flagged,
+  forwarded, replied, seen, deleted), in that order. A program on Windows would write `;`
+  instead of `:`, and the vault reads both.
+- **Written safely.** A file is written in `tmp/`, kept out of the system's memory cache, and
+  flushed to the disk itself (on macOS with `F_FULLFSYNC`); then it is linked into `cur/`, which
+  never replaces a file, and `cur/` is flushed too. It is read back from the disk and checked
+  against the bytes the server sent before `vault.db` records it, so a disk that lost or changed
+  them is caught. So `cur/` never holds half a message, even after a crash.
+- **Folder names.** A folder's name becomes nested directories, split where the server's
+  hierarchy delimiter is, such as `/` or `.`. In each level, `%`, `\`, `:`, `*`, `?`, `"`, `<`,
+  `>`, `|`, `/`, control characters, the invisible characters that reorder or break lines, and a
+  leading `.` are written as `%XX` (their UTF-8 bytes in hex), as is the first letter of a level
+  named `cur`, `new` or `tmp`. So a folder named `A:B` is the directory `A%3AB`. A level too
+  long for a directory name once encoded can't be archived, and archive names its messages as
+  failed: over 255 bytes, or 255 bytes decomposed (HFS+ keeps names decomposed, and a copy of
+  the vault on Linux keeps them so), or 255 decomposed characters, as HFS+ counts. Every level
+  is a directory of its own: the vault never writes through a symbolic link, and doctor and
+  rebuild-index don't look through one.
+- **Folders that differ only by case.** macOS's disks usually treat `Work` and `work` as one name,
+  so when a server has both, the second gets a directory with each of its letters written as
+  `%XX`, such as `%77%6F%72%6B`. The same goes for names that differ only in Unicode
+  normalization, or by an invisible character that HFS+ ignores. Which directory each folder has
+  is recorded in `vault.db`; it changes only when you rename a directory in letter case and
+  `rebuild-index` records the new name. After `vault.db` is lost, `rebuild-index` records each
+  directory as its name reads, which a disk may have rewritten, and the next archive gives it to
+  the server folder its files came from: each file's name holds the UIDVALIDITY and UID it was
+  fetched under, and the header cache knows each folder's messages by those, with their
+  Message-IDs, weighing every file so that one odd message doesn't decide. A folder whose files
+  those aren't gets a directory of its own, so mail is never counted as archived from another
+  folder's files; a directory no listed folder's messages match stays as it is, its records
+  filled in from the cache's rows of the folder the server no longer lists under its name.
+- **Account directories.** `Maildir/<id>/` has the account's id as its name, exactly. `doctor`
+  and `rebuild-index` know it only by that name, so don't rename it, even in letter case: archive
+  writes nothing into one renamed, and says to rename it back.
+- **`vault.db`** records where each file came from (account, folder, UIDVALIDITY, UID, and on
+  Gmail the message's id and labels), its checksum and when it was archived; the ids of accounts
+  removed while their mail is here (see Account ids never change, below); and the journal of
+  every archive, written before it starts, so an interrupted one can be finished. It uses a
+  rollback journal rather than WAL, so it stays safe on an external or network drive.
+- **External drives.** The vault is made only in a directory that is new or empty, and only when
+  the directory above it exists. So if the vault is on a drive that isn't connected, archive says
+  so instead of quietly making a new vault on your internal disk. What macOS or Linux puts in a
+  directory by themselves, such as `.DS_Store`, the `._` files on exFAT, a drive's `.Trashes`,
+  `.fseventsd` and `.Spotlight-V100`, or ext4's `lost+found`, still counts as empty. A vault can
+  be on APFS, HFS+, exFAT or FAT32: HFS+, exFAT and FAT32 give back a folder name with an
+  accented letter, or a Korean or Japanese one, in decomposed form, and `doctor`,
+  `rebuild-index` and archive all take it for the name it was written as.
+- **Reserved.** `Local/` and `.bin/`, at the vault's top, are reserved for mail that exists only
+  on this machine and for files removed from the vault, in later versions.
+
+### Account ids never change
+
+An account's id names its directories in the vault, so it can't change once mail from it is
+archived (decision D7).
+
+- **Removing an account retires its id.** `mail-archive account remove <id>` takes the account
+  out of the config file and its password out of the keychain, as for any account. If the vault
+  holds mail from it, that mail stays, untouched, and `vault.db` records the id as retired, with
+  the account's server and user name. It says so:
+
+  ```text
+  Its mail stays in the vault at /Users/me/MailArchive, and the id 'work' is retired: an account added with that id again, for the same user on the same server, carries on with it.
+  ```
+
+  The vault holds an account's mail once `vault.db` records a file or an archive of it, or its
+  directory in `Maildir/` holds anything, such as files an interrupted archive left. When it
+  can't tell, `account remove` refuses, rather than leave the id neither listed nor retired:
+  while the vault's drive isn't connected (a folder on the drive, the drive's top such as
+  `/Volumes/Backup`, or a symbolic link to either), while `vault.db` is missing or has no
+  records, or while another command is using the vault. If the drive is gone for good, point
+  the `vault` key elsewhere, or take the entry out of the config file by hand. A drive mounted
+  anywhere but `/Volumes`, `/mnt`, `/media` or `/run/media/<user>`, such as at a mount point
+  from `/etc/fstab`, can leave an empty directory behind when it isn't connected, which looks
+  like a vault not made yet: then the removal goes through without retiring the id, and once the
+  drive is back, every command names the id; add the account again and remove it, which retires
+  it.
+- **Adding the id again resumes it.** `mail-archive account add --id <id>` for the same user on
+  the same server carries on with the mail already in the vault, and the id is no longer
+  retired. For another server or user name it refuses, naming both, so that two accounts' mail
+  never mixes under one id; choose another id for that account. Server names compare the way the
+  connection spells them, so letter case, a trailing dot, and a Unicode name or its punycode
+  form all name one server; user names must match exactly, letter case included. In a terminal,
+  `account add` says so as soon as you give a retired id, and offers its server and user name as
+  the answers. While the vault's drive isn't connected, `account add` can't check, so the check
+  is made each time the config file is loaded as well: once the drive is back, an entry under a
+  retired id for another server or user, whether added then or written in by hand, makes every
+  command but `rebuild-index` and the `account` commands refuse, naming both. Such an entry
+  never archived any mail, so `mail-archive account remove <id>` takes it out, and the id stays
+  retired for the server and user its mail came from.
+- **Every other id the vault holds must stay in the config file.** If the file leaves out an
+  account whose mail is in the vault and whose id isn't retired, as after changing its id or
+  deleting its entry by hand, every command that uses the config refuses to run and names the
+  account, except the `account` commands, which you can use to put it right:
+
+  ```text
+  mail-archive: error: /Users/me/.config/mail-archive/config.toml: accounts: the vault at /Users/me/MailArchive holds mail archived from account 'work', which this file doesn't list. An account id can't change once its mail is archived (decision D7): if you changed an id, change it back; if you took an account out of the file, add it back, with mail-archive account add --id work. To stop using an account and keep its mail, take it out with mail-archive account remove, which retires its id
+  ```
 
 ---
 
@@ -415,11 +633,14 @@ mail-archive/
 │   │   ├── imap.py      the IMAP session protocol, its errors and decoding helpers
 │   │   ├── imap_adapter.py  the read-only session for real servers, over IMAPClient and TLS
 │   │   ├── imap_guard.py    the wire guard: refuses any command that could change a server
+│   │   ├── jobs.py      the job journal, and the archive job
+│   │   ├── locks.py     lock files that keep two runs of the same work apart
 │   │   ├── logs.py      log files and address hashing
-│   │   ├── migrations/  the databases' schemas, as numbered SQL files (cache/ for cache.db)
+│   │   ├── migrations/  the databases' schemas, as numbered SQL files: cache/ and vault/
 │   │   ├── models.py    what IMAP sessions return: folders, header rows, messages
 │   │   ├── sync.py      sync: the header cache, complete sweeps and the per-account lock
-│   │   └── text.py      safe_text() and safe_line(), which make mail and server text safe to print
+│   │   ├── text.py      safe_text() and safe_line(), which make mail and server text safe to print
+│   │   └── vault.py     the vault: file and folder names, safe writes, doctor, rebuild-index
 │   ├── demo/
 │   │   ├── fake_server.py  an in-memory IMAP server, for tests and --demo
 │   │   └── generator.py    synthetic mail for the tests, benchmarks and demo mailbox
@@ -463,28 +684,48 @@ If you installed it as a tool:
 uv tool uninstall mail-archive
 ```
 
-Outside this folder, the app keeps a config file, an app data directory, and a keychain item for
-each account whose password it saved. First run `mail-archive account remove <id>` for each
-account in `mail-archive account list`, which deletes its keychain password. Then:
+Outside this folder, the app keeps three things, plus a keychain item for each account whose
+password it saved:
+
+| What | Where | Holds |
+|---|---|---|
+| The vault | The `vault` key in the config file; `~/MailArchive` by default | Your archived mail, as `.eml` files, and `vault.db` |
+| The config file | `$XDG_CONFIG_HOME/mail-archive/`, else `~/.config/mail-archive/` | Accounts and settings |
+| The app data directory | `~/Library/Application Support/mail-archive/` on macOS; `$XDG_DATA_HOME/mail-archive/`, else `~/.local/share/mail-archive/`, on Linux | The header cache, the locks, the logs and the log salt |
+
+First, for each account in `mail-archive account list`, run `mail-archive account remove <id>`,
+which deletes its keychain password and its config entry. Mail archived from an account stays in
+the vault, and its id is retired there. If the vault is on an external drive, connect it first,
+since `account remove` refuses while it can't read the vault's records.
+
+**The vault is your mail.** Mail you deleted from the server after archiving it exists nowhere
+else, so copy the vault somewhere first if you want to keep it: its `.eml` files open without
+this app. To find where it is, run `grep '^vault' "${XDG_CONFIG_HOME:-$HOME/.config}/mail-archive/config.toml"`;
+with no `vault` line, it is `~/MailArchive`. Then, to delete it:
+
+```bash
+# The vault: your archived mail and its records, retired ids included. This can't be undone
+rm -rf "$HOME/MailArchive"                                  # or the directory the vault key names
+```
+
+Then:
 
 ```bash
 # The config file: accounts and settings
 rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/mail-archive"
 
-# The app data directory: the header cache, the sync locks, the logs and the log salt
+# The app data directory: the header cache, the locks, the logs and the log salt
 rm -rf "$HOME/Library/Application Support/mail-archive"     # macOS
 rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/mail-archive"  # Linux, or anywhere XDG_DATA_HOME is set
 ```
 
-To delete a keychain password that was left behind:
+To delete a keychain password that was left behind, such as when you deleted the config file
+first:
 
 ```bash
 security delete-generic-password -s mail-archive -a <id>    # macOS
 secret-tool clear service mail-archive username <id>        # Linux
 ```
-
-The vault (`~/MailArchive` by default) doesn't exist yet. When the app starts archiving mail,
-this section will say how to remove it.
 
 ---
 
@@ -510,9 +751,13 @@ this section will say how to remove it.
   keychain and throwaway directories.
 - **The keychain needs a desktop session on Linux.** keyring stores passwords through the
   Secret Service. On a server without one, use a `password_cmd`.
-- **The databases need no setup.** From Phase 1 the app keeps two SQLite files that it
-  creates and migrates itself ([decisions D8](docs/decisions.md#d8-databases)). The first,
-  the header cache, arrives with `sync`; it is disposable, and safe to delete.
+- **The databases need no setup.** The app keeps two SQLite files that it creates and migrates
+  itself ([decisions D8](docs/decisions.md#d8-databases)). The header cache, from `sync`, is
+  disposable and safe to delete. The vault's `vault.db`, from `archive`, isn't: it records where
+  each file came from, though `rebuild-index` can restore most of it from the files, and the next
+  archive most of the rest from the header cache.
+- **Archiving never changes the server.** It reads through the same read-only session as sync,
+  with `BODY.PEEK[]`, so not even a message's read flag changes.
 - **Server text is untrusted.** Folder names, subjects and anything else from a server or from
   mail can hold escape sequences and other control characters. They are stripped before such
   text reaches the terminal, and a line break in a folder name, a subject or a server's message

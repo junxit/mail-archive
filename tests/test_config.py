@@ -314,8 +314,8 @@ def test_add_and_remove_keep_hand_written_comments() -> None:
 def test_remove_keeps_comments_outside_the_account() -> None:
     """Removing an account drops its own lines only; the comment above the next one stays."""
     path = write_config(HAND_WRITTEN)
-    removed = remove_account("personal")
-    assert removed.id == "personal"
+    removed, retired = remove_account("personal")
+    assert (removed.id, retired) == ("personal", None)
     assert path.read_text() == HAND_WRITTEN.replace(
         '[[accounts]]\nid = "personal"  # never rename this\n# Gmail wants an app password.\n'
         'email = "jade@example.com"\nhost = "imap.gmail.com"\n',

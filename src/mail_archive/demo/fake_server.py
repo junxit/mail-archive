@@ -102,6 +102,7 @@ METHODS = frozenset(
         "status",
         "examine",
         "search_all_uids",
+        "search_uids",
         "fetch_headers",
         "fetch_identities",
         "fetch_flags",
@@ -1013,6 +1014,21 @@ class FakeImapServer:
         """
         return list(self._open_folder(session).messages)
 
+    def _search_uids(self, session: FakeImapSession, uids: tuple[int, ...]) -> list[int]:
+        """List which of some UIDs a session's open folder holds, as ``UID SEARCH UID`` does.
+
+        Args:
+            session: The session.
+            uids: The UIDs, ascending, without repeats.
+
+        Returns:
+            Those it holds, ascending.
+        """
+        if not uids:
+            return []
+        messages = self._open_folder(session).messages
+        return [uid for uid in uids if uid in messages]
+
     def _fetch_headers(self, session: FakeImapSession, uids: tuple[int, ...]) -> list[HeaderRow]:
         """Build header rows, as the ``UID FETCH`` of :meth:`FakeImapSession.fetch_headers` does.
 
@@ -1591,6 +1607,20 @@ class FakeImapSession:
         """
         call = Call(self.number, "search_all_uids", "UID SEARCH", self._selected)
         return self._server._serve(self, call, lambda: self._server._search(self))
+
+    def search_uids(self, uids: Iterable[int]) -> list[int]:
+        """Say which of some UIDs the open folder holds, with ``UID SEARCH UID <set>``.
+
+        Args:
+            uids: The UIDs.
+
+        Returns:
+            Those the folder holds, ascending.
+        """
+        wanted = _uid_set(uids)
+        command = "UID SEARCH" if wanted else None
+        call = Call(self.number, "search_uids", command, self._selected, wanted)
+        return self._server._serve(self, call, lambda: self._server._search_uids(self, wanted))
 
     def fetch_headers(self, uids: Iterable[int]) -> list[HeaderRow]:
         """Fetch what sync caches about some messages.

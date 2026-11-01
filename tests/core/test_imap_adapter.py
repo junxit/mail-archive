@@ -1269,6 +1269,24 @@ def test_search_reads_esearch_ranges_and_plain_search(monkeypatch: pytest.Monkey
         assert (b"RETURN (ALL)" in server.received) == ("ESEARCH" in after_login)
 
 
+def test_search_uids_asks_about_just_those_uids(monkeypatch: pytest.MonkeyPatch) -> None:
+    """UID SEARCH UID with the UIDs as a set of ranges, and RETURN (ALL) under ESEARCH; only
+    UIDs that were asked about come back, and no UIDs sends nothing."""
+    for after_login in (AFTER_LOGIN, AFTER_LOGIN.replace(" ESEARCH", "")):
+        server = ScriptedServer(after_login=after_login)
+        monkeypatch.setattr(socket, "create_connection", server.accept)
+        with ReadOnlyImapSession(plain_client()) as session:
+            session.examine("INBOX")
+            assert session.search_uids([9, 3, 4, 3]) == [3]
+            searches = server.commands.count("UID SEARCH")
+            assert session.search_uids([]) == []
+            assert server.commands.count("UID SEARCH") == searches
+        if "ESEARCH" in after_login:
+            assert b"UID SEARCH RETURN (ALL) UID 3:4,9\r\n" in server.received
+        else:
+            assert b"UID SEARCH UID 3:4,9\r\n" in server.received
+
+
 def test_calls_that_need_a_folder_ask_nothing_without_one(
     server: ScriptedServer, session: ReadOnlyImapSession
 ) -> None:
@@ -1276,6 +1294,7 @@ def test_calls_that_need_a_folder_ask_nothing_without_one(
     before = list(server.commands)
     calls: list[Callable[[], object]] = [
         session.search_all_uids,
+        lambda: session.search_uids([3]),
         lambda: session.fetch_headers([3]),
         lambda: session.fetch_identities([3]),
         lambda: session.fetch_flags([3]),
