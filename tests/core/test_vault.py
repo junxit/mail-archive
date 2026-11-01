@@ -38,8 +38,10 @@ from mail_archive.core.vault import (
     decode_segment,
     doctor,
     encode_segment,
+    find_vault_folder,
     flag_letters,
     fold_key,
+    folder_levels,
     folder_segments,
     local_file_name,
     message_file_name,
@@ -379,9 +381,10 @@ def test_siblings_that_hfs_plus_would_merge_get_distinct_directories(
         ("a" * 256, "/"),  # Over 255 bytes as it is.
         (":" * 100, "/"),  # Encoded, 300 bytes.
         (chr(0x1D6) * 127, "/"),  # 254 bytes, but 381 characters decomposed, as HFS+ counts.
+        (chr(0xE9) * 120, "/"),  # 240 bytes, and 240 characters decomposed, but 360 bytes.
         ("Top/" + "日" * 86, "/"),  # 258 bytes at the second level.
     ],
-    ids=["ascii", "encoded", "decomposed", "nested"],
+    ids=["ascii", "encoded", "decomposed", "decomposed-bytes", "nested"],
 )
 def test_a_level_too_long_for_a_directory_name_is_refused(
     vault: Vault, vault_db: sqlite3.Connection, name: str, delimiter: str
@@ -627,6 +630,45 @@ def test_a_marker_from_elsewhere_or_a_newer_version_is_refused(
     (tmp_path / "vault" / MARKER).write_text(text)
     with pytest.raises(VaultError, match=problem):
         open_vault(tmp_path / "vault", create=True)
+
+
+def test_a_marker_is_written_whole_before_it_has_its_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A crash while a new vault's marker is written leaves no marker, never half of one, and
+    what it leaves doesn't keep the directory from becoming the vault."""
+    root = tmp_path / "vault"
+    seen: list[str] = []
+
+    def crash(temp: Path, target: Path) -> bool:
+        seen.append(temp.read_text())  # Whole, and flushed, before it has its name.
+        raise OSError(errno.EIO, "Input/output error")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(vault_module, "_place", crash)
+        with pytest.raises(OSError, match="Input/output error"):
+            open_vault(root, create=True)
+    assert len(seen) == 1 and f"format = {FORMAT}\nid = " in seen[0]
+    assert not (root / MARKER).exists()
+    (root / f"{MARKER}.0123456789abcdef.tmp").write_text("format = ")  # As a kill -9 leaves.
+    vault = open_vault(root, create=True)
+    assert open_vault(root).id == vault.id
+
+
+@pytest.mark.parametrize("alone", [True, False], ids=["nothing-else", "a-vault"])
+def test_a_broken_marker_is_refused_with_what_to_do(tmp_path: Path, alone: bool) -> None:
+    """One an earlier build left half-written in an otherwise empty directory can go; in a
+    vault, it is restored or written again. Nothing is changed either way."""
+    root = tmp_path / "vault"
+    root.mkdir()
+    (root / MARKER).write_text("format = ")
+    if not alone:
+        (root / DB_FILE).write_bytes(b"")
+    with pytest.raises(VaultError, match="can't be read") as caught:
+        open_vault(root, create=True)
+    advice = "delete the marker" if alone else "restore it from a backup of the vault"
+    assert advice in str(caught.value)
+    assert (root / MARKER).read_text() == "format = "
 
 
 def test_a_file_where_the_vault_should_be_is_refused(tmp_path: Path) -> None:
@@ -1267,6 +1309,33 @@ def test_a_writer_never_makes_a_vault_whose_directory_is_gone(
     assert not vault.root.exists()
 
 
+def test_nothing_is_written_into_an_account_directory_renamed_in_case(
+    vault: Vault, vault_db: sqlite3.Connection, cache: sqlite3.Connection
+) -> None:
+    """doctor and rebuild-index know an account's directory only by its id, so mail written
+    into one renamed would be lost to them: archive fails its messages, saying to rename it
+    back, and nothing goes in it, on a case-insensitive disk or beside it on another."""
+    server = FakeImapServer()
+    server.add_message("INBOX", PLAIN)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    (vault.maildir / ACCOUNT).rename(vault.maildir / "Work")
+    server.add_message("INBOX", INVOICE)
+    sync(server, cache)
+
+    result = archive(server, cache, vault, vault_db)
+
+    assert result is not None and (result.archived, result.failed) == (0, 1)
+    assert "renamed in letter case" in result.problems[0][2]
+    assert "rename it back to work" in result.problems[0][2]
+    assert sorted(path.name for path in vault.maildir.iterdir()) == ["Work"]
+    assert len(list((vault.maildir / "Work" / "INBOX" / "cur").iterdir())) == 1
+    (vault.maildir / "Work").rename(vault.maildir / ACCOUNT)
+    again = archive(server, cache, vault, vault_db)
+    assert again is not None and again.archived == 1
+    assert doctor(vault, vault_db).problems == 0
+
+
 # --- doctor -----------------------------------------------------------------------------------
 
 
@@ -1613,8 +1682,9 @@ def test_after_vault_db_is_lost_a_decomposed_folder_is_never_archived_twice(
         assert archive(cafe, cache, vault, rebuilt) is None  # All in the vault already.
         assert cafe.calls.count("fetch_messages") == 0
         assert len(vault_files(vault)) == 3
-        place = vault_folder(rebuilt, vault, ACCOUNT, CAFE, "/")
-        assert place.segments == (CAFE,)
+        listed = folder_levels([(CAFE, "/"), ("INBOX", "/")])
+        place = vault_folder(rebuilt, vault, ACCOUNT, CAFE, "/", listed=listed)
+        assert (place.segments, place.path) == ((CAFE,), unicodedata.normalize("NFD", CAFE))
         row = rebuilt.execute("SELECT segments, name FROM folders WHERE id = ?", (place.id,))
         assert row.fetchone() == (json.dumps([CAFE], ensure_ascii=False), CAFE)
         assert doctor(vault, rebuilt).problems == 0
@@ -1670,7 +1740,94 @@ def test_after_vault_db_is_lost_a_folder_renamed_in_case_is_never_archived_twice
         rebuild_index(vault, rebuilt)
         assert archive(server, cache, vault, rebuilt) is None
         assert sorted(path.name for path in (vault.maildir / ACCOUNT).iterdir()) == ["work"]
-        assert vault_folder(rebuilt, vault, ACCOUNT, "Work", "/").path == "work"
+        listed = folder_levels([("Work", "/"), ("INBOX", "/")])
+        assert vault_folder(rebuilt, vault, ACCOUNT, "Work", "/", listed=listed).path == "work"
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["own-uidvalidity", "shared-uidvalidity"])
+@pytest.mark.parametrize(
+    ("archived", "new"),
+    [
+        ("work", "Work"),
+        (unicodedata.normalize("NFD", CAFE), CAFE),
+    ],
+    ids=["case", "normalization"],
+)
+def test_a_sibling_never_takes_the_rebuilt_directory_of_a_folder_the_server_lists(
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    cache: sqlite3.Connection,
+    archived: str,
+    new: str,
+    shared: bool,
+) -> None:
+    """The server has two folders a case- or normalization-insensitive disk takes for one, and
+    only one was archived; then vault.db is lost. The other gets a directory of its own, not
+    the first's, and none of its records, so its mail is archived, and the first's isn't
+    archived again: whether the two have their own UIDVALIDITYs, or share one, as on servers
+    that give every folder the same one (decisions D2)."""
+    server = FakeImapServer()
+    server.add_folder(archived)
+    server.add_message(archived, PLAIN)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db, select={"folder": archived})
+    if shared:
+        (uidvalidity,) = vault_db.execute("SELECT uidvalidity FROM messages").fetchone()
+        server._next_uidvalidity = uidvalidity  # The fake server has no public way to.
+    server.add_folder(new)
+    server.add_message(new, INVOICE)
+    sync(server, cache)
+    vault_db.close()
+    vault.db_path.unlink()
+    with closing(open_vault(vault.root, rebuilding=True).open_db()) as rebuilt:
+        rebuild_index(vault, rebuilt)
+
+        result = archive(server, cache, vault, rebuilt)
+
+        assert result is not None and (result.archived, result.failed) == (1, 0)
+        assert archive(server, cache, vault, rebuilt) is None  # Nothing left, nothing twice.
+        files = vault_files(vault)
+        assert sorted(name.partition("/cur/")[0] for name in files) == sorted(
+            [
+                f"{ACCOUNT}/{encode_segment(archived)}",
+                f"{ACCOUNT}/{encode_segment(new, distinct=True)}",
+            ]
+        )
+        assert sorted(files.values()) == sorted([PLAIN, INVOICE])
+        held = rebuilt.execute(
+            "SELECT f.path, m.size FROM messages m JOIN folders f ON f.id = m.folder_id"
+        ).fetchall()
+        assert sorted(held) == sorted(
+            [
+                (encode_segment(archived), len(PLAIN)),
+                (encode_segment(new, distinct=True), len(INVOICE)),
+            ]
+        )
+        assert doctor(vault, rebuilt).problems == 0
+
+
+def test_a_rebuilt_row_is_taken_for_another_spelling_only_when_the_server_doesnt_list_its_own(
+    vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """Without the server's folder list, as before a sync, no rebuilt row is taken at all."""
+    vault_db.execute(
+        "INSERT INTO folders (account, segments, path, path_key) VALUES (?, ?, ?, ?)",
+        (ACCOUNT, json.dumps(["work"]), "work", fold_key("work")),
+    )
+    vault_db.commit()
+    (row_id,) = vault_db.execute("SELECT id FROM folders").fetchone()
+    (vault.maildir / ACCOUNT / "work" / "cur").mkdir(parents=True)
+
+    assert find_vault_folder(vault_db, ACCOUNT, "Work", "/", listed={("Work",)}) == row_id
+    assert find_vault_folder(vault_db, ACCOUNT, "Work", "/", listed={("Work",), ("work",)}) is None
+    assert find_vault_folder(vault_db, ACCOUNT, "Work", "/") is None
+    assert find_vault_folder(vault_db, ACCOUNT, "work", "/") == row_id  # Its own spelling.
+    assert vault_folder(vault_db, vault, ACCOUNT, "Work", "/").path == "%57%6F%72%6B"
+    assert folder_levels([("A/B/C", "/"), ("A", "/"), ("bad//name", "/")]) == {
+        ("A",),
+        ("A", "B"),
+        ("A", "B", "C"),
+    }
 
 
 def test_two_folders_differing_only_in_normalization_rebuild_apart(

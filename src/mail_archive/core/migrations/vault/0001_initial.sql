@@ -7,8 +7,10 @@
 -- Up
 
 -- Each server folder that mail was archived from, and each level above one, with the
--- directory it maps to under Maildir/<account>/ (decisions D2). A mapping is chosen once and
--- never changes. Two sibling folders that a case-insensitive disk would treat as one, such as
+-- directory it maps to under Maildir/<account>/ (decisions D2). A mapping is chosen once; only
+-- rebuild-index changes it, to record a directory renamed in letter case, or by a character a
+-- disk ignores, and its subfolders' paths with it. Two sibling folders that a case-insensitive
+-- disk would treat as one, such as
 -- "Work" and "work", get directories that it keeps apart, and this table is where that is
 -- recorded.
 CREATE TABLE folders (
@@ -43,7 +45,9 @@ CREATE TABLE messages (
     sha256 TEXT NOT NULL,
     file_name TEXT NOT NULL,    -- in the folder's cur/
     internal_date INTEGER,      -- INTERNALDATE (D18); NULL when unknown
-    labels TEXT,                -- X-GM-LABELS when archived, sorted; NULL off Gmail
+    -- X-GM-LABELS when archived, sorted. NULL off Gmail, and on Gmail while they aren't known,
+    -- as for a message whose headers sync couldn't read (#56), until the header cache has them.
+    labels TEXT,
     archived_at INTEGER NOT NULL,
     server_gone_at INTEGER,     -- when a complete sweep last found no server copy (#6)
     -- When rebuild-index first found the file gone; NULL while it is there. Such a row is kept,

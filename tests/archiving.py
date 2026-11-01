@@ -63,9 +63,10 @@ def archive(
     Returns:
         What the run did, or None when there was nothing to archive.
     """
-    plan = start_archive(vault_db, cache, account, **(select or {}))
+    plan = start_archive(vault, vault_db, cache, account, **(select or {}))
     if plan.job is None:
         return None
+    options.setdefault("listed", plan.listed)
     with server.connect() as session:
         return run_archive(session, vault, vault_db, plan.job, **options)
 

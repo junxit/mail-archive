@@ -244,13 +244,16 @@ mail-archive/
   RFC822.SIZE, sha256, size, file name, `archived_at`, `server_gone_at`, and Gmail labels), the
   retired accounts, the job journal, tags and saved views. It travels and is backed up with the
   mail. `rebuild-index` reconstructs as much as it can from file names and contents alone,
-  keeping what it can't re-derive from the rows it has, and the next archive fills in most of the
-  rest from the header cache's rows, with nothing fetched; a vault whose `vault.db` is gone opens
-  for nothing else. `rebuild-index` never deletes a row, nor replaces the sha256 of what the
-  server sent: a file that is gone keeps its row, marked `missing_since`, which is no copy, so
-  archiving fetches the message again and the new file takes that row back if it holds the same
-  bytes; a changed file stays changed for `doctor`; and a file moved to another folder's `cur/`,
-  under the same name and with the same bytes as one gone, takes that row along.
+  keeping what it can't re-derive from the rows it has, and the start of the next archive of
+  the account, whatever it selects, fills in most of the rest from the header cache's row for
+  each file's message, found by folder, UIDVALIDITY and UID, mail gone from the server included,
+  with nothing fetched; a vault whose `vault.db` is gone opens for nothing else. `rebuild-index`
+  never deletes a row, nor replaces the sha256 of what the server sent: a file that is gone keeps
+  its row, marked `missing_since`, which is no copy, so archiving fetches the message again and
+  the new file takes that row back if it holds the same bytes and is the same message (the same
+  UID, the same `X-GM-MSGID`, or a UID under another UIDVALIDITY), never another message with
+  the same bytes; a changed file stays changed for `doctor`; and a file moved to another folder's
+  `cur/`, under the same name and with the same bytes as one gone, takes that row along.
 - **A folder's directory is chosen once.** Its name's levels, percent-encoded as D2 says, become
   nested directories; a sibling that a case- or normalization-insensitive disk would take for an
   existing one, HFS+'s ignored format characters included, gets every letter encoded instead.
@@ -259,11 +262,23 @@ mail-archive/
   level: by its name, by its name decomposed (HFS+, exFAT and FAT32 list a composed name
   decomposed), then by how a case-insensitive disk compares it, for a directory renamed only in
   case, whose new name `rebuild-index` records. A row that `rebuild-index` made from a directory
-  is unconfirmed (its `name` is NULL) until the server's folder whose plain-form directory the
-  disk takes for it adopts it, taking the server's spelling, so no folder gets a second directory.
-  A level over 255 bytes once encoded (or 255 UTF-16 units decomposed, as HFS+ counts) has no
-  directory, and its messages fail. Every level below the vault's directory is a directory of its
-  own: the writer refuses a symbolic link, and the scans don't follow one.
+  is unconfirmed (its `name` is NULL), its levels what the directory's name decodes to, until a
+  server folder confirms it. The folder with exactly those levels is its own. A folder whose
+  levels differ from them only in case or Unicode normalization, as a composed name read back
+  decomposed or a directory renamed in case, adopts it, taking the server's spelling, so that it
+  keeps its files rather than getting a second directory, but only when the server lists no
+  folder with exactly the row's levels (the header cache lists the account's folders): if it
+  does, the directory may be that folder's, and adopting it would give one folder another's
+  files and records, so that its own mail counted as archived. Both the archive's selection and
+  its writer apply that rule, and when the cache lists none of the account's folders nothing is
+  adopted. One case stays: on a disk that lists names decomposed, a composed name's directory
+  reads back decomposed, so when the server also has that name's decomposed twin, the twin has
+  exactly the rebuilt row's levels and takes it; #14's verification of copies before any delete
+  catches the wrong file. A level over 255 bytes once encoded, composed or decomposed (or 255
+  UTF-16 units decomposed, as HFS+ counts), has no directory, and its messages fail. Every level
+  below the vault's directory is a directory of its own: the writer refuses a symbolic link, and
+  the scans don't follow one. An account's directory is its id exactly: the scans know it only
+  so, and the writer refuses one renamed in letter case until it is renamed back.
 - **The vault is made only where it is safe.** In a directory that is new or empty, and whose
   parent exists, so a vault on a disconnected drive is never made again on the internal disk.
 - **`cache.db` is disposable.** A re-sync and re-index rebuild it, the same way gmail-archiver's
@@ -448,7 +463,7 @@ sequenceDiagram
         J->>S: SELECT, check UIDVALIDITY is unchanged
         J->>S: UID FETCH BODY.PEEK[] RFC822.SIZE
         S-->>J: message bytes
-        J->>V: write to tmp/, fsync, rename into cur/, fsync the directory
+        J->>V: write to tmp/, fsync, hard-link into cur/, fsync the directory
         J->>V: re-read, sha256 must equal the fetched bytes
         J->>J: items verified
         opt re-fetch verification
@@ -471,23 +486,30 @@ folder by folder: `EXAMINE`, items whose UIDVALIDITY changed since the sync skip
 of at most 200 messages and 32 MiB, each fetched with `BODY.PEEK[]`, written and verified, then
 recorded in one transaction. A fetch the server refuses is split in halves, down to single
 messages, so a message it won't send fails alone; once every message of a batch has been refused
-one by one, the rest of that folder isn't split again. A message the reply leaves out is gone
-only if `UID SEARCH` says so; otherwise it fails, to be tried by a later job, since unknown never
-counts as absent. A message whose RFC822.SIZE disagrees with its bytes is fetched again first
+one by one, refusals aren't split again until the server sends a message. A message the reply
+leaves out is gone only if `UID SEARCH` says so, from one search of the folder a run; otherwise
+it fails, to be tried by a later job, since unknown never counts as absent. Each item that fails
+or is skipped is logged with its UID and why. A message whose RFC822.SIZE disagrees with its bytes is fetched again first
 (§10); if the server refuses that fetch, or sends different bytes again, matching neither, only
 that message fails. Mail already in the vault, by provenance or on Gmail by `X-GM-MSGID`, isn't
-fetched; after a UIDVALIDITY reset, its bytes' sha256 shows it is already there. A crash, Ctrl-C
-or a lost connection leaves the job active, and the same selection resumes it; a cancelled job
-never resumes, and starting any archive rolls the account's active jobs forward, ending the
-items whose messages reached the vault since and the jobs left with none pending. A crash after a
-batch's files reach `cur/` but before their rows commit leaves files that their names alone tie
-to their messages: an item that can't be fetched any more, gone or renumbered, is recorded from
-its file, and a message fetched under a new UIDVALIDITY is matched to such a file by its bytes,
-so nothing is written twice. A folder whose directory can't be made, or a file that can't be
-written, fails only its messages; a full, read-only or failing disk, or a vault whose directory
-is gone, stops the run. A file found already in the vault, or recorded from a file a crash
-left, is done without being compared with the server's bytes, so #14's delete steps must verify
-it in the same job.
+fetched; after a UIDVALIDITY reset, its bytes' sha256 shows it is already there, and once a
+sync has the folder's new UIDs, the job's items under the old ones are skipped without being
+reported as problems. A crash, Ctrl-C or a lost connection leaves the job active, and the same
+selection resumes it; a cancelled job never resumes, and starting any archive rolls the
+account's active jobs forward, ending the items whose messages reached the vault since, and
+those whose messages the header cache shows gone from the server (recorded from the file a
+crash left for one, else skipped), and the jobs left with none pending, so no job waits for its
+own selection again. A crash after a batch's files reach `cur/` but before their rows commit
+leaves files that their names alone tie to their messages: an item that can't be fetched any
+more, gone or renumbered, is recorded from its file, and a message fetched under a new
+UIDVALIDITY is matched to such a file by its bytes, so nothing is written twice. A folder whose
+directory can't be made, or a file that can't be written, fails only its messages; a full,
+read-only or failing disk, or a vault whose directory is gone, stops the run, the last checked
+before each folder and batch so that it is told as such rather than as `vault.db`'s error. A file
+written by the run is read back from the disk right after its write; a file found already in the
+vault, or recorded from a file a crash left, is hashed as it is read, maybe from the system's
+cache, and done without being compared with the server's bytes, so #14's delete steps must
+verify it, against the disk, in the same job.
 
 **Safety invariants.** Tests enforce these; they are not left to convention.
 

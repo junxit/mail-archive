@@ -31,11 +31,14 @@ Unicode normalization, as macOS's usually do, the second gets a fuller encoding 
 still decodes to its name.
 
 **Writing.** :class:`FolderWriter` writes each message to ``tmp/``, flushes it to the disk itself
-(``F_FULLFSYNC`` on macOS), then links it into ``cur/``, which fails rather than replace a file.
+(``F_FULLFSYNC`` on macOS), then links it into ``cur/``, which fails rather than replace a file
+(where there are no hard links, it renames it in once the name is checked to be free).
 :meth:`FolderWriter.sync` flushes ``cur/`` itself, and :meth:`FolderWriter.verify` re-reads the
 file and compares its sha256 with the fetched bytes'. So ``cur/`` never holds a partial file:
-a crash leaves at most a file in ``tmp/``, which the next run removes, since every message it
-could hold is still on the server.
+a crash leaves at most a file in ``tmp/``. The next writer of the folder removes it, since the
+message it could hold is still on the server, unless ``cur/`` holds a file of the same name,
+which it keeps, and names, as it may be that file's second link
+(:func:`clean_temporary_files`).
 
 **Checking.** :func:`doctor` re-hashes every file against ``vault.db``, and :func:`rebuild_index`
 rebuilds ``vault.db``'s rows from the files.
@@ -66,7 +69,7 @@ import time
 import tomllib
 import unicodedata
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from contextlib import AbstractContextManager, closing, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -164,9 +167,17 @@ _NO_FULL_FSYNC = frozenset(
 _NAME_MAX = 255
 
 # How long a new vault's marker can be empty: between the moment another process makes it, and
-# the moment that process writes it. Readers wait that long before calling it broken.
+# the moment that process writes it, as an earlier build wrote it in place. Readers wait that
+# long before calling it broken. A marker is now written whole before it gets its name.
 _MARKER_TRIES = 20
 _MARKER_WAIT = 0.05
+
+# What to do about a marker that can't be read, in a directory that holds a vault.
+_MARKER_ADVICE = (
+    "if this is your vault, its marker was damaged: restore it from a backup of the vault, or "
+    'write it again, as a file of two lines, format = 1 and id = "...", with any 32 '
+    "lowercase hexadecimal digits for the id, which names nothing but the vault's lock"
+)
 
 # What HFS+ ignores when it compares two names (Apple's Technical Note TN1150): the zero-width
 # and directional format characters and the byte order mark. APFS, exFAT and FAT32 keep them.
@@ -335,16 +346,21 @@ def _harmless(name: str) -> bool:
         name: Its name.
 
     Returns:
-        True for what macOS or Linux made there by themselves.
+        True for what macOS or Linux made there by themselves, and for a marker being written,
+        or left half-written by an interrupted :func:`_write_marker`.
     """
-    return name in _HARMLESS or name.startswith("._")
+    return (
+        name in _HARMLESS
+        or name.startswith("._")
+        or (name.startswith(f"{MARKER}.") and name.endswith(".tmp"))
+    )
 
 
 def _read_marker(root: Path) -> str:
     """Read the vault's marker.
 
-    A marker that is empty may be one that another process has just made and is writing, so
-    it is read again, for up to a second, before it is called broken.
+    A marker that is empty may be one that another process has just made and is writing, as an
+    earlier build wrote it, so it is read again, for up to a second, before it is called broken.
 
     Args:
         root: The vault's directory.
@@ -353,7 +369,8 @@ def _read_marker(root: Path) -> str:
         The vault's id.
 
     Raises:
-        VaultError: If the marker can't be read, isn't a marker, or is from a newer version.
+        VaultError: If the marker can't be read, isn't a marker, or is from a newer version;
+            for a broken one, saying what to do.
     """
     path = root / MARKER
     try:
@@ -364,7 +381,9 @@ def _read_marker(root: Path) -> str:
             _sleep(_MARKER_WAIT)
         data = tomllib.loads(text)
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
-        raise VaultError(f"the vault's marker, {path}, can't be read: {error}") from None
+        raise VaultError(
+            f"the vault's marker, {path}, can't be read: {error}; {_marker_advice(root)}"
+        ) from None
     form, vault_id = data.get("format"), data.get("id")
     if (
         not isinstance(form, int)
@@ -373,7 +392,7 @@ def _read_marker(root: Path) -> str:
         or not isinstance(vault_id, str)
         or not _VAULT_ID.fullmatch(vault_id)
     ):
-        raise VaultError(f"{path} isn't a mail-archive vault marker")
+        raise VaultError(f"{path} isn't a mail-archive vault marker; {_marker_advice(root)}")
     if form > FORMAT:
         raise VaultError(
             f"the vault at {root} is in format {form}, newer than this mail-archive knows "
@@ -382,26 +401,58 @@ def _read_marker(root: Path) -> str:
     return vault_id
 
 
+def _marker_advice(root: Path) -> str:
+    """Say what to do about a vault marker that can't be read.
+
+    Args:
+        root: The vault's directory.
+
+    Returns:
+        The advice: when the directory holds nothing else, the marker is what an interrupted
+        start of a vault left, as an earlier build wrote markers in place, so it can go.
+    """
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return _MARKER_ADVICE
+    if all(name == MARKER or _harmless(name) for name in names):
+        return (
+            f"{root} holds nothing else, as a vault interrupted while it was being made leaves "
+            "it: delete the marker, and the next archive makes the vault again"
+        )
+    return _MARKER_ADVICE
+
+
 def _write_marker(root: Path) -> str:
     """Write a new vault's marker, unless another process just has.
+
+    The marker is written whole to a file of its own and flushed to disk, then linked in under
+    its name, so that a crash leaves no marker or a whole one, never half of one; on a file
+    system without hard links it is renamed in, once the name is checked to be free
+    (:func:`_place`).
 
     Args:
         root: The vault's directory.
 
     Returns:
         The vault's id.
+
+    Raises:
+        OSError: If the marker can't be written.
     """
     vault_id = secrets.token_hex(16)
+    temp = root / f"{MARKER}.{secrets.token_hex(8)}.tmp"
     try:
-        descriptor = os.open(root / MARKER, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        return _read_marker(root)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as file:
-        file.write(_MARKER_TEXT.format(format=FORMAT, id=vault_id))
-        file.flush()
-        full_fsync(file.fileno())
+        descriptor = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+            file.write(_MARKER_TEXT.format(format=FORMAT, id=vault_id))
+            file.flush()
+            full_fsync(file.fileno())
+        placed = _place(temp, root / MARKER)
+    finally:
+        temp.unlink(missing_ok=True)
     fsync_directory(root)
-    return vault_id
+    return vault_id if placed else _read_marker(root)
 
 
 def _holds_mail(maildir: Path) -> bool:
@@ -1133,6 +1184,8 @@ def vault_folder(
     account: str,
     name: str,
     delimiter: str | None,
+    *,
+    listed: Collection[tuple[str, ...]] | None = None,
 ) -> VaultFolder:
     """Find a server folder's directory in the vault, choosing one the first time.
 
@@ -1143,11 +1196,12 @@ def vault_folder(
     ``vault.db``.
 
     A level that :func:`rebuild_index` recorded from a directory, whose name no server has
-    confirmed since, is this one's if the disk takes its directory for this level's plain
-    form: HFS+, exFAT and FAT32 list a composed name decomposed, so the levels read back from
-    such a disk can differ from the server's in normalization, or after a case-only rename in
-    case. The row then takes the server's spelling, so the folder keeps its files rather than
-    getting a second directory.
+    confirmed since, can be this one's when its levels differ from this level's only in case or
+    Unicode normalization: HFS+, exFAT and FAT32 list a composed name decomposed, and a
+    directory may have been renamed only in case. It is adopted, taking the server's spelling,
+    so the folder keeps its files rather than getting a second directory, only when the server
+    lists no folder with exactly that row's levels (:func:`_match_level`); else the row may be
+    that folder's, and this level gets a directory of its own.
 
     Args:
         connection: ``vault.db``.
@@ -1155,6 +1209,9 @@ def vault_folder(
         account: The account id.
         name: The folder's full name, as sync lists it.
         delimiter: The server's hierarchy delimiter, or None.
+        listed: The levels of every folder the server listed at the last sync, and of each
+            level above one, from the header cache. None, when that isn't known, adopts no
+            rebuilt row.
 
     Returns:
         The folder.
@@ -1175,7 +1232,7 @@ def vault_folder(
         for depth in range(1, len(segments) + 1):
             prefix = segments[:depth]
             level_name = (delimiter or "").join(prefix)
-            found = _match_level(connection, account, folder_id, path, prefix)
+            found = _match_level(connection, account, folder_id, path, prefix, listed)
             if found is not None:
                 folder_id, path, adopted = found
                 if adopted:
@@ -1205,18 +1262,25 @@ def vault_folder(
 
 
 def find_vault_folder(
-    connection: sqlite3.Connection, account: str, name: str, delimiter: str | None
+    connection: sqlite3.Connection,
+    account: str,
+    name: str,
+    delimiter: str | None,
+    *,
+    listed: Collection[tuple[str, ...]] | None = None,
 ) -> int | None:
     """Find the folder row that stands for a server folder, changing nothing.
 
-    It matches as :func:`vault_folder` does, a row that rebuild-index recorded included, but
-    neither adopts that row nor makes any.
+    It matches as :func:`vault_folder` does, a row that rebuild-index recorded included, by
+    the same rule, but neither adopts that row nor makes any.
 
     Args:
         connection: ``vault.db``.
         account: The account id.
         name: The folder's full name, as sync lists it.
         delimiter: The server's hierarchy delimiter, or None.
+        listed: The levels of the folders the server listed, as :func:`vault_folder` takes
+            them; None matches no rebuilt row by another spelling.
 
     Returns:
         The row's id, or None if the vault has no directory for the folder yet.
@@ -1228,11 +1292,31 @@ def find_vault_folder(
     folder_id: int | None = None
     path = ""
     for depth in range(1, len(segments) + 1):
-        found = _match_level(connection, account, folder_id, path, segments[:depth])
+        found = _match_level(connection, account, folder_id, path, segments[:depth], listed)
         if found is None:
             return None
         folder_id, path, _ = found
     return folder_id
+
+
+def folder_levels(names: Iterable[tuple[str, str | None]]) -> frozenset[tuple[str, ...]]:
+    """List the levels of some server folders, and of each level above one.
+
+    Args:
+        names: Each folder's full name and hierarchy delimiter, as sync lists them.
+
+    Returns:
+        Every folder's levels, and each prefix of them; a name with an empty level, which can
+        have no directory, is left out.
+    """
+    levels: set[tuple[str, ...]] = set()
+    for name, delimiter in names:
+        try:
+            segments = folder_segments(name, delimiter)
+        except ValueError:
+            continue
+        levels.update(segments[:depth] for depth in range(1, len(segments) + 1))
+    return frozenset(levels)
 
 
 def _match_level(
@@ -1241,15 +1325,21 @@ def _match_level(
     parent_id: int | None,
     parent_path: str,
     prefix: tuple[str, ...],
+    listed: Collection[tuple[str, ...]] | None,
 ) -> tuple[int, str, bool] | None:
     """Find the row that stands for one level of a server folder's name.
 
     The row with exactly these levels is it. Failing that, a row that rebuild-index recorded
-    (its ``name`` is still NULL) under the same parent is it, when its directory is the one a
-    case- and normalization-insensitive disk takes for this level's plain form, and its level
+    (its ``name`` is still NULL) under the same parent may be it, when its directory is the one
+    a case- and normalization-insensitive disk takes for this level's plain form, and its level
     folds to this one: that is how a composed name reads back from HFS+, exFAT or FAT32, or a
-    directory renamed only in case. A row a server has confirmed is never taken for another
-    spelling, so two sibling folders that differ only by case each keep their own.
+    directory renamed only in case. But such a row is taken only when the server lists no
+    folder with exactly its levels: if it does, the directory may be that folder's, as when
+    ``work`` was archived and its case sibling ``Work`` is new, and taking it would give this
+    folder another's files and records, so that its own mail would count as archived. When it
+    isn't known what the server lists, no such row is taken. A row a server has confirmed is
+    never taken for another spelling, so two sibling folders that differ only by case each
+    keep their own.
 
     Args:
         connection: ``vault.db``.
@@ -1257,6 +1347,8 @@ def _match_level(
         parent_id: The level above's row, or None at the top.
         parent_path: Its directory, relative to ``Maildir/<account>/``; empty at the top.
         prefix: The levels, down to this one.
+        listed: The levels of the folders the server listed, with each level above one
+            (:func:`folder_levels`); or None.
 
     Returns:
         The row's id, its path, and whether it is a rebuilt row to adopt; or None.
@@ -1267,6 +1359,8 @@ def _match_level(
     ).fetchone()
     if row is not None:
         return row[0], row[1], False
+    if listed is None:
+        return None
     plain = encode_segment(prefix[-1])
     candidate = f"{parent_path}/{plain}" if parent_path else plain
     row = connection.execute(
@@ -1274,7 +1368,10 @@ def _match_level(
         "AND parent_id IS ? AND name IS NULL",
         (account, fold_key(candidate), parent_id),
     ).fetchone()
-    if row is None or fold_key(json.loads(row[2])[-1]) != fold_key(prefix[-1]):
+    if row is None:
+        return None
+    levels = tuple(json.loads(row[2]))
+    if fold_key(levels[-1]) != fold_key(prefix[-1]) or levels in listed:
         return None
     return row[0], row[1], True
 
@@ -1286,12 +1383,19 @@ def _too_long(component: str) -> bool:
         component: The directory name.
 
     Returns:
-        True if it is over 255 bytes of UTF-8, as Linux counts, or over 255 UTF-16 units once
-        decomposed, as HFS+ counts.
+        True if it is over 255 bytes of UTF-8, as Linux counts, composed or decomposed, or
+        over 255 UTF-16 units once decomposed, as HFS+ counts. HFS+ keeps names decomposed, so
+        a vault copied from it to Linux has the decomposed name, which takes more bytes.
     """
-    utf8 = len(component.encode("utf-8", "surrogatepass"))
-    decomposed = unicodedata.normalize("NFD", component).encode("utf-16-le", "surrogatepass")
-    return max(utf8, len(decomposed) // 2) > _NAME_MAX
+    decomposed = unicodedata.normalize("NFD", component)
+    return (
+        max(
+            len(component.encode("utf-8", "surrogatepass")),
+            len(decomposed.encode("utf-8", "surrogatepass")),
+            len(decomposed.encode("utf-16-le", "surrogatepass")) // 2,
+        )
+        > _NAME_MAX
+    )
 
 
 def _inserted(cursor: sqlite3.Cursor) -> int:
@@ -1557,6 +1661,37 @@ def _place(temp: Path, target: Path) -> bool:
     return True
 
 
+def _check_account_directory(vault: Vault, account: str) -> None:
+    """Refuse to write into an account's directory renamed in letter case.
+
+    An account's directory is known by its id alone, which doctor and rebuild-index read from
+    its name, so they don't follow one renamed: they would take its files for missing, and the
+    directory for something else's. On a case-insensitive disk the writer would still reach it
+    by the id, and write mail there that they'd never see; on a case-sensitive one it would
+    make a second directory beside it.
+
+    Args:
+        vault: The vault.
+        account: The account id.
+
+    Raises:
+        VaultError: If ``Maildir/`` holds the account's directory under another spelling.
+    """
+    try:
+        names = os.listdir(vault.maildir)
+    except FileNotFoundError, NotADirectoryError:
+        return
+    if account in names:
+        return
+    for name in names:
+        if name.casefold() == account.casefold():
+            raise VaultError(
+                f"{vault.maildir / name} is account {account!r}'s directory, renamed in letter "
+                f"case; doctor and rebuild-index know it only as {account}, so nothing is written "
+                f"there until it has that name again: rename it back to {account}"
+            )
+
+
 def _make_directories(path: Path, root: Path) -> None:
     """Make a directory and any missing ones above it, inside the vault, for this user only.
 
@@ -1701,12 +1836,14 @@ class FolderWriter:
 
         Raises:
             VaultGone: If the vault's directory is gone.
-            VaultError: If a level of the folder's directory is a symbolic link, or a file.
+            VaultError: If a level of the folder's directory is a symbolic link, or a file; or
+                the account's directory has been renamed in letter case.
             OSError: If a directory can't be made or read.
         """
         self.directory = vault.folder_directory(folder)
         self._cur = self.directory / "cur"
         self._tmp = self.directory / "tmp"
+        _check_account_directory(vault, folder.account)
         for name in ("cur", "new", "tmp"):
             _make_directories(self.directory / name, vault.root)
         self.removed, self.kept = clean_temporary_files(self._tmp, self._cur)
@@ -2541,7 +2678,8 @@ def _add_folder(
     rewritten a composed one, so if another directory's levels already have that spelling, the
     composed and then the decomposed spelling are tried. The name as the server spells it stays
     unknown until the folder is archived again, since the directories don't say what the
-    server's hierarchy delimiter is; :func:`vault_folder` then adopts the row.
+    server's hierarchy delimiter is; :func:`vault_folder` then confirms the row, or adopts it
+    for a spelling that differs only in case or normalization, by :func:`_match_level`'s rule.
 
     Args:
         connection: ``vault.db``, in a transaction.

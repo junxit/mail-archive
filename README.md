@@ -205,9 +205,11 @@ uv run mail-archive archive --account work --folder INBOX
 uv run mail-archive archive --account work --after 2024-01-01 --before 2025-01-01
 ```
 
-Archive works from the header cache, so run `sync` first; it saves what that sync found. Each
-message becomes one file holding exactly the bytes the server sent, which is read back and
-checked before the vault records it. It prints what it saved in each folder, then a summary, and
+Archive works from the header cache, so run `sync` first; it saves what that sync found. A
+message whose headers sync couldn't read has no date in the header cache, so `--after` and
+`--before` leave it out; an archive of its account or folder saves it. Each message becomes one
+file holding exactly the bytes the server sent, which is read back from the disk and checked as
+soon as it is written, before the vault records it. It prints what it saved in each folder, then a summary, and
 on a terminal it shows its progress. It exits with 0 when it saved everything, 2 when it finished
 but some messages couldn't be saved (it names each one, with the reason), 1 when nothing could be
 saved, and 130 when interrupted.
@@ -219,16 +221,21 @@ saved, and 130 when interrupted.
 - **Picks up where it stopped.** Ctrl-C, a crash or a lost connection leaves the archive to be
   finished: run the same command again and it carries on, without saving anything twice. A file
   is only ever half-written in a folder's `tmp/`, never where your mail is, and the next archive
-  removes it. A file a crash left in the vault before the vault recorded it is recorded by the
-  next archive, never written again, even if the message has since left the server or the
-  server has renumbered the folder. Another archive of the account finishes an interrupted one
-  whose mail it saved.
+  removes it. A file a crash left in the vault before the vault recorded it is never written
+  again: the next archive that takes its message records it, even if the server has renumbered
+  the folder since, and once a sync has seen its message leave the server, the next archive of
+  the account records it, whatever it selects. Starting any archive of the account also finishes
+  an interrupted one whose messages have since all reached the vault or left the server.
 - **One failure costs only itself.** A message the server won't send, or leaves out of its
   reply, fails alone, and so do the messages of a folder whose directory can't be made, such as
   one whose name is too long for a directory; the rest are saved, and a later archive tries the
-  failed ones again. A full or read-only disk stops the archive, to be carried on later.
+  failed ones again. A full or read-only disk stops the archive, and so does a vault whose drive
+  is disconnected while it runs, to be carried on later. A message whose file went missing from
+  the vault, and whose bytes the server now sends differently from the ones its record keeps,
+  fails every time, so that record is never replaced: restore its file from a backup.
 - **Gmail.** Each message is saved once, from All Mail, with its labels recorded in the vault:
-  INBOX and labels are views of All Mail. `--folder` can only name All Mail itself, by the name
+  INBOX and labels are views of All Mail. A message whose headers sync couldn't read is saved
+  without its labels and date, which its record gets once the header cache has them. `--folder` can only name All Mail itself, by the name
   Gmail gives it in your language. Mail in Trash or Spam isn't archived.
 - **Sizes.** Some servers, Gmail among them, report a message size that doesn't match the bytes
   they send. Archive then fetches the message a second time. If the bytes come back the same,
@@ -273,8 +280,11 @@ its id again, which is to add the account with the server and user name its mail
 remove it. It exits with 0 when every file was indexed, every record's file is there, unchanged,
 and every account is listed or retired, and with 2 otherwise. The files themselves never change.
 A vault whose `vault.db` is missing refuses every other command until `rebuild-index` has run;
-then the next archive of each account fills in, from the header cache, what the files couldn't
-tell, with nothing fetched.
+then the next archive of each account, whatever it selects, fills in what the files couldn't
+tell from the header cache's row for each message, with nothing fetched, for mail that has left
+the server since too. After a UIDVALIDITY change the cache keeps no old row for a message it
+found again under a new UID: the next archive of its folder finds it by its bytes, fetching it
+once, and fills in its record then.
 
 If `vault.db` can't be read at all ("file is not a database"), the commands say so: move it
 aside, such as by renaming it `vault.db.broken`, and keep it, since it may still hold records the
@@ -445,15 +455,22 @@ can be on an external drive. Unlike the header cache, it is not disposable.
   `>`, `|`, `/`, control characters, the invisible characters that reorder or break lines, and a
   leading `.` are written as `%XX` (their UTF-8 bytes in hex), as is the first letter of a level
   named `cur`, `new` or `tmp`. So a folder named `A:B` is the directory `A%3AB`. A level too
-  long for a directory name once encoded (over 255 bytes) can't be archived, and archive names
-  its messages as failed. Every level is a directory of its own: the vault never writes through
+  long for a directory name once encoded can't be archived, and archive names its messages as
+  failed: over 255 bytes, or 255 bytes decomposed (HFS+ keeps names decomposed, and a copy of
+  the vault on Linux keeps them so), or 255 decomposed characters, as HFS+ counts. Every level is a directory of its own: the vault never writes through
   a symbolic link, and doctor and rebuild-index don't look through one.
 - **Folders that differ only by case.** macOS's disks usually treat `Work` and `work` as one name,
   so when a server has both, the second gets a directory with each of its letters written as
   `%XX`, such as `%77%6F%72%6B`. The same goes for names that differ only in Unicode
   normalization, or by an invisible character that HFS+ ignores. Which directory each folder has
   is recorded in `vault.db`; it changes only when you rename a directory in letter case and
-  `rebuild-index` records the new name.
+  `rebuild-index` records the new name. After `vault.db` is lost, `rebuild-index` records each
+  directory as its name reads, and a server folder whose name differs from it only in case or
+  normalization takes it back, unless the server also has a folder of exactly that name, which
+  keeps it.
+- **Account directories.** `Maildir/<id>/` has the account's id as its name, exactly. `doctor`
+  and `rebuild-index` know it only by that name, so don't rename it, even in letter case: archive
+  writes nothing into one renamed, and says to rename it back.
 - **`vault.db`** records where each file came from (account, folder, UIDVALIDITY, UID, and on
   Gmail the message's id and labels), its checksum and when it was archived; the ids of accounts
   removed while their mail is here (see Account ids never change, below); and the journal of

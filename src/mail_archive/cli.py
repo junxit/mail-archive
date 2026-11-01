@@ -593,6 +593,7 @@ def _archive(args: argparse.Namespace, path: Path) -> int:
         vault = open_vault(config.vault, create=True)
         with vault_lock(data_dir() / LOCK_DIR, vault), _vault_db(vault) as vault_db:
             plan = start_archive(
+                vault,
                 vault_db,
                 cache,
                 account.id,
@@ -616,7 +617,9 @@ def _archive(args: argparse.Namespace, path: Path) -> int:
             progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
             try:
                 with open_session(account) as session:
-                    result = run_archive(session, vault, vault_db, plan.job, progress=progress)
+                    result = run_archive(
+                        session, vault, vault_db, plan.job, progress=progress, listed=plan.listed
+                    )
             except (ImapError, CredentialError) as error:
                 print(
                     f"mail-archive: error: {account.id}: {safe_line(str(error))}", file=sys.stderr

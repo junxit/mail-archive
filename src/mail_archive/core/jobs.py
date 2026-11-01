@@ -11,7 +11,9 @@ which leaves the rest pending for good.
 A crash, Ctrl-C or a dropped connection leaves the job active. Running it again carries on with
 its pending items, and never redoes one that ended. Starting any archive also rolls the
 account's active archive jobs forward: a pending item whose message reached the vault since,
-through another job, is done, and a job with nothing left pending is done too.
+through another job, is done; one whose message the header cache shows gone from the server is
+done from the file a crash left for it, or else skipped; and a job with nothing left pending is
+done too.
 
 **Archiving**, the first kind of job, saves messages from a server to the vault:
 
@@ -35,9 +37,12 @@ through another job, is done, and a job with nothing left pending is done too.
 **After a crash.** A crash can leave a batch's files in ``cur/`` without their rows. A run never
 writes such a message again: one that has since left the server, or been renumbered by a
 UIDVALIDITY change, is recorded from its file; one fetched under a new UIDVALIDITY is matched to
-its file by its bytes. A row whose file rebuild-index found missing is no copy: the message is
-fetched again, and the file written takes that row back, provided it holds the bytes the row
-records.
+its file by its bytes. Once a sync has seen such a message leave the server, the next start of
+any archive of the account records its file, or skips its item if there is none, so a job
+never waits for its own selection to be asked for again. A row whose file rebuild-index
+found missing is no copy: the message is fetched again, and the file written takes that row
+back, provided it holds the bytes the row records and is the same message: the same UID, the
+same X-GM-MSGID, or a UID under another UIDVALIDITY.
 
 **Errors** cost what they concern: a folder whose directory can't be made, its messages; a
 message that can't be written, that message. A full, read-only or failing disk, or a vault
@@ -49,7 +54,9 @@ It reads the server only through the read-only session, so it can't change it (D
 steps to ``verified``, then through its delete steps to ``deleted`` and ``done``. An item that
 archiving finds already in the vault, or records from a file a crash left, is done without its
 file being compared with the server's bytes, so the delete steps must verify that file in the
-same job before deleting anything (D9, invariant 1).
+same job before deleting anything (D9, invariant 1). Only a file written by the run is read back
+from the disk itself, right after its write; a file found in ``cur/`` is hashed as it is read,
+which may come from the system's cache, so #14 can't count that read as a check of the disk.
 
 **For #29** (the TUI): :func:`start_archive` takes the ids of the header cache's rows, for a
 message or a selection, and :func:`run_archive` reports :class:`ArchiveProgress` and stops
@@ -58,10 +65,10 @@ between batches when its ``cancel`` event is set. Both belong in a thread worker
 Typical usage example:
 
     with vault_lock(lock_dir, vault):
-        plan = start_archive(vault_db, cache, "work", folder="INBOX")
+        plan = start_archive(vault, vault_db, cache, "work", folder="INBOX")
         if plan.job is not None:
             with open_session(account) as session:
-                result = run_archive(session, vault, vault_db, plan.job)
+                result = run_archive(session, vault, vault_db, plan.job, listed=plan.listed)
 """
 
 import errno
@@ -72,7 +79,7 @@ import logging
 import sqlite3
 import threading
 from collections import defaultdict
-from collections.abc import Callable, Collection, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -91,6 +98,7 @@ from mail_archive.core.vault import (
     WriteConflict,
     Written,
     find_vault_folder,
+    folder_levels,
     folder_segments,
     message_file_name,
     message_id_of,
@@ -211,6 +219,9 @@ class ArchivePlan:
             vault already or not.
         filled: How many vault rows it filled in from the header cache: what rebuild-index
             couldn't restore from the files, for messages already in the vault.
+        listed: The levels of the folders the server listed at the last sync, and of each
+            level above one, for :func:`run_archive`; None when the header cache lists no
+            folder of the account.
     """
 
     job: Job | None
@@ -220,6 +231,7 @@ class ArchivePlan:
     pending_bytes: int = 0
     matched: int = 0
     filled: int = 0
+    listed: frozenset[tuple[str, ...]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -398,15 +410,23 @@ class _Archived:
     compares Message-IDs: two different messages can share one.
     """
 
-    def __init__(self, vault_db: sqlite3.Connection, account: str) -> None:
+    def __init__(
+        self,
+        vault_db: sqlite3.Connection,
+        account: str,
+        listed: frozenset[tuple[str, ...]] | None,
+    ) -> None:
         """Read what the vault holds of the account.
 
         Args:
             vault_db: ``vault.db``.
             account: The account id.
+            listed: The levels of the folders the server listed, for
+                :func:`~mail_archive.core.vault.find_vault_folder`; or None.
         """
         self._db = vault_db
         self._account = account
+        self._listed = listed
         self._folders: dict[tuple[str, str | None], int | None] = {}
         self._by_uid = {
             (folder_id, uidvalidity, uid): row_id
@@ -445,8 +465,21 @@ class _Archived:
         """
         key = (name, delimiter)
         if key not in self._folders:
-            self._folders[key] = find_vault_folder(self._db, self._account, name, delimiter)
+            self._folders[key] = find_vault_folder(
+                self._db, self._account, name, delimiter, listed=self._listed
+            )
         return self._folders[key]
+
+    def add(self, folder_id: int, uidvalidity: int, uid: int, row: int) -> None:
+        """Note a row recorded since this was read.
+
+        Args:
+            folder_id: Its folder's row.
+            uidvalidity: Its UIDVALIDITY.
+            uid: Its UID.
+            row: Its id.
+        """
+        self._by_uid[(folder_id, uidvalidity, uid)] = row
 
     def row(
         self,
@@ -484,16 +517,14 @@ class _Selection:
     Attributes:
         matched: How many messages it matched, in the vault or not.
         candidates: The ones not in the vault, to archive.
-        fill: Vault rows that lack what rebuild-index couldn't restore, each with the cached
-            message it is the copy of.
     """
 
     matched: int = 0
     candidates: list[_Candidate] = field(default_factory=list)
-    fill: list[tuple[int, _Candidate]] = field(default_factory=list)
 
 
 def start_archive(
+    vault: Vault,
     vault_db: sqlite3.Connection,
     cache: sqlite3.Connection,
     account: str,
@@ -511,12 +542,16 @@ def start_archive(
     only, once per X-GM-MSGID. If an active archive job of the account has the same selection,
     it is resumed, and messages that match since it began join it; otherwise a new job starts.
 
-    Before that, the account's active archive jobs are rolled forward, so a job whose messages
-    all reached the vault since, through other jobs, is done. And a vault row for a message
-    the selection matched is filled in from the cache where it lacks what rebuild-index
-    couldn't restore: X-GM-MSGID, RFC822.SIZE, INTERNALDATE, labels and so the identity.
+    Before that, the account's active archive jobs are rolled forward (:func:`_roll_forward`),
+    so that a job whose messages all reached the vault since, through other jobs, or left the
+    server, is done. And each of the account's vault rows that lacks what rebuild-index
+    couldn't restore is filled in from the header cache's row for its message, whether that is
+    still on the server or not: X-GM-MSGID, RFC822.SIZE, INTERNALDATE, labels and so the
+    identity. The caller holds :func:`~mail_archive.core.vault.vault_lock`.
 
     Args:
+        vault: The vault, where a file a crash left for a message that has left the server
+            since is looked for.
         vault_db: ``vault.db``.
         cache: The header cache.
         account: The account id.
@@ -532,6 +567,8 @@ def start_archive(
 
     Raises:
         ValueError: If ``after`` or ``before`` has no time zone.
+        VaultGone: If the vault's directory is gone.
+        OSError: If a file a crash left can't be read, as when the vault's disk fails.
     """
     if folder is not None and folder.upper() == "INBOX":
         folder = "INBOX"
@@ -543,21 +580,12 @@ def start_archive(
     if ids is not None:
         params["ids"] = sorted(set(ids))
     now = int(clock().timestamp())
+    listed = _listed_levels(cache, account)
     with transaction(vault_db):
-        archived = _Archived(vault_db, account)
-        _roll_forward(vault_db, account, archived, now)
-        selection = _select(vault_db, cache, account, params, archived)
-        filled = sum(
-            _fill_in(
-                vault_db,
-                row_id,
-                gm_msgid=candidate.gm_msgid,
-                rfc822_size=candidate.size,
-                internal_date=candidate.internal_date,
-                labels=candidate.labels,
-            )
-            for row_id, candidate in selection.fill
-        )
+        archived = _Archived(vault_db, account, listed)
+        _roll_forward(vault, vault_db, cache, account, archived, now)
+        filled = _fill_from_cache(vault_db, cache, account, archived)
+        selection = _select(cache, account, params, archived)
         row = vault_db.execute(
             "SELECT id FROM jobs WHERE kind = ? AND account = ? AND params = ? AND state = ? "
             "ORDER BY id DESC LIMIT 1",
@@ -566,7 +594,9 @@ def start_archive(
         resumed = row is not None
         if row is None:
             if not selection.candidates:
-                return ArchivePlan(job=None, matched=selection.matched, filled=filled)
+                return ArchivePlan(
+                    job=None, matched=selection.matched, filled=filled, listed=listed
+                )
             job_id = vault_db.execute(
                 "INSERT INTO jobs (kind, account, params, created_at, updated_at) "
                 "VALUES (?, ?, ?, ?, ?)",
@@ -610,7 +640,7 @@ def start_archive(
                 "UPDATE jobs SET state = ?, updated_at = ?, finished_at = ? WHERE id = ?",
                 (JobState.DONE, now, now, job_id),
             )
-            return ArchivePlan(job=None, matched=selection.matched, filled=filled)
+            return ArchivePlan(job=None, matched=selection.matched, filled=filled, listed=listed)
     return ArchivePlan(
         job=load_job(vault_db, job_id),
         resumed=resumed,
@@ -619,11 +649,89 @@ def start_archive(
         pending_bytes=pending_bytes,
         matched=selection.matched,
         filled=filled,
+        listed=listed,
     )
 
 
-def _select(
+def _listed_levels(cache: sqlite3.Connection, account: str) -> frozenset[tuple[str, ...]] | None:
+    """Read the levels of the folders the server listed at the account's last sync.
+
+    Args:
+        cache: The header cache.
+        account: The account id.
+
+    Returns:
+        Each listed folder's levels, and each level above one; None when the cache lists no
+        folder of the account, as before its first sync.
+    """
+    names = cache.execute(
+        "SELECT name, delimiter FROM folders WHERE account = ? AND listed = 1", (account,)
+    ).fetchall()
+    return folder_levels(names) if names else None
+
+
+def _fill_from_cache(
     vault_db: sqlite3.Connection,
+    cache: sqlite3.Connection,
+    account: str,
+    archived: _Archived,
+) -> int:
+    """Fill in the account's vault rows that lack what rebuild-index couldn't restore.
+
+    Each takes what its message's row in the header cache has, found by folder, UIDVALIDITY
+    and UID, whether the message is still on the server or has left it, or its folder was
+    renumbered since: the cache keeps such a row, marked so. A Gmail row whose labels aren't
+    known yet, as for a message whose headers sync couldn't read (#56), counts as lacking them.
+
+    Args:
+        vault_db: ``vault.db``, in a transaction.
+        cache: The header cache.
+        account: The account id.
+        archived: What the vault holds of the account, to map its folders.
+
+    Returns:
+        How many rows changed.
+    """
+    lacking = vault_db.execute(
+        "SELECT id, folder_id, uidvalidity, uid FROM messages "
+        "WHERE account = ? AND missing_since IS NULL AND uid IS NOT NULL "
+        "AND (rfc822_size IS NULL OR internal_date IS NULL OR identity IS NULL "
+        "OR (gm_msgid IS NOT NULL AND labels IS NULL))",
+        (account,),
+    ).fetchall()
+    if not lacking:
+        return 0
+    folders: dict[int, int] = {}  # vault.db's folder row -> the cache's
+    for cache_id, name, delimiter in cache.execute(
+        "SELECT id, name, delimiter FROM folders WHERE account = ? ORDER BY listed DESC, id",
+        (account,),
+    ):
+        folder_id = archived.folder(name, delimiter)
+        if folder_id is not None:
+            folders.setdefault(folder_id, cache_id)
+    filled = 0
+    for row_id, folder_id, uidvalidity, uid in lacking:
+        cache_folder = folders.get(folder_id)
+        if cache_folder is None:
+            continue
+        found = cache.execute(
+            "SELECT gm_msgid, size, internal_date, labels FROM server_messages "
+            "WHERE folder_id = ? AND uidvalidity = ? AND uid = ?",
+            (cache_folder, uidvalidity, uid),
+        ).fetchone()
+        if found is not None and _fill_in(
+            vault_db,
+            row_id,
+            gm_msgid=found[0],
+            rfc822_size=found[1],
+            internal_date=found[2],
+            labels=found[3],
+        ):
+            filled += 1
+    return filled
+
+
+def _select(
     cache: sqlite3.Connection,
     account: str,
     params: dict[str, object],
@@ -632,15 +740,13 @@ def _select(
     """Find the cached messages that match a selection, and which of them aren't in the vault.
 
     Args:
-        vault_db: ``vault.db``.
         cache: The header cache.
         account: The account id.
         params: The selection.
         archived: What the vault holds of the account.
 
     Returns:
-        What it matched: the messages to archive, by folder and UID, and the vault rows to
-        fill in.
+        What it matched: the messages to archive, by folder and UID.
     """
     ids = params.get("ids")
     rows = cache.execute(
@@ -666,14 +772,6 @@ def _select(
             "ids": None if ids is None else json.dumps(ids),
         },
     ).fetchall()
-    unfinished = {
-        row_id
-        for (row_id,) in vault_db.execute(
-            "SELECT id FROM messages WHERE account = ? AND missing_since IS NULL "
-            "AND (rfc822_size IS NULL OR internal_date IS NULL OR identity IS NULL)",
-            (account,),
-        )
-    }
     selection = _Selection(matched=len(rows))
     gmail_ids: set[int] = set()
     for values in rows:
@@ -686,8 +784,6 @@ def _select(
             candidate.gm_msgid,
         )
         if row is not None:
-            if row in unfinished:
-                selection.fill.append((row, candidate))
             continue
         if candidate.gm_msgid is not None:
             if candidate.gm_msgid in gmail_ids:
@@ -698,28 +794,50 @@ def _select(
 
 
 def _roll_forward(
-    vault_db: sqlite3.Connection, account: str, archived: _Archived, now: int
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    cache: sqlite3.Connection,
+    account: str,
+    archived: _Archived,
+    now: int,
 ) -> None:
-    """Carry an account's active archive jobs forward to where the vault is now.
+    """Carry an account's active archive jobs forward to where the vault and the server are now.
 
-    An item still pending whose message reached the vault since, through another job, is done,
-    and a job left with nothing pending is done. Nothing is fetched, and an item whose message
-    isn't in the vault stays pending, even if it left the server: its run may find a file that
-    a crash left, and record it.
+    Nothing is fetched. A pending item ends here when:
+
+    - its message reached the vault since, through another job: it is done;
+    - the header cache shows that its message has left the server, at a UIDVALIDITY change
+      included, and its folder's ``cur/`` holds the file an interrupted run wrote for it: it
+      is done, recorded from that file, as its run would;
+    - the same, with no such file: it is skipped, since no run could fetch it.
+
+    So a job ends whatever selection is asked for next, and no file a crash left waits for
+    the original one. An item whose message the cache shows on the server, or doesn't know,
+    stays pending for its run, as does one renumbered by a UIDVALIDITY change, whose old row
+    the cache drops once it has the new one; its run skips it (:meth:`_ArchiveRun._renumbered`).
+    A job left with nothing pending is done.
 
     Args:
+        vault: The vault.
         vault_db: ``vault.db``, in a transaction.
+        cache: The header cache.
         account: The account id.
-        archived: What the vault holds of the account.
+        archived: What the vault holds of the account; rows recorded here join it.
         now: The time, in Unix seconds.
+
+    Raises:
+        VaultGone: If the vault's directory is gone.
+        OSError: If the vault can't be read at all.
     """
     rows = vault_db.execute(
         "SELECT i.id, i.folder, i.delimiter, i.uidvalidity, i.uid, i.gm_msgid, i.size, "
         "i.internal_date, i.labels FROM job_items i JOIN jobs j ON j.id = i.job_id "
-        "WHERE j.kind = ? AND j.account = ? AND j.state = ? AND i.state = ?",
+        "WHERE j.kind = ? AND j.account = ? AND j.state = ? AND i.state = ? "
+        "ORDER BY i.folder, i.uid, i.id",
         (ARCHIVE, account, JobState.ACTIVE, ItemState.PENDING),
     ).fetchall()
-    ended = []
+    found = recorded = skipped = 0
+    writers: dict[int, FolderWriter | None] = {}
     for values in rows:
         item = Item(*values)
         row = archived.row(item.folder, item.delimiter, item.uidvalidity, item.uid, item.gm_msgid)
@@ -732,21 +850,200 @@ def _roll_forward(
                 internal_date=item.internal_date,
                 labels=item.labels,
             )
-            ended.append((ItemState.DONE, row, item.id))
-    vault_db.executemany("UPDATE job_items SET state = ?, message = ? WHERE id = ?", ended)
+            _end(vault_db, item, ItemState.DONE, message=row)
+            found += 1
+            continue
+        why = _left_server(cache, account, item)
+        if why is None:
+            continue  # On the server, as far as the cache knows: its run fetches it.
+        stored = None
+        folder_id = archived.folder(item.folder, item.delimiter)
+        if folder_id is not None:
+            if folder_id not in writers:
+                writers[folder_id] = _writer_for(vault, vault_db, account, folder_id)
+            writer = writers[folder_id]
+            if writer is not None:
+                stored = _record_left_file(vault, vault_db, account, writer, folder_id, item, now)
+            if stored is not None:
+                archived.add(folder_id, item.uidvalidity, item.uid, stored)
+        if stored is not None:
+            _end(vault_db, item, ItemState.DONE, message=stored)
+            recorded += 1
+        else:
+            _end(vault_db, item, ItemState.SKIPPED, reason=why)
+            logger.info(
+                "UID %d of %s, journaled in an archive job, skipped: %s",
+                item.uid,
+                safe_line(item.folder),
+                why,
+            )
+            skipped += 1
     finished = vault_db.execute(
         "UPDATE jobs SET state = ?, updated_at = ?, finished_at = ? "
         "WHERE kind = ? AND account = ? AND state = ? "
         "AND NOT EXISTS (SELECT 1 FROM job_items WHERE job_id = jobs.id AND state = ?)",
         (JobState.DONE, now, now, ARCHIVE, account, JobState.ACTIVE, ItemState.PENDING),
     ).rowcount
-    if ended or finished:
+    if found or recorded or skipped or finished:
         logger.info(
-            "rolled %s's archive jobs forward: %d messages found in the vault, %d jobs done",
+            "rolled %s's archive jobs forward: %d messages found in the vault, %d recorded "
+            "from files an interrupted run wrote, %d skipped as gone from the server, %d jobs "
+            "done",
             account,
-            len(ended),
+            found,
+            recorded,
+            skipped,
             finished,
         )
+
+
+def _end(
+    vault_db: sqlite3.Connection,
+    item: Item,
+    state: ItemState,
+    *,
+    message: int | None = None,
+    reason: str | None = None,
+) -> None:
+    """End one item.
+
+    Args:
+        vault_db: ``vault.db``, in a transaction.
+        item: The item.
+        state: DONE or SKIPPED.
+        message: Its vault row, if done.
+        reason: Why, if skipped.
+    """
+    vault_db.execute(
+        "UPDATE job_items SET state = ?, message = ?, error = ? WHERE id = ?",
+        (state, message, reason, item.id),
+    )
+
+
+def _left_server(cache: sqlite3.Connection, account: str, item: Item) -> str | None:
+    """Say whether the header cache shows that an item's message has left the server.
+
+    A sync marks a row no longer present once its message is expunged, or its folder is gone.
+    After a UIDVALIDITY change it drops the old rows of the messages it finds again under new
+    UIDs, so an old row that stays, marked superseded, is a message that left at the reset.
+
+    Args:
+        cache: The header cache.
+        account: The account id.
+        item: The item.
+
+    Returns:
+        Why, if its row is no longer present; None if it is, or the cache has no row for it.
+    """
+    row = cache.execute(
+        "SELECT m.present FROM server_messages m JOIN folders f ON f.id = m.folder_id "
+        "WHERE f.account = ? AND f.name = ? AND m.uidvalidity = ? AND m.uid = ?",
+        (account, item.folder, item.uidvalidity, item.uid),
+    ).fetchone()
+    return None if row is None or row[0] else _GONE
+
+
+def _writer_for(
+    vault: Vault, vault_db: sqlite3.Connection, account: str, folder_id: int
+) -> FolderWriter | None:
+    """Open the writer of a folder the vault has, to look for a file an interrupted run left.
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``.
+        account: The account id.
+        folder_id: The folder's row.
+
+    Returns:
+        The writer; or None if the folder's directory isn't there or isn't the vault's, as
+        when it is a symbolic link, so it holds no such file.
+
+    Raises:
+        VaultGone: If the vault's directory is gone.
+        OSError: If the vault can't be read at all.
+    """
+    path, segments = vault_db.execute(
+        "SELECT path, segments FROM folders WHERE id = ?", (folder_id,)
+    ).fetchone()
+    place = VaultFolder(folder_id, account, tuple(json.loads(segments)), path)
+    if not (vault.folder_directory(place) / "cur").is_dir():
+        return None
+    try:
+        writer = FolderWriter(vault, place)
+    except VaultGone:
+        raise
+    except VaultError:
+        return None
+    except OSError as error:
+        _stop_if_vault_wide(vault, error)
+        return None
+    if writer.removed:
+        logger.info("removed %d files an interrupted write left in %s", writer.removed, path)
+    return writer
+
+
+def _record_left_file(
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    account: str,
+    writer: FolderWriter,
+    folder_id: int,
+    item: Item,
+    now: int,
+) -> int | None:
+    """Record the file an interrupted run wrote for an item, if its folder holds one.
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``, in a transaction.
+        account: The account id.
+        writer: The folder's writer.
+        folder_id: The folder's row.
+        item: The item, whose message can no longer be fetched.
+        now: The time, in Unix seconds.
+
+    Returns:
+        The file's new vault row; or None if there's no such file, or it can't be recorded.
+
+    Raises:
+        VaultGone: If the vault's directory is gone.
+        OSError: If the vault can't be read at all.
+    """
+    name = writer.existing(f"{item.uidvalidity}-{item.uid}")
+    if name is None:
+        return None
+    try:
+        data = writer.read(name)
+    except OSError as error:
+        _stop_if_vault_wide(vault, error)
+        logger.warning("UID %d of %s: %s", item.uid, safe_line(item.folder), _why(error))
+        return None
+    written = writer.accept(name, data)
+    conflict = _conflict(vault_db, account, folder_id, item, written.sha256)
+    if conflict is not None:
+        logger.warning("UID %d of %s: %s", item.uid, safe_line(item.folder), conflict)
+        return None
+    writer.sync()
+    row, reason = _store(
+        vault_db,
+        account,
+        folder_id,
+        item,
+        written,
+        message_id=message_id_of(data),
+        rfc822_size=item.size,
+        now=now,
+    )
+    if row is None:
+        logger.warning("UID %d of %s: %s", item.uid, safe_line(item.folder), reason)
+        return None
+    logger.info(
+        "UID %d of %s: recorded %s, which an interrupted run had written, from the file",
+        item.uid,
+        safe_line(item.folder),
+        name,
+    )
+    return row
 
 
 def _fill_in(
@@ -854,6 +1151,7 @@ def run_archive(
     batch_size: int = BATCH_SIZE,
     batch_bytes: int = BATCH_BYTES,
     clock: Callable[[], datetime] = _now,
+    listed: Collection[tuple[str, ...]] | None = None,
 ) -> ArchiveResult:
     """Archive a job's pending messages, and record each in ``vault.db`` once verified.
 
@@ -863,7 +1161,8 @@ def run_archive(
     won't open, or a message it won't send, fails those items, and a lost connection stops the
     run, with the job left active, in :attr:`ArchiveResult.error`. Ctrl-C leaves it active too,
     and everything consistent: what was recorded stays, and a file written but not yet
-    recorded is found and recorded by the next run.
+    recorded is found and recorded by the next run, or by the next start of any archive of the
+    account once its message has left the server.
 
     Args:
         session: A logged-in, read-only session on the account's server.
@@ -877,6 +1176,10 @@ def run_archive(
         batch_size: The most messages one fetch asks for.
         batch_bytes: The most bytes one fetch asks for, by RFC822.SIZE.
         clock: Tells the time, for ``archived_at``.
+        listed: :attr:`ArchivePlan.listed`, so that a folder whose directory rebuild-index
+            recorded under another spelling keeps it, by the rule
+            :func:`~mail_archive.core.vault.vault_folder` gives; without it, such a folder gets
+            a directory of its own.
 
     Returns:
         What the run did.
@@ -896,7 +1199,7 @@ def run_archive(
         raise ValueError(f"job {job.id} isn't an active archive job")
     if batch_size < 1 or batch_bytes < 1:
         raise ValueError("a batch holds at least one message and one byte")
-    run = _ArchiveRun(session, vault, vault_db, current, progress, cancel, clock)
+    run = _ArchiveRun(session, vault, vault_db, current, progress, cancel, clock, listed)
     return run.go(batch_size, batch_bytes)
 
 
@@ -934,6 +1237,8 @@ class _Place:
         unrecorded: Those that ``vault.db`` doesn't record, by sha256, with the UIDVALIDITY
             in each one's name; worked out the first time it's needed.
         claimed: The files a message has taken, so that no other takes them too.
+        on_server: The folder's UIDs, from the run's one ``UID SEARCH`` of it, made the first
+            time a fetch leaves a message out.
     """
 
     folder: str
@@ -943,6 +1248,7 @@ class _Place:
     initial: dict[str, str]
     unrecorded: dict[str, list[tuple[Written, int | None]]] | None = None
     claimed: set[str] = field(default_factory=set)
+    on_server: frozenset[int] | None = None
 
 
 #: Why an item that left the server is skipped.
@@ -966,6 +1272,24 @@ _RENUMBERED = (
     "messages; sync, then archive again"
 )
 
+#: Why an item of a folder renumbered since it was journaled is skipped, once a sync has found
+#: the folder's messages under their new UIDs: an archive of them takes those.
+_SUPERSEDED = (
+    "the folder's UIDVALIDITY changed since it was journaled, and the last sync found the "
+    "folder's messages under their new UIDs, which an archive takes them under"
+)
+
+#: The skips that aren't problems: nothing is left undone that another archive won't do.
+_QUIET = frozenset({_GONE, _SUPERSEDED})
+
+#: Why a message whose file went missing, and whose bytes differ from the ones vault.db
+#: records for it, isn't archived.
+_CONFLICT = (
+    "its file is missing from the vault, and vault.db records other bytes for it than these, "
+    "so its record is kept as it is and nothing is written; restore its file from a backup to "
+    "put it right (mail-archive doctor lists it as missing)"
+)
+
 
 def _why(error: OSError) -> str:
     """Say what went wrong in a file operation, without the paths it names.
@@ -977,6 +1301,166 @@ def _why(error: OSError) -> str:
         Its description, such as ``File name too long``.
     """
     return error.strerror or str(error)
+
+
+def _stop_if_vault_wide(vault: Vault, error: OSError) -> None:
+    """Stop if a file error means the vault can't be written at all.
+
+    Call it in the handler of the error.
+
+    Args:
+        vault: The vault.
+        error: The error.
+
+    Raises:
+        VaultGone: If the vault's directory is gone.
+        OSError: ``error`` again, if it is a full, read-only or failing disk.
+    """
+    _check_vault(vault, error)
+    if error.errno in _VAULT_WIDE:
+        raise error
+
+
+def _check_vault(vault: Vault, cause: BaseException | None = None) -> None:
+    """Make sure the vault's directory is still there, as its drive may have been pulled.
+
+    Args:
+        vault: The vault.
+        cause: The error that made it worth asking, if any.
+
+    Raises:
+        VaultGone: If it is gone.
+    """
+    if not vault.root.is_dir():
+        raise VaultGone(
+            f"the vault's directory, {vault.root}, is gone; is its drive connected?"
+        ) from cause
+
+
+def _conflict(
+    vault_db: sqlite3.Connection, account: str, folder_id: int, item: Item, digest: str
+) -> str | None:
+    """Say why a message's bytes can't take back the row whose file went missing, if so.
+
+    A row rebuild-index found missing records what the server sent when the message was
+    archived. Bytes that differ from those never replace that record.
+
+    Args:
+        vault_db: ``vault.db``.
+        account: The account id.
+        folder_id: The folder's row in ``vault.db``.
+        item: The item.
+        digest: The sha256 of the bytes in hand.
+
+    Returns:
+        The reason, or None if no such row records other bytes for the message.
+    """
+    row = vault_db.execute(
+        "SELECT 1 FROM messages WHERE missing_since IS NOT NULL AND sha256 IS NOT ? AND ("
+        "(folder_id = ? AND uidvalidity = ? AND uid = ?) OR (account = ? AND gm_msgid = ?)) "
+        "LIMIT 1",
+        (digest, folder_id, item.uidvalidity, item.uid, account, item.gm_msgid),
+    ).fetchone()
+    return None if row is None else _CONFLICT
+
+
+def _store(
+    vault_db: sqlite3.Connection,
+    account: str,
+    folder_id: int,
+    item: Item,
+    written: Written,
+    *,
+    message_id: str | None,
+    rfc822_size: int | None,
+    now: int,
+) -> tuple[int | None, str | None]:
+    """Add a verified file's row to ``vault.db``, or give it the row whose file went missing.
+
+    The row's UIDVALIDITY and UID are the file's, from its name: a file an interrupted run
+    wrote before a UIDVALIDITY change keeps the numbers it was fetched under. A row that
+    rebuild-index found missing, with the same bytes, takes the file back, keeping all it
+    records, when it is the same message's: in this folder, under the same UIDVALIDITY and
+    UID, or under another UIDVALIDITY, as after a reset (the rule that finds a copy by its
+    bytes); or on Gmail, with the same X-GM-MSGID. Another message with the same bytes, in
+    the same folder under the same UIDVALIDITY, gets a row of its own.
+
+    Args:
+        vault_db: ``vault.db``, in a transaction.
+        account: The account id.
+        folder_id: The folder's row.
+        item: Its item.
+        written: Its file.
+        message_id: The file's Message-ID, normalized.
+        rfc822_size: The RFC822.SIZE the server reports for it.
+        now: The time, in Unix seconds.
+
+    Returns:
+        The row's id, and None; or None and why ``vault.db`` refused the row.
+    """
+    parsed = parse_file_name(written.name)
+    uidvalidity, uid = (
+        (item.uidvalidity, item.uid)
+        if parsed is None or parsed.uid is None
+        else (parsed.uidvalidity, parsed.uid)
+    )
+    missing = vault_db.execute(
+        "SELECT id FROM messages WHERE missing_since IS NOT NULL AND sha256 = ? AND ("
+        "(folder_id = ? AND (uidvalidity IS NOT ? OR uid = ?)) OR (account = ? AND gm_msgid = ?)) "
+        "ORDER BY (folder_id = ? AND uidvalidity IS ? AND uid IS ?) DESC, id LIMIT 1",
+        (
+            written.sha256,
+            folder_id,
+            uidvalidity,
+            uid,
+            account,
+            item.gm_msgid,
+            folder_id,
+            uidvalidity,
+            uid,
+        ),
+    ).fetchone()
+    try:
+        if missing is not None:
+            message = missing[0]
+            vault_db.execute(
+                "UPDATE messages SET folder_id = ?, uidvalidity = ?, uid = ?, file_name = ?, "
+                "missing_since = NULL WHERE id = ?",
+                (folder_id, uidvalidity, uid, written.name, message),
+            )
+            _fill_in(
+                vault_db,
+                message,
+                gm_msgid=item.gm_msgid,
+                rfc822_size=rfc822_size,
+                internal_date=item.internal_date,
+                labels=item.labels,
+            )
+            return message, None
+        cursor = vault_db.execute(
+            "INSERT INTO messages (account, folder_id, uidvalidity, uid, gm_msgid, message_id, "
+            "identity, rfc822_size, size, sha256, file_name, internal_date, labels, archived_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                account,
+                folder_id,
+                uidvalidity,
+                uid,
+                item.gm_msgid,
+                message_id,
+                vault_identity(item.gm_msgid, message_id, rfc822_size),
+                rfc822_size,
+                written.size,
+                written.sha256,
+                written.name,
+                item.internal_date,
+                item.labels,
+                now,
+            ),
+        )
+    except sqlite3.IntegrityError as error:
+        return None, f"vault.db already records another file for it ({error})"
+    return cursor.lastrowid, None
 
 
 class _ArchiveRun:
@@ -991,6 +1475,7 @@ class _ArchiveRun:
         progress: Callable[[ArchiveProgress], object] | None,
         cancel: threading.Event | None,
         clock: Callable[[], datetime],
+        listed: Collection[tuple[str, ...]] | None,
     ) -> None:
         """Set up the run.
 
@@ -1002,6 +1487,8 @@ class _ArchiveRun:
             progress: The progress callback, if any.
             cancel: The cancel event, if any.
             clock: The clock.
+            listed: The levels of the folders the server listed, for
+                :func:`~mail_archive.core.vault.vault_folder`; or None.
         """
         self.session = session
         self.vault = vault
@@ -1010,10 +1497,12 @@ class _ArchiveRun:
         self.progress = progress
         self.cancel = cancel
         self.clock = clock
+        self.listed = listed
         self.result = ArchiveResult(job.id, job.account)
         self.done = 0
-        # Whether a refused fetch is split in halves, to find the messages refused. It stops for
-        # the rest of a folder once every message of a batch was refused, one by one.
+        # Whether a refused fetch is split in halves, to find the messages refused. It stops
+        # once every message of a batch was refused, one by one, and starts again once the
+        # server sends anything, so that one bad spell doesn't cost the rest of a folder.
         self._splitting = True
         self._sent_any = False
 
@@ -1092,12 +1581,7 @@ class _ArchiveRun:
             VaultGone: If the vault's directory is gone.
             OSError: ``error`` again, if it is a full, read-only or failing disk.
         """
-        if not self.vault.root.is_dir():
-            raise VaultGone(
-                f"the vault's directory, {self.vault.root}, is gone; is its drive connected?"
-            ) from error
-        if error.errno in _VAULT_WIDE:
-            raise error
+        _stop_if_vault_wide(self.vault, error)
 
     def _folder(
         self,
@@ -1122,8 +1606,11 @@ class _ArchiveRun:
             OSError: If the vault can't be written at all.
         """
         counts = self.result.folders.setdefault(folder, FolderCounts())
+        _check_vault(self.vault)
         try:
-            place = vault_folder(self.db, self.vault, self.job.account, folder, delimiter)
+            place = vault_folder(
+                self.db, self.vault, self.job.account, folder, delimiter, listed=self.listed
+            )
             writer = FolderWriter(self.vault, place)
         except VaultGone:
             raise
@@ -1149,12 +1636,13 @@ class _ArchiveRun:
             return
         renumbered = [item for item in items if item.uidvalidity != select.uidvalidity]
         if renumbered:
-            self._renumbered(here, renumbered)
+            self._renumbered(here, renumbered, select.uidvalidity)
         live = [item for item in items if item.uidvalidity == select.uidvalidity]
         self._splitting = True
         for batch in _batches(live, batch_size, batch_bytes):
             if self._cancelled():
                 return
+            _check_vault(self.vault)  # A drive pulled since the last batch stops the run here.
             outcomes = self._batch(here, batch)
             self._record(here, batch, outcomes)
             self._report(folder)
@@ -1168,17 +1656,26 @@ class _ArchiveRun:
             counts.failed,
         )
 
-    def _renumbered(self, here: _Place, items: list[Item]) -> None:
-        """End the items of a folder renumbered since the sync, recording any a crash wrote.
+    def _renumbered(self, here: _Place, items: list[Item], uidvalidity: int) -> None:
+        """End the items of a folder renumbered since they were journaled, recording any a
+        crash wrote.
 
         Their UIDs may now name other messages, so nothing is fetched under them. A message
         already in the vault is done; one whose file an interrupted run left in ``cur/`` is
-        recorded from that file; the rest are skipped.
+        recorded from that file; the rest are skipped. Once the job holds items under the
+        folder's new UIDVALIDITY, a sync has found its messages under their new UIDs, so that
+        skip isn't a problem: the job archives them under those.
 
         Args:
             here: The folder.
-            items: Its items under the old UIDVALIDITY.
+            items: Its items under an old UIDVALIDITY.
+            uidvalidity: The folder's UIDVALIDITY now.
         """
+        renumbered = self.db.execute(
+            "SELECT 1 FROM job_items WHERE job_id = ? AND folder = ? AND uidvalidity = ? LIMIT 1",
+            (self.job.id, here.folder, uidvalidity),
+        ).fetchone()
+        why = _RENUMBERED if renumbered is None else _SUPERSEDED
         outcomes = {
             item.id: _Outcome(ItemState.DONE, message=row)
             for item, row in self._known(here.vault_folder, items)
@@ -1186,11 +1683,8 @@ class _ArchiveRun:
         for item in items:
             if item.id not in outcomes:
                 found = self._from_file(here, item)
-                outcomes[item.id] = found or _Outcome(ItemState.SKIPPED, _RENUMBERED)
+                outcomes[item.id] = found or _Outcome(ItemState.SKIPPED, why)
         here.writer.sync()
-        skipped = sum(outcome.state is ItemState.SKIPPED for outcome in outcomes.values())
-        if skipped:
-            logger.warning("%d messages of %s: %s", skipped, safe_line(here.folder), _RENUMBERED)
         self._record(here, items, outcomes)
         self._report(here.folder)
 
@@ -1218,7 +1712,7 @@ class _ArchiveRun:
             return outcomes
         fetched = self._fetch(here.folder, [item.uid for item in wanted])
         absent = [item.uid for item in wanted if item.uid not in fetched]
-        still_there = self._still_there(here.folder, absent) if absent else {}
+        still_there = self._still_there(here, absent) if absent else {}
         for item in wanted:
             raw = fetched.get(item.uid)
             if raw is None and item.uid in still_there:
@@ -1230,25 +1724,16 @@ class _ArchiveRun:
                 outcomes[item.id] = _Outcome(ItemState.FAILED, raw)
             else:
                 outcomes[item.id] = self._write(here, item, raw)
-        here.writer.sync()
-        for item in wanted:
-            file = outcomes[item.id].written
-            if file is None:
-                continue
-            try:
-                here.writer.verify(file)
-            except VerificationError as error:
-                logger.error("UID %d of %s: %s", item.uid, safe_line(here.folder), error)
-                outcomes[item.id] = _Outcome(ItemState.FAILED, str(error))
-            except OSError as error:
-                self._stop_if_vault_wide(error)
-                outcomes[item.id] = _Outcome(
-                    ItemState.FAILED, f"its file can't be read back: {_why(error)}"
-                )
+        here.writer.sync()  # Before any row relies on a name in cur/.
         return outcomes
 
     def _write(self, here: _Place, item: Item, raw: RawMessage) -> _Outcome:
         """Put a fetched message in the vault, unless a file there holds it already.
+
+        A file written now is read back from the disk and checked at once, before the next
+        is written, so the check reads what reached the disk rather than what another reader
+        of the file may have brought back into the cache since. A file found there already
+        was hashed as it was read, which is its check.
 
         Args:
             here: The folder.
@@ -1266,9 +1751,8 @@ class _ArchiveRun:
         copy = self._same_bytes(here.vault_folder, digest, item.uidvalidity)
         if copy is not None:
             return _Outcome(ItemState.DONE, message=copy)
-        conflict = self._conflict(here.vault_folder, item, digest)
+        conflict = _conflict(self.db, self.job.account, here.vault_folder.id, item, digest)
         if conflict is not None:
-            logger.warning("UID %d of %s: %s", item.uid, safe_line(here.folder), conflict)
             return _Outcome(ItemState.FAILED, conflict)
         message_id = message_id_of(raw.data)
         found = self._unrecorded_copy(here, digest, item.uidvalidity)
@@ -1286,18 +1770,20 @@ class _ArchiveRun:
         try:
             file = here.writer.write(name, raw.data, digest)
         except WriteConflict as error:
-            logger.warning(
-                "couldn't archive UID %d of %s: %s", item.uid, safe_line(here.folder), error
-            )
             return _Outcome(ItemState.FAILED, str(error))
         except OSError as error:
             self._stop_if_vault_wide(error)
-            reason = f"its file can't be written: {_why(error)}"
-            logger.warning(
-                "couldn't archive UID %d of %s: %s", item.uid, safe_line(here.folder), reason
-            )
-            return _Outcome(ItemState.FAILED, reason)
+            return _Outcome(ItemState.FAILED, f"its file can't be written: {_why(error)}")
         here.claimed.add(file.name)
+        if file.new:
+            try:
+                here.writer.verify(file)
+            except VerificationError as error:
+                logger.error("UID %d of %s: %s", item.uid, safe_line(here.folder), error)
+                return _Outcome(ItemState.FAILED, str(error))
+            except OSError as error:
+                self._stop_if_vault_wide(error)
+                return _Outcome(ItemState.FAILED, f"its file can't be read back: {_why(error)}")
         return _Outcome(ItemState.DONE, written=file, message_id=message_id, rfc822_size=raw.size)
 
     def _from_file(self, here: _Place, item: Item) -> _Outcome | None:
@@ -1328,7 +1814,7 @@ class _ArchiveRun:
             logger.warning("UID %d of %s: %s", item.uid, safe_line(here.folder), _why(error))
             return None
         written = here.writer.accept(name, data)
-        conflict = self._conflict(here.vault_folder, item, written.sha256)
+        conflict = _conflict(self.db, self.job.account, here.vault_folder.id, item, written.sha256)
         if conflict is not None:
             logger.warning("UID %d of %s: %s", item.uid, safe_line(here.folder), conflict)
             return None
@@ -1456,33 +1942,6 @@ class _ArchiveRun:
         ).fetchone()
         return None if row is None else row[0]
 
-    def _conflict(self, place: VaultFolder, item: Item, digest: str) -> str | None:
-        """Say why a message's bytes can't take back the row whose file went missing, if so.
-
-        A row rebuild-index found missing records what the server sent when the message was
-        archived. Bytes that differ from those never replace that record.
-
-        Args:
-            place: The folder's place in the vault.
-            item: The item.
-            digest: The sha256 of the bytes in hand.
-
-        Returns:
-            The reason, or None if no such row records other bytes for the message.
-        """
-        row = self.db.execute(
-            "SELECT 1 FROM messages WHERE missing_since IS NOT NULL AND sha256 IS NOT ? AND ("
-            "(folder_id = ? AND uidvalidity = ? AND uid = ?) OR (account = ? AND gm_msgid = ?)) "
-            "LIMIT 1",
-            (digest, place.id, item.uidvalidity, item.uid, self.job.account, item.gm_msgid),
-        ).fetchone()
-        if row is None:
-            return None
-        return (
-            "its file is missing from the vault, and the server now sends other bytes than "
-            "vault.db records for it, so its record is kept as it is and nothing is written"
-        )
-
     def _fetch(self, folder: str, uids: list[int]) -> dict[int, RawMessage | str]:
         """Fetch messages, and fetch again any whose RFC822.SIZE disagrees with its bytes.
 
@@ -1601,14 +2060,19 @@ class _ArchiveRun:
             middle = len(uids) // 2
             return self._fetch_split(uids[:middle]) | self._fetch_split(uids[middle:])
         self._sent_any = True
+        self._splitting = True  # The server sends again, so a refusal is split again.
         wanted = set(uids)
         return {raw.uid: raw for raw in replies if raw.uid in wanted}
 
-    def _still_there(self, folder: str, uids: list[int]) -> dict[int, str]:
+    def _still_there(self, here: _Place, uids: list[int]) -> dict[int, str]:
         """Find out which of the messages a fetch left out the folder still holds.
 
+        The folder's UIDs are searched for once a run: a message that leaves the server after
+        the search only fails, to be tried again, and a UID the search didn't find can't come
+        back, since the server never gives a new message a UID it has used.
+
         Args:
-            folder: The folder's name, for the log.
+            here: The folder.
             uids: The UIDs left out.
 
         Returns:
@@ -1618,17 +2082,18 @@ class _ArchiveRun:
         Raises:
             ImapConnectionError: If the connection is lost.
         """
-        try:
-            on_server = set(self.session.search_all_uids())
-        except ImapCommandError as error:
-            logger.warning(
-                "couldn't tell whether %d messages of %s are still there: %s",
-                len(uids),
-                safe_line(folder),
-                safe_line(str(error)),
-            )
-            return dict.fromkeys(uids, _UNKNOWN)
-        return {uid: _LEFT_OUT for uid in uids if uid in on_server}
+        if here.on_server is None:
+            try:
+                here.on_server = frozenset(self.session.search_all_uids())
+            except ImapCommandError as error:
+                logger.warning(
+                    "couldn't tell whether %d messages of %s are still there: %s",
+                    len(uids),
+                    safe_line(here.folder),
+                    safe_line(str(error)),
+                )
+                return dict.fromkeys(uids, _UNKNOWN)
+        return {uid: _LEFT_OUT for uid in uids if uid in here.on_server}
 
     def _record(
         self,
@@ -1638,33 +2103,43 @@ class _ArchiveRun:
     ) -> None:
         """Record a batch in one transaction: the new vault rows, and every item's end.
 
+        Each item that failed or was skipped is logged with its UID and why, once recorded.
+
         Args:
             here: The folder.
             batch: The items.
             outcomes: How each ended.
+
+        Raises:
+            VaultGone: If ``vault.db`` can't be written because the vault's directory is gone.
+            sqlite3.Error: If ``vault.db`` can't be written otherwise.
         """
         now = int(self.clock().timestamp())
         tally: list[tuple[Item, _Outcome]] = []
-        with transaction(self.db):
-            for item in batch:
-                outcome = outcomes[item.id]
-                if outcome.state is ItemState.DONE and outcome.written is not None:
-                    outcome = self._store(here.vault_folder, item, outcome, now)
-                elif outcome.message is not None:
-                    _fill_in(
-                        self.db,
-                        outcome.message,
-                        gm_msgid=item.gm_msgid,
-                        rfc822_size=item.size,
-                        internal_date=item.internal_date,
-                        labels=item.labels,
+        try:
+            with transaction(self.db):
+                for item in batch:
+                    outcome = outcomes[item.id]
+                    if outcome.state is ItemState.DONE and outcome.written is not None:
+                        outcome = self._store(here.vault_folder, item, outcome, now)
+                    elif outcome.message is not None:
+                        _fill_in(
+                            self.db,
+                            outcome.message,
+                            gm_msgid=item.gm_msgid,
+                            rfc822_size=item.size,
+                            internal_date=item.internal_date,
+                            labels=item.labels,
+                        )
+                    self.db.execute(
+                        "UPDATE job_items SET state = ?, message = ?, error = ? WHERE id = ?",
+                        (outcome.state, outcome.message, outcome.reason, item.id),
                     )
-                self.db.execute(
-                    "UPDATE job_items SET state = ?, message = ?, error = ? WHERE id = ?",
-                    (outcome.state, outcome.message, outcome.reason, item.id),
-                )
-                tally.append((item, outcome))
-            self.db.execute("UPDATE jobs SET updated_at = ? WHERE id = ?", (now, self.job.id))
+                    tally.append((item, outcome))
+                self.db.execute("UPDATE jobs SET updated_at = ? WHERE id = ?", (now, self.job.id))
+        except sqlite3.Error as error:
+            _check_vault(self.vault, error)  # A pulled drive, rather than a broken vault.db.
+            raise
         counts = here.counts
         for item, outcome in tally:  # Counted only once committed.
             if outcome.state is ItemState.FAILED:
@@ -1676,17 +2151,14 @@ class _ArchiveRun:
                 counts.bytes += outcome.written.size
             else:
                 counts.already += 1
-            if outcome.reason is not None and outcome.reason != _GONE:
-                self.result.problems.append((here.folder, item.uid, outcome.reason))
+            if outcome.reason is not None:
+                _log_end(here.folder, item.uid, outcome.state, outcome.reason)
+                if outcome.reason not in _QUIET:
+                    self.result.problems.append((here.folder, item.uid, outcome.reason))
         self.done += len(batch)
 
     def _store(self, place: VaultFolder, item: Item, outcome: _Outcome, now: int) -> _Outcome:
-        """Add a verified file's row to ``vault.db``, or give it the row whose file went missing.
-
-        The row's UIDVALIDITY and UID are the file's, from its name: a file an interrupted run
-        wrote before a UIDVALIDITY change keeps the numbers it was fetched under. A row that
-        rebuild-index found missing, with the same bytes, in this folder or on Gmail with the
-        same X-GM-MSGID, takes the file back, keeping all it records.
+        """Record a verified file, as :func:`_store` does.
 
         Args:
             place: The folder's place in the vault.
@@ -1700,59 +2172,17 @@ class _ArchiveRun:
         written = outcome.written
         if written is None:
             return outcome
-        parsed = parse_file_name(written.name)
-        uidvalidity, uid = (
-            (item.uidvalidity, item.uid)
-            if parsed is None or parsed.uid is None
-            else (parsed.uidvalidity, parsed.uid)
+        message, reason = _store(
+            self.db,
+            self.job.account,
+            place.id,
+            item,
+            written,
+            message_id=outcome.message_id,
+            rfc822_size=outcome.rfc822_size,
+            now=now,
         )
-        missing = self.db.execute(
-            "SELECT id FROM messages WHERE missing_since IS NOT NULL AND sha256 = ? "
-            "AND (folder_id = ? OR (account = ? AND gm_msgid = ?)) "
-            "ORDER BY (folder_id = ? AND uidvalidity IS ? AND uid IS ?) DESC, id LIMIT 1",
-            (written.sha256, place.id, self.job.account, item.gm_msgid, place.id, uidvalidity, uid),
-        ).fetchone()
-        try:
-            if missing is not None:
-                message = missing[0]
-                self.db.execute(
-                    "UPDATE messages SET folder_id = ?, uidvalidity = ?, uid = ?, file_name = ?, "
-                    "missing_since = NULL WHERE id = ?",
-                    (place.id, uidvalidity, uid, written.name, message),
-                )
-                _fill_in(
-                    self.db,
-                    message,
-                    gm_msgid=item.gm_msgid,
-                    rfc822_size=outcome.rfc822_size,
-                    internal_date=item.internal_date,
-                    labels=item.labels,
-                )
-            else:
-                message = self.db.execute(
-                    "INSERT INTO messages (account, folder_id, uidvalidity, uid, gm_msgid, "
-                    "message_id, identity, rfc822_size, size, sha256, file_name, internal_date, "
-                    "labels, archived_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        self.job.account,
-                        place.id,
-                        uidvalidity,
-                        uid,
-                        item.gm_msgid,
-                        outcome.message_id,
-                        vault_identity(item.gm_msgid, outcome.message_id, outcome.rfc822_size),
-                        outcome.rfc822_size,
-                        written.size,
-                        written.sha256,
-                        written.name,
-                        item.internal_date,
-                        item.labels,
-                        now,
-                    ),
-                ).lastrowid
-        except sqlite3.IntegrityError as error:
-            reason = f"vault.db already records another file for it ({error})"
-            logger.error("UID %d: %s", item.uid, reason)
+        if message is None:
             return _Outcome(ItemState.FAILED, reason)
         return _Outcome(ItemState.DONE, message=message, written=written)
 
@@ -1779,7 +2209,14 @@ class _ArchiveRun:
         else:
             counts.skipped += len(items)
         self.result.problems.extend((folder, item.uid, reason) for item in items)
-        logger.warning("%d messages of %s: %s", len(items), safe_line(folder), safe_line(reason))
+        logger.warning(
+            "%d messages of %s, UIDs %s, %s: %s",
+            len(items),
+            safe_line(folder),
+            _uid_set(item.uid for item in items),
+            state,
+            safe_line(reason),
+        )
         self.done += len(items)
         self._report(folder)
 
@@ -1790,12 +2227,20 @@ class _ArchiveRun:
             items: The items.
             state: Their state.
             reason: Why.
+
+        Raises:
+            VaultGone: If ``vault.db`` can't be written because the vault's directory is gone.
+            sqlite3.Error: If ``vault.db`` can't be written otherwise.
         """
-        with transaction(self.db):
-            self.db.executemany(
-                "UPDATE job_items SET state = ?, error = ? WHERE id = ?",
-                [(state, reason, item.id) for item in items],
-            )
+        try:
+            with transaction(self.db):
+                self.db.executemany(
+                    "UPDATE job_items SET state = ?, error = ? WHERE id = ?",
+                    [(state, reason, item.id) for item in items],
+                )
+        except sqlite3.Error as error:
+            _check_vault(self.vault, error)
+            raise
 
     def _report(self, folder: str) -> None:
         """Report progress, if anyone is listening.
@@ -1807,6 +2252,37 @@ class _ArchiveRun:
             self.progress(
                 ArchiveProgress(self.job.id, self.job.account, folder, self.done, self.result.total)
             )
+
+
+def _log_end(folder: str, uid: int, state: ItemState, reason: str) -> None:
+    """Log how an item ended that wasn't archived: failed, or skipped.
+
+    Args:
+        folder: Its folder. Untrusted text (D20).
+        uid: Its UID.
+        state: How it ended.
+        reason: Why. Untrusted text, as it can quote the server.
+    """
+    level = logging.INFO if reason in _QUIET else logging.WARNING
+    logger.log(level, "UID %d of %s %s: %s", uid, safe_line(folder), state, safe_line(reason))
+
+
+def _uid_set(uids: Iterable[int]) -> str:
+    """Write UIDs as an IMAP sequence set, such as ``1:3,7``, so a long run takes little room.
+
+    Args:
+        uids: The UIDs.
+
+    Returns:
+        The set, in order.
+    """
+    runs: list[list[int]] = []
+    for uid in sorted(set(uids)):
+        if runs and uid == runs[-1][1] + 1:
+            runs[-1][1] = uid
+        else:
+            runs.append([uid, uid])
+    return ",".join(str(low) if low == high else f"{low}:{high}" for low, high in runs)
 
 
 def _batches(items: Sequence[Item], size: int, limit: int) -> Iterator[list[Item]]:
