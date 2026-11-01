@@ -35,7 +35,7 @@ from mail_archive.core.sync import LOCK_DIR
 from mail_archive.core.vault import DB_FILE, MAILDIR, MARKER, open_vault, retired_accounts
 from mail_archive.credentials import store_password
 from mail_archive.demo.fake_server import FakeImapServer
-from tests.conftest import MemoryKeyring, write_fstab
+from tests.conftest import MemoryKeyring, escaped, write_fstab, write_mountinfo
 from tests.messages import INVOICE, PLAIN, note
 from tests.test_cli import answer_prompts
 from tests.test_config import write_config
@@ -1561,5 +1561,35 @@ def test_an_automount_point_whose_drive_wont_mount_stops_remove_and_archive(
     drive.rename(mount_point)  # Plugged in again: going in mounts it.
     assert vault_contents() == before
     assert main(["account", "remove", "work"]) == 0
+    assert retired_rows() == [ORIGINAL]
+    assert memory_keyring.passwords == {}
+
+
+def test_remove_retires_the_id_of_a_vault_on_a_bind_mount_from_the_same_disk(
+    servers: dict[str, FakeImapServer],
+    tmp_path: Path,
+    fstab: Path,
+    mountinfo: Path,
+    mounted: set[Path],
+    memory_keyring: MemoryKeyring,
+) -> None:
+    """Such a bind mount has its parent's device, so ismount() takes ~/MailArchive for a plain
+    directory: archive kept using the vault there, but remove refused for good, saying to mount
+    the drive (the review of #75). Linux's mount table lists it, so remove reads the vault, and
+    retires the id (D7)."""
+    write_config(WORK)
+    root = vault_root()
+    _synced(servers)
+    assert main(["archive", "--account", "work"]) == 0  # Before fstab listed the bind mount.
+    source = tmp_path / "srv" / "mail"
+    source.mkdir(parents=True)
+    fstab.parent.mkdir()
+    fstab.write_text(f"{escaped(source)} {escaped(root)} none bind 0 0\n")
+    write_mountinfo(mountinfo, root)
+    assert main(["archive", "--account", "work"]) == 0
+    store_password("work", "secret")
+
+    assert main(["account", "remove", "work"]) == 0
+
     assert retired_rows() == [ORIGINAL]
     assert memory_keyring.passwords == {}

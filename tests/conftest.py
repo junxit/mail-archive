@@ -1,7 +1,7 @@
 """Isolation for every test: an in-memory keychain, and a throwaway home, config and data dir.
 
 Nothing in the suite may touch the real keychain, ``~/.config``, the app data dir or the vault,
-or depend on the machine's own ``/etc/fstab``.
+or depend on the machine's own ``/etc/fstab`` or mount table.
 """
 
 import logging
@@ -91,6 +91,20 @@ def fstab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return path
 
 
+@pytest.fixture(autouse=True)
+def mountinfo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Have the vault read Linux's mount table from tmp_path, where there's none until a test
+    writes it, as on macOS.
+
+    Returns:
+        The file the vault reads in place of ``/proc/self/mountinfo``. Its directory doesn't
+        exist yet.
+    """
+    path = tmp_path / "proc" / "self" / "mountinfo"
+    monkeypatch.setattr(vault, "_MOUNTINFO", path)
+    return path
+
+
 @pytest.fixture
 def mounted(monkeypatch: pytest.MonkeyPatch) -> set[Path]:
     """Fake which directories have a drive mounted on them, as ``os.path.ismount()`` sees it.
@@ -117,10 +131,39 @@ def write_fstab(path: Path, *mount_points: Path, options: str = "defaults,nofail
     """
     lines = ["# <file system> <mount point> <type> <options> <dump> <pass>"]
     for number, mount_point in enumerate(mount_points, 1):
-        written = "".join(
-            f"\\{ord(character):03o}" if character in " \t\n\\" else character
-            for character in str(mount_point)
-        )
-        lines.append(f"LABEL=drive{number}\t{written}\text4\t{options}\t0\t2")
+        lines.append(f"LABEL=drive{number}\t{escaped(mount_point)}\text4\t{options}\t0\t2")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n")
+
+
+def write_mountinfo(path: Path, *mount_points: Path) -> None:
+    """Write a mount table as Linux's ``/proc/self/mountinfo`` gives it, with ``/`` mounted, and
+    a directory of the same file system bind-mounted at each of some others.
+
+    Args:
+        path: The file, such as the ``mountinfo`` fixture's.
+        *mount_points: Where each is mounted. A space, tab, newline or backslash in one is
+            written as an octal escape, as the kernel writes it.
+    """
+    options = "rw,relatime shared:1 - ext4 /dev/sda1 rw,errors=remount-ro"
+    lines = [f"22 1 8:1 / / {options}"]
+    for number, mount_point in enumerate(mount_points, 40):
+        lines.append(f"{number} 22 8:1 /srv/mail{number} {escaped(mount_point)} {options}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n")
+
+
+def escaped(path: Path) -> str:
+    """Write a path as fstab and Linux's mount table do.
+
+    Args:
+        path: The path.
+
+    Returns:
+        It, with each space, tab, newline or backslash as an octal escape, such as ``\\040``
+        for a space.
+    """
+    return "".join(
+        f"\\{ord(character):03o}" if character in " \t\n\\" else character
+        for character in str(path)
+    )

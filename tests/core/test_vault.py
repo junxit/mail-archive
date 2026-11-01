@@ -61,7 +61,7 @@ from mail_archive.core.vault import (
 )
 from mail_archive.demo.fake_server import FakeImapServer
 from tests.archiving import ACCOUNT, archive, bases, sync, vault_files
-from tests.conftest import write_fstab
+from tests.conftest import escaped, write_fstab, write_mountinfo
 from tests.messages import INVOICE, NEWSLETTER, PLAIN, note
 
 SHA = "0123456789abcdef" * 4
@@ -1276,6 +1276,52 @@ def test_going_into_a_mount_point_looks_it_up_with_a_trailing_slash(tmp_path: Pa
         vault_module._enter(file)
     with pytest.raises(FileNotFoundError):
         vault_module._enter(tmp_path / "missing")
+
+
+def test_linuxs_mount_table_is_read_as_the_kernel_writes_it(mountinfo: Path) -> None:
+    """Each line's fifth field is a mount point, its octal escapes decoded as fstab's are; a
+    table that isn't there, as on macOS, or can't be read, lists nothing."""
+    mountinfo.parent.mkdir(parents=True)
+    mountinfo.write_bytes(
+        b"22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw,errors=remount-ro\n"
+        b"23 22 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw\n"
+        b"41 22 8:1 /srv/mail /home/jade/My\\040Mail rw,relatime shared:1 - ext4 /dev/sda1 rw\n"
+        b"42 22 0:52 / /mnt/back\\134slash\\011tab rw,relatime shared:30 - autofs systemd-1 rw\n"
+    )
+    assert vault_module._mount_table(mountinfo) == {
+        "/",
+        "/proc",
+        "/home/jade/My Mail",
+        "/mnt/back\\slash\ttab",
+    }
+    assert vault_module._mount_table(mountinfo.parent / "missing") == frozenset()
+    assert vault_module._mount_table(mountinfo.parent) == frozenset()  # A directory.
+
+
+def test_a_bind_mount_from_the_same_disk_is_found_in_linuxs_mount_table(
+    tmp_path: Path, fstab: Path, mountinfo: Path, mounted: set[Path]
+) -> None:
+    """It has the same device as its parent, so ismount() takes it for a plain directory; the
+    mount table lists it. So the vault is made there, and account remove reads it, rather than
+    refuse for good (the review of #75). Without the table, as without /proc, it reads as
+    nothing mounted: no vault is made, the safe way to be wrong."""
+    source = tmp_path / "srv" / "mail"
+    source.mkdir(parents=True)
+    mount_point = Path.home() / "Mail Archive"
+    mount_point.mkdir()
+    fstab.parent.mkdir()
+    fstab.write_text(f"{escaped(source)} {escaped(mount_point)} none bind 0 0\n")
+    assert vault_module._unmounted(mount_point) == str(mount_point)  # ismount() alone: no.
+
+    write_mountinfo(mountinfo, mount_point)
+    assert vault_module._unmounted(mount_point) is None
+    assert (open_vault(mount_point, create=True).root / MARKER).is_file()
+    assert vault_module._unreachable(mount_point) is None
+    assert archived_accounts(mount_point, strict=True) == frozenset()
+
+    mountinfo.unlink()
+    mountinfo.mkdir()  # A table that can't be read.
+    assert vault_module._unmounted(mount_point / "MailArchive") == str(mount_point)
 
 
 U_LABEL = "mail.b" + chr(0xFC) + "cher.example"

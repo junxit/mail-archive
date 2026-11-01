@@ -499,6 +499,11 @@ can be on an external drive. Unlike the header cache, it is not disposable.
   - An `x-systemd.automount` entry counts as mounted only once its drive is. Archive looks
     inside the mount point, which has systemd mount the drive; while the drive isn't plugged in,
     that can last systemd's device timeout, 90 seconds by default, before archive refuses.
+  - A bind mount from a directory on the same disk has no device of its own, so archive looks
+    for it in Linux's `/proc/self/mountinfo`. Where that can't be read, as without `/proc`, such
+    a bind mount reads as nothing mounted: archive won't make a vault under it, and `account
+    remove` refuses for one already there. To remove an account then, point the `vault` key at
+    the bind mount's source for the removal.
   - A mount point that `/etc/fstab` doesn't list, such as one you mount by hand, isn't checked.
 - **Reserved.** `Local/` and `.bin/`, at the vault's top, are reserved for mail that exists only
   on this machine and for files removed from the vault, in later versions.

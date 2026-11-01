@@ -734,6 +734,11 @@ _USER_DRIVE_ROOTS: tuple[Path, ...] = (Path("/media"), Path("/run/media"))
 #: usually stays behind as an empty directory while the drive isn't mounted. Tests replace it.
 _FSTAB = Path("/etc/fstab")
 
+#: Linux's table of what is mounted where, as this process sees it (proc(5)). It lists a bind
+#: mount from a directory on the same file system, which :data:`_ismount` takes for a plain
+#: directory, since it has no device of its own. macOS has none. Tests replace it.
+_MOUNTINFO = Path("/proc/self/mountinfo")
+
 #: Says whether a directory has a file system mounted on it, without reading a mount table.
 #: Tests replace it.
 _ismount: Callable[[Path], bool] = os.path.ismount
@@ -758,8 +763,8 @@ def _enter(directory: Path) -> None:
     os.stat(f"{directory}/")
 
 
-# The octal escapes of fstab: a backslash and three octal digits stand for one byte, as \040
-# does for a space and \011 for a tab in a mount point.
+# The octal escapes of fstab and of Linux's mount table: a backslash and three octal digits
+# stand for one byte, as \040 does for a space and \011 for a tab in a mount point.
 _ESCAPE = re.compile(rb"\\([0-7]{3})")
 
 # What separates an fstab line's fields for libmount, which mount(8) uses: spaces and tabs.
@@ -767,7 +772,7 @@ _FIELDS = re.compile(rb"[ \t]+")
 
 
 def _unescape(field: bytes) -> bytes:
-    """Decode the octal escapes in a path from fstab, as libmount does.
+    """Decode the octal escapes in a path from fstab or Linux's mount table, as libmount does.
 
     Each stands for its value modulo 256, the byte libmount stores, and the path ends at a NUL
     byte, as libmount's C string does: one written ``\\000``, or ``\\400``, which is 256.
@@ -863,10 +868,12 @@ def _unmounted(directory: Path) -> str | None:
 def _mounted(mount_point: Path) -> bool:
     """Say whether a drive is mounted at a mount point, so that what is under it is on the drive.
 
-    A file system mounted there (:data:`_ismount`) counts only once the mount point can be gone
-    into (:func:`_enter`). With ``x-systemd.automount`` in fstab, what is mounted there while
-    the drive isn't plugged in is autofs, standing in for the drive; going in tries to mount the
-    drive, and fails.
+    :data:`_ismount` tells a file system mounted there by its device, which differs from the
+    parent directory's. A bind mount from a directory on the same file system has the same one,
+    so Linux's mount table (:data:`_MOUNTINFO`) is asked as well when it says no. Either way,
+    the mount point counts only once it can be gone into (:func:`_enter`). With
+    ``x-systemd.automount`` in fstab, what is mounted there while the drive isn't plugged in is
+    autofs, standing in for the drive; going in tries to mount the drive, and fails.
 
     Args:
         mount_point: The mount point, with its symbolic links followed.
@@ -874,13 +881,38 @@ def _mounted(mount_point: Path) -> bool:
     Returns:
         True if a file system is mounted there, and can be gone into.
     """
-    if not _ismount(mount_point):
+    if not (_ismount(mount_point) or str(mount_point) in _mount_table(_MOUNTINFO)):
         return False
     try:
         _enter(mount_point)
     except OSError:
         return False  # An automount point whose drive won't mount, as while it is unplugged.
     return True
+
+
+def _mount_table(path: Path) -> frozenset[str]:
+    """List the mount points in a mount table such as Linux's ``/proc/self/mountinfo``.
+
+    Each line's fifth field is a mount point, with a space, tab, line feed or backslash in it
+    written as an octal escape, as in fstab (:func:`_unescape`).
+
+    Args:
+        path: The table: :data:`_MOUNTINFO`, or a test's.
+
+    Returns:
+        The mount points; none when the table can't be read, as on macOS, which has none. Then
+        :data:`_ismount` alone decides, which takes a bind mount from the same file system for
+        nothing mounted: the safe way to be wrong.
+    """
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return frozenset()
+    return frozenset(
+        os.fsdecode(_unescape(fields[4]))
+        for fields in (line.split(b" ") for line in data.split(b"\n"))
+        if len(fields) > 4
+    )
 
 
 def _unreachable(root: Path) -> str | None:
