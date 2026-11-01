@@ -1047,8 +1047,12 @@ def test_a_retirement_keeps_its_first_record(vault: Vault, vault_db: sqlite3.Con
 
 @pytest.mark.parametrize(
     "change",
-    ["DROP TABLE retired_accounts", "ALTER TABLE messages DROP COLUMN missing_since"],
-    ids=["table", "column"],
+    [
+        "DROP TABLE retired_accounts",
+        "ALTER TABLE messages DROP COLUMN missing_since",
+        "DROP INDEX folders_by_levels",  # As 870c477's 0001, unique on every row's levels.
+    ],
+    ids=["table", "column", "index"],
 )
 def test_a_vault_db_from_an_earlier_build_is_refused_with_advice(
     vault: Vault, vault_db: sqlite3.Connection, change: str
@@ -2020,6 +2024,149 @@ def test_a_decomposed_twin_never_takes_its_composed_siblings_directory(
         server = server_folders(rebuilt, cache, ACCOUNT)
         assert find_vault_folder(rebuilt, ACCOUNT, CAFE, "/", server=server) == rows[0][0]
         assert find_vault_folder(rebuilt, ACCOUNT, decomposed, "/", server=server) == rows[1][0]
+        assert doctor(vault, rebuilt).problems == 0
+
+
+NO_ID = b"From: a@example.com\r\nTo: b@example.com\r\nSubject: no id\r\n\r\nNo Message-ID here.\r\n"
+
+
+@pytest.mark.parametrize("gmail", [False, True], ids=["imap-inbox", "gmail-all-mail"])
+@pytest.mark.parametrize("differs", ["message-id", "size"])
+def test_one_odd_message_never_takes_a_folders_own_directory_away(
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    cache: sqlite3.Connection,
+    gmail: bool,
+    differs: str,
+) -> None:
+    """After vault.db is lost, a folder keeps its directory though the cache disagrees about one
+    of its messages: its Message-ID, as ENVELOPE reports the last of two fields while the file's
+    is the first, until #68, or the size of one without a Message-ID, which servers report
+    differently from the bytes. Nothing is fetched again, no second directory is made, and a
+    later rebuild-index keeps every file in vault.db."""
+    server = FakeImapServer(gmail=gmail)
+    for raw in (PLAIN, INVOICE, NO_ID):
+        server.add_message("INBOX", raw)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    if differs == "size":
+        cache.execute("UPDATE server_messages SET size = size + 3 WHERE message_id IS NULL")
+    else:
+        cache.execute(
+            "UPDATE server_messages SET message_id = '<envelope-differs@example.com>' "
+            "WHERE message_id = '<lunch-friday@example.com>'"
+        )
+    cache.commit()
+    before = vault_files(vault)
+    with closing(_lose_vault_db(vault, vault_db)) as rebuilt:
+        server.calls.clear()
+
+        assert archive(server, cache, vault, rebuilt) is None  # All of it is in the vault.
+
+        assert server.calls.count("fetch_messages") == 0
+        assert vault_files(vault) == before
+        folder = "[Gmail]/All Mail" if gmail else "INBOX"
+        directories = sorted(
+            path.parent.relative_to(vault.maildir / ACCOUNT).as_posix()
+            for path in (vault.maildir / ACCOUNT).rglob("cur")
+        )
+        assert directories == [folder]
+        server_owns = server_folders(rebuilt, cache, ACCOUNT)
+        (row,) = rebuilt.execute(
+            "SELECT id FROM folders WHERE name IS NULL AND path = ?", (folder,)
+        )
+        assert find_vault_folder(rebuilt, ACCOUNT, folder, "/", server=server_owns) == row[0]
+        # The fill-in never takes a cache row with another Message-ID, even the owner's.
+        filled = dict(rebuilt.execute("SELECT size, rfc822_size IS NOT NULL FROM messages"))
+        assert filled == {len(PLAIN): differs == "size", len(INVOICE): 1, len(NO_ID): 1}
+    with closing(_lose_vault_db(vault, vault.open_db())) as again:
+        report = rebuild_index(vault, again)
+        assert (report.files, report.skipped) == (3, [])
+        assert doctor(vault, again).problems == 0
+
+
+@pytest.mark.parametrize("gmail", [False, True], ids=["imap-inbox", "gmail-all-mail"])
+def test_a_size_that_differs_never_counts_against_a_folder(
+    vault: Vault, vault_db: sqlite3.Connection, cache: sqlite3.Connection, gmail: bool
+) -> None:
+    """Half of a folder's messages lack a Message-ID, and the server reports their sizes unlike
+    their bytes, as Gmail can: that is no disagreement, so the one message that agrees keeps the
+    folder its directory after vault.db is lost."""
+    server = FakeImapServer(gmail=gmail)
+    for raw in (PLAIN, NO_ID):
+        server.add_message("INBOX", raw)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    cache.execute("UPDATE server_messages SET size = size + 3 WHERE message_id IS NULL")
+    cache.commit()
+    with closing(_lose_vault_db(vault, vault_db)) as rebuilt:
+        server.calls.clear()
+        assert archive(server, cache, vault, rebuilt) is None
+        assert server.calls.count("fetch_messages") == 0
+        assert len(list((vault.maildir / ACCOUNT).rglob("cur"))) == 1
+
+
+def test_a_twins_row_never_fills_in_its_composed_siblings_row(
+    vault: Vault, vault_db: sqlite3.Connection, cache: sqlite3.Connection
+) -> None:
+    """The twin case with no Message-IDs and one UIDVALIDITY shared: the composed folder owns the
+    rebuilt row, and its record takes the composed folder's size and date from the cache, never
+    the twin's, which has a message under the same numbers."""
+    decomposed = unicodedata.normalize("NFD", CAFE)
+    ours = b"From: a@example.com\r\nSubject: ours\r\n\r\nThe composed folder's message.\r\n"
+    twins = b"From: b@example.com\r\nSubject: the twin's\r\n\r\nA longer one, the twin's own.\r\n"
+    when_ours, when_twins = datetime(2020, 1, 1, tzinfo=UTC), datetime(2024, 6, 1, tzinfo=UTC)
+    server = FakeImapServer()
+    server.add_folder(CAFE)
+    server.add_message(CAFE, ours, internal_date=when_ours)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db, select={"folder": CAFE})
+    _share_uidvalidity(server, vault_db)
+    server.add_folder(decomposed)
+    server.add_message(decomposed, twins, internal_date=when_twins)
+    sync(server, cache)
+    _as_a_decomposing_disk_lists_it(vault, CAFE)
+    with closing(_lose_vault_db(vault, vault_db)) as rebuilt:
+        result = archive(server, cache, vault, rebuilt)
+
+        assert result is not None and result.archived == 1  # The twin's, into its own directory.
+        rows = rebuilt.execute(
+            "SELECT size, rfc822_size, internal_date FROM messages ORDER BY id"
+        ).fetchall()
+        assert rows == [
+            (len(ours), len(ours), int(when_ours.timestamp())),
+            (len(twins), len(twins), int(when_twins.timestamp())),
+        ]
+        assert doctor(vault, rebuilt).problems == 0
+
+
+def test_a_twin_never_takes_a_deleted_siblings_directory_on_its_spelling_alone(
+    vault: Vault, vault_db: sqlite3.Connection, cache: sqlite3.Connection
+) -> None:
+    """With no Message-IDs, a size that differs is no evidence against a folder, but nothing to
+    trust a bare spelling on either: when the composed Café that owned the directory has left the
+    server, its decomposed twin, spelled as the disk lists the directory, doesn't take it, and
+    the twin's own message, under the same numbers, is archived rather than counted as there."""
+    decomposed = unicodedata.normalize("NFD", CAFE)
+    ours = b"From: a@example.com\r\nSubject: ours\r\n\r\nThe composed folder's message.\r\n"
+    twins = b"From: b@example.com\r\nSubject: the twin's\r\n\r\nA longer one, the twin's own.\r\n"
+    server = FakeImapServer()
+    server.add_folder(CAFE)
+    server.add_message(CAFE, ours)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    del server._folders[CAFE]  # Deleted on the server: the fake server has no public way to.
+    _share_uidvalidity(server, vault_db)
+    server.add_folder(decomposed)
+    server.add_message(decomposed, twins)
+    sync(server, cache)
+    sync(server, cache)  # The folder list read again, which agrees the composed one is gone.
+    _as_a_decomposing_disk_lists_it(vault, CAFE)
+    with closing(_lose_vault_db(vault, vault_db)) as rebuilt:
+        result = archive(server, cache, vault, rebuilt)
+
+        assert result is not None and result.archived == 1
+        assert sorted(vault_files(vault).values()) == sorted([ours, twins])
         assert doctor(vault, rebuilt).problems == 0
 
 

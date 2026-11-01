@@ -951,12 +951,15 @@ def _account_add(args: argparse.Namespace, path: Path) -> int:
     name = field(
         "name", args.name, label="Name", default=preset.name if preset.host else account_id
     )
+    # A retired id's server and user name are offered as answers in a terminal only: a
+    # script's add gets nothing it didn't ask for, and is refused if it gives another account.
+    offered = retired if interactive else None
     if preset.host is None:
         host = field(
             "host",
             args.host,
             label="IMAP server",
-            default=None if retired is None else retired.host,
+            default=None if offered is None else offered.host,
         )
         tls = field("tls", args.tls, label="TLS: implicit or starttls", default="implicit")
         port = field("port", args.port, label="Port", default=str(DEFAULT_PORTS[tls]), parse=_port)
@@ -968,7 +971,7 @@ def _account_add(args: argparse.Namespace, path: Path) -> int:
         "username",
         args.username,
         label="Username",
-        default=preset.username_for(email) if retired is None else retired.username,
+        default=preset.username_for(email) if offered is None else offered.username,
     )
     color = field("color", args.color, label="Color", default=unused_color(config.accounts))
     password_cmd = args.password_cmd
@@ -992,7 +995,12 @@ def _account_add(args: argparse.Namespace, path: Path) -> int:
         account = make_account(fields)
     except FieldError as error:
         raise _UsageError(f"--{error.field.replace('_', '-')}: {error.problem}") from None
-    conflict = retirement_conflict(account, retired, config.vault)
+    filled_in = {}
+    if not interactive and args.username is None:
+        filled_in["username"] = "from the email address, as no user name was given"
+    if not interactive and args.host is None:
+        filled_in["host"] = f"the {args.preset} preset's server, as no server was given"
+    conflict = retirement_conflict(account, retired, config.vault, filled_in=filled_in)
     if conflict is not None:  # Refused before the password is asked for, rather than after.
         raise ConfigError(path, "accounts", conflict)
 

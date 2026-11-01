@@ -1208,6 +1208,28 @@ def test_hosts_compare_as_the_connection_spells_them_and_user_names_exactly(
     assert retired_rows() == []
 
 
+def test_a_scripts_add_under_a_retired_id_takes_nothing_from_the_record(
+    work: FakeImapServer, typed_password: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Only a terminal is offered the recorded server and user name: a script that gives neither
+    is told the server is needed, rather than resuming the id with values it never gave, and a
+    refusal says where a value it didn't give came from."""
+    assert main(["archive", "--account", "work"]) == 0
+    assert main(["account", "remove", "work"]) == 0
+    capsys.readouterr()
+    script = ["account", "add", "--id", "work", "--email", "new@other.example"]
+    assert main(script) == 2
+    assert "--host" in capsys.readouterr().err
+    assert main([*script, "--host", "imap.other.example"]) == 1
+    err = capsys.readouterr().err
+    assert (
+        "not 'new@other.example' (from the email address, as no user name was given) on "
+        "'imap.other.example'"
+    ) in err
+    assert retired_rows() == [ORIGINAL]
+    assert load_config(check_vault=False).accounts == ()
+
+
 def test_a_resume_that_fails_after_the_save_keeps_the_account_and_its_password(
     work: FakeImapServer,
     typed_password: None,

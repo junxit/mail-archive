@@ -1944,6 +1944,32 @@ def test_the_split_breaker_comes_back_on_once_the_server_sends_again(
     assert sorted(uid for _, uid, _ in result.problems) == [1, 2, 3, 4, 10]
 
 
+def test_the_log_counts_one_message_as_one(
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The roll-forward's summary and a refused search's warning say "1 message", not "1
+    messages"."""
+    server = plain_server(1)
+    sync(server, cache)
+    assert start_archive(vault, vault_db, cache, ACCOUNT, folder="INBOX").job is not None
+    caplog.set_level(logging.INFO, logger="mail_archive.core.jobs")
+    with server.connect() as session:
+        refusing = Scripted(session, leave_out=frozenset({1}), search_refused=True)
+        archive_with(refusing, cache, vault, vault_db)
+    archive(server, cache, vault, vault_db)
+    start_archive(vault, vault_db, cache, ACCOUNT, folder="Archive")  # Rolls the first job on.
+    lines = [record.getMessage() for record in caplog.records]
+    assert "couldn't tell whether 1 message of INBOX is still there: NO search failed" in lines
+    assert any(
+        line.startswith("rolled work's archive jobs forward: 1 message found in the vault")
+        and line.endswith(", 1 job done")
+        for line in lines
+    ), lines
+
+
 def test_the_log_names_each_message_that_failed_or_was_skipped(
     cache: sqlite3.Connection,
     vault: Vault,

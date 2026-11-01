@@ -269,21 +269,29 @@ mail-archive/
   renamed in case, and a folder the server no longer lists can keep its directory while another
   takes a name like it. Its files tell (`_owner`): each name carries the UIDVALIDITY and UID its
   message was fetched under, and the header cache knows each listed folder's messages by those,
-  with their Message-IDs. Of the listed folders whose levels match the row's but for case and
-  normalization, one with a different message under a file's numbers is ruled out; the one that
-  agrees with the most files (by numbers, then by Message-ID alone, as after a UIDVALIDITY
-  change) owns the row, and a tie leaves it to none. With no evidence either way, as for a level
-  with no files of its own, the row is the listed folder's with exactly its levels, unless that
-  one was ruled out, or for a level with no files the one listed folder like it. The owner
-  confirms the row in its own spelling and keeps its files; any other folder gets a directory of
-  its own, so mail is never counted as archived from another folder's files. The archive's
-  selection and its writer apply the same rule (`ArchivePlan.server`, which `run_archive` takes
-  with the plan), and nothing is confirmed when the cache lists none of the account's folders.
-  The fill-in takes a row's missing size, date and identity from the cache folder with exactly
-  its levels, then any like it, and only from a cache row with the same Message-ID, so a
-  directory no listed folder owns, as a deleted folder's, keeps its own message's record. A
-  level over 255 bytes once encoded, composed or decomposed (or 255
-  UTF-16 units decomposed, as HFS+ counts), has no directory, and its messages fail. Every level
+  with their Message-IDs. Each listed folder whose levels match the row's but for case and
+  normalization is weighed on all the row's files, so that one odd message never decides: it
+  agrees with a file by the same numbers and Message-ID (or by the Message-ID alone, as after a
+  UIDVALIDITY change), and disagrees by another Message-ID under the file's numbers, as another
+  message has, or one with two Message-ID fields until #68; a size alone never disagrees, since
+  servers report sizes that differ from the bytes (§10). A folder whose disagreements are at
+  least as many as its agreements is ruled out; of the rest, the one with the most agreements,
+  less its disagreements, owns the row, and a tie leaves it to none. With no agreement at all,
+  as for a level with no files of its own, the row is the listed folder's with exactly its
+  levels, unless that one was ruled out or a size differs there, which leaves nothing to trust a
+  bare spelling on; and a level with no files belongs to the one listed folder like it, if there
+  is just one. The owner confirms the row in its own spelling and keeps its files; any other
+  folder gets a directory of its own, so mail is never counted as archived from another
+  folder's files. The archive's selection and its writer apply the same rule
+  (`ArchivePlan.server`, which `run_archive` takes with the plan), and nothing is confirmed when
+  the cache lists none of the account's folders. The fill-in takes a recorded row's missing
+  size, date and identity only from its owner's cache rows, never from a folder that is merely
+  like it, so a twin can't give it another message's size and date where no Message-ID tells
+  them apart; a directory no listed folder owns, as a deleted folder's, takes them from the
+  cache folder the server no longer lists that has exactly its levels; and a cache row with
+  another Message-ID is never taken. A level over 255 bytes once encoded, composed or
+  decomposed (or 255 UTF-16 units decomposed, as HFS+ counts), has no directory, and its
+  messages fail. Every level
   below the vault's directory is a directory of its own: the writer refuses a symbolic link, and
   the scans don't follow one. An account's directory is its id exactly: the scans know it only
   so, and the writer refuses one renamed in letter case until it is renamed back.

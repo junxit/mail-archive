@@ -469,9 +469,10 @@ can be on an external drive. Unlike the header cache, it is not disposable.
   directory as its name reads, which a disk may have rewritten, and the next archive gives it to
   the server folder its files came from: each file's name holds the UIDVALIDITY and UID it was
   fetched under, and the header cache knows each folder's messages by those, with their
-  Message-IDs. A folder whose files those aren't gets a directory of its own, so mail is never
-  counted as archived from another folder's files; a directory no listed folder's messages
-  match stays as it is, its records filled in from the cache's folder of exactly its name.
+  Message-IDs, weighing every file so that one odd message doesn't decide. A folder whose files
+  those aren't gets a directory of its own, so mail is never counted as archived from another
+  folder's files; a directory no listed folder's messages match stays as it is, its records
+  filled in from the cache's rows of the folder the server no longer lists under its name.
 - **Account directories.** `Maildir/<id>/` has the account's id as its name, exactly. `doctor`
   and `rebuild-index` know it only by that name, so don't rename it, even in letter case: archive
   writes nothing into one renamed, and says to rename it back.

@@ -820,21 +820,28 @@ def check_records(connection: sqlite3.Connection, path: Path) -> None:
     """Make sure an open ``vault.db`` has the schema this mail-archive writes.
 
     Its first migration changed before it was released, so a ``vault.db`` that an earlier build
-    made is at the same schema version with fewer tables and columns.
+    made is at the same schema version with fewer tables, columns or indexes, or with the
+    folders' levels unique among every row rather than only confirmed ones.
 
     Args:
         connection: ``vault.db``, migrated.
         path: Its path, for the message.
 
     Raises:
-        VaultError: If a table or column is missing.
+        VaultError: If a table, column or index is missing.
     """
-    tables = {
-        name
-        for (name,) in connection.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")
+    names = {
+        (kind, name)
+        for kind, name in connection.execute(
+            "SELECT type, name FROM sqlite_schema WHERE type IN ('table', 'index')"
+        )
     }
     columns = {row[1] for row in connection.execute("PRAGMA table_info(messages)")}
-    if "retired_accounts" not in tables or "missing_since" not in columns:
+    if (
+        ("table", "retired_accounts") not in names
+        or ("index", "folders_by_levels") not in names
+        or "missing_since" not in columns
+    ):
         raise VaultError(
             f"{path} was made by an earlier build of mail-archive, whose records differ from "
             f"this one's: {MOVE_ASIDE}"
@@ -1542,6 +1549,25 @@ def _folds(levels: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(fold_key(level) for level in levels)
 
 
+def folder_owner(
+    connection: sqlite3.Connection, server: ServerFolders, folder_id: int
+) -> tuple[str, ...] | None:
+    """Tell which listed server folder a folder row that rebuild-index recorded belongs to.
+
+    Args:
+        connection: ``vault.db``.
+        server: What the header cache knows of the account's folders.
+        folder_id: The row, whose ``name`` is NULL.
+
+    Returns:
+        The owner's levels, or None (:func:`_owner`).
+    """
+    (segments,) = connection.execute(
+        "SELECT segments FROM folders WHERE id = ?", (folder_id,)
+    ).fetchone()
+    return _owner(connection, server, folder_id, tuple(json.loads(segments)))
+
+
 def _owner(
     connection: sqlite3.Connection,
     server: ServerFolders,
@@ -1553,19 +1579,26 @@ def _owner(
     The row's levels are what its directory's name decodes to, so they can't tell on their own.
     Its files can: each one's name carries the UIDVALIDITY and UID its message was fetched under,
     and the header cache knows each folder's messages by those, with their Message-IDs. Of the
-    listed folders whose levels match the row's but for case and normalization:
+    listed folders whose levels match the row's but for case and normalization, each is weighed
+    on all the row's files, so that one odd message never decides:
 
-    - a folder contradicts the row when the cache has another message under a file's numbers:
-      the directory is never its;
     - it agrees with a file when the cache has a message under the file's numbers with the same
       Message-ID (or, neither having one, the same size), or, failing a message under those
       numbers, one with the same Message-ID, as after a UIDVALIDITY change;
-    - the folder that agrees with the most files, by their numbers first, and contradicts none,
-      owns the row; a tie leaves it to none.
+    - it disagrees with a file when the cache has a message with another Message-ID under the
+      file's numbers: another message, or the same one with two Message-ID fields, since until
+      #68 the cache takes the one ENVELOPE reports, Dovecot's the last, and the file's is read
+      from the first;
+    - a size alone never disagrees, since servers report sizes that differ from the bytes
+      (docs/PLAN.md §10);
+    - a folder whose disagreements are at least as many as its agreements is ruled out; of the
+      rest, the one with the most agreements, less its disagreements, owns the row, and a tie
+      leaves it to none.
 
     With no agreement at all, as for a level with no files of its own, the row belongs to the
-    listed folder with exactly its levels, unless that one contradicts it; failing that, a level
-    with no files belongs to the one listed folder whose levels match its, if there is one.
+    listed folder with exactly its levels, unless that one was ruled out, or a size there
+    differs, which leaves nothing at all to trust a bare spelling on; failing that, a level with
+    no files belongs to the one listed folder whose levels match its, if there is one.
 
     Args:
         connection: ``vault.db``.
@@ -1586,31 +1619,34 @@ def _owner(
         (row_id,),
     ).fetchall()
     scores: dict[tuple[str, ...], tuple[int, int]] = {}
-    contradicted: set[tuple[str, ...]] = set()
+    ruled_out: set[tuple[str, ...]] = set()
+    sizes_differ: set[tuple[str, ...]] = set()
     for candidate in candidates:
         cached = server.cached.get(candidate)
         if cached is None:
             continue
-        exact = by_id = 0
+        exact = by_id = against = 0
         for uidvalidity, uid, message_id, size in files:
             known = cached.by_number.get((uidvalidity, uid))
             if known is None:
                 if message_id is not None and message_id in cached.message_ids:
                     by_id += 1
-            elif known[0] == message_id and (message_id is not None or known[1] == size):
+            elif known[0] != message_id:
+                against += 1
+            elif message_id is not None or known[1] == size:
                 exact += 1
             else:
-                contradicted.add(candidate)
-                break
-        else:
-            if exact or by_id:
-                scores[candidate] = (exact, by_id)
+                sizes_differ.add(candidate)
+        if against and against >= exact + by_id:
+            ruled_out.add(candidate)
+        elif exact or by_id:
+            scores[candidate] = (exact + by_id - against, exact)
     if scores:
         ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
         if len(ranked) > 1 and ranked[0][1] == ranked[1][1]:
             return None
         return ranked[0][0]
-    if levels in server.levels and levels not in contradicted:
+    if levels in server.levels and levels not in ruled_out | sizes_differ:
         return levels
     if not files and len(candidates) == 1:
         return candidates[0]

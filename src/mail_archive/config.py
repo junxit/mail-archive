@@ -558,7 +558,11 @@ def check_vault_accounts(config: Config) -> None:
 
 
 def retirement_conflict(
-    account: Account, retired: RetiredAccount | None, vault: Path
+    account: Account,
+    retired: RetiredAccount | None,
+    vault: Path,
+    *,
+    filled_in: Mapping[str, str] | None = None,
 ) -> str | None:
     """Say why an account can't be added under a retired id, if it can't.
 
@@ -566,16 +570,23 @@ def retirement_conflict(
         account: The account to add.
         retired: Its id's retirement, if the id is retired.
         vault: The vault's directory, for the message.
+        filled_in: Where the ``host`` or ``username`` came from when the caller wasn't given it,
+            such as ``"from the email address"``, so the message doesn't name it as given.
 
     Returns:
         Why, if the account isn't the one the id was retired for; else None.
     """
     if retired is None or retired.matches(account.host, account.username):
         return None
+    origin = filled_in or {}
+
+    def shown(field: str, value: str) -> str:
+        return f"{value!r} ({origin[field]})" if field in origin else repr(value)
+
     return (
         f"can't add account {account.id!r}: the id is retired, and its mail in the vault at "
         f"{vault} came from user {retired.username!r} on {retired.host!r}, not "
-        f"{account.username!r} on {account.host!r}"
+        f"{shown('username', account.username)} on {shown('host', account.host)}"
         f"{_user_case_note(retired.username, account.username)}. Add that user on that server "
         "to carry on with that mail, or choose another id, so that two accounts' mail never "
         "mixes under one (decision D7)"
