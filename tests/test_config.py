@@ -1,7 +1,9 @@
 """Tests for the config file: where it lives, what it accepts, and edits that keep comments."""
 
 import dataclasses
+import inspect
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -23,6 +25,7 @@ from mail_archive.config import (
     remove_account,
     unused_color,
 )
+from mail_archive.core.sync import LOCK_DIR
 
 HAND_WRITTEN = """\
 # My mail. Hand-written; mail-archive keeps these comments.
@@ -110,12 +113,26 @@ def test_tests_never_reach_real_locations(tmp_path: Path) -> None:
         assert path.is_relative_to(tmp_path)
 
 
+@pytest.mark.parametrize(
+    ("function", "names"),
+    [(load_config, ["path"]), (add_account, ["path"]), (remove_account, ["path", "lock_dir"])],
+    ids=["load_config", "add_account", "remove_account"],
+)
+def test_the_file_and_the_locks_are_the_callers_to_name(
+    function: Callable[..., object], names: list[str]
+) -> None:
+    """No default for the config file or the lock directory, so a caller, such as the TUI in a
+    --demo run, can't reach the real ones by leaving one out (review of #77)."""
+    parameters = inspect.signature(function).parameters
+    assert [parameters[name].default for name in names] == [inspect.Parameter.empty] * len(names)
+
+
 # Loading
 
 
 def test_missing_file_gives_defaults() -> None:
     """With no config file there are no accounts, and the vault is ~/MailArchive."""
-    config = load_config()
+    config = load_config(config_path())
     assert config.path == config_path()
     assert config.vault == Path.home() / "MailArchive"
     assert config.accounts == ()
@@ -145,7 +162,7 @@ archive = "e"
 quit = "ctrl+q"
 """
     )
-    config = load_config()
+    config = load_config(config_path())
     assert config.vault == Path.home() / "Mail Vault"
     assert config.accounts == (
         Account(
@@ -179,7 +196,7 @@ host = "imap.old.example"
 tls = "starttls"
 """
     )
-    personal, old = load_config().accounts
+    personal, old = load_config(config_path()).accounts
     assert personal == Account(
         id="personal",
         name="personal",
@@ -239,7 +256,7 @@ def test_invalid_config_names_file_key_and_problem(text: str, key: str, problem:
     """Each mistake fails with a message naming the file, the key and the problem."""
     path = write_config(text)
     with pytest.raises(ConfigError) as caught:
-        load_config()
+        load_config(config_path())
     error = caught.value
     assert (error.path, error.key) == (path, key)
     assert problem in error.problem
@@ -250,7 +267,7 @@ def test_toml_syntax_error_names_file_and_line() -> None:
     """A file that isn't TOML fails with tomllib's description, which gives the line."""
     path = write_config('vault = "~/MailArchive"\n[[accounts]\n')
     with pytest.raises(ConfigError, match="isn't valid TOML") as caught:
-        load_config()
+        load_config(config_path())
     assert str(caught.value).startswith(f"{path}: ")
     assert "line 2" in str(caught.value)
 
@@ -261,14 +278,14 @@ def test_non_utf8_file_is_an_error() -> None:
     path.parent.mkdir(parents=True)
     path.write_bytes(b'vault = "\xff"\n')
     with pytest.raises(ConfigError, match="isn't UTF-8 text"):
-        load_config()
+        load_config(config_path())
 
 
 def test_password_cmd_error_does_not_echo_the_command() -> None:
     """In case a password was typed into the command, its error doesn't repeat it."""
     write_config(ACCOUNT + 'password_cmd = "printf \'hunter2"')
     with pytest.raises(ConfigError) as caught:
-        load_config()
+        load_config(config_path())
     assert "hunter2" not in str(caught.value)
 
 
@@ -279,7 +296,7 @@ def test_password_cmd_error_does_not_echo_the_command() -> None:
 def test_permissive_file_warns(mode: int, warning: str | None) -> None:
     """A config file that other users can read or change brings a warning."""
     path = write_config(ACCOUNT, mode)
-    warnings = load_config().warnings
+    warnings = load_config(config_path()).warnings
     if warning is None:
         assert warnings == ()
     else:
@@ -293,42 +310,42 @@ def test_permissive_file_warns(mode: int, warning: str | None) -> None:
 
 def test_add_creates_a_private_file() -> None:
     """A new config file gets mode 0600, in a directory only the user can open."""
-    add_account(spare())
+    add_account(spare(), config_path())
     path = config_path()
     assert os.stat(path).st_mode & 0o777 == 0o600
     assert os.stat(path.parent).st_mode & 0o777 == 0o700
     assert path.read_text().endswith('vault = "~/MailArchive"\n\n' + SPARE_TABLE)
-    assert load_config().accounts == (spare(),)
+    assert load_config(config_path()).accounts == (spare(),)
 
 
 def test_add_and_remove_keep_hand_written_comments() -> None:
     """Comments and layout survive account add, and add then remove restores the file."""
     path = write_config(HAND_WRITTEN)
-    add_account(spare())
+    add_account(spare(), config_path())
     added = path.read_text()
     work_ends = "# The work server is slow.\n\n"
     assert added == HAND_WRITTEN.replace(work_ends, work_ends + SPARE_TABLE + "\n")
-    remove_account("spare")
+    remove_account("spare", config_path(), lock_dir=data_dir() / LOCK_DIR)
     assert path.read_text() == HAND_WRITTEN
 
 
 def test_remove_keeps_comments_outside_the_account() -> None:
     """Removing an account drops its own lines only; the comment above the next one stays."""
     path = write_config(HAND_WRITTEN)
-    removed, retired = remove_account("personal")
+    removed, retired = remove_account("personal", config_path(), lock_dir=data_dir() / LOCK_DIR)
     assert (removed.id, retired) == ("personal", None)
     assert path.read_text() == HAND_WRITTEN.replace(
         '[[accounts]]\nid = "personal"  # never rename this\n# Gmail wants an app password.\n'
         'email = "jade@example.com"\nhost = "imap.gmail.com"\n',
         "",
     )
-    assert [account.id for account in load_config().accounts] == ["work"]
+    assert [account.id for account in load_config(config_path()).accounts] == ["work"]
 
 
 def test_remove_last_account_keeps_its_trailing_comment() -> None:
     """Comment lines after an account's last key are kept, in case they introduce what follows."""
     path = write_config(HAND_WRITTEN)
-    remove_account("work")
+    remove_account("work", config_path(), lock_dir=data_dir() / LOCK_DIR)
     assert path.read_text() == HAND_WRITTEN.replace(
         '[[accounts]]\nid = "work"\nemail = "jade@work.example"\nhost = "mail.work.example"\n'
         'tls = "starttls"\n',
@@ -347,8 +364,8 @@ def test_remove_last_account_keeps_its_trailing_comment() -> None:
 def test_adding_then_removing_the_only_account_restores_the_file(text: str) -> None:
     """With no other account, add then remove leaves no trace, not even a blank line."""
     path = write_config(text)
-    add_account(spare())
-    remove_account("spare")
+    add_account(spare(), config_path())
+    remove_account("spare", config_path(), lock_dir=data_dir() / LOCK_DIR)
     assert path.read_text() == text
 
 
@@ -357,7 +374,7 @@ def test_removing_the_only_account_before_a_table() -> None:
     path = write_config(
         'vault = "~/M"\n\n' + ACCOUNT + "# about a\n\n# Key overrides.\n[keys]\narchive = 'e'\n"
     )
-    remove_account("a")
+    remove_account("a", config_path(), lock_dir=data_dir() / LOCK_DIR)
     assert (
         path.read_text()
         == "vault = \"~/M\"\n\n# about a\n\n# Key overrides.\n[keys]\narchive = 'e'\n"
@@ -367,10 +384,10 @@ def test_removing_the_only_account_before_a_table() -> None:
 def test_inline_array_of_accounts_can_be_edited() -> None:
     """Accounts written as an inline array are edited in place, keeping the line's comment."""
     path = write_config('accounts = [{id = "a", email = "a@example.com", host = "h"}]  # mine\n')
-    add_account(spare())
-    assert [account.id for account in load_config().accounts] == ["a", "spare"]
-    remove_account("a")
-    remove_account("spare")
+    add_account(spare(), config_path())
+    assert [account.id for account in load_config(config_path()).accounts] == ["a", "spare"]
+    remove_account("a", config_path(), lock_dir=data_dir() / LOCK_DIR)
+    remove_account("spare", config_path(), lock_dir=data_dir() / LOCK_DIR)
     assert path.read_text() == "accounts = []  # mine\n"
 
 
@@ -378,7 +395,9 @@ def test_add_refuses_a_duplicate_id() -> None:
     """Ids are unique: adding one that exists fails and leaves the file alone."""
     path = write_config(HAND_WRITTEN)
     with pytest.raises(ConfigError, match="already an account with the id 'work'") as caught:
-        add_account(make_account({"id": "work", "email": "x@example.com", "host": "h"}))
+        add_account(
+            make_account({"id": "work", "email": "x@example.com", "host": "h"}), config_path()
+        )
     assert caught.value.key == "accounts"
     assert path.read_text() == HAND_WRITTEN
 
@@ -387,7 +406,7 @@ def test_add_refuses_an_invalid_account_built_by_hand() -> None:
     """add_account checks the account too, even one built without make_account."""
     path = write_config(HAND_WRITTEN)
     with pytest.raises(ConfigError, match=r"accounts\[2\]\.id: 'Bad Id' isn't a valid account id"):
-        add_account(dataclasses.replace(spare(), id="Bad Id"))
+        add_account(dataclasses.replace(spare(), id="Bad Id"), config_path())
     assert path.read_text() == HAND_WRITTEN
 
 
@@ -395,14 +414,14 @@ def test_remove_unknown_account() -> None:
     """Removing an id that isn't there fails with a message naming it."""
     write_config(HAND_WRITTEN)
     with pytest.raises(ConfigError, match="no account with the id 'nope'"):
-        remove_account("nope")
+        remove_account("nope", config_path(), lock_dir=data_dir() / LOCK_DIR)
 
 
 def test_invalid_file_is_never_edited() -> None:
     """An edit first checks the whole file, and refuses to change an invalid one."""
     path = write_config(ACCOUNT + "port = 0\n")
     with pytest.raises(ConfigError, match="accounts\\[0\\].port"):
-        add_account(spare())
+        add_account(spare(), config_path())
     assert path.read_text() == ACCOUNT + "port = 0\n"
 
 
@@ -417,7 +436,7 @@ def test_edit_that_would_change_more_is_refused(monkeypatch: pytest.MonkeyPatch)
 
     monkeypatch.setattr(config_module, "_append_account", append_and_change_the_vault)
     with pytest.raises(ConfigError, match="without changing other settings"):
-        add_account(spare())
+        add_account(spare(), config_path())
     assert path.read_text() == HAND_WRITTEN
 
 
@@ -430,7 +449,7 @@ def test_failed_write_leaves_the_file(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(config_module, "write_atomically", fail)
     with pytest.raises(ConfigError, match="can't be written: Permission denied"):
-        remove_account("work")
+        remove_account("work", config_path(), lock_dir=data_dir() / LOCK_DIR)
     assert path.read_text() == HAND_WRITTEN
 
 
@@ -443,10 +462,10 @@ def test_edit_keeps_the_mode_and_the_symlink(tmp_path: Path) -> None:
     link = config_path()
     link.parent.mkdir(parents=True)
     link.symlink_to(target)
-    add_account(spare())
+    add_account(spare(), config_path())
     assert link.is_symlink()
     assert os.stat(target).st_mode & 0o777 == 0o640
-    assert "spare" in [account.id for account in load_config().accounts]
+    assert "spare" in [account.id for account in load_config(config_path()).accounts]
 
 
 # Field helpers

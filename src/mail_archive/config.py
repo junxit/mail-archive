@@ -24,9 +24,14 @@ directory as ``Local/Imported/``.
 Unknown keys are errors, so a misspelled setting is reported instead of silently ignored. A new
 setting must be added to the validation here.
 
+The functions that read or change the file, and the vault's lock, take the run's paths, from
+:class:`mail_archive.backends.Backends`, with no default, so that a ``--demo`` run can't reach
+the real ones by leaving an argument out. :func:`config_path` and :func:`data_dir` are where
+the real ones are, for the run that isn't a demo.
+
 Typical usage example:
 
-    config = load_config()
+    config = load_config(backends.config_path)
     for account in config.accounts:
         print(account.id, account.host, account.port)
 """
@@ -54,7 +59,6 @@ from tomlkit.toml_document import TOMLDocument
 
 from mail_archive.core.db import DatabaseError
 from mail_archive.core.files import write_atomically
-from mail_archive.core.sync import LOCK_DIR
 from mail_archive.core.text import safe_line
 from mail_archive.core.vault import (
     DB_FILE,
@@ -476,11 +480,13 @@ def make_account(fields: Mapping[str, object]) -> Account:
     )
 
 
-def load_config(path: Path | None = None, *, check_vault: bool = True) -> Config:
+def load_config(path: Path, *, check_vault: bool = True) -> Config:
     """Read and check the config file. A missing file gives the defaults and no accounts.
 
     Args:
-        path: The file to read; the default is :func:`config_path`.
+        path: The file to read: the run's (:attr:`mail_archive.backends.Backends.config_path`),
+            which is :func:`config_path` unless the run is a demo. It has no default, so that
+            no caller reads the real file by leaving it out.
         check_vault: Also check that the file lists every account whose mail the vault holds,
             as :func:`check_vault_accounts` does.
 
@@ -491,7 +497,6 @@ def load_config(path: Path | None = None, *, check_vault: bool = True) -> Config
         ConfigError: If the file can't be read or isn't valid, or leaves out an account whose
             mail the vault holds. The message names the file, the key and the problem.
     """
-    path = path or config_path()
     text = _read(path)
     if text is None:
         config = Config(path=path, vault=default_vault())
@@ -629,7 +634,7 @@ def _user_case_note(recorded: str, given: str) -> str:
     return ""
 
 
-def add_account(account: Account, path: Path | None = None) -> RetiredAccount | None:
+def add_account(account: Account, path: Path) -> RetiredAccount | None:
     """Add an account after the others, creating the config file if there isn't one.
 
     An account added under a retired id carries on with that id's mail in the vault, and the id
@@ -638,7 +643,8 @@ def add_account(account: Account, path: Path | None = None) -> RetiredAccount | 
 
     Args:
         account: The account to add.
-        path: The config file; the default is :func:`config_path`.
+        path: The run's config file (:attr:`mail_archive.backends.Backends.config_path`). It
+            has no default, so that no caller edits the real file by leaving it out.
 
     Returns:
         The retirement it ended, if the id was retired; else None.
@@ -648,7 +654,6 @@ def add_account(account: Account, path: Path | None = None) -> RetiredAccount | 
             written; if the id is retired for another user or server; or if ``vault.db`` can't
             be read. The file is left as it was.
     """
-    path = path or config_path()
     document, before, config, existed = _open_for_edit(path)
     if any(existing.id == account.id for existing in config.accounts):
         raise ConfigError(
@@ -683,7 +688,7 @@ def add_account(account: Account, path: Path | None = None) -> RetiredAccount | 
 
 
 def remove_account(
-    account_id: str, path: Path | None = None, *, lock_dir: Path | None = None
+    account_id: str, path: Path, *, lock_dir: Path
 ) -> tuple[Account, RetiredAccount | None]:
     """Remove an account from the config file, leaving the keychain alone.
 
@@ -698,9 +703,10 @@ def remove_account(
 
     Args:
         account_id: The id of the account to remove.
-        path: The config file; the default is :func:`config_path`.
-        lock_dir: The directory of the vault's lock file; the default is the app data dir's
-            ``locks/``, under :func:`data_dir`.
+        path: The run's config file (:attr:`mail_archive.backends.Backends.config_path`).
+        lock_dir: The directory of the vault's lock file: the ``locks/`` of the run's app data
+            dir (:attr:`mail_archive.backends.Backends.data_dir`). Neither has a default, so that
+            no caller reaches the real ones by leaving one out.
 
     Returns:
         The account that was removed, and its id's retirement if the vault holds mail under
@@ -713,14 +719,11 @@ def remove_account(
             ``vault.db`` is lost; or if another command is using the vault. The file is left as
             it was.
     """
-    path = path or config_path()
     document, before, config, existed = _open_for_edit(path)
     index = next((n for n, account in enumerate(config.accounts) if account.id == account_id), None)
     if index is None:
         raise ConfigError(path, "accounts", f"there's no account with the id {account_id!r}")
     removed = config.accounts[index]
-    if lock_dir is None:
-        lock_dir = data_dir() / LOCK_DIR
     try:
         with hold_vault_lock(config.vault, lock_dir):
             # Retired before the file is saved, so the id is never both unlisted and not retired.

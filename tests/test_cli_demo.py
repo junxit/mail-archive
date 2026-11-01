@@ -22,6 +22,7 @@ from pathlib import Path
 import keyring
 import pytest
 from keyring.backend import KeyringBackend
+from textual.pilot import Pilot
 
 from mail_archive.cli import main
 from mail_archive.core.db import CACHE_FILE
@@ -168,9 +169,22 @@ def test_a_demo_run_touches_no_real_location_and_not_the_keychain(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Every command, and the TUI, works on the demo's own config, data dir, vault, passwords
-    and servers, so none of the sentinels for the real ones is ever used."""
+    and servers, so none of the sentinels for the real ones is ever used.
+
+    The TUI runs for real, headless, until a pilot presses q, so whatever the app does as it
+    starts and quits runs under the sentinels too.
+    """
     opened: list[MailArchiveApp] = []
-    monkeypatch.setattr(MailArchiveApp, "run", lambda app: opened.append(app))
+    real_run = MailArchiveApp.run
+
+    def run_until_q(app: MailArchiveApp) -> None:
+        async def press_q(pilot: Pilot[None]) -> None:
+            await pilot.press("q")
+
+        opened.append(app)
+        real_run(app, headless=True, size=(120, 40), auto_pilot=press_q)
+
+    monkeypatch.setattr(MailArchiveApp, "run", run_until_q)
     monkeypatch.setattr("getpass.getpass", lambda prompt="": "app-" + "pass")
     for argv in (
         [],
@@ -189,6 +203,7 @@ def test_a_demo_run_touches_no_real_location_and_not_the_keychain(
 
     (app,) = opened
     assert app.backends.demo
+    assert app.return_code == 0  # It ran, and quit on q.
     out = capsys.readouterr().out
     assert "Its password is in the demo's memory." in out
     assert "The demo's memory had no password for it." in out
