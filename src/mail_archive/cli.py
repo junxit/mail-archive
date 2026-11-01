@@ -58,6 +58,7 @@ from mail_archive.core.sync import (
     FolderResult,
     FolderStarted,
     HeadersFetched,
+    HeadersFetchedAgain,
     SyncAlreadyRunning,
     SyncEvent,
     account_lock,
@@ -436,6 +437,9 @@ class _Progress:
             self._show(f"  {safe_line(event.folder)} ({event.number:,} of {event.count:,})")
         elif isinstance(event, HeadersFetched):
             self._show(f"  {safe_line(event.folder)}: fetched {event.fetched:,} of {event.total:,}")
+        elif isinstance(event, HeadersFetchedAgain):
+            folder, done, total = safe_line(event.folder), event.fetched, event.total
+            self._show(f"  {folder}: fetched {done:,} of {total:,} headers again")
         else:
             self._show("")
 

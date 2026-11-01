@@ -21,7 +21,9 @@ folder it sweeps:
 4. Flag changes: with CONDSTORE, ``CHANGEDSINCE`` the HIGHESTMODSEQ the cache holds. Without it,
    ``STATUS`` can't see flag changes, so every message's flags are fetched once an hour
    (:data:`FULL_FLAGS_INTERVAL`), even when ``STATUS`` shows nothing changed.
-5. Only when every step succeeded does the folder get its new state and its time of last
+5. Once a day at most (:data:`HEADER_RETRY_INTERVAL`), the header rows of the folder's minimal
+   rows are fetched again (below).
+6. Only when every step succeeded does the folder get its new state and its time of last
    complete sweep. A folder that fails stays ``stale``, and the next sync does it again. So does
    one holding a message that not even the minimal fetch can read, or whose minimal row can't
    be stored either: that message is unknown, and unknown never counts as absent.
@@ -36,9 +38,18 @@ message's identity and presence need
 else (``migrations/cache/0002_unreadable_headers.sql`` says what it holds). Its identity comes
 from :func:`~mail_archive.core.identity.message_identity` with the same RFC822.SIZE and
 Message-ID as any other row for the message, so it matches that message's other rows and its
-vault copy. Sync never fetches the row again while it stays, and flag changes leave it alone.
-:attr:`FolderResult.unreadable` counts a folder's minimal rows on every sync, so the CLI can say
-how many there are.
+vault copy. Flag changes leave it alone. :attr:`FolderResult.unreadable` counts a folder's
+minimal rows on every sync, so the CLI can say how many there are.
+
+**The daily retry.** Once a day at most, a sync that examines the folder anyway, because
+something changed there or its hourly flags fetch is due, fetches the header rows of its minimal
+rows again. One that reads now, and can be stored, replaces its minimal row in place, as long as
+it gives the message the same identity; it isn't new mail, so it isn't counted as new. One that
+still can't be read or stored, or gives another identity, leaves the minimal row as it was, and
+so does a fetch the server refuses: the message stays present, and the folder's result is as if
+no retry had been due. The folder's ``last_header_retry`` says when it last retried, written as
+the retry starts, so a retry that drops the connection waits a day too. A quiet sync never
+examines the folder, so it never retries, and still costs one ``STATUS`` per folder.
 
 **Complete sweeps.** "Only copy" may come only from a complete sweep of the account (decisions
 D9, invariant 3), so :attr:`AccountResult.swept` is set only when all of this holds in one run:
@@ -112,6 +123,10 @@ FLAGS_BATCH_SIZE = 5_000
 
 #: Without CONDSTORE, how often every message's flags are fetched to find flag changes.
 FULL_FLAGS_INTERVAL = timedelta(hours=1)
+
+#: How often, at most, a folder fetches the header rows of its minimal rows again, on a sync that
+#: examines the folder anyway.
+HEADER_RETRY_INTERVAL = timedelta(days=1)
 
 #: The most rounds of ``STATUS`` an account sweep takes to find a round where nothing moved.
 MAX_SWEEP_ROUNDS = 3
@@ -290,6 +305,27 @@ class HeadersFetched:
 
 
 @dataclass(frozen=True, slots=True)
+class HeadersFetchedAgain:
+    """Another batch of a folder's minimal rows has had its header rows fetched again.
+
+    The daily retry reports one per batch, as the fetch of new mail reports
+    :class:`HeadersFetched`, whatever the batch's header rows held, and even when the server
+    refused the batch.
+
+    Attributes:
+        account: The account id.
+        folder: The folder's name. Untrusted text (D20).
+        fetched: How many of the folder's minimal rows the retry has asked for so far.
+        total: How many it asks for in all.
+    """
+
+    account: str
+    folder: str
+    fetched: int
+    total: int
+
+
+@dataclass(frozen=True, slots=True)
 class FolderFinished:
     """A folder's sync has ended, in this round.
 
@@ -304,7 +340,7 @@ class FolderFinished:
 
 
 #: What sync reports to its progress callback.
-type SyncEvent = FolderStarted | HeadersFetched | FolderFinished
+type SyncEvent = FolderStarted | HeadersFetched | HeadersFetchedAgain | FolderFinished
 
 
 def _now() -> datetime:
@@ -343,7 +379,8 @@ def sync_account(
             sync, raise from it; the exception comes out of this function, with the cache left
             consistent.
         batch_size: How many header rows each ``UID FETCH`` asks for.
-        clock: Tells the time, for the cache's timestamps and the hourly flags fetch.
+        clock: Tells the time, for the cache's timestamps, the hourly flags fetch and the daily
+            retry of minimal rows.
 
     Returns:
         What the sync did, folder by folder, and whether it completed an account sweep.
@@ -461,6 +498,9 @@ class _Snapshot:
         messages: How many of its messages were present at the end of it.
         highest_modseq: HIGHESTMODSEQ from that STATUS, or None without CONDSTORE.
         last_flags_sweep: When every message's flags were last fetched, in Unix seconds.
+        last_header_retry: When the header rows of its minimal rows were last fetched again, in
+            Unix seconds, or None if they never have been. Unlike the rest, it is written as the
+            retry starts, whether or not the folder's sync then completes.
     """
 
     uidvalidity: int | None
@@ -468,6 +508,7 @@ class _Snapshot:
     messages: int | None
     highest_modseq: int | None
     last_flags_sweep: int | None
+    last_header_retry: int | None
 
     def same_mail(self, status: FolderStatus) -> bool:
         """Whether the folder holds the mail the cache has: none arrived, left or was renumbered.
@@ -559,6 +600,47 @@ UPDATE server_messages SET flags = :flags, labels = coalesce(:labels, labels)
 WHERE folder_id = :folder_id AND uidvalidity = :uidvalidity AND uid = :uid AND present = 1
     AND unreadable_headers = 0
     AND (flags IS NOT :flags OR labels IS NOT coalesce(:labels, labels))
+"""
+
+# Replaces a minimal row with the header row that the daily retry read, in place, so the row is
+# what a header row fetched afresh would be. Only a present minimal row changes, and only when the
+# header row gives the message the same identity, so a retry can't add a message, bring back one
+# no longer present, or give one another identity than its other rows and its vault copy have.
+_READ_AGAIN = """
+UPDATE server_messages SET
+    message_id = :message_id,
+    gm_msgid = :gm_msgid,
+    gm_thrid = :gm_thrid,
+    labels = :labels,
+    flags = :flags,
+    internal_date = :internal_date,
+    size = :size,
+    subject = :subject,
+    from_name = :from_name,
+    from_address = :from_address,
+    to_names = :to_names,
+    to_addresses = :to_addresses,
+    cc_names = :cc_names,
+    cc_addresses = :cc_addresses,
+    date = :date,
+    has_attachment = :has_attachment,
+    in_reply_to = :in_reply_to,
+    refs = :refs,
+    list_unsubscribe = :list_unsubscribe,
+    precedence = :precedence,
+    auto_submitted = :auto_submitted,
+    unreadable_headers = 0
+WHERE folder_id = :folder_id AND uidvalidity = :uidvalidity AND uid = :uid AND present = 1
+    AND unreadable_headers = 1 AND identity IS :identity
+"""
+
+# Finds the row that _READ_AGAIN left as it was, if it is still a present minimal row whose
+# identity isn't the header row's. A row it doesn't find was changed during the folder's sync by
+# something else that writes the cache.
+_ANOTHER_IDENTITY = """
+SELECT 1 FROM server_messages
+WHERE folder_id = :folder_id AND uidvalidity = :uidvalidity AND uid = :uid AND present = 1
+    AND unreadable_headers = 1 AND identity IS NOT :identity
 """
 
 
@@ -749,8 +831,8 @@ class _AccountSync:
                 self.dropped = True
             self.cache.execute(
                 "UPDATE folders SET uidvalidity = NULL, uidnext = NULL, messages = NULL, "
-                "highest_modseq = NULL, last_complete_sweep = NULL, last_flags_sweep = NULL "
-                "WHERE account = ? AND (listed = 0 OR swept = 0)",
+                "highest_modseq = NULL, last_complete_sweep = NULL, last_flags_sweep = NULL, "
+                "last_header_retry = NULL WHERE account = ? AND (listed = 0 OR swept = 0)",
                 (self.account,),
             )
         return listed
@@ -1032,6 +1114,14 @@ class _AccountSync:
                 self._mark_dirty()
             result.removed = len(gone)
 
+        # The daily retry rides on this EXAMINE: a quiet folder stopped after STATUS, above.
+        retry = sorted(minimal - gone)
+        if retry and (
+            snapshot.last_header_retry is None
+            or now - snapshot.last_header_retry >= HEADER_RETRY_INTERVAL.total_seconds()
+        ):
+            self._read_again(folder_id, name, uidvalidity, retry, now)
+
         result.unreadable = self._unreadable(folder_id)
         if missing:
             # Gone because another client expunged them meanwhile, or there, but not even the
@@ -1193,6 +1283,133 @@ class _AccountSync:
             )
         return values
 
+    def _read_again(
+        self, folder_id: int, name: str, uidvalidity: int, uids: list[int], now: int
+    ) -> None:
+        """Fetch the header rows of messages that hold minimal rows again: the daily retry.
+
+        The folder's stamp is written first, in a transaction of its own, so a folder retries at
+        most once in :data:`HEADER_RETRY_INTERVAL`, even when the retry ends the sync, as a
+        dropped connection does. A header row that reads now, and can be stored, replaces its
+        minimal row in place (:data:`_READ_AGAIN`), as long as it gives the message the same
+        identity. It isn't new mail, so nothing counts it as new. A header row that still can't
+        be read or stored, or that gives another identity, leaves its minimal row as it was, and
+        so does a fetch the server refuses. Either way the message stays present. A row that
+        something else changed during the sync, such as the TUI, is left as it is.
+
+        Each batch reports :class:`HeadersFetchedAgain` once it is done, outside any
+        transaction, so the progress callback can cancel the retry between batches.
+
+        The log names each UID read, and each refusal or other identity, and says how many were
+        read in one line for the folder. A row that still can't be read or stored is named only
+        at DEBUG, since it would otherwise add a line of its own to every day's log.
+
+        Args:
+            folder_id: The folder's id in the cache.
+            name: Its name.
+            uidvalidity: The UIDVALIDITY the UIDs belong to.
+            uids: The UIDs of its present minimal rows, ascending.
+            now: The time of this sync of the folder, in Unix seconds.
+
+        Raises:
+            ImapConnectionError: If the connection is gone.
+        """
+        with transaction(self.cache):
+            self.cache.execute(
+                "UPDATE folders SET last_header_retry = ? WHERE id = ?", (now, folder_id)
+            )
+        done = read = 0
+        for batch in _batches(uids, self.batch_size):
+            try:
+                rows = self.session.fetch_headers(batch)
+            except ImapCommandError as error:
+                logger.warning(
+                    "the server refused to fetch header rows again in %s: %s",
+                    safe_line(name),
+                    safe_line(str(error)),
+                )
+            else:
+                read += self._replace_minimal_rows(folder_id, name, uidvalidity, batch, rows)
+            done += len(batch)
+            self._emit(HeadersFetchedAgain(self.account, name, done, len(uids)))
+        logger.info(
+            "retried the minimal rows in %s: read %d of %d", safe_line(name), read, len(uids)
+        )
+
+    def _replace_minimal_rows(
+        self,
+        folder_id: int,
+        name: str,
+        uidvalidity: int,
+        batch: Sequence[int],
+        rows: Sequence[HeaderRow],
+    ) -> int:
+        """Replace a batch's minimal rows with the header rows the retry fetched, where it can.
+
+        Args:
+            folder_id: The folder's id in the cache.
+            name: Its name.
+            uidvalidity: The UIDVALIDITY the UIDs belong to.
+            batch: The UIDs of the minimal rows the batch asked for.
+            rows: The header rows the server returned for them.
+
+        Returns:
+            How many minimal rows were replaced.
+        """
+        values = []
+        for row in rows:
+            try:
+                values.append(_storable(self._row_values(folder_id, uidvalidity, row)))
+            except _UNSTORABLE as error:
+                logger.debug(
+                    "UID %d of %s keeps its minimal row: its header row still can't be stored, "
+                    "since %s",
+                    row.uid,
+                    safe_line(name),
+                    _why(error),
+                )
+        # Each row was a present minimal row when the folder's sync began. One the statement
+        # leaves as it was is read back in the same transaction, since the account's lock keeps
+        # out other syncs, not other writers, such as the TUI once it changes mail.
+        read: set[int] = set()
+        other: set[int] = set()  # Still minimal, with a header row of another identity.
+        if values:
+            with transaction(self.cache):
+                for value in values:
+                    if self.cache.execute(_READ_AGAIN, value).rowcount:
+                        read.add(value["uid"])
+                    elif self.cache.execute(_ANOTHER_IDENTITY, value).fetchone():
+                        other.add(value["uid"])
+        returned = {row.uid for row in rows}
+        storable = {value["uid"] for value in values}
+        for uid in batch:
+            if uid in read:
+                logger.info(
+                    "read the header row of UID %d of %s, which had only a minimal row",
+                    uid,
+                    safe_line(name),
+                )
+            elif uid in other:
+                logger.warning(
+                    "UID %d of %s keeps its minimal row: its header row gives it another identity",
+                    uid,
+                    safe_line(name),
+                )
+            elif uid in storable:
+                logger.info(
+                    "UID %d of %s wasn't read again: its row changed during the sync, so it stays "
+                    "as it is",
+                    uid,
+                    safe_line(name),
+                )
+            elif uid not in returned:
+                logger.debug(
+                    "UID %d of %s keeps its minimal row: its header row still can't be read",
+                    uid,
+                    safe_line(name),
+                )
+        return len(read)
+
     def _row_values(self, folder_id: int, uidvalidity: int, row: HeaderRow) -> dict[str, object]:
         """Turn a header row into the values of its cache row.
 
@@ -1314,8 +1531,8 @@ class _AccountSync:
             Its state as of its last complete sweep.
         """
         row = self.cache.execute(
-            "SELECT uidvalidity, uidnext, messages, highest_modseq, last_flags_sweep "
-            "FROM folders WHERE id = ?",
+            "SELECT uidvalidity, uidnext, messages, highest_modseq, last_flags_sweep, "
+            "last_header_retry FROM folders WHERE id = ?",
             (folder_id,),
         ).fetchone()
         return _Snapshot(*row)

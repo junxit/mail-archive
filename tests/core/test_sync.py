@@ -33,11 +33,13 @@ from mail_archive.core.models import (
 )
 from mail_archive.core.sync import (
     FULL_FLAGS_INTERVAL,
+    HEADER_RETRY_INTERVAL,
     MAX_SWEEP_ROUNDS,
     AccountResult,
     FolderFinished,
     FolderStarted,
     HeadersFetched,
+    HeadersFetchedAgain,
     SyncAlreadyRunning,
     SyncEvent,
     account_lock,
@@ -1677,7 +1679,7 @@ def test_unreadable_headers_get_a_minimal_row_and_the_sweep_completes(
 
     The minimal fetch asks for that message alone. Its row is marked as having unreadable
     headers and holds none of a header row's other columns, and both the folder and the account's
-    sweep complete.
+    sweep complete. Its header row isn't fetched again in the same sync.
     """
     server = plain_server()
     for number in range(3):
@@ -1690,6 +1692,8 @@ def test_unreadable_headers_get_a_minimal_row_and_the_sweep_completes(
     (inbox,) = [folder for folder in result.folders if folder.folder == "INBOX"]
     assert (inbox.new, inbox.unreadable) == (3, 1)
     assert [call.uids for call in server.calls.matching("fetch_identities")] == [(2,)]
+    assert [call.uids for call in server.calls.matching("fetch_headers")] == [(1, 2, 3)]
+    assert folder_row(cache, "INBOX")["last_header_retry"] is None
     first, minimal, third = messages(cache, "INBOX")
     assert (first["unreadable_headers"], third["unreadable_headers"]) == (0, 0)
     assert (minimal["uid"], minimal["unreadable_headers"]) == (2, 1)
@@ -1827,11 +1831,11 @@ def test_a_message_without_a_message_id_gets_a_minimal_row_without_an_identity(
 def test_a_minimal_row_stays_until_its_message_leaves(
     cache: sqlite3.Connection, clock: Clock
 ) -> None:
-    """Later syncs keep a minimal row, without fetching it again, and still count it.
+    """A quiet sync keeps a minimal row, without fetching it again, and still counts it.
 
-    It stays minimal even once its header row could be read. A quiet sync costs one STATUS per
-    folder, as ever. Once the message is expunged, its row is no longer present, like any other,
-    and no longer counted.
+    It stays minimal even though its header row could be read now: a quiet sync costs one STATUS
+    per folder, as ever. Once the message is expunged, its row is no longer present, like any
+    other, no longer counted, and not fetched again.
     """
     server = plain_server()
     for number in range(3):
@@ -1849,19 +1853,23 @@ def test_a_minimal_row_stays_until_its_message_leaves(
     assert messages(cache, "INBOX")[1]["unreadable_headers"] == 1
 
     server.expunge("INBOX", [2])
+    server.calls.clear()
     gone = run(server, cache, clock)
 
     assert gone.swept
     (inbox,) = [folder for folder in gone.folders if folder.folder == "INBOX"]
     assert (inbox.removed, inbox.unreadable) == (1, 0)
     assert uids(cache, "INBOX") == [1, 3]
+    assert server.calls.count("fetch_headers") == 0
+    assert folder_row(cache, "INBOX")["last_header_retry"] is None
 
 
 def test_flag_changes_leave_a_minimal_row_alone(cache: sqlite3.Connection, clock: Clock) -> None:
     """A minimal row holds no flags, and keeps none: a flag change isn't written or counted.
 
     CHANGEDSINCE also returns mail that arrived since, here a message whose header row can't be
-    read, which isn't counted as changed either.
+    read, which isn't counted as changed either. Its header row still can't be read when the
+    flag change makes the next sync look in the folder, so it stays minimal.
     """
     server = plain_server()
     for number in range(2):
@@ -1879,7 +1887,7 @@ def test_flag_changes_leave_a_minimal_row_alone(cache: sqlite3.Connection, clock
     assert flags_of(messages(cache, "INBOX")) == [["\\Seen"], [], None]
 
     server.set_flags("INBOX", unread, {"\\Seen"})
-    again = run(server, cache, clock)
+    again = run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={unread}))
 
     (inbox,) = [folder for folder in again.folders if folder.folder == "INBOX"]
     assert inbox.changed == 0
@@ -1891,7 +1899,8 @@ def test_the_hourly_flags_fetch_doesnt_ask_for_a_minimal_rows_flags(
 ) -> None:
     """Without CONDSTORE, every message's flags are fetched each hour, but a minimal row's.
 
-    It never stores flags, so asking the server for them would be wasted.
+    It never stores flags, so asking the server for them would be wasted. Here its header row
+    still can't be read when the flags fetch looks in the folder, so it stays minimal.
     """
     server = plain_server(without={"CONDSTORE"})
     for number in range(3):
@@ -1902,7 +1911,7 @@ def test_the_hourly_flags_fetch_doesnt_ask_for_a_minimal_rows_flags(
     clock.advance(FULL_FLAGS_INTERVAL)
     server.calls.clear()
 
-    result = run(server, cache, clock)
+    result = run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2}))
 
     assert result.swept
     flag_fetches = server.calls.matching("fetch_flags")
@@ -1951,6 +1960,425 @@ def test_a_row_fetched_again_unreadable_becomes_a_minimal_row(
     assert after["id"] == before["id"]
     assert (after["unreadable_headers"], after["identity"]) == (1, before["identity"])
     assert {column: after[column] for column in HEADER_ONLY} == dict.fromkeys(HEADER_ONLY)
+
+
+# --- Minimal rows read again: the daily retry -----------------------------------------------
+
+
+def another_message_id(uid: int) -> Callable[[HeaderRow], HeaderRow]:
+    """Make a rewrite that gives one message's header row another Message-ID, so another identity.
+
+    Args:
+        uid: The message's UID.
+
+    Returns:
+        The rewrite, for Doctored's ``rows``.
+    """
+
+    def rewrite(row: HeaderRow) -> HeaderRow:
+        if row.uid != uid:
+            return row
+        envelope = dataclasses.replace(row.envelope, message_id="<another@example.com>")
+        return dataclasses.replace(row, envelope=envelope)
+
+    return rewrite
+
+
+def the_minimal_row(cache: sqlite3.Connection) -> sqlite3.Row:
+    """Read the cache's one minimal row.
+
+    Args:
+        cache: The cache.
+
+    Returns:
+        The row.
+    """
+    (row,) = query(cache, "SELECT * FROM server_messages WHERE unreadable_headers = 1")
+    return row
+
+
+#: A message with no Message-ID. Off Gmail it has no identity, in a minimal row as in a header row.
+NO_MESSAGE_ID = crlf("From: Ines Moreau <ines@example.com>\nSubject: No id\n\nHello.\n")
+
+
+@pytest.mark.parametrize(
+    ("gmail", "raw", "subject"),
+    [
+        pytest.param(False, note(1), "Note 1", id="plain"),
+        pytest.param(True, note(1), "Note 1", id="gmail"),
+        pytest.param(False, NO_MESSAGE_ID, "No id", id="no-message-id"),
+    ],
+)
+def test_a_minimal_row_whose_headers_now_read_becomes_a_header_row(
+    cache: sqlite3.Connection,
+    clock: Clock,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    gmail: bool,
+    raw: bytes,
+    subject: str,
+) -> None:
+    """A retry gives a message the header row it lacked, in place of its minimal row.
+
+    New mail makes the next sync look in the folder, and the retry asks for the minimal row's
+    header row alone, after the new mail's. The row keeps its place and its identity, so it still
+    matches the message's other rows and its vault copy, and it holds what a header row fetched
+    afresh holds, column for column. That holds for a message with no Message-ID too, whose
+    identity is NULL off Gmail, before the retry and after. It isn't new mail: the folder's new
+    count is the mail that arrived. The log names its UID. Once it is read, the folder has
+    nothing left to retry.
+    """
+    server = FakeImapServer(gmail=True) if gmail else plain_server()
+    folder = "[Gmail]/All Mail" if gmail else "INBOX"
+    for message in (note(0), raw, note(2)):
+        server.add_message("INBOX", message, flags={"\\Seen"}, internal_date=WHEN)
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2})).swept
+    before = the_minimal_row(cache)
+    server.add_message("INBOX", note(3), internal_date=WHEN)
+    server.calls.clear()
+
+    with caplog.at_level(logging.INFO, logger="mail_archive"):
+        result = run(server, cache, clock)
+
+    assert result.swept
+    (synced,) = [one for one in result.folders if one.folder == folder]
+    assert (synced.new, synced.changed, synced.unreadable) == (1, 0, 0)
+    assert [call.uids for call in server.calls.matching("fetch_headers")] == [(4,), (2,)]
+    assert server.calls.count("fetch_identities") == 0
+    after = messages(cache, folder)[1]
+    assert (after["id"], after["uid"], after["unreadable_headers"]) == (before["id"], 2, 0)
+    identity = message_identity(  # None for the message with no Message-ID.
+        gm_msgid=before["gm_msgid"],
+        message_id=parse_header_fields(raw).get("message-id"),
+        size=len(raw),
+    )
+    assert after["identity"] == before["identity"] == identity
+    assert after["subject"] == subject
+    assert folder_row(cache, folder)["last_header_retry"] == stamp(clock)
+    assert f"read the header row of UID 2 of {folder}" in caplog.text
+    clean = connect(tmp_path / "clean.db", CACHE)
+    try:
+        assert run(server, clean, clock).swept
+        fresh = messages(clean, folder)[1]
+    finally:
+        clean.close()
+    assert fresh["uid"] == 2
+    ignored = {"id", "folder_id"}
+    assert {key: after[key] for key in after.keys() if key not in ignored} == {
+        key: fresh[key] for key in fresh.keys() if key not in ignored
+    }
+
+    clock.advance(HEADER_RETRY_INTERVAL)
+    server.add_message("INBOX", note(4), internal_date=WHEN)
+    server.calls.clear()
+    assert run(server, cache, clock).swept
+    assert [call.uids for call in server.calls.matching("fetch_headers")] == [(5,)]
+
+
+@pytest.mark.parametrize(
+    ("doctor", "logged"),
+    [
+        pytest.param(
+            lambda s: Doctored(s, drop_rows={2}),
+            "UID 2 of INBOX keeps its minimal row: its header row still can't be read",
+            id="still-unreadable",
+        ),
+        pytest.param(
+            lambda s: Doctored(s, rows=unstorable_subject(2)),
+            "UID 2 of INBOX keeps its minimal row: its header row still can't be stored",
+            id="still-unstorable",
+        ),
+        pytest.param(
+            lambda s: Doctored(s, rows=another_message_id(2)),
+            "UID 2 of INBOX keeps its minimal row: its header row gives it another identity",
+            id="another-identity",
+        ),
+    ],
+)
+def test_a_retry_that_fails_keeps_the_minimal_row_and_the_message_present(
+    cache: sqlite3.Connection,
+    clock: Clock,
+    caplog: pytest.LogCaptureFixture,
+    doctor: Callable[[FakeImapSession], ImapSession],
+    logged: str,
+) -> None:
+    """A header row that still can't be read or stored, or has another identity, changes nothing.
+
+    The minimal row stays as it was, column for column, so the message keeps the identity that
+    matches its other rows and its vault copy, and stays present: the folder and the account's
+    sweep complete. The log says why, without quoting the row: a row that still can't be read or
+    stored at DEBUG, another identity at WARNING. The folder's line says none was read, and the
+    retry counts as the day's.
+    """
+    server = plain_server()
+    for number in range(3):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2})).swept
+    before = the_minimal_row(cache)
+    server.add_message("INBOX", note(3), internal_date=WHEN)
+    server.calls.clear()
+
+    with caplog.at_level(logging.DEBUG, logger="mail_archive"):
+        result = run(server, cache, clock, doctor=doctor)
+
+    assert result.swept
+    assert not failed(result)
+    (inbox,) = [folder for folder in result.folders if folder.folder == "INBOX"]
+    assert (inbox.new, inbox.unreadable) == (1, 1)
+    assert [call.uids for call in server.calls.matching("fetch_headers")] == [(4,), (2,)]
+    assert dict(the_minimal_row(cache)) == dict(before)
+    assert uids(cache, "INBOX") == [1, 2, 3, 4]
+    assert present_in(cache, "<note-1@example.com>") == ["INBOX"]
+    assert complete_sweep(cache) == stamp(clock)
+    assert folder_row(cache, "INBOX")["last_header_retry"] == stamp(clock)
+    assert logged in caplog.text
+    assert "retried the minimal rows in INBOX: read 0 of 1" in caplog.text
+    assert LONE_SURROGATE not in caplog.text
+
+
+def test_a_row_changed_during_its_retry_is_left_as_it_is(
+    cache: sqlite3.Connection, clock: Clock, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A minimal row that something else changes during the retry isn't written over, or blamed.
+
+    Here another connection to the cache marks it no longer present just before its header row is
+    fetched again, as a write from the TUI might once Phase 2 lets it change mail. The account's
+    lock keeps out other syncs, not other writers. The retry then writes nothing for it, and the
+    log says it changed, not that its header row gives it another identity.
+    """
+    server = plain_server(without={"CONDSTORE"})
+    for number in range(3):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2})).swept
+    elsewhere = connect(tmp_path / "cache.db", CACHE)
+    server.before(
+        "fetch_headers",
+        lambda: elsewhere.execute("UPDATE server_messages SET present = 0 WHERE uid = 2"),
+        folder="INBOX",
+    )
+    clock.advance(FULL_FLAGS_INTERVAL)
+    server.calls.clear()
+
+    try:
+        with caplog.at_level(logging.INFO, logger="mail_archive"):
+            result = run(server, cache, clock)
+    finally:
+        elsewhere.close()
+
+    assert not failed(result)
+    assert [call.uids for call in server.calls.matching("fetch_headers")] == [(2,)]
+    (row,) = messages(cache, "INBOX", present=False)
+    assert (row["uid"], row["unreadable_headers"], row["subject"]) == (2, 1, None)
+    assert "UID 2 of INBOX wasn't read again: its row changed during the sync" in caplog.text
+    assert "another identity" not in caplog.text
+
+
+def test_rows_that_still_cant_be_read_add_one_line_to_the_log_for_their_folder(
+    cache: sqlite3.Connection, clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """At the default level, a retry logs one line for its folder, however many rows stay unread.
+
+    So a minimal row that stays unreadable doesn't add a line of sync's own to every day's log.
+    At DEBUG, which --verbose sets, each one is named.
+    """
+    server = plain_server()
+    for number in range(4):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2, 3})).swept
+    server.add_message("INBOX", note(4), internal_date=WHEN)
+    caplog.clear()
+
+    with caplog.at_level(logging.DEBUG, logger="mail_archive"):
+        assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2, 3})).swept
+
+    logged = [
+        (record.levelno, record.getMessage())
+        for record in caplog.records
+        if record.name == "mail_archive.core.sync"
+    ]
+    assert [message for level, message in logged if level >= logging.INFO] == [
+        "retried the minimal rows in INBOX: read 0 of 2",
+        "synced INBOX: 1 new, 0 changed, 0 removed",
+        "completed a sweep of work",
+    ]
+    assert [message for level, message in logged if level == logging.DEBUG] == [
+        "UID 2 of INBOX keeps its minimal row: its header row still can't be read",
+        "UID 3 of INBOX keeps its minimal row: its header row still can't be read",
+    ]
+
+
+def test_a_refused_retry_keeps_the_minimal_row_and_the_folder_completes(
+    cache: sqlite3.Connection, clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A server that refuses the retry, with NO or BAD, changes neither the row nor the result.
+
+    Here the hourly flags fetch, on a server without CONDSTORE, is what makes the sync look in
+    the folder. The refusal is logged, the minimal row stays, its message stays present, and the
+    folder and the account's sweep complete, as if no retry had been due. The refused retry
+    counts as the day's, so the next hourly look in the folder doesn't send another.
+    """
+    server = plain_server(without={"CONDSTORE"})
+    for number in range(3):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2})).swept
+    before = the_minimal_row(cache)
+    server.fail("fetch_headers", folder="INBOX", error=ImapCommandError)
+    clock.advance(FULL_FLAGS_INTERVAL)
+    server.calls.clear()
+
+    with caplog.at_level(logging.WARNING, logger="mail_archive"):
+        result = run(server, cache, clock)
+
+    assert result.swept
+    assert result.error is None
+    (inbox,) = [folder for folder in result.folders if folder.folder == "INBOX"]
+    assert (inbox.error, inbox.new, inbox.changed, inbox.unreadable) == (None, 0, 0, 1)
+    assert [call.uids for call in server.calls.matching("fetch_headers")] == [(2,)]
+    assert dict(the_minimal_row(cache)) == dict(before)
+    assert present_in(cache, "<note-1@example.com>") == ["INBOX"]
+    inbox_row = folder_row(cache, "INBOX")
+    assert (inbox_row["stale"], inbox_row["last_complete_sweep"]) == (0, stamp(clock))
+    assert inbox_row["last_header_retry"] == stamp(clock)
+    assert complete_sweep(cache) == stamp(clock)
+    assert "the server refused to fetch header rows again in INBOX" in caplog.text
+
+    clock.advance(FULL_FLAGS_INTERVAL)
+    server.calls.clear()
+    assert run(server, cache, clock).swept
+    assert [call.uids for call in server.calls.matching("fetch_flags", folder="INBOX")] == [(1, 3)]
+    assert server.calls.count("fetch_headers") == 0
+
+
+def test_a_retry_that_drops_the_connection_waits_a_day_for_the_next(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A connection that drops during the retry stops the sync, as it would anywhere.
+
+    The minimal row stays, and its message present. The folder is synced again by the next sync,
+    but its retry isn't sent again: the stamp is written before the fetch, so even a retry that
+    always drops the connection costs at most one sync a day.
+    """
+    server = plain_server(without={"CONDSTORE"})
+    for number in range(3):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2})).swept
+    before = the_minimal_row(cache)
+    server.fail("fetch_headers", folder="INBOX")  # A dropped connection, by default.
+    clock.advance(FULL_FLAGS_INTERVAL)
+
+    result = run(server, cache, clock)
+
+    assert result.error is not None
+    assert failed(result) == {"INBOX"}
+    assert not result.swept
+    assert dict(the_minimal_row(cache)) == dict(before)
+    assert folder_row(cache, "INBOX")["stale"] == 1
+    assert folder_row(cache, "INBOX")["last_header_retry"] == stamp(clock)
+
+    server.calls.clear()
+    assert run(server, cache, clock).swept
+    assert [call.uids for call in server.calls.matching("fetch_flags", folder="INBOX")] == [(1, 3)]
+    assert server.calls.count("fetch_headers") == 0
+    assert present_in(cache, "<note-1@example.com>") == ["INBOX"]
+    assert complete_sweep(cache) == stamp(clock)
+
+
+@pytest.mark.parametrize(
+    ("without", "later"),
+    [
+        pytest.param((), timedelta(days=2), id="condstore"),
+        pytest.param(("CONDSTORE",), FULL_FLAGS_INTERVAL - timedelta(minutes=1), id="no-condstore"),
+    ],
+)
+def test_a_quiet_sync_sends_no_retry(
+    cache: sqlite3.Connection, clock: Clock, without: tuple[str, ...], later: timedelta
+) -> None:
+    """A retry rides on a sync that looks in the folder anyway, never in place of STATUS's shortcut.
+
+    So a quiet sync costs one STATUS per folder and nothing else, even with a retry due and a
+    header row that could be read now. Without CONDSTORE, the hourly flags fetch isn't due yet.
+    """
+    server = plain_server(without=without)
+    for number in range(3):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2})).swept
+    clock.advance(later)
+    server.calls.clear()
+
+    result = run(server, cache, clock)
+
+    assert result.swept
+    assert all(folder.unchanged for folder in result.folders)
+    commands = [call.command for call in server.calls if call.command is not None]
+    assert commands == ["LIST", *["STATUS"] * 5, "LOGOUT"]
+    assert the_minimal_row(cache)["uid"] == 2
+    assert folder_row(cache, "INBOX")["last_header_retry"] is None
+
+
+@pytest.mark.parametrize("without", [(), ("CONDSTORE",)], ids=["condstore", "no-condstore"])
+def test_a_folder_retries_at_most_once_a_day(
+    cache: sqlite3.Connection, clock: Clock, without: tuple[str, ...]
+) -> None:
+    """However often syncs look in a folder, its minimal rows' header rows are fetched once a day.
+
+    Here new mail makes each sync look in INBOX, and the header row still can't be read. The
+    first sync that looks retries, and mail arriving during its sweep makes a second round look
+    again, which doesn't. A day less a minute later, a sync that looks doesn't retry either; a
+    day later, one does.
+    """
+    server = plain_server(without=without)
+    for number in range(3):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+
+    def doctor(session: FakeImapSession) -> Doctored:
+        return Doctored(session, drop_rows={2})
+
+    assert run(server, cache, clock, doctor=doctor).swept
+    server.add_message("INBOX", note(3), internal_date=WHEN)
+    server.before(
+        "status", lambda: server.add_message("INBOX", note(4), internal_date=WHEN), folder="Trash"
+    )
+    server.calls.clear()
+
+    assert run(server, cache, clock, doctor=doctor).swept
+    assert [call.uids for call in server.calls.matching("fetch_headers")] == [(4,), (2,), (5,)]
+    first = stamp(clock)
+    assert folder_row(cache, "INBOX")["last_header_retry"] == first
+
+    clock.advance(HEADER_RETRY_INTERVAL - timedelta(minutes=1))
+    server.add_message("INBOX", note(5), internal_date=WHEN)
+    server.calls.clear()
+    assert run(server, cache, clock, doctor=doctor).swept
+    assert [call.uids for call in server.calls.matching("fetch_headers")] == [(6,)]
+    assert folder_row(cache, "INBOX")["last_header_retry"] == first
+
+    clock.advance(timedelta(minutes=1))
+    server.add_message("INBOX", note(6), internal_date=WHEN)
+    server.calls.clear()
+    assert run(server, cache, clock, doctor=doctor).swept
+    assert [call.uids for call in server.calls.matching("fetch_headers")] == [(7,), (2,)]
+    assert folder_row(cache, "INBOX")["last_header_retry"] == stamp(clock)
+    assert the_minimal_row(cache)["uid"] == 2
+
+
+def test_a_folder_no_longer_listed_forgets_when_it_last_retried(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A folder no longer listed forgets its retry's stamp, with the rest of its state.
+
+    So a folder that comes back starts afresh.
+    """
+    server = plain_server()
+    for number in range(3):
+        server.add_message("Archive", note(number), internal_date=WHEN)
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2})).swept
+    server.add_message("Archive", note(3), internal_date=WHEN)
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2})).swept
+    assert folder_row(cache, "Archive")["last_header_retry"] == stamp(clock)
+
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, hide={"Archive"})).swept
+
+    assert folder_row(cache, "Archive")["last_header_retry"] is None
 
 
 # --- Gmail ------------------------------------------------------------------------------------
@@ -2126,6 +2554,63 @@ def test_a_progress_callback_can_cancel_the_sync(cache: sqlite3.Connection, cloc
     assert account_sweep(cache) is None
     assert run(server, cache, clock).swept
     assert uids(cache, "INBOX") == [1, 2, 3, 4, 5]
+
+
+def test_the_retry_reports_each_batch(cache: sqlite3.Connection, clock: Clock) -> None:
+    """The daily retry reports each batch as it is done, after the new mail's, as that fetch does.
+
+    So a retry over many batches keeps the progress moving, a batch the server refuses included.
+    """
+    server = plain_server()
+    for number in range(5):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2, 3, 4})).swept
+    server.add_message("INBOX", note(5), internal_date=WHEN)
+    server.fail("fetch_headers", folder="INBOX", nth=3, error=ImapCommandError)  # The last batch.
+    events: list[SyncEvent] = []
+
+    run(server, cache, clock, folder="INBOX", progress=events.append, batch_size=2)
+
+    assert events[:-1] == [
+        FolderStarted(ACCOUNT, "INBOX", 1, 1),
+        HeadersFetched(ACCOUNT, "INBOX", 1, 1),
+        HeadersFetchedAgain(ACCOUNT, "INBOX", 2, 3),
+        HeadersFetchedAgain(ACCOUNT, "INBOX", 3, 3),
+    ]
+    assert isinstance(events[-1], FolderFinished)
+    assert [call.uids for call in server.calls.matching("fetch_headers")][-2:] == [(2, 3), (4,)]
+    assert the_minimal_row(cache)["uid"] == 4
+
+
+def test_a_progress_callback_can_cancel_the_retry(cache: sqlite3.Connection, clock: Clock) -> None:
+    """An exception from the callback stops the retry between batches, as it stops any fetch.
+
+    The batch done before it keeps its header rows, the rest stay minimal, and the folder stays
+    stale. The retry already counts as the day's, so the next sync completes without it.
+    """
+    server = plain_server()
+    for number in range(5):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2, 3, 4})).swept
+    server.add_message("INBOX", note(5), internal_date=WHEN)
+
+    class Cancelled(Exception):
+        """The user cancelled."""
+
+    def cancel_after_first_retry_batch(event: SyncEvent) -> None:
+        if isinstance(event, HeadersFetchedAgain):
+            raise Cancelled
+
+    with pytest.raises(Cancelled):
+        run(server, cache, clock, progress=cancel_after_first_retry_batch, batch_size=2)
+
+    assert [row["unreadable_headers"] for row in messages(cache, "INBOX")] == [0, 0, 0, 1, 0, 0]
+    assert folder_row(cache, "INBOX")["stale"] == 1
+    assert folder_row(cache, "INBOX")["last_header_retry"] == stamp(clock)
+    server.calls.clear()
+    assert run(server, cache, clock).swept
+    assert server.calls.count("fetch_headers") == 0
+    assert the_minimal_row(cache)["uid"] == 4
 
 
 def test_the_batch_size_must_be_positive(cache: sqlite3.Connection, clock: Clock) -> None:

@@ -388,6 +388,40 @@ def test_the_cache_uses_wal_a_busy_timeout_and_foreign_keys(tmp_path: Path) -> N
         cache.close()
 
 
+def test_the_header_retry_migration_adds_a_stamp_and_keeps_every_folder(
+    blank: sqlite3.Connection,
+) -> None:
+    """0003 gives every folder an empty retry stamp, and its Down section takes it away again.
+
+    Every folder keeps the rest of its state both ways, and so do the messages, minimal rows
+    included. The database stays consistent both ways.
+    """
+    migrations = load_migrations(CACHE)
+    migrate(blank, migrations, 2)
+    blank.execute("INSERT INTO accounts (id, last_complete_sweep) VALUES ('work', 1)")
+    blank.execute(FOLDER, (1, "INBOX", 7))
+    blank.execute(FOLDER, (2, "Archive", 8))
+    blank.execute(HEADER_ROW, (10, 1, 1))
+    blank.execute(MINIMAL_ROW, (11, 1, 2))
+    folders = blank.execute("SELECT * FROM folders ORDER BY id").fetchall()
+    rows = blank.execute("SELECT * FROM server_messages ORDER BY id").fetchall()
+
+    migrate(blank, migrations, 3)
+
+    assert blank.execute("SELECT * FROM folders ORDER BY id").fetchall() == [
+        (*folder, None) for folder in folders
+    ]
+    assert blank.execute("SELECT * FROM server_messages ORDER BY id").fetchall() == rows
+    assert_consistent(blank)
+    blank.execute("UPDATE folders SET last_header_retry = 1790000000 WHERE id = 1")
+
+    migrate(blank, migrations, 2)
+
+    assert blank.execute("SELECT * FROM folders ORDER BY id").fetchall() == folders
+    assert blank.execute("SELECT * FROM server_messages ORDER BY id").fetchall() == rows
+    assert_consistent(blank)
+
+
 def test_opening_again_changes_nothing(tmp_path: Path) -> None:
     """A migrated database is left alone, with no write lock taken."""
     connect(tmp_path / "cache.db", CACHE).close()

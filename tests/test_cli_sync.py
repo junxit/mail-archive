@@ -870,6 +870,28 @@ def test_sync_shows_progress_on_a_terminal(
     assert "fetched" not in capsys.readouterr().out
 
 
+def test_sync_shows_the_retrys_progress_on_a_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The daily retry's batches show on the same progress line, after the new mail's."""
+    write_config(WORK)
+    server = plain_server()
+    for number in range(3):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    monkeypatch.setattr(
+        cli, "open_session", lambda account: Doctored(server.connect(), drop_rows={2})
+    )
+    assert main(["sync"]) == 0
+    server.add_message("INBOX", note(3), internal_date=WHEN)
+    monkeypatch.setattr(cli, "open_session", lambda account: server.connect())
+    terminal = Terminal()
+    monkeypatch.setattr("sys.stderr", terminal)
+
+    assert main(["sync", "--folder", "INBOX"]) == 0
+
+    shown = terminal.getvalue()
+    assert "\r  INBOX: fetched 1 of 1\r  INBOX: fetched 1 of 1 headers again" in shown
+    assert shown.endswith("\r")
+
+
 def test_open_session_logs_in_as_the_account(monkeypatch: pytest.MonkeyPatch) -> None:
     """The CLI's session uses the account's server, TLS mode, username and stored password."""
     write_config(WORK + 'tls = "starttls"\nusername = "jade"\n')
