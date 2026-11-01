@@ -23,13 +23,14 @@ folder it sweeps:
    (:data:`FULL_FLAGS_INTERVAL`), even when ``STATUS`` shows nothing changed.
 5. Only when every step succeeded does the folder get its new state and its time of last
    complete sweep. A folder that fails stays ``stale``, and the next sync does it again. So does
-   one holding a message that not even the minimal fetch can read: that message is unknown, and
-   unknown never counts as absent.
+   one holding a message that not even the minimal fetch can read, or whose minimal row can't
+   be stored either: that message is unknown, and unknown never counts as absent.
 
 **Headers that can't be read.** The server's reply for a message can be one the session can't
-parse, or hold a number too large to store. Left out, the message would keep its folder, and so
-its account's sweep, from completing for as long as it stays on the server. So sync asks again
-for only what the message's identity and presence need
+parse, or hold something that can't be stored, such as a number too large, or text that isn't
+valid Unicode. Left out, the message would keep its folder, and so its account's sweep, from
+completing for as long as it stays on the server. So sync asks again for only what the
+message's identity and presence need
 (:meth:`~mail_archive.core.imap.ImapSession.fetch_identities`), and stores a minimal row marked
 ``unreadable_headers``: where the message is, its identity, Message-ID and size, and nothing
 else (``migrations/cache/0002_unreadable_headers.sql`` says what it holds). Its identity comes
@@ -358,6 +359,53 @@ def sync_account(
 
 class _OutOfRange(ValueError):
     """A number from the server doesn't fit in an SQLite integer."""
+
+
+#: What building a row, or checking it with _storable(), raises when something in it can't be
+#: stored: a number out of range (_OutOfRange, or OverflowError), or text that isn't valid
+#: Unicode, such as an unpaired surrogate (UnicodeEncodeError, a ValueError).
+_UNSTORABLE = (ValueError, OverflowError)
+
+
+def _storable(values: dict[str, object]) -> dict[str, object]:
+    """Check that SQLite can store a row's values, as sqlite3 binds them.
+
+    sqlite3 stores text as UTF-8, which has no form for an unpaired surrogate, and integers in
+    64 bits. A value that breaks either would fail its whole batch's write, so each row is
+    checked on its own first.
+
+    Args:
+        values: The row's values, by column.
+
+    Returns:
+        The same values.
+
+    Raises:
+        UnicodeEncodeError: If a text value holds an unpaired surrogate.
+        _OutOfRange: If an integer doesn't fit in 64 bits.
+    """
+    for value in values.values():
+        if isinstance(value, str):
+            value.encode("utf-8")
+        elif isinstance(value, int) and not -_INT64 - 1 <= value <= _INT64:
+            raise _OutOfRange(value)
+    return values
+
+
+def _why(error: Exception) -> str:
+    """Say why a row can't be stored, without quoting what is in it (docs/decisions.md, D16).
+
+    Args:
+        error: What building or checking the row raised.
+
+    Returns:
+        The reason, to follow "since".
+    """
+    if isinstance(error, _OutOfRange | OverflowError):
+        return "a number in it is too large"
+    if isinstance(error, UnicodeError):
+        return "it holds text that isn't valid Unicode"
+    return f"building it raised {type(error).__name__}"
 
 
 def _int64(value: int | None) -> int | None:
@@ -1055,8 +1103,9 @@ class _AccountSync:
     ) -> set[int]:
         """Fetch the header rows of new messages, in batches, writing each batch in one go.
 
-        A message whose header row can't be read gets a minimal row instead, from the minimal
-        fetch, written with its batch.
+        A message whose header row can't be read, or can't be stored, gets a minimal row
+        instead, from the minimal fetch, written with its batch. Each row is checked before the
+        batch is written, so one that can't be stored costs only its own message.
 
         Args:
             folder_id: The folder's id in the cache.
@@ -1075,12 +1124,13 @@ class _AccountSync:
             values = []
             for row in rows:
                 try:
-                    values.append(self._row_values(folder_id, uidvalidity, row))
-                except _OutOfRange:
+                    values.append(_storable(self._row_values(folder_id, uidvalidity, row)))
+                except _UNSTORABLE as error:
                     logger.warning(
-                        "left out UID %d of %s: a number in its reply is too large to store",
+                        "left out UID %d of %s: its header row can't be stored, since %s",
                         row.uid,
                         safe_text(name),
+                        _why(error),
                     )
             unread = sorted(set(batch) - {value["uid"] for value in values})
             if unread:
@@ -1099,9 +1149,9 @@ class _AccountSync:
     ) -> list[dict[str, object]]:
         """Make minimal rows for messages whose header rows can't be read, with the minimal fetch.
 
-        A UID that gets no row here either, because the server left it out, refused the fetch
-        or sent a number too large to store, stays unknown: the caller tells whether it is
-        still on the server.
+        A UID that gets no row here either, because the server left it out or refused the
+        fetch, or its minimal row can't be stored either, stays unknown: the caller tells
+        whether it is still on the server.
 
         Args:
             folder_id: The folder's id in the cache.
@@ -1127,16 +1177,17 @@ class _AccountSync:
         values = []
         for row in rows:
             try:
-                values.append(self._identity_values(folder_id, uidvalidity, row))
-            except _OutOfRange:
+                values.append(_storable(self._identity_values(folder_id, uidvalidity, row)))
+            except _UNSTORABLE as error:
                 logger.warning(
-                    "left out UID %d of %s: a number in its minimal fetch is too large to store",
+                    "left out UID %d of %s: its minimal row can't be stored either, since %s",
                     row.uid,
                     safe_text(name),
+                    _why(error),
                 )
                 continue
             logger.warning(
-                "cached UID %d of %s by its identity alone, since its header row couldn't be read",
+                "cached UID %d of %s by its identity alone: its header row can't be read or stored",
                 row.uid,
                 safe_text(name),
             )

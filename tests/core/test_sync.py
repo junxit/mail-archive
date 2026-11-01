@@ -460,6 +460,30 @@ def interrupt() -> None:
     raise KeyboardInterrupt
 
 
+#: An unpaired surrogate, which UTF-8, and so SQLite, has no form for. Made from its code point,
+#: so none sits in this file.
+LONE_SURROGATE = chr(0xD800)
+
+
+def unstorable_subject(uid: int) -> Callable[[HeaderRow], HeaderRow]:
+    """Make a rewrite that gives one message's header row a subject that can't be stored.
+
+    Args:
+        uid: The message's UID.
+
+    Returns:
+        The rewrite, for Doctored's ``rows``.
+    """
+
+    def rewrite(row: HeaderRow) -> HeaderRow:
+        if row.uid != uid:
+            return row
+        envelope = dataclasses.replace(row.envelope, subject=f"Invoice {LONE_SURROGATE}")
+        return dataclasses.replace(row, envelope=envelope)
+
+    return rewrite
+
+
 # --- Partial sweeps: none of these may complete the account's sweep -------------------------
 
 
@@ -1098,6 +1122,40 @@ def test_an_identity_too_big_to_store_costs_only_its_message(
     assert not result.swept
 
 
+def test_a_minimal_row_that_cant_be_stored_either_keeps_the_folder_incomplete(
+    cache: sqlite3.Connection, clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A minimal row that can't be stored counts as the minimal fetch failing, for any reason.
+
+    Here both rows of message 2 hold an unpaired surrogate, its subject and its Message-ID. It
+    is unknown, never absent: its folder fails, the rest of the folder is cached, and no sweep
+    completes. The log names its UID, and quotes neither.
+    """
+    server = plain_server()
+    for number in range(3):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+
+    def unstorable_id(row: IdentityRow) -> IdentityRow:
+        if row.uid != 2:
+            return row
+        return dataclasses.replace(row, message_id=f"<{LONE_SURROGATE}@example.com>")
+
+    def doctor(session: FakeImapSession) -> Doctored:
+        return Doctored(session, rows=unstorable_subject(2), identities=unstorable_id)
+
+    with caplog.at_level(logging.WARNING, logger="mail_archive"):
+        result = run(server, cache, clock, doctor=doctor)
+
+    assert failed(result) == {"INBOX"}
+    assert not result.swept
+    assert uids(cache, "INBOX") == [1, 3]
+    assert folder_row(cache, "INBOX")["stale"] == 1
+    assert account_sweep(cache) is None
+    assert "UID 2 of INBOX: its header row can't be stored" in caplog.text
+    assert "UID 2 of INBOX: its minimal row can't be stored either" in caplog.text
+    assert LONE_SURROGATE not in caplog.text
+
+
 # --- What a sync caches ---------------------------------------------------------------------
 
 
@@ -1717,6 +1775,35 @@ def test_a_header_row_too_big_to_store_still_gets_a_minimal_row(
     first, second = messages(cache, "[Gmail]/All Mail")
     assert (first["unreadable_headers"], second["unreadable_headers"]) == (1, 0)
     assert first["identity"] == f"gm:{first['gm_msgid']}"
+
+
+def test_a_header_row_that_cant_be_stored_gets_a_minimal_row(
+    cache: sqlite3.Connection, clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Any header row that can't be stored counts as unreadable, so it gets a minimal row.
+
+    Here message 2's subject holds an unpaired surrogate, as one decoded some other way than
+    decode_text() could: UTF-8 has no form for it, so it would fail the whole batch's write.
+    Each row is checked first, so only that message falls back to a minimal row, with the
+    identity its header row would have had, and the sweep completes. The log doesn't quote it.
+    """
+    server = plain_server()
+    for number in range(3):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+
+    with caplog.at_level(logging.WARNING, logger="mail_archive"):
+        result = run(server, cache, clock, doctor=lambda s: Doctored(s, rows=unstorable_subject(2)))
+
+    assert result.swept
+    assert not failed(result)
+    rows = messages(cache, "INBOX")
+    assert [row["unreadable_headers"] for row in rows] == [0, 1, 0]
+    assert [row["subject"] for row in rows] == ["Note 0", None, "Note 2"]
+    assert rows[1]["identity"] == message_identity(
+        gm_msgid=None, message_id="<note-1@example.com>", size=len(note(1))
+    )
+    assert "UID 2 of INBOX: its header row can't be stored" in caplog.text
+    assert LONE_SURROGATE not in caplog.text
 
 
 def test_a_message_without_a_message_id_gets_a_minimal_row_without_an_identity(

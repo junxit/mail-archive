@@ -308,8 +308,10 @@ each folder in an account:
    and the other three fields let Insights tell automated mail apart. The session takes explicit
    UIDs rather than `<last+1>:*`, which returns the newest message even when nothing is new.
 
-   A message whose header row can't be read, because its reply can't be parsed or holds a number
-   too large to store, gets a minimal row instead. One more `UID FETCH <those UIDs> (RFC822.SIZE
+   A message whose header row can't be read, because its reply can't be parsed, or can't be
+   stored, because it holds a number too large or text that isn't valid Unicode, such as an
+   unpaired surrogate, gets a minimal row instead. Each row is checked before its batch is
+   written, so it costs only its own message. One more `UID FETCH <those UIDs> (RFC822.SIZE
    BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])`, with `X-GM-MSGID` on Gmail, gets what its identity
    and presence need, and the row, written with its batch, is marked `unreadable_headers`. A
    reply whose header section is missing, or doesn't end in a line break, as an empty or cut-off
@@ -328,8 +330,8 @@ each folder in an account:
    longer present. (QRESYNC `VANISHED` can come later if it's worth it.)
 6. **Done.** Only when every step succeeded does the folder get its new state and the time of its
    last complete sweep. A folder that fails stays stale, and the next sync does it again. So does
-   one holding a message that not even the minimal fetch can read, or whose minimal row's own
-   numbers can't be stored: that message is unknown, and unknown never counts as absent.
+   one holding a message that not even the minimal fetch can read, or whose minimal row can't
+   be stored either: that message is unknown, and unknown never counts as absent.
 7. **Live updates.** IDLE on INBOX while the TUI is open (Phase 2).
 
 **Complete account sweeps.** Only a complete sweep of the account can produce the "only copy"

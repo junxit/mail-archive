@@ -163,12 +163,13 @@ from there.
   to a folder the sync didn't reach. A folder that drops out of the server's folder list counts
   as gone only once the list has been read again and agrees.
 - **Headers that can't be read.** Now and then a server describes a message in a way
-  mail-archive can't read, or with a number too large to store. Such a message still counts as
-  on the server: sync fetches just its size and Message-ID (on Gmail, its X-GM-MSGID too), which
-  is enough to identify it, and caches only that, so the sweep can complete. The cache has no
-  subject, sender, date or flags for it. Each sync names the folders that hold such messages,
-  with how many, and the log names each one's UID when it is first found. A message that can't
-  be read even that far fails its folder, so no sweep completes while it stays on the server.
+  mail-archive can't read, or with something it can't store, such as a number too large. Such a
+  message still counts as on the server: sync fetches just its size and Message-ID (on Gmail, its
+  X-GM-MSGID too), which is enough to identify it, and caches only that, so the sweep can
+  complete. The cache has no subject, sender, date or flags for it. Each sync names the folders
+  that hold such messages, with how many, and the log names each one's UID when it is first
+  found. A message that can't be read even that far fails its folder, so no sweep completes while
+  it stays on the server.
 - **Gmail.** Sync reads All Mail, Spam and Trash; INBOX and labels are views of All Mail. If
   Gmail's settings hide Spam or Trash from IMAP, sync warns, because it can't complete a sweep
   without them. Turn on "Show in IMAP" for both, in Gmail's settings under Labels.
