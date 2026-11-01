@@ -350,8 +350,9 @@ Spam are swept too, "only copy" means the message is gone from every folder. Gma
 to show Trash or Spam over IMAP; then the mail there can't be counted, and no sweep is complete
 until it shows them again. Its "Folder size limits" setting can also cut each IMAP folder to its
 newest 1,000, 2,000, 5,000 or 10,000 messages, and `STATUS` and `SEARCH` agree with the cut, so
-older mail would look gone. While All Mail shows exactly one of those counts, no sweep is
-complete, and sync says why; a mailbox that really holds that many waits for its next message.
+older mail would look gone. While All Mail, Trash or Spam shows exactly one of those counts, no
+sweep is complete, and sync names the folder; one that really holds that many waits until its
+count changes. Trash matters as much as All Mail here, since mail in it is still on the server.
 
 **Identity.** `core/identity.py` holds the one definition of a message's identity: its
 `X-GM-MSGID` on Gmail, else its normalized Message-ID plus its RFC822.SIZE. Each cached row

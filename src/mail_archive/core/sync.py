@@ -37,8 +37,8 @@ completely swept only while ``accounts.last_complete_sweep`` is set and ``dirty`
 **Gmail.** INBOX and labels are views of All Mail, so only the ``\\All``, ``\\Trash`` and
 ``\\Junk`` folders are swept, and labels come from ``X-GM-LABELS`` (D2). If Gmail is set not to
 show Trash or Spam over IMAP, mail there can't be counted, and no sweep is complete. Nor is one
-while All Mail holds exactly one of :data:`GMAIL_FOLDER_LIMITS`, the counts that Gmail's "Folder
-size limits" setting can cut a folder to, hiding its older mail.
+while All Mail, Trash or Spam holds exactly one of :data:`GMAIL_FOLDER_LIMITS`, the counts that
+Gmail's "Folder size limits" setting can cut a folder to, hiding its older mail.
 
 **Interruptions.** Every write is a transaction, so Ctrl-C, or an exception raised by the
 progress callback to cancel, leaves the cache consistent. What was fetched stays; the folder
@@ -95,8 +95,8 @@ LOCK_DIR = "locks"
 GMAIL_SWEPT = ("\\All", "\\Trash", "\\Junk")
 
 #: The counts Gmail's "Folder size limits" setting can cut each IMAP folder to, keeping the
-#: newest messages. STATUS and SEARCH agree with the cut, so All Mail at exactly one of them may
-#: be hiding older mail, and no sweep is complete.
+#: newest messages. STATUS and SEARCH agree with the cut, so a swept folder (All Mail, Trash or
+#: Spam) at exactly one of them may be hiding older mail, and no sweep is complete.
 GMAIL_FOLDER_LIMITS = frozenset({1_000, 2_000, 5_000, 10_000})
 
 _GMAIL_NAMES = {"\\All": "All Mail", "\\Trash": "Trash", "\\Junk": "Spam"}
@@ -713,26 +713,34 @@ class _AccountSync:
         return None
 
     def _size_limited(self) -> str | None:
-        """Say whether Gmail's folder size limit may be hiding mail from All Mail.
+        """Say whether Gmail's folder size limit may be hiding mail from a swept folder.
 
-        Called once a sweep's rounds are done, when the cache's count for All Mail is the one
-        that the last ``STATUS`` reported.
+        The limit applies to every IMAP folder, and Trash and Spam count as much as All Mail:
+        mail in them is still on the server. Called once a sweep's rounds are done, when the
+        cache's count for each folder is the one that the last ``STATUS`` reported.
 
         Returns:
-            The problem, or None.
+            The problem, naming each folder at a limit, or None.
         """
-        row = self.cache.execute(
-            "SELECT messages FROM folders "
-            "WHERE account = ? AND special_use = ? AND listed = 1 AND swept = 1",
-            (self.account, "\\All"),
-        ).fetchone()
-        if row is None or row[0] not in GMAIL_FOLDER_LIMITS:
+        counts = dict(
+            self.cache.execute(
+                "SELECT special_use, messages FROM folders "
+                "WHERE account = ? AND listed = 1 AND swept = 1",
+                (self.account,),
+            ).fetchall()
+        )
+        capped = [
+            f"{_GMAIL_NAMES[use]} ({counts[use]:,} messages)"
+            for use in GMAIL_SWEPT
+            if counts.get(use) in GMAIL_FOLDER_LIMITS
+        ]
+        if not capped:
             return None
         return (
-            f"Gmail's All Mail shows exactly {row[0]:,} messages over IMAP, a limit that Gmail's "
-            "'Folder size limits' setting can set, so older mail may be hidden; choose 'Do not "
-            "limit the number of messages in an IMAP folder' in Gmail's settings, under "
-            "Forwarding and POP/IMAP"
+            f"Gmail's {' and '.join(capped)} {'shows' if len(capped) == 1 else 'each show'} "
+            "exactly a count that Gmail's 'Folder size limits' setting can cut an IMAP folder "
+            "to, so older mail may be hidden; choose 'Do not limit the number of messages in an "
+            "IMAP folder' in Gmail's settings, under Forwarding and POP/IMAP"
         )
 
     # --- One folder -------------------------------------------------------------------------

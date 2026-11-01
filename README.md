@@ -166,8 +166,9 @@ leaves the cache consistent, and the next sync carries on from there.
 - **Gmail's folder size limits.** Gmail's "Folder size limits" setting, under Forwarding and
   POP/IMAP, can show each IMAP folder only its newest 1,000, 2,000, 5,000 or 10,000 messages,
   which hides older mail from sync. Leave it at "Do not limit the number of messages in an IMAP
-  folder". When All Mail shows exactly one of those counts, sync warns and doesn't complete the
-  sweep, even if the mailbox really holds that many; the next message to arrive ends that.
+  folder". When All Mail, Trash or Spam shows exactly one of those counts, sync warns, naming the
+  folder, and doesn't complete the sweep, even if the folder really holds that many, until its
+  count changes. Trash matters as much as All Mail: mail there is still on the server.
 
 ---
 
