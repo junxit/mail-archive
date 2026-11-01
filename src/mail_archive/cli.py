@@ -560,9 +560,34 @@ def _chosen(config: Config, account_id: str | None, path: Path) -> list[Account]
     raise ConfigError(path, "accounts", f"there's no account with the id {account_id!r}")
 
 
+def _check_usage(args: argparse.Namespace, backends: Backends) -> None:
+    """Refuse a command whose arguments the config file alone shows can't work.
+
+    A demo run checks this before it builds its demo, which takes seconds, so that a mistyped
+    command says so at once. The command checks the same again, with the same functions, as it
+    starts.
+
+    Raises:
+        ConfigError: If the command names an account the config file doesn't list, or the
+            file can't be read.
+        _UsageError: If its options can't go together.
+    """
+    check = getattr(args, "check", None)
+    if check is not None:
+        check(args, load_config(backends.config_path, check_vault=False))
+
+
+def _named_account(args: argparse.Namespace, config: Config) -> list[Account]:
+    """Find the account ``account test`` or ``account remove`` names, if it names one.
+
+    Raises:
+        ConfigError: If no account has the id.
+    """
+    return _chosen(config, args.id, config.path)
+
+
 def _account_test(args: argparse.Namespace, backends: Backends) -> int:
-    path = backends.config_path
-    accounts = _chosen(_load(path, check_vault=False), args.id, path)
+    accounts = _named_account(args, _load(backends.config_path, check_vault=False))
     if not accounts:
         print("No accounts yet. Add one with: mail-archive account add", file=sys.stderr)
         return 1
@@ -583,14 +608,24 @@ def _account_test(args: argparse.Namespace, backends: Backends) -> int:
     return 0 if passed else 1
 
 
+def _sync_accounts(args: argparse.Namespace, config: Config) -> list[Account]:
+    """Pick the accounts ``sync`` works on, and check its options against them.
+
+    Raises:
+        ConfigError: If no account has the id ``--account`` gives.
+        _UsageError: If ``--folder`` doesn't say which account the folder is in.
+    """
+    accounts = _chosen(config, args.account, config.path)
+    if args.folder is not None and len(accounts) > 1:
+        raise _UsageError("--folder needs --account, to say which account the folder is in")
+    return accounts
+
+
 def _sync(args: argparse.Namespace, backends: Backends) -> int:
-    path = backends.config_path
-    accounts = _chosen(_load(path), args.account, path)
+    accounts = _sync_accounts(args, _load(backends.config_path))
     if not accounts:
         print("No accounts yet. Add one with: mail-archive account add", file=sys.stderr)
         return 1
-    if args.folder is not None and len(accounts) > 1:
-        raise _UsageError("--folder needs --account, to say which account the folder is in")
     progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
     with contextlib.closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
         outcomes = [
