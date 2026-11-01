@@ -175,9 +175,13 @@ class SaslLogin:
         mechanism: The mechanism, such as ``"XOAUTH2"``. The server must offer it as
             ``AUTH=<mechanism>``.
         respond: Called with each challenge the server sends, decoded from base64. It returns
-            the response, which is base64-encoded for it, or None to cancel. It shouldn't raise:
-            the login then fails with a :class:`RuntimeError` that names only the type of what it
-            raised. The repr leaves it out.
+            the response, which is base64-encoded for it, or None to cancel. It shouldn't
+            raise, because the login can't tell what it raises from imaplib's own errors: a
+            ``ValueError`` reads as a reply that couldn't be read, and an ``OSError`` or an
+            imaplib error as the connection failing or the server refusing the login. Anything
+            else is replaced as any unexpected exception during the login is: an ``Exception``
+            by a :class:`RuntimeError` that names only its type, and control flow, such as a
+            ``KeyboardInterrupt``, by a fresh one of its kind. The repr leaves it out.
     """
 
     mechanism: str
