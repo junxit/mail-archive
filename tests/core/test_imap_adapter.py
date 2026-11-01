@@ -6,7 +6,10 @@ and replies that a well-behaved server never sends.
 """
 
 import base64
+import contextlib
+import io
 import logging
+import re
 import socket
 import ssl
 import sys
@@ -15,9 +18,13 @@ from datetime import datetime, timedelta, timezone
 
 import imapclient
 import pytest
+import rich
+from imapclient.exceptions import LoginError
 from imapclient.imapclient import Quota
+from rich.console import Console
+from rich.traceback import Traceback
 
-from mail_archive.core import imap_adapter
+from mail_archive.core import imap_adapter, imap_guard
 from mail_archive.core.imap import (
     ImapCommandError,
     ImapConnectionError,
@@ -141,6 +148,57 @@ def leaked(text: str, username: str, password: str) -> list[str]:
         base64.b64encode(message).decode(),
     ]
     return [form for form in forms if form in text]
+
+
+def shown(error: BaseException) -> str:
+    """Show an error as Textual's crash screen does, and whatever else its frames hold.
+
+    The crash screen renders the traceback with every frame's local variables, through Rich, as
+    ``App._fatal_error`` does. To that this adds the repr of each exception in the chain,
+    followed through ``__cause__`` and ``__context__`` whether or not the context is suppressed,
+    and of the locals of every frame in each one's traceback. For an IMAP client among those
+    locals, it adds the client's attributes and its connection's too, such as imaplib's record
+    of the lines it sent.
+
+    Args:
+        error: The error.
+
+    Returns:
+        The text.
+    """
+    screen = io.StringIO()
+    Console(file=screen, width=1_000, color_system=None).print(
+        Traceback.from_exception(
+            type(error),
+            error,
+            error.__traceback__,
+            width=None,
+            show_locals=True,
+            locals_max_length=5,
+            suppress=[rich],
+        )
+    )
+    parts = [screen.getvalue()]
+    chain: list[BaseException | None] = [error]
+    seen: list[BaseException] = []
+    while chain:
+        link = chain.pop()
+        if link is None or any(link is other for other in seen):
+            continue
+        seen.append(link)
+        parts.append(repr(link))
+        trace = link.__traceback__
+        while trace is not None:
+            frame_locals = dict(trace.tb_frame.f_locals)
+            parts.append(repr(frame_locals))
+            parts += [
+                repr(vars(value)) + repr(vars(value._imap))
+                for value in frame_locals.values()
+                if isinstance(value, imapclient.IMAPClient)
+            ]
+            trace = trace.tb_next
+        chain += [link.__cause__, link.__context__]
+    return "\n".join(parts)
 
 
 # Every IMAPClient method that writes, and every fetch that sets \Seen.
@@ -371,18 +429,21 @@ def test_a_password_login_cant_send_is_refused_unsent(
     assert caught.value.__context__ is None
 
 
+@pytest.mark.parametrize("disabled", [False, True], ids=["LOGIN allowed", "LOGINDISABLED"])
 @pytest.mark.parametrize("field", ["username", "password"])
 def test_a_login_is_sent_whole_or_refused_unsent(
-    monkeypatch: pytest.MonkeyPatch, field: str
+    monkeypatch: pytest.MonkeyPatch, field: str, disabled: bool
 ) -> None:
     """Whatever character a username or password holds, the guard never has to stop the login.
 
     Printable ASCII and tab go with LOGIN, and every other character outside ASCII with
-    AUTHENTICATE PLAIN, except a lone surrogate. Any other character is refused with
-    ImapLoginError before a byte of the login is sent.
+    AUTHENTICATE PLAIN, except a lone surrogate. When the server disables LOGIN, everything goes
+    with AUTHENTICATE PLAIN, except a NUL or a lone surrogate, which PLAIN can't carry. Any other
+    character is refused with ImapLoginError before a byte of the login is sent.
     """
+    capabilities = CAPABILITIES + (" LOGINDISABLED" if disabled else "")
     for code in (*range(0x100), 0x2028, 0x202E, 0xD800, 0xDFFF, 0xFEFF, 0x65E5, 0x1D11E):
-        server = ScriptedServer()
+        server = ScriptedServer(capabilities=capabilities)
         monkeypatch.setattr(socket, "create_connection", server.accept)
         client = plain_client(login=False)
         sent = len(server.received)
@@ -395,11 +456,15 @@ def test_a_login_is_sent_whole_or_refused_unsent(
             _log_in(client, login, "x:143")
         except ImapLoginError as error:
             message = str(error)
-        except ReadOnlyViolation:
-            pytest.fail(f"the guard had to stop a login holding U+{code:04X}")
-        if code == 0x09 or 0x20 <= code <= 0x7E:
+        except RuntimeError as error:  # What _log_in raises when the guard stops the login.
+            pytest.fail(f"a login holding U+{code:04X} failed: {error}")
+        if code == 0 or 0xD800 <= code <= 0xDFFF:
+            command = None
+        elif disabled:
+            command = "AUTHENTICATE"
+        elif code == 0x09 or 0x20 <= code <= 0x7E:
             command = "LOGIN"
-        elif code < 0x80 or 0xD800 <= code <= 0xDFFF:
+        elif code < 0x80:
             command = None
         else:
             command = "AUTHENTICATE"
@@ -469,6 +534,41 @@ def test_a_login_outside_ascii_needs_auth_plain(monkeypatch: pytest.MonkeyPatch)
     assert bytes(server.received) == sent
 
 
+def test_a_server_that_disables_login_gets_authenticate_plain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A client must not send LOGIN to a server that announces LOGINDISABLED (RFC 9051, section
+    6.2.3), so ASCII credentials go with AUTHENTICATE PLAIN instead, and the session works."""
+    server = ScriptedServer(capabilities=CAPABILITIES + " LOGINDISABLED")
+    monkeypatch.setattr(socket, "create_connection", server.accept)
+    client = plain_client(login=False)
+    _log_in(client, PasswordLogin("ines", PASSWORD), "x:143")
+    assert server.commands == ["AUTHENTICATE"]
+    assert b" AUTHENTICATE PLAIN\r\n" in server.received
+    assert server.sasl_responses == [base64.b64encode(f"\0ines\0{PASSWORD}".encode())]
+    with ReadOnlyImapSession(client) as session:
+        assert session.status("INBOX").messages == 2
+    assert "LOGIN" not in server.commands
+
+
+def test_a_server_that_disables_login_without_auth_plain_gets_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With LOGIN disabled and no AUTH=PLAIN, there is no way left to send the password: nothing
+    of the login is sent, and the error says why."""
+    server = ScriptedServer(capabilities=CAPABILITIES.replace(" AUTH=PLAIN", " LOGINDISABLED"))
+    assert "AUTH=PLAIN" not in server.capabilities
+    monkeypatch.setattr(socket, "create_connection", server.accept)
+    client = plain_client(login=False)
+    sent = bytes(server.received)
+    with pytest.raises(ImapLoginError, match="doesn't offer AUTH=PLAIN") as caught:
+        _log_in(client, PasswordLogin("ines", PASSWORD), "x:143")
+    assert "it disables LOGIN (LOGINDISABLED)" in str(caught.value)
+    assert PASSWORD not in str(caught.value)
+    assert caught.value.__context__ is None
+    assert bytes(server.received) == sent
+
+
 @pytest.mark.parametrize(
     ("username", "password"),
     [
@@ -524,6 +624,20 @@ def test_a_connection_lost_asking_for_auth_plain_is_a_connection_error(
     with pytest.raises(ImapConnectionError, match="failed while logging in"):
         _log_in(client, PasswordLogin("ines", NON_ASCII_PASSWORD), "x:143")
     assert server.commands == ["CAPABILITY"]
+
+
+def test_capabilities_that_cant_be_read_are_a_connection_error(server: ScriptedServer) -> None:
+    """After STARTTLS, IMAPClient asks for the capabilities again before any login, an ASCII one
+    included. If the server answers with only the tagged OK, IMAPClient raises AttributeError.
+    That is an ImapConnectionError instead, chaining nothing, before anything of the login is
+    sent."""
+    client = plain_client(login=False)
+    client._starttls_done = True  # As after STARTTLS, so the capabilities are asked for again.
+    server.replies["CAPABILITY"] = lambda tag, command: b"%s OK done\r\n" % tag.encode()
+    with pytest.raises(ImapConnectionError, match="couldn't read the capabilities") as caught:
+        _log_in(client, PasswordLogin("ines", PASSWORD), "x:143")
+    assert server.commands == ["CAPABILITY"]
+    assert caught.value.__context__ is None
 
 
 @pytest.mark.parametrize(
@@ -592,6 +706,226 @@ def test_a_second_plain_challenge_cancels_the_login(server: ScriptedServer, answ
     assert "refused" not in str(caught.value)
     assert "b'" not in str(caught.value)
     assert leaked(str(caught.value), "ines", NON_ASCII_PASSWORD) == []
+    assert caught.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    ("password", "refused"),
+    [(PASSWORD, False), ("wrong horse", True)],
+    ids=["accepted", "refused"],
+)
+def test_the_connection_keeps_no_record_of_a_login(
+    server: ScriptedServer, password: str, refused: bool
+) -> None:
+    """imaplib keeps the last lines a connection sent and read, for print_log(), and LOGIN's line
+    holds the password in clear. It would stay there while the session lasts, and an exception
+    whose frames hold the client would reach it. The adapter's connections keep no such record.
+    """
+    client = plain_client(login=False)
+    with pytest.raises(ImapLoginError) if refused else contextlib.nullcontext():
+        _log_in(client, PasswordLogin("ines", password), "x:143")
+    assert server.commands == ["LOGIN"]
+    kept = repr(vars(client)) + repr(vars(client._imap))
+    assert leaked(kept, "ines", password) == []
+
+
+def guard_refuses(
+    monkeypatch: pytest.MonkeyPatch, server: ScriptedServer, login: PasswordLogin
+) -> None:
+    """Make the guard refuse the line that carries a login, as a bug in it would.
+
+    That line is LOGIN, or the response to AUTHENTICATE PLAIN's challenge, which the guard then
+    reads as a command. _log_in doesn't expect the guard's ReadOnlyViolation.
+
+    Args:
+        monkeypatch: For the guard.
+        server: The scripted server, unused.
+        login: The login, unused.
+    """
+    monkeypatch.setattr(imap_guard, "ALLOWED_COMMANDS", imap_guard.ALLOWED_COMMANDS - {"LOGIN"})
+    monkeypatch.setattr(imap_guard, "_SASL_RESPONSE", re.compile(rb"(?!)"))
+
+
+def socket_fails(
+    monkeypatch: pytest.MonkeyPatch, server: ScriptedServer, login: PasswordLogin
+) -> None:
+    """Make the socket raise TypeError, as a bug would, when the line that carries a login comes.
+
+    Args:
+        monkeypatch: For the socket.
+        server: The scripted server, which stands in for the socket.
+        login: The login.
+    """
+    sendall = server.sendall
+
+    def failing(data: bytes) -> None:
+        if leaked(data.decode("latin-1"), login.username, login.password):
+            raise TypeError("a bug")
+        sendall(data)
+
+    monkeypatch.setattr(server, "sendall", failing)
+
+
+def raising_while_waiting(
+    make: Callable[[], BaseException],
+) -> Callable[[pytest.MonkeyPatch, ScriptedServer, PasswordLogin], None]:
+    """Make an arrangement that raises while the client waits for the answer to a login it sent.
+
+    Args:
+        make: Makes what to raise, such as KeyboardInterrupt, as Ctrl-C would raise it.
+
+    Returns:
+        The arrangement, which takes a monkeypatch, the scripted server, which stands in for the
+        socket, and the login.
+    """
+
+    def arrange(
+        monkeypatch: pytest.MonkeyPatch, server: ScriptedServer, login: PasswordLogin
+    ) -> None:
+        recv = server.recv
+
+        def waiting(size: int) -> bytes:
+            received = bytes(server.received).decode("latin-1")
+            if leaked(received, login.username, login.password):
+                raise make()
+            return recv(size)
+
+        monkeypatch.setattr(server, "recv", waiting)
+
+    return arrange
+
+
+interrupted = raising_while_waiting(KeyboardInterrupt)  # Ctrl-C
+exiting = raising_while_waiting(lambda: SystemExit(143))  # a SIGTERM handler calling sys.exit()
+
+
+@pytest.mark.parametrize(
+    ("arrange", "raised", "said", "sent"),
+    [
+        (guard_refuses, RuntimeError, "failed with ReadOnlyViolation, a bug in", False),
+        (socket_fails, RuntimeError, "failed with TypeError, a bug in", False),
+        (interrupted, KeyboardInterrupt, "interrupted while logging in to x:143", True),
+        (exiting, SystemExit, "^143$", True),
+    ],
+    ids=["the guard refuses", "a bug", "Ctrl-C", "an exit"],
+)
+@pytest.mark.parametrize(
+    "login",
+    [PasswordLogin("ines", PASSWORD), PasswordLogin("ines", NON_ASCII_PASSWORD)],
+    ids=["LOGIN", "PLAIN"],
+)
+def test_an_unexpected_error_during_the_login_leaves_it_behind(
+    monkeypatch: pytest.MonkeyPatch,
+    server: ScriptedServer,
+    login: PasswordLogin,
+    arrange: Callable[..., None],
+    raised: type[BaseException],
+    said: str,
+    sent: bool,
+) -> None:
+    """Something the login doesn't expect, raised while it is sent, comes up through imaplib's
+    frames, whose locals hold the password, or PLAIN's message. A fresh exception takes its
+    place, from which none of those frames can be reached, so Textual's crash screen, which
+    shows every frame's locals, shows nothing of the login. It says what happened, and Ctrl-C
+    and an exit stay what they are.
+
+    The test's own locals hold the login only as a PasswordLogin, whose repr leaves the password
+    out, so that whatever the check finds came from the login code.
+    """
+    client = plain_client(login=False)
+    arrange(monkeypatch, server, login)
+    with pytest.raises(raised, match=said) as caught:
+        _log_in(client, login, "x:143")
+    text = shown(caught.value)
+    assert "where = 'x:143'" in text  # The crash screen shows the frames' locals...
+    assert leaked(text, login.username, login.password) == []  # ...and nothing of the login.
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    # The guard and the socket stopped the login on its way out; the others came after it went.
+    received = bytes(server.received).decode("latin-1")
+    assert bool(leaked(received, login.username, login.password)) is sent
+    assert ("AUTHENTICATE" in server.commands) is (not login.password.isascii())
+
+
+@pytest.mark.parametrize(
+    ("code", "kept"),
+    [(3, 3), (None, None), ("the user canceled", 1)],
+    ids=["a status", "no status", "a message"],
+)
+def test_an_exit_during_the_login_stays_an_exit(
+    server: ScriptedServer, code: object, kept: int | None
+) -> None:
+    """A SystemExit during the login, from a SASL callback or a signal handler, asks to exit. It
+    isn't a bug, and code that handles Exception mustn't swallow it, so a fresh SystemExit takes
+    its place. It keeps the status, but not a message, which could hold anything: a message
+    exits with status 1, so that becomes the code."""
+
+    def respond(challenge: bytes) -> bytes:
+        raise SystemExit(code)
+
+    with pytest.raises(SystemExit) as caught:
+        _log_in(plain_client(login=False), SaslLogin("PLAIN", respond), "x:143")
+    assert caught.value.code == kept
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+
+
+def ctrl_c(*args: object) -> str:
+    """Stand in for a call that Ctrl-C interrupts.
+
+    Args:
+        *args: Ignored.
+
+    Raises:
+        KeyboardInterrupt: Always.
+    """
+    raise KeyboardInterrupt
+
+
+@pytest.mark.parametrize(
+    ("login", "handled"),
+    [
+        (PasswordLogin("ines", "wrong horse"), "a refusal"),
+        (PasswordLogin("ines", PASSWORD), "a dropped connection"),
+    ],
+    ids=["refused", "dropped"],
+)
+def test_ctrl_c_while_handling_an_error_from_the_login_leaves_it_behind(
+    monkeypatch: pytest.MonkeyPatch, server: ScriptedServer, login: PasswordLogin, handled: str
+) -> None:
+    """Ctrl-C can come while _log_in handles an error from the login, as it reads the error's
+    message or reason. Raised there, the KeyboardInterrupt would chain that error, whose
+    traceback holds imaplib's frames, and with them the password. A fresh KeyboardInterrupt
+    takes its place then too.
+    """
+    if handled == "a refusal":
+        monkeypatch.setattr(LoginError, "__str__", ctrl_c)
+    else:
+        server.replies["LOGIN"] = lambda tag, sent: b""
+        monkeypatch.setattr(imap_adapter, "_reason", ctrl_c)
+    with pytest.raises(KeyboardInterrupt, match="interrupted while logging in to x:143") as caught:
+        _log_in(plain_client(login=False), login, "x:143")
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    assert leaked(shown(caught.value), login.username, login.password) == []
+    assert server.commands == ["LOGIN"]
+
+
+class Halt(BaseException):
+    """Control flow of the tests' own: a BaseException that isn't an Exception."""
+
+
+def test_other_control_flow_during_the_login_stays_its_kind(server: ScriptedServer) -> None:
+    """A BaseException that isn't an Exception, such as asyncio's CancelledError, is control
+    flow, not a bug: a fresh one of the same kind takes its place, built with no arguments."""
+
+    def respond(challenge: bytes) -> bytes:
+        raise Halt("details that could hold the login")
+
+    with pytest.raises(Halt) as caught:
+        _log_in(plain_client(login=False), SaslLogin("PLAIN", respond), "x:143")
+    assert caught.value.args == ()
+    assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
 
 

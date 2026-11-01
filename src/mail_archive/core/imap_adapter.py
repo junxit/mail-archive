@@ -15,9 +15,14 @@ is refused. The Dovecot test harness trusts its own CA through ``verified_contex
 **Logging in** takes a :class:`PasswordLogin` or a :class:`SaslLogin`. A password goes with
 ``LOGIN`` when the username and the password are both ASCII. ``LOGIN`` can't carry a character
 outside ASCII, so otherwise both go with ``AUTHENTICATE PLAIN`` (RFC 4616), in UTF-8, if the
-server offers ``AUTH=PLAIN``. A :class:`SaslLogin` goes with ``AUTHENTICATE``, and OAuth's XOAUTH2
-plugs into it (#26). The password, or a SASL response, goes only to a verified server, and never
-into a log, a message, or an error's context.
+server offers ``AUTH=PLAIN``. They go that way too when the server announces ``LOGINDISABLED``
+once TLS is up, because a client must not send ``LOGIN`` then (RFC 9051, section 6.2.3). A
+:class:`SaslLogin` goes with ``AUTHENTICATE``, and OAuth's XOAUTH2 plugs into it (#26). The
+password, or a SASL response, goes only to a verified server, and never into a log, a message, or
+an error's context. An exception the login doesn't expect, such as a refusal by the guard or
+another bug, would carry it in its traceback, so it is replaced by a fresh :class:`RuntimeError`
+that names only its type. Control flow, such as Ctrl-C's :class:`KeyboardInterrupt` or a
+:class:`SystemExit`, is replaced by a fresh one of the same kind.
 
 **Commands.** After login the session enables CONDSTORE where the server offers it, so that
 ``EXAMINE`` reports HIGHESTMODSEQ. It searches with ESEARCH where offered, so a folder's UIDs come
@@ -149,8 +154,9 @@ _INTERNALDATE = re.compile(
 class PasswordLogin:
     """Log in with a username and a password.
 
-    They go with ``LOGIN`` when both are ASCII, and otherwise with ``AUTHENTICATE PLAIN``, in
-    UTF-8, which the server must offer.
+    They go with ``LOGIN`` when both are ASCII and the server doesn't announce
+    ``LOGINDISABLED``. Otherwise they go with ``AUTHENTICATE PLAIN``, in UTF-8, which the server
+    must then offer.
 
     Attributes:
         username: The login name.
@@ -169,8 +175,13 @@ class SaslLogin:
         mechanism: The mechanism, such as ``"XOAUTH2"``. The server must offer it as
             ``AUTH=<mechanism>``.
         respond: Called with each challenge the server sends, decoded from base64. It returns
-            the response, which is base64-encoded for it, or None to cancel. The repr leaves it
-            out.
+            the response, which is base64-encoded for it, or None to cancel. It shouldn't
+            raise, because the login can't tell what it raises from imaplib's own errors: a
+            ``ValueError`` reads as a reply that couldn't be read, and an ``OSError`` or an
+            imaplib error as the connection failing or the server refusing the login. Anything
+            else is replaced as any unexpected exception during the login is: an ``Exception``
+            by a :class:`RuntimeError` that names only its type, and control flow, such as a
+            ``KeyboardInterrupt``, by a fresh one of its kind. The repr leaves it out.
     """
 
     mechanism: str
@@ -210,7 +221,24 @@ def _verifies(context: object) -> bool:
     )
 
 
-class _PlainConnection(GuardedConnection, imap4.IMAP4WithTimeout):
+class _Unrecorded:
+    """A mixin for an imaplib connection that keeps no record of the lines it sends and reads.
+
+    imaplib keeps the last ten, for ``print_log()`` to show at a debug level this app never sets.
+    The ``LOGIN`` line among them holds the password in clear, and imaplib records it before
+    sending it, so even a line the guard refuses would stay, while the connection lasts, where
+    anything holding the client could reach it (D16). Other lines can hold mail.
+    """
+
+    def _log(self, line: str) -> None:
+        """Keep nothing, where imaplib would keep the line.
+
+        Args:
+            line: The line, which is dropped.
+        """
+
+
+class _PlainConnection(GuardedConnection, _Unrecorded, imap4.IMAP4WithTimeout):
     """A guarded connection that starts in plain text, to be upgraded with STARTTLS."""
 
     def _simple_command(self, name: str, *args: object) -> tuple[str, list[object]]:
@@ -246,7 +274,7 @@ class _PlainConnection(GuardedConnection, imap4.IMAP4WithTimeout):
         return reply
 
 
-class _TLSConnection(GuardedConnection, imapclient_tls.IMAP4_TLS):
+class _TLSConnection(GuardedConnection, _Unrecorded, imapclient_tls.IMAP4_TLS):
     """A guarded connection that speaks TLS from the first byte."""
 
 
@@ -354,8 +382,14 @@ def connect(
             sends a challenge that isn't base64 or a reply that can't be read, or asks for more
             than PLAIN's one message.
         ImapLoginError: If the server refuses the login, or the login can't be sent: the
-            username or password holds a character that no login can carry, or one outside
-            ASCII and the server doesn't offer ``AUTH=PLAIN``.
+            username or password holds a character that no login can carry, or the login needs
+            ``AUTHENTICATE PLAIN`` and the server doesn't offer ``AUTH=PLAIN``. A login needs it
+            when the username or password holds a character outside ASCII, or the server
+            announces ``LOGINDISABLED``.
+        RuntimeError: If any other ``Exception`` is raised while the login is sent, which is a
+            bug, such as a refusal by the guard. It names only the type of what was raised,
+            whose traceback holds the login. Control flow, such as Ctrl-C's
+            ``KeyboardInterrupt`` or a ``SystemExit``, is raised afresh as its own kind instead.
     """
     if tls not in DEFAULT_PORTS:
         raise ValueError(f"tls must be 'implicit' or 'starttls', not {tls!r}")
@@ -426,12 +460,22 @@ def _start_tls(client: GuardedIMAPClient, ssl_context: ssl.SSLContext, where: st
 def _log_in(client: GuardedIMAPClient, login: PasswordLogin | SaslLogin, where: str) -> None:
     """Log in with a password or a SASL mechanism.
 
-    A password goes with ``LOGIN`` when the username and the password are both ASCII. Otherwise
-    it goes as a :class:`SaslLogin` with ``AUTHENTICATE PLAIN`` (:class:`_Plain`), so the guard
-    passes its message only after the server's challenge, and only as base64.
+    A password goes with ``LOGIN`` when the username and the password are both ASCII, and the
+    server doesn't announce ``LOGINDISABLED``: a client must not send ``LOGIN`` then (RFC 9051,
+    section 6.2.3). Otherwise it goes as a :class:`SaslLogin` with ``AUTHENTICATE PLAIN``
+    (:class:`_Plain`), so the guard passes its message only after the server's challenge, and only
+    as base64. What counts is what the server announces once TLS is up: a server can announce
+    ``LOGINDISABLED`` in plain text and drop it after STARTTLS.
 
     The errors are raised outside the ``except`` blocks, so none of them chains an exception
-    whose traceback saw the password.
+    whose traceback saw the password. An exception this doesn't expect while the login is sent,
+    such as a refusal by the guard, comes up through imaplib's frames, and their locals hold the
+    login: for ``LOGIN``, the password itself, which Textual's crash screen would show. So a fresh
+    exception is raised in its place, from which none of those frames can be reached
+    (:func:`_replacement`): for a bug, a ``RuntimeError`` that names only its type; for control
+    flow, a fresh one of the same kind, so that Ctrl-C still stops the program, and an exit
+    still exits. So is anything raised while an error from the login is handled, such as Ctrl-C
+    as its message is read, which would chain that error.
 
     Args:
         client: The client, connected over TLS.
@@ -444,52 +488,80 @@ def _log_in(client: GuardedIMAPClient, login: PasswordLogin | SaslLogin, where: 
         ImapConnectionError: If the connection fails while logging in, or the server sends a
             challenge that isn't base64 or a reply that can't be read, or asks for more than
             PLAIN's one message.
+        RuntimeError: If any other ``Exception`` is raised while the login is sent, which is a
+            bug.
+        KeyboardInterrupt: If Ctrl-C interrupts the login while it is sent.
+        SystemExit: If something asks to exit while the login is sent, such as a signal
+            handler. Only an int status is kept.
     """
+    offered = _announced(client, where)
     plain: _Plain | None = None
+    why = ""  # Why a password can't go with LOGIN, for the error if the server lacks PLAIN.
     if isinstance(login, PasswordLogin):
         if not (login.username.isascii() and login.password.isascii()):
-            if _NOT_PLAIN.search(login.username) or _NOT_PLAIN.search(login.password):
-                raise ImapLoginError(_UNSENDABLE_PLAIN)
-            plain = _Plain(login)
-            login = SaslLogin("PLAIN", plain)
-        elif any(
-            _CONTROL.search(part.encode("ascii")) for part in (login.username, login.password)
+            why = "the username or password holds a character outside ASCII, which LOGIN can't send"
+        elif b"LOGINDISABLED" in offered:
+            why = (
+                "it disables LOGIN (LOGINDISABLED), the only other way mail-archive can send a "
+                "password"
+            )
+        elif _CONTROL.search(login.username.encode("ascii")) or _CONTROL.search(
+            login.password.encode("ascii")
         ):
             # IMAP allows other control characters in a quoted string, but the guard passes only
             # printable ASCII and tab, and would end the session halfway through the login.
             raise ImapLoginError(_UNSENDABLE)
+        if why:
+            if _NOT_PLAIN.search(login.username) or _NOT_PLAIN.search(login.password):
+                raise ImapLoginError(_UNSENDABLE_PLAIN)
+            plain = _Plain(login)
+            login = SaslLogin("PLAIN", plain)
     if isinstance(login, SaslLogin):
         mechanism = login.mechanism.upper()
-        if not _offers(client, f"AUTH={mechanism}", where):
+        if f"AUTH={mechanism}".encode() not in offered:
             if plain is not None:
                 raise ImapLoginError(
-                    f"{where} doesn't offer AUTH=PLAIN, so mail-archive can't log in: the "
-                    "username or password holds a character outside ASCII, which LOGIN can't send"
+                    f"{where} doesn't offer AUTH=PLAIN, so mail-archive can't log in: {why}"
                 )
             raise ImapLoginError(f"{where} doesn't offer the {mechanism} login")
     refused = garbled = unreadable = failed = None
+    unexpected: type[BaseException] | None = None
+    status: int | None = None  # An exit's status.
     try:
-        if isinstance(login, PasswordLogin):
-            client.login(login.username, login.password)
-        else:
-            client.sasl_login(login.mechanism, login.respond)
-    except LoginError as error:
-        if isinstance(error.__context__, imaplib.IMAP4.abort):
-            # IMAPClient reports every imaplib error as a refused login, a dropped connection
-            # included. Only the reason is kept: the abort's traceback holds imaplib's frames,
-            # and with them the login.
-            failed = _reason(error.__context__)
-        else:
-            refused = str(error)
-    except binascii.Error:
-        # imaplib decodes each challenge before the mechanism sees it.
-        garbled = True
-    except ValueError:
-        # For a password, which was checked before anything was sent, this can only be imaplib
-        # failing to read a reply, such as a literal whose size has too many digits for int().
-        unreadable = True
-    except (OSError, imaplib.IMAP4.error) as error:
-        failed = _reason(error)
+        try:
+            if isinstance(login, PasswordLogin):
+                client.login(login.username, login.password)
+            else:
+                client.sasl_login(login.mechanism, login.respond)
+        except LoginError as error:
+            if isinstance(error.__context__, imaplib.IMAP4.abort):
+                # IMAPClient reports every imaplib error as a refused login, a dropped
+                # connection included. Only the reason is kept: the abort's traceback holds
+                # imaplib's frames, and with them the login.
+                failed = _reason(error.__context__)
+            else:
+                refused = str(error)
+        except binascii.Error:
+            # imaplib decodes each challenge before the mechanism sees it.
+            garbled = True
+        except ValueError:
+            # For a password, which was checked before anything was sent, this can only be
+            # imaplib failing to read a reply, such as a literal whose size has too many digits
+            # for int().
+            unreadable = True
+        except (OSError, imaplib.IMAP4.error) as error:
+            failed = _reason(error)
+    except BaseException as error:
+        # A refusal by the guard, another bug, Ctrl-C, or an exit, from the login; or one raised
+        # in a handler above, such as Ctrl-C while it reads an error, which chains that error.
+        # Only the type is kept, and an exit's status, since the traceback, or the chained
+        # error's, holds imaplib's frames, and with them the login.
+        unexpected = type(error)
+        if isinstance(error, SystemExit) and error.code is not None:
+            # A code that isn't an int is a message, which could hold anything; it exits with 1.
+            status = int(error.code) if isinstance(error.code, int) else 1
+    if unexpected is not None:
+        raise _replacement(unexpected, status, where)
     if plain is not None and plain.canceled:
         # The server broke PLAIN's one-message rule, so the login failed, whatever the server
         # said after the cancel.
@@ -504,6 +576,36 @@ def _log_in(client: GuardedIMAPClient, login: PasswordLogin | SaslLogin, where: 
         raise ImapConnectionError(f"couldn't read a reply from {where} while logging in")
     if failed is not None:
         raise ImapConnectionError(f"the connection to {where} failed while logging in: {failed}")
+
+
+def _replacement(kind: type[BaseException], status: int | None, where: str) -> BaseException:
+    """Make what the login raises in place of an exception it didn't expect.
+
+    That exception's traceback holds imaplib's frames, and with them the login, so nothing of it
+    is kept but its type, and an exit's status.
+
+    Args:
+        kind: The type of what was raised.
+        status: For a ``SystemExit``, its code if that was an int or None, else 1, the status a
+            message exits with.
+        where: ``host:port``, for messages.
+
+    Returns:
+        For an ``Exception``, which is a bug, a ``RuntimeError`` that names the type. Anything
+        else is control flow, so it gets a fresh one of the same kind: a ``KeyboardInterrupt``
+        that says the login was interrupted, a ``SystemExit`` with the status, or, such as for
+        asyncio's ``CancelledError``, one built with no arguments.
+    """
+    if issubclass(kind, Exception):
+        return RuntimeError(
+            f"logging in to {where} failed with {kind.__qualname__}, a bug in mail-archive; its "
+            "details are left out, because its traceback holds the login"
+        )
+    if issubclass(kind, KeyboardInterrupt):
+        return KeyboardInterrupt(f"interrupted while logging in to {where}")
+    if issubclass(kind, SystemExit):
+        return SystemExit(status)
+    return kind()
 
 
 class _Plain:
@@ -544,28 +646,33 @@ class _Plain:
         return b"\0" + self._login.username.encode() + b"\0" + self._login.password.encode()
 
 
-def _offers(client: GuardedIMAPClient, capability: str, where: str) -> bool:
-    """Say whether the server offers a capability, such as ``AUTH=PLAIN``, before logging in.
+def _announced(client: GuardedIMAPClient, where: str) -> frozenset[bytes]:
+    """Return what the server announces before login, such as ``AUTH=PLAIN``.
 
-    After STARTTLS, IMAPClient asks the server each time, so this can fail like any command.
+    After STARTTLS, IMAPClient asks the server again, over TLS, so this can fail like any
+    command. With implicit TLS, the greeting's list counts.
 
     Args:
         client: The client, connected over TLS and not logged in.
-        capability: The capability.
         where: ``host:port``, for messages.
 
     Returns:
-        Whether the server announced it.
+        The capabilities, in uppercase.
 
     Raises:
-        ImapConnectionError: If the connection fails while asking.
+        ImapConnectionError: If the connection fails while asking, or the reply can't be read.
     """
     try:
-        return client.has_capability(capability)
+        return frozenset(client.capabilities())
     except (OSError, imaplib.IMAP4.error) as error:
         raise ImapConnectionError(
             f"the connection to {where} failed while logging in: {_reason(error)}"
         ) from error
+    except ValueError, LookupError, TypeError, AttributeError:
+        # IMAPClient couldn't read the reply, such as a tagged OK without the CAPABILITY line,
+        # which makes it raise AttributeError.
+        pass
+    raise ImapConnectionError(f"couldn't read the capabilities {where} announced while logging in")
 
 
 def _reason(error: BaseException) -> str:

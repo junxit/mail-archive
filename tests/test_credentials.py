@@ -118,7 +118,8 @@ def test_keychain_failures_become_credential_errors() -> None:
 
 
 def test_password_cmd_like_security_works(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A command with arguments, found on PATH, gives its trimmed output as the password.
+    """A command with arguments, found on PATH, gives its output, less its line ending, as the
+    password.
 
     The stand-in for macOS's ``security`` only answers for this exact command line, so the test
     also proves the words reach it unchanged. The real keychain is never touched.
@@ -129,7 +130,7 @@ def test_password_cmd_like_security_works(tmp_path: Path, monkeypatch: pytest.Mo
     fake.write_text(
         "#!/bin/sh\n"
         'if [ "$*" = "find-generic-password -s mail-archive-test -w" ]; then\n'
-        "  printf '  app-password-1234  \\n'\n"
+        "  printf 'app-password-1234\\n'\n"
         "  exit 0\n"
         "fi\n"
         "exit 44\n"
@@ -194,6 +195,9 @@ def test_timed_out_password_cmd_never_shows_partial_output() -> None:
     [
         ("print('   ')", "printed nothing"),
         ("print(secret); print('user: jade')", "printed more than one line"),
+        # Only one line ending comes off, and a lone CR isn't one.
+        ("print(secret); print()", "printed more than one line"),
+        ("sys.stdout.buffer.write((secret + '\\r').encode())", "printed more than one line"),
         ("sys.stdout.buffer.write(b'\\xff\\xfe' + secret.encode())", "isn't UTF-8 text"),
         (
             "import signal; print(secret, flush=True); os.kill(os.getpid(), signal.SIGTERM)",
@@ -206,6 +210,41 @@ def test_unusable_output_is_an_error(code: str, problem: str) -> None:
     with pytest.raises(CredentialError, match=problem) as caught:
         run_password_cmd(python_command(PRELUDE + code), account_id="a")
     assert_secret_never_escapes(caught.value, SECRET)
+
+
+#: White space that can end a password, by name. Built from code points, since an editor shows
+#: most of them as a plain space, or not at all.
+WHITE_SPACE = {
+    "space": " ",
+    "U+00A0": chr(0xA0),  # NO-BREAK SPACE, which Option-Space types on a Mac
+    "U+3000": chr(0x3000),  # IDEOGRAPHIC SPACE
+    "U+2003": chr(0x2003),  # EM SPACE
+    "U+0085": chr(0x85),  # NEXT LINE
+}
+
+
+@pytest.mark.usefixtures("secret_in_environment")
+@pytest.mark.parametrize("ending", ["\n", "\r\n", ""], ids=["LF", "CRLF", "no line ending"])
+@pytest.mark.parametrize("space", WHITE_SPACE.values(), ids=WHITE_SPACE.keys())
+def test_white_space_at_the_ends_is_part_of_the_password(space: str, ending: str) -> None:
+    """One LF or CRLF comes off the end, and nothing else does: white space at either end is
+    part of the password, which would fail without it."""
+    write = f"sys.stdout.buffer.write(({space!r} + secret + {space!r} + {ending!r}).encode())"
+    password = run_password_cmd(python_command(PRELUDE + write), account_id="a")
+    assert password == space + SECRET + space
+
+
+@pytest.mark.parametrize(
+    "output",
+    ["", "\n", "\r\n", "\n\n", " \t \n", chr(0xA0) + "\r\n", chr(0x3000) + chr(0x2003) + chr(0x85)],
+    ids=["empty", "LF", "CRLF", "two LFs", "spaces and a tab", "U+00A0", "U+3000, U+2003, U+0085"],
+)
+def test_output_of_only_white_space_prints_nothing(output: str) -> None:
+    """Output that is empty, or only white space once one line ending comes off, still fails,
+    saying the command printed nothing."""
+    write = f"import sys; sys.stdout.buffer.write({output.encode()!r})"
+    with pytest.raises(CredentialError, match="printed nothing"):
+        run_password_cmd(python_command(write), account_id="a")
 
 
 def test_missing_program() -> None:

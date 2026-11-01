@@ -14,7 +14,7 @@ from collections.abc import Callable, Iterator
 import imapclient
 import pytest
 
-from mail_archive.core.imap import ImapConnectionError
+from mail_archive.core.imap import ImapConnectionError, ImapLoginError
 from mail_archive.core.imap_adapter import (
     GuardedIMAPClient,
     PasswordLogin,
@@ -22,7 +22,8 @@ from mail_archive.core.imap_adapter import (
     connect,
     verified_context,
 )
-from tests.scripted_imap import NON_ASCII_PASSWORD, PASSWORD, ScriptedServer
+from tests.core.test_imap_adapter import guard_refuses, leaked, shown
+from tests.scripted_imap import CAPABILITIES, NON_ASCII_PASSWORD, PASSWORD, ScriptedServer
 from tests.tls_imap import Certificates, TlsImapServer, make_certificates
 
 HOST = "127.0.0.1"
@@ -140,6 +141,81 @@ def test_a_password_outside_ascii_goes_by_authenticate_plain_over_tls(
     assert server.script.commands[: server.tls_from] == ([] if tls == "implicit" else ["STARTTLS"])
     assert "AUTHENTICATE" in server.script.commands[server.tls_from :]
     assert "LOGIN" not in server.script.commands
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "command"),
+    [
+        (CAPABILITIES + " LOGINDISABLED", CAPABILITIES.replace(" AUTH=PLAIN", ""), "LOGIN"),
+        (CAPABILITIES, CAPABILITIES + " LOGINDISABLED", "AUTHENTICATE"),
+    ],
+    ids=["LOGINDISABLED before TLS only", "LOGINDISABLED over TLS only"],
+)
+def test_only_what_the_server_announces_over_tls_decides_the_login(
+    certificates: Certificates,
+    tls_server: Callable[..., TlsImapServer],
+    before: str,
+    after: str,
+    command: str,
+) -> None:
+    """A server can announce LOGINDISABLED in plain text and drop it after STARTTLS, as Dovecot
+    does, and a man in the middle can add it or take it away before TLS. So whether ASCII
+    credentials go with LOGIN or AUTHENTICATE PLAIN depends only on what the server announces
+    once TLS is up."""
+    script = ScriptedServer(capabilities=before)
+    announced = b"* CAPABILITY %s\r\n" % after.encode()
+    script.replies["CAPABILITY"] = lambda tag, sent: announced + b"%s OK done\r\n" % tag.encode()
+    server = tls_server(certificates.server, starttls=True, script=script)
+    with connect(
+        HOST, server.port, tls="starttls", login=LOGIN, ssl_context=trusting(certificates)
+    ) as session:
+        assert session.status("INBOX").messages == 2
+    assert server.script.commands[: server.tls_from] == ["STARTTLS"]
+    assert [name for name in server.script.commands if name in ("LOGIN", "AUTHENTICATE")] == [
+        command
+    ]
+
+
+@pytest.mark.parametrize("tls", ["implicit", "starttls"])
+def test_a_server_that_disables_login_over_tls_without_auth_plain_gets_nothing(
+    certificates: Certificates, tls_server: Callable[..., TlsImapServer], tls: str
+) -> None:
+    """A server that, once TLS is up, announces LOGINDISABLED and not AUTH=PLAIN leaves no way
+    to send the password: connect() fails with an ImapLoginError that says why, and nothing of
+    the login reaches the server."""
+    script = ScriptedServer(capabilities=CAPABILITIES.replace(" AUTH=PLAIN", " LOGINDISABLED"))
+    server = tls_server(certificates.server, starttls=tls == "starttls", script=script)
+    with pytest.raises(ImapLoginError, match=r"doesn't offer AUTH=PLAIN.*\(LOGINDISABLED\)"):
+        connect(
+            HOST,
+            server.port,
+            tls=tls,  # type: ignore[arg-type]
+            login=LOGIN,
+            ssl_context=trusting(certificates),
+        )
+    assert server.tls_from is not None
+    assert sent(LOGIN, server.script) == []
+
+
+@both_logins
+def test_a_bug_during_the_login_shows_nothing_of_it(
+    certificates: Certificates,
+    tls_server: Callable[..., TlsImapServer],
+    monkeypatch: pytest.MonkeyPatch,
+    login: PasswordLogin,
+) -> None:
+    """End to end, with connect()'s frame and the TLS socket in the traceback: when the guard
+    refuses the line that carries the login, as a bug would make it, the fresh exception that
+    connect() raises leaves nothing of the login for a crash screen to show."""
+    server = tls_server(certificates.server)
+    guard_refuses(monkeypatch, server.script, login)
+    with pytest.raises(RuntimeError, match="failed with ReadOnlyViolation") as caught:
+        connect(HOST, server.port, login=login, ssl_context=trusting(certificates))
+    text = shown(caught.value)
+    assert f"where = '{HOST}:{server.port}'" in text  # connect()'s locals are shown...
+    assert leaked(text, login.username, login.password) == []  # ...and nothing of the login.
+    received = bytes(server.script.received).decode("latin-1")
+    assert leaked(received, login.username, login.password) == []  # The guard kept it in.
 
 
 @both_logins

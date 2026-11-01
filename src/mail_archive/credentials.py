@@ -2,7 +2,8 @@
 
 Keychain items use the service ``mail-archive`` and the account id as the user (D7). An account
 with a ``password_cmd`` gets its password by running that command, without a shell and with a
-timeout; its trimmed standard output is the password.
+timeout. Its standard output is the password, less one line ending at the end; white space is
+kept, since a password can start or end with it.
 
 Nothing here logs, prints or raises with a password or a command's output. Every failure is a
 :class:`CredentialError` whose message names the account and the problem, never the secret, and
@@ -131,11 +132,13 @@ def run_password_cmd(
         timeout: Seconds to let it run before stopping it.
 
     Returns:
-        The password: standard output, decoded as UTF-8 and trimmed.
+        The password: standard output, decoded as UTF-8, without the one LF or CRLF that may
+        end it. Everything else is kept, white space included, such as a space or U+00A0 at
+        either end.
 
     Raises:
         CredentialError: If the command can't start, fails or times out, or if it prints
-            nothing, more than one line, or something that isn't UTF-8.
+            nothing or only white space, more than one line, or something that isn't UTF-8.
     """
     label = f"password_cmd for account {account_id!r}"
     try:
@@ -184,13 +187,19 @@ def _run(argv: list[str], timeout: float) -> tuple[bytes, str | None]:
 
 
 def _password(output: bytes) -> tuple[str, str | None]:
-    """Turn a command's output into a password, or a problem that doesn't quote it."""
+    """Turn a command's output into a password, or a problem that doesn't quote it.
+
+    Only one line ending, LF or CRLF, comes off the end. White space at either end, such as
+    U+00A0 (Option-Space on a Mac) or U+3000, can be part of a password, so trimming it would
+    turn a correct password into a wrong one. Output that is only white space still counts as
+    printing nothing.
+    """
     try:
         text = output.decode()
     except UnicodeDecodeError:
         return "", "printed something that isn't UTF-8 text"
-    password = text.strip()
-    if not password:
+    password = text[:-2] if text.endswith("\r\n") else text.removesuffix("\n")
+    if not password or password.isspace():
         return "", "printed nothing"
     if "\n" in password or "\r" in password:
         return "", "printed more than one line, but should print only the password"
