@@ -231,7 +231,7 @@ saved, and 130 when interrupted.
   reply, fails alone, and so do the messages of a folder whose directory can't be made, such as
   one whose name is too long for a directory; the rest are saved, and a later archive tries the
   failed ones again. A full or read-only disk stops the archive, and so does a vault whose drive
-  is disconnected while it runs, to be carried on later. A message whose file went missing from
+  is disconnected or unmounted while it runs, to be carried on later. A message whose file went missing from
   the vault, and whose bytes the server now sends differently from the ones its record keeps,
   fails every time, so that record is never replaced: restore its file from a backup.
 - **Gmail.** Each message is saved once, from All Mail, with its labels recorded in the vault:

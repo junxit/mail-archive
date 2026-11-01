@@ -36,6 +36,7 @@ from mail_archive.core.vault import (
     Vault,
     VaultBusy,
     VaultError,
+    VaultGone,
     VerificationError,
     WriteConflict,
     archived_accounts,
@@ -1381,6 +1382,26 @@ def test_linuxs_own_mount_table_is_read_where_there_is_one() -> None:
         assert {"/", "/proc"} <= table
     else:
         assert table == frozenset()
+
+
+def test_a_writer_makes_nothing_where_the_vaults_marker_is_gone(
+    vault: Vault, vault_db: sqlite3.Connection, tmp_path: Path
+) -> None:
+    """As in the mount point a drive leaves behind, empty, once it is unmounted from under a
+    vault at its top: the writer, which makes a folder's directories, stops with VaultGone and
+    makes none of them on the disk below (#66)."""
+    place = vault_folder(vault_db, vault, ACCOUNT, "INBOX", "/")
+    vault.root.rename(tmp_path / "drive")
+    vault.root.mkdir()
+
+    with pytest.raises(VaultGone) as caught:
+        FolderWriter(vault, place)
+
+    assert str(caught.value) == (
+        f"the vault's marker, {vault.root / MARKER}, is gone, as when the vault's drive is no "
+        f"longer mounted at {vault.root}; is its drive connected and mounted?"
+    )
+    assert list(vault.root.iterdir()) == []
 
 
 U_LABEL = "mail.b" + chr(0xFC) + "cher.example"

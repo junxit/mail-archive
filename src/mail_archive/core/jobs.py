@@ -46,7 +46,7 @@ same X-GM-MSGID, or a UID under another UIDVALIDITY.
 
 **Errors** cost what they concern: a folder whose directory can't be made, its messages; a
 message that can't be written, that message. A full, read-only or failing disk, or a vault
-whose directory is gone, stops the run, with the job left active.
+whose directory or marker is gone, stops the run, with the job left active.
 
 It reads the server only through the read-only session, so it can't change it (D9, invariant 7).
 
@@ -101,6 +101,7 @@ from mail_archive.core.vault import (
     VerificationError,
     WriteConflict,
     Written,
+    check_vault_present,
     find_vault_folder,
     fold_key,
     folder_levels,
@@ -1457,19 +1458,16 @@ def _stop_if_vault_wide(vault: Vault, error: OSError) -> None:
 
 
 def _check_vault(vault: Vault, cause: BaseException | None = None) -> None:
-    """Make sure the vault's directory is still there, as its drive may have been pulled.
+    """Make sure the vault is still there, as its drive may have been pulled or unmounted.
 
     Args:
         vault: The vault.
         cause: The error that made it worth asking, if any.
 
     Raises:
-        VaultGone: If it is gone.
+        VaultGone: If its directory or its marker is gone (:func:`check_vault_present`).
     """
-    if not vault.root.is_dir():
-        raise VaultGone(
-            f"the vault's directory, {vault.root}, is gone; is its drive connected?"
-        ) from cause
+    check_vault_present(vault.root, cause)
 
 
 def _conflict(

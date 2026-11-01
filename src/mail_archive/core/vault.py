@@ -2236,6 +2236,32 @@ def _check_account_directory(vault: Vault, account: str) -> None:
             )
 
 
+def check_vault_present(root: Path, cause: BaseException | None = None) -> None:
+    """Make sure the vault is still at its directory, as its drive may have been pulled.
+
+    Its marker is looked for, not only its directory. A drive unmounted while a job runs, as by
+    a lazy unmount (``umount -l``), leaves its mount point behind: for a vault at the drive's
+    top, that is the vault's directory, there still but empty, on the disk that holds it, where
+    nothing of the vault may be made again (#66).
+
+    Args:
+        root: The vault's directory.
+        cause: The error that made it worth asking, if any.
+
+    Raises:
+        VaultGone: If the directory or its marker is gone.
+    """
+    if not root.is_dir():
+        raise VaultGone(
+            f"the vault's directory, {root}, is gone; is its drive connected?"
+        ) from cause
+    if not (root / MARKER).is_file():
+        raise VaultGone(
+            f"the vault's marker, {root / MARKER}, is gone, as when the vault's drive is no "
+            f"longer mounted at {root}; is its drive connected and mounted?"
+        ) from cause
+
+
 def _make_directories(path: Path, root: Path) -> None:
     """Make a directory and any missing ones above it, inside the vault, for this user only.
 
@@ -2246,15 +2272,15 @@ def _make_directories(path: Path, root: Path) -> None:
 
     Args:
         path: The directory, inside ``root``.
-        root: The vault's directory, which must still exist.
+        root: The vault's directory, which must still exist, with its marker.
 
     Raises:
-        VaultGone: If the vault's directory is gone, as when its drive was disconnected.
+        VaultGone: If the vault's directory or its marker is gone, as when its drive was
+            disconnected or unmounted (:func:`check_vault_present`).
         VaultError: If a level is a symbolic link, or something other than a directory.
         OSError: If a directory can't be made.
     """
-    if not root.is_dir():
-        raise VaultGone(f"the vault's directory, {root}, is gone; is its drive connected?")
+    check_vault_present(root)
     current = root
     for part in path.relative_to(root).parts:
         current = current / part
@@ -2379,7 +2405,7 @@ class FolderWriter:
             folder: The folder, from :func:`vault_folder`.
 
         Raises:
-            VaultGone: If the vault's directory is gone.
+            VaultGone: If the vault's directory or its marker is gone.
             VaultError: If a level of the folder's directory is a symbolic link, or a file; or
                 the account's directory has been renamed in letter case.
             OSError: If a directory can't be made or read.

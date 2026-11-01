@@ -564,8 +564,10 @@ leaves files that their names alone tie to their messages: an item that can't be
 more, gone or renumbered, is recorded from its file, and a message fetched under a new
 UIDVALIDITY is matched to such a file by its bytes, so nothing is written twice. A folder whose
 directory can't be made, or a file that can't be written, fails only its messages; a full,
-read-only or failing disk, or a vault whose directory is gone, stops the run, the last checked
-before each folder and batch so that it is told as such rather than as `vault.db`'s error. A file
+read-only or failing disk, or a vault whose directory or marker is gone, stops the run, the last
+checked before each folder and batch so that it is told as such rather than as `vault.db`'s
+error. The marker counts because a drive unmounted from under a vault at its top leaves its
+mount point behind, the vault's directory, empty, on the disk below (#66). A file
 written by the run is read back from the disk right after its write; a file found already in the
 vault, or recorded from a file a crash left, is hashed as it is read, maybe from the system's
 cache, and done without being compared with the server's bytes, so #14's delete steps must
