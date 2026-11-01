@@ -100,11 +100,10 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-import filelock
-
 from mail_archive.core.db import transaction
 from mail_archive.core.identity import message_identity, normalize_address, normalize_message_id
 from mail_archive.core.imap import ImapCommandError, ImapConnectionError, ImapError, ImapSession
+from mail_archive.core.locks import hold_lock
 from mail_archive.core.models import (
     Address,
     FlagRow,
@@ -157,11 +156,12 @@ class SyncAlreadyRunning(Exception):
 def account_lock(lock_dir: Path, account: str) -> Iterator[None]:
     """Hold an account's sync lock for a block, or fail at once if another sync holds it.
 
-    The lock is a file, ``<lock_dir>/<account>.lock``, locked with ``flock`` through filelock,
-    so it holds across processes and threads, and the system releases it if the process dies.
-    The file itself stays, empty, for the next sync. Where the filesystem has no ``flock``,
-    taking the lock fails: filelock's fallback, a soft lock, would outlive a crash and stop
-    every later sync.
+    The lock is a file, ``<lock_dir>/<account>.lock``, held with
+    :func:`mail_archive.core.locks.hold_lock`: locked with ``flock`` through filelock, so it
+    holds across processes and threads, and the system releases it if the process dies. The
+    file itself stays, empty, for the next sync. Where the filesystem has no ``flock``, taking
+    the lock fails: filelock's fallback, a soft lock, would outlive a crash and stop every later
+    sync.
 
     Args:
         lock_dir: The directory for lock files: the app data dir's :data:`LOCK_DIR`. It is
@@ -178,16 +178,9 @@ def account_lock(lock_dir: Path, account: str) -> Iterator[None]:
     """
     if not _ACCOUNT_ID.fullmatch(account):
         raise ValueError(f"not an account id: {account!r}")
-    lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    lock = filelock.FileLock(lock_dir / f"{account}.lock", mode=0o600, fallback_to_soft=False)
-    try:
-        lock.acquire(blocking=False)
-    except filelock.Timeout:
-        raise SyncAlreadyRunning(f"a sync of account {account!r} is already running") from None
-    try:
+    busy = SyncAlreadyRunning(f"a sync of account {account!r} is already running")
+    with hold_lock(lock_dir / f"{account}.lock", busy):
         yield
-    finally:
-        lock.release()
 
 
 @dataclass(slots=True)

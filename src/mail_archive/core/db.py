@@ -6,7 +6,9 @@ The app keeps two SQLite files (docs/decisions.md, D8):
   can read while a sync writes, and it is disposable: deleting it costs a re-sync, nothing
   more. Its schema is :data:`CACHE`.
 - ``vault.db`` inside the vault: custody records, in rollback-journal mode so a vault on an
-  external or network drive stays safe. #4 adds its schema.
+  external or network drive stays safe. It isn't disposable: it records where each vault file
+  came from, and the journal of every job. Its schema is :data:`VAULT`, and each commit is
+  flushed to the disk itself (``synchronous = FULL``, and ``fullfsync`` on macOS).
 
 **Connections.** A connection belongs to the thread that opened it, which sqlite3 enforces.
 :class:`Database` hands each thread its own, opened on first use. Every connection gets a busy
@@ -67,6 +69,9 @@ class Schema:
 
 #: The header cache, ``cache.db``.
 CACHE = Schema("cache", "wal")
+
+#: The vault's custody records, ``vault.db``.
+VAULT = Schema("vault", "delete")
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,7 +232,9 @@ def connect(path: Path, schema: Schema) -> sqlite3.Connection:
 
     The connection is in autocommit mode, with foreign keys enforced and a busy timeout of
     :data:`BUSY_TIMEOUT`. A WAL database uses ``synchronous = NORMAL``: a crash can lose the last
-    transactions but never leaves the file inconsistent.
+    transactions but never leaves the file inconsistent. A rollback-journal database, the
+    vault's, uses ``synchronous = FULL`` and ``fullfsync``, so a commit that returns is on the
+    disk itself; on macOS a plain fsync only reaches the drive's cache.
 
     Args:
         path: The file. Its directory must exist; the file is created if it doesn't.
@@ -248,6 +255,9 @@ def connect(path: Path, schema: Schema) -> sqlite3.Connection:
             raise DatabaseError(f"{path} can't use the {schema.journal_mode} journal mode")
         if schema.journal_mode == "wal":
             connection.execute("PRAGMA synchronous = NORMAL")
+        else:
+            connection.execute("PRAGMA synchronous = FULL")
+            connection.execute("PRAGMA fullfsync = ON")  # Does nothing off macOS.
         migrate(connection, load_migrations(schema))
     except BaseException:
         connection.close()

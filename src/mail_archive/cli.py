@@ -2,10 +2,11 @@
 
 With no command it opens the TUI. The commands work without it, for scripts and quick changes.
 Exit codes: 0 on success, 1 on an error, 2 on a usage error, and 130 when interrupted. For
-``sync`` (docs/PLAN.md §8), 2 means it finished but some account or folder failed.
+``sync`` and ``archive`` (docs/PLAN.md §8), 2 means they finished but something failed; for
+``doctor``, that it found a problem; and for ``rebuild-index``, that it left a file out.
 
-Every string from a server, folder names and error messages included, is printed through
-``safe_line()``, which keeps it to one line (docs/decisions.md, D20).
+Every string from a server, folder names, vault paths and error messages included, is printed
+through ``safe_line()``, which keeps it to one line (docs/decisions.md, D20).
 
 Typical usage example:
 
@@ -18,16 +19,21 @@ Typical usage example:
     mail-archive account remove personal
     mail-archive sync
     mail-archive sync --account personal --folder INBOX
+    mail-archive archive --account work --folder INBOX --after 2024-01-01 --before 2025-01-01
+    mail-archive doctor
+    mail-archive rebuild-index
 """
 
 import argparse
 import contextlib
 import functools
 import getpass
+import re
 import shutil
 import sqlite3
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from datetime import date, datetime, time
 from pathlib import Path
 from typing import Literal, TextIO
 
@@ -52,6 +58,7 @@ from mail_archive.config import (
 from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.imap import ImapError, ImapSession
+from mail_archive.core.jobs import ArchiveProgress, ArchiveResult, run_archive, start_archive
 from mail_archive.core.logs import configure_logging
 from mail_archive.core.sync import (
     LOCK_DIR,
@@ -65,6 +72,16 @@ from mail_archive.core.sync import (
     sync_account,
 )
 from mail_archive.core.text import safe_line
+from mail_archive.core.vault import (
+    Checked,
+    Vault,
+    VaultBusy,
+    VaultError,
+    doctor,
+    open_vault,
+    rebuild_index,
+    vault_lock,
+)
 from mail_archive.credentials import (
     CredentialError,
     delete_password,
@@ -148,8 +165,9 @@ def build_parser() -> argparse.ArgumentParser:
         "remove",
         help="remove an account",
         description=(
-            "Remove an account from the config file, and its password from the keychain. "
-            "Mail already archived from it stays in the vault."
+            "Remove an account from the config file, and its password from the keychain. An "
+            "account whose mail is in the vault can't be removed, since its id names that "
+            "mail's directories and so must stay in the config file."
         ),
     )
     remove.add_argument("id", help="the account's id")
@@ -186,7 +204,82 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     sync.set_defaults(handler=_sync)
+
+    archive = commands.add_parser(
+        "archive",
+        help="save an account's mail to the vault, as .eml files",
+        description=(
+            "Save the messages that the last sync found on the server to the vault, each as a "
+            ".eml file holding exactly the bytes the server sent, checked by re-reading it. "
+            "Mail already in the vault is left alone, and nothing on the server changes. On "
+            "Gmail, each message is saved once, from All Mail, with its labels. An interrupted "
+            "archive carries on where it stopped when run again. Exits 0 when everything was "
+            "saved, 2 when it finished but something failed, 1 when nothing could be saved, "
+            "and 130 when interrupted."
+        ),
+    )
+    archive.add_argument("--account", metavar="A", required=True, help="the account to archive")
+    archive.add_argument(
+        "--folder",
+        metavar="F",
+        help="only this folder (default: every folder that sync covers)",
+    )
+    archive.add_argument(
+        "--after",
+        metavar="D",
+        type=_day,
+        help="only mail the server received on or after this day, written YYYY-MM-DD",
+    )
+    archive.add_argument(
+        "--before",
+        metavar="D",
+        type=_day,
+        help="only mail the server received before this day, written YYYY-MM-DD",
+    )
+    archive.set_defaults(handler=_archive)
+
+    check = commands.add_parser(
+        "doctor",
+        help="check every vault file against the vault's records",
+        description=(
+            "Re-read every file in the vault, and check it against vault.db: report files that "
+            "are missing, whose bytes have changed, or that vault.db doesn't know. Nothing "
+            "changes. Exits 0 when it finds no problem, and 2 when it finds one."
+        ),
+    )
+    check.set_defaults(handler=_doctor)
+
+    rebuild = commands.add_parser(
+        "rebuild-index",
+        help="rebuild the vault's records from its files",
+        description=(
+            "Rebuild vault.db's records from the vault's files, such as after vault.db was "
+            "lost. It keeps what the files can't tell, such as when each was archived, from "
+            "the records it has, and removes the records of files that are gone. The files "
+            "themselves never change; run mail-archive doctor first to see what will. Exits 0 "
+            "when every file was indexed, and 2 when some were left out."
+        ),
+    )
+    rebuild.set_defaults(handler=_rebuild_index)
     return parser
+
+
+_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
+def _day(text: str) -> datetime:
+    """Read a day, written YYYY-MM-DD, as the moment it starts in the local time zone (D18).
+
+    Raises:
+        argparse.ArgumentTypeError: If it isn't a day written that way.
+    """
+    try:
+        if not _DAY.fullmatch(text):
+            raise ValueError
+        day = date.fromisoformat(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} isn't a day written YYYY-MM-DD") from None
+    return datetime.combine(day, time()).astimezone()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -207,11 +300,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     except _UsageError as error:
         print(f"mail-archive: error: {error}", file=sys.stderr)
         return 2
+    except (VaultError, VaultBusy) as error:
+        print(f"mail-archive: error: {safe_line(str(error))}", file=sys.stderr)
+        return 1
     except (ConfigError, CredentialError, OSError) as error:
         print(f"mail-archive: error: {error}", file=sys.stderr)
         return 1
     except (DatabaseError, sqlite3.Error) as error:
-        print(f"mail-archive: error: the header cache: {error}", file=sys.stderr)
+        print(f"mail-archive: error: database: {error}", file=sys.stderr)
         return 1
     except EOFError:
         print("\nmail-archive: error: input ended, so nothing was saved", file=sys.stderr)
@@ -229,16 +325,20 @@ def _open_tui() -> int:
     return 0
 
 
-def _load(path: Path) -> Config:
-    """Load the config, printing its warnings."""
-    config = load_config(path)
+def _load(path: Path, *, check_vault: bool = True) -> Config:
+    """Load the config, printing its warnings.
+
+    The account commands load it without checking it against the vault, so that a config that
+    leaves out an account the vault holds can be put right with them.
+    """
+    config = load_config(path, check_vault=check_vault)
     for warning in config.warnings:
         print(f"mail-archive: warning: {warning}", file=sys.stderr)
     return config
 
 
 def _account_list(args: argparse.Namespace, path: Path) -> int:
-    config = _load(path)
+    config = _load(path, check_vault=False)
     if not config.accounts:
         print("No accounts yet. Add one with: mail-archive account add")
         return 0
@@ -263,15 +363,14 @@ def _account_list(args: argparse.Namespace, path: Path) -> int:
 
 
 def _account_remove(args: argparse.Namespace, path: Path) -> int:
-    config = _load(path)
-    account = remove_account(args.id, path)
+    _load(path, check_vault=False)
+    account = remove_account(args.id, path)  # Refused if the vault holds its mail (D7).
     print(f"Removed account {account.id!r} from {path}.")
     if account.password_cmd is None:
         if delete_password(account.id):
             print("Deleted its password from the keychain.")
         else:
             print("The keychain had no password for it.")
-    print(f"Any mail archived from it is still in {config.vault}.")
     return 0
 
 
@@ -317,7 +416,7 @@ def _chosen(config: Config, account_id: str | None, path: Path) -> list[Account]
 
 
 def _account_test(args: argparse.Namespace, path: Path) -> int:
-    accounts = _chosen(_load(path), args.id, path)
+    accounts = _chosen(_load(path, check_vault=False), args.id, path)
     if not accounts:
         print("No accounts yet. Add one with: mail-archive account add", file=sys.stderr)
         return 1
@@ -426,13 +525,13 @@ def _unreadable(count: int) -> str:
 
 
 class _Progress:
-    """Shows a sync's progress on one line of a terminal, rewriting it as the sync goes."""
+    """Shows a command's progress on one line of a terminal, rewriting it as the work goes."""
 
     def __init__(self, stream: TextIO) -> None:
         self._stream = stream
         self._width = 0
 
-    def __call__(self, event: SyncEvent) -> None:
+    def __call__(self, event: SyncEvent | ArchiveProgress | Checked) -> None:
         if isinstance(event, FolderStarted):
             self._show(f"  {safe_line(event.folder)} ({event.number:,} of {event.count:,})")
         elif isinstance(event, HeadersFetched):
@@ -440,8 +539,16 @@ class _Progress:
         elif isinstance(event, HeadersFetchedAgain):
             folder, done, total = safe_line(event.folder), event.fetched, event.total
             self._show(f"  {folder}: fetched {done:,} of {total:,} headers again")
+        elif isinstance(event, ArchiveProgress):
+            self._show(f"  {event.done:,} of {event.total:,} messages ({safe_line(event.folder)})")
+        elif isinstance(event, Checked):
+            self._show(f"  {event.done:,} of {event.total:,} files")
         else:
             self._show("")
+
+    def clear(self) -> None:
+        """Take the progress line away."""
+        self._show("")
 
     def _show(self, text: str) -> None:
         # Kept to one line, since a line that wraps can't be rewritten.
@@ -451,8 +558,250 @@ class _Progress:
         self._width = len(text)
 
 
-def _account_add(args: argparse.Namespace, path: Path) -> int:
+#: How many of an archive's problems it prints; the log has them all.
+_MAX_PROBLEMS = 20
+
+
+def _archive(args: argparse.Namespace, path: Path) -> int:
     config = _load(path)
+    (account,) = _chosen(config, args.account, path)
+    if args.after is not None and args.before is not None and args.after >= args.before:
+        raise _UsageError("--after must be a day before --before")
+    with contextlib.closing(connect_database(data_dir() / CACHE_FILE, CACHE)) as cache:
+        problem = _unarchivable(cache, account.id, args.folder)
+        if problem is not None:
+            print(f"mail-archive: error: {account.id}: {problem}", file=sys.stderr)
+            return 1
+        vault = open_vault(config.vault, create=True)
+        with vault_lock(data_dir() / LOCK_DIR, vault), _vault_db(vault) as vault_db:
+            plan = start_archive(
+                vault_db,
+                cache,
+                account.id,
+                folder=args.folder,
+                after=args.after,
+                before=args.before,
+            )
+            if plan.job is None:
+                print(
+                    f"Nothing to archive from {account.id}: the vault already holds all the "
+                    "mail that the last sync found there."
+                )
+                return 0
+            noun = "message" if plan.pending == 1 else "messages"
+            print(
+                f"Archiving {account.id} ({account.host}) into {vault.root}: "
+                f"{plan.pending:,} {noun}, {_size(plan.pending_bytes)}"
+            )
+            if plan.resumed:
+                print(f"  Carrying on with archive job {plan.job.id}, which a run didn't finish.")
+            progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
+            try:
+                with open_session(account) as session:
+                    result = run_archive(session, vault, vault_db, plan.job, progress=progress)
+            except (ImapError, CredentialError) as error:
+                print(
+                    f"mail-archive: error: {account.id}: {safe_line(str(error))}", file=sys.stderr
+                )
+                return 1
+            finally:
+                if progress is not None:
+                    progress.clear()
+    return _report_archive(account.id, result)
+
+
+@contextlib.contextmanager
+def _vault_db(vault: Vault) -> Iterator[sqlite3.Connection]:
+    """Open ``vault.db`` for a command, and close it at the end.
+
+    Raises:
+        VaultError: If it can't be opened or migrated, naming it.
+    """
+    try:
+        connection = vault.open_db()
+    except (DatabaseError, sqlite3.Error) as error:
+        raise VaultError(f"{vault.db_path}: {error}") from None
+    with contextlib.closing(connection):
+        yield connection
+
+
+def _unarchivable(cache: sqlite3.Connection, account: str, folder: str | None) -> str | None:
+    """Say why the header cache gives an archive nothing to work on, if it doesn't.
+
+    Returns:
+        The reason, safe to print, or None.
+    """
+    if cache.execute("SELECT 1 FROM accounts WHERE id = ?", (account,)).fetchone() is None:
+        return (
+            f"the header cache has no mail from it yet; run mail-archive sync --account {account}"
+        )
+    if folder is None:
+        return None
+    wanted = "INBOX" if folder.upper() == "INBOX" else folder
+    shown = safe_line(wanted)
+    row = cache.execute(
+        "SELECT special_use, selectable, listed FROM folders WHERE account = ? AND name = ?",
+        (account, wanted),
+    ).fetchone()
+    gmail = cache.execute(
+        "SELECT 1 FROM server_messages WHERE account = ? AND gm_msgid IS NOT NULL LIMIT 1",
+        (account,),
+    ).fetchone()
+    if gmail is not None and (row is None or row[0] != "\\All"):
+        all_mail = cache.execute(
+            "SELECT name FROM folders WHERE account = ? AND special_use = ? AND swept = 1",
+            (account, "\\All"),
+        ).fetchone()
+        name = "All Mail" if all_mail is None else safe_line(all_mail[0])
+        return (
+            f"can't archive folder '{shown}' on its own: on Gmail, each message is archived "
+            "once, from All Mail, with its labels, since INBOX and labels are views of it; "
+            f"archive the whole account, or --folder '{name}'"
+        )
+    if row is None or not row[2]:
+        names = cache.execute(
+            "SELECT name FROM folders WHERE account = ? AND listed = 1 AND swept = 1 ORDER BY name",
+            (account,),
+        ).fetchall()
+        choices = ", ".join(safe_line(name) for (name,) in names) or "none"
+        return f"the last sync found no folder '{shown}'; sync again, or choose one of: {choices}"
+    if not row[1]:
+        return f"folder '{shown}' can't hold messages"
+    return None
+
+
+def _report_archive(account: str, result: ArchiveResult) -> int:
+    """Print what an archive run did.
+
+    Returns:
+        0 if it archived everything, 2 if it finished with failures, else 1.
+    """
+    for name, counts in result.folders.items():
+        said = [f"{counts.archived:,} archived"] if counts.archived else []
+        said += [f"{counts.already:,} already in the vault"] if counts.already else []
+        said += [f"{counts.skipped:,} skipped"] if counts.skipped else []
+        said += [f"{counts.failed:,} failed"] if counts.failed else []
+        if said:
+            print(f"  {safe_line(name)}: {', '.join(said)}")
+    noun = "message" if result.archived == 1 else "messages"
+    line = f"Archived {account}: {result.archived:,} {noun}, {_size(result.bytes)}"
+    for count, what in (
+        (result.already, "already in the vault"),
+        (result.skipped, "skipped"),
+        (result.failed, "failed"),
+    ):
+        if count:
+            line += f"; {count:,} {what}"
+    print(f"{line}.")
+    if result.size_mismatches:
+        print(
+            f"  {result.size_mismatches:,} of them had a size on the server that didn't match "
+            "the bytes it sent, so each was fetched twice; the log says which."
+        )
+    if result.temporary_removed:
+        print(
+            f"  Removed {result.temporary_removed:,} temporary files that an interrupted "
+            "archive had left."
+        )
+    for folder, uid, reason in result.problems[:_MAX_PROBLEMS]:
+        print(
+            f"mail-archive: warning: {account}: {safe_line(folder)}, UID {uid}: "
+            f"{safe_line(reason)}",
+            file=sys.stderr,
+        )
+    if len(result.problems) > _MAX_PROBLEMS:
+        print(
+            f"mail-archive: warning: {account}: and {len(result.problems) - _MAX_PROBLEMS:,} "
+            "more; the log has them all",
+            file=sys.stderr,
+        )
+    if result.error is not None:
+        print(
+            f"mail-archive: error: {account}: {safe_line(result.error)}; run the same command "
+            "again to carry on",
+            file=sys.stderr,
+        )
+        return 2 if result.archived or result.already else 1
+    return 2 if result.problems else 0
+
+
+def _doctor(args: argparse.Namespace, path: Path) -> int:
+    vault = open_vault(_load(path).vault)
+    progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
+    with vault_lock(data_dir() / LOCK_DIR, vault), _vault_db(vault) as vault_db:
+        try:
+            report = doctor(vault, vault_db, progress=progress)
+        finally:
+            if progress is not None:
+                progress.clear()
+    print(f"Checked {_count(report.files, 'file')} in {vault.root}, {_size(report.bytes)}.")
+    for what, paths in (
+        ("missing", report.missing),
+        ("changed", report.changed),
+        ("not in vault.db", report.orphans),
+    ):
+        for found in paths:
+            print(f"  {what}: {safe_line(found)}")
+    if report.temporary:
+        print(
+            f"  {len(report.temporary):,} temporary files that an interrupted archive left; the "
+            "next archive of their folders removes them"
+        )
+    if not report.problems:
+        print("No problems found.")
+        return 0
+    noun = "problem" if report.problems == 1 else "problems"
+    print(
+        f"Found {report.problems:,} {noun}: {len(report.missing):,} missing, "
+        f"{len(report.changed):,} changed, {len(report.orphans):,} not in vault.db."
+    )
+    return 2
+
+
+def _rebuild_index(args: argparse.Namespace, path: Path) -> int:
+    vault = open_vault(_load(path).vault, rebuilding=True)
+    progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
+    with vault_lock(data_dir() / LOCK_DIR, vault), _vault_db(vault) as vault_db:
+        try:
+            report = rebuild_index(vault, vault_db, progress=progress)
+        finally:
+            if progress is not None:
+                progress.clear()
+    for found in report.changed:
+        print(
+            f"  changed since it was archived; its record has its new checksum: {safe_line(found)}"
+        )
+    for found in report.removed:
+        print(f"  gone, so its record was removed: {safe_line(found)}")
+    for found in report.skipped:
+        print(f"  left out, as not a vault file or a second file for one: {safe_line(found)}")
+    print(
+        f"Rebuilt vault.db from {_count(report.files, 'file')} in {vault.root}: "
+        f"{report.added:,} records added, {report.updated:,} updated, "
+        f"{len(report.removed):,} removed."
+    )
+    return 2 if report.skipped else 0
+
+
+def _count(count: int, noun: str) -> str:
+    """Say how many of something there are, such as ``1 file`` or ``2,000 files``."""
+    return f"{count:,} {noun}" if count == 1 else f"{count:,} {noun}s"
+
+
+def _size(count: int) -> str:
+    """Say how big something is, in decimal units, as macOS's Finder does."""
+    if count < 1000:
+        return "1 byte" if count == 1 else f"{count:,} bytes"
+    value = float(count)
+    for unit in ("KB", "MB", "GB"):
+        value /= 1000
+        if value < 999.95:
+            return f"{value:,.1f} {unit}"
+    return f"{value / 1000:,.1f} TB"
+
+
+def _account_add(args: argparse.Namespace, path: Path) -> int:
+    config = _load(path, check_vault=False)
     taken = {account.id for account in config.accounts}
     interactive = sys.stdin.isatty()
     if interactive:

@@ -13,10 +13,11 @@ left alone if anything besides the edited account would change.
 **Account ids are permanent.** An id is a lowercase slug, unique within the file: letters, digits
 and hyphens (``[a-z0-9-]+``), starting with a letter or digit, at most 64 characters. It names the
 account's directories in the vault (``Maildir/<id>/`` and ``Local/<id>/``, D2 and D7), so it must
-never change once mail from the account has been archived. #4 adds the check that enforces this:
-loading fails when the vault holds mail for an account the config doesn't list. ``imported`` is
-reserved, because on a case-insensitive disk ``Local/imported/`` is the same directory as
-``Local/Imported/``.
+never change once mail from the account has been archived. Loading enforces this: it fails when
+the vault holds mail for an account the file doesn't list, naming the account, unless the caller
+asks it not to check, as the ``account`` commands do so that the file can be put right.
+``imported`` is reserved, because on a case-insensitive disk ``Local/imported/`` is the same
+directory as ``Local/Imported/``.
 
 Unknown keys are errors, so a misspelled setting is reported instead of silently ignored. A new
 setting must be added to the validation here.
@@ -33,6 +34,7 @@ import logging
 import os
 import re
 import shlex
+import sqlite3
 import stat
 import tomllib
 import zlib
@@ -49,6 +51,7 @@ from tomlkit.items import AoT, Comment, Item, Null, Table, Whitespace
 from tomlkit.toml_document import TOMLDocument
 
 from mail_archive.core.files import write_atomically
+from mail_archive.core.vault import DB_FILE, archived_accounts
 
 APP_NAME = "mail-archive"
 
@@ -439,28 +442,68 @@ def make_account(fields: Mapping[str, object]) -> Account:
     )
 
 
-def load_config(path: Path | None = None) -> Config:
+def load_config(path: Path | None = None, *, check_vault: bool = True) -> Config:
     """Read and check the config file. A missing file gives the defaults and no accounts.
 
     Args:
         path: The file to read; the default is :func:`config_path`.
+        check_vault: Also check that the file lists every account whose mail the vault holds,
+            as :func:`check_vault_accounts` does.
 
     Returns:
         The settings. Its ``warnings`` say if other users can read or change the file.
 
     Raises:
-        ConfigError: If the file can't be read or isn't valid. The message names the file, the
-            key and the problem.
+        ConfigError: If the file can't be read or isn't valid, or leaves out an account whose
+            mail the vault holds. The message names the file, the key and the problem.
     """
     path = path or config_path()
     text = _read(path)
     if text is None:
-        return Config(path=path, vault=default_vault())
-    config = _from_data(_parse(text, path), path)
-    warnings = _permission_warnings(path)
-    for warning in warnings:
-        logger.warning("%s", warning)
-    return dataclasses.replace(config, warnings=warnings)
+        config = Config(path=path, vault=default_vault())
+    else:
+        config = _from_data(_parse(text, path), path)
+        warnings = _permission_warnings(path)
+        for warning in warnings:
+            logger.warning("%s", warning)
+        config = dataclasses.replace(config, warnings=warnings)
+    if check_vault:
+        check_vault_accounts(config)
+    return config
+
+
+def check_vault_accounts(config: Config) -> None:
+    """Check that the config lists every account whose mail is in the vault.
+
+    An account id names its directories in the vault, so it can't change once mail is
+    archived (D7). An id the vault knows but the config doesn't means one was changed, or the
+    account was taken out of the file by hand.
+
+    Args:
+        config: The settings.
+
+    Raises:
+        ConfigError: If an account is missing, naming it, or ``vault.db`` can't be read.
+    """
+    try:
+        held = archived_accounts(config.vault)
+    except sqlite3.Error as error:
+        raise ConfigError(
+            config.path, "vault", f"{config.vault / DB_FILE} can't be read: {error}"
+        ) from None
+    missing = sorted(held - {account.id for account in config.accounts})
+    if not missing:
+        return
+    names = ", ".join(repr(account) for account in missing)
+    raise ConfigError(
+        config.path,
+        "accounts",
+        f"the vault at {config.vault} holds mail archived from "
+        f"{'accounts' if len(missing) > 1 else 'account'} {names}, which this file doesn't "
+        "list. An account id can't change once its mail is archived (decision D7): if you "
+        "changed an id, change it back; if you took an account out of the file, add it back, "
+        f"with mail-archive account add --id {missing[0]}",
+    )
 
 
 def add_account(account: Account, path: Path | None = None) -> None:
@@ -491,6 +534,9 @@ def add_account(account: Account, path: Path | None = None) -> None:
 def remove_account(account_id: str, path: Path | None = None) -> Account:
     """Remove an account from the config file, leaving the vault and the keychain alone.
 
+    An account whose mail is in the vault can't be removed: the config file must keep listing
+    it (D7), or every later load would fail (:func:`check_vault_accounts`).
+
     Args:
         account_id: The id of the account to remove.
         path: The config file; the default is :func:`config_path`.
@@ -499,14 +545,29 @@ def remove_account(account_id: str, path: Path | None = None) -> Account:
         The account that was removed.
 
     Raises:
-        ConfigError: If the file isn't valid, has no account with this id, or can't be written.
-            The file is left as it was.
+        ConfigError: If the file isn't valid, has no account with this id, or can't be
+            written; or if the vault holds mail archived from the account. The file is left as
+            it was.
     """
     path = path or config_path()
     document, before, config, existed = _open_for_edit(path)
     index = next((n for n, account in enumerate(config.accounts) if account.id == account_id), None)
     if index is None:
         raise ConfigError(path, "accounts", f"there's no account with the id {account_id!r}")
+    try:
+        held = archived_accounts(config.vault)
+    except sqlite3.Error as error:
+        raise ConfigError(
+            path, "vault", f"{config.vault / DB_FILE} can't be read: {error}"
+        ) from None
+    if account_id in held:
+        raise ConfigError(
+            path,
+            "accounts",
+            f"can't remove account {account_id!r}: the vault at {config.vault} holds mail "
+            "archived from it, and an account id can't change once its mail is archived "
+            "(decision D7), so it stays in the file",
+        )
     _remove_account_entry(document, index)
     expected = dict(before)
     if "accounts" in document:

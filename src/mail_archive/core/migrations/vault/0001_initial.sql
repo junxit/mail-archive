@@ -1,0 +1,136 @@
+-- The vault's custody records (docs/PLAN.md §5.3): which directory each server folder maps to,
+-- where each vault file came from, and the journal of the jobs that wrote them (decisions D9,
+-- invariant 6). Unlike the header cache this file isn't disposable; rebuild-index restores
+-- what it can from the files. Times are Unix seconds, UTC; lists are JSON arrays.
+
+-- Up
+
+-- Each server folder that mail was archived from, and each level above one, with the
+-- directory it maps to under Maildir/<account>/ (decisions D2). A mapping is chosen once and
+-- never changes. Two sibling folders that a case-insensitive disk would treat as one, such as
+-- "Work" and "work", get directories that it keeps apart, and this table is where that is
+-- recorded.
+CREATE TABLE folders (
+    id INTEGER PRIMARY KEY,
+    account TEXT NOT NULL,
+    parent_id INTEGER REFERENCES folders (id),  -- the level above; NULL at the top
+    segments TEXT NOT NULL,     -- the name split at the server's hierarchy delimiter
+    name TEXT,                  -- the name as the server lists it; NULL until it is seen again
+    path TEXT NOT NULL,         -- the directory, relative to Maildir/<account>/, "/" between levels
+    path_key TEXT NOT NULL,     -- the path as a case- and normalization-insensitive disk sees it
+    UNIQUE (account, segments),
+    UNIQUE (account, path_key)
+) STRICT;
+
+-- One row per message file in the vault: where it came from, and what it held when written.
+CREATE TABLE messages (
+    id INTEGER PRIMARY KEY,
+    account TEXT NOT NULL,
+    folder_id INTEGER NOT NULL REFERENCES folders (id),
+    uidvalidity INTEGER,        -- the server's; NULL, with uid, for mail with an L<hash> name
+    uid INTEGER,
+    gm_msgid INTEGER,           -- X-GM-MSGID, Gmail only
+    message_id TEXT,            -- normalize_message_id() of the file's Message-ID header
+    identity TEXT,              -- message_identity(), when what it needs is known
+    rfc822_size INTEGER,        -- RFC822.SIZE as the server reported it; NULL when unknown
+    size INTEGER NOT NULL,      -- the file's length in bytes
+    sha256 TEXT NOT NULL,       -- of the file's bytes, in lowercase hex
+    file_name TEXT NOT NULL,    -- in the folder's cur/
+    internal_date INTEGER,      -- INTERNALDATE (D18); NULL when unknown
+    labels TEXT,                -- X-GM-LABELS when archived, sorted; NULL off Gmail
+    archived_at INTEGER NOT NULL,
+    server_gone_at INTEGER,     -- when a complete sweep last found no server copy (#6)
+    CHECK ((uidvalidity IS NULL) = (uid IS NULL)),
+    UNIQUE (folder_id, file_name),
+    UNIQUE (folder_id, uidvalidity, uid)
+) STRICT;
+
+CREATE INDEX messages_by_identity ON messages (account, identity);
+CREATE INDEX messages_by_sha256 ON messages (folder_id, sha256);
+-- Gmail keeps one vault copy per message, keyed by X-GM-MSGID (D2).
+CREATE UNIQUE INDEX messages_by_gm_msgid ON messages (account, gm_msgid)
+    WHERE gm_msgid IS NOT NULL;
+
+-- The job journal: every multi-message operation, recorded before it starts (D9, invariant 6).
+CREATE TABLE jobs (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,         -- 'archive'; #14 adds archive & delete
+    account TEXT NOT NULL,
+    params TEXT NOT NULL,       -- what it was asked to do, as canonical JSON
+    state TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active', 'done', 'cancelled')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    finished_at INTEGER
+) STRICT;
+
+CREATE INDEX jobs_by_account ON jobs (account, kind, state);
+
+-- One row per message a job works on, with what it needs to fetch and record the message, so
+-- that resuming never depends on the header cache.
+CREATE TABLE job_items (
+    id INTEGER PRIMARY KEY,
+    job_id INTEGER NOT NULL REFERENCES jobs (id),
+    folder TEXT NOT NULL,       -- the server folder, as sync listed it
+    delimiter TEXT,             -- its hierarchy delimiter
+    uidvalidity INTEGER NOT NULL,
+    uid INTEGER NOT NULL,
+    gm_msgid INTEGER,
+    size INTEGER NOT NULL,      -- RFC822.SIZE, as sync cached it
+    internal_date INTEGER NOT NULL,
+    labels TEXT,
+    -- pending -> fetched -> written -> verified -> deleted -> done, or failed or skipped.
+    -- Archiving goes from pending to done; #14's delete steps use the states between.
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN (
+        'pending', 'fetched', 'written', 'verified', 'deleted', 'done', 'failed', 'skipped'
+    )),
+    message INTEGER REFERENCES messages (id) ON DELETE SET NULL,  -- the vault copy, once done
+    error TEXT,                 -- why it failed or was skipped; untrusted text (D20)
+    UNIQUE (job_id, folder, uidvalidity, uid)
+) STRICT;
+
+CREATE INDEX job_items_by_state ON job_items (job_id, state);
+
+-- Items move only forward, and a finished one never moves again.
+CREATE TRIGGER job_items_move_forward
+BEFORE UPDATE OF state ON job_items
+WHEN NEW.state IS NOT OLD.state AND (
+    OLD.state IN ('done', 'failed', 'skipped')
+    OR (CASE NEW.state WHEN 'pending' THEN 0 WHEN 'fetched' THEN 1 WHEN 'written' THEN 2
+        WHEN 'verified' THEN 3 WHEN 'deleted' THEN 4 ELSE 5 END)
+     < (CASE OLD.state WHEN 'pending' THEN 0 WHEN 'fetched' THEN 1 WHEN 'written' THEN 2
+        WHEN 'verified' THEN 3 WHEN 'deleted' THEN 4 ELSE 5 END)
+)
+BEGIN
+    SELECT RAISE(ABORT, 'a job item moves only forward');
+END;
+
+-- Items are journaled while their job is active, never after it has finished.
+CREATE TRIGGER job_items_join_active_jobs
+BEFORE INSERT ON job_items
+WHEN (SELECT state FROM jobs WHERE id = NEW.job_id) IS NOT 'active'
+BEGIN
+    SELECT RAISE(ABORT, 'items can join only an active job');
+END;
+
+-- A job finishes once: done or cancelled, it stays so.
+CREATE TRIGGER jobs_finish_once
+BEFORE UPDATE OF state ON jobs
+WHEN NEW.state IS NOT OLD.state AND OLD.state IS NOT 'active'
+BEGIN
+    SELECT RAISE(ABORT, 'a finished job stays finished');
+END;
+
+-- Down
+
+DROP TRIGGER jobs_finish_once;
+DROP TRIGGER job_items_join_active_jobs;
+DROP TRIGGER job_items_move_forward;
+DROP INDEX job_items_by_state;
+DROP TABLE job_items;
+DROP INDEX jobs_by_account;
+DROP TABLE jobs;
+DROP INDEX messages_by_gm_msgid;
+DROP INDEX messages_by_sha256;
+DROP INDEX messages_by_identity;
+DROP TABLE messages;
+DROP TABLE folders;

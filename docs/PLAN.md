@@ -196,9 +196,10 @@ mail-archive/
 │   │   ├── identity.py         message identity; Message-ID and address normalization
 │   │   ├── text.py             safe_text() and safe_line(): the sanitizer for untrusted text (D20)
 │   │   ├── sync.py             folder sync, complete account sweeps, the per-account lock
-│   │   ├── vault.py            Maildir naming, atomic write, verify, rebuild
+│   │   ├── locks.py            lock files: sync's per account, and the vault's
+│   │   ├── vault.py            file and folder names, atomic write, verify, doctor, rebuild-index
 │   │   ├── state.py            per-message state derivation
-│   │   ├── jobs.py             journaled archive, delete, archive and delete
+│   │   ├── jobs.py             the job journal; journaled archive, delete, archive and delete
 │   │   ├── db.py               connections and the migration runner for vault.db and cache.db
 │   │   ├── migrations/         vault/ and cache/: numbered SQL files with Up and Down sections
 │   │   ├── search.py           query parser to FTS5 and SQL
@@ -221,7 +222,8 @@ mail-archive/
 ```text
 ~/MailArchive/                        the vault: you choose it, and it can live on an external drive
 ├── .mail-archive-vault               marker: format version, vault id
-├── vault.db                          custody: provenance, server-gone dates, job journal, tags, views
+├── vault.db                          custody: folder directories, provenance, server-gone dates,
+│                                     job journal, tags, views
 ├── Maildir/<account>/<folder>/       cur/ new/ tmp/
 │   └── cur/<uidvalidity>-<uid>:2,<FLAGS>.eml
 └── .bin/                             anything removed from the vault, kept for N days
@@ -229,7 +231,8 @@ mail-archive/
 <data dir>/mail-archive/              ~/Library/Application Support on macOS, the XDG data dir on Linux
 ├── cache.db                          header cache, folder sync state, FTS5 index; safe to drop
 ├── bodies/                           On Demand cache; evictable, never counted as a vault copy
-├── locks/                            <account>.lock, so two syncs of one account never run at once
+├── locks/                            <account>.lock, so two syncs of one account never run at once;
+│                                     vault-<id>.lock, so archive, doctor and rebuild-index never do
 ├── log-salt                          salt for hashing addresses in logs; kept out of logs/
 └── logs/                             mail-archive.log, rotated daily, kept for 7 days
 
@@ -237,9 +240,17 @@ mail-archive/
 ```
 
 - **The vault holds only what cannot be re-derived.** `Maildir/` is the archive. `vault.db` holds
-  provenance (account, folder, UIDVALIDITY, UID, `X-GM-MSGID`, sha256, `archived_at`,
-  `server_gone_at`), the job journal, tags and saved views. It travels and is backed up with the
-  mail. `rebuild-index` reconstructs as much as it can from file names and contents alone.
+  each folder's directory, provenance (account, folder, UIDVALIDITY, UID, `X-GM-MSGID`, Message-ID,
+  RFC822.SIZE, sha256, size, file name, `archived_at`, `server_gone_at`, and Gmail labels), the job
+  journal, tags and saved views. It travels and is backed up with the mail. `rebuild-index`
+  reconstructs as much as it can from file names and contents alone, keeping what it can't
+  re-derive from the rows it has; a vault whose `vault.db` is gone opens for nothing else.
+- **A folder's directory is chosen once.** Its name's levels, percent-encoded as D2 says, become
+  nested directories; a sibling that a case- or normalization-insensitive disk would take for an
+  existing one gets every letter encoded instead. `vault.db` records each choice, keyed by the
+  name's levels, so it never changes, and every directory still decodes to its folder's name.
+- **The vault is made only where it is safe.** In a directory that is new or empty, and whose
+  parent exists, so a vault on a disconnected drive is never made again on the internal disk.
 - **`cache.db` is disposable.** A re-sync and re-index rebuild it, the same way gmail-archiver's
   index works.
 - **File names follow MailVault's style:** a Maildir info suffix, then `.eml`
@@ -434,6 +445,19 @@ sequenceDiagram
     end
     Note over J,V: A crash resumes from the last recorded item state. Nothing unverified is deleted.
 ```
+
+**The job runner, as built for archiving (#4).** `core/jobs.py` journals a job's items in
+`vault.db` before any is fetched. An item's state moves only forward, `pending → fetched → written
+→ verified → deleted → done`, or to `failed` or `skipped`, and `vault.db`'s triggers refuse any
+other move. Archiving takes an item from `pending` to `done` once its file is written, verified
+and recorded; #14 adds the delete steps between. A run works folder by folder: `EXAMINE`, items
+whose UIDVALIDITY changed since the sync skipped, then batches of at most 200 messages and 32 MiB,
+each fetched with `BODY.PEEK[]`, written and verified, then recorded in one transaction. A
+message whose RFC822.SIZE disagrees with its bytes is fetched again first (§10). Mail already in
+the vault, by provenance or on Gmail by `X-GM-MSGID`, isn't fetched; after a UIDVALIDITY reset,
+its bytes' sha256 shows it is already there. A crash, Ctrl-C or a lost connection leaves the job
+active, and the same selection resumes it; a cancelled job never resumes. A file found already in
+the vault is done without being read again, so #14's delete steps must verify it in the same job.
 
 **Safety invariants.** Tests enforce these; they are not left to convention.
 
@@ -772,7 +796,7 @@ mail-archive                          launch the TUI
 mail-archive --demo [...]             any command, against the demo mailbox
 mail-archive account add|list|test|remove
 mail-archive sync [--account A] [--folder F]
-mail-archive archive --account A --folder F [--after D] [--before D]
+mail-archive archive --account A [--folder F] [--after D] [--before D]
 mail-archive archive-delete ... --dry-run                  Phase 3
 mail-archive jobs [resume|cancel ID]                       Phase 3
 mail-archive backup --to PATH                              Phase 3
