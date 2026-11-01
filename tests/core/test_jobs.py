@@ -998,6 +998,7 @@ def test_a_missing_file_whose_message_has_other_bytes_now_keeps_its_record(
         result = archive_with(changed, cache, vault, vault_db)
     assert (result.archived, result.failed) == (0, 1)
     assert "nothing is written" in result.problems[0][2]
+    assert "restore its file from a backup" in result.problems[0][2]
     assert not lost.exists()
     assert rows(vault_db, "SELECT * FROM messages WHERE id = ?", before[0])[0][:-1] == before[:-1]
     assert rows(
