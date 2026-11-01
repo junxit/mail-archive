@@ -1,5 +1,6 @@
 """The archive, doctor and rebuild-index commands, and the check that keeps account ids (D7)."""
 
+import errno
 import io
 import sqlite3
 import subprocess
@@ -1503,3 +1504,62 @@ def test_an_fstab_that_cant_be_read_stops_archive_and_remove_saying_why(
     assert not root.exists()
     assert config_path().read_text() == config_text
     assert memory_keyring.passwords == {("mail-archive", "work"): "secret"}
+
+
+@pytest.mark.parametrize("kind", ["folder", "top"])
+def test_an_automount_point_whose_drive_wont_mount_stops_remove_and_archive(
+    servers: dict[str, FakeImapServer],
+    tmp_path: Path,
+    fstab: Path,
+    mounted: set[Path],
+    memory_keyring: MemoryKeyring,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+) -> None:
+    """With x-systemd.automount and the drive unplugged, autofs stays mounted at the mount
+    point, so ismount() says yes, but going in fails. remove refuses, naming the mount point,
+    rather than take it for a vault not made yet and remove the account without retiring its id
+    (D7, the review of #75), and archive says to mount the drive rather than give a bare "No
+    such file or directory". Once the drive mounts again, the removal retires the id."""
+    mount_point, root = _fstab_vault(tmp_path, fstab, kind)
+    fstab.write_text(fstab.read_text().replace("defaults,nofail", "noauto,x-systemd.automount"))
+    mounted.add(mount_point)  # The drive, then autofs once it is unplugged.
+    _synced(servers)
+    assert main(["archive", "--account", "work"]) == 0
+    store_password("work", "secret")
+    config_text = config_path().read_text()
+    before = vault_contents()
+    drive = tmp_path / "drive"
+    mount_point.rename(drive)  # Unplugged: autofs keeps the mount point, empty, and going in
+    mount_point.mkdir()  # tries to mount the drive, which fails.
+    real_enter = vault_module._enter
+
+    def enter(directory: Path) -> None:
+        if directory == mount_point and drive.exists():  # The drive is set aside: unplugged.
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(directory))
+        real_enter(directory)
+
+    monkeypatch.setattr(vault_module, "_enter", enter)
+    capsys.readouterr()
+
+    assert main(["account", "remove", "work"]) == 1
+    assert (
+        f"can't tell which accounts' mail the vault at {root} holds: {fstab} mounts its drive at "
+        f"{mount_point}, and nothing is mounted there; mount the drive, and if"
+    ) in capsys.readouterr().err
+    assert config_path().read_text() == config_text
+    assert memory_keyring.passwords == {("mail-archive", "work"): "secret"}
+    assert main(["archive", "--account", "work"]) == 1
+    assert capsys.readouterr().err == (
+        f"mail-archive: error: can't make the vault at {root}: {fstab} mounts its drive at "
+        f"{mount_point}, and nothing is mounted there, so the vault would be made on the disk "
+        "that holds that directory instead; mount the drive, then try again\n"
+    )
+    assert list(mount_point.iterdir()) == []
+    mount_point.rmdir()
+    drive.rename(mount_point)  # Plugged in again: going in mounts it.
+    assert vault_contents() == before
+    assert main(["account", "remove", "work"]) == 0
+    assert retired_rows() == [ORIGINAL]
+    assert memory_keyring.passwords == {}

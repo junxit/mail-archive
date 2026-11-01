@@ -93,7 +93,10 @@ def fstab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.fixture
 def mounted(monkeypatch: pytest.MonkeyPatch) -> set[Path]:
-    """Fake which directories have a drive mounted on them, as the vault's mount check sees it.
+    """Fake which directories have a drive mounted on them, as ``os.path.ismount()`` sees it.
+
+    The vault still goes into each such directory, as it does to mount an automount point's
+    drive, so each must be one.
 
     Returns:
         The directories that count as mounted: none at first. Tests add and remove them.
@@ -103,13 +106,14 @@ def mounted(monkeypatch: pytest.MonkeyPatch) -> set[Path]:
     return mounts
 
 
-def write_fstab(path: Path, *mount_points: Path) -> None:
+def write_fstab(path: Path, *mount_points: Path, options: str = "defaults,nofail") -> None:
     """Write an fstab file that mounts a drive at each of some directories, as a system's does.
 
     Args:
         path: The file, such as the ``fstab`` fixture's.
         *mount_points: Where each drive mounts. A space, tab, newline or backslash in one is
             written as fstab's octal escape, such as ``\\040`` for a space.
+        options: Each entry's mount options.
     """
     lines = ["# <file system> <mount point> <type> <options> <dump> <pass>"]
     for number, mount_point in enumerate(mount_points, 1):
@@ -117,6 +121,6 @@ def write_fstab(path: Path, *mount_points: Path) -> None:
             f"\\{ord(character):03o}" if character in " \t\n\\" else character
             for character in str(mount_point)
         )
-        lines.append(f"LABEL=drive{number}\t{written}\text4\tdefaults,nofail\t0\t2")
+        lines.append(f"LABEL=drive{number}\t{written}\text4\t{options}\t0\t2")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n")

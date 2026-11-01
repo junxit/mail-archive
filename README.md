@@ -484,18 +484,22 @@ can be on an external drive. Unlike the header cache, it is not disposable.
   rollback journal rather than WAL, so it stays safe on an external or network drive.
 - **External drives.** The vault is made only in a directory that is new or empty, and only when
   the directory above it exists. So if the vault is on a drive that isn't connected, archive says
-  so instead of quietly making a new vault on your internal disk. On Linux, a drive's mount point
-  usually stays behind as an empty directory while the drive isn't mounted, so archive also reads
-  `/etc/fstab`: if the deepest mount point listed there that holds the vault's directory, or is
-  that directory, has nothing mounted on it, archive refuses to make the vault, names the mount
-  point, and says to mount the drive. `/` always counts as mounted, and a vault that is already
-  there opens as before. A mount point that `/etc/fstab` doesn't list, such as one you mount by
-  hand, isn't checked. What macOS or Linux puts in a directory by themselves, such as
-  `.DS_Store`, the `._` files on exFAT, a drive's `.Trashes`, `.fseventsd` and
-  `.Spotlight-V100`, or ext4's `lost+found`, still counts as empty. A vault can be on APFS, HFS+,
-  exFAT or FAT32: HFS+, exFAT and FAT32 give back a folder name with an accented letter, or a
-  Korean or Japanese one, in decomposed form, and `doctor`, `rebuild-index` and archive all take
-  it for the name it was written as.
+  so instead of quietly making a new vault on your internal disk. What macOS or Linux puts in a
+  directory by themselves, such as `.DS_Store`, the `._` files on exFAT, a drive's `.Trashes`,
+  `.fseventsd` and `.Spotlight-V100`, or ext4's `lost+found`, still counts as empty. A vault can
+  be on APFS, HFS+, exFAT or FAT32: HFS+, exFAT and FAT32 give back a folder name with an
+  accented letter, or a Korean or Japanese one, in decomposed form, and `doctor`,
+  `rebuild-index` and archive all take it for the name it was written as.
+- **Drives that `/etc/fstab` mounts.** On Linux, a drive's mount point usually stays behind as an
+  empty directory while the drive isn't mounted, so archive also reads `/etc/fstab`: if the
+  deepest mount point listed there that holds the vault's directory, or is that directory, has
+  nothing mounted on it, archive refuses to make the vault, names the mount point, and says to
+  mount the drive. `/` always counts as mounted, and a vault that is already there opens as
+  before.
+  - An `x-systemd.automount` entry counts as mounted only once its drive is. Archive looks
+    inside the mount point, which has systemd mount the drive; while the drive isn't plugged in,
+    that can last systemd's device timeout, 90 seconds by default, before archive refuses.
+  - A mount point that `/etc/fstab` doesn't list, such as one you mount by hand, isn't checked.
 - **Reserved.** `Local/` and `.bin/`, at the vault's top, are reserved for mail that exists only
   on this machine and for files removed from the vault, in later versions.
 
@@ -518,14 +522,14 @@ archived (decision D7).
   can't tell, `account remove` refuses, rather than leave the id neither listed nor retired:
   while the vault's drive isn't connected (a folder on the drive, the drive's top such as
   `/Volumes/Backup`, or a symbolic link to either); while nothing is mounted at the drive's
-  mount point in `/etc/fstab`, which it finds as archive does (see External drives, above) and
-  names; while `vault.db` is missing or has no records; or while another command is using the
-  vault. If the drive is gone for good, point the `vault` key elsewhere, or take the entry out
-  of the config file by hand. A drive mounted at a directory that `/etc/fstab` doesn't list,
-  such as one mounted by hand, can leave that directory behind, empty, while it isn't mounted,
-  which looks like a vault not made yet: then the removal goes through without retiring the id,
-  and once the drive is back, every command names the id; add the account again and remove it,
-  which retires it.
+  mount point in `/etc/fstab`, which it finds as archive does, an automount point included (see
+  Drives that `/etc/fstab` mounts, above), and names; while `vault.db` is missing or has no
+  records; or while another command is using the vault. If the drive is gone for good, point
+  the `vault` key elsewhere, or take the entry out of the config file by hand. A drive mounted
+  at a directory that `/etc/fstab` doesn't list, such as one mounted by hand, can leave that
+  directory behind, empty, while it isn't mounted, which looks like a vault not made yet: then
+  the removal goes through without retiring the id, and once the drive is back, every command
+  names the id; add the account again and remove it, which retires it.
 - **Adding the id again resumes it.** `mail-archive account add --id <id>` for the same user on
   the same server carries on with the mail already in the vault, and the id is no longer
   retired. For another server or user name it refuses, naming both, so that two accounts' mail

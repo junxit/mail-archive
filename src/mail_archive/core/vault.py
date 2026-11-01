@@ -738,6 +738,26 @@ _FSTAB = Path("/etc/fstab")
 #: Tests replace it.
 _ismount: Callable[[Path], bool] = os.path.ismount
 
+
+def _enter(directory: Path) -> None:
+    """Look a directory up as a path that goes into it does, so that an automount point mounts.
+
+    ``x-systemd.automount`` in fstab has systemd put autofs on the mount point, which counts as
+    mounted (:data:`_ismount`) whether the drive is plugged in or not, and mounts the drive once
+    something goes in. A plain ``stat()`` of the mount point doesn't go in, as stat(2) says,
+    but one with a trailing slash does, and needs no permission on the directory itself. While
+    the drive isn't plugged in, it waits for systemd's device timeout, 90 seconds by default,
+    then fails. Tests replace it.
+
+    Args:
+        directory: The directory.
+
+    Raises:
+        OSError: If it can't be looked up, as when an automount point's drive won't mount.
+    """
+    os.stat(f"{directory}/")
+
+
 # The octal escapes of fstab: a backslash and three octal digits stand for one byte, as \040
 # does for a space and \011 for a tab in a mount point.
 _ESCAPE = re.compile(rb"\\([0-7]{3})")
@@ -810,8 +830,8 @@ def _unmounted(directory: Path) -> str | None:
     The deepest mount point ``/etc/fstab`` lists that holds the directory, or is the directory,
     decides, as the directory is on whatever is mounted there; ``/`` is always mounted. Both are
     compared with their symbolic links followed, so a vault reached through a link, or a mount
-    point listed through one, is found. Whether something is mounted there is asked of the
-    mount point itself (:data:`_ismount`).
+    point listed through one, is found. Whether a drive is mounted there is asked of the mount
+    point itself (:func:`_mounted`).
 
     Args:
         directory: The vault's directory, from the config file, whether or not it exists.
@@ -835,9 +855,32 @@ def _unmounted(directory: Path) -> str | None:
             deepest is None or len(resolved.parts) > len(deepest[0].parts)
         ):
             deepest = (resolved, mount_point)
-    if deepest is None or deepest[0] == Path("/") or _ismount(deepest[0]):
+    if deepest is None or deepest[0] == Path("/") or _mounted(deepest[0]):
         return None
     return deepest[1]
+
+
+def _mounted(mount_point: Path) -> bool:
+    """Say whether a drive is mounted at a mount point, so that what is under it is on the drive.
+
+    A file system mounted there (:data:`_ismount`) counts only once the mount point can be gone
+    into (:func:`_enter`). With ``x-systemd.automount`` in fstab, what is mounted there while
+    the drive isn't plugged in is autofs, standing in for the drive; going in tries to mount the
+    drive, and fails.
+
+    Args:
+        mount_point: The mount point, with its symbolic links followed.
+
+    Returns:
+        True if a file system is mounted there, and can be gone into.
+    """
+    if not _ismount(mount_point):
+        return False
+    try:
+        _enter(mount_point)
+    except OSError:
+        return False  # An automount point whose drive won't mount, as while it is unplugged.
+    return True
 
 
 def _unreachable(root: Path) -> str | None:

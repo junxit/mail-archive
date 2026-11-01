@@ -1067,6 +1067,7 @@ def test_the_deepest_fstab_mount_point_that_holds_a_directory_decides(
     one alone says whether its drive is mounted; / always is."""
     outer = tmp_path / "mnt"
     inner = outer / "backup"
+    inner.mkdir(parents=True)
     write_fstab(fstab, Path("/"), outer, inner)
     unmounted = vault_module._unmounted
 
@@ -1226,6 +1227,55 @@ def test_a_vault_under_an_fstab_mount_point_with_nothing_mounted_is_out_of_reach
     mounted.add(mount_point)
     assert vault_module._unreachable(root) is None
     assert archived_accounts(root, strict=True) == frozenset()
+
+
+@pytest.mark.parametrize("code", [errno.ENOENT, errno.ENODEV], ids=["ENOENT", "ENODEV"])
+def test_an_automount_point_counts_as_mounted_only_once_its_drive_mounts(
+    tmp_path: Path,
+    fstab: Path,
+    mounted: set[Path],
+    monkeypatch: pytest.MonkeyPatch,
+    code: int,
+) -> None:
+    """With x-systemd.automount, autofs is mounted at the mount point while the drive is
+    unplugged, so ismount() says yes; going in tries to mount the drive, and fails. Then nothing
+    is mounted there: no vault is made, and account remove refuses, rather than take the empty
+    mount point for a vault not made yet (the review of #75). Once the drive mounts, it counts."""
+    mount_point = tmp_path / "mnt" / "backup"
+    mount_point.mkdir(parents=True)
+    write_fstab(fstab, mount_point, options="noauto,nofail,x-systemd.automount")
+    mounted.add(mount_point)  # autofs, standing in for the drive.
+    entered: list[Path] = []
+
+    def unplugged(directory: Path) -> None:
+        entered.append(directory)
+        raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(vault_module, "_enter", unplugged)
+    for root in (mount_point, mount_point / "MailArchive"):
+        assert vault_module._unmounted(root) == str(mount_point)
+        with pytest.raises(VaultError, match="nothing is mounted there, so the vault would be"):
+            open_vault(root, create=True)
+        with pytest.raises(VaultError, match="nothing is mounted there; mount the drive, and if"):
+            archived_accounts(root, strict=True)
+    assert set(entered) == {mount_point}
+    assert list(mount_point.iterdir()) == []
+    monkeypatch.setattr(vault_module, "_enter", lambda directory: None)  # The drive mounts.
+    assert vault_module._unmounted(mount_point / "MailArchive") is None
+    assert vault_module._unreachable(mount_point / "MailArchive") is None
+
+
+def test_going_into_a_mount_point_looks_it_up_with_a_trailing_slash(tmp_path: Path) -> None:
+    """That has the kernel mount an automount point's drive, where a plain stat() doesn't: a
+    file, which a path ending in a slash can't name, shows the slash is there."""
+    file = tmp_path / "file"
+    file.write_text("")
+    os.stat(file)
+    vault_module._enter(tmp_path)
+    with pytest.raises(NotADirectoryError):
+        vault_module._enter(file)
+    with pytest.raises(FileNotFoundError):
+        vault_module._enter(tmp_path / "missing")
 
 
 U_LABEL = "mail.b" + chr(0xFC) + "cher.example"
