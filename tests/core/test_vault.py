@@ -1324,6 +1324,30 @@ def test_a_bind_mount_from_the_same_disk_is_found_in_linuxs_mount_table(
     assert vault_module._unmounted(mount_point / "MailArchive") == str(mount_point)
 
 
+def test_the_real_mount_checks_tell_a_drive_from_a_directory(tmp_path: Path, fstab: Path) -> None:
+    """Only the files are the test's: os.path.ismount() and the look inside run for real
+    (the review of #75). /dev has a file system of its own on macOS and Linux alike; a
+    directory in tmp_path has none, and the test's mount table, which isn't there, lists
+    nothing."""
+    assert vault_module._ismount is os.path.ismount
+    mount_point = tmp_path / "mnt" / "backup"
+    mount_point.mkdir(parents=True)
+    write_fstab(fstab, Path("/dev"), mount_point)
+    assert vault_module._unmounted(Path("/dev") / "MailArchive") is None
+    assert vault_module._unmounted(mount_point / "MailArchive") == str(mount_point)
+
+
+def test_linuxs_own_mount_table_is_read_where_there_is_one() -> None:
+    """On Linux, as in CI, /proc/self/mountinfo lists / and /proc at least. macOS has none,
+    which lists nothing, so os.path.ismount() alone decides there."""
+    real = Path("/proc/self/mountinfo")
+    table = vault_module._mount_table(real)
+    if real.exists():
+        assert {"/", "/proc"} <= table
+    else:
+        assert table == frozenset()
+
+
 U_LABEL = "mail.b" + chr(0xFC) + "cher.example"
 
 

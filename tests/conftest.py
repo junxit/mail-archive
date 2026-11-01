@@ -86,6 +86,7 @@ def fstab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     Returns:
         The file the vault reads in place of ``/etc/fstab``. Its directory doesn't exist yet.
     """
+    assert vault._FSTAB == Path("/etc/fstab")  # What the app reads, which no test does.
     path = tmp_path / "etc" / "fstab"
     monkeypatch.setattr(vault, "_FSTAB", path)
     return path
@@ -100,6 +101,7 @@ def mountinfo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         The file the vault reads in place of ``/proc/self/mountinfo``. Its directory doesn't
         exist yet.
     """
+    assert vault._MOUNTINFO == Path("/proc/self/mountinfo")  # What the app reads.
     path = tmp_path / "proc" / "self" / "mountinfo"
     monkeypatch.setattr(vault, "_MOUNTINFO", path)
     return path
