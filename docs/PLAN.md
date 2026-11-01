@@ -223,7 +223,7 @@ mail-archive/
 ~/MailArchive/                        the vault: you choose it, and it can live on an external drive
 ├── .mail-archive-vault               marker: format version, vault id
 ├── vault.db                          custody: folder directories, provenance, server-gone dates,
-│                                     job journal, tags, views
+│                                     retired accounts, job journal, tags, views
 ├── Maildir/<account>/<folder>/       cur/ new/ tmp/
 │   └── cur/<uidvalidity>-<uid>:2,<FLAGS>.eml
 └── .bin/                             anything removed from the vault, kept for N days
@@ -241,8 +241,9 @@ mail-archive/
 
 - **The vault holds only what cannot be re-derived.** `Maildir/` is the archive. `vault.db` holds
   each folder's directory, provenance (account, folder, UIDVALIDITY, UID, `X-GM-MSGID`, Message-ID,
-  RFC822.SIZE, sha256, size, file name, `archived_at`, `server_gone_at`, and Gmail labels), the job
-  journal, tags and saved views. It travels and is backed up with the mail. `rebuild-index`
+  RFC822.SIZE, sha256, size, file name, `archived_at`, `server_gone_at`, and Gmail labels), the
+  retired accounts, the job journal, tags and saved views. It travels and is backed up with the
+  mail. `rebuild-index`
   reconstructs as much as it can from file names and contents alone, keeping what it can't
   re-derive from the rows it has; a vault whose `vault.db` is gone opens for nothing else.
 - **A folder's directory is chosen once.** Its name's levels, percent-encoded as D2 says, become
@@ -669,6 +670,13 @@ server.
 - **Accounts.** Add accounts from the TUI form or `account add`, with presets for Gmail, iCloud,
   Fastmail, Yahoo and Forward Email. Passwords go to the Keychain or a `password_cmd`, and the form
   includes a connection test.
+  - An account id names the account's vault directories, so it never changes once mail is
+    archived (D7). Loading the config fails, naming the account, when the vault holds mail from
+    an account the config doesn't list, unless its id is retired.
+  - Removing an account whose mail is in the vault retires its id: the mail stays, untouched,
+    and `vault.db` records the id with the account's server and user name. Adding an account with
+    a retired id resumes it, but only for that user on that server, so two accounts' mail never
+    mixes under one id.
 - **Sync** as described in §5.5 (read-only), plus `mail-archive sync` for headless runs.
 - **Vault writer.** Atomic writes, sha256 verification, provenance recorded in `vault.db`. `e`
   archives a message, a selection, or a whole folder, with progress and cancel.

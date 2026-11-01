@@ -40,6 +40,11 @@ could hold is still on the server.
 **Checking.** :func:`doctor` re-hashes every file against ``vault.db``, and :func:`rebuild_index`
 rebuilds ``vault.db``'s rows from the files.
 
+**Accounts.** An account id names the account's directories, so it can't change (D7). The config
+must list every account whose mail is here (:func:`archived_accounts`) unless it is retired
+(:func:`retired_accounts`): taken out of the config, its mail kept, its id reserved for the same
+user on the same server (:func:`retire_account`, :func:`resume_account`).
+
 **One writer at a time.** The commands that change the vault hold :func:`vault_lock`, so that
 two of them never work on it at once.
 
@@ -60,6 +65,7 @@ import unicodedata
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, closing
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 
 from mail_archive.core.db import BUSY_TIMEOUT, VAULT, connect, transaction
@@ -349,33 +355,181 @@ def vault_lock(lock_dir: Path, vault: Vault) -> AbstractContextManager[None]:
     return hold_lock(lock_dir / f"vault-{vault.id}.lock", busy)
 
 
-def archived_accounts(root: Path) -> frozenset[str]:
-    """List the accounts whose mail the vault holds, reading ``vault.db`` without changing it.
-
-    The config file must keep listing them, since an account id names the account's
-    directories in the vault and so can't change (D7).
-
-    Args:
-        root: The vault's directory, from the config file.
+def _now() -> datetime:
+    """Tell the time.
 
     Returns:
-        The account ids, or none when there's no ``vault.db``, as when the vault doesn't exist
-        yet or is on a drive that isn't connected.
+        The current time, in UTC.
+    """
+    return datetime.now(UTC)
+
+
+def _query(root: Path, sql: str, *args: object) -> list[tuple]:
+    """Read from ``vault.db`` without making it or changing what it records.
+
+    Args:
+        root: The vault's directory.
+        sql: The query.
+        *args: Its parameters.
+
+    Returns:
+        The rows, or none when there's no ``vault.db``, or it was made but never migrated.
 
     Raises:
         sqlite3.Error: If ``vault.db`` can't be read.
     """
     path = root / DB_FILE
     if not path.is_file():
-        return frozenset()
+        return []
     # Read-write but never created (mode=rw), so that a transaction a crash left unfinished can
     # be rolled back before the read; a read-only connection would fail on it instead.
     uri = f"{path.resolve().as_uri()}?mode=rw"
     with closing(sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT)) as connection:
         if connection.execute("PRAGMA user_version").fetchone()[0] == 0:
-            return frozenset()  # Made, but never migrated.
-        rows = connection.execute("SELECT DISTINCT account FROM messages").fetchall()
+            return []
+        return connection.execute(sql, args).fetchall()
+
+
+def archived_accounts(root: Path, *, strict: bool = False) -> frozenset[str]:
+    """List the accounts whose mail the vault holds, reading ``vault.db`` without changing it.
+
+    The config file must keep listing them, unless they are retired, since an account id names
+    the account's directories in the vault and so can't change (D7).
+
+    Args:
+        root: The vault's directory, from the config file.
+        strict: Refuse to answer when the vault's records can't be read: when the directory
+            above the vault is gone, as when its drive isn't connected, or when a vault (with
+            its marker) holds mail but ``vault.db`` is missing.
+
+    Returns:
+        The account ids, or none when there's no ``vault.db``, as when the vault doesn't exist
+        yet or, unless ``strict``, is on a drive that isn't connected.
+
+    Raises:
+        VaultError: If ``strict``, and the vault's records can't be read.
+        sqlite3.Error: If ``vault.db`` can't be read.
+    """
+    if strict and not (root / DB_FILE).is_file():
+        if not root.parent.is_dir():
+            raise VaultError(
+                f"can't tell which accounts' mail the vault at {root} holds, because "
+                f"{root.parent} doesn't exist; if the vault is on an external drive, connect it"
+            )
+        if (root / MARKER).is_file() and _holds_mail(root / MAILDIR):
+            raise VaultError(
+                f"the vault at {root} holds mail, but its {DB_FILE} is missing, so it can't "
+                "tell whose; run mail-archive rebuild-index to rebuild it from the files"
+            )
+    rows = _query(root, "SELECT DISTINCT account FROM messages")
     return frozenset(account for (account,) in rows)
+
+
+@dataclass(frozen=True, slots=True)
+class RetiredAccount:
+    """An account taken out of the config file while the vault holds its mail (D7).
+
+    Attributes:
+        account: Its id, which stays its own.
+        host: The IMAP server its mail came from.
+        username: The login its mail came from.
+        retired_at: When it was retired, in Unix seconds.
+    """
+
+    account: str
+    host: str
+    username: str
+    retired_at: int
+
+    def matches(self, host: str, username: str) -> bool:
+        """Say whether an account is this one: the same user on the same server.
+
+        Args:
+            host: The account's IMAP server. Host names ignore case.
+            username: Its login, compared exactly, since a server may tell case apart.
+
+        Returns:
+            True if it is.
+        """
+        return self.host.lower() == host.lower() and self.username == username
+
+
+def retired_accounts(root: Path) -> dict[str, RetiredAccount]:
+    """List the retired accounts, reading ``vault.db`` without changing it.
+
+    Args:
+        root: The vault's directory, from the config file.
+
+    Returns:
+        Each retired account, by id; none when there's no ``vault.db``.
+
+    Raises:
+        sqlite3.Error: If ``vault.db`` can't be read.
+    """
+    rows = _query(root, "SELECT account, host, username, retired_at FROM retired_accounts")
+    return {row[0]: RetiredAccount(*row) for row in rows}
+
+
+def retire_account(
+    root: Path,
+    account: str,
+    *,
+    host: str,
+    username: str,
+    clock: Callable[[], datetime] = _now,
+) -> RetiredAccount:
+    """Record an account as retired, keeping its id for its mail in the vault (D7).
+
+    Nothing in the vault changes but this record. Retiring an account already retired records
+    it again, as of now.
+
+    Args:
+        root: The vault's directory.
+        account: The account's id.
+        host: Its IMAP server.
+        username: Its login.
+        clock: Tells the time.
+
+    Returns:
+        What was recorded.
+
+    Raises:
+        VaultError: If there's no ``vault.db``, which a vault that holds mail always has.
+        sqlite3.Error: If ``vault.db`` can't be written.
+    """
+    path = root / DB_FILE
+    if not path.is_file():
+        raise VaultError(f"there's no vault.db in {root}, so there's no mail to retire")
+    retired = RetiredAccount(account, host, username, int(clock().timestamp()))
+    with closing(connect(path, VAULT)) as connection, transaction(connection):
+        connection.execute(
+            "INSERT INTO retired_accounts (account, host, username, retired_at) "
+            "VALUES (?, ?, ?, ?) ON CONFLICT (account) DO UPDATE SET host = excluded.host, "
+            "username = excluded.username, retired_at = excluded.retired_at",
+            (retired.account, retired.host, retired.username, retired.retired_at),
+        )
+    return retired
+
+
+def resume_account(root: Path, account: str) -> bool:
+    """Take an id off the retired list, as an account added with it again carries on.
+
+    Args:
+        root: The vault's directory.
+        account: The account's id.
+
+    Returns:
+        True if it was retired.
+
+    Raises:
+        sqlite3.Error: If ``vault.db`` can't be written.
+    """
+    path = root / DB_FILE
+    if not path.is_file():
+        return False
+    with closing(connect(path, VAULT)) as connection, transaction(connection):
+        cursor = connection.execute("DELETE FROM retired_accounts WHERE account = ?", (account,))
+    return cursor.rowcount > 0
 
 
 # --- File names (D2) --------------------------------------------------------------------------

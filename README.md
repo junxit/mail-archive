@@ -123,8 +123,8 @@ uv run mail-archive account list
 uv run mail-archive account test
 uv run mail-archive account test personal
 
-# Remove an account from the config, and its password from the keychain. An account whose
-# mail is in the vault can't be removed (see "Account ids never change", below)
+# Remove an account from the config, and its password from the keychain. Mail archived from it
+# stays in the vault, and its id is retired (see "Account ids never change", below)
 uv run mail-archive account remove personal
 
 # Any command, or the TUI, with detailed logs (see Logs, below)
@@ -420,7 +420,8 @@ can be on an external drive. Unlike the header cache, it is not disposable.
   `%XX`, such as `%77%6F%72%6B`. Which directory each folder has is recorded in `vault.db`, and
   never changes.
 - **`vault.db`** records where each file came from (account, folder, UIDVALIDITY, UID, and on
-  Gmail the message's id and labels), its checksum and when it was archived; and the journal of
+  Gmail the message's id and labels), its checksum and when it was archived; the ids of accounts
+  removed while their mail is here (see Account ids never change, below); and the journal of
   every archive, written before it starts, so an interrupted one can be finished. It uses a
   rollback journal rather than WAL, so it stays safe on an external or network drive.
 - **External drives.** The vault is made only in a directory that is new or empty, and only when
@@ -432,15 +433,31 @@ can be on an external drive. Unlike the header cache, it is not disposable.
 ### Account ids never change
 
 An account's id names its directories in the vault, so it can't change once mail from it is
-archived (decision D7). If the config file leaves out an account whose mail is in the vault, as
-after changing its id or deleting its entry, every command that uses the config refuses to run
-and names the account, except the `account` commands, which you can use to put it right:
+archived (decision D7).
 
-```text
-mail-archive: error: /Users/me/.config/mail-archive/config.toml: accounts: the vault at /Users/me/MailArchive holds mail archived from account 'work', which this file doesn't list. An account id can't change once its mail is archived (decision D7): if you changed an id, change it back; if you took an account out of the file, add it back, with mail-archive account add --id work
-```
+- **Removing an account retires its id.** `mail-archive account remove <id>` takes the account
+  out of the config file and its password out of the keychain, as for any account. If the vault
+  holds mail from it, that mail stays, untouched, and `vault.db` records the id as retired, with
+  the account's server and user name. It says so:
 
-For the same reason, `account remove` refuses to remove an account whose mail is in the vault.
+  ```text
+  Its mail stays in the vault at /Users/me/MailArchive, and the id 'work' is retired: an account added with that id again, for the same user on the same server, carries on with it.
+  ```
+
+  If it can't read the vault's records, because the vault is on a drive that isn't connected
+  or `vault.db` is missing, it refuses, rather than leave the id neither listed nor retired.
+- **Adding the id again resumes it.** `mail-archive account add --id <id>` for the same user on
+  the same server carries on with the mail already in the vault, and the id is no longer
+  retired. For another server or user name it refuses, naming both, so that two accounts' mail
+  never mixes under one id; choose another id for that account.
+- **Every other id the vault holds must stay in the config file.** If the file leaves out an
+  account whose mail is in the vault and whose id isn't retired, as after changing its id or
+  deleting its entry by hand, every command that uses the config refuses to run and names the
+  account, except the `account` commands, which you can use to put it right:
+
+  ```text
+  mail-archive: error: /Users/me/.config/mail-archive/config.toml: accounts: the vault at /Users/me/MailArchive holds mail archived from account 'work', which this file doesn't list. An account id can't change once its mail is archived (decision D7): if you changed an id, change it back; if you took an account out of the file, add it back, with mail-archive account add --id work. To stop using an account and keep its mail, take it out with mail-archive account remove, which retires its id
+  ```
 
 ---
 
@@ -595,19 +612,22 @@ password it saved:
 | The config file | `$XDG_CONFIG_HOME/mail-archive/`, else `~/.config/mail-archive/` | Accounts and settings |
 | The app data directory | `~/Library/Application Support/mail-archive/` on macOS; `$XDG_DATA_HOME/mail-archive/`, else `~/.local/share/mail-archive/`, on Linux | The header cache, the locks, the logs and the log salt |
 
+First, for each account in `mail-archive account list`, run `mail-archive account remove <id>`,
+which deletes its keychain password and its config entry. Mail archived from an account stays in
+the vault, and its id is retired there. If the vault is on an external drive, connect it first,
+since `account remove` refuses while it can't read the vault's records.
+
 **The vault is your mail.** Mail you deleted from the server after archiving it exists nowhere
 else, so copy the vault somewhere first if you want to keep it: its `.eml` files open without
 this app. To find where it is, run `grep '^vault' "${XDG_CONFIG_HOME:-$HOME/.config}/mail-archive/config.toml"`;
 with no `vault` line, it is `~/MailArchive`. Then, to delete it:
 
 ```bash
-# The vault: your archived mail and its records. This can't be undone
+# The vault: your archived mail and its records, retired ids included. This can't be undone
 rm -rf "$HOME/MailArchive"                                  # or the directory the vault key names
 ```
 
-Then, for each account in `mail-archive account list`, delete its keychain password. With the
-vault gone, `mail-archive account remove <id>` does that, along with its config entry; it refuses
-while the vault holds the account's mail. Then:
+Then:
 
 ```bash
 # The config file: accounts and settings

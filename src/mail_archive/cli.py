@@ -80,6 +80,7 @@ from mail_archive.core.vault import (
     doctor,
     open_vault,
     rebuild_index,
+    retired_accounts,
     vault_lock,
 )
 from mail_archive.credentials import (
@@ -166,8 +167,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="remove an account",
         description=(
             "Remove an account from the config file, and its password from the keychain. An "
-            "account whose mail is in the vault can't be removed, since its id names that "
-            "mail's directories and so must stay in the config file."
+            "account whose mail is in the vault keeps it there, and its id is retired: adding "
+            "an account with that id again, for the same user on the same server, carries on "
+            "with that mail."
         ),
     )
     remove.add_argument("id", help="the account's id")
@@ -363,14 +365,20 @@ def _account_list(args: argparse.Namespace, path: Path) -> int:
 
 
 def _account_remove(args: argparse.Namespace, path: Path) -> int:
-    _load(path, check_vault=False)
-    account = remove_account(args.id, path)  # Refused if the vault holds its mail (D7).
+    config = _load(path, check_vault=False)
+    account = remove_account(args.id, path)  # Retires its id if the vault holds its mail (D7).
     print(f"Removed account {account.id!r} from {path}.")
     if account.password_cmd is None:
         if delete_password(account.id):
             print("Deleted its password from the keychain.")
         else:
             print("The keychain had no password for it.")
+    if account.id in retired_accounts(config.vault):
+        print(
+            f"Its mail stays in the vault at {config.vault}, and the id {account.id!r} is "
+            "retired: an account added with that id again, for the same user on the same "
+            "server, carries on with it."
+        )
     return 0
 
 
@@ -866,7 +874,7 @@ def _account_add(args: argparse.Namespace, path: Path) -> int:
         store_password(account.id, password)
         del password
     try:
-        add_account(account, path)
+        resumed = add_account(account, path)
     except BaseException:
         if account.password_cmd is None:
             with contextlib.suppress(CredentialError):
@@ -877,6 +885,11 @@ def _account_add(args: argparse.Namespace, path: Path) -> int:
         print("Its password is in the keychain.")
     else:
         print("Its password comes from its password_cmd.")
+    if resumed is not None:
+        print(
+            f"The id {account.id!r} was retired; this account carries on with its mail in the "
+            f"vault at {config.vault}."
+        )
     return 0
 
 

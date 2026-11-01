@@ -1,6 +1,6 @@
 -- The vault's custody records (docs/PLAN.md §5.3): which directory each server folder maps to,
--- where each vault file came from, and the journal of the jobs that wrote them (decisions D9,
--- invariant 6). Unlike the header cache this file isn't disposable; rebuild-index restores
+-- where each vault file came from, the accounts retired with mail in the vault, and the journal
+-- of the jobs that wrote them (decisions D9, invariant 6). Unlike the header cache this file isn't disposable; rebuild-index restores
 -- what it can from the files. Times are Unix seconds, UTC; lists are JSON arrays.
 
 -- Up
@@ -50,6 +50,17 @@ CREATE INDEX messages_by_sha256 ON messages (folder_id, sha256);
 -- Gmail keeps one vault copy per message, keyed by X-GM-MSGID (D2).
 CREATE UNIQUE INDEX messages_by_gm_msgid ON messages (account, gm_msgid)
     WHERE gm_msgid IS NOT NULL;
+
+-- Accounts taken out of the config file while the vault holds their mail (D7). The mail stays,
+-- and the id stays theirs: loading the config doesn't ask for it, and an account added with the
+-- id again carries on with that mail, but only for the same user on the same server, so that
+-- two accounts' mail never mixes under one id.
+CREATE TABLE retired_accounts (
+    account TEXT PRIMARY KEY,
+    host TEXT NOT NULL,         -- the IMAP server its mail came from
+    username TEXT NOT NULL,     -- the login its mail came from
+    retired_at INTEGER NOT NULL
+) STRICT;
 
 -- The job journal: every multi-message operation, recorded before it starts (D9, invariant 6).
 CREATE TABLE jobs (
@@ -129,6 +140,7 @@ DROP INDEX job_items_by_state;
 DROP TABLE job_items;
 DROP INDEX jobs_by_account;
 DROP TABLE jobs;
+DROP TABLE retired_accounts;
 DROP INDEX messages_by_gm_msgid;
 DROP INDEX messages_by_sha256;
 DROP INDEX messages_by_identity;

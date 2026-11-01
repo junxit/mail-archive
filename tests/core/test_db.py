@@ -378,10 +378,12 @@ def test_a_minimal_row_holds_none_of_a_header_rows_columns(blank: sqlite3.Connec
 
 
 def test_the_first_vault_migration_creates_the_custody_tables(blank: sqlite3.Connection) -> None:
-    """Folders, one provenance row per vault file, and the job journal, as strict tables."""
+    """Folders, provenance rows, retired accounts and the job journal, as strict tables."""
     migrate(blank, load_migrations(VAULT), 1)
     tables = {name for kind, name, _ in schema(blank) if kind == "table"}
-    assert tables == {"folders", "messages", "jobs", "job_items"}
+    assert tables == {"folders", "messages", "retired_accounts", "jobs", "job_items"}
+    columns = {row[1] for row in blank.execute("PRAGMA table_info(retired_accounts)")}
+    assert columns == {"account", "host", "username", "retired_at"}
     columns = {row[1] for row in blank.execute("PRAGMA table_info(messages)")}
     assert {
         "account",

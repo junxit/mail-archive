@@ -14,6 +14,7 @@ import sqlite3
 import unicodedata
 from collections.abc import Iterator
 from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,7 @@ from mail_archive.core.vault import (
     MAILDIR_FLAGS,
     MARKER,
     FolderWriter,
+    RetiredAccount,
     Vault,
     VaultBusy,
     VaultError,
@@ -45,6 +47,9 @@ from mail_archive.core.vault import (
     open_vault,
     parse_file_name,
     rebuild_index,
+    resume_account,
+    retire_account,
+    retired_accounts,
     vault_folder,
     vault_lock,
 )
@@ -573,6 +578,50 @@ def test_archived_accounts_reads_vault_db_without_making_it(
     sync(server, cache)
     archive(server, cache, vault, vault_db)
     assert archived_accounts(vault.root) == {ACCOUNT}
+
+
+def test_retired_accounts_are_recorded_until_they_resume(
+    vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """vault.db keeps a retired id with the server and user its mail came from (D7)."""
+    assert retired_accounts(vault.root) == {}
+    when = datetime(2026, 10, 31, 12, 0, tzinfo=UTC)
+
+    retired = retire_account(
+        vault.root, ACCOUNT, host="mail.work.example", username="jade", clock=lambda: when
+    )
+
+    assert retired == RetiredAccount(ACCOUNT, "mail.work.example", "jade", int(when.timestamp()))
+    assert retired_accounts(vault.root) == {ACCOUNT: retired}
+    later = when + timedelta(days=1)
+    again = retire_account(
+        vault.root, ACCOUNT, host="mail.work.example", username="jade", clock=lambda: later
+    )
+    assert retired_accounts(vault.root) == {ACCOUNT: again}  # Once, as of the latest time.
+    assert resume_account(vault.root, ACCOUNT) is True
+    assert retired_accounts(vault.root) == {}
+    assert resume_account(vault.root, ACCOUNT) is False
+
+
+def test_retiring_an_account_never_makes_a_vault_db(tmp_path: Path) -> None:
+    """Only a vault that holds mail has an account to retire."""
+    with pytest.raises(VaultError, match="no vault.db"):
+        retire_account(tmp_path / "vault", ACCOUNT, host="h", username="u")
+    assert resume_account(tmp_path / "vault", ACCOUNT) is False
+    assert retired_accounts(tmp_path / "vault") == {}
+    assert not (tmp_path / "vault").exists()
+
+
+def test_archived_accounts_can_insist_on_knowing(tmp_path: Path, vault: Vault) -> None:
+    """Asked to be sure, it refuses when the vault's drive is gone or vault.db is lost."""
+    unplugged = tmp_path / "Volumes" / "Backup" / "MailArchive"
+    assert archived_accounts(unplugged) == frozenset()
+    with pytest.raises(VaultError, match="connect it"):
+        archived_accounts(unplugged, strict=True)
+    assert archived_accounts(tmp_path / "new", strict=True) == frozenset()  # Just no vault yet.
+    (vault.maildir / ACCOUNT / "INBOX" / "cur").mkdir(parents=True)
+    with pytest.raises(VaultError, match="rebuild-index"):
+        archived_accounts(vault.root, strict=True)
 
 
 def test_message_id_of_reads_only_the_header() -> None:
