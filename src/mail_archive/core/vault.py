@@ -1339,10 +1339,13 @@ class ServerFolders:
             level above one (:func:`folder_levels`).
         cached: For each listed folder whose levels match a recorded directory's but for case
             and Unicode normalization, the messages the cache keeps of it.
+        unlisted: The levels of each folder the cache keeps that the server no longer lists,
+            whose levels match a recorded directory's but for case and Unicode normalization.
     """
 
     levels: frozenset[tuple[str, ...]]
     cached: Mapping[tuple[str, ...], CachedFolder]
+    unlisted: frozenset[tuple[str, ...]] = frozenset()
 
 
 def vault_folder(
@@ -1596,9 +1599,11 @@ def _owner(
       leaves it to none.
 
     With no agreement at all, as for a level with no files of its own, the row belongs to the
-    listed folder with exactly its levels, unless that one was ruled out, or a size there
-    differs, which leaves nothing at all to trust a bare spelling on; failing that, a level with
-    no files belongs to the one listed folder whose levels match its, if there is one.
+    listed folder with exactly its levels, unless that one was ruled out, or the row has files
+    and the cache knows another folder, listed or not, with the same levels but for Unicode
+    normalization: a disk that lists names decomposed (HFS+, exFAT, FAT32) may have given the
+    other's directory this spelling, so the spelling alone tells nothing. Failing that, a level
+    with no files belongs to the one listed folder whose levels match its, if there is one.
 
     Args:
         connection: ``vault.db``.
@@ -1620,7 +1625,6 @@ def _owner(
     ).fetchall()
     scores: dict[tuple[str, ...], tuple[int, int]] = {}
     ruled_out: set[tuple[str, ...]] = set()
-    sizes_differ: set[tuple[str, ...]] = set()
     for candidate in candidates:
         cached = server.cached.get(candidate)
         if cached is None:
@@ -1635,8 +1639,7 @@ def _owner(
                 against += 1
             elif message_id is not None or known[1] == size:
                 exact += 1
-            else:
-                sizes_differ.add(candidate)
+            # Else neither has a Message-ID and the sizes differ, which tells nothing either way.
         if against and against >= exact + by_id:
             ruled_out.add(candidate)
         elif exact or by_id:
@@ -1646,8 +1649,14 @@ def _owner(
         if len(ranked) > 1 and ranked[0][1] == ranked[1][1]:
             return None
         return ranked[0][0]
-    if levels in server.levels and levels not in ruled_out | sizes_differ:
-        return levels
+    if levels in server.levels and levels not in ruled_out:
+        decomposed = tuple(_nfd(level) for level in levels)
+        twinned = any(
+            other != levels and tuple(_nfd(level) for level in other) == decomposed
+            for other in (*candidates, *server.unlisted)
+        )
+        if not files or not twinned:
+            return levels
     if not files and len(candidates) == 1:
         return candidates[0]
     return None

@@ -697,7 +697,8 @@ def server_folders(
     directory that rebuild-index recorded belongs to.
 
     The messages are read only of the listed folders whose levels match a recorded row's but
-    for case and normalization, and none at all while ``vault.db`` has no such row.
+    for case and normalization, and none at all while ``vault.db`` has no such row; of the
+    folders the server no longer lists, only the names of those that match one.
 
     Args:
         vault_db: ``vault.db``.
@@ -738,7 +739,21 @@ def server_folders(
             message_id for message_id, _ in by_number.values() if message_id is not None
         )
         cached[levels] = CachedFolder(by_number, message_ids)
-    return ServerFolders(folder_levels((name, delimiter) for _, name, delimiter in names), cached)
+    unlisted: set[tuple[str, ...]] = set()
+    for name, delimiter in cache.execute(
+        "SELECT name, delimiter FROM folders WHERE account = ? AND listed = 0", (account,)
+    ):
+        try:
+            levels = folder_segments(name, delimiter)
+        except ValueError:
+            continue
+        if tuple(fold_key(level) for level in levels) in recorded:
+            unlisted.add(levels)
+    return ServerFolders(
+        folder_levels((name, delimiter) for _, name, delimiter in names),
+        cached,
+        frozenset(unlisted),
+    )
 
 
 def _fill_from_cache(

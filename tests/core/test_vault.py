@@ -2085,15 +2085,24 @@ def test_one_odd_message_never_takes_a_folders_own_directory_away(
         assert doctor(vault, again).problems == 0
 
 
+NO_ID_TOO = b"From: a@example.com\r\nTo: b@example.com\r\nSubject: nor here\r\n\r\nNone.\r\n"
+
+
 @pytest.mark.parametrize("gmail", [False, True], ids=["imap-inbox", "gmail-all-mail"])
+@pytest.mark.parametrize("messages", [(PLAIN, NO_ID), (NO_ID, NO_ID_TOO)], ids=["half", "all"])
 def test_a_size_that_differs_never_counts_against_a_folder(
-    vault: Vault, vault_db: sqlite3.Connection, cache: sqlite3.Connection, gmail: bool
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    cache: sqlite3.Connection,
+    gmail: bool,
+    messages: tuple[bytes, ...],
 ) -> None:
-    """Half of a folder's messages lack a Message-ID, and the server reports their sizes unlike
-    their bytes, as Gmail can: that is no disagreement, so the one message that agrees keeps the
-    folder its directory after vault.db is lost."""
+    """Half or all of a folder's messages lack a Message-ID, and the server reports their sizes
+    unlike their bytes, as Gmail can: that is no disagreement, so after vault.db is lost the
+    folder keeps its directory, by the message that agrees or else by its spelling, which no
+    other folder shares, and a later rebuild-index keeps every file in vault.db."""
     server = FakeImapServer(gmail=gmail)
-    for raw in (PLAIN, NO_ID):
+    for raw in messages:
         server.add_message("INBOX", raw)
     sync(server, cache)
     archive(server, cache, vault, vault_db)
@@ -2104,6 +2113,10 @@ def test_a_size_that_differs_never_counts_against_a_folder(
         assert archive(server, cache, vault, rebuilt) is None
         assert server.calls.count("fetch_messages") == 0
         assert len(list((vault.maildir / ACCOUNT).rglob("cur"))) == 1
+    with closing(_lose_vault_db(vault, vault.open_db())) as again:
+        report = rebuild_index(vault, again)
+        assert (report.files, report.skipped) == (2, [])
+        assert doctor(vault, again).problems == 0
 
 
 def test_a_twins_row_never_fills_in_its_composed_siblings_row(
@@ -2140,13 +2153,15 @@ def test_a_twins_row_never_fills_in_its_composed_siblings_row(
         assert doctor(vault, rebuilt).problems == 0
 
 
-def test_a_twin_never_takes_a_deleted_siblings_directory_on_its_spelling_alone(
-    vault: Vault, vault_db: sqlite3.Connection, cache: sqlite3.Connection
+@pytest.mark.parametrize("sibling", ["deleted", "listed"])
+def test_a_twin_never_takes_its_siblings_directory_on_its_spelling_alone(
+    vault: Vault, vault_db: sqlite3.Connection, cache: sqlite3.Connection, sibling: str
 ) -> None:
-    """With no Message-IDs, a size that differs is no evidence against a folder, but nothing to
-    trust a bare spelling on either: when the composed Café that owned the directory has left the
-    server, its decomposed twin, spelled as the disk lists the directory, doesn't take it, and
-    the twin's own message, under the same numbers, is archived rather than counted as there."""
+    """With no Message-IDs and sizes that differ, nothing tells whose a directory is but its
+    spelling, and a disk that lists names decomposed spells the composed Café's directory as its
+    decomposed twin's name. While the cache knows the composed Café, deleted on the server or
+    still listed, the twin doesn't take the directory: its message is archived into a directory of
+    its own, never counted as there under the same numbers nor written beside the composed one's."""
     decomposed = unicodedata.normalize("NFD", CAFE)
     ours = b"From: a@example.com\r\nSubject: ours\r\n\r\nThe composed folder's message.\r\n"
     twins = b"From: b@example.com\r\nSubject: the twin's\r\n\r\nA longer one, the twin's own.\r\n"
@@ -2155,18 +2170,33 @@ def test_a_twin_never_takes_a_deleted_siblings_directory_on_its_spelling_alone(
     server.add_message(CAFE, ours)
     sync(server, cache)
     archive(server, cache, vault, vault_db)
-    del server._folders[CAFE]  # Deleted on the server: the fake server has no public way to.
-    _share_uidvalidity(server, vault_db)
+    if sibling == "deleted":
+        del server._folders[CAFE]  # Deleted on the server: the fake server has no public way to.
+        _share_uidvalidity(server, vault_db)
     server.add_folder(decomposed)
     server.add_message(decomposed, twins)
     sync(server, cache)
     sync(server, cache)  # The folder list read again, which agrees the composed one is gone.
-    _as_a_decomposing_disk_lists_it(vault, CAFE)
+    if sibling == "listed":  # The server reports the composed Café's size unlike its bytes.
+        cache.execute(
+            "UPDATE server_messages SET size = size + 3 "
+            "WHERE folder_id = (SELECT id FROM folders WHERE name = ?)",
+            (CAFE,),
+        )
+        cache.commit()
+    directory = _as_a_decomposing_disk_lists_it(vault, CAFE)
     with closing(_lose_vault_db(vault, vault_db)) as rebuilt:
         result = archive(server, cache, vault, rebuilt)
 
-        assert result is not None and result.archived == 1
-        assert sorted(vault_files(vault).values()) == sorted([ours, twins])
+        # A listed composed Café gets a directory of its own too, its message fetched again.
+        assert result is not None and result.archived == (1 if sibling == "deleted" else 2)
+        by_directory: dict[str, list[bytes]] = {}
+        for name, data in vault_files(vault).items():
+            by_directory.setdefault(name.partition("/cur/")[0], []).append(data)
+        assert by_directory.pop(f"{ACCOUNT}/{directory.name}") == [ours]
+        assert sorted(by_directory.values()) == (
+            [[twins]] if sibling == "deleted" else sorted([[ours], [twins]])
+        )
         assert doctor(vault, rebuilt).problems == 0
 
 
@@ -2305,19 +2335,24 @@ def test_a_recorded_level_with_no_files_belongs_to_the_one_folder_like_it(
     vault: Vault, vault_db: sqlite3.Connection
 ) -> None:
     """A level above the folders, with no files of its own, has no evidence: it is the listed
-    folder of its exact levels, or else the only one whose levels match it but for case."""
-    vault_db.execute(
-        "INSERT INTO folders (account, segments, path, path_key) VALUES (?, ?, ?, ?)",
-        (ACCOUNT, json.dumps(["work"]), "work", fold_key("work")),
-    )
+    folder of its exact levels, even beside a twin in normalization, since no message can be
+    counted from it, or else the only one whose levels match it but for case."""
+    decomposed = unicodedata.normalize("NFD", CAFE)
+    for levels in (["work"], [decomposed]):
+        vault_db.execute(
+            "INSERT INTO folders (account, segments, path, path_key) VALUES (?, ?, ?, ?)",
+            (ACCOUNT, json.dumps(levels, ensure_ascii=False), levels[0], fold_key(levels[0])),
+        )
     vault_db.commit()
-    (row_id,) = vault_db.execute("SELECT id FROM folders").fetchone()
+    row_id, cafe_id = (row[0] for row in vault_db.execute("SELECT id FROM folders ORDER BY id"))
     renamed = ServerFolders(frozenset({("Work",)}), {})
     twins = ServerFolders(frozenset({("Work",), ("WORK",)}), {})
+    normalized = ServerFolders(frozenset({(CAFE,), (decomposed,)}), {})
 
     assert find_vault_folder(vault_db, ACCOUNT, "Work", "/", server=renamed) == row_id
     assert find_vault_folder(vault_db, ACCOUNT, "Work", "/", server=twins) is None
     assert find_vault_folder(vault_db, ACCOUNT, "Work", "/") is None
+    assert find_vault_folder(vault_db, ACCOUNT, decomposed, "/", server=normalized) == cafe_id
     assert vault_folder(vault_db, vault, ACCOUNT, "Work", "/").path == "%57%6F%72%6B"
     assert folder_levels([("A/B/C", "/"), ("A", "/"), ("bad//name", "/")]) == {
         ("A",),
