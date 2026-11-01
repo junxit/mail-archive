@@ -470,7 +470,8 @@ def _log_in(client: GuardedIMAPClient, login: PasswordLogin | SaslLogin, where: 
     exception is raised in its place, from which none of those frames can be reached
     (:func:`_replacement`): for a bug, a ``RuntimeError`` that names only its type; for control
     flow, a fresh one of the same kind, so that Ctrl-C still stops the program, and an exit
-    still exits.
+    still exits. So is anything raised while an error from the login is handled, such as Ctrl-C
+    as its message is read, which would chain that error.
 
     Args:
         client: The client, connected over TLS.
@@ -523,30 +524,34 @@ def _log_in(client: GuardedIMAPClient, login: PasswordLogin | SaslLogin, where: 
     unexpected: type[BaseException] | None = None
     status: int | None = None  # An exit's status.
     try:
-        if isinstance(login, PasswordLogin):
-            client.login(login.username, login.password)
-        else:
-            client.sasl_login(login.mechanism, login.respond)
-    except LoginError as error:
-        if isinstance(error.__context__, imaplib.IMAP4.abort):
-            # IMAPClient reports every imaplib error as a refused login, a dropped connection
-            # included. Only the reason is kept: the abort's traceback holds imaplib's frames,
-            # and with them the login.
-            failed = _reason(error.__context__)
-        else:
-            refused = str(error)
-    except binascii.Error:
-        # imaplib decodes each challenge before the mechanism sees it.
-        garbled = True
-    except ValueError:
-        # For a password, which was checked before anything was sent, this can only be imaplib
-        # failing to read a reply, such as a literal whose size has too many digits for int().
-        unreadable = True
-    except (OSError, imaplib.IMAP4.error) as error:
-        failed = _reason(error)
+        try:
+            if isinstance(login, PasswordLogin):
+                client.login(login.username, login.password)
+            else:
+                client.sasl_login(login.mechanism, login.respond)
+        except LoginError as error:
+            if isinstance(error.__context__, imaplib.IMAP4.abort):
+                # IMAPClient reports every imaplib error as a refused login, a dropped
+                # connection included. Only the reason is kept: the abort's traceback holds
+                # imaplib's frames, and with them the login.
+                failed = _reason(error.__context__)
+            else:
+                refused = str(error)
+        except binascii.Error:
+            # imaplib decodes each challenge before the mechanism sees it.
+            garbled = True
+        except ValueError:
+            # For a password, which was checked before anything was sent, this can only be
+            # imaplib failing to read a reply, such as a literal whose size has too many digits
+            # for int().
+            unreadable = True
+        except (OSError, imaplib.IMAP4.error) as error:
+            failed = _reason(error)
     except BaseException as error:
-        # A refusal by the guard, another bug, Ctrl-C, or an exit. Only the type is kept, and an
-        # exit's status, since the traceback holds imaplib's frames, and with them the login.
+        # A refusal by the guard, another bug, Ctrl-C, or an exit, from the login; or one raised
+        # in a handler above, such as Ctrl-C while it reads an error, which chains that error.
+        # Only the type is kept, and an exit's status, since the traceback, or the chained
+        # error's, holds imaplib's frames, and with them the login.
         unexpected = type(error)
         if isinstance(error, SystemExit) and error.code is not None:
             # A code that isn't an int is a message, which could hold anything; it exits with 1.

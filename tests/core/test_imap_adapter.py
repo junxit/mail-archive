@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 import imapclient
 import pytest
 import rich
+from imapclient.exceptions import LoginError
 from imapclient.imapclient import Quota
 from rich.console import Console
 from rich.traceback import Traceback
@@ -853,6 +854,47 @@ def test_an_exit_during_the_login_stays_an_exit(
     assert caught.value.code == kept
     assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
+
+
+def ctrl_c(*args: object) -> str:
+    """Stand in for a call that Ctrl-C interrupts.
+
+    Args:
+        *args: Ignored.
+
+    Raises:
+        KeyboardInterrupt: Always.
+    """
+    raise KeyboardInterrupt
+
+
+@pytest.mark.parametrize(
+    ("login", "handled"),
+    [
+        (PasswordLogin("ines", "wrong horse"), "a refusal"),
+        (PasswordLogin("ines", PASSWORD), "a dropped connection"),
+    ],
+    ids=["refused", "dropped"],
+)
+def test_ctrl_c_while_handling_an_error_from_the_login_leaves_it_behind(
+    monkeypatch: pytest.MonkeyPatch, server: ScriptedServer, login: PasswordLogin, handled: str
+) -> None:
+    """Ctrl-C can come while _log_in handles an error from the login, as it reads the error's
+    message or reason. Raised there, the KeyboardInterrupt would chain that error, whose
+    traceback holds imaplib's frames, and with them the password. A fresh KeyboardInterrupt
+    takes its place then too.
+    """
+    if handled == "a refusal":
+        monkeypatch.setattr(LoginError, "__str__", ctrl_c)
+    else:
+        server.replies["LOGIN"] = lambda tag, sent: b""
+        monkeypatch.setattr(imap_adapter, "_reason", ctrl_c)
+    with pytest.raises(KeyboardInterrupt, match="interrupted while logging in to x:143") as caught:
+        _log_in(plain_client(login=False), login, "x:143")
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    assert leaked(shown(caught.value), login.username, login.password) == []
+    assert server.commands == ["LOGIN"]
 
 
 class Halt(BaseException):
