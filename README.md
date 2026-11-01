@@ -495,17 +495,22 @@ can be on an external drive. Unlike the header cache, it is not disposable.
   deepest mount point listed there that holds the vault's directory, or is that directory, has
   nothing mounted on it, archive refuses to make the vault, names the mount point, and says to
   mount the drive; `doctor` and `rebuild-index`, which never make one, say so too when they find
-  no vault there. `/` always counts as mounted, and a vault that is already there opens as
-  before.
+  no vault there. `/` always counts as mounted.
   - An `x-systemd.automount` entry counts as mounted only once its drive is. Archive looks
     inside the mount point, which has systemd mount the drive; while the drive isn't plugged in,
     that can last systemd's device timeout, 90 seconds by default, before archive refuses.
   - A bind mount from a directory on the same disk has no device of its own, so archive looks
     for it in Linux's `/proc/self/mountinfo`. Where that can't be read, as without `/proc`, such
-    a bind mount reads as nothing mounted: archive won't make a vault under it, and `account
-    remove` refuses for one already there. To remove an account then, point the `vault` key at
-    the bind mount's source for the removal.
+    a bind mount reads as nothing mounted: archive won't make a vault under it, and
+    `account remove` refuses for one already there. To remove an account then, point the
+    `vault` key at the bind mount's source for the removal.
   - A mount point that `/etc/fstab` doesn't list, such as one you mount by hand, isn't checked.
+  - A vault that is already there opens whatever `/etc/fstab` says, even under a mount point
+    with nothing mounted on it, and archive keeps using it. Such a vault is on the disk that
+    holds the mount point: an earlier build of mail-archive, which didn't read `/etc/fstab`, may
+    have made it there while the drive wasn't mounted. To check, look in the mount point while
+    the drive isn't mounted: a `.mail-archive-vault` file there is the marker of a vault on that
+    disk.
 - **Reserved.** `Local/` and `.bin/`, at the vault's top, are reserved for mail that exists only
   on this machine and for files removed from the vault, in later versions.
 
