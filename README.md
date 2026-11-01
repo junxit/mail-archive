@@ -484,12 +484,18 @@ can be on an external drive. Unlike the header cache, it is not disposable.
   rollback journal rather than WAL, so it stays safe on an external or network drive.
 - **External drives.** The vault is made only in a directory that is new or empty, and only when
   the directory above it exists. So if the vault is on a drive that isn't connected, archive says
-  so instead of quietly making a new vault on your internal disk. What macOS or Linux puts in a
-  directory by themselves, such as `.DS_Store`, the `._` files on exFAT, a drive's `.Trashes`,
-  `.fseventsd` and `.Spotlight-V100`, or ext4's `lost+found`, still counts as empty. A vault can
-  be on APFS, HFS+, exFAT or FAT32: HFS+, exFAT and FAT32 give back a folder name with an
-  accented letter, or a Korean or Japanese one, in decomposed form, and `doctor`,
-  `rebuild-index` and archive all take it for the name it was written as.
+  so instead of quietly making a new vault on your internal disk. On Linux, a drive's mount point
+  usually stays behind as an empty directory while the drive isn't mounted, so archive also reads
+  `/etc/fstab`: if the deepest mount point listed there that holds the vault's directory, or is
+  that directory, has nothing mounted on it, archive refuses to make the vault, names the mount
+  point, and says to mount the drive. `/` always counts as mounted, and a vault that is already
+  there opens as before. A mount point that `/etc/fstab` doesn't list, such as one you mount by
+  hand, isn't checked. What macOS or Linux puts in a directory by themselves, such as
+  `.DS_Store`, the `._` files on exFAT, a drive's `.Trashes`, `.fseventsd` and
+  `.Spotlight-V100`, or ext4's `lost+found`, still counts as empty. A vault can be on APFS, HFS+,
+  exFAT or FAT32: HFS+, exFAT and FAT32 give back a folder name with an accented letter, or a
+  Korean or Japanese one, in decomposed form, and `doctor`, `rebuild-index` and archive all take
+  it for the name it was written as.
 - **Reserved.** `Local/` and `.bin/`, at the vault's top, are reserved for mail that exists only
   on this machine and for files removed from the vault, in later versions.
 
@@ -511,14 +517,15 @@ archived (decision D7).
   directory in `Maildir/` holds anything, such as files an interrupted archive left. When it
   can't tell, `account remove` refuses, rather than leave the id neither listed nor retired:
   while the vault's drive isn't connected (a folder on the drive, the drive's top such as
-  `/Volumes/Backup`, or a symbolic link to either), while `vault.db` is missing or has no
-  records, or while another command is using the vault. If the drive is gone for good, point
-  the `vault` key elsewhere, or take the entry out of the config file by hand. A drive mounted
-  anywhere but `/Volumes`, `/mnt`, `/media` or `/run/media/<user>`, such as at a mount point
-  from `/etc/fstab`, can leave an empty directory behind when it isn't connected, which looks
-  like a vault not made yet: then the removal goes through without retiring the id, and once the
-  drive is back, every command names the id; add the account again and remove it, which retires
-  it.
+  `/Volumes/Backup`, or a symbolic link to either); while nothing is mounted at the drive's
+  mount point in `/etc/fstab`, which it finds as archive does (see External drives, above) and
+  names; while `vault.db` is missing or has no records; or while another command is using the
+  vault. If the drive is gone for good, point the `vault` key elsewhere, or take the entry out
+  of the config file by hand. A drive mounted at a directory that `/etc/fstab` doesn't list,
+  such as one mounted by hand, can leave that directory behind, empty, while it isn't mounted,
+  which looks like a vault not made yet: then the removal goes through without retiring the id,
+  and once the drive is back, every command names the id; add the account again and remove it,
+  which retires it.
 - **Adding the id again resumes it.** `mail-archive account add --id <id>` for the same user on
   the same server carries on with the mail already in the vault, and the id is no longer
   retired. For another server or user name it refuses, naming both, so that two accounts' mail
@@ -526,12 +533,12 @@ archived (decision D7).
   connection spells them, so letter case, a trailing dot, and a Unicode name or its punycode
   form all name one server; user names must match exactly, letter case included. In a terminal,
   `account add` says so as soon as you give a retired id, and offers its server and user name as
-  the answers. While the vault's drive isn't connected, `account add` can't check, so the check
-  is made each time the config file is loaded as well: once the drive is back, an entry under a
-  retired id for another server or user, whether added then or written in by hand, makes every
-  command but `rebuild-index` and the `account` commands refuse, naming both. Such an entry
-  never archived any mail, so `mail-archive account remove <id>` takes it out, and the id stays
-  retired for the server and user its mail came from.
+  the answers. While the vault's drive isn't connected or mounted, `account add` can't check, so
+  the check is made each time the config file is loaded as well: once the drive is back, an
+  entry under a retired id for another server or user, whether added then or written in by hand,
+  makes every command but `rebuild-index` and the `account` commands refuse, naming both. Such
+  an entry never archived any mail, so `mail-archive account remove <id>` takes it out, and the
+  id stays retired for the server and user its mail came from.
 - **Every other id the vault holds must stay in the config file.** If the file leaves out an
   account whose mail is in the vault and whose id isn't retired, as after changing its id or
   deleting its entry by hand, every command that uses the config refuses to run and names the
@@ -696,8 +703,8 @@ password it saved:
 
 First, for each account in `mail-archive account list`, run `mail-archive account remove <id>`,
 which deletes its keychain password and its config entry. Mail archived from an account stays in
-the vault, and its id is retired there. If the vault is on an external drive, connect it first,
-since `account remove` refuses while it can't read the vault's records.
+the vault, and its id is retired there. If the vault is on an external drive, connect and mount
+it first, since `account remove` refuses while it can't read the vault's records.
 
 **The vault is your mail.** Mail you deleted from the server after archiving it exists nowhere
 else, so copy the vault somewhere first if you want to keep it: its `.eml` files open without

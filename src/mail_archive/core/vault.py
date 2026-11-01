@@ -289,7 +289,10 @@ def open_vault(root: Path, *, create: bool = False, rebuilding: bool = False) ->
 
     A vault is made only in a directory that doesn't exist yet, or is empty, and only when the
     directory above it exists. So a vault on an external drive that isn't connected is never
-    quietly made again on the internal disk.
+    quietly made again on the internal disk. Nor is a vault under a mount point that
+    ``/etc/fstab`` lists, while nothing is mounted there: on Linux, such a mount point usually
+    stays behind as an empty directory while its drive isn't mounted (:func:`_unmounted`).
+    Opening a vault that is already there depends on neither check.
 
     Args:
         root: The vault's directory, from the config file.
@@ -303,9 +306,13 @@ def open_vault(root: Path, *, create: bool = False, rebuilding: bool = False) ->
     Raises:
         VaultError: If there's no vault and ``create`` is false; the directory isn't empty and
             isn't a vault; its marker can't be read or is from a newer version; the directory
-            above it doesn't exist; or ``vault.db`` is missing while the vault holds mail.
+            above it doesn't exist; the drive ``/etc/fstab`` mounts it on isn't mounted, when
+            the vault would be made; or ``vault.db`` is missing while the vault holds mail.
+        OSError: If ``/etc/fstab`` is there but can't be read, when the vault would be made.
     """
     marker = root / MARKER
+    if create and not marker.exists():
+        _refuse_unmounted(root)  # Before anything is made, and before the checks it explains.
     if not root.exists():
         if not create:
             raise VaultError(f"there's no vault at {root} yet; mail-archive archive makes one")
@@ -328,6 +335,7 @@ def open_vault(root: Path, *, create: bool = False, rebuilding: bool = False) ->
         except _EmptyMarker:
             if not create or not _interrupted_start(root):
                 raise
+            _refuse_unmounted(root)  # Making it again is making it.
             vault_id = _start_again(root)
     else:
         if not all(_harmless(name) for name in os.listdir(root)):
@@ -348,6 +356,26 @@ def open_vault(root: Path, *, create: bool = False, rebuilding: bool = False) ->
             "mail-archive rebuild-index to rebuild it from the files"
         )
     return vault
+
+
+def _refuse_unmounted(root: Path) -> None:
+    """Refuse to make a vault on the disk under a drive's mount point while nothing is mounted.
+
+    Args:
+        root: The vault's directory, from the config file.
+
+    Raises:
+        VaultError: If ``/etc/fstab`` mounts the vault's drive at a mount point where nothing
+            is mounted, naming it.
+        OSError: If ``/etc/fstab`` is there but can't be read.
+    """
+    mount_point = _unmounted(root)
+    if mount_point is not None:
+        raise VaultError(
+            f"can't make the vault at {root}: {_FSTAB} mounts its drive at {mount_point}, and "
+            "nothing is mounted there, so the vault would be made on the disk that holds that "
+            "directory instead; mount the drive, then try again"
+        )
 
 
 def _harmless(name: str) -> bool:
@@ -647,8 +675,8 @@ def archived_accounts(root: Path, *, strict: bool = False) -> frozenset[str]:
     Args:
         root: The vault's directory, from the config file.
         strict: Refuse to answer when the vault's records can't be read: when the vault is on
-            a drive that isn't connected, which :func:`_unreachable` tells, or when a vault
-            (with its marker) holds mail but ``vault.db`` is missing or has no records.
+            a drive that isn't connected or mounted, which :func:`_unreachable` tells, or when
+            a vault (with its marker) holds mail but ``vault.db`` is missing or has no records.
 
     Returns:
         The account ids, or none when there's no vault, as when it doesn't exist yet or,
@@ -657,6 +685,7 @@ def archived_accounts(root: Path, *, strict: bool = False) -> frozenset[str]:
     Raises:
         VaultError: If ``strict``, and the vault's records can't be read.
         sqlite3.Error: If ``vault.db`` can't be read.
+        OSError: If ``strict``, and ``/etc/fstab`` is there but can't be read.
     """
     if strict:
         _check_records_readable(root)
@@ -699,33 +728,124 @@ _DRIVE_ROOTS: tuple[Path, ...] = (Path("/Volumes"), Path("/mnt"), Path("/media")
 #: The directories that hold one directory of mounted drives per user, as Linux's udisks does.
 _USER_DRIVE_ROOTS: tuple[Path, ...] = (Path("/media"), Path("/run/media"))
 
+#: fstab(5), which lists the file systems to mount and where. A drive's mount point there
+#: usually stays behind as an empty directory while the drive isn't mounted. Tests replace it.
+_FSTAB = Path("/etc/fstab")
+
+#: Says whether a directory has a file system mounted on it, without reading a mount table.
+#: Tests replace it.
+_ismount: Callable[[Path], bool] = os.path.ismount
+
+# fstab's octal escapes: a backslash and three octal digits stand for one byte, as \040 does
+# for a space and \011 for a tab in a mount point. mount(8) reads every byte value this way.
+_FSTAB_ESCAPE = re.compile(rb"\\([0-3][0-7]{2})")
+
+
+def _fstab_mount_points(path: Path) -> list[str]:
+    """List the mount points an fstab file gives, as mount(8) reads them.
+
+    Comments and blank lines are skipped, and so are entries with no real mount point: swap's,
+    and any whose mount point isn't an absolute path, such as ``none``. Octal escapes, such as
+    ``\\040`` for a space, are decoded.
+
+    Args:
+        path: The file: ``/etc/fstab``, or a test's.
+
+    Returns:
+        The mount points, in the file's order, each spelled as the file spells it once decoded;
+        none when there's no such file.
+
+    Raises:
+        OSError: If the file is there but can't be read.
+    """
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return []
+    mount_points = []
+    for line in data.splitlines():
+        fields = line.split()
+        if len(fields) < 2 or fields[0].startswith(b"#"):
+            continue  # A blank line, a comment, or no mount point at all.
+        if len(fields) > 2 and fields[2] == b"swap":
+            continue
+        decoded = _FSTAB_ESCAPE.sub(lambda match: bytes([int(match[1], 8)]), fields[1])
+        mount_point = os.fsdecode(decoded)
+        if mount_point.startswith("/") and "\0" not in mount_point:
+            mount_points.append(mount_point)
+    return mount_points
+
+
+def _unmounted(directory: Path) -> str | None:
+    """Find the mount point of a directory's drive, when /etc/fstab lists it and it isn't mounted.
+
+    The deepest mount point ``/etc/fstab`` lists that holds the directory, or is the directory,
+    decides, as the directory is on whatever is mounted there; ``/`` is always mounted. Both are
+    compared with their symbolic links followed, so a vault reached through a link, or a mount
+    point listed through one, is found. Whether something is mounted there is asked of the
+    mount point itself (:data:`_ismount`).
+
+    Args:
+        directory: The vault's directory, from the config file, whether or not it exists.
+
+    Returns:
+        The mount point, as ``/etc/fstab`` spells it, while nothing is mounted there; else None,
+        as when no mount point but ``/`` holds the directory, or there's no ``/etc/fstab``.
+
+    Raises:
+        OSError: If ``/etc/fstab`` is there but can't be read.
+    """
+    target = Path(os.path.realpath(directory))
+    deepest: tuple[Path, str] | None = None
+    for mount_point in _fstab_mount_points(_FSTAB):
+        resolved = Path(os.path.realpath(mount_point))
+        if target.is_relative_to(resolved) and (
+            deepest is None or len(resolved.parts) > len(deepest[0].parts)
+        ):
+            deepest = (resolved, mount_point)
+    if deepest is None or deepest[0] == Path("/") or _ismount(deepest[0]):
+        return None
+    return deepest[1]
+
 
 def _unreachable(root: Path) -> str | None:
-    """Say why the vault at a directory can't be reached, as when its drive isn't connected.
+    """Say why the vault at a directory can't be reached, and what to do about it.
 
-    A missing vault directly in a directory drives are mounted in is a drive's top, whose drive
-    isn't connected. So is one in a user's directory of mounted drives, such as
-    ``/media/<user>``, unless that is itself a mounted drive, such as ``/media/<label>``, which a
-    vault in a folder on it hasn't been made on yet. The directories are compared as the disk
-    takes names, so ``/volumes`` is ``/Volumes`` on macOS.
+    A vault under a mount point that ``/etc/fstab`` lists, while nothing is mounted there, is on
+    a drive that isn't mounted, even when its directory seems to be there: the mount point is
+    left behind, empty (:func:`_unmounted`). A missing vault directly in a directory drives are
+    mounted in is a drive's top, whose drive isn't connected. So is one in a user's directory of
+    mounted drives, such as ``/media/<user>``, unless that is itself a mounted drive, such as
+    ``/media/<label>``, which a vault in a folder on it hasn't been made on yet. The directories
+    are compared as the disk takes names, so ``/volumes`` is ``/Volumes`` on macOS.
 
     Args:
         root: The vault's directory, from the config file.
 
     Returns:
-        Why, or None when it is there, or when it has never been made.
+        Why, and what to do, or None when it is there, or when it has never been made.
+
+    Raises:
+        OSError: If ``/etc/fstab`` is there but can't be read.
     """
+    mount_point = _unmounted(root)
+    if mount_point is not None:
+        return (
+            f"{_FSTAB} mounts its drive at {mount_point}, and nothing is mounted there; mount "
+            "the drive"
+        )
+    connect = "if the vault is on an external drive, connect it"
     if os.path.lexists(root) and not root.exists():
-        return f"it is a link to {os.readlink(root)}, which isn't there"
+        return f"it is a link to {os.readlink(root)}, which isn't there; {connect}"
     if root.exists():
         return None
     parent = Path(os.path.abspath(root)).parent
     if not parent.is_dir():
-        return f"{parent} doesn't exist"
+        return f"{parent} doesn't exist; {connect}"
     if _is_one_of(parent, _DRIVE_ROOTS) or (
-        _is_one_of(parent.parent, _USER_DRIVE_ROOTS) and not os.path.ismount(parent)
+        _is_one_of(parent.parent, _USER_DRIVE_ROOTS) and not _ismount(parent)
     ):
-        return f"it isn't there, and {parent} is where drives are mounted"
+        return f"it isn't there, and {parent} is where drives are mounted; {connect}"
     return None
 
 
@@ -755,16 +875,17 @@ def _check_records_readable(root: Path) -> None:
         root: The vault's directory, from the config file.
 
     Raises:
-        VaultError: If the vault is on a drive that isn't connected, or holds mail while
-            ``vault.db`` is missing or has no records.
+        VaultError: If the vault is on a drive that isn't connected or mounted, or holds mail
+            while ``vault.db`` is missing or has no records.
         sqlite3.Error: If ``vault.db`` can't be read.
+        OSError: If ``/etc/fstab`` is there but can't be read.
     """
     why = _unreachable(root)
     if why is not None:
         raise VaultError(
-            f"can't tell which accounts' mail the vault at {root} holds: {why}; if the vault is "
-            "on an external drive, connect it, and if that vault is gone for good, point the "
-            "vault key elsewhere, or take the account out of the config file by hand"
+            f"can't tell which accounts' mail the vault at {root} holds: {why}, and if that "
+            "vault is gone for good, point the vault key elsewhere, or take the account out of "
+            "the config file by hand"
         )
     if not (root / MARKER).is_file() or not _holds_mail(root / MAILDIR):
         return

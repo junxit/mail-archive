@@ -706,8 +706,9 @@ def remove_account(
     Raises:
         ConfigError: If the file isn't valid, has no account with this id, or can't be
             written; if it can't be told whether the vault holds the account's mail, as when
-            the vault's drive isn't connected or ``vault.db`` is lost; or if another command is
-            using the vault. The file is left as it was.
+            the vault's drive isn't connected or mounted, or ``vault.db`` is lost; or if another
+            command is using the vault. The file is left as it was.
+        OSError: If ``/etc/fstab`` is there but can't be read. The file is left as it was.
     """
     path = path or config_path()
     document, before, config, existed = _open_for_edit(path)

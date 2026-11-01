@@ -31,10 +31,10 @@ from mail_archive.core import vault as vault_module
 from mail_archive.core.db import DatabaseError
 from mail_archive.core.imap import ImapCommandError, ImapSession
 from mail_archive.core.sync import LOCK_DIR
-from mail_archive.core.vault import DB_FILE, MAILDIR, open_vault, retired_accounts
+from mail_archive.core.vault import DB_FILE, MAILDIR, MARKER, open_vault, retired_accounts
 from mail_archive.credentials import store_password
 from mail_archive.demo.fake_server import FakeImapServer
-from tests.conftest import MemoryKeyring
+from tests.conftest import MemoryKeyring, write_fstab
 from tests.messages import INVOICE, PLAIN, note
 from tests.test_cli import answer_prompts
 from tests.test_config import write_config
@@ -1303,3 +1303,150 @@ def test_interactive_add_says_an_id_is_retired_and_offers_its_server(
     assert "Username [jade@work.example]: " in prompts
     assert asked == ["Password for jade@work.example: "]
     assert retired_rows() == []
+
+
+# --- A vault on a drive that /etc/fstab mounts (#66) ------------------------------------------
+
+
+def _fstab_vault(tmp_path: Path, fstab: Path, kind: str) -> tuple[Path, Path]:
+    """Put the vault on a drive that /etc/fstab mounts under tmp_path/mnt, at a name with a space.
+
+    Args:
+        tmp_path: The test's directory.
+        fstab: The fstab fixture's file, which gets lines for / and the drive.
+        kind: ``"folder"``, for ``vault = <mount point>/MailArchive``, or ``"top"``, for the
+            mount point itself.
+
+    Returns:
+        The mount point, which is there, empty, as it is while nothing is mounted on it, and the
+        vault's directory.
+    """
+    mount_point = tmp_path / "mnt" / "my backup"  # Written \040 in fstab, as fstab writes one.
+    mount_point.mkdir(parents=True)
+    write_fstab(fstab, Path("/"), mount_point)
+    root = mount_point / "MailArchive" if kind == "folder" else mount_point
+    write_config(f'vault = "{root}"\n' + WORK)
+    return mount_point, root
+
+
+def _synced(servers: dict[str, FakeImapServer]) -> None:
+    """Give the work account a server with one message, and sync it."""
+    servers["work"] = server = FakeImapServer()
+    server.add_message("INBOX", PLAIN, internal_date=WHEN)
+    assert main(["sync"]) == 0
+
+
+@pytest.mark.parametrize("kind", ["folder", "top"])
+def test_archive_refuses_to_make_a_vault_under_an_fstab_mount_point_with_nothing_mounted(
+    servers: dict[str, FakeImapServer],
+    tmp_path: Path,
+    fstab: Path,
+    mounted: set[Path],
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+) -> None:
+    """On Linux the mount point stays behind, empty, while its drive isn't mounted, so a vault
+    made there would be on the internal disk: archive refuses, names the mount point, says to
+    mount the drive, and creates nothing."""
+    mount_point, root = _fstab_vault(tmp_path, fstab, kind)
+    _synced(servers)
+    capsys.readouterr()
+
+    assert main(["archive", "--account", "work"]) == 1
+
+    assert capsys.readouterr().err == (
+        f"mail-archive: error: can't make the vault at {root}: {fstab} mounts its drive at "
+        f"{mount_point}, and nothing is mounted there, so the vault would be made on the disk "
+        "that holds that directory instead; mount the drive, then try again\n"
+    )
+    assert list(mount_point.iterdir()) == []
+
+
+@pytest.mark.parametrize("kind", ["folder", "top"])
+def test_archive_makes_the_vault_as_before_once_its_fstab_mount_point_is_mounted(
+    servers: dict[str, FakeImapServer],
+    tmp_path: Path,
+    fstab: Path,
+    mounted: set[Path],
+    kind: str,
+) -> None:
+    """With the drive mounted, the vault is made on it and the mail archived, as before."""
+    mount_point, root = _fstab_vault(tmp_path, fstab, kind)
+    mounted.add(mount_point)
+    _synced(servers)
+
+    assert main(["archive", "--account", "work"]) == 0
+
+    assert (root / MARKER).is_file()
+    assert len(cur_files()) == 1
+
+
+@pytest.mark.parametrize("listed", ["others", "nothing"], ids=["root-and-others", "no-fstab"])
+def test_archive_makes_the_vault_as_before_under_no_fstab_mount_point_but_root(
+    work: FakeImapServer, tmp_path: Path, fstab: Path, mounted: set[Path], listed: str
+) -> None:
+    """Only a mount point that holds the vault's directory counts: with none but /, even beside
+    others where nothing is mounted, or with no /etc/fstab at all, as on a usual macOS install,
+    the vault is made as before."""
+    if listed == "others":
+        others = (tmp_path / "mnt" / "backup", Path(f"{vault_root()}-old"))
+        write_fstab(fstab, Path("/"), *others)
+        with fstab.open("a") as file:
+            file.write("/swapfile none swap sw 0 0\n")
+    else:
+        assert not fstab.exists()
+
+    assert main(["archive", "--account", "work"]) == 0
+
+    assert (vault_root() / MARKER).is_file()
+    assert len(cur_files()) == 3
+
+
+@pytest.mark.parametrize("kind", ["folder", "top"])
+def test_remove_refuses_while_the_vaults_fstab_mount_point_has_nothing_mounted(
+    servers: dict[str, FakeImapServer],
+    tmp_path: Path,
+    fstab: Path,
+    mounted: set[Path],
+    memory_keyring: MemoryKeyring,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+) -> None:
+    """With the drive unmounted, its mount point is there, empty, as if no vault had been made,
+    so remove can't tell whether to retire the id: it refuses, naming the mount point, and
+    leaves the config, the keychain and the vault as they were. Once the drive is mounted again,
+    the removal retires the id (D7)."""
+    mount_point, root = _fstab_vault(tmp_path, fstab, kind)
+    mounted.add(mount_point)
+    _synced(servers)
+    assert main(["archive", "--account", "work"]) == 0
+    store_password("work", "secret")
+    config_text = config_path().read_text()
+    before = vault_contents()
+    records = (root / DB_FILE).read_bytes()
+    drive = tmp_path / "drive"
+    mount_point.rename(drive)  # Unmounted: the drive goes, and its mount point stays, empty.
+    mount_point.mkdir()
+    mounted.clear()
+    capsys.readouterr()
+
+    assert main(["account", "remove", "work"]) == 1
+
+    err = capsys.readouterr().err
+    refused = f"can't remove account 'work': can't tell which accounts' mail the vault at {root} "
+    assert refused in err
+    assert (
+        f"{fstab} mounts its drive at {mount_point}, and nothing is mounted there; mount the "
+        "drive, and if that vault is gone for good, point the vault key elsewhere"
+    ) in err
+    assert config_path().read_text() == config_text
+    assert memory_keyring.passwords == {("mail-archive", "work"): "secret"}
+    assert list(mount_point.iterdir()) == []
+    mount_point.rmdir()
+    drive.rename(mount_point)
+    mounted.add(mount_point)
+    assert vault_contents() == before
+    assert (root / DB_FILE).read_bytes() == records
+    assert main(["account", "remove", "work"]) == 0
+    assert retired_rows() == [ORIGINAL]
+    assert memory_keyring.passwords == {}

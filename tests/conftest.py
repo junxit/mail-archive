@@ -1,6 +1,7 @@
 """Isolation for every test: an in-memory keychain, and a throwaway home, config and data dir.
 
-Nothing in the suite may touch the real keychain, ``~/.config``, the app data dir or the vault.
+Nothing in the suite may touch the real keychain, ``~/.config``, the app data dir or the vault,
+or depend on the machine's own ``/etc/fstab``.
 """
 
 import logging
@@ -11,6 +12,8 @@ import keyring
 import pytest
 from keyring.backend import KeyringBackend
 from keyring.errors import PasswordDeleteError
+
+from mail_archive.core import vault
 
 
 class MemoryKeyring(KeyringBackend):
@@ -71,3 +74,49 @@ def isolated_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[N
         root.removeHandler(handler)
         handler.close()
     logging.getLogger("mail_archive").setLevel(logging.NOTSET)
+
+
+@pytest.fixture(autouse=True)
+def fstab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Have the vault read ``/etc/fstab`` from tmp_path, where there's none until a test writes it.
+
+    So the machine's own mount points never decide whether a test can make a vault, and the
+    suite runs alike on macOS, which usually has no ``/etc/fstab``, and on Linux, which has one.
+
+    Returns:
+        The file the vault reads in place of ``/etc/fstab``. Its directory doesn't exist yet.
+    """
+    path = tmp_path / "etc" / "fstab"
+    monkeypatch.setattr(vault, "_FSTAB", path)
+    return path
+
+
+@pytest.fixture
+def mounted(monkeypatch: pytest.MonkeyPatch) -> set[Path]:
+    """Fake which directories have a drive mounted on them, as the vault's mount check sees it.
+
+    Returns:
+        The directories that count as mounted: none at first. Tests add and remove them.
+    """
+    mounts: set[Path] = set()
+    monkeypatch.setattr(vault, "_ismount", lambda path: Path(path) in mounts)
+    return mounts
+
+
+def write_fstab(path: Path, *mount_points: Path) -> None:
+    """Write an fstab file that mounts a drive at each of some directories, as a system's does.
+
+    Args:
+        path: The file, such as the ``fstab`` fixture's.
+        *mount_points: Where each drive mounts. A space, tab, newline or backslash in one is
+            written as fstab's octal escape, such as ``\\040`` for a space.
+    """
+    lines = ["# <file system> <mount point> <type> <options> <dump> <pass>"]
+    for number, mount_point in enumerate(mount_points, 1):
+        written = "".join(
+            f"\\{ord(character):03o}" if character in " \t\n\\" else character
+            for character in str(mount_point)
+        )
+        lines.append(f"LABEL=drive{number}\t{written}\text4\tdefaults,nofail\t0\t2")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n")

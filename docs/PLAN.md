@@ -300,6 +300,12 @@ mail-archive/
   so, and the writer refuses one renamed in letter case until it is renamed back.
 - **The vault is made only where it is safe.** In a directory that is new or empty, and whose
   parent exists, so a vault on a disconnected drive is never made again on the internal disk.
+  On Linux a drive's mount point usually stays behind as an empty directory while the drive
+  isn't mounted, so the deepest mount point `/etc/fstab` lists that holds the directory, or is
+  it, must have something mounted on it too (`/` always has), both paths compared with their
+  symbolic links followed. `account remove` makes the same check before it decides whether the
+  vault holds an account's mail, and refuses while the drive isn't mounted, naming the mount
+  point. A vault already there opens either way.
 - **`cache.db` is disposable.** A re-sync and re-index rebuild it, the same way gmail-archiver's
   index works.
 - **File names follow MailVault's style:** a Maildir info suffix, then `.eml`
