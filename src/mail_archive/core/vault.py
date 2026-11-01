@@ -306,9 +306,9 @@ def open_vault(root: Path, *, create: bool = False, rebuilding: bool = False) ->
     Raises:
         VaultError: If there's no vault and ``create`` is false; the directory isn't empty and
             isn't a vault; its marker can't be read or is from a newer version; the directory
-            above it doesn't exist; the drive ``/etc/fstab`` mounts it on isn't mounted, when
-            the vault would be made; or ``vault.db`` is missing while the vault holds mail.
-        OSError: If ``/etc/fstab`` is there but can't be read, when the vault would be made.
+            above it doesn't exist; the drive ``/etc/fstab`` mounts it on isn't mounted, or
+            ``/etc/fstab`` is there but can't be read, when the vault would be made; or
+            ``vault.db`` is missing while the vault holds mail.
     """
     marker = root / MARKER
     if create and not marker.exists():
@@ -366,10 +366,12 @@ def _refuse_unmounted(root: Path) -> None:
 
     Raises:
         VaultError: If ``/etc/fstab`` mounts the vault's drive at a mount point where nothing
-            is mounted, naming it.
-        OSError: If ``/etc/fstab`` is there but can't be read.
+            is mounted, naming it; or if ``/etc/fstab`` is there but can't be read.
     """
-    mount_point = _unmounted(root)
+    try:
+        mount_point = _unmounted(root)
+    except VaultError as error:
+        raise VaultError(f"can't make the vault at {root}: {error}, then try again") from None
     if mount_point is not None:
         raise VaultError(
             f"can't make the vault at {root}: {_FSTAB} mounts its drive at {mount_point}, and "
@@ -683,9 +685,9 @@ def archived_accounts(root: Path, *, strict: bool = False) -> frozenset[str]:
         unless ``strict``, is on a drive that isn't connected.
 
     Raises:
-        VaultError: If ``strict``, and the vault's records can't be read.
+        VaultError: If ``strict``, and the vault's records can't be read, or ``/etc/fstab`` is
+            there but can't be read.
         sqlite3.Error: If ``vault.db`` can't be read.
-        OSError: If ``strict``, and ``/etc/fstab`` is there but can't be read.
     """
     if strict:
         _check_records_readable(root)
@@ -776,12 +778,19 @@ def _fstab_mount_points(path: Path) -> list[str]:
         none when there's no such file.
 
     Raises:
-        OSError: If the file is there but can't be read.
+        VaultError: If the file is there but can't be read, saying so and what to do. It may
+            list the vault's drive, so the caller can't go on as if it said nothing.
     """
     try:
         data = path.read_bytes()
     except FileNotFoundError:
         return []
+    except OSError as error:
+        raise VaultError(
+            f"{path}, which says where drives are mounted, can't be read "
+            f"({error.strerror or error}), so it can't be told whether the vault's drive is "
+            "mounted; make it readable"
+        ) from None
     mount_points = []
     for line in data.split(b"\n"):
         fields = _FIELDS.split(line.removesuffix(b"\r").strip(b" \t"))
@@ -812,7 +821,8 @@ def _unmounted(directory: Path) -> str | None:
         as when no mount point but ``/`` holds the directory, or there's no ``/etc/fstab``.
 
     Raises:
-        OSError: If ``/etc/fstab`` is there but can't be read.
+        VaultError: If ``/etc/fstab`` is there but can't be read, saying so and what to do; the
+            caller says what that stops.
     """
     listed = _fstab_mount_points(_FSTAB)
     if not listed:
@@ -845,12 +855,13 @@ def _unreachable(root: Path) -> str | None:
         root: The vault's directory, from the config file.
 
     Returns:
-        Why, and what to do, or None when it is there, or when it has never been made.
-
-    Raises:
-        OSError: If ``/etc/fstab`` is there but can't be read.
+        Why, and what to do, or None when it is there, or when it has never been made. An
+        ``/etc/fstab`` that is there but can't be read is a why: it may list the vault's drive.
     """
-    mount_point = _unmounted(root)
+    try:
+        mount_point = _unmounted(root)
+    except VaultError as error:
+        return str(error)
     if mount_point is not None:
         return (
             f"{_FSTAB} mounts its drive at {mount_point}, and nothing is mounted there; mount "
@@ -897,10 +908,10 @@ def _check_records_readable(root: Path) -> None:
         root: The vault's directory, from the config file.
 
     Raises:
-        VaultError: If the vault is on a drive that isn't connected or mounted, or holds mail
-            while ``vault.db`` is missing or has no records.
+        VaultError: If the vault is on a drive that isn't connected or mounted, or that
+            ``/etc/fstab``, there but unreadable, may say isn't; or if it holds mail while
+            ``vault.db`` is missing or has no records.
         sqlite3.Error: If ``vault.db`` can't be read.
-        OSError: If ``/etc/fstab`` is there but can't be read.
     """
     why = _unreachable(root)
     if why is not None:

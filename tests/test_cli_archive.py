@@ -1466,3 +1466,40 @@ def test_a_vault_path_with_a_nul_is_refused_when_the_config_loads(
         f"mail-archive: error: {path}: vault: '/Volumes/Back\\x00up' holds a NUL character, "
         "which no path can\n"
     )
+
+
+def test_an_fstab_that_cant_be_read_stops_archive_and_remove_saying_why(
+    servers: dict[str, FakeImapServer],
+    fstab: Path,
+    memory_keyring: MemoryKeyring,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """It may list the vault's drive, so neither goes on: each says why it reads fstab and to
+    make it readable, remove as the reason it can't remove the account, and nothing changes."""
+    fstab.mkdir(parents=True)  # Reading it fails, as for a file that can't be read.
+    write_config(WORK)
+    _synced(servers)
+    store_password("work", "secret")
+    config_text = config_path().read_text()
+    root = vault_root()
+    why = (
+        f"{fstab}, which says where drives are mounted, can't be read (Is a directory), so it "
+        "can't be told whether the vault's drive is mounted; make it readable"
+    )
+    capsys.readouterr()
+
+    assert main(["archive", "--account", "work"]) == 1
+    assert capsys.readouterr().err == (
+        f"mail-archive: error: can't make the vault at {root}: {why}, then try again\n"
+    )
+    assert main(["account", "remove", "work"]) == 1
+    assert capsys.readouterr().err == (
+        f"mail-archive: error: {config_path()}: vault: can't remove account 'work': can't tell "
+        f"which accounts' mail the vault at {root} holds: {why}, and if that vault is gone for "
+        "good, point the vault key elsewhere, or take the account out of the config file by "
+        "hand\n"
+    )
+
+    assert not root.exists()
+    assert config_path().read_text() == config_text
+    assert memory_keyring.passwords == {("mail-archive", "work"): "secret"}

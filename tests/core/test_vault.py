@@ -1180,15 +1180,24 @@ def test_a_vault_is_made_as_before_where_fstab_doesnt_stop_it(
 
 def test_an_fstab_that_cant_be_read_stops_a_vault_being_made(tmp_path: Path, fstab: Path) -> None:
     """It may list the vault's drive, so no vault is made, and account remove doesn't go on,
-    without reading it."""
+    without reading it: each says why it reads fstab, and to make it readable."""
     fstab.mkdir(parents=True)  # Reading it fails, as for a file that can't be read.
-    with pytest.raises(OSError) as made:
-        open_vault(tmp_path / "vault", create=True)
-    assert str(fstab) in str(made.value)
-    assert not (tmp_path / "vault").exists()
-    with pytest.raises(OSError) as asked:
-        archived_accounts(tmp_path / "vault", strict=True)
-    assert str(fstab) in str(asked.value)
+    root = tmp_path / "vault"
+    why = (
+        f"{fstab}, which says where drives are mounted, can't be read (Is a directory), so it "
+        "can't be told whether the vault's drive is mounted; make it readable"
+    )
+    with pytest.raises(VaultError) as made:
+        open_vault(root, create=True)
+    assert str(made.value) == f"can't make the vault at {root}: {why}, then try again"
+    assert not root.exists()
+    with pytest.raises(VaultError) as asked:
+        archived_accounts(root, strict=True)
+    assert str(asked.value) == (
+        f"can't tell which accounts' mail the vault at {root} holds: {why}, and if that vault "
+        "is gone for good, point the vault key elsewhere, or take the account out of the config "
+        "file by hand"
+    )
 
 
 @pytest.mark.parametrize("where", ["top", "folder"])
