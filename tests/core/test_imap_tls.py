@@ -228,6 +228,63 @@ def test_capabilities_that_cant_be_read_after_login_are_a_connection_error(
 
 
 @both_logins
+def test_capabilities_that_cant_be_read_as_the_login_completes_are_a_connection_error(
+    certificates: Certificates, tls_server: Callable[..., TlsImapServer], login: PasswordLogin
+) -> None:
+    """End to end, against a server that answers every CAPABILITY with only the tagged OK, and
+    accepts the login with a reply that carries no capabilities: imaplib asks for them as the
+    login completes, and can't read the answer. The server accepted the password, so connect()
+    raises ImapConnectionError, not ImapLoginError. It chains nothing, and with connect()'s frame
+    and the TLS socket in the traceback, a crash screen would show nothing of the login."""
+    script = ScriptedServer()
+    script.replies["LOGIN"] = lambda tag, sent: b"%s OK Logged in\r\n" % tag.encode()
+    script.sasl_replies = [script.replies["LOGIN"]]
+    script.replies["CAPABILITY"] = lambda tag, sent: b"%s OK done\r\n" % tag.encode()
+    server = tls_server(certificates.server, script=script)
+    with pytest.raises(ImapConnectionError) as caught:
+        connect(HOST, server.port, login=login, ssl_context=trusting(certificates))
+    assert str(caught.value) == (
+        f"couldn't read a reply from {HOST}:{server.port} while logging in"
+    )
+    assert script.commands == [
+        "LOGIN" if login.password.isascii() else "AUTHENTICATE",
+        "CAPABILITY",
+    ]
+    text = shown(caught.value)
+    assert f"where = '{HOST}:{server.port}'" in text  # connect()'s locals are shown...
+    assert leaked(text, login.username, login.password) == []  # ...and nothing of the login.
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    "login",
+    [PasswordLogin("ines", "wrong horse"), PasswordLogin("ines", "wröng hörse")],
+    ids=["LOGIN", "PLAIN"],
+)
+def test_a_refused_login_is_a_login_error(
+    certificates: Certificates, tls_server: Callable[..., TlsImapServer], login: PasswordLogin
+) -> None:
+    """End to end, against a server that answers every CAPABILITY with only the tagged OK, as
+    above, but refuses the password: connect() raises ImapLoginError, by LOGIN and by
+    AUTHENTICATE PLAIN. It quotes the server, chains nothing, and shows nothing of the login.
+    After a refusal, imaplib asks for no capabilities."""
+    script = ScriptedServer()
+    script.replies["CAPABILITY"] = lambda tag, sent: b"%s OK done\r\n" % tag.encode()
+    server = tls_server(certificates.server, script=script)
+    with pytest.raises(
+        ImapLoginError, match=r"refused the login: \[AUTHENTICATIONFAILED\]"
+    ) as caught:
+        connect(HOST, server.port, login=login, ssl_context=trusting(certificates))
+    assert script.commands == ["LOGIN" if login.password.isascii() else "AUTHENTICATE"]
+    text = shown(caught.value)
+    assert f"where = '{HOST}:{server.port}'" in text  # connect()'s locals are shown...
+    assert leaked(text, login.username, login.password) == []  # ...and nothing of the login.
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+
+
+@both_logins
 def test_a_bug_during_the_login_shows_nothing_of_it(
     certificates: Certificates,
     tls_server: Callable[..., TlsImapServer],
