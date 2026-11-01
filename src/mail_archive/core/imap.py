@@ -193,9 +193,10 @@ class ImapSession(Protocol):
 
         Returns:
             One row per message, in ascending UID order. UIDs that aren't in the folder are left
-            out, and so is a message whose reply lacks what was asked for, such as the header
-            section, which a message without a Message-ID still has. No UIDs means no command
-            and no rows.
+            out, and so is a message whose reply lacks what was asked for, or may have lost part
+            of it: its header section must end in a line break, and a message without a
+            Message-ID still has one, the blank line that ends its header. No UIDs means no
+            command and no rows.
 
         Raises:
             ImapCommandError: If no folder is open.

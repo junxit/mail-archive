@@ -1240,8 +1240,14 @@ class ReadOnlyImapSession:
     def _identity_row(self, uid: int, reply: dict[bytes, object]) -> IdentityRow:
         """Build an identity row from a FETCH reply.
 
-        The header section is required: without it, the reply can't say whether the message
-        has a Message-ID, and a row that claimed none would give the message the wrong identity.
+        The header section is required, and must end in a line break. Without it, the reply
+        can't say whether the message has a Message-ID; and a section that is empty or stops
+        mid-line may have lost it, or the end of it. Either way, a row that claimed none, or an
+        ID cut short, would give the message the wrong identity. A message without a Message-ID
+        still has a section: the blank line that ends its header, which RFC 3501, section
+        6.4.5, includes in every header fetch, except for a message with no body and no blank
+        line. If that leaves such a message's section without a line break at the end, it is
+        left out too, which is the safe side.
 
         Args:
             uid: The message's UID.
@@ -1257,7 +1263,7 @@ class ReadOnlyImapSession:
             (value for key, value in reply.items() if key.startswith(b"BODY[HEADER.FIELDS")),
             None,
         )
-        if not isinstance(block, bytes):
+        if not isinstance(block, bytes) or not block.endswith(b"\n"):
             raise _Unreadable("Message-ID header section")
         return IdentityRow(
             uid=uid,

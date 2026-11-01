@@ -311,11 +311,13 @@ each folder in an account:
    A message whose header row can't be read, because its reply can't be parsed or holds a number
    too large to store, gets a minimal row instead. One more `UID FETCH <those UIDs> (RFC822.SIZE
    BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])`, with `X-GM-MSGID` on Gmail, gets what its identity
-   and presence need, and the row, written with its batch, is marked `unreadable_headers`. It
-   holds no flags, dates or addresses, flag changes leave it alone, and sync doesn't fetch it
-   again while it stays; `migrations/cache/0002_unreadable_headers.sql` says what it holds. Its
-   identity is computed as any row's is, so it matches the message's other rows and its vault
-   copy. Sync's output says how many such messages each folder holds, on every run.
+   and presence need, and the row, written with its batch, is marked `unreadable_headers`. A
+   reply whose header section is missing, or doesn't end in a line break, as an empty or cut-off
+   one doesn't, can't say what the Message-ID is, so it gives no row. A minimal row holds no
+   flags, dates or addresses, flag changes leave it alone, and sync doesn't fetch it again while
+   it stays; `migrations/cache/0002_unreadable_headers.sql` says what it holds. Its identity is
+   computed as any row's is, so it matches the message's other rows and its vault copy. Sync's
+   output says how many such messages each folder holds, on every run.
 4. **Flag changes.** `UID FETCH 1:* (FLAGS) (CHANGEDSINCE <modseq>)` when the server has CONDSTORE,
    from the HIGHESTMODSEQ the cache holds. Without it, `STATUS` can't see flag changes, so every
    message's flags are fetched once an hour, even when `STATUS` shows nothing changed.

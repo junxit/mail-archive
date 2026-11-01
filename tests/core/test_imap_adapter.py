@@ -1286,7 +1286,8 @@ def test_fetch_identities_asks_for_what_identifies_a_message(
 ) -> None:
     """The minimal fetch asks for RFC822.SIZE and, with BODY.PEEK, the Message-ID header alone.
 
-    An empty header section means the message has no Message-ID.
+    A header section of just the blank line that ends the header means the message has no
+    Message-ID.
     """
     block = b"Message-ID:\r\n <m@lea.example.net>\r\n\r\n"
     server.replies["UID FETCH"] = reply(
@@ -1324,18 +1325,28 @@ def test_an_identity_reply_without_its_header_section_is_left_out(
 ) -> None:
     """Without the header section, or with NIL for it, a reply can't say whether there is a
     Message-ID, so the message is left out, with a warning, rather than given an identity it
-    may not have. So is one without its size."""
+    may not have. So is one without its size.
+
+    A section that doesn't end in a line break may have lost its Message-ID, or the end of it:
+    an empty one, as a quoted string or as a literal, and one cut off mid-line, which would
+    otherwise read as ``<ab>``. Those are left out too. A section of just the blank line is
+    whole, and means there is no Message-ID.
+    """
     server.replies["UID FETCH"] = reply(
         b"* 1 FETCH (UID 3 RFC822.SIZE 12)\r\n"
         b"* 2 FETCH (UID 4 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] NIL)\r\n"
         b"* 3 FETCH (UID 5 BODY[HEADER.FIELDS (MESSAGE-ID)] {2}\r\n\r\n)\r\n"
         b"* 4 FETCH (UID 6 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] {2}\r\n\r\n)\r\n"
+        b'* 5 FETCH (UID 7 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] "")\r\n'
+        b"* 6 FETCH (UID 8 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] {0}\r\n)\r\n"
+        b"* 7 FETCH (UID 9 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] %s)\r\n"
+        % literal(b"Message-ID: <ab")
     )
     session.examine("INBOX")
     with caplog.at_level(logging.WARNING, logger="mail_archive"):
-        rows = session.fetch_identities([3, 4, 5, 6])
+        rows = session.fetch_identities([3, 4, 5, 6, 7, 8, 9])
     assert rows == [IdentityRow(6, 12, None)]
-    for uid in (3, 4, 5):
+    for uid in (3, 4, 5, 7, 8, 9):
         assert f"left out UID {uid}" in caplog.text
 
 
