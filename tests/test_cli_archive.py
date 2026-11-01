@@ -492,6 +492,11 @@ def test_rebuild_index_runs_even_when_vault_db_cant_be_read(
     (vault_root() / DB_FILE).rename(vault_root() / "vault.db.broken")
     assert main(["rebuild-index"]) == 0
     assert main(["doctor"]) == 0
+    write_config(HOME)  # A config the check refuses, since the vault holds work's mail.
+    capsys.readouterr()
+    assert main(["doctor"]) == 1
+    assert "holds mail archived from account 'work'" in capsys.readouterr().err
+    assert main(["rebuild-index"]) == 0  # Which doesn't stop rebuild-index.
 
 
 def test_an_archive_with_nothing_matching_says_so(

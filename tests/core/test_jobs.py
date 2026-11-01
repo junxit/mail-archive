@@ -898,6 +898,71 @@ def test_after_rebuild_index_an_archive_fills_in_what_it_couldnt_restore(
         assert start_archive(rebuilt, cache, ACCOUNT).filled == 0  # Once is enough.
 
 
+def _lose_a_file(vault: Vault, vault_db: sqlite3.Connection) -> tuple[Path, tuple]:
+    """Delete a vault file behind the vault's back, and let rebuild-index mark its row missing.
+
+    Args:
+        vault: The vault.
+        vault_db: Its vault.db.
+
+    Returns:
+        The file, and its row as it was.
+    """
+    vault_db.execute("UPDATE messages SET archived_at = 99, server_gone_at = 7")
+    lost = sorted((vault.maildir / ACCOUNT / "INBOX" / "cur").iterdir())[1]
+    before = rows(vault_db, "SELECT * FROM messages WHERE file_name = ?", lost.name)[0]
+    lost.unlink()
+    assert len(rebuild_index(vault, vault_db).missing) == 1
+    return lost, before
+
+
+def test_a_missing_file_is_archived_again_into_its_own_record(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A row marked missing is no copy: the next archive fetches the message again, and the
+    file written takes that row back, with all it recorded, rather than a second row."""
+    server = plain_server(3)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    lost, before = _lose_a_file(vault, vault_db)
+
+    result = archive(server, cache, vault, vault_db)
+
+    assert result is not None and (result.archived, result.failed) == (1, 0)
+    assert lost.read_bytes() == peek(server, "INBOX")[2]
+    assert rows(vault_db, "SELECT * FROM messages WHERE id = ?", before[0]) == [before]
+    assert rows(vault_db, "SELECT count(*) FROM messages") == [(3,)]
+    assert doctor(vault, vault_db).problems == 0
+
+
+def test_a_missing_file_whose_message_has_other_bytes_now_keeps_its_record(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """The record of what the server sent is never replaced: when the bytes fetched again
+    differ, nothing is written, the message fails, and the row stays as it was."""
+    server = plain_server(3)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    lost, before = _lose_a_file(vault, vault_db)
+    with server.connect() as session:
+        changed = Sizes(
+            session,
+            lambda raw, _: (
+                dataclasses.replace(raw, data=raw.data + b"\r\n", size=raw.size + 2)
+                if raw.uid == 2
+                else raw
+            ),
+        )
+        result = archive_with(changed, cache, vault, vault_db)
+    assert (result.archived, result.failed) == (0, 1)
+    assert "nothing is written" in result.problems[0][2]
+    assert not lost.exists()
+    assert rows(vault_db, "SELECT * FROM messages WHERE id = ?", before[0])[0][:-1] == before[:-1]
+    assert rows(
+        vault_db, "SELECT missing_since IS NOT NULL FROM messages WHERE id = ?", before[0]
+    ) == [(1,)]
+
+
 def test_a_job_interrupted_after_its_last_batch_is_finished_by_the_next_start(
     cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
 ) -> None:
