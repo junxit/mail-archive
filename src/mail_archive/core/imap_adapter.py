@@ -71,6 +71,7 @@ from mail_archive.core.imap import (
     ImapError,
     ImapLoginError,
     decode_text,
+    message_id_fields,
     parse_date,
     parse_header_fields,
     unfold,
@@ -1249,6 +1250,11 @@ class ReadOnlyImapSession:
         line. If that leaves such a message's section without a line break at the end, it is
         left out too, which is the safe side.
 
+        A section with more than one Message-ID field can't say which one the message's header
+        rows hold: servers differ on which one their ``ENVELOPE`` reports, Dovecot the last. So
+        a row could disagree with them, and off Gmail give the message another identity. That
+        message is left out too.
+
         Args:
             uid: The message's UID.
             reply: Its FETCH items.
@@ -1257,7 +1263,8 @@ class ReadOnlyImapSession:
             The row.
 
         Raises:
-            _Unreadable: If an item is missing or malformed, the header section included.
+            _Unreadable: If an item is missing or malformed, the header section included, or
+                the section holds more than one Message-ID field.
         """
         block = next(
             (value for key, value in reply.items() if key.startswith(b"BODY[HEADER.FIELDS")),
@@ -1265,10 +1272,13 @@ class ReadOnlyImapSession:
         )
         if not isinstance(block, bytes) or not block.endswith(b"\n"):
             raise _Unreadable("Message-ID header section")
+        found = message_id_fields(block)
+        if len(found) > 1:
+            raise _Unreadable("Message-ID, since the header holds more than one")
         return IdentityRow(
             uid=uid,
             size=_size(reply.get(b"RFC822.SIZE")),
-            message_id=parse_header_fields(block).get("message-id") or None,
+            message_id=(found[0] or None) if found else None,
             gm_msgid=_gmail_id(reply.get(b"X-GM-MSGID")) if self._gmail else None,
         )
 

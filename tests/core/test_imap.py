@@ -12,6 +12,7 @@ from mail_archive.core.imap import (
     ImapError,
     decode_text,
     iter_header_fields,
+    message_id_fields,
     parse_date,
     parse_header_fields,
     unfold,
@@ -190,3 +191,18 @@ def test_parse_header_fields_reads_a_header_fields_reply() -> None:
         "list-unsubscribe": "<mailto:leave@example.com>",
     }
     assert parse_header_fields(b"\r\n") == {}
+
+
+def test_message_id_fields_lists_every_message_id_field() -> None:
+    """Each Message-ID field, unfolded, in order, an empty one included; the body is not read."""
+    message = (
+        b"message-id: <a@example.com>\r\n"
+        b"Subject: Hi\r\n"
+        b"Message-ID:\r\n <b@example.com>\r\n"
+        b"Message-ID:\r\n"
+        b"\r\n"
+        b"Message-ID: <in-the-body@example.com>\r\n"
+    )
+    assert message_id_fields(message) == ["<a@example.com>", "<b@example.com>", ""]
+    assert message_id_fields(b"Subject: Hi\r\n\r\n") == []
+    assert message_id_fields(b"\r\n") == []

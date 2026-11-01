@@ -228,23 +228,29 @@ x
 
 
 def test_the_server_reads_a_message_id_as_servers_do() -> None:
-    """The minimal fetch takes the first Message-ID field, unfolded; an empty one is none.
+    """The minimal fetch takes the Message-ID field, unfolded; an empty one is none.
 
     It reads the header alone, as ``BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]`` does, and agrees with
-    the envelope.
+    the envelope. A message with two Message-ID fields gets no identity row, as the protocol
+    says, though this server's envelope reports the first.
     """
     server = FakeImapServer()
-    twice = b"Message-ID: <first@example.com>\r\nMessage-ID: <second@example.com>\r\n\r\nHi.\r\n"
+    folded = b"Message-ID:\r\n <folded@example.com>\r\n\r\nHi.\r\n"
     empty = b"Message-ID:\r\nSubject: Hi\r\n\r\nHi.\r\n"
-    server.add_message("INBOX", twice, internal_date=WHEN)
-    server.add_message("INBOX", empty, internal_date=WHEN)
+    twice = b"Message-ID: <first@example.com>\r\nMessage-ID: <second@example.com>\r\n\r\nHi.\r\n"
+    for raw in (folded, empty, twice):
+        server.add_message("INBOX", raw, internal_date=WHEN)
     with server.connect() as session:
         session.examine("INBOX")
-        first, second = session.fetch_identities([1, 2])
-        headers = session.fetch_headers([1, 2])
-    assert (first.uid, first.size, first.message_id) == (1, len(twice), "<first@example.com>")
-    assert (second.message_id, second.gm_msgid) == (None, None)
-    assert [row.envelope.message_id for row in headers] == [first.message_id, second.message_id]
+        first, second = session.fetch_identities([1, 2, 3])
+        headers = session.fetch_headers([1, 2, 3])
+    assert (first.uid, first.size, first.message_id) == (1, len(folded), "<folded@example.com>")
+    assert (second.uid, second.message_id, second.gm_msgid) == (2, None, None)
+    assert [row.envelope.message_id for row in headers] == [
+        first.message_id,
+        second.message_id,
+        "<first@example.com>",
+    ]
 
 
 def test_flags_are_put_in_canonical_form() -> None:

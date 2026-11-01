@@ -1350,6 +1350,29 @@ def test_an_identity_reply_without_its_header_section_is_left_out(
         assert f"left out UID {uid}" in caplog.text
 
 
+def test_an_identity_reply_with_two_message_ids_is_left_out(
+    server: ScriptedServer, session: ReadOnlyImapSession, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A section with two Message-ID fields can't say which one the message's header rows hold.
+
+    Servers differ on which one their ENVELOPE reports, Dovecot the last, so the message is
+    left out, with a warning, rather than given an identity its other rows may not have.
+    """
+    two = b"Message-ID: <a@example.com>\r\nMessage-ID: <b@example.com>\r\n\r\n"
+    one = b"Message-ID: <a@example.com>\r\n\r\n"
+    server.replies["UID FETCH"] = reply(
+        b"* 1 FETCH (UID 3 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] %s)\r\n"
+        b"* 2 FETCH (UID 4 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] %s)\r\n"
+        % (literal(two), literal(one))
+    )
+    session.examine("INBOX")
+    with caplog.at_level(logging.WARNING, logger="mail_archive"):
+        rows = session.fetch_identities([3, 4])
+    assert rows == [IdentityRow(4, 12, "<a@example.com>")]
+    assert "left out UID 3" in caplog.text
+    assert "more than one" in caplog.text
+
+
 def test_gmail_items_are_fetched_and_decoded(monkeypatch: pytest.MonkeyPatch) -> None:
     """With X-GM-EXT-1, the Gmail ids and labels come along, labels decoded."""
     server = ScriptedServer(after_login=AFTER_LOGIN + " X-GM-EXT-1")

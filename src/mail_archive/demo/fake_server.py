@@ -57,6 +57,7 @@ from mail_archive.core.imap import (
     ImapError,
     decode_text,
     iter_header_fields,
+    message_id_fields,
     parse_date,
     unfold,
 )
@@ -1054,27 +1055,34 @@ class FakeImapServer:
         does.
 
         The Message-ID comes from the header alone, as ``BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]``
-        gives it, without parsing the rest of the message.
+        gives it, without parsing the rest of the message. A message with more than one
+        Message-ID field is left out, as the protocol says, though this server's envelope
+        reports the first: Dovecot's reports the last.
 
         Args:
             session: The session.
             uids: The UIDs, ascending, without repeats.
 
         Returns:
-            A row for each UID in the open folder.
+            A row for each UID in the open folder, but those left out.
         """
         if not uids:
             return []
         gmail = "X-GM-EXT-1" in self._capabilities
-        return [
-            IdentityRow(
-                uid=uid,
-                size=len(message.raw),
-                message_id=_message_id(message.raw),
-                gm_msgid=message.gm_msgid if gmail else None,
+        rows = []
+        for uid, message in self._fetched(session, uids):
+            found = message_id_fields(message.raw)
+            if len(found) > 1:
+                continue
+            rows.append(
+                IdentityRow(
+                    uid=uid,
+                    size=len(message.raw),
+                    message_id=(found[0] or None) if found else None,
+                    gm_msgid=message.gm_msgid if gmail else None,
+                )
             )
-            for uid, message in self._fetched(session, uids)
-        ]
+        return rows
 
     def _fetch_flags(self, session: FakeImapSession, uids: tuple[int, ...]) -> list[FlagRow]:
         """Build flag rows, as ``UID FETCH (FLAGS)`` does.
@@ -1754,19 +1762,6 @@ def _parse(raw: bytes) -> _Parsed:
     fields = {name: unfold(value) or "" for name, value in headers.items() if name in _EXTRA_FIELDS}
     body = _body_part(message_from_bytes(raw, policy=policy.compat32))
     return _Parsed(envelope, body, fields)
-
-
-def _message_id(raw: bytes) -> str | None:
-    """Read a message's Message-ID header, as ``BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]`` gives it.
-
-    Args:
-        raw: The message.
-
-    Returns:
-        The first Message-ID field's value, unfolded, or None if there is none or it is empty.
-    """
-    value = next((value for name, value in iter_header_fields(raw) if name == "message-id"), None)
-    return unfold(value) or None
 
 
 def _addresses(value: bytes | None) -> tuple[Address, ...]:

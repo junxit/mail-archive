@@ -749,6 +749,33 @@ def test_a_message_the_minimal_fetch_cant_read_keeps_the_folder_incomplete(
     assert account_sweep(cache) is None
 
 
+def test_a_message_with_two_message_ids_gets_no_minimal_row(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """Which of two Message-ID fields a message's header rows hold depends on the server.
+
+    So when its header row can't be read, the minimal fetch leaves it out, rather than give it
+    an identity its other rows may not have. It is unknown: its folder fails, and no sweep
+    completes.
+    """
+    server = plain_server()
+    server.add_message("INBOX", note(1), internal_date=WHEN)
+    twice = crlf(
+        "From: Ines Moreau <ines@example.com>\nSubject: Two ids\n"
+        "Message-ID: <first-of-two@example.com>\nMessage-ID: <second-of-two@example.com>\n"
+        "\nHello.\n"
+    )
+    uid = server.add_message("INBOX", twice, internal_date=WHEN)
+
+    result = run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={uid}))
+
+    assert failed(result) == {"INBOX"}
+    assert not result.swept
+    assert uids(cache, "INBOX") == [1]
+    assert folder_row(cache, "INBOX")["stale"] == 1
+    assert account_sweep(cache) is None
+
+
 def test_a_refused_minimal_fetch_keeps_the_folder_incomplete(
     cache: sqlite3.Connection, clock: Clock
 ) -> None:

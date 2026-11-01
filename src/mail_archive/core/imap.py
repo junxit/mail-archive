@@ -24,9 +24,9 @@ separate class (docs/decisions.md, D9, invariant 7).
 :class:`ImapCommandError` when the server refuses a command. Opening a session on a real server
 can also raise :class:`ImapLoginError`.
 
-The helpers at the end (:func:`decode_text`, :func:`unfold`, :func:`parse_date` and
-:func:`parse_header_fields`) turn header values as servers send them into model values. Every
-implementation uses them, so they all decode the same way.
+The helpers at the end (:func:`decode_text`, :func:`unfold`, :func:`parse_date`,
+:func:`parse_header_fields` and :func:`message_id_fields`) turn header values as servers send
+them into model values. Every implementation uses them, so they all decode the same way.
 """
 
 import codecs
@@ -195,8 +195,10 @@ class ImapSession(Protocol):
             One row per message, in ascending UID order. UIDs that aren't in the folder are left
             out, and so is a message whose reply lacks what was asked for, or may have lost part
             of it: its header section must end in a line break, and a message without a
-            Message-ID still has one, the blank line that ends its header. No UIDs means no
-            command and no rows.
+            Message-ID still has one, the blank line that ends its header. So is a message
+            with more than one Message-ID field (:func:`message_id_fields`), since its row
+            couldn't promise the Message-ID its header rows hold, and off Gmail its identity
+            with it. No UIDs means no command and no rows.
 
         Raises:
             ImapCommandError: If no folder is open.
@@ -480,3 +482,22 @@ def parse_header_fields(block: bytes) -> dict[str, str]:
         if text is not None:
             fields.setdefault(name, text)
     return fields
+
+
+def message_id_fields(header: bytes) -> list[str]:
+    """List a header's Message-ID fields, as ``BODY[HEADER.FIELDS (MESSAGE-ID)]`` holds them.
+
+    RFC 5322 allows one. With more, servers differ on which one their ``ENVELOPE`` reports
+    (Dovecot's reports the last), so which one a header row holds depends on the server, and
+    :meth:`ImapSession.fetch_identities` leaves such a message out.
+
+    Args:
+        header: The header lines, or the whole message.
+
+    Returns:
+        Each field's value, unfolded by :func:`unfold`, in order. A field with no value gives
+        an empty string.
+    """
+    return [
+        unfold(value) or "" for name, value in iter_header_fields(header) if name == "message-id"
+    ]

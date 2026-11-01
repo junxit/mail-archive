@@ -290,6 +290,21 @@ Hello.
 """
 )
 
+#: A message with two Message-ID fields, where RFC 5322 allows one. Servers differ on which one
+#: their ENVELOPE reports: Dovecot's reports the last, and the fake server's the first.
+TWO_IDS = crlf(
+    """\
+Date: Fri, 25 Sep 2026 08:00:00 +0000
+From: Ines Moreau <ines@example.com>
+To: tobias@example.org
+Subject: Two ids
+Message-ID: <first-of-two@example.com>
+Message-ID: <second-of-two@example.com>
+
+Hello.
+"""
+)
+
 
 def test_fetch_identities_reads_only_what_identifies_a_message(
     server: ContractServer, session: ImapSession
@@ -310,15 +325,19 @@ def test_fetch_identities_agrees_with_fetch_headers(
 ) -> None:
     """A message's identity is the same from its identity row as from its header row.
 
-    So a minimal row matches the message's header rows in other folders, on any server.
+    So a minimal row matches the message's header rows in other folders, on any server. A
+    message with two Message-ID fields gets no identity row, on any server: which field its
+    header row holds depends on the server, and off Gmail its identity with it, so no identity
+    row could promise to agree.
     """
-    raws = [PLAIN, NEWSLETTER, INVOICE, FOLDED_ID, NO_ID]
+    raws = [PLAIN, NEWSLETTER, INVOICE, FOLDED_ID, NO_ID, TWO_IDS]
     uids = [server.append("INBOX", raw, internal_date=WHEN) for raw in raws]
     session.examine("INBOX")
     headers = session.fetch_headers(uids)
     identities = session.fetch_identities(uids)
-    assert [row.uid for row in identities] == [row.uid for row in headers] == uids
-    for header, identity in zip(headers, identities, strict=True):
+    assert [row.uid for row in headers] == uids
+    assert [row.uid for row in identities] == uids[:-1]  # Every one but TWO_IDS.
+    for header, identity in zip(headers[:-1], identities, strict=True):
         assert (identity.size, identity.gm_msgid) == (header.size, header.gm_msgid)
         assert normalize_message_id(identity.message_id) == normalize_message_id(
             header.envelope.message_id
