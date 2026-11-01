@@ -334,6 +334,28 @@ class HeaderRow:
 
 
 @dataclass(frozen=True, slots=True)
+class IdentityRow:
+    """What identifies one message, from a minimal ``UID FETCH``, and nothing more.
+
+    Sync asks for it when a message's header row can't be read, so the message still counts as
+    on the server (docs/PLAN.md §5.5). It holds what
+    :func:`~mail_archive.core.identity.message_identity` needs, and the UID, which shows where
+    the message is.
+
+    Attributes:
+        uid: The message's UID in the open folder.
+        size: RFC822.SIZE, the message's size in octets.
+        message_id: The Message-ID header, unfolded, as written; None if the message has none.
+        gm_msgid: Gmail's X-GM-MSGID, the message's identity across folders; None elsewhere.
+    """
+
+    uid: int
+    size: int
+    message_id: str | None = None
+    gm_msgid: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class FlagRow:
     """One message's flags, from a ``UID FETCH`` of ``FLAGS``.
 

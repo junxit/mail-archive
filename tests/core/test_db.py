@@ -26,10 +26,14 @@ from mail_archive.core.db import (
 def blank(tmp_path: Path) -> Iterator[sqlite3.Connection]:
     """An empty database file, opened as connect() opens one but not migrated.
 
+    Foreign keys are on, as connect() turns them on before it migrates, so migrations run here
+    as they do in the app.
+
     Yields:
         Its connection.
     """
     connection = sqlite3.connect(tmp_path / "blank.db", autocommit=True)
+    connection.execute("PRAGMA foreign_keys = ON")
     yield connection
     connection.close()
 
@@ -106,6 +110,268 @@ def test_the_first_cache_migration_creates_the_sync_tables(blank: sqlite3.Connec
     } <= columns
     with pytest.raises(sqlite3.IntegrityError):  # STRICT: types are checked.
         blank.execute("INSERT INTO accounts (id, last_complete_sweep) VALUES ('a', 'soon')")
+
+
+#: A folder row as a complete sync leaves it: id, name, UIDVALIDITY.
+FOLDER = (
+    "INSERT INTO folders (id, account, name, selectable, swept, uidvalidity, uidnext, messages, "
+    "highest_modseq, last_complete_sweep) VALUES (?, 'work', ?, 1, 1, ?, 9, 2, 40, 1)"
+)
+
+#: A header row: id, folder id, UID.
+HEADER_ROW = (
+    "INSERT INTO server_messages (id, account, folder_id, uidvalidity, uid, identity, flags, "
+    "internal_date, size, to_names, to_addresses, cc_names, cc_addresses, has_attachment) "
+    "VALUES (?, 'work', ?, 7, ?, 'mid:5:<a@example.com>', '[]', 0, 5, '[]', '[]', '[]', '[]', 0)"
+)
+
+#: A minimal row, which holds where its message is, its identity and size, and no headers: id,
+#: folder id, UID.
+MINIMAL_ROW = (
+    "INSERT INTO server_messages (id, account, folder_id, uidvalidity, uid, identity, size, "
+    "unreadable_headers) VALUES (?, 'work', ?, 7, ?, 'mid:5:<b@example.com>', 5, 1)"
+)
+
+
+#: Every column 0001 gives server_messages, in order.
+COLUMNS_0001 = (
+    "id",
+    "account",
+    "folder_id",
+    "uidvalidity",
+    "uid",
+    "identity",
+    "message_id",
+    "gm_msgid",
+    "gm_thrid",
+    "labels",
+    "flags",
+    "internal_date",
+    "size",
+    "subject",
+    "from_name",
+    "from_address",
+    "to_names",
+    "to_addresses",
+    "cc_names",
+    "cc_addresses",
+    "date",
+    "has_attachment",
+    "in_reply_to",
+    "refs",
+    "list_unsubscribe",
+    "precedence",
+    "auto_submitted",
+    "present",
+    "superseded",
+)
+
+#: A row of 0001's server_messages, a value for each of its 29 columns.
+ROW_0001 = (
+    "INSERT INTO server_messages VALUES "
+    "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+
+#: Header rows as 0001 holds them: every column filled; every column that can be NULL left
+#: NULL, in a row no longer present; and the largest numbers IMAP has, a date before 1970 and
+#: empty text, in another folder.
+ROWS_0001 = [
+    (
+        10, "work", 1, 7, 1, "gm:1800000000000000001", "<a@example.com>",
+        1800000000000000001, 1800000000000000002, '["Receipts"]', '["$Forwarded"]',
+        1790000000, 1234, "Café menu", "Boulangerie Léa", "news@lea.example.net",
+        '["Ines Moreau",null]', '["ines@example.com","tobias@example.org"]', "[]", "[]",
+        1789990000, 1, "<b@example.com>", "<b@example.com> <c@example.com>",
+        "<mailto:leave@example.com>", "bulk", "auto-generated", 1, 0,
+    ),
+    (
+        11, "work", 1, 7, 2, None, None, None, None, None, "[]", 0, 0, None, None, None,
+        "[]", "[]", "[]", "[]", None, 0, None, None, None, None, None, 0, 1,
+    ),
+    (
+        12, "work", 2, 4294967295, 4294967295, "mid:2147483648:<c@example.com>",
+        "<c@example.com>", None, None, None, "[]", 4102444800, 2147483648, "", "", "",
+        '[""]', '[""]', '[""]', '[""]', -86400, 0, "", "", "", "", "", 1, 0,
+    ),
+]  # fmt: skip
+
+
+def stored(connection: sqlite3.Connection) -> list[dict[str, tuple[object, str]]]:
+    """Read every message row in 0001's columns, each value with its storage class.
+
+    Python's sqlite3 returns each storage class as a type of its own: NULL as None, INTEGER as
+    int, REAL as float, TEXT as str and BLOB as bytes. So a value kept under another class
+    reads differently here, as typeof() would show, even where == can't tell, as for 1 and 1.0.
+
+    Args:
+        connection: The database.
+
+    Returns:
+        Each row's values and their types' names, by column, in order of id.
+    """
+    cursor = connection.cursor()
+    cursor.row_factory = sqlite3.Row
+    rows = cursor.execute("SELECT * FROM server_messages ORDER BY id").fetchall()
+    return [{name: (row[name], type(row[name]).__name__) for name in COLUMNS_0001} for row in rows]
+
+
+def assert_consistent(connection: sqlite3.Connection) -> None:
+    """Check that a database passes its integrity check, and that its foreign keys hold.
+
+    Args:
+        connection: The database.
+    """
+    assert connection.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+    assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_the_unreadable_headers_migration_keeps_every_row(blank: sqlite3.Connection) -> None:
+    """0002 keeps every row exactly, as a header row, and its Down section puts them back.
+
+    Each of 0001's columns keeps its value and its storage class, with foreign keys on, as
+    connect() has them, and the database stays consistent both ways. 0002 still requires a
+    header row's columns of every row but a minimal one, and Down drops the minimal rows alone.
+    """
+    migrations = load_migrations(CACHE)
+    migrate(blank, migrations, 1)
+    columns = blank.execute("PRAGMA table_info(server_messages)").fetchall()
+    assert tuple(column[1] for column in columns) == COLUMNS_0001
+    blank.execute("INSERT INTO accounts (id, last_complete_sweep) VALUES ('work', 1)")
+    blank.execute(FOLDER, (1, "INBOX", 7))
+    blank.execute(FOLDER, (2, "Archive", 4294967295))
+    blank.executemany(ROW_0001, ROWS_0001)
+    before = stored(blank)
+    assert [row["id"] for row in before] == [(10, "int"), (11, "int"), (12, "int")]
+
+    migrate(blank, migrations, 2)
+
+    assert stored(blank) == before
+    flags = blank.execute("SELECT unreadable_headers FROM server_messages").fetchall()
+    assert flags == [(0,), (0,), (0,)]
+    assert_consistent(blank)
+    blank.execute(MINIMAL_ROW, (13, 1, 3))
+    with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+        blank.execute(
+            "INSERT INTO server_messages (account, folder_id, uidvalidity, uid, size) "
+            "VALUES ('work', 1, 7, 4, 5)"
+        )
+
+    migrate(blank, migrations, 1)
+
+    assert stored(blank) == before
+    assert_consistent(blank)
+
+
+def test_rolling_back_minimal_rows_leaves_their_accounts_unswept(
+    blank: sqlite3.Connection,
+) -> None:
+    """0001 has no room for a minimal row, so Down drops them, and what relied on them.
+
+    Each stood for a message still on the server. Without it, its folder forgets its state, so
+    the next sync looks in it again, and its account stops reading as completely swept, or that
+    message could count as absent (decisions D9, invariant 3). Other folders keep theirs.
+    """
+    migrations = load_migrations(CACHE)
+    migrate(blank, migrations, 2)
+    blank.execute("INSERT INTO accounts (id, last_complete_sweep) VALUES ('work', 1)")
+    blank.execute(FOLDER, (1, "INBOX", 7))
+    blank.execute(FOLDER, (2, "Archive", 8))
+    blank.execute(HEADER_ROW, (10, 1, 1))
+    blank.execute(MINIMAL_ROW, (11, 1, 2))
+    blank.execute(HEADER_ROW, (12, 2, 1))
+
+    migrate(blank, migrations, 1)
+
+    assert blank.execute("SELECT id FROM server_messages ORDER BY id").fetchall() == [(10,), (12,)]
+    folders = blank.execute(
+        "SELECT name, uidvalidity, uidnext, messages, highest_modseq, last_complete_sweep, stale "
+        "FROM folders ORDER BY id"
+    )
+    assert folders.fetchall() == [
+        ("INBOX", 7, None, None, None, None, 1),
+        ("Archive", 8, 9, 2, 40, 1, 0),
+    ]
+    assert blank.execute("SELECT last_complete_sweep, dirty FROM accounts").fetchall() == [(1, 1)]
+
+
+#: The columns that only a header row fills, each with a value of its type.
+HEADER_ONLY = {
+    "gm_thrid": 7,
+    "labels": "[]",
+    "flags": "[]",
+    "internal_date": 0,
+    "subject": "Hello",
+    "from_name": "Ines Moreau",
+    "from_address": "ines@example.com",
+    "to_names": "[]",
+    "to_addresses": "[]",
+    "cc_names": "[]",
+    "cc_addresses": "[]",
+    "date": 0,
+    "has_attachment": 0,
+    "in_reply_to": "<a@example.com>",
+    "refs": "<a@example.com>",
+    "list_unsubscribe": "<mailto:leave@example.com>",
+    "precedence": "bulk",
+    "auto_submitted": "auto-generated",
+}
+
+#: The columns a minimal row holds.
+MINIMAL_COLUMNS = {
+    "id",
+    "account",
+    "folder_id",
+    "uidvalidity",
+    "uid",
+    "identity",
+    "message_id",
+    "gm_msgid",
+    "size",
+    "unreadable_headers",
+    "present",
+    "superseded",
+}
+
+#: A minimal row, with a value by name for its UID and each column that only a header row fills.
+MINIMAL_ROW_WITH = (
+    "INSERT INTO server_messages (account, folder_id, uidvalidity, uid, identity, size, "
+    "unreadable_headers, gm_thrid, labels, flags, internal_date, subject, from_name, "
+    "from_address, to_names, to_addresses, cc_names, cc_addresses, date, has_attachment, "
+    "in_reply_to, refs, list_unsubscribe, precedence, auto_submitted) "
+    "VALUES ('work', 1, 7, :uid, 'mid:5:<b@example.com>', 5, 1, :gm_thrid, :labels, :flags, "
+    ":internal_date, :subject, :from_name, :from_address, :to_names, :to_addresses, :cc_names, "
+    ":cc_addresses, :date, :has_attachment, :in_reply_to, :refs, :list_unsubscribe, "
+    ":precedence, :auto_submitted)"
+)
+
+
+def test_a_minimal_row_holds_none_of_a_header_rows_columns(blank: sqlite3.Connection) -> None:
+    """0002 refuses a minimal row with any column filled that only a header row fills.
+
+    The migration says a minimal row leaves them NULL, and #6 and the TUI rely on that. Nor can
+    unreadable_headers be anything but 0 or 1.
+    """
+    migrate(blank, load_migrations(CACHE), 2)
+    blank.execute("INSERT INTO accounts (id) VALUES ('work')")
+    blank.execute(FOLDER, (1, "INBOX", 7))
+    names = {column[1] for column in blank.execute("PRAGMA table_info(server_messages)")}
+    assert names - MINIMAL_COLUMNS == set(HEADER_ONLY)
+    blank.execute(MINIMAL_ROW_WITH, {"uid": 1, **dict.fromkeys(HEADER_ONLY)})
+
+    for uid, (column, value) in enumerate(HEADER_ONLY.items(), start=2):
+        with pytest.raises(sqlite3.IntegrityError, match="unreadable_headers = 0 OR"):
+            blank.execute(
+                MINIMAL_ROW_WITH, {"uid": uid, **dict.fromkeys(HEADER_ONLY), column: value}
+            )
+    for flag in (-1, 2, 7):
+        with pytest.raises(sqlite3.IntegrityError, match=r"unreadable_headers IN \(0, 1\)"):
+            blank.execute(
+                "INSERT INTO server_messages (account, folder_id, uidvalidity, uid, size, "
+                "unreadable_headers) VALUES ('work', 1, 7, 99, 5, ?)",
+                (flag,),
+            )
+
+    assert blank.execute("SELECT uid FROM server_messages").fetchall() == [(1,)]
 
 
 def test_the_cache_uses_wal_a_busy_timeout_and_foreign_keys(tmp_path: Path) -> None:

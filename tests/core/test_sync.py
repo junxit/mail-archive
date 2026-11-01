@@ -9,6 +9,7 @@ import dataclasses
 import errno
 import fcntl
 import json
+import logging
 import sqlite3
 import subprocess
 import sys
@@ -21,8 +22,15 @@ import pytest
 
 from mail_archive.core.db import CACHE, connect
 from mail_archive.core.identity import message_identity
-from mail_archive.core.imap import ImapCommandError, ImapSession
-from mail_archive.core.models import FlagRow, FolderInfo, FolderStatus, HeaderRow, SelectInfo
+from mail_archive.core.imap import ImapCommandError, ImapSession, parse_header_fields
+from mail_archive.core.models import (
+    FlagRow,
+    FolderInfo,
+    FolderStatus,
+    HeaderRow,
+    IdentityRow,
+    SelectInfo,
+)
 from mail_archive.core.sync import (
     FULL_FLAGS_INTERVAL,
     MAX_SWEEP_ROUNDS,
@@ -36,7 +44,7 @@ from mail_archive.core.sync import (
     sync_account,
 )
 from mail_archive.demo.fake_server import FakeImapServer, FakeImapSession
-from tests.messages import INVOICE, NEWSLETTER, PLAIN, note
+from tests.messages import INVOICE, NEWSLETTER, PLAIN, crlf, note
 
 ACCOUNT = "work"
 WHEN = datetime(2026, 9, 24, 7, 30, tzinfo=UTC)
@@ -82,8 +90,10 @@ class Doctored:
         folders: Callable[[list[FolderInfo]], list[FolderInfo]] | None = None,
         uidvalidity: dict[str, int] | None = None,
         drop_rows: Iterable[int] = (),
+        drop_identities: Iterable[int] = (),
         search: Callable[[list[int]], list[int]] | None = None,
         rows: Callable[[HeaderRow], HeaderRow] | None = None,
+        identities: Callable[[IdentityRow], IdentityRow] | None = None,
         changed_since: Callable[[list[FlagRow]], list[FlagRow]] | None = None,
     ) -> None:
         """Wrap a session.
@@ -95,8 +105,11 @@ class Doctored:
             uidvalidity: A UIDVALIDITY for STATUS and EXAMINE to report, by folder, instead of
                 the folder's own.
             drop_rows: UIDs whose header rows can't be read, as the adapter leaves them out.
+            drop_identities: UIDs whose identity rows, from the minimal fetch, can't be read
+                either.
             search: Rewrites what ``UID SEARCH ALL`` returns.
             rows: Rewrites each header row.
+            identities: Rewrites each identity row.
             changed_since: Rewrites what a ``CHANGEDSINCE`` fetch returns.
         """
         self._session = session
@@ -104,8 +117,10 @@ class Doctored:
         self._folders = folders
         self._uidvalidity = dict(uidvalidity or {})
         self._drop = set(drop_rows)
+        self._drop_identities = set(drop_identities)
         self._search = search
         self._rows = rows
+        self._identities = identities
         self._changed_since = changed_since
 
     def __getattr__(self, name: str) -> object:
@@ -192,6 +207,22 @@ class Doctored:
         """
         rows = [row for row in self._session.fetch_headers(uids) if row.uid not in self._drop]
         return rows if self._rows is None else [self._rows(row) for row in rows]
+
+    def fetch_identities(self, uids: Iterable[int]) -> list[IdentityRow]:
+        """Fetch identity rows, dropping and rewriting some.
+
+        Args:
+            uids: The UIDs.
+
+        Returns:
+            The rows.
+        """
+        rows = [
+            row
+            for row in self._session.fetch_identities(uids)
+            if row.uid not in self._drop_identities
+        ]
+        return rows if self._identities is None else [self._identities(row) for row in rows]
 
     def fetch_changed_since(self, modseq: int) -> list[FlagRow]:
         """Fetch the flags that changed, then rewrite the answer.
@@ -427,6 +458,30 @@ def interrupt() -> None:
         KeyboardInterrupt: Always.
     """
     raise KeyboardInterrupt
+
+
+#: An unpaired surrogate, which UTF-8, and so SQLite, has no form for. Made from its code point,
+#: so none sits in this file.
+LONE_SURROGATE = chr(0xD800)
+
+
+def unstorable_subject(uid: int) -> Callable[[HeaderRow], HeaderRow]:
+    """Make a rewrite that gives one message's header row a subject that can't be stored.
+
+    Args:
+        uid: The message's UID.
+
+    Returns:
+        The rewrite, for Doctored's ``rows``.
+    """
+
+    def rewrite(row: HeaderRow) -> HeaderRow:
+        if row.uid != uid:
+            return row
+        envelope = dataclasses.replace(row.envelope, subject=f"Invoice {LONE_SURROGATE}")
+        return dataclasses.replace(row, envelope=envelope)
+
+    return rewrite
 
 
 # --- Partial sweeps: none of these may complete the account's sweep -------------------------
@@ -684,22 +739,131 @@ def test_an_interrupted_sweep_leaves_the_cache_consistent(
     assert len(query(cache, "SELECT * FROM server_messages")) == 5
 
 
-def test_unreadable_headers_keep_the_folder_incomplete(
-    cache: sqlite3.Connection, clock: Clock
+def test_a_message_the_minimal_fetch_cant_read_keeps_the_folder_incomplete(
+    cache: sqlite3.Connection, clock: Clock, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A message on the server whose header row can't be read is unknown, never absent."""
+    """A message whose header row can't be read, nor its identity, is unknown, never absent.
+
+    The rest of the folder is cached. The folder fails, saying how many such messages there are,
+    and the log says which, so no sweep completes, this time or the next.
+    """
     server = plain_server()
     for number in range(3):
         server.add_message("INBOX", note(number), internal_date=WHEN)
 
-    result = run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2}))
+    def doctor(session: FakeImapSession) -> Doctored:
+        return Doctored(session, drop_rows={2}, drop_identities={2})
+
+    with caplog.at_level(logging.WARNING, logger="mail_archive"):
+        result = run(server, cache, clock, doctor=doctor)
 
     (inbox,) = [folder for folder in result.folders if folder.folder == "INBOX"]
-    assert inbox.unreadable == 1
-    assert inbox.error is not None
-    assert uids(cache, "INBOX") == [1, 3]
-    assert folder_row(cache, "INBOX")["last_complete_sweep"] is None
+    assert inbox.error == (
+        "1 message couldn't be read, not even enough to identify it; the log says which"
+    )
+    assert "UID 2 of INBOX" in caplog.text
     assert not result.swept
+    assert result.incomplete is not None
+    assert uids(cache, "INBOX") == [1, 3]
+    assert folder_row(cache, "INBOX")["stale"] == 1
+    assert folder_row(cache, "INBOX")["last_complete_sweep"] is None
+    assert account_sweep(cache) is None
+
+    assert not run(server, cache, clock, doctor=doctor).swept
+    assert account_sweep(cache) is None
+
+
+def test_a_message_with_two_message_ids_gets_no_minimal_row(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """Which of two Message-ID fields a message's header rows hold depends on the server.
+
+    So when its header row can't be read, the minimal fetch leaves it out, rather than give it
+    an identity its other rows may not have. It is unknown: its folder fails, and no sweep
+    completes.
+    """
+    server = plain_server()
+    server.add_message("INBOX", note(1), internal_date=WHEN)
+    twice = crlf(
+        "From: Ines Moreau <ines@example.com>\nSubject: Two ids\n"
+        "Message-ID: <first-of-two@example.com>\nMessage-ID: <second-of-two@example.com>\n"
+        "\nHello.\n"
+    )
+    uid = server.add_message("INBOX", twice, internal_date=WHEN)
+
+    result = run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={uid}))
+
+    assert failed(result) == {"INBOX"}
+    assert not result.swept
+    assert uids(cache, "INBOX") == [1]
+    assert folder_row(cache, "INBOX")["stale"] == 1
+    assert account_sweep(cache) is None
+
+
+def test_a_refused_minimal_fetch_keeps_the_folder_incomplete(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A server that refuses the minimal fetch leaves those messages unknown, and its folder failed.
+
+    The refusal costs only those messages: the rest of the batch, and of the folder, is cached.
+    """
+    server = plain_server()
+    for number in range(5):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    server.fail("fetch_identities", folder="INBOX", error=ImapCommandError)
+
+    result = run(server, cache, clock, batch_size=3, doctor=lambda s: Doctored(s, drop_rows={2}))
+
+    assert failed(result) == {"INBOX"}
+    assert not result.swept
+    assert uids(cache, "INBOX") == [1, 3, 4, 5]
+    assert folder_row(cache, "INBOX")["stale"] == 1
+    assert account_sweep(cache) is None
+
+
+def test_a_dropped_connection_in_the_minimal_fetch_ends_the_sweep(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A connection that drops during the minimal fetch stops the sync, as it would anywhere."""
+    server = plain_server()
+    for number in range(3):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    server.fail("fetch_identities", folder="INBOX")  # A dropped connection, by default.
+
+    result = run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2}))
+
+    assert result.error is not None
+    assert failed(result) == {"INBOX"}
+    assert not result.swept
+    assert 2 not in uids(cache, "INBOX")
+    assert folder_row(cache, "INBOX")["stale"] == 1
+    assert account_sweep(cache) is None
+
+
+def test_mail_that_moved_where_it_cant_be_read_leaves_the_account_unswept(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A message gone from one folder, and unreadable in the one it moved to, is in no folder.
+
+    So the last sweep lapses. Once the minimal fetch can read it, the message is present again,
+    by its identity, and the sweep completes.
+    """
+    server = plain_server()
+    uid = server.add_message("Archive", INVOICE, internal_date=WHEN)
+    assert run(server, cache, clock).swept
+    move(server, "Archive", uid, "INBOX", INVOICE)  # UID 1 in INBOX, which was empty.
+
+    result = run(
+        server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={1}, drop_identities={1})
+    )
+
+    assert failed(result) == {"INBOX"}
+    assert present_in(cache, INVOICE_ID) == []
+    assert complete_sweep(cache) is None
+
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={1})).swept
+    assert present_in(cache, INVOICE_ID) == ["INBOX"]
+    assert complete_sweep(cache) == stamp(clock)
 
 
 def test_a_message_expunged_mid_fetch_is_not_unreadable(
@@ -931,10 +1095,14 @@ def test_gmail_without_all_mail_in_imap_syncs_nothing(
     assert server.calls.count("STATUS") == 0
 
 
-def test_an_id_too_big_to_store_costs_only_its_message(
+def test_an_identity_too_big_to_store_costs_only_its_message(
     cache: sqlite3.Connection, clock: Clock
 ) -> None:
-    """A server's number too big for SQLite makes that message unreadable, not the sync crash."""
+    """A server's X-GM-MSGID too big for SQLite makes that message unreadable, not the sync crash.
+
+    The minimal fetch gets the same X-GM-MSGID, and a minimal row whose own numbers can't be
+    stored counts as the minimal fetch failing.
+    """
     server = FakeImapServer(gmail=True)
     for number in range(2):
         server.add_message("INBOX", note(number), internal_date=WHEN)
@@ -942,11 +1110,50 @@ def test_an_id_too_big_to_store_costs_only_its_message(
     def huge(row: HeaderRow) -> HeaderRow:
         return dataclasses.replace(row, gm_msgid=2**64) if row.uid == 1 else row
 
-    result = run(server, cache, clock, doctor=lambda s: Doctored(s, rows=huge))
+    def huge_identity(row: IdentityRow) -> IdentityRow:
+        return dataclasses.replace(row, gm_msgid=2**64) if row.uid == 1 else row
+
+    result = run(
+        server, cache, clock, doctor=lambda s: Doctored(s, rows=huge, identities=huge_identity)
+    )
 
     assert failed(result) == {"[Gmail]/All Mail"}
     assert uids(cache, "[Gmail]/All Mail") == [2]
     assert not result.swept
+
+
+def test_a_minimal_row_that_cant_be_stored_either_keeps_the_folder_incomplete(
+    cache: sqlite3.Connection, clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A minimal row that can't be stored counts as the minimal fetch failing, for any reason.
+
+    Here both rows of message 2 hold an unpaired surrogate, its subject and its Message-ID. It
+    is unknown, never absent: its folder fails, the rest of the folder is cached, and no sweep
+    completes. The log names its UID, and quotes neither.
+    """
+    server = plain_server()
+    for number in range(3):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+
+    def unstorable_id(row: IdentityRow) -> IdentityRow:
+        if row.uid != 2:
+            return row
+        return dataclasses.replace(row, message_id=f"<{LONE_SURROGATE}@example.com>")
+
+    def doctor(session: FakeImapSession) -> Doctored:
+        return Doctored(session, rows=unstorable_subject(2), identities=unstorable_id)
+
+    with caplog.at_level(logging.WARNING, logger="mail_archive"):
+        result = run(server, cache, clock, doctor=doctor)
+
+    assert failed(result) == {"INBOX"}
+    assert not result.swept
+    assert uids(cache, "INBOX") == [1, 3]
+    assert folder_row(cache, "INBOX")["stale"] == 1
+    assert account_sweep(cache) is None
+    assert "UID 2 of INBOX: its header row can't be stored" in caplog.text
+    assert "UID 2 of INBOX: its minimal row can't be stored either" in caplog.text
+    assert LONE_SURROGATE not in caplog.text
 
 
 # --- What a sync caches ---------------------------------------------------------------------
@@ -1392,6 +1599,358 @@ def test_a_folder_name_with_escape_sequences_is_stored_as_sent(
     assert run(server, cache, clock).swept
 
     assert uids(cache, name) == [1]
+
+
+def test_words_that_decode_to_lone_surrogates_no_longer_stop_the_sync(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A subject or a name in UTF-7 can decode to an unpaired surrogate, which can't be stored.
+
+    ``+2AA-`` is U+D800 alone. Writing it raised UnicodeEncodeError, which nothing caught, so
+    one such message stopped every sync of its account. Each now becomes U+FFFD, the message
+    gets its header row, and the sweep completes.
+    """
+    server = plain_server()
+    word = "=?utf-7?Q?+2AA-?="
+    odd = crlf(
+        f"From: {word} <ines@example.com>\nTo: {word} <tobias@example.org>\n"
+        f"Cc: {word} <lea@example.net>\nSubject: {word}\nMessage-ID: <odd@example.com>\n"
+        "\nHello.\n"
+    )
+    server.add_message("INBOX", odd, internal_date=WHEN)
+    server.add_message("Archive", INVOICE, internal_date=WHEN)
+
+    result = run(server, cache, clock)
+
+    assert result.swept
+    assert not failed(result)
+    (row,) = messages(cache, "INBOX")
+    replacement = chr(0xFFFD)
+    assert row["unreadable_headers"] == 0
+    assert (row["subject"], row["from_name"]) == (replacement, replacement)
+    assert json.loads(row["to_names"]) == json.loads(row["cc_names"]) == [replacement]
+    assert present_in(cache, INVOICE_ID) == ["Archive"]
+
+
+# --- Headers that can't be read: minimal rows -------------------------------------------------
+
+#: The columns a minimal row leaves NULL: everything a header row holds beyond where the message
+#: is and what identifies it.
+HEADER_ONLY = (
+    "gm_thrid",
+    "labels",
+    "flags",
+    "internal_date",
+    "subject",
+    "from_name",
+    "from_address",
+    "to_names",
+    "to_addresses",
+    "cc_names",
+    "cc_addresses",
+    "date",
+    "has_attachment",
+    "in_reply_to",
+    "refs",
+    "list_unsubscribe",
+    "precedence",
+    "auto_submitted",
+)
+
+
+def flags_of(rows: list[sqlite3.Row]) -> list[list[str] | None]:
+    """Read each row's flags, None for a minimal row's.
+
+    Args:
+        rows: Message rows.
+
+    Returns:
+        Their flags, in order.
+    """
+    return [None if row["flags"] is None else json.loads(row["flags"]) for row in rows]
+
+
+def test_unreadable_headers_get_a_minimal_row_and_the_sweep_completes(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A message whose header row can't be read is cached by what identifies it, and counted.
+
+    The minimal fetch asks for that message alone. Its row is marked as having unreadable
+    headers and holds none of a header row's other columns, and both the folder and the account's
+    sweep complete.
+    """
+    server = plain_server()
+    for number in range(3):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+
+    result = run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2}))
+
+    assert result.swept
+    assert not failed(result)
+    (inbox,) = [folder for folder in result.folders if folder.folder == "INBOX"]
+    assert (inbox.new, inbox.unreadable) == (3, 1)
+    assert [call.uids for call in server.calls.matching("fetch_identities")] == [(2,)]
+    first, minimal, third = messages(cache, "INBOX")
+    assert (first["unreadable_headers"], third["unreadable_headers"]) == (0, 0)
+    assert (minimal["uid"], minimal["unreadable_headers"]) == (2, 1)
+    assert minimal["message_id"] == "<note-1@example.com>"
+    assert minimal["size"] == len(note(1))
+    assert minimal["gm_msgid"] is None
+    assert minimal["identity"] == message_identity(
+        gm_msgid=None, message_id="<note-1@example.com>", size=len(note(1))
+    )
+    assert {column: minimal[column] for column in HEADER_ONLY} == dict.fromkeys(HEADER_ONLY)
+    assert (folder_row(cache, "INBOX")["stale"], folder_row(cache, "INBOX")["messages"]) == (0, 3)
+    assert folder_row(cache, "INBOX")["last_complete_sweep"] == stamp(clock)
+    assert complete_sweep(cache) == stamp(clock)
+
+
+def test_a_minimal_rows_identity_matches_the_messages_other_copies(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A minimal row's identity is message_identity()'s, from RFC822.SIZE and the Message-ID.
+
+    So it is the identity of the same message's header row in another folder, and of its vault
+    copy, which #4 keys the same way, from what BODY.PEEK[] returns.
+    """
+    server = plain_server()
+    server.add_message("Archive", INVOICE, internal_date=WHEN)
+    for number in range(2):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    uid = server.add_message("INBOX", INVOICE, internal_date=WHEN)
+
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={uid})).swept
+
+    (readable,) = messages(cache, "Archive")
+    minimal = messages(cache, "INBOX")[-1]
+    assert (readable["unreadable_headers"], minimal["unreadable_headers"]) == (0, 1)
+    expected = message_identity(gm_msgid=None, message_id=INVOICE_ID, size=len(INVOICE))
+    assert minimal["identity"] == readable["identity"] == expected
+    with server.connect() as session:
+        session.examine("INBOX")
+        (copy,) = session.fetch_messages([uid])
+    vault_copy = message_identity(
+        gm_msgid=None, message_id=parse_header_fields(copy.data).get("message-id"), size=copy.size
+    )
+    assert minimal["identity"] == vault_copy
+
+
+def test_a_minimal_row_on_gmail_is_keyed_by_its_x_gm_msgid(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """On Gmail the minimal fetch asks for X-GM-MSGID too, and the identity is that, as ever.
+
+    Its labels aren't fetched, so they are unknown, and NULL.
+    """
+    server = FakeImapServer(gmail=True)
+    msgid = 1_800_000_000_000_000_444
+    server.add_message("INBOX", PLAIN, labels={"Receipts"}, gm_msgid=msgid, internal_date=WHEN)
+
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={1})).swept
+
+    (minimal,) = messages(cache, "[Gmail]/All Mail")
+    assert minimal["unreadable_headers"] == 1
+    assert (minimal["gm_msgid"], minimal["message_id"]) == (msgid, PLAIN_ID)
+    assert minimal["identity"] == f"gm:{msgid}"
+    assert minimal["identity"] == message_identity(
+        gm_msgid=msgid, message_id=PLAIN_ID, size=len(PLAIN)
+    )
+    assert (minimal["labels"], minimal["gm_thrid"]) == (None, None)
+
+
+def test_a_header_row_too_big_to_store_still_gets_a_minimal_row(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """Only a minimal row's own numbers must fit: an X-GM-THRID too big costs the header row."""
+    server = FakeImapServer(gmail=True)
+    for number in range(2):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+
+    def huge(row: HeaderRow) -> HeaderRow:
+        return dataclasses.replace(row, gm_thrid=2**64) if row.uid == 1 else row
+
+    result = run(server, cache, clock, doctor=lambda s: Doctored(s, rows=huge))
+
+    assert result.swept
+    first, second = messages(cache, "[Gmail]/All Mail")
+    assert (first["unreadable_headers"], second["unreadable_headers"]) == (1, 0)
+    assert first["identity"] == f"gm:{first['gm_msgid']}"
+
+
+def test_a_header_row_that_cant_be_stored_gets_a_minimal_row(
+    cache: sqlite3.Connection, clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Any header row that can't be stored counts as unreadable, so it gets a minimal row.
+
+    Here message 2's subject holds an unpaired surrogate, as one decoded some other way than
+    decode_text() could: UTF-8 has no form for it, so it would fail the whole batch's write.
+    Each row is checked first, so only that message falls back to a minimal row, with the
+    identity its header row would have had, and the sweep completes. The log doesn't quote it.
+    """
+    server = plain_server()
+    for number in range(3):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+
+    with caplog.at_level(logging.WARNING, logger="mail_archive"):
+        result = run(server, cache, clock, doctor=lambda s: Doctored(s, rows=unstorable_subject(2)))
+
+    assert result.swept
+    assert not failed(result)
+    rows = messages(cache, "INBOX")
+    assert [row["unreadable_headers"] for row in rows] == [0, 1, 0]
+    assert [row["subject"] for row in rows] == ["Note 0", None, "Note 2"]
+    assert rows[1]["identity"] == message_identity(
+        gm_msgid=None, message_id="<note-1@example.com>", size=len(note(1))
+    )
+    assert "UID 2 of INBOX: its header row can't be stored" in caplog.text
+    assert LONE_SURROGATE not in caplog.text
+
+
+def test_a_message_without_a_message_id_gets_a_minimal_row_without_an_identity(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """Off Gmail, a message with no Message-ID has no identity, in a minimal row as in a header row.
+
+    It can be matched only by where it came from (core/identity.py), which the row holds too.
+    """
+    server = plain_server()
+    bare = crlf("From: Ines Moreau <ines@example.com>\nSubject: No id\n\nHello.\n")
+    server.add_message("INBOX", bare, internal_date=WHEN)
+
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={1})).swept
+
+    (row,) = messages(cache, "INBOX")
+    assert (row["unreadable_headers"], row["message_id"], row["identity"]) == (1, None, None)
+    assert row["size"] == len(bare)
+
+
+def test_a_minimal_row_stays_until_its_message_leaves(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """Later syncs keep a minimal row, without fetching it again, and still count it.
+
+    It stays minimal even once its header row could be read. A quiet sync costs one STATUS per
+    folder, as ever. Once the message is expunged, its row is no longer present, like any other,
+    and no longer counted.
+    """
+    server = plain_server()
+    for number in range(3):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2})).swept
+    server.calls.clear()
+
+    quiet = run(server, cache, clock)
+
+    assert quiet.swept
+    (inbox,) = [folder for folder in quiet.folders if folder.folder == "INBOX"]
+    assert (inbox.unchanged, inbox.unreadable) == (True, 1)
+    assert server.calls.count("STATUS") == 5
+    assert server.calls.count("UID FETCH") == 0
+    assert messages(cache, "INBOX")[1]["unreadable_headers"] == 1
+
+    server.expunge("INBOX", [2])
+    gone = run(server, cache, clock)
+
+    assert gone.swept
+    (inbox,) = [folder for folder in gone.folders if folder.folder == "INBOX"]
+    assert (inbox.removed, inbox.unreadable) == (1, 0)
+    assert uids(cache, "INBOX") == [1, 3]
+
+
+def test_flag_changes_leave_a_minimal_row_alone(cache: sqlite3.Connection, clock: Clock) -> None:
+    """A minimal row holds no flags, and keeps none: a flag change isn't written or counted.
+
+    CHANGEDSINCE also returns mail that arrived since, here a message whose header row can't be
+    read, which isn't counted as changed either.
+    """
+    server = plain_server()
+    for number in range(2):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    assert run(server, cache, clock).swept
+    unread = server.add_message("INBOX", note(2), internal_date=WHEN)
+    server.set_flags("INBOX", 1, {"\\Seen"})
+    server.set_flags("INBOX", unread, {"\\Flagged"})
+
+    result = run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={unread}))
+
+    assert result.swept
+    (inbox,) = [folder for folder in result.folders if folder.folder == "INBOX"]
+    assert (inbox.new, inbox.changed, inbox.unreadable) == (1, 1, 1)
+    assert flags_of(messages(cache, "INBOX")) == [["\\Seen"], [], None]
+
+    server.set_flags("INBOX", unread, {"\\Seen"})
+    again = run(server, cache, clock)
+
+    (inbox,) = [folder for folder in again.folders if folder.folder == "INBOX"]
+    assert inbox.changed == 0
+    assert flags_of(messages(cache, "INBOX")) == [["\\Seen"], [], None]
+
+
+def test_the_hourly_flags_fetch_doesnt_ask_for_a_minimal_rows_flags(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """Without CONDSTORE, every message's flags are fetched each hour, but a minimal row's.
+
+    It never stores flags, so asking the server for them would be wasted.
+    """
+    server = plain_server(without={"CONDSTORE"})
+    for number in range(3):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2})).swept
+    server.set_flags("INBOX", 1, {"\\Seen"})
+    server.set_flags("INBOX", 2, {"\\Flagged"})
+    clock.advance(FULL_FLAGS_INTERVAL)
+    server.calls.clear()
+
+    result = run(server, cache, clock)
+
+    assert result.swept
+    flag_fetches = server.calls.matching("fetch_flags")
+    assert [call.uids for call in flag_fetches if call.folder == "INBOX"] == [(1, 3)]
+    assert flags_of(messages(cache, "INBOX")) == [["\\Seen"], None, []]
+
+
+def test_a_reset_refetches_a_minimal_row_without_duplicates(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """After a UIDVALIDITY reset, a minimal row's old copy is dropped by its identity, as any is."""
+    server = plain_server()
+    for number in range(3):
+        server.add_message("Archive", note(number), internal_date=WHEN)
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2})).swept
+    new = server.reset_uidvalidity("Archive")
+
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2})).swept
+
+    rows = messages(cache, "Archive")
+    assert [(row["uidvalidity"], row["uid"], row["unreadable_headers"]) for row in rows] == [
+        (new, 1, 0),
+        (new, 2, 1),
+        (new, 3, 0),
+    ]
+    assert len(query(cache, "SELECT * FROM server_messages")) == 3
+
+
+def test_a_row_fetched_again_unreadable_becomes_a_minimal_row(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A folder missing from a LIST, then back, is fetched afresh, over the rows it had.
+
+    A header row fetched again that can't be read now becomes a minimal row in place, with the
+    same identity and none of its old header columns.
+    """
+    server = plain_server()
+    server.add_message("Archive", INVOICE, internal_date=WHEN)
+    assert run(server, cache, clock).swept
+    (before,) = messages(cache, "Archive")
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, hide={"Archive"})).swept
+
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={1})).swept
+
+    (after,) = messages(cache, "Archive")
+    assert after["id"] == before["id"]
+    assert (after["unreadable_headers"], after["identity"]) == (1, before["identity"])
+    assert {column: after[column] for column in HEADER_ONLY} == dict.fromkeys(HEADER_ONLY)
 
 
 # --- Gmail ------------------------------------------------------------------------------------

@@ -10,10 +10,11 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from mail_archive.core.identity import message_identity, normalize_message_id
 from mail_archive.core.imap import ImapCommandError, ImapConnectionError, ImapSession
-from mail_archive.core.models import Address, FolderInfo
+from mail_archive.core.models import Address, FolderInfo, IdentityRow
 from tests.contract.servers import ContractServer
-from tests.messages import INVOICE, NEWSLETTER, PLAIN, note
+from tests.messages import INVOICE, NEWSLETTER, PLAIN, crlf, note
 
 WHEN = datetime(2026, 9, 24, 9, 30, tzinfo=timezone(timedelta(hours=2)))
 
@@ -137,6 +138,7 @@ def test_search_and_fetch_need_an_open_folder(session: ImapSession) -> None:
     calls: list[Callable[[], object]] = [
         session.search_all_uids,
         lambda: session.fetch_headers([1]),
+        lambda: session.fetch_identities([1]),
         lambda: session.fetch_flags([1]),
         lambda: session.fetch_messages([1]),
     ]
@@ -260,6 +262,121 @@ def test_fetch_headers_describes_the_mime_tree(
     assert mixed.has_attachment
 
 
+#: A message whose Message-ID is folded onto a second line, as a long one can be.
+FOLDED_ID = crlf(
+    """\
+Date: Fri, 25 Sep 2026 08:00:00 +0000
+From: Ines Moreau <ines@example.com>
+To: tobias@example.org
+Subject: A long id
+Message-ID:
+ <a-message-id-long-enough-to-fold@example.com>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Hello.
+"""
+)
+
+#: A message with no Message-ID at all.
+NO_ID = crlf(
+    """\
+Date: Fri, 25 Sep 2026 08:00:00 +0000
+From: Ines Moreau <ines@example.com>
+To: tobias@example.org
+Subject: No id
+
+Hello.
+"""
+)
+
+#: A message with no body and no blank line, whose last line, its Subject, has no line break.
+#: RFC 3501 leaves the blank line that ends a header out of such a message's header fetches.
+NO_BODY = crlf(
+    "Date: Fri, 25 Sep 2026 08:00:00 +0000\n"
+    "From: Ines Moreau <ines@example.com>\n"
+    "To: tobias@example.org\n"
+    "Message-ID: <no-body@example.com>\n"
+    "Subject: No body"
+)
+
+#: A message with two Message-ID fields, where RFC 5322 allows one. Servers differ on which one
+#: their ENVELOPE reports: Dovecot's reports the last, and the fake server's the first.
+TWO_IDS = crlf(
+    """\
+Date: Fri, 25 Sep 2026 08:00:00 +0000
+From: Ines Moreau <ines@example.com>
+To: tobias@example.org
+Subject: Two ids
+Message-ID: <first-of-two@example.com>
+Message-ID: <second-of-two@example.com>
+
+Hello.
+"""
+)
+
+
+def test_fetch_identities_reads_only_what_identifies_a_message(
+    server: ContractServer, session: ImapSession
+) -> None:
+    """The minimal fetch gives the UID, RFC822.SIZE and the Message-ID header, unfolded."""
+    plain = server.append("INBOX", PLAIN, internal_date=WHEN)
+    folded = server.append("INBOX", FOLDED_ID, internal_date=WHEN)
+    bare = server.append("INBOX", NO_ID, internal_date=WHEN)
+    session.examine("INBOX")
+    rows = {row.uid: row for row in session.fetch_identities([plain, folded, bare])}
+    assert (rows[plain].size, rows[plain].message_id) == (len(PLAIN), "<lunch-friday@example.com>")
+    assert rows[folded].message_id == "<a-message-id-long-enough-to-fold@example.com>"
+    assert (rows[bare].size, rows[bare].message_id) == (len(NO_ID), None)
+
+
+def test_fetch_identities_agrees_with_fetch_headers(
+    server: ContractServer, session: ImapSession
+) -> None:
+    """A message's identity is the same from its identity row as from its header row.
+
+    So a minimal row matches the message's header rows in other folders, on any server. A
+    message with two Message-ID fields gets no identity row, on any server: which field its
+    header row holds depends on the server, and off Gmail its identity with it, so no identity
+    row could promise to agree.
+    """
+    raws = [PLAIN, NEWSLETTER, INVOICE, FOLDED_ID, NO_ID, TWO_IDS]
+    uids = [server.append("INBOX", raw, internal_date=WHEN) for raw in raws]
+    session.examine("INBOX")
+    headers = session.fetch_headers(uids)
+    identities = session.fetch_identities(uids)
+    assert [row.uid for row in headers] == uids
+    assert [row.uid for row in identities] == uids[:-1]  # Every one but TWO_IDS.
+    for header, identity in zip(headers[:-1], identities, strict=True):
+        assert (identity.size, identity.gm_msgid) == (header.size, header.gm_msgid)
+        assert normalize_message_id(identity.message_id) == normalize_message_id(
+            header.envelope.message_id
+        )
+        assert message_identity(
+            gm_msgid=identity.gm_msgid, message_id=identity.message_id, size=identity.size
+        ) == message_identity(
+            gm_msgid=header.gm_msgid, message_id=header.envelope.message_id, size=header.size
+        )
+
+
+def test_a_message_with_no_body_and_no_blank_line_gets_an_identity_row(
+    server: ContractServer, session: ImapSession
+) -> None:
+    """The minimal fetch needs the blank line that ends a header, which this message lacks.
+
+    RFC 3501 leaves that line out of such a message's header fetches, but every server here
+    adds it, Dovecot included, so the message still gets its identity row. It gets the same one
+    when it is fetched again, as Dovecot may then answer from its cache.
+    """
+    assert not NO_BODY.endswith(b"\n")
+    uid = server.append("INBOX", NO_BODY, internal_date=WHEN)
+    session.examine("INBOX")
+    (header,) = session.fetch_headers([uid])
+    expected = IdentityRow(uid, header.size, "<no-body@example.com>", header.gm_msgid)
+    assert [session.fetch_identities([uid]) for _ in range(2)] == [[expected], [expected]]
+    assert header.envelope.message_id == "<no-body@example.com>"
+
+
 def test_fetches_come_back_ascending_without_missing_uids(
     server: ContractServer, session: ImapSession
 ) -> None:
@@ -268,6 +385,7 @@ def test_fetches_come_back_ascending_without_missing_uids(
     session.examine("INBOX")
     asked = [third, third + 100, first, first]
     assert [row.uid for row in session.fetch_headers(asked)] == [first, third]
+    assert [row.uid for row in session.fetch_identities(asked)] == [first, third]
     assert [row.uid for row in session.fetch_flags(asked)] == [first, third]
     assert [message.uid for message in session.fetch_messages(asked)] == [first, third]
 
@@ -275,8 +393,10 @@ def test_fetches_come_back_ascending_without_missing_uids(
 def test_fetching_no_uids_returns_nothing(session: ImapSession) -> None:
     """An empty fetch returns no rows, whether or not a folder is open."""
     assert session.fetch_headers([]) == []
+    assert session.fetch_identities([]) == []
     session.examine("INBOX")
     assert session.fetch_headers([]) == []
+    assert session.fetch_identities([]) == []
     assert session.fetch_flags([]) == []
     assert session.fetch_messages([]) == []
 
@@ -284,7 +404,13 @@ def test_fetching_no_uids_returns_nothing(session: ImapSession) -> None:
 def test_fetches_reject_uids_below_one(session: ImapSession) -> None:
     """UIDs start at 1, and mod-sequences at 0."""
     session.examine("INBOX")
-    for fetch in (session.fetch_headers, session.fetch_flags, session.fetch_messages):
+    fetches: list[Callable[[list[int]], object]] = [
+        session.fetch_headers,
+        session.fetch_identities,
+        session.fetch_flags,
+        session.fetch_messages,
+    ]
+    for fetch in fetches:
         with pytest.raises(ValueError):
             fetch([0])
     with pytest.raises(ValueError):
@@ -309,6 +435,7 @@ def test_fetching_never_marks_mail_read(server: ContractServer, session: ImapSes
     uid = server.append("INBOX", INVOICE, internal_date=WHEN)
     session.examine("INBOX")
     session.fetch_headers([uid])
+    session.fetch_identities([uid])
     session.fetch_messages([uid])
     (row,) = session.fetch_flags([uid])
     assert "\\Seen" not in row.flags
@@ -383,6 +510,7 @@ def test_an_expunged_message_leaves_the_folder(
     session.examine("INBOX")
     assert session.search_all_uids() == [kept]
     assert [row.uid for row in session.fetch_headers([gone, kept])] == [kept]
+    assert [row.uid for row in session.fetch_identities([gone, kept])] == [kept]
 
 
 def test_gmail_attributes_come_with_the_gmail_capability(
@@ -393,13 +521,16 @@ def test_gmail_attributes_come_with_the_gmail_capability(
     session.examine("INBOX")
     (row,) = session.fetch_headers([uid])
     (flags,) = session.fetch_flags([uid])
+    (identity,) = session.fetch_identities([uid])
     if "X-GM-EXT-1" not in session.capabilities():
-        assert (row.gm_msgid, row.gm_thrid, row.gm_labels, flags.gm_labels) == (None,) * 4
+        nothing = (row.gm_msgid, row.gm_thrid, row.gm_labels, flags.gm_labels, identity.gm_msgid)
+        assert nothing == (None,) * 5
         return
     assert row.gm_msgid is not None
     assert row.gm_thrid is not None
     assert row.gm_labels is not None
     assert flags.gm_labels == row.gm_labels
+    assert identity.gm_msgid == row.gm_msgid
     # The same message is in All Mail too, under its own UID but the same X-GM-MSGID.
     all_mail = next(f.name for f in session.list_folders() if f.special_use == "\\All")
     session.examine(all_mail)
@@ -420,6 +551,7 @@ def test_logout_ends_the_session(server: ContractServer) -> None:
         lambda: session.examine("INBOX"),
         session.search_all_uids,
         lambda: session.fetch_headers([1]),
+        lambda: session.fetch_identities([1]),
         lambda: session.fetch_flags([1]),
         lambda: session.fetch_changed_since(0),
         lambda: session.fetch_messages([1]),

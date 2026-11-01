@@ -24,9 +24,9 @@ separate class (docs/decisions.md, D9, invariant 7).
 :class:`ImapCommandError` when the server refuses a command. Opening a session on a real server
 can also raise :class:`ImapLoginError`.
 
-The helpers at the end (:func:`decode_text`, :func:`unfold`, :func:`parse_date` and
-:func:`parse_header_fields`) turn header values as servers send them into model values. Every
-implementation uses them, so they all decode the same way.
+The helpers at the end (:func:`decode_text`, :func:`unfold`, :func:`parse_date`,
+:func:`parse_header_fields` and :func:`message_id_fields`) turn header values as servers send
+them into model values. Every implementation uses them, so they all decode the same way.
 """
 
 import codecs
@@ -44,9 +44,11 @@ from mail_archive.core.models import (
     FolderInfo,
     FolderStatus,
     HeaderRow,
+    IdentityRow,
     RawMessage,
     SelectInfo,
 )
+from mail_archive.core.text import replace_surrogates
 
 #: The header fields that :meth:`ImapSession.fetch_headers` fetches beyond ``ENVELOPE``, as
 #: ``BODY.PEEK[HEADER.FIELDS (...)]``. References feeds threading; the other three tell
@@ -174,6 +176,30 @@ class ImapSession(Protocol):
             One row per message, in ascending UID order. UIDs that aren't in the folder, for
             example because the message was expunged, are left out. No UIDs means no command
             and no rows.
+
+        Raises:
+            ImapCommandError: If no folder is open.
+        """
+        ...
+
+    def fetch_identities(self, uids: Iterable[int]) -> list[IdentityRow]:
+        """Fetch only what identifies some messages in the open folder: the minimal fetch.
+
+        Sync uses it for a message whose header row can't be read. One ``UID FETCH`` of
+        ``RFC822.SIZE`` and ``BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]``, plus ``X-GM-MSGID`` when
+        the server has ``X-GM-EXT-1``. It never sets ``\\Seen``.
+
+        Args:
+            uids: The UIDs to fetch, in any order. Repeats are fetched once.
+
+        Returns:
+            One row per message, in ascending UID order. UIDs that aren't in the folder are left
+            out, and so is a message whose reply lacks what was asked for, or may have lost part
+            of it: its header section must end in the blank line that ends a header, which a
+            message without a Message-ID still has, as its whole section. So is a message
+            with more than one Message-ID field (:func:`message_id_fields`), since its row
+            couldn't promise the Message-ID its header rows hold, and off Gmail its identity
+            with it. No UIDs means no command and no rows.
 
         Raises:
             ImapCommandError: If no folder is open.
@@ -373,7 +399,10 @@ def decode_text(value: bytes | str | None) -> str | None:
     For unstructured values, such as Subject, and for display names. Raw 8-bit bytes are read
     as UTF-8, or as Latin-1 when they aren't valid UTF-8. Only the encoded words are decoded:
     the text around them stays exactly as written, and a word that can't be decoded stays as
-    written too, so decoding never fails. The result is untrusted text (docs/decisions.md, D20).
+    written too, so decoding never fails. A word can decode to an unpaired surrogate, as
+    ``=?utf-7?Q?+2AA-?=`` does, which can't be stored or printed, so each one becomes U+FFFD,
+    as :func:`~mail_archive.core.text.safe_text` does for display. The result is untrusted text
+    (docs/decisions.md, D20).
 
     Args:
         value: The value as the server or the message has it, or None for NIL.
@@ -382,9 +411,11 @@ def decode_text(value: bytes | str | None) -> str | None:
         The decoded text without surrounding white space, or None if ``value`` is None.
     """
     text = unfold(value)
-    if text is None or "=?" not in text:
-        return text
-    return _ENCODED_RUN.sub(_decode_run, text).strip()
+    if text is None:
+        return None
+    if "=?" in text:
+        text = _ENCODED_RUN.sub(_decode_run, text).strip()
+    return replace_surrogates(text)
 
 
 def parse_date(value: bytes | str | None) -> datetime | None:
@@ -457,3 +488,22 @@ def parse_header_fields(block: bytes) -> dict[str, str]:
         if text is not None:
             fields.setdefault(name, text)
     return fields
+
+
+def message_id_fields(header: bytes) -> list[str]:
+    """List a header's Message-ID fields, as ``BODY[HEADER.FIELDS (MESSAGE-ID)]`` holds them.
+
+    RFC 5322 allows one. With more, servers differ on which one their ``ENVELOPE`` reports
+    (Dovecot's reports the last), so which one a header row holds depends on the server, and
+    :meth:`ImapSession.fetch_identities` leaves such a message out.
+
+    Args:
+        header: The header lines, or the whole message.
+
+    Returns:
+        Each field's value, unfolded by :func:`unfold`, in order. A field with no value gives
+        an empty string.
+    """
+    return [
+        unfold(value) or "" for name, value in iter_header_fields(header) if name == "message-id"
+    ]

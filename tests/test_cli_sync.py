@@ -174,6 +174,67 @@ def test_sync_exits_2_when_a_folder_fails(
     assert cache_rows("SELECT last_complete_sweep FROM accounts") == [(None,)]
 
 
+def test_sync_says_how_many_messages_have_headers_that_cant_be_read(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Such a message is cached by its identity, so the sync completes, and says so on every run.
+
+    Each folder holding such messages is named with how many, even when nothing changed there.
+    """
+    write_config(WORK)
+    server = plain_server()
+    for number in range(3):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    monkeypatch.setattr(
+        cli, "open_session", lambda account: Doctored(server.connect(), drop_rows={2})
+    )
+
+    assert main(["sync"]) == 0
+
+    captured = capsys.readouterr()
+    assert captured.out.splitlines() == [
+        "Syncing work (mail.work.example)",
+        "  INBOX: 3 new; 1 message whose headers can't be read",
+        "Synced work: 5 folders, 3 new; 1 message whose headers can't be read.",
+    ]
+    assert captured.err == ""
+    assert cache_rows("SELECT last_complete_sweep IS NOT NULL, dirty FROM accounts") == [(1, 0)]
+
+    server.add_message("Archive", note(3), internal_date=WHEN)
+    assert main(["sync"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "Syncing work (mail.work.example)",
+        "  INBOX: 1 message whose headers can't be read",
+        "  Archive: 1 new",
+        "Synced work: 5 folders, 1 new; 1 message whose headers can't be read.",
+    ]
+
+
+def test_sync_exits_2_when_a_message_cant_be_read_at_all(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """When not even the minimal fetch can read a message, its folder fails, as before."""
+    write_config(WORK)
+    server = plain_server()
+    for number in range(3):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    monkeypatch.setattr(
+        cli,
+        "open_session",
+        lambda account: Doctored(server.connect(), drop_rows={2}, drop_identities={2}),
+    )
+
+    assert main(["sync"]) == 2
+
+    out = capsys.readouterr().out.splitlines()
+    assert out[1:] == [
+        "  INBOX: failed: 1 message couldn't be read, not even enough to identify it; the log "
+        "says which",
+        "Synced work: 4 folders, nothing changed; 1 failed.",
+    ]
+    assert cache_rows("SELECT last_complete_sweep FROM accounts") == [(None,)]
+
+
 @pytest.mark.parametrize("argv", [["sync"], ["sync", "--folder", "INBOX"]])
 def test_sync_exits_1_when_no_folder_could_be_synced(
     servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str], argv: list[str]
@@ -219,6 +280,32 @@ def test_one_failed_account_of_two_exits_2(
     captured = capsys.readouterr()
     assert "Synced work: 5 folders, nothing changed." in captured.out
     assert "mail-archive: error: personal: injected failure in list_folders" in captured.err
+
+
+def test_a_subject_that_decodes_to_a_lone_surrogate_syncs_every_account(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A subject in UTF-7 that decodes to U+D800 alone used to stop the run with a traceback.
+
+    Every account after it went unsynced, on every run, until the mail was deleted elsewhere.
+    Now the subject is stored with U+FFFD, and both accounts sync.
+    """
+    write_config(WORK + "\n" + PERSONAL)
+    servers["work"] = server = plain_server()
+    odd = b"Subject: =?utf-7?Q?+2AA-?=\r\nMessage-ID: <odd@example.com>\r\n\r\nHello.\r\n"
+    server.add_message("INBOX", odd, internal_date=WHEN)
+    servers["personal"] = gmail = FakeImapServer(gmail=True)
+    gmail.add_message("INBOX", PLAIN, internal_date=WHEN)
+
+    assert main(["sync"]) == 0
+
+    captured = capsys.readouterr()
+    assert "Synced work: 5 folders, 1 new." in captured.out
+    assert "Synced personal: 3 folders, 1 new." in captured.out
+    assert captured.err == ""
+    assert cache_rows("SELECT subject FROM server_messages WHERE account = 'work'") == [
+        (chr(0xFFFD),)
+    ]
 
 
 def test_a_dropped_connection_mid_sweep_exits_2(

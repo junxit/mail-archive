@@ -57,6 +57,7 @@ from mail_archive.core.imap import (
     ImapError,
     decode_text,
     iter_header_fields,
+    message_id_fields,
     parse_date,
     unfold,
 )
@@ -69,6 +70,7 @@ from mail_archive.core.models import (
     FolderInfo,
     FolderStatus,
     HeaderRow,
+    IdentityRow,
     RawMessage,
     SelectInfo,
     normalize_flags,
@@ -101,6 +103,7 @@ METHODS = frozenset(
         "examine",
         "search_all_uids",
         "fetch_headers",
+        "fetch_identities",
         "fetch_flags",
         "fetch_changed_since",
         "fetch_messages",
@@ -1045,6 +1048,42 @@ class FakeImapServer:
             )
         return rows
 
+    def _fetch_identities(
+        self, session: FakeImapSession, uids: tuple[int, ...]
+    ) -> list[IdentityRow]:
+        """Build identity rows, as the ``UID FETCH`` of :meth:`FakeImapSession.fetch_identities`
+        does.
+
+        The Message-ID comes from the header alone, as ``BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]``
+        gives it, without parsing the rest of the message. A message with more than one
+        Message-ID field is left out, as the protocol says, though this server's envelope
+        reports the first: Dovecot's reports the last.
+
+        Args:
+            session: The session.
+            uids: The UIDs, ascending, without repeats.
+
+        Returns:
+            A row for each UID in the open folder, but those left out.
+        """
+        if not uids:
+            return []
+        gmail = "X-GM-EXT-1" in self._capabilities
+        rows = []
+        for uid, message in self._fetched(session, uids):
+            found = message_id_fields(message.raw)
+            if len(found) > 1:
+                continue
+            rows.append(
+                IdentityRow(
+                    uid=uid,
+                    size=len(message.raw),
+                    message_id=(found[0] or None) if found else None,
+                    gm_msgid=message.gm_msgid if gmail else None,
+                )
+            )
+        return rows
+
     def _fetch_flags(self, session: FakeImapSession, uids: tuple[int, ...]) -> list[FlagRow]:
         """Build flag rows, as ``UID FETCH (FLAGS)`` does.
 
@@ -1565,6 +1604,19 @@ class FakeImapSession:
         wanted = _uid_set(uids)
         call = self._fetch_call("fetch_headers", wanted)
         return self._server._serve(self, call, lambda: self._server._fetch_headers(self, wanted))
+
+    def fetch_identities(self, uids: Iterable[int]) -> list[IdentityRow]:
+        """Fetch only what identifies some messages: the minimal fetch.
+
+        Args:
+            uids: The UIDs.
+
+        Returns:
+            One row per message found, ascending by UID.
+        """
+        wanted = _uid_set(uids)
+        call = self._fetch_call("fetch_identities", wanted)
+        return self._server._serve(self, call, lambda: self._server._fetch_identities(self, wanted))
 
     def fetch_flags(self, uids: Iterable[int]) -> list[FlagRow]:
         """Fetch some messages' flags.

@@ -15,12 +15,30 @@ folder it sweeps:
    files are never touched.
 3. When mail arrived or left, ``UID SEARCH ALL``. UIDs the cache lacks are fetched as header
    rows, by explicit UID, in batches (:data:`DEFAULT_BATCH_SIZE`); each batch is written in one
-   transaction. UIDs the cache has but the server doesn't were expunged, and are marked so.
+   transaction. A message whose header row can't be read gets a minimal row instead, written
+   with its batch (below). UIDs the cache has but the server doesn't were expunged, and are
+   marked so.
 4. Flag changes: with CONDSTORE, ``CHANGEDSINCE`` the HIGHESTMODSEQ the cache holds. Without it,
    ``STATUS`` can't see flag changes, so every message's flags are fetched once an hour
    (:data:`FULL_FLAGS_INTERVAL`), even when ``STATUS`` shows nothing changed.
 5. Only when every step succeeded does the folder get its new state and its time of last
-   complete sweep. A folder that fails stays ``stale``, and the next sync does it again.
+   complete sweep. A folder that fails stays ``stale``, and the next sync does it again. So does
+   one holding a message that not even the minimal fetch can read, or whose minimal row can't
+   be stored either: that message is unknown, and unknown never counts as absent.
+
+**Headers that can't be read.** The server's reply for a message can be one the session can't
+parse, or hold something that can't be stored, such as a number too large, or text that isn't
+valid Unicode. Left out, the message would keep its folder, and so its account's sweep, from
+completing for as long as it stays on the server. So sync asks again for only what the
+message's identity and presence need
+(:meth:`~mail_archive.core.imap.ImapSession.fetch_identities`), and stores a minimal row marked
+``unreadable_headers``: where the message is, its identity, Message-ID and size, and nothing
+else (``migrations/cache/0002_unreadable_headers.sql`` says what it holds). Its identity comes
+from :func:`~mail_archive.core.identity.message_identity` with the same RFC822.SIZE and
+Message-ID as any other row for the message, so it matches that message's other rows and its
+vault copy. Sync never fetches the row again while it stays, and flag changes leave it alone.
+:attr:`FolderResult.unreadable` counts a folder's minimal rows on every sync, so the CLI can say
+how many there are.
 
 **Complete sweeps.** "Only copy" may come only from a complete sweep of the account (decisions
 D9, invariant 3), so :attr:`AccountResult.swept` is set only when all of this holds in one run:
@@ -76,7 +94,14 @@ import filelock
 from mail_archive.core.db import transaction
 from mail_archive.core.identity import message_identity, normalize_address, normalize_message_id
 from mail_archive.core.imap import ImapCommandError, ImapConnectionError, ImapError, ImapSession
-from mail_archive.core.models import Address, FlagRow, FolderInfo, FolderStatus, HeaderRow
+from mail_archive.core.models import (
+    Address,
+    FlagRow,
+    FolderInfo,
+    FolderStatus,
+    HeaderRow,
+    IdentityRow,
+)
 from mail_archive.core.text import safe_text
 
 #: How many header rows one ``UID FETCH`` asks for.
@@ -160,7 +185,9 @@ class FolderResult:
         changed: Messages whose flags or labels changed.
         removed: Messages no longer on the server.
         reset: Whether the folder's UIDVALIDITY changed, so it was fetched again.
-        unreadable: Messages on the server whose header row couldn't be read.
+        unreadable: Messages on the server whose header row can't be read, as of this sync, so
+            the cache holds a minimal row for each. It counts them all, not only the new ones,
+            and a later round's count replaces an earlier one's.
         unchanged: Whether ``STATUS`` showed nothing had changed, every time.
         error: Why the folder couldn't be synced, or None if it was. Untrusted text, since it
             can quote the server.
@@ -334,6 +361,53 @@ class _OutOfRange(ValueError):
     """A number from the server doesn't fit in an SQLite integer."""
 
 
+#: What building a row, or checking it with _storable(), raises when something in it can't be
+#: stored: a number out of range (_OutOfRange, or OverflowError), or text that isn't valid
+#: Unicode, such as an unpaired surrogate (UnicodeEncodeError, a ValueError).
+_UNSTORABLE = (ValueError, OverflowError)
+
+
+def _storable(values: dict[str, object]) -> dict[str, object]:
+    """Check that SQLite can store a row's values, as sqlite3 binds them.
+
+    sqlite3 stores text as UTF-8, which has no form for an unpaired surrogate, and integers in
+    64 bits. A value that breaks either would fail its whole batch's write, so each row is
+    checked on its own first.
+
+    Args:
+        values: The row's values, by column.
+
+    Returns:
+        The same values.
+
+    Raises:
+        UnicodeEncodeError: If a text value holds an unpaired surrogate.
+        _OutOfRange: If an integer doesn't fit in 64 bits.
+    """
+    for value in values.values():
+        if isinstance(value, str):
+            value.encode("utf-8")
+        elif isinstance(value, int) and not -_INT64 - 1 <= value <= _INT64:
+            raise _OutOfRange(value)
+    return values
+
+
+def _why(error: Exception) -> str:
+    """Say why a row can't be stored, without quoting what is in it (docs/decisions.md, D16).
+
+    Args:
+        error: What building or checking the row raised.
+
+    Returns:
+        The reason, to follow "since".
+    """
+    if isinstance(error, _OutOfRange | OverflowError):
+        return "a number in it is too large"
+    if isinstance(error, UnicodeError):
+        return "it holds text that isn't valid Unicode"
+    return f"building it raised {type(error).__name__}"
+
+
 def _int64(value: int | None) -> int | None:
     """Check that a number from the server fits in an SQLite integer.
 
@@ -413,18 +487,19 @@ class _Snapshot:
         )
 
 
-# The columns of server_messages that a header row fills, in the order of _INSERT's values.
+# Writes a header row or a minimal row. A row the cache already has under the same UID, which
+# is no longer present, is overwritten, and present again.
 _INSERT = """
 INSERT INTO server_messages (
     account, folder_id, uidvalidity, uid, identity, message_id, gm_msgid, gm_thrid, labels,
     flags, internal_date, size, subject, from_name, from_address, to_names, to_addresses,
     cc_names, cc_addresses, date, has_attachment, in_reply_to, refs, list_unsubscribe,
-    precedence, auto_submitted
+    precedence, auto_submitted, unreadable_headers
 ) VALUES (
     :account, :folder_id, :uidvalidity, :uid, :identity, :message_id, :gm_msgid, :gm_thrid,
     :labels, :flags, :internal_date, :size, :subject, :from_name, :from_address, :to_names,
     :to_addresses, :cc_names, :cc_addresses, :date, :has_attachment, :in_reply_to, :refs,
-    :list_unsubscribe, :precedence, :auto_submitted
+    :list_unsubscribe, :precedence, :auto_submitted, :unreadable_headers
 )
 ON CONFLICT (folder_id, uidvalidity, uid) DO UPDATE SET
     identity = excluded.identity,
@@ -449,14 +524,40 @@ ON CONFLICT (folder_id, uidvalidity, uid) DO UPDATE SET
     list_unsubscribe = excluded.list_unsubscribe,
     precedence = excluded.precedence,
     auto_submitted = excluded.auto_submitted,
+    unreadable_headers = excluded.unreadable_headers,
     present = 1,
     superseded = 0
 """
 
-# Changes a present message's flags and, on Gmail, labels, counting only real changes.
+# The columns that only a header row fills. A minimal row leaves them NULL: it holds where the
+# message is, its identity, message_id and size, and gm_msgid on Gmail.
+_HEADER_ONLY = (
+    "gm_thrid",
+    "labels",
+    "flags",
+    "internal_date",
+    "subject",
+    "from_name",
+    "from_address",
+    "to_names",
+    "to_addresses",
+    "cc_names",
+    "cc_addresses",
+    "date",
+    "has_attachment",
+    "in_reply_to",
+    "refs",
+    "list_unsubscribe",
+    "precedence",
+    "auto_submitted",
+)
+
+# Changes a present message's flags and, on Gmail, labels, counting only real changes. A minimal
+# row has neither, and keeps it that way: it holds only what the minimal fetch returned.
 _UPDATE_FLAGS = """
 UPDATE server_messages SET flags = :flags, labels = coalesce(:labels, labels)
 WHERE folder_id = :folder_id AND uidvalidity = :uidvalidity AND uid = :uid AND present = 1
+    AND unreadable_headers = 0
     AND (flags IS NOT :flags OR labels IS NOT coalesce(:labels, labels))
 """
 
@@ -851,7 +952,7 @@ class _AccountSync:
                     "UPDATE folders SET stale = 0, last_complete_sweep = ? WHERE id = ?",
                     (now, folder_id),
                 )
-            return FolderResult(name), False
+            return FolderResult(name, unreadable=self._unreadable(folder_id)), False
 
         self._mark_stale(folder_id)
         result = FolderResult(name, unchanged=False)
@@ -877,14 +978,16 @@ class _AccountSync:
                     (folder_id,),
                 )
         result.reset = superseded > 0 or snapshot.uidvalidity not in (None, uidvalidity)
-        known = {
-            uid
-            for (uid,) in self.cache.execute(
-                "SELECT uid FROM server_messages "
-                "WHERE folder_id = ? AND uidvalidity = ? AND present = 1",
-                (folder_id, uidvalidity),
-            )
-        }
+        known: set[int] = set()
+        minimal: set[int] = set()  # The minimal rows among them, which never hold flags.
+        for uid, unreadable in self.cache.execute(
+            "SELECT uid, unreadable_headers FROM server_messages "
+            "WHERE folder_id = ? AND uidvalidity = ? AND present = 1",
+            (folder_id, uidvalidity),
+        ):
+            known.add(uid)
+            if unreadable:
+                minimal.add(uid)
         fresh = not known
         moved = (
             moved
@@ -913,7 +1016,8 @@ class _AccountSync:
                 result.changed += self._apply_flags(folder_id, uidvalidity, changes)
         elif flags_due or folder_condstore:
             # Hourly without CONDSTORE; with it, once, when there's no mod-sequence to start from.
-            for batch in _batches(sorted(known - gone), FLAGS_BATCH_SIZE):
+            # A minimal row's flags would never be stored, so they aren't asked for.
+            for batch in _batches(sorted(known - gone - minimal), FLAGS_BATCH_SIZE):
                 rows = self.session.fetch_flags(batch)
                 result.changed += self._apply_flags(folder_id, uidvalidity, rows)
             flags_swept = True
@@ -928,13 +1032,22 @@ class _AccountSync:
                 self._mark_dirty()
             result.removed = len(gone)
 
+        result.unreadable = self._unreadable(folder_id)
         if missing:
-            # Gone because another client expunged them meanwhile, or there but unreadable.
-            result.unreadable = len(missing & set(self.session.search_all_uids()))
-            if result.unreadable:
+            # Gone because another client expunged them meanwhile, or there, but not even the
+            # minimal fetch could read them.
+            unknown = sorted(missing & set(self.session.search_all_uids()))
+            if unknown:
+                for uid in unknown:
+                    logger.warning(
+                        "couldn't read UID %d of %s, not even enough to identify it",
+                        uid,
+                        safe_text(name),
+                    )
+                one = len(unknown) == 1
                 result.error = (
-                    f"{result.unreadable} message{'s' if result.unreadable > 1 else ''} "
-                    "couldn't be read; the log says which"
+                    f"{len(unknown)} message{'' if one else 's'} couldn't be read, not even "
+                    f"enough to identify {'it' if one else 'them'}; the log says which"
                 )
                 return result, True
 
@@ -990,6 +1103,10 @@ class _AccountSync:
     ) -> set[int]:
         """Fetch the header rows of new messages, in batches, writing each batch in one go.
 
+        A message whose header row can't be read, or can't be stored, gets a minimal row
+        instead, from the minimal fetch, written with its batch. Each row is checked before the
+        batch is written, so one that can't be stored costs only its own message.
+
         Args:
             folder_id: The folder's id in the cache.
             name: Its name.
@@ -998,7 +1115,7 @@ class _AccountSync:
             result: Where to count them.
 
         Returns:
-            The UIDs asked for that got no row that could be stored.
+            The UIDs asked for that got no row that could be stored, not even a minimal one.
         """
         missing: set[int] = set()
         done = 0
@@ -1007,13 +1124,17 @@ class _AccountSync:
             values = []
             for row in rows:
                 try:
-                    values.append(self._row_values(folder_id, uidvalidity, row))
-                except _OutOfRange:
+                    values.append(_storable(self._row_values(folder_id, uidvalidity, row)))
+                except _UNSTORABLE as error:
                     logger.warning(
-                        "left out UID %d of %s: a number in its reply is too large to store",
+                        "left out UID %d of %s: its header row can't be stored, since %s",
                         row.uid,
                         safe_text(name),
+                        _why(error),
                     )
+            unread = sorted(set(batch) - {value["uid"] for value in values})
+            if unread:
+                values += self._minimal_rows(folder_id, name, uidvalidity, unread)
             with transaction(self.cache):
                 self.cache.executemany(_INSERT, values)
             stored = {value["uid"] for value in values}
@@ -1022,6 +1143,55 @@ class _AccountSync:
             done += len(batch)
             self._emit(HeadersFetched(self.account, name, done, len(new)))
         return missing
+
+    def _minimal_rows(
+        self, folder_id: int, name: str, uidvalidity: int, uids: list[int]
+    ) -> list[dict[str, object]]:
+        """Make minimal rows for messages whose header rows can't be read, with the minimal fetch.
+
+        A UID that gets no row here either, because the server left it out or refused the
+        fetch, or its minimal row can't be stored either, stays unknown: the caller tells
+        whether it is still on the server.
+
+        Args:
+            folder_id: The folder's id in the cache.
+            name: Its name.
+            uidvalidity: The UIDVALIDITY the UIDs belong to.
+            uids: The UIDs, ascending.
+
+        Returns:
+            The values of each minimal row, by column.
+
+        Raises:
+            ImapConnectionError: If the connection is gone.
+        """
+        try:
+            rows = self.session.fetch_identities(uids)
+        except ImapCommandError as error:
+            logger.warning(
+                "the server refused the minimal fetch in %s: %s",
+                safe_text(name),
+                safe_text(str(error)),
+            )
+            return []
+        values = []
+        for row in rows:
+            try:
+                values.append(_storable(self._identity_values(folder_id, uidvalidity, row)))
+            except _UNSTORABLE as error:
+                logger.warning(
+                    "left out UID %d of %s: its minimal row can't be stored either, since %s",
+                    row.uid,
+                    safe_text(name),
+                    _why(error),
+                )
+                continue
+            logger.warning(
+                "cached UID %d of %s by its identity alone: its header row can't be read or stored",
+                row.uid,
+                safe_text(name),
+            )
+        return values
 
     def _row_values(self, folder_id: int, uidvalidity: int, row: HeaderRow) -> dict[str, object]:
         """Turn a header row into the values of its cache row.
@@ -1066,6 +1236,42 @@ class _AccountSync:
             "list_unsubscribe": row.list_unsubscribe,
             "precedence": row.precedence,
             "auto_submitted": row.auto_submitted,
+            "unreadable_headers": 0,
+        }
+
+    def _identity_values(
+        self, folder_id: int, uidvalidity: int, row: IdentityRow
+    ) -> dict[str, object]:
+        """Turn an identity row into the values of a minimal row.
+
+        The identity is computed as for a header row, from RFC822.SIZE and the Message-ID, so
+        a minimal row matches the message's other rows and its vault copy.
+
+        Args:
+            folder_id: The folder's id in the cache.
+            uidvalidity: The UIDVALIDITY its UID belongs to.
+            row: The identity row.
+
+        Returns:
+            The values, by column: every column a header row fills that the minimal fetch
+            doesn't is None.
+
+        Raises:
+            _OutOfRange: If a number in it doesn't fit in an SQLite integer.
+        """
+        return {
+            **dict.fromkeys(_HEADER_ONLY),
+            "account": self.account,
+            "folder_id": folder_id,
+            "uidvalidity": uidvalidity,
+            "uid": _int64(row.uid),
+            "identity": message_identity(
+                gm_msgid=_int64(row.gm_msgid), message_id=row.message_id, size=row.size
+            ),
+            "message_id": normalize_message_id(row.message_id),
+            "gm_msgid": row.gm_msgid,
+            "size": _int64(row.size),
+            "unreadable_headers": 1,
         }
 
     def _apply_flags(self, folder_id: int, uidvalidity: int, rows: Sequence[FlagRow]) -> int:
@@ -1113,6 +1319,21 @@ class _AccountSync:
             (folder_id,),
         ).fetchone()
         return _Snapshot(*row)
+
+    def _unreadable(self, folder_id: int) -> int:
+        """Count a folder's messages on the server whose header rows can't be read.
+
+        Args:
+            folder_id: The folder's id.
+
+        Returns:
+            How many minimal rows it has that are present.
+        """
+        return self.cache.execute(
+            "SELECT count(*) FROM server_messages "
+            "WHERE folder_id = ? AND unreadable_headers = 1 AND present = 1",
+            (folder_id,),
+        ).fetchone()[0]
 
     def _mark_dirty(self) -> None:
         """Note, in the caller's transaction, that a message stopped being present.

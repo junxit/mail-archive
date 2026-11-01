@@ -14,6 +14,9 @@ Bodies keep theirs, through :func:`safe_text`.
 The CLI prints every server-supplied string through :func:`safe_line`, folder names included.
 The TUI does the same, and renders the result as Rich ``Text``, never as markup.
 
+An unpaired surrogate can't be printed or stored, so :func:`replace_surrogates`, the last step
+of :func:`safe_text`, also stands alone, for decoded text that is stored rather than printed.
+
 Typical usage example:
 
     print(f"{safe_line(folder.name)}: {count} new")
@@ -28,7 +31,8 @@ import re
 # - the bidirectional embeddings and overrides, U+202A to U+202E, and isolates, U+2066 to
 #   U+2069, which reorder the text around them.
 _CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
-# Unpaired surrogates: a malformed modified UTF-7 name can decode to one, and printing one raises.
+# Unpaired surrogates: a malformed modified UTF-7 name, or a UTF-7 encoded word in a header, can
+# decode to one, and printing or storing one raises.
 _SURROGATES = re.compile(r"[\ud800-\udfff]")
 # What safe_line() replaces with a space: a CRLF, as one line break, then CR, LF, NEXT LINE
 # (U+0085), LINE SEPARATOR (U+2028) and PARAGRAPH SEPARATOR (U+2029).
@@ -52,7 +56,7 @@ def safe_text(text: str) -> str:
     Returns:
         The text without those characters.
     """
-    return _SURROGATES.sub("\ufffd", _CONTROLS.sub("", text))
+    return replace_surrogates(_CONTROLS.sub("", text))
 
 
 def safe_line(text: str) -> str:
@@ -71,3 +75,21 @@ def safe_line(text: str) -> str:
         The text, safe to print and on one line.
     """
     return safe_text(_LINE_BREAKS.sub(" ", text))
+
+
+def replace_surrogates(text: str) -> str:
+    """Replace each unpaired surrogate with U+FFFD, the replacement character.
+
+    A surrogate on its own isn't a character, and UTF-8 can't encode one, so text holding one
+    can't be printed, or stored in SQLite. A charset such as UTF-7 can decode to one, as the
+    subject ``=?utf-7?Q?+2AA-?=`` does. :func:`safe_text` does this as its last step;
+    :func:`~mail_archive.core.imap.decode_text` does it alone, since the cache keeps what mail
+    says, controls included.
+
+    Args:
+        text: The text.
+
+    Returns:
+        The text with U+FFFD in place of each surrogate, and nothing else changed.
+    """
+    return _SURROGATES.sub("\N{REPLACEMENT CHARACTER}", text)
