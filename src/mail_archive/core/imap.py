@@ -162,6 +162,21 @@ class ImapSession(Protocol):
         """
         ...
 
+    def search_uids(self, uids: Iterable[int]) -> list[int]:
+        """Say which of some UIDs the open folder still holds, with ``UID SEARCH UID <set>``.
+
+        Args:
+            uids: The UIDs, in any order. Repeats are searched once.
+
+        Returns:
+            Those the folder holds, ascending. No UIDs means no command and no UIDs.
+
+        Raises:
+            ImapCommandError: If no folder is open, or the server refuses the search.
+            ValueError: If a UID is below 1.
+        """
+        ...
+
     def fetch_headers(self, uids: Iterable[int]) -> list[HeaderRow]:
         """Fetch what sync caches about some messages in the open folder.
 
