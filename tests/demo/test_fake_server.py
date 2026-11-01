@@ -233,10 +233,10 @@ x
 def test_the_server_reads_a_message_id_as_servers_do(reported: Literal["first", "last"]) -> None:
     """Header rows and identity rows take the first Message-ID field, unfolded; empty is none.
 
-    They read it from the header alone, as ``BODY.PEEK[HEADER.FIELDS (... MESSAGE-ID)]`` does,
-    without parsing the rest of the message. For a message with two Message-ID fields the
-    envelope reports the first, or the last when the server is made to, as Dovecot's does,
-    and the rows still take the first.
+    They read it from the header alone, as ``BODY.PEEK[HEADER.FIELDS (... MESSAGE-ID)]`` and
+    ``BODY.PEEK[HEADER]`` do, without parsing the rest of the message. For a message with two
+    Message-ID fields the envelope reports the first, or the last when the server is made to,
+    as Dovecot's does, and the rows still take the first.
     """
     server = FakeImapServer(envelope_message_id=reported)
     folded = b"Message-ID:\r\n <folded@example.com>\r\n\r\nHi.\r\n"

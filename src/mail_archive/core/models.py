@@ -352,9 +352,9 @@ class IdentityRow:
     Attributes:
         uid: The message's UID in the open folder.
         size: RFC822.SIZE, the message's size in octets.
-        message_id: The first Message-ID field, unfolded, as written
-            (:func:`~mail_archive.core.imap.first_message_id`), as in its header rows; None if
-            the message has none, or its first is empty.
+        message_id: The first Message-ID field, unfolded, as written, read from the message's
+            whole header (:func:`~mail_archive.core.imap.first_message_id`), as in its header
+            rows and its vault copy; None if the message has none, or its first is empty.
         gm_msgid: Gmail's X-GM-MSGID, the message's identity across folders; None elsewhere.
     """
 

@@ -199,8 +199,9 @@ class ImapSession(Protocol):
             One row per message, in ascending UID order. UIDs that aren't in the folder, for
             example because the message was expunged, are left out, and so is a message whose
             reply lacks what was asked for, or may have lost part of it: its header section
-            must end in the blank line that ends a header, as :meth:`fetch_identities`'s must.
-            No UIDs means no command and no rows.
+            must end in the blank line that ends a header. An empty section, as some servers
+            send for a message with none of the fields asked for, doesn't. No UIDs means no
+            command and no rows.
 
         Raises:
             ImapCommandError: If no folder is open.
@@ -211,9 +212,12 @@ class ImapSession(Protocol):
         """Fetch only what identifies some messages in the open folder: the minimal fetch.
 
         Sync uses it for a message whose header row can't be read. One ``UID FETCH`` of
-        ``RFC822.SIZE`` and ``BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]``, plus ``X-GM-MSGID`` when
-        the server has ``X-GM-EXT-1``. It never sets ``\\Seen``. A row's Message-ID is the
-        message's first Message-ID field (:func:`first_message_id`), as in its header rows.
+        ``RFC822.SIZE`` and ``BODY.PEEK[HEADER]``, the message's whole header, plus
+        ``X-GM-MSGID`` when the server has ``X-GM-EXT-1``. It never sets ``\\Seen``. A row's
+        Message-ID is the message's first Message-ID field, read from that header as the vault
+        reads it from the message's bytes, and as its header rows read it from their section
+        (:func:`first_message_id`). So it doesn't depend on which fields a server's
+        ``HEADER.FIELDS`` returns, nor on its answer for a message that has none of them.
 
         Args:
             uids: The UIDs to fetch, in any order. Repeats are fetched once.
@@ -221,9 +225,9 @@ class ImapSession(Protocol):
         Returns:
             One row per message, in ascending UID order. UIDs that aren't in the folder are left
             out, and so is a message whose reply lacks what was asked for, or may have lost part
-            of it: its header section must end in the blank line that ends a header, which a
-            message without a Message-ID still has, as its whole section. No UIDs means no
-            command and no rows.
+            of it: its header must end in the blank line that ends a header, or be exactly as
+            long as its RFC822.SIZE, as the whole of a message with no body and no blank line
+            is. No UIDs means no command and no rows.
 
         Raises:
             ImapCommandError: If no folder is open.
@@ -569,14 +573,15 @@ def message_id_fields(header: bytes) -> list[str]:
 def first_message_id(header: bytes) -> str | None:
     """Read a header's first Message-ID field: the one a message's identity uses.
 
-    Header rows and identity rows read it from the header section their fetch returns, and the
-    vault from the message's bytes (:func:`mail_archive.core.vault.message_id_of`), all with
-    this function and its strict match by name (:func:`message_id_fields`). So they agree,
-    whichever field the server's ``ENVELOPE`` reports when there are two.
+    Header rows read it from the ``HEADER.FIELDS`` section their fetch returns, identity rows
+    from the message's whole header, and the vault from the message's bytes
+    (:func:`mail_archive.core.vault.message_id_of`), all with this function and its strict
+    match by name (:func:`message_id_fields`). So they agree, whichever field the server's
+    ``ENVELOPE`` reports when there are two.
 
     Args:
-        header: The header lines, as ``BODY[HEADER.FIELDS (...)]`` holds them, or the whole
-            message.
+        header: The header lines, as ``BODY[HEADER.FIELDS (...)]`` or ``BODY[HEADER]`` holds
+            them, or the whole message.
 
     Returns:
         The first field's value, unfolded by :func:`unfold`, or None when there is no field or

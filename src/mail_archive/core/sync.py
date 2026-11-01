@@ -42,11 +42,13 @@ vault copy. Flag changes leave it alone. :attr:`FolderResult.unreadable` counts 
 minimal rows on every sync, so the CLI can say how many there are.
 
 **Identity.** Every row, header row or minimal row, takes the message's first Message-ID
-field, read from the header section the fetch returns, as the vault reads it from the message's
-bytes. ``ENVELOPE`` reports a Message-ID too, but when a message has two, the server chooses
-which one (Dovecot's the last), so a row that took it could disagree with the vault copy. A
-header row whose header section doesn't end in the blank line that ends a header may have lost
-its Message-ID, so it counts as unreadable, and the message gets a minimal row instead.
+field, read as the vault reads it from the message's bytes: a header row from the header
+section its fetch returns, a minimal row from the message's whole header. ``ENVELOPE`` reports
+a Message-ID too, but when a message has two, the server chooses which one (Dovecot's the
+last), so a row that took it could disagree with the vault copy. A header row whose header
+section doesn't end in the blank line that ends a header may have lost its Message-ID, so it
+counts as unreadable, and the message gets a minimal row instead. So does a message with none
+of the fields asked for, on a server that sends an empty section for it.
 
 **The daily retry.** Once a day at most, a sync that examines the folder anyway, because
 something changed there or its hourly flags fetch is due, fetches the header rows of its minimal

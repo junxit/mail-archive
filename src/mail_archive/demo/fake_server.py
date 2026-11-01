@@ -1098,9 +1098,11 @@ class FakeImapServer:
         """Build identity rows, as the ``UID FETCH`` of :meth:`FakeImapSession.fetch_identities`
         does.
 
-        The Message-ID comes from the header alone, as ``BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]``
-        gives it, without parsing the rest of the message: the first Message-ID field, as in
-        a header row.
+        The Message-ID comes from the header alone, as ``BODY.PEEK[HEADER]`` gives it, without
+        parsing the rest of the message: the first Message-ID field, as in a header row.
+        :func:`~mail_archive.core.imap.first_message_id` stops at the blank line that ends the
+        header, so reading the message's bytes reads just what ``BODY.PEEK[HEADER]`` returns,
+        the whole message when it has no blank line.
 
         Args:
             session: The session.

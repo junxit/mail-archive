@@ -409,12 +409,14 @@ def test_a_message_has_one_identity_in_its_rows_and_its_vault_copy(
 def test_a_message_with_no_body_and_no_blank_line_gets_an_identity_row(
     server: ContractServer, session: ImapSession
 ) -> None:
-    """Header rows and the minimal fetch need the blank line that ends a header, which this
-    message lacks.
+    """Header rows need the blank line that ends a header, which this message lacks.
 
     RFC 3501 leaves that line out of such a message's header fetches, but every server here
-    adds it, Dovecot included, so the message still gets its header row and its identity row.
-    It gets the same ones when it is fetched again, as Dovecot may then answer from its cache.
+    adds it to HEADER.FIELDS, Dovecot included, so the message still gets its header row. It
+    gets the same one when it is fetched again, as Dovecot may then answer from its cache. The
+    minimal fetch reads BODY[HEADER], which for this message is the whole message: one that
+    leaves the blank line out, as RFC 3501 says, is exactly as long as RFC822.SIZE, so nothing
+    was cut from it either way, and the message gets its identity row too, each time.
     """
     assert not NO_BODY.endswith(b"\n")
     uid = server.append("INBOX", NO_BODY, internal_date=WHEN)
