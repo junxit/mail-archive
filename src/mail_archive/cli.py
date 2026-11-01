@@ -380,11 +380,17 @@ def _sync_account(
     for one in result.folders:
         if one.error is not None:
             print(f"  {safe_line(one.folder)}: failed: {safe_line(one.error)}")
-        elif one.new or one.changed or one.removed or one.reset:
-            print(f"  {safe_line(one.folder)}: {_changes([one])}")
+            continue
+        said = [_changes([one])] if one.new or one.changed or one.removed or one.reset else []
+        if one.unreadable:
+            said.append(_unreadable(one.unreadable))
+        if said:
+            print(f"  {safe_line(one.folder)}: {'; '.join(said)}")
     if result.folders:
         noun = "folder" if len(synced) == 1 else "folders"
         line = f"Synced {account.id}: {len(synced):,} {noun}, {_changes(synced)}"
+        if unreadable := sum(one.unreadable for one in synced):
+            line += f"; {_unreadable(unreadable)}"
         if result.failed:
             line += f"; {len(result.failed):,} failed"
         print(f"{line}.")
@@ -410,6 +416,12 @@ def _changes(folders: list[FolderResult]) -> str:
     if any(one.reset for one in folders):
         said.append("UIDVALIDITY changed, so it was fetched again")
     return ", ".join(said) or "nothing changed"
+
+
+def _unreadable(count: int) -> str:
+    """Say how many messages have headers that can't be read, which the cache knows only by
+    their identity: ``1 message whose headers can't be read``."""
+    return f"{count:,} message{'' if count == 1 else 's'} whose headers can't be read"
 
 
 class _Progress:

@@ -44,6 +44,7 @@ from mail_archive.core.models import (
     FolderInfo,
     FolderStatus,
     HeaderRow,
+    IdentityRow,
     RawMessage,
     SelectInfo,
 )
@@ -173,6 +174,27 @@ class ImapSession(Protocol):
         Returns:
             One row per message, in ascending UID order. UIDs that aren't in the folder, for
             example because the message was expunged, are left out. No UIDs means no command
+            and no rows.
+
+        Raises:
+            ImapCommandError: If no folder is open.
+        """
+        ...
+
+    def fetch_identities(self, uids: Iterable[int]) -> list[IdentityRow]:
+        """Fetch only what identifies some messages in the open folder: the minimal fetch.
+
+        Sync uses it for a message whose header row can't be read. One ``UID FETCH`` of
+        ``RFC822.SIZE`` and ``BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]``, plus ``X-GM-MSGID`` when
+        the server has ``X-GM-EXT-1``. It never sets ``\\Seen``.
+
+        Args:
+            uids: The UIDs to fetch, in any order. Repeats are fetched once.
+
+        Returns:
+            One row per message, in ascending UID order. UIDs that aren't in the folder are left
+            out, and so is a message whose reply lacks what was asked for, such as the header
+            section, which a message without a Message-ID still has. No UIDs means no command
             and no rows.
 
         Raises:

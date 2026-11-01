@@ -145,8 +145,8 @@ uv run mail-archive sync --account personal
 uv run mail-archive sync --account work --folder INBOX
 ```
 
-A sync prints each folder where something changed, then a summary per account; on a terminal it
-also shows its progress. It exits with 0 when everything synced, 2 when it finished but an
+A sync prints each folder where something changed, or that holds messages whose headers can't be
+read, then a summary per account; on a terminal it also shows its progress. It exits with 0 when everything synced, 2 when it finished but an
 account or a folder failed, 1 when nothing could be synced, and 130 when interrupted. Ctrl-C
 leaves the cache consistent, and the next sync carries on from there.
 
@@ -161,6 +161,13 @@ leaves the cache consistent, and the next sync carries on from there.
   no message shows as "only copy" until a sweep completes again, since that mail may have moved
   to a folder the sync didn't reach. A folder that drops out of the server's folder list counts
   as gone only once the list has been read again and agrees.
+- **Headers that can't be read.** Now and then a server describes a message in a way
+  mail-archive can't read, or with a number too large to store. Such a message still counts as
+  on the server: sync fetches just its size and Message-ID (on Gmail, its X-GM-MSGID too), which
+  is enough to identify it, and caches only that, so the sweep can complete. The cache has no
+  subject, sender, date or flags for it. Each sync names the folders that hold such messages,
+  with how many, and the log names each one's UID when it is first found. A message that can't
+  be read even that far fails its folder, so no sweep completes while it stays on the server.
 - **Gmail.** Sync reads All Mail, Spam and Trash; INBOX and labels are views of All Mail. If
   Gmail's settings hide Spam or Trash from IMAP, sync warns, because it can't complete a sweep
   without them. Turn on "Show in IMAP" for both, in Gmail's settings under Labels.
@@ -295,7 +302,7 @@ Logs go to the `logs/` folder of the app data directory:
 
 | Path | What it holds |
 |---|---|
-| `cache.db` | Each account's folders and the headers of their messages: senders, subjects, dates, flags and Gmail labels. SQLite, in WAL mode |
+| `cache.db` | Each account's folders and the headers of their messages: senders, subjects, dates, flags and Gmail labels; only the size and Message-ID of a message whose headers can't be read. SQLite, in WAL mode |
 | `locks/<account>.lock` | One empty file per account, which a running sync locks so that no second sync of that account starts |
 
 The cache is disposable. Deleting `cache.db` loses nothing but time: the next sync fetches every

@@ -108,6 +108,80 @@ def test_the_first_cache_migration_creates_the_sync_tables(blank: sqlite3.Connec
         blank.execute("INSERT INTO accounts (id, last_complete_sweep) VALUES ('a', 'soon')")
 
 
+#: A folder row as a complete sync leaves it: id, name, UIDVALIDITY.
+FOLDER = (
+    "INSERT INTO folders (id, account, name, selectable, swept, uidvalidity, uidnext, messages, "
+    "highest_modseq, last_complete_sweep) VALUES (?, 'work', ?, 1, 1, ?, 9, 2, 40, 1)"
+)
+
+#: A header row: id, folder id, UID.
+HEADER_ROW = (
+    "INSERT INTO server_messages (id, account, folder_id, uidvalidity, uid, identity, flags, "
+    "internal_date, size, to_names, to_addresses, cc_names, cc_addresses, has_attachment) "
+    "VALUES (?, 'work', ?, 7, ?, 'mid:5:<a@example.com>', '[]', 0, 5, '[]', '[]', '[]', '[]', 0)"
+)
+
+#: A minimal row, which holds where its message is, its identity and size, and no headers: id,
+#: folder id, UID.
+MINIMAL_ROW = (
+    "INSERT INTO server_messages (id, account, folder_id, uidvalidity, uid, identity, size, "
+    "unreadable_headers) VALUES (?, 'work', ?, 7, ?, 'mid:5:<b@example.com>', 5, 1)"
+)
+
+
+def test_the_unreadable_headers_migration_keeps_every_row(blank: sqlite3.Connection) -> None:
+    """0002 keeps every row, as a header row with its id, and still requires a header row's
+    columns of every row but a minimal one."""
+    migrations = load_migrations(CACHE)
+    migrate(blank, migrations, 1)
+    blank.execute("INSERT INTO accounts (id, last_complete_sweep) VALUES ('work', 1)")
+    blank.execute(FOLDER, (1, "INBOX", 7))
+    blank.execute(HEADER_ROW, (10, 1, 1))
+
+    migrate(blank, migrations, 2)
+
+    rows = blank.execute("SELECT id, uid, unreadable_headers, flags FROM server_messages")
+    assert rows.fetchall() == [(10, 1, 0, "[]")]
+    blank.execute(MINIMAL_ROW, (11, 1, 2))
+    with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+        blank.execute(
+            "INSERT INTO server_messages (account, folder_id, uidvalidity, uid, size) "
+            "VALUES ('work', 1, 7, 3, 5)"
+        )
+
+
+def test_rolling_back_minimal_rows_leaves_their_accounts_unswept(
+    blank: sqlite3.Connection,
+) -> None:
+    """0001 has no room for a minimal row, so Down drops them, and what relied on them.
+
+    Each stood for a message still on the server. Without it, its folder forgets its state, so
+    the next sync looks in it again, and its account stops reading as completely swept, or that
+    message could count as absent (decisions D9, invariant 3). Other folders keep theirs.
+    """
+    migrations = load_migrations(CACHE)
+    migrate(blank, migrations, 2)
+    blank.execute("INSERT INTO accounts (id, last_complete_sweep) VALUES ('work', 1)")
+    blank.execute(FOLDER, (1, "INBOX", 7))
+    blank.execute(FOLDER, (2, "Archive", 8))
+    blank.execute(HEADER_ROW, (10, 1, 1))
+    blank.execute(MINIMAL_ROW, (11, 1, 2))
+    blank.execute(HEADER_ROW, (12, 2, 1))
+
+    migrate(blank, migrations, 1)
+
+    assert blank.execute("SELECT id FROM server_messages ORDER BY id").fetchall() == [(10,), (12,)]
+    folders = blank.execute(
+        "SELECT name, uidvalidity, uidnext, messages, highest_modseq, last_complete_sweep, stale "
+        "FROM folders ORDER BY id"
+    )
+    assert folders.fetchall() == [
+        ("INBOX", 7, None, None, None, None, 1),
+        ("Archive", 8, 9, 2, 40, 1, 0),
+    ]
+    assert blank.execute("SELECT last_complete_sweep, dirty FROM accounts").fetchall() == [(1, 1)]
+
+
 def test_the_cache_uses_wal_a_busy_timeout_and_foreign_keys(tmp_path: Path) -> None:
     """connect() sets the cache up as D8 says, and migrates it to the newest schema."""
     cache = connect(tmp_path / "cache.db", CACHE)

@@ -52,7 +52,14 @@ from mail_archive.core.imap_adapter import (
     verified_context,
 )
 from mail_archive.core.imap_guard import ReadOnlyViolation
-from mail_archive.core.models import Address, FlagRow, FolderInfo, FolderStatus, SelectInfo
+from mail_archive.core.models import (
+    Address,
+    FlagRow,
+    FolderInfo,
+    FolderStatus,
+    IdentityRow,
+    SelectInfo,
+)
 from tests.scripted_imap import (
     AFTER_LOGIN,
     CAPABILITIES,
@@ -1078,6 +1085,7 @@ def test_calls_that_need_a_folder_ask_nothing_without_one(
     calls: list[Callable[[], object]] = [
         session.search_all_uids,
         lambda: session.fetch_headers([3]),
+        lambda: session.fetch_identities([3]),
         lambda: session.fetch_flags([3]),
         lambda: session.fetch_messages([3]),
         lambda: session.fetch_changed_since(0),
@@ -1095,6 +1103,7 @@ def test_fetches_check_their_uids_before_sending(
     session.examine("INBOX")
     before = list(server.commands)
     assert session.fetch_headers([]) == []
+    assert session.fetch_identities([]) == []
     assert session.fetch_flags([]) == []
     assert session.fetch_messages(iter([])) == []
     with pytest.raises(ValueError, match="start at 1"):
@@ -1270,6 +1279,64 @@ def test_fetch_headers_builds_a_row(server: ScriptedServer, session: ReadOnlyIma
         b"BODY.PEEK[HEADER.FIELDS (REFERENCES LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED)]" in sent
     )
     assert b"X-GM-MSGID" not in sent
+
+
+def test_fetch_identities_asks_for_what_identifies_a_message(
+    server: ScriptedServer, session: ReadOnlyImapSession
+) -> None:
+    """The minimal fetch asks for RFC822.SIZE and, with BODY.PEEK, the Message-ID header alone.
+
+    An empty header section means the message has no Message-ID.
+    """
+    block = b"Message-ID:\r\n <m@lea.example.net>\r\n\r\n"
+    server.replies["UID FETCH"] = reply(
+        b"* 1 FETCH (UID 3 RFC822.SIZE 1234 BODY[HEADER.FIELDS (MESSAGE-ID)] %s)\r\n"
+        b"* 2 FETCH (UID 4 RFC822.SIZE 99 BODY[HEADER.FIELDS (MESSAGE-ID)] %s)\r\n"
+        % (literal(block), literal(b"\r\n"))
+    )
+    session.examine("INBOX")
+    assert session.fetch_identities([4, 3]) == [
+        IdentityRow(3, 1234, "<m@lea.example.net>"),
+        IdentityRow(4, 99, None),
+    ]
+    sent = bytes(server.received)
+    assert b" UID FETCH 3:4 (RFC822.SIZE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])\r\n" in sent
+
+
+def test_fetch_identities_on_gmail_asks_for_x_gm_msgid(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With X-GM-EXT-1 the minimal fetch asks for X-GM-MSGID, the identity there, and needs it."""
+    server = ScriptedServer(after_login=AFTER_LOGIN + " X-GM-EXT-1")
+    monkeypatch.setattr(socket, "create_connection", server.accept)
+    server.replies["UID FETCH"] = reply(
+        b"* 1 FETCH (UID 3 RFC822.SIZE 12 X-GM-MSGID 1800000000000000001 "
+        b"BODY[HEADER.FIELDS (MESSAGE-ID)] {2}\r\n\r\n)\r\n"
+        b"* 2 FETCH (UID 4 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] {2}\r\n\r\n)\r\n"
+    )
+    with ReadOnlyImapSession(plain_client()) as session:
+        session.examine("INBOX")
+        rows = session.fetch_identities([3, 4])
+    assert rows == [IdentityRow(3, 12, None, 1_800_000_000_000_000_001)]
+    assert b"(RFC822.SIZE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)] X-GM-MSGID)" in server.received
+
+
+def test_an_identity_reply_without_its_header_section_is_left_out(
+    server: ScriptedServer, session: ReadOnlyImapSession, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Without the header section, or with NIL for it, a reply can't say whether there is a
+    Message-ID, so the message is left out, with a warning, rather than given an identity it
+    may not have. So is one without its size."""
+    server.replies["UID FETCH"] = reply(
+        b"* 1 FETCH (UID 3 RFC822.SIZE 12)\r\n"
+        b"* 2 FETCH (UID 4 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] NIL)\r\n"
+        b"* 3 FETCH (UID 5 BODY[HEADER.FIELDS (MESSAGE-ID)] {2}\r\n\r\n)\r\n"
+        b"* 4 FETCH (UID 6 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] {2}\r\n\r\n)\r\n"
+    )
+    session.examine("INBOX")
+    with caplog.at_level(logging.WARNING, logger="mail_archive"):
+        rows = session.fetch_identities([3, 4, 5, 6])
+    assert rows == [IdentityRow(6, 12, None)]
+    for uid in (3, 4, 5):
+        assert f"left out UID {uid}" in caplog.text
 
 
 def test_gmail_items_are_fetched_and_decoded(monkeypatch: pytest.MonkeyPatch) -> None:

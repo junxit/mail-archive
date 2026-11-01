@@ -10,10 +10,11 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from mail_archive.core.identity import message_identity, normalize_message_id
 from mail_archive.core.imap import ImapCommandError, ImapConnectionError, ImapSession
 from mail_archive.core.models import Address, FolderInfo
 from tests.contract.servers import ContractServer
-from tests.messages import INVOICE, NEWSLETTER, PLAIN, note
+from tests.messages import INVOICE, NEWSLETTER, PLAIN, crlf, note
 
 WHEN = datetime(2026, 9, 24, 9, 30, tzinfo=timezone(timedelta(hours=2)))
 
@@ -137,6 +138,7 @@ def test_search_and_fetch_need_an_open_folder(session: ImapSession) -> None:
     calls: list[Callable[[], object]] = [
         session.search_all_uids,
         lambda: session.fetch_headers([1]),
+        lambda: session.fetch_identities([1]),
         lambda: session.fetch_flags([1]),
         lambda: session.fetch_messages([1]),
     ]
@@ -260,6 +262,74 @@ def test_fetch_headers_describes_the_mime_tree(
     assert mixed.has_attachment
 
 
+#: A message whose Message-ID is folded onto a second line, as a long one can be.
+FOLDED_ID = crlf(
+    """\
+Date: Fri, 25 Sep 2026 08:00:00 +0000
+From: Ines Moreau <ines@example.com>
+To: tobias@example.org
+Subject: A long id
+Message-ID:
+ <a-message-id-long-enough-to-fold@example.com>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Hello.
+"""
+)
+
+#: A message with no Message-ID at all.
+NO_ID = crlf(
+    """\
+Date: Fri, 25 Sep 2026 08:00:00 +0000
+From: Ines Moreau <ines@example.com>
+To: tobias@example.org
+Subject: No id
+
+Hello.
+"""
+)
+
+
+def test_fetch_identities_reads_only_what_identifies_a_message(
+    server: ContractServer, session: ImapSession
+) -> None:
+    """The minimal fetch gives the UID, RFC822.SIZE and the Message-ID header, unfolded."""
+    plain = server.append("INBOX", PLAIN, internal_date=WHEN)
+    folded = server.append("INBOX", FOLDED_ID, internal_date=WHEN)
+    bare = server.append("INBOX", NO_ID, internal_date=WHEN)
+    session.examine("INBOX")
+    rows = {row.uid: row for row in session.fetch_identities([plain, folded, bare])}
+    assert (rows[plain].size, rows[plain].message_id) == (len(PLAIN), "<lunch-friday@example.com>")
+    assert rows[folded].message_id == "<a-message-id-long-enough-to-fold@example.com>"
+    assert (rows[bare].size, rows[bare].message_id) == (len(NO_ID), None)
+
+
+def test_fetch_identities_agrees_with_fetch_headers(
+    server: ContractServer, session: ImapSession
+) -> None:
+    """A message's identity is the same from its identity row as from its header row.
+
+    So a minimal row matches the message's header rows in other folders, on any server.
+    """
+    raws = [PLAIN, NEWSLETTER, INVOICE, FOLDED_ID, NO_ID]
+    uids = [server.append("INBOX", raw, internal_date=WHEN) for raw in raws]
+    session.examine("INBOX")
+    headers = session.fetch_headers(uids)
+    identities = session.fetch_identities(uids)
+    assert [row.uid for row in identities] == [row.uid for row in headers] == uids
+    for header, identity in zip(headers, identities, strict=True):
+        assert (identity.size, identity.gm_msgid) == (header.size, header.gm_msgid)
+        assert normalize_message_id(identity.message_id) == normalize_message_id(
+            header.envelope.message_id
+        )
+        assert message_identity(
+            gm_msgid=identity.gm_msgid, message_id=identity.message_id, size=identity.size
+        ) == message_identity(
+            gm_msgid=header.gm_msgid, message_id=header.envelope.message_id, size=header.size
+        )
+
+
 def test_fetches_come_back_ascending_without_missing_uids(
     server: ContractServer, session: ImapSession
 ) -> None:
@@ -268,6 +338,7 @@ def test_fetches_come_back_ascending_without_missing_uids(
     session.examine("INBOX")
     asked = [third, third + 100, first, first]
     assert [row.uid for row in session.fetch_headers(asked)] == [first, third]
+    assert [row.uid for row in session.fetch_identities(asked)] == [first, third]
     assert [row.uid for row in session.fetch_flags(asked)] == [first, third]
     assert [message.uid for message in session.fetch_messages(asked)] == [first, third]
 
@@ -275,8 +346,10 @@ def test_fetches_come_back_ascending_without_missing_uids(
 def test_fetching_no_uids_returns_nothing(session: ImapSession) -> None:
     """An empty fetch returns no rows, whether or not a folder is open."""
     assert session.fetch_headers([]) == []
+    assert session.fetch_identities([]) == []
     session.examine("INBOX")
     assert session.fetch_headers([]) == []
+    assert session.fetch_identities([]) == []
     assert session.fetch_flags([]) == []
     assert session.fetch_messages([]) == []
 
@@ -284,7 +357,13 @@ def test_fetching_no_uids_returns_nothing(session: ImapSession) -> None:
 def test_fetches_reject_uids_below_one(session: ImapSession) -> None:
     """UIDs start at 1, and mod-sequences at 0."""
     session.examine("INBOX")
-    for fetch in (session.fetch_headers, session.fetch_flags, session.fetch_messages):
+    fetches: list[Callable[[list[int]], object]] = [
+        session.fetch_headers,
+        session.fetch_identities,
+        session.fetch_flags,
+        session.fetch_messages,
+    ]
+    for fetch in fetches:
         with pytest.raises(ValueError):
             fetch([0])
     with pytest.raises(ValueError):
@@ -309,6 +388,7 @@ def test_fetching_never_marks_mail_read(server: ContractServer, session: ImapSes
     uid = server.append("INBOX", INVOICE, internal_date=WHEN)
     session.examine("INBOX")
     session.fetch_headers([uid])
+    session.fetch_identities([uid])
     session.fetch_messages([uid])
     (row,) = session.fetch_flags([uid])
     assert "\\Seen" not in row.flags
@@ -383,6 +463,7 @@ def test_an_expunged_message_leaves_the_folder(
     session.examine("INBOX")
     assert session.search_all_uids() == [kept]
     assert [row.uid for row in session.fetch_headers([gone, kept])] == [kept]
+    assert [row.uid for row in session.fetch_identities([gone, kept])] == [kept]
 
 
 def test_gmail_attributes_come_with_the_gmail_capability(
@@ -393,13 +474,16 @@ def test_gmail_attributes_come_with_the_gmail_capability(
     session.examine("INBOX")
     (row,) = session.fetch_headers([uid])
     (flags,) = session.fetch_flags([uid])
+    (identity,) = session.fetch_identities([uid])
     if "X-GM-EXT-1" not in session.capabilities():
-        assert (row.gm_msgid, row.gm_thrid, row.gm_labels, flags.gm_labels) == (None,) * 4
+        nothing = (row.gm_msgid, row.gm_thrid, row.gm_labels, flags.gm_labels, identity.gm_msgid)
+        assert nothing == (None,) * 5
         return
     assert row.gm_msgid is not None
     assert row.gm_thrid is not None
     assert row.gm_labels is not None
     assert flags.gm_labels == row.gm_labels
+    assert identity.gm_msgid == row.gm_msgid
     # The same message is in All Mail too, under its own UID but the same X-GM-MSGID.
     all_mail = next(f.name for f in session.list_folders() if f.special_use == "\\All")
     session.examine(all_mail)
@@ -420,6 +504,7 @@ def test_logout_ends_the_session(server: ContractServer) -> None:
         lambda: session.examine("INBOX"),
         session.search_all_uids,
         lambda: session.fetch_headers([1]),
+        lambda: session.fetch_identities([1]),
         lambda: session.fetch_flags([1]),
         lambda: session.fetch_changed_since(0),
         lambda: session.fetch_messages([1]),
