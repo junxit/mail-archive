@@ -14,6 +14,9 @@ Credentials and message contents are never logged, at any level:
 - other libraries' loggers stay at WARNING even when verbose, because some log at DEBUG everything
   they send and receive, mail included.
 
+A server string in this package's log messages, such as a folder name or an error, goes through
+:func:`~mail_archive.core.text.safe_line`, so a line break in it can't forge a line of the log.
+
 Typical usage example:
 
     configure_logging(data_dir(), verbose=args.verbose)

@@ -12,7 +12,9 @@ folder names, file names and server messages), also replaces each line break wit
 Bodies keep theirs, through :func:`safe_text`.
 
 The CLI prints every server-supplied string through :func:`safe_line`, folder names included.
-The TUI does the same, and renders the result as Rich ``Text``, never as markup.
+The TUI does the same, and renders the result as Rich ``Text``, never as markup. Log messages
+take server strings through :func:`safe_line` too: logs never hold message contents (D16), so
+each server string in one, such as a folder name or an error, is a one-line field.
 
 An unpaired surrogate can't be printed or stored, so :func:`replace_surrogates`, the last step
 of :func:`safe_text`, also stands alone, for decoded text that is stored rather than printed.

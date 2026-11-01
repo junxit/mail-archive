@@ -296,6 +296,8 @@ Logs go to the `logs/` folder of the app data directory:
   machine. The salt is the file `log-salt` in the app data directory, outside `logs/`.
 - `--verbose` logs in more detail (DEBUG), with addresses as they are.
 - Passwords and message contents are never logged, even with `--verbose`.
+- A folder name or a message from the server, in a log line, has each line break replaced with a
+  space and its control characters removed, so a server can't forge a line of the log.
 - The app creates the app data directory and `logs/` so that only you can open them.
 
 ### The header cache

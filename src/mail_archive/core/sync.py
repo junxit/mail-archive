@@ -102,7 +102,7 @@ from mail_archive.core.models import (
     HeaderRow,
     IdentityRow,
 )
-from mail_archive.core.text import safe_text
+from mail_archive.core.text import safe_line
 
 #: How many header rows one ``UID FETCH`` asks for.
 DEFAULT_BATCH_SIZE = 500
@@ -625,7 +625,7 @@ class _AccountSync:
             # The connection is gone, or the server refused LIST: nothing more can be read.
             result.error = str(error)
             result.incomplete = result.incomplete or "the sync stopped early"
-            logger.warning("sync of %s stopped: %s", self.account, safe_text(result.error))
+            logger.warning("sync of %s stopped: %s", self.account, safe_line(result.error))
         return result
 
     def _sweep(self, listed: list[FolderInfo], result: AccountResult) -> None:
@@ -669,7 +669,7 @@ class _AccountSync:
             problem = self._size_limited()
         if problem is not None:
             result.incomplete = problem
-            logger.warning("no complete sweep of %s: %s", self.account, safe_text(problem))
+            logger.warning("no complete sweep of %s: %s", self.account, safe_line(problem))
             return
         with transaction(self.cache):
             self.cache.execute(
@@ -900,11 +900,11 @@ class _AccountSync:
             raise
         account.record(result)
         if result.error is not None:
-            logger.warning("couldn't sync %s: %s", safe_text(name), safe_text(result.error))
+            logger.warning("couldn't sync %s: %s", safe_line(name), safe_line(result.error))
         elif not result.unchanged:
             logger.info(
                 "synced %s: %d new, %d changed, %d removed%s",
-                safe_text(name),
+                safe_line(name),
                 result.new,
                 result.changed,
                 result.removed,
@@ -1042,7 +1042,7 @@ class _AccountSync:
                     logger.warning(
                         "couldn't read UID %d of %s, not even enough to identify it",
                         uid,
-                        safe_text(name),
+                        safe_line(name),
                     )
                 one = len(unknown) == 1
                 result.error = (
@@ -1129,7 +1129,7 @@ class _AccountSync:
                     logger.warning(
                         "left out UID %d of %s: its header row can't be stored, since %s",
                         row.uid,
-                        safe_text(name),
+                        safe_line(name),
                         _why(error),
                     )
             unread = sorted(set(batch) - {value["uid"] for value in values})
@@ -1170,8 +1170,8 @@ class _AccountSync:
         except ImapCommandError as error:
             logger.warning(
                 "the server refused the minimal fetch in %s: %s",
-                safe_text(name),
-                safe_text(str(error)),
+                safe_line(name),
+                safe_line(str(error)),
             )
             return []
         values = []
@@ -1182,14 +1182,14 @@ class _AccountSync:
                 logger.warning(
                     "left out UID %d of %s: its minimal row can't be stored either, since %s",
                     row.uid,
-                    safe_text(name),
+                    safe_line(name),
                     _why(error),
                 )
                 continue
             logger.warning(
                 "cached UID %d of %s by its identity alone: its header row can't be read or stored",
                 row.uid,
-                safe_text(name),
+                safe_line(name),
             )
         return values
 

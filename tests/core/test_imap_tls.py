@@ -23,7 +23,13 @@ from mail_archive.core.imap_adapter import (
     verified_context,
 )
 from tests.core.test_imap_adapter import guard_refuses, leaked, shown
-from tests.scripted_imap import CAPABILITIES, NON_ASCII_PASSWORD, PASSWORD, ScriptedServer
+from tests.scripted_imap import (
+    AFTER_LOGIN,
+    CAPABILITIES,
+    NON_ASCII_PASSWORD,
+    PASSWORD,
+    ScriptedServer,
+)
 from tests.tls_imap import Certificates, TlsImapServer, make_certificates
 
 HOST = "127.0.0.1"
@@ -195,6 +201,30 @@ def test_a_server_that_disables_login_over_tls_without_auth_plain_gets_nothing(
         )
     assert server.tls_from is not None
     assert sent(LOGIN, server.script) == []
+
+
+@both_logins
+def test_capabilities_that_cant_be_read_after_login_are_a_connection_error(
+    certificates: Certificates, tls_server: Callable[..., TlsImapServer], login: PasswordLogin
+) -> None:
+    """End to end: the login's reply carries no capabilities, so the session asks for them, and
+    a reply of only the tagged OK makes connect() raise ImapConnectionError, not IMAPClient's
+    AttributeError.
+
+    imaplib 3.15 asks for them itself as the login completes, and gets them, so only the
+    session's own CAPABILITY gets the bare OK.
+    """
+    script = ScriptedServer()
+    script.replies["LOGIN"] = lambda tag, sent: b"%s OK Logged in\r\n" % tag.encode()
+    script.sasl_replies = [lambda tag, line: b"%s OK Logged in\r\n" % tag.encode()]
+    answers = iter([b"* CAPABILITY %s\r\n" % AFTER_LOGIN.encode()])
+    script.replies["CAPABILITY"] = lambda tag, sent: (
+        next(answers, b"") + b"%s OK done\r\n" % tag.encode()
+    )
+    server = tls_server(certificates.server, script=script)
+    with pytest.raises(ImapConnectionError, match="couldn't be read"):
+        connect(HOST, server.port, login=login, ssl_context=trusting(certificates))
+    assert script.commands[1:] == ["CAPABILITY", "CAPABILITY"]
 
 
 @both_logins
