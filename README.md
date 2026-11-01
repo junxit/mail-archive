@@ -146,9 +146,10 @@ uv run mail-archive sync --account work --folder INBOX
 ```
 
 A sync prints each folder where something changed, or that holds messages whose headers can't be
-read, then a summary per account; on a terminal it also shows its progress. It exits with 0 when everything synced, 2 when it finished but an
-account or a folder failed, 1 when nothing could be synced, and 130 when interrupted. Ctrl-C
-leaves the cache consistent, and the next sync carries on from there.
+read, then a summary per account; on a terminal it also shows its progress. It exits with 0 when
+everything synced, 2 when it finished but an account or a folder failed, 1 when nothing could be
+synced, and 130 when interrupted. Ctrl-C leaves the cache consistent, and the next sync carries on
+from there.
 
 - **Cheap when quiet.** A folder where nothing changed costs one `STATUS` command. New mail is
   fetched as headers only, 500 messages at a time. On a server without CONDSTORE, flag changes

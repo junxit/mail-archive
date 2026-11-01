@@ -380,8 +380,8 @@ count changes. Trash matters as much as All Mail here, since mail in it is still
 
 **Identity.** `core/identity.py` holds the one definition of a message's identity: its
 `X-GM-MSGID` on Gmail, else its normalized Message-ID plus its RFC822.SIZE. Each cached row
-carries that key, a minimal row included, and state (#6) and tags (#32) match on it. The same module normalizes addresses,
-for Explorer's sender groups (#11).
+carries that key, a minimal row included, and state (#6) and tags (#32) match on it. The same
+module normalizes addresses, for Explorer's sender groups (#11).
 
 ### 5.6 Archive-then-delete
 
