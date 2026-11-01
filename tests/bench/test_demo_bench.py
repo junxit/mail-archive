@@ -13,7 +13,8 @@ from mail_archive.demo.mailbox import MAX_SIZE, NEW
 
 pytestmark = pytest.mark.bench
 
-#: Generous, for a shared machine: on CI the whole run takes about a tenth of this.
+#: Generous, for a shared machine: the whole run took 33 seconds in CI's bench job, and 25 on a
+#: Mac, when #5 added it.
 LIMIT = 600
 
 
