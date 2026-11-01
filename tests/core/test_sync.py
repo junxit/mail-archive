@@ -1543,6 +1543,37 @@ def test_a_folder_name_with_escape_sequences_is_stored_as_sent(
     assert uids(cache, name) == [1]
 
 
+def test_words_that_decode_to_lone_surrogates_no_longer_stop_the_sync(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A subject or a name in UTF-7 can decode to an unpaired surrogate, which can't be stored.
+
+    ``+2AA-`` is U+D800 alone. Writing it raised UnicodeEncodeError, which nothing caught, so
+    one such message stopped every sync of its account. Each now becomes U+FFFD, the message
+    gets its header row, and the sweep completes.
+    """
+    server = plain_server()
+    word = "=?utf-7?Q?+2AA-?="
+    odd = crlf(
+        f"From: {word} <ines@example.com>\nTo: {word} <tobias@example.org>\n"
+        f"Cc: {word} <lea@example.net>\nSubject: {word}\nMessage-ID: <odd@example.com>\n"
+        "\nHello.\n"
+    )
+    server.add_message("INBOX", odd, internal_date=WHEN)
+    server.add_message("Archive", INVOICE, internal_date=WHEN)
+
+    result = run(server, cache, clock)
+
+    assert result.swept
+    assert not failed(result)
+    (row,) = messages(cache, "INBOX")
+    replacement = chr(0xFFFD)
+    assert row["unreadable_headers"] == 0
+    assert (row["subject"], row["from_name"]) == (replacement, replacement)
+    assert json.loads(row["to_names"]) == json.loads(row["cc_names"]) == [replacement]
+    assert present_in(cache, INVOICE_ID) == ["Archive"]
+
+
 # --- Headers that can't be read: minimal rows -------------------------------------------------
 
 #: The columns a minimal row leaves NULL: everything a header row holds beyond where the message

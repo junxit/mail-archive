@@ -88,6 +88,22 @@ def test_decode_text_never_fails_or_decodes_escapes(value: str, expected: str) -
     assert decode_text(value) == expected
 
 
+def test_decode_text_replaces_unpaired_surrogates() -> None:
+    """A word that decodes to an unpaired surrogate gives U+FFFD, so the text can be stored.
+
+    UTF-7 can encode a surrogate alone: ``+2AA-`` is U+D800, ``+3gA-`` U+DE00. Such a subject
+    used to stop every sync of its account. A surrogate pair is one character, and stays one.
+    Every character here is made from its code point, so none of them sits in this file.
+    """
+    replacement = chr(0xFFFD)
+    assert decode_text(b"=?utf-7?Q?+2AA-?=") == replacement
+    assert decode_text("=?utf-7?B?KzJBQS0=?=") == replacement
+    assert decode_text("Invoice =?utf-7?Q?+3gA-?= 4471") == f"Invoice {replacement} 4471"
+    assert decode_text("=?utf-7?Q?+2D3eAA-?=") == chr(0x1F600)
+    assert decode_text("Hello " + chr(0xDC80)) == "Hello " + replacement
+    decode_text(b"=?utf-7?Q?+2AA-?=").encode("utf-8")  # Encodable now.
+
+
 # Pieces of hostile header text: encoded-word syntax, escapes, NULs, lone surrogates, and
 # charsets that are unknown, not text encodings, or special to Python.
 _PIECES = (
@@ -98,7 +114,10 @@ _PIECES = (
 
 
 def test_decode_text_returns_text_for_any_input() -> None:
-    """A few thousand random, mostly broken, encoded words: decode_text returns text for each."""
+    """A few thousand random, mostly broken, encoded words: decode_text returns text for each.
+
+    Text that can be encoded as UTF-8, so stored and printed: no unpaired surrogate gets through.
+    """
     rng = random.Random(28)  # noqa: S311 - test data, not secrets
     for count in range(3_000):
         text = "".join(
@@ -112,7 +131,9 @@ def test_decode_text_returns_text_for_any_input() -> None:
             for _ in range(rng.randint(1, 5))
         )
         value = text.encode("utf-8", "surrogatepass") if count % 3 == 0 else text
-        assert isinstance(decode_text(value), str)
+        decoded = decode_text(value)
+        assert isinstance(decoded, str)
+        decoded.encode("utf-8")
 
 
 @pytest.mark.parametrize(

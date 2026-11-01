@@ -48,6 +48,7 @@ from mail_archive.core.models import (
     RawMessage,
     SelectInfo,
 )
+from mail_archive.core.text import replace_surrogates
 
 #: The header fields that :meth:`ImapSession.fetch_headers` fetches beyond ``ENVELOPE``, as
 #: ``BODY.PEEK[HEADER.FIELDS (...)]``. References feeds threading; the other three tell
@@ -398,7 +399,10 @@ def decode_text(value: bytes | str | None) -> str | None:
     For unstructured values, such as Subject, and for display names. Raw 8-bit bytes are read
     as UTF-8, or as Latin-1 when they aren't valid UTF-8. Only the encoded words are decoded:
     the text around them stays exactly as written, and a word that can't be decoded stays as
-    written too, so decoding never fails. The result is untrusted text (docs/decisions.md, D20).
+    written too, so decoding never fails. A word can decode to an unpaired surrogate, as
+    ``=?utf-7?Q?+2AA-?=`` does, which can't be stored or printed, so each one becomes U+FFFD,
+    as :func:`~mail_archive.core.text.safe_text` does for display. The result is untrusted text
+    (docs/decisions.md, D20).
 
     Args:
         value: The value as the server or the message has it, or None for NIL.
@@ -407,9 +411,11 @@ def decode_text(value: bytes | str | None) -> str | None:
         The decoded text without surrounding white space, or None if ``value`` is None.
     """
     text = unfold(value)
-    if text is None or "=?" not in text:
-        return text
-    return _ENCODED_RUN.sub(_decode_run, text).strip()
+    if text is None:
+        return None
+    if "=?" in text:
+        text = _ENCODED_RUN.sub(_decode_run, text).strip()
+    return replace_surrogates(text)
 
 
 def parse_date(value: bytes | str | None) -> datetime | None:

@@ -282,6 +282,32 @@ def test_one_failed_account_of_two_exits_2(
     assert "mail-archive: error: personal: injected failure in list_folders" in captured.err
 
 
+def test_a_subject_that_decodes_to_a_lone_surrogate_syncs_every_account(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A subject in UTF-7 that decodes to U+D800 alone used to stop the run with a traceback.
+
+    Every account after it went unsynced, on every run, until the mail was deleted elsewhere.
+    Now the subject is stored with U+FFFD, and both accounts sync.
+    """
+    write_config(WORK + "\n" + PERSONAL)
+    servers["work"] = server = plain_server()
+    odd = b"Subject: =?utf-7?Q?+2AA-?=\r\nMessage-ID: <odd@example.com>\r\n\r\nHello.\r\n"
+    server.add_message("INBOX", odd, internal_date=WHEN)
+    servers["personal"] = gmail = FakeImapServer(gmail=True)
+    gmail.add_message("INBOX", PLAIN, internal_date=WHEN)
+
+    assert main(["sync"]) == 0
+
+    captured = capsys.readouterr()
+    assert "Synced work: 5 folders, 1 new." in captured.out
+    assert "Synced personal: 3 folders, 1 new." in captured.out
+    assert captured.err == ""
+    assert cache_rows("SELECT subject FROM server_messages WHERE account = 'work'") == [
+        (chr(0xFFFD),)
+    ]
+
+
 def test_a_dropped_connection_mid_sweep_exits_2(
     servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
 ) -> None:
