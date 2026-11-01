@@ -21,7 +21,8 @@ once TLS is up, because a client must not send ``LOGIN`` then (RFC 9051, section
 password, or a SASL response, goes only to a verified server, and never into a log, a message, or
 an error's context. An exception the login doesn't expect, such as a refusal by the guard or
 another bug, would carry it in its traceback, so it is replaced by a fresh :class:`RuntimeError`
-that names only its type; Ctrl-C's :class:`KeyboardInterrupt` is replaced by a fresh one.
+that names only its type. Control flow, such as Ctrl-C's :class:`KeyboardInterrupt` or a
+:class:`SystemExit`, is replaced by a fresh one of the same kind.
 
 **Commands.** After login the session enables CONDSTORE where the server offers it, so that
 ``EXAMINE`` reports HIGHESTMODSEQ. It searches with ESEARCH where offered, so a folder's UIDs come
@@ -381,9 +382,10 @@ def connect(
             ``AUTHENTICATE PLAIN`` and the server doesn't offer ``AUTH=PLAIN``. A login needs it
             when the username or password holds a character outside ASCII, or the server
             announces ``LOGINDISABLED``.
-        RuntimeError: If anything else is raised while the login is sent, which is a bug, such
-            as a refusal by the guard. It names only the type of what was raised, whose
-            traceback holds the login. Ctrl-C raises a fresh ``KeyboardInterrupt`` instead.
+        RuntimeError: If any other ``Exception`` is raised while the login is sent, which is a
+            bug, such as a refusal by the guard. It names only the type of what was raised,
+            whose traceback holds the login. Control flow, such as Ctrl-C's
+            ``KeyboardInterrupt`` or a ``SystemExit``, is raised afresh as its own kind instead.
     """
     if tls not in DEFAULT_PORTS:
         raise ValueError(f"tls must be 'implicit' or 'starttls', not {tls!r}")
@@ -465,9 +467,10 @@ def _log_in(client: GuardedIMAPClient, login: PasswordLogin | SaslLogin, where: 
     whose traceback saw the password. An exception this doesn't expect while the login is sent,
     such as a refusal by the guard, comes up through imaplib's frames, and their locals hold the
     login: for ``LOGIN``, the password itself, which Textual's crash screen would show. So a fresh
-    exception is raised in its place, from which none of those frames can be reached: a
-    ``KeyboardInterrupt`` for Ctrl-C, so that it still stops the program, and otherwise a
-    ``RuntimeError`` that names only its type.
+    exception is raised in its place, from which none of those frames can be reached
+    (:func:`_replacement`): for a bug, a ``RuntimeError`` that names only its type; for control
+    flow, a fresh one of the same kind, so that Ctrl-C still stops the program, and an exit
+    still exits.
 
     Args:
         client: The client, connected over TLS.
@@ -480,8 +483,11 @@ def _log_in(client: GuardedIMAPClient, login: PasswordLogin | SaslLogin, where: 
         ImapConnectionError: If the connection fails while logging in, or the server sends a
             challenge that isn't base64 or a reply that can't be read, or asks for more than
             PLAIN's one message.
-        RuntimeError: If anything else is raised while the login is sent, which is a bug.
+        RuntimeError: If any other ``Exception`` is raised while the login is sent, which is a
+            bug.
         KeyboardInterrupt: If Ctrl-C interrupts the login while it is sent.
+        SystemExit: If something asks to exit while the login is sent, such as a signal
+            handler. Only an int status is kept.
     """
     offered = _announced(client, where)
     plain: _Plain | None = None
@@ -515,6 +521,7 @@ def _log_in(client: GuardedIMAPClient, login: PasswordLogin | SaslLogin, where: 
             raise ImapLoginError(f"{where} doesn't offer the {mechanism} login")
     refused = garbled = unreadable = failed = None
     unexpected: type[BaseException] | None = None
+    status: int | None = None  # An exit's status.
     try:
         if isinstance(login, PasswordLogin):
             client.login(login.username, login.password)
@@ -538,16 +545,14 @@ def _log_in(client: GuardedIMAPClient, login: PasswordLogin | SaslLogin, where: 
     except (OSError, imaplib.IMAP4.error) as error:
         failed = _reason(error)
     except BaseException as error:
-        # A refusal by the guard, another bug, or Ctrl-C. Only the type is kept, since the
-        # traceback holds imaplib's frames, and with them the login.
+        # A refusal by the guard, another bug, Ctrl-C, or an exit. Only the type is kept, and an
+        # exit's status, since the traceback holds imaplib's frames, and with them the login.
         unexpected = type(error)
+        if isinstance(error, SystemExit) and error.code is not None:
+            # A code that isn't an int is a message, which could hold anything; it exits with 1.
+            status = int(error.code) if isinstance(error.code, int) else 1
     if unexpected is not None:
-        if issubclass(unexpected, KeyboardInterrupt):
-            raise KeyboardInterrupt(f"interrupted while logging in to {where}")
-        raise RuntimeError(
-            f"logging in to {where} failed with {unexpected.__qualname__}, a bug in "
-            "mail-archive; its details are left out, because its traceback holds the login"
-        )
+        raise _replacement(unexpected, status, where)
     if plain is not None and plain.canceled:
         # The server broke PLAIN's one-message rule, so the login failed, whatever the server
         # said after the cancel.
@@ -562,6 +567,36 @@ def _log_in(client: GuardedIMAPClient, login: PasswordLogin | SaslLogin, where: 
         raise ImapConnectionError(f"couldn't read a reply from {where} while logging in")
     if failed is not None:
         raise ImapConnectionError(f"the connection to {where} failed while logging in: {failed}")
+
+
+def _replacement(kind: type[BaseException], status: int | None, where: str) -> BaseException:
+    """Make what the login raises in place of an exception it didn't expect.
+
+    That exception's traceback holds imaplib's frames, and with them the login, so nothing of it
+    is kept but its type, and an exit's status.
+
+    Args:
+        kind: The type of what was raised.
+        status: For a ``SystemExit``, its code if that was an int or None, else 1, the status a
+            message exits with.
+        where: ``host:port``, for messages.
+
+    Returns:
+        For an ``Exception``, which is a bug, a ``RuntimeError`` that names the type. Anything
+        else is control flow, so it gets a fresh one of the same kind: a ``KeyboardInterrupt``
+        that says the login was interrupted, a ``SystemExit`` with the status, or, such as for
+        asyncio's ``CancelledError``, one built with no arguments.
+    """
+    if issubclass(kind, Exception):
+        return RuntimeError(
+            f"logging in to {where} failed with {kind.__qualname__}, a bug in mail-archive; its "
+            "details are left out, because its traceback holds the login"
+        )
+    if issubclass(kind, KeyboardInterrupt):
+        return KeyboardInterrupt(f"interrupted while logging in to {where}")
+    if issubclass(kind, SystemExit):
+        return SystemExit(status)
+    return kind()
 
 
 class _Plain:

@@ -751,35 +751,48 @@ def socket_fails(
     monkeypatch.setattr(server, "sendall", failing)
 
 
-def interrupted(
-    monkeypatch: pytest.MonkeyPatch, server: ScriptedServer, login: PasswordLogin
-) -> None:
-    """Make Ctrl-C come while the client waits for the server to answer a login it has sent.
+def raising_while_waiting(
+    make: Callable[[], BaseException],
+) -> Callable[[pytest.MonkeyPatch, ScriptedServer, PasswordLogin], None]:
+    """Make an arrangement that raises while the client waits for the answer to a login it sent.
 
     Args:
-        monkeypatch: For the socket.
-        server: The scripted server, which stands in for the socket.
-        login: The login.
+        make: Makes what to raise, such as KeyboardInterrupt, as Ctrl-C would raise it.
+
+    Returns:
+        The arrangement, which takes a monkeypatch, the scripted server, which stands in for the
+        socket, and the login.
     """
-    recv = server.recv
 
-    def waiting(size: int) -> bytes:
-        received = bytes(server.received).decode("latin-1")
-        if leaked(received, login.username, login.password):
-            raise KeyboardInterrupt
-        return recv(size)
+    def arrange(
+        monkeypatch: pytest.MonkeyPatch, server: ScriptedServer, login: PasswordLogin
+    ) -> None:
+        recv = server.recv
 
-    monkeypatch.setattr(server, "recv", waiting)
+        def waiting(size: int) -> bytes:
+            received = bytes(server.received).decode("latin-1")
+            if leaked(received, login.username, login.password):
+                raise make()
+            return recv(size)
+
+        monkeypatch.setattr(server, "recv", waiting)
+
+    return arrange
+
+
+interrupted = raising_while_waiting(KeyboardInterrupt)  # Ctrl-C
+exiting = raising_while_waiting(lambda: SystemExit(143))  # a SIGTERM handler calling sys.exit()
 
 
 @pytest.mark.parametrize(
-    ("arrange", "raised", "said"),
+    ("arrange", "raised", "said", "sent"),
     [
-        (guard_refuses, RuntimeError, "failed with ReadOnlyViolation, a bug in mail-archive"),
-        (socket_fails, RuntimeError, "failed with TypeError, a bug in mail-archive"),
-        (interrupted, KeyboardInterrupt, "interrupted while logging in to x:143"),
+        (guard_refuses, RuntimeError, "failed with ReadOnlyViolation, a bug in", False),
+        (socket_fails, RuntimeError, "failed with TypeError, a bug in", False),
+        (interrupted, KeyboardInterrupt, "interrupted while logging in to x:143", True),
+        (exiting, SystemExit, "^143$", True),
     ],
-    ids=["the guard refuses", "a bug", "Ctrl-C"],
+    ids=["the guard refuses", "a bug", "Ctrl-C", "an exit"],
 )
 @pytest.mark.parametrize(
     "login",
@@ -793,12 +806,13 @@ def test_an_unexpected_error_during_the_login_leaves_it_behind(
     arrange: Callable[..., None],
     raised: type[BaseException],
     said: str,
+    sent: bool,
 ) -> None:
     """Something the login doesn't expect, raised while it is sent, comes up through imaplib's
     frames, whose locals hold the password, or PLAIN's message. A fresh exception takes its
     place, from which none of those frames can be reached, so Textual's crash screen, which
     shows every frame's locals, shows nothing of the login. It says what happened, and Ctrl-C
-    stays a KeyboardInterrupt.
+    and an exit stay what they are.
 
     The test's own locals hold the login only as a PasswordLogin, whose repr leaves the password
     out, so that whatever the check finds came from the login code.
@@ -812,10 +826,51 @@ def test_an_unexpected_error_during_the_login_leaves_it_behind(
     assert leaked(text, login.username, login.password) == []  # ...and nothing of the login.
     assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
-    # The guard and the socket stopped the login on its way out; Ctrl-C came after it was sent.
+    # The guard and the socket stopped the login on its way out; the others came after it went.
     received = bytes(server.received).decode("latin-1")
-    assert bool(leaked(received, login.username, login.password)) is (raised is KeyboardInterrupt)
+    assert bool(leaked(received, login.username, login.password)) is sent
     assert ("AUTHENTICATE" in server.commands) is (not login.password.isascii())
+
+
+@pytest.mark.parametrize(
+    ("code", "kept"),
+    [(3, 3), (None, None), ("the user canceled", 1)],
+    ids=["a status", "no status", "a message"],
+)
+def test_an_exit_during_the_login_stays_an_exit(
+    server: ScriptedServer, code: object, kept: int | None
+) -> None:
+    """A SystemExit during the login, from a SASL callback or a signal handler, asks to exit. It
+    isn't a bug, and code that handles Exception mustn't swallow it, so a fresh SystemExit takes
+    its place. It keeps the status, but not a message, which could hold anything: a message
+    exits with status 1, so that becomes the code."""
+
+    def respond(challenge: bytes) -> bytes:
+        raise SystemExit(code)
+
+    with pytest.raises(SystemExit) as caught:
+        _log_in(plain_client(login=False), SaslLogin("PLAIN", respond), "x:143")
+    assert caught.value.code == kept
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+
+
+class Halt(BaseException):
+    """Control flow of the tests' own: a BaseException that isn't an Exception."""
+
+
+def test_other_control_flow_during_the_login_stays_its_kind(server: ScriptedServer) -> None:
+    """A BaseException that isn't an Exception, such as asyncio's CancelledError, is control
+    flow, not a bug: a fresh one of the same kind takes its place, built with no arguments."""
+
+    def respond(challenge: bytes) -> bytes:
+        raise Halt("details that could hold the login")
+
+    with pytest.raises(Halt) as caught:
+        _log_in(plain_client(login=False), SaslLogin("PLAIN", respond), "x:143")
+    assert caught.value.args == ()
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
 
 
 def test_logins_keep_secrets_out_of_their_repr() -> None:
