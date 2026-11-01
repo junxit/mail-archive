@@ -4,12 +4,18 @@ A demo run works in a temporary directory of its own, made for the run and remov
 on Ctrl-C too, and never touches the user's config, app data, vault or keychain.
 """
 
+import fcntl
+import logging
 import os
+import pty
 import re
+import select
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 from pathlib import Path
 
@@ -26,6 +32,7 @@ from mail_archive.demo.mailbox import (
     DEFAULT_SEED,
     MAX_SIZE,
     MIN_SIZE,
+    OWNER_FILE,
     TEMPORARY_PREFIX,
     account_sizes,
 )
@@ -246,18 +253,31 @@ def test_ctrl_c_removes_the_demo(
     assert list(system_tmp.iterdir()) == []
 
 
-def test_ctrl_c_in_a_real_run_removes_the_demo(tmp_path: Path) -> None:
-    """A real SIGINT, while the demo's first sync runs, ends the run with 130 and no trace."""
-    tmp = tmp_path / "tmp"
-    tmp.mkdir()
-    environment = {**os.environ, "TMPDIR": str(tmp)}
+def default_signals() -> None:
+    """In a child, before it runs: SIGINT, SIGTERM and SIGHUP as a terminal would leave them.
+
+    So the tests don't depend on what the test runner ignores, as a CI job may SIGHUP.
+    """
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, signal.SIG_DFL)
+
+
+def signal_a_demo_run(tmp: Path, signum: int) -> tuple[subprocess.Popen[str], str]:
+    """Run ``mail-archive --demo --demo-size 20000 sync`` in a process of its own, with ``tmp``
+    as its temporary directory, and send it a signal while the demo's first sync runs.
+
+    Returns:
+        The process, ended, and what it wrote to stderr.
+    """
     process = subprocess.Popen(  # noqa: S603 - runs this interpreter's own package
         [sys.executable, "-m", "mail_archive", "--demo", "--demo-size", "20000", "sync"],
         cwd=ROOT,
-        env=environment,
+        env={**os.environ, "TMPDIR": str(tmp)},
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        preexec_fn=default_signals,
     )
     try:
         deadline = time.monotonic() + 60
@@ -265,14 +285,115 @@ def test_ctrl_c_in_a_real_run_removes_the_demo(tmp_path: Path) -> None:
             assert process.poll() is None, process.communicate()
             assert time.monotonic() < deadline, "the demo's first sync never started"
             time.sleep(0.01)
-        process.send_signal(signal.SIGINT)
+        process.send_signal(signum)
         _, err = process.communicate(timeout=60)
     finally:
         if process.poll() is None:
             process.kill()
             process.wait()
-    assert process.returncode == 130, err
+    return process, err
+
+
+@pytest.mark.parametrize(
+    ("signum", "status"),
+    [(signal.SIGINT, 130), (signal.SIGTERM, 143), (signal.SIGHUP, 129)],
+    ids=["SIGINT", "SIGTERM", "SIGHUP"],
+)
+def test_a_signal_in_a_real_run_removes_the_demo(tmp_path: Path, signum: int, status: int) -> None:
+    """A real Ctrl-C, SIGTERM or SIGHUP, while the demo's first sync runs, ends the run with
+    128 plus the signal's number, as a shell reports one, and leaves nothing behind."""
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    process, err = signal_a_demo_run(tmp, signum)
+    assert process.returncode == status, err
     assert "Traceback" not in err
+    assert list(tmp.iterdir()) == []
+
+
+def test_the_next_demo_run_removes_what_a_killed_one_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SIGKILL can't be caught, so its run's directory stays, recording its owner's PID; the
+    next demo run, finding that owner gone, removes it before it makes its own."""
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    process, _ = signal_a_demo_run(tmp, signal.SIGKILL)
+    assert process.returncode == -signal.SIGKILL
+    (left,) = tmp.iterdir()
+    assert (left / OWNER_FILE).read_text() == f"{process.pid}\n"
+    assert (left / "vault").is_dir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp))
+    assert main([*TINY, "account", "list"]) == 0
+    assert list(tmp.iterdir()) == []
+
+
+def test_the_demos_log_is_closed_before_its_directory_goes(system_tmp: Path) -> None:
+    """Nothing logged once a demo run's directory is removed, as asyncio's last reports on the
+    way out may be, can reach a log file that is gone."""
+    assert main([*TINY, "account", "list"]) == 0
+    handlers = [h for h in logging.getLogger().handlers if h.get_name() == "mail-archive"]
+    assert handlers == []
+    assert list(system_tmp.iterdir()) == []
+
+
+def read_some(fd: int) -> bytes:
+    """Read what a pseudo-terminal has for us, waiting a little for it.
+
+    Returns:
+        The bytes, or none.
+    """
+    ready, _, _ = select.select([fd], [], [], 0.05)
+    if not ready:
+        return b""
+    try:
+        return os.read(fd, 1 << 16)
+    except OSError:  # EIO on Linux, once the child has closed its side.
+        return b""
+
+
+def test_sighup_to_the_tui_removes_the_demo(tmp_path: Path) -> None:
+    """Closing the terminal window sends the TUI SIGHUP: the run ends with 129, and the demo's
+    directory is gone. The real TUI, on a pseudo-terminal.
+
+    The signal interrupts whichever of Textual's tasks is running, so asyncio may report that
+    task's exception as the process ends; #7 routes the signal to ``app.exit()`` instead. That
+    report must not fail to reach the demo's log, which is gone by then.
+    """
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    controller, terminal = pty.openpty()
+    fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    process = subprocess.Popen(  # noqa: S603 - runs this interpreter's own package
+        [sys.executable, "-m", "mail_archive", "--demo", "--demo-size", str(MIN_SIZE)],
+        cwd=ROOT,
+        env={**os.environ, "TMPDIR": str(tmp), "TERM": "xterm-256color"},
+        stdin=terminal,
+        stdout=terminal,
+        stderr=terminal,
+        start_new_session=True,
+        preexec_fn=default_signals,
+    )
+    os.close(terminal)
+    shown = bytearray()
+    try:
+        deadline = time.monotonic() + 60
+        while b"Select an email to read." not in shown:  # The shell's reader pane: it's up.
+            assert process.poll() is None, shown.decode(errors="replace")
+            assert time.monotonic() < deadline, "the TUI never came up"
+            shown += read_some(controller)
+        assert list(tmp.glob(f"{TEMPORARY_PREFIX}*/{DATA_DIR}/{CACHE_FILE}"))
+        process.send_signal(signal.SIGHUP)
+        deadline = time.monotonic() + 30
+        while process.poll() is None:  # Read on, so that its output never blocks it.
+            assert time.monotonic() < deadline, "the TUI didn't end on SIGHUP"
+            shown += read_some(controller)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        os.close(controller)
+    assert process.returncode == 128 + signal.SIGHUP
+    assert b"Logging error" not in shown
     assert list(tmp.iterdir()) == []
 
 

@@ -47,14 +47,20 @@ Typical usage example:
 """
 
 import dataclasses
+import os
 import random
+import re
 import shutil
+import signal
 import sqlite3
 import tempfile
+import threading
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from types import FrameType
+from typing import NoReturn
 
 import tomlkit
 
@@ -103,6 +109,14 @@ NEW = 20
 #: The directory that :func:`temporary_demo` makes, in the system's temporary directory, starts
 #: with this.
 TEMPORARY_PREFIX = "mail-archive-demo-"
+
+#: The file in that directory that records its owner's process id, so that a later run can tell
+#: a directory that a run killed outright left behind, and remove it.
+OWNER_FILE = "owner-pid"
+
+#: The signals that would end a demo run without removing its directory, but for the handlers
+#: :func:`temporary_demo` puts in place: SIGTERM, and SIGHUP, which closing a terminal sends.
+CLEANUP_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 
 #: The demo's directory holds its config file, its app data dir and its vault, by these names.
 CONFIG_FILE = "config.toml"
@@ -385,7 +399,15 @@ def temporary_demo(*, size: int = DEFAULT_SIZE, seed: int = DEFAULT_SEED) -> Ite
 
     The directory is made fresh, private to the user, in the system's temporary directory, its
     name starting with :data:`TEMPORARY_PREFIX`. It is removed however the block ends: normally,
-    by an exception, or by Ctrl-C, even a second one while it is being removed.
+    by an exception, by Ctrl-C, and by SIGTERM or SIGHUP, which closing a terminal window sends,
+    even when a second one comes while it is being removed. SIGTERM and SIGHUP would end the
+    process without its ``finally`` blocks, so while the block runs each raises
+    ``SystemExit(128 + signal)``, 143 or 129, as a shell reports a process they ended; a signal
+    that is ignored, as under ``nohup``, or handled already, is left so, and the handlers come
+    back when the block ends (:data:`CLEANUP_SIGNALS`).
+
+    SIGKILL can't be caught, so the directory records its owner's PID in :data:`OWNER_FILE`,
+    and each temporary demo first removes the directories that runs no longer running left.
 
     Args:
         size: How many messages the demo is to hold.
@@ -398,11 +420,115 @@ def temporary_demo(*, size: int = DEFAULT_SIZE, seed: int = DEFAULT_SEED) -> Ite
         ValueError: If the size isn't from :data:`MIN_SIZE` to :data:`MAX_SIZE`.
     """
     check_size(size)
-    root = Path(tempfile.mkdtemp(prefix=TEMPORARY_PREFIX))
+    temporary = Path(tempfile.gettempdir())
+    remove_stale_demos(temporary)
+    with _exiting_on(CLEANUP_SIGNALS):
+        root = Path(tempfile.mkdtemp(prefix=TEMPORARY_PREFIX, dir=temporary))
+        try:
+            (root / OWNER_FILE).write_text(f"{os.getpid()}\n", encoding="ascii")
+            yield DemoMailbox(root, size=size, seed=seed)
+        finally:
+            _remove(root)
+
+
+def remove_stale_demos(directory: Path) -> list[Path]:
+    """Remove the demo directories that runs killed outright, as by SIGKILL, left behind.
+
+    Only a directory in ``directory`` that is named with :data:`TEMPORARY_PREFIX`, isn't a
+    symbolic link, belongs to this user, and whose :data:`OWNER_FILE` names a process that is no
+    longer running. One without that file, as a run makes its directory before it writes it, or
+    whose owner can't be told, is left alone.
+
+    Args:
+        directory: The directory that holds them: the system's temporary directory.
+
+    Returns:
+        The directories removed.
+    """
+    removed: list[Path] = []
     try:
-        yield DemoMailbox(root, size=size, seed=seed)
+        entries = list(os.scandir(directory))
+    except OSError:
+        return removed
+    for entry in entries:
+        if not entry.name.startswith(TEMPORARY_PREFIX):
+            continue
+        path = Path(entry.path)
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            if entry.stat(follow_symlinks=False).st_uid != os.getuid():
+                continue
+            text = (path / OWNER_FILE).read_text(encoding="ascii")
+        except OSError, ValueError:  # No owner recorded yet, or not as a run records one.
+            continue
+        if not _PID.fullmatch(text) or _running(int(text)):
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+        removed.append(path)
+    return removed
+
+
+#: What :data:`OWNER_FILE` holds: a process id, then a line break.
+_PID = re.compile(r"[1-9][0-9]{0,9}\n")
+
+
+def _running(pid: int) -> bool:
+    """Say whether a process may be running, so that its demo directory must stay.
+
+    Args:
+        pid: The process id.
+
+    Returns:
+        False only when no process has that id; True when one has, even another user's.
+    """
+    try:
+        os.kill(pid, 0)  # Signal 0 sends nothing: it only asks whether the process exists.
+    except ProcessLookupError:
+        return False
+    except OSError, OverflowError:
+        return True  # Another user's process has that id, or it can't be told: keep it.
+    return True
+
+
+@contextmanager
+def _exiting_on(signals: Iterable[signal.Signals]) -> Iterator[None]:
+    """Make some signals raise ``SystemExit(128 + signal)`` while a block runs.
+
+    Only a signal whose default action would end the process at once is changed: one that is
+    ignored, or that has a handler already, keeps it. Each comes back when the block ends.
+    Signals are handled only in the main thread, so elsewhere this changes nothing.
+
+    Args:
+        signals: The signals.
+
+    Yields:
+        Nothing; the handlers are in place until the block ends.
+    """
+    replaced: dict[signal.Signals, signal.Handlers] = {}
+    if threading.current_thread() is threading.main_thread():
+        for signum in signals:
+            if signal.getsignal(signum) is signal.SIG_DFL:
+                signal.signal(signum, _exit_on_signal)
+                replaced[signum] = signal.SIG_DFL
+    try:
+        yield
     finally:
-        _remove(root)
+        for signum, handler in replaced.items():
+            signal.signal(signum, handler)
+
+
+def _exit_on_signal(signum: int, frame: FrameType | None) -> NoReturn:
+    """End the run as the signal would, but by raising, so that ``finally`` blocks run.
+
+    Args:
+        signum: The signal's number.
+        frame: Where the main thread was.
+
+    Raises:
+        SystemExit: Always, with 128 plus the signal's number.
+    """
+    raise SystemExit(128 + signum)
 
 
 def _remove(root: Path) -> None:
@@ -413,8 +539,9 @@ def _remove(root: Path) -> None:
     """
     try:
         shutil.rmtree(root, ignore_errors=True)
-    except KeyboardInterrupt:
-        shutil.rmtree(root, ignore_errors=True)  # Ctrl-C again: finish, then stop.
+    except BaseException:
+        # Ctrl-C, SIGTERM or SIGHUP again, while it was being removed: finish, then stop.
+        shutil.rmtree(root, ignore_errors=True)
         raise
 
 

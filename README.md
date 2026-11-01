@@ -108,8 +108,12 @@ uv run mail-archive --demo --demo-size 20000 --demo-seed 7 sync
 
 `--demo` goes before the command. Each run makes the demo mailbox afresh, in a new directory in
 the system's temporary directory (`$TMPDIR`, named `mail-archive-demo-…`), and deletes it when
-the run ends, on Ctrl-C too, so one run never sees what another did. The run says `DEMO` first,
-on stderr. Nothing in it reads or changes your own config file, app data, vault or keychain:
+the run ends, so one run never sees what another did. That holds on Ctrl-C, and on SIGTERM and
+SIGHUP (which closing the terminal window sends) too: such a run removes its directory, then
+exits with 143 or 129. A run killed outright, as by `kill -9`, can't, so its directory records
+the run's process id, and the next `--demo` run removes it once that process is gone. The run
+says `DEMO` first, on stderr. Nothing in it reads or changes your own config file, app data,
+vault or keychain:
 the demo has a config file, an app data directory and a vault of its own, keeps any password
 you give `account add` in memory, and its accounts are on in-memory servers, so it never
 connects to anything.
@@ -782,7 +786,8 @@ uv tool uninstall mail-archive
 ```
 
 Outside this folder, the app keeps three things, plus a keychain item for each account whose
-password it saved. A `--demo` run keeps nothing: it deletes its own directory when it ends.
+password it saved. A `--demo` run keeps nothing: it deletes its own directory when it ends, and
+the next one removes any that a run killed outright left.
 
 | What | Where | Holds |
 |---|---|---|

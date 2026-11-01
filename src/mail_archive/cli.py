@@ -5,7 +5,8 @@ Exit codes: 0 on success, 1 on an error, 2 on a usage error, and 130 when interr
 ``sync`` and ``archive`` (docs/PLAN.md §8), 2 means they finished but something failed; for
 ``doctor``, that it found a problem; and for ``rebuild-index``, that it left a file out, a
 record's file is missing or changed, or the vault holds mail of an id the config neither lists
-nor has retired.
+nor has retired. A ``--demo`` run that SIGTERM or SIGHUP stops exits with 143 or 129, once its
+demo is removed.
 
 Every string from a server, folder names, vault paths and error messages included, is printed
 through ``safe_line()``, which keeps it to one line (docs/decisions.md, D20).
@@ -38,6 +39,7 @@ import argparse
 import contextlib
 import functools
 import getpass
+import logging
 import re
 import shutil
 import sqlite3
@@ -395,8 +397,8 @@ def _backends(args: argparse.Namespace) -> Iterator[Backends]:
 
     It is the user's own config file, app data dir, vault, keychain and servers, or with
     ``--demo`` the demo mailbox's: made for this run in a new temporary directory, which is
-    removed when the run ends, on Ctrl-C too (docs/decisions.md, D12). This is the only place
-    the two differ.
+    removed when the run ends, on Ctrl-C, SIGTERM or SIGHUP too (docs/decisions.md, D12). This
+    is the only place the two differ.
 
     Yields:
         The run's backends.
@@ -415,14 +417,19 @@ def _backends(args: argparse.Namespace) -> Iterator[Backends]:
     seed = DEFAULT_SEED if args.demo_seed is None else args.demo_seed
     print(_demo_notice(size, seed), file=sys.stderr)
     with temporary_demo(size=size, seed=seed) as demo:
-        configure_logging(demo.backends.data_dir, verbose=args.verbose)
-        progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
+        log = configure_logging(demo.backends.data_dir, verbose=args.verbose)
         try:
-            demo.build(progress=progress)
+            progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
+            try:
+                demo.build(progress=progress)
+            finally:
+                if progress is not None:
+                    progress.clear()
+            yield demo.backends
         finally:
-            if progress is not None:
-                progress.clear()
-        yield demo.backends
+            # The log is in the demo's directory, which goes next: nothing may write to it after.
+            logging.getLogger().removeHandler(log)
+            log.close()
 
 
 def _demo_notice(size: int, seed: int) -> str:

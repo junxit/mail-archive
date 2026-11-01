@@ -4,10 +4,12 @@ keeps to a directory of its own (#5, decisions D12)."""
 import dataclasses
 import hashlib
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
@@ -28,9 +30,11 @@ from mail_archive.demo.generator import account_spec, generate
 from mail_archive.demo.mailbox import (
     ACCOUNTS,
     ARCHIVED,
+    CLEANUP_SIGNALS,
     MAX_SIZE,
     MIN_SIZE,
     NEW,
+    OWNER_FILE,
     TEMPORARY_PREFIX,
     DemoMailbox,
     MemoryPasswords,
@@ -465,6 +469,129 @@ def test_a_size_out_of_range_makes_no_directory(system_tmp: Path) -> None:
     with pytest.raises(ValueError), temporary_demo(size=MAX_SIZE + 1):
         pytest.fail("the block ran")
     assert list(system_tmp.iterdir()) == []
+
+
+@pytest.fixture
+def default_signals() -> Iterator[None]:
+    """Give SIGTERM and SIGHUP their default action for a test, then put back what they had."""
+    before = {signum: signal.getsignal(signum) for signum in CLEANUP_SIGNALS}
+    for signum in CLEANUP_SIGNALS:
+        signal.signal(signum, signal.SIG_DFL)
+    yield
+    for signum, handler in before.items():
+        signal.signal(signum, handler)
+
+
+def test_while_a_demo_exists_sigterm_and_sighup_end_the_run_by_raising(
+    system_tmp: Path, default_signals: None
+) -> None:
+    """Each raises SystemExit(128 + its number), so the directory's removal runs, and the
+    default comes back afterwards. The signals themselves are sent in tests/test_cli_demo.py."""
+    with temporary_demo(size=MIN_SIZE):
+        for signum in CLEANUP_SIGNALS:
+            handler = signal.getsignal(signum)
+            assert callable(handler)
+            with pytest.raises(SystemExit) as exit_info:
+                handler(signum, None)
+            assert exit_info.value.code == 128 + signum
+    assert [signal.getsignal(signum) for signum in CLEANUP_SIGNALS] == [signal.SIG_DFL] * 2
+    assert list(system_tmp.iterdir()) == []
+
+
+def test_a_signal_ignored_or_handled_already_is_left_so(
+    system_tmp: Path, default_signals: None
+) -> None:
+    """Under nohup SIGHUP is ignored, and that holds; a handler someone else put in place
+    stays too."""
+
+    def theirs(signum: int, frame: object) -> None:
+        pass
+
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, theirs)
+    with temporary_demo(size=MIN_SIZE):
+        assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
+        assert signal.getsignal(signal.SIGTERM) is theirs
+    assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
+    assert signal.getsignal(signal.SIGTERM) is theirs
+
+
+def test_outside_the_main_thread_no_handler_is_touched(
+    system_tmp: Path, default_signals: None
+) -> None:
+    """Python handles signals only in the main thread, so a demo made elsewhere changes none."""
+    seen: list[object] = []
+
+    def make() -> None:
+        with temporary_demo(size=MIN_SIZE) as demo:
+            seen.append(demo.root.is_dir())
+            seen.append(signal.getsignal(signal.SIGTERM))
+
+    worker = threading.Thread(target=make)
+    worker.start()
+    worker.join()
+    assert seen == [True, signal.SIG_DFL]
+    assert list(system_tmp.iterdir()) == []
+
+
+def test_a_demo_records_its_owner(system_tmp: Path) -> None:
+    """Its directory holds the PID of the process it belongs to."""
+    with temporary_demo(size=MIN_SIZE) as demo:
+        assert (demo.root / OWNER_FILE).read_text(encoding="ascii") == f"{os.getpid()}\n"
+
+
+def dead_pid() -> int:
+    """Return the PID of a process that has run and ended."""
+    ended = subprocess.run(  # noqa: S603 - runs this interpreter on a fixed one-liner
+        [sys.executable, "-c", "import os; print(os.getpid())"],
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    return int(ended.stdout)
+
+
+def test_only_directories_whose_owner_is_gone_are_swept(system_tmp: Path, tmp_path: Path) -> None:
+    """A demo first removes the directories killed runs left (SIGKILL can't be caught), and
+    nothing else: not a running demo's, not one with no owner recorded yet, not one whose
+    record isn't a PID, not a file or a symbolic link, and not another name."""
+    gone = dead_pid()
+
+    def directory(name: str, owner: str | None) -> Path:
+        path = system_tmp / name
+        (path / "vault").mkdir(parents=True)
+        if owner is not None:
+            (path / OWNER_FILE).write_text(owner, encoding="ascii")
+        return path
+
+    killed = directory(f"{TEMPORARY_PREFIX}killed", f"{gone}\n")
+    kept = [
+        directory(f"{TEMPORARY_PREFIX}running", f"{os.getpid()}\n"),
+        directory(f"{TEMPORARY_PREFIX}just-made", None),
+        directory(f"{TEMPORARY_PREFIX}garbled", "a pid\n"),
+        directory(f"{TEMPORARY_PREFIX}zero", "0\n"),
+        directory(f"{TEMPORARY_PREFIX}negative", "-1\n"),
+        directory(f"{TEMPORARY_PREFIX}too-big", "99999999999\n"),
+        directory("another-name", f"{gone}\n"),
+    ]
+    plain = system_tmp / f"{TEMPORARY_PREFIX}a-file"
+    plain.write_text(f"{gone}\n", encoding="ascii")
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "vault").mkdir(parents=True)
+    (elsewhere / OWNER_FILE).write_text(f"{gone}\n", encoding="ascii")
+    link = system_tmp / f"{TEMPORARY_PREFIX}a-link"
+    link.symlink_to(elsewhere, target_is_directory=True)
+
+    assert mailbox.remove_stale_demos(system_tmp) == [killed]
+    assert not killed.exists()
+    assert all(path.is_dir() for path in kept)
+    assert plain.is_file() and link.is_symlink() and (elsewhere / "vault").is_dir()
+
+    directory(f"{TEMPORARY_PREFIX}killed-again", f"{gone}\n")
+    with temporary_demo(size=MIN_SIZE) as demo:
+        left = sorted(path.name for path in system_tmp.iterdir() if path != demo.root)
+    assert f"{TEMPORARY_PREFIX}killed-again" not in left
+    assert len(left) == len(kept) + 2
 
 
 # Gmail's folder size limits.
