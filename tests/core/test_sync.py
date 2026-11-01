@@ -1996,26 +1996,41 @@ def the_minimal_row(cache: sqlite3.Connection) -> sqlite3.Row:
     return row
 
 
-@pytest.mark.parametrize("gmail", [False, True], ids=["plain", "gmail"])
+#: A message with no Message-ID. Off Gmail it has no identity, in a minimal row as in a header row.
+NO_MESSAGE_ID = crlf("From: Ines Moreau <ines@example.com>\nSubject: No id\n\nHello.\n")
+
+
+@pytest.mark.parametrize(
+    ("gmail", "raw", "subject"),
+    [
+        pytest.param(False, note(1), "Note 1", id="plain"),
+        pytest.param(True, note(1), "Note 1", id="gmail"),
+        pytest.param(False, NO_MESSAGE_ID, "No id", id="no-message-id"),
+    ],
+)
 def test_a_minimal_row_whose_headers_now_read_becomes_a_header_row(
     cache: sqlite3.Connection,
     clock: Clock,
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
     gmail: bool,
+    raw: bytes,
+    subject: str,
 ) -> None:
     """A retry gives a message the header row it lacked, in place of its minimal row.
 
     New mail makes the next sync look in the folder, and the retry asks for the minimal row's
     header row alone, after the new mail's. The row keeps its place and its identity, so it still
     matches the message's other rows and its vault copy, and it holds what a header row fetched
-    afresh holds, column for column. It isn't new mail: the folder's new count is the mail that
-    arrived. The log names its UID. Once it is read, the folder has nothing left to retry.
+    afresh holds, column for column. That holds for a message with no Message-ID too, whose
+    identity is NULL off Gmail, before the retry and after. It isn't new mail: the folder's new
+    count is the mail that arrived. The log names its UID. Once it is read, the folder has
+    nothing left to retry.
     """
     server = FakeImapServer(gmail=True) if gmail else plain_server()
     folder = "[Gmail]/All Mail" if gmail else "INBOX"
-    for number in range(3):
-        server.add_message("INBOX", note(number), flags={"\\Seen"}, internal_date=WHEN)
+    for message in (note(0), raw, note(2)):
+        server.add_message("INBOX", message, flags={"\\Seen"}, internal_date=WHEN)
     assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2})).swept
     before = the_minimal_row(cache)
     server.add_message("INBOX", note(3), internal_date=WHEN)
@@ -2031,8 +2046,13 @@ def test_a_minimal_row_whose_headers_now_read_becomes_a_header_row(
     assert server.calls.count("fetch_identities") == 0
     after = messages(cache, folder)[1]
     assert (after["id"], after["uid"], after["unreadable_headers"]) == (before["id"], 2, 0)
-    assert after["identity"] == before["identity"] is not None
-    assert after["subject"] == "Note 1"
+    identity = message_identity(  # None for the message with no Message-ID.
+        gm_msgid=before["gm_msgid"],
+        message_id=parse_header_fields(raw).get("message-id"),
+        size=len(raw),
+    )
+    assert after["identity"] == before["identity"] == identity
+    assert after["subject"] == subject
     assert folder_row(cache, folder)["last_header_retry"] == stamp(clock)
     assert f"read the header row of UID 2 of {folder}" in caplog.text
     clean = connect(tmp_path / "clean.db", CACHE)
