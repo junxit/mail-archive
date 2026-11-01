@@ -6,12 +6,18 @@ window, move the cursor or rewrite what was printed before it, and a bidirection
 subject or a sender's name could make it display reordered. :func:`safe_text` removes them, so
 such text prints inert (docs/decisions.md, D20).
 
-The CLI passes every server-supplied string through it, folder names included. The TUI does the
-same, and renders the result as Rich ``Text``, never as markup.
+A line break in a one-line field could forge a line of output, such as a sync summary the
+server made up. :func:`safe_line`, the variant for one-line fields (subjects, names, addresses,
+folder names, file names and server messages), also replaces each line break with a space.
+Bodies keep theirs, through :func:`safe_text`.
+
+The CLI prints every server-supplied string through :func:`safe_line`, folder names included.
+The TUI does the same, and renders the result as Rich ``Text``, never as markup.
 
 Typical usage example:
 
-    print(f"{safe_text(folder.name)}: {count} new")
+    print(f"{safe_line(folder.name)}: {count} new")
+    print(safe_text(body))
 """
 
 import re
@@ -24,6 +30,9 @@ import re
 _CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 # Unpaired surrogates: a malformed modified UTF-7 name can decode to one, and printing one raises.
 _SURROGATES = re.compile(r"[\ud800-\udfff]")
+# What safe_line() replaces with a space: a CRLF, as one line break, then CR, LF, NEXT LINE
+# (U+0085), LINE SEPARATOR (U+2028) and PARAGRAPH SEPARATOR (U+2029).
+_LINE_BREAKS = re.compile(r"\r\n|[\r\n\x85\u2028\u2029]")
 
 
 def safe_text(text: str) -> str:
@@ -34,6 +43,9 @@ def safe_text(text: str) -> str:
     U+202E and U+2066 to U+2069. Unpaired surrogates, which can't be printed, become U+FFFD.
     Everything else is kept as it was.
 
+    This is the sanitizer for bodies, which keep their newlines and tabs. A one-line field goes
+    through :func:`safe_line` instead.
+
     Args:
         text: Text from mail or a server.
 
@@ -41,3 +53,21 @@ def safe_text(text: str) -> str:
         The text without those characters.
     """
     return _SURROGATES.sub("\ufffd", _CONTROLS.sub("", text))
+
+
+def safe_line(text: str) -> str:
+    """Make an untrusted one-line field safe to print, on one line, in a terminal.
+
+    For subjects, names, addresses, folder names, file names and server messages. Each line
+    break (CR, LF, U+0085, U+2028 and U+2029) becomes a space, a CRLF counting as one, so the
+    text can't forge extra lines of output. Then :func:`safe_text` does the rest. The line
+    breaks are replaced first, because it would strip CR and U+0085, which are controls,
+    instead of leaving a space. Tabs are kept.
+
+    Args:
+        text: A one-line field from mail or a server.
+
+    Returns:
+        The text, safe to print and on one line.
+    """
+    return safe_text(_LINE_BREAKS.sub(" ", text))

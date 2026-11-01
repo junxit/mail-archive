@@ -398,7 +398,7 @@ mail-archive/
 │   │   ├── migrations/  the databases' schemas, as numbered SQL files (cache/ for cache.db)
 │   │   ├── models.py    what IMAP sessions return: folders, header rows, messages
 │   │   ├── sync.py      sync: the header cache, complete sweeps and the per-account lock
-│   │   └── text.py      safe_text(), which makes mail and server text safe to print
+│   │   └── text.py      safe_text() and safe_line(), which make mail and server text safe to print
 │   ├── demo/
 │   │   ├── fake_server.py  an in-memory IMAP server, for tests and --demo
 │   │   └── generator.py    synthetic mail for the tests, benchmarks and demo mailbox
@@ -494,4 +494,6 @@ this section will say how to remove it.
   the header cache, arrives with `sync`; it is disposable, and safe to delete.
 - **Server text is untrusted.** Folder names, subjects and anything else from a server or from
   mail can hold escape sequences and other control characters. They are stripped before such
-  text reaches the terminal ([decisions D20](docs/decisions.md#d20-untrusted-text)).
+  text reaches the terminal, and a line break in a folder name, a subject or a server's message
+  becomes a space, so it can't forge lines of output
+  ([decisions D20](docs/decisions.md#d20-untrusted-text)).

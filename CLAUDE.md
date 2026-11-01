@@ -46,6 +46,9 @@ Status lives on the GitHub milestones, not in these docs.
   - Sync and archive use only the read-only IMAP session.
 - **Untrusted text (D20).** Mail and server strings go through `safe_text()` before reaching the
   terminal, and are rendered as Rich `Text`, never as markup.
+  - One-line fields (subjects, names, addresses, folder names, file names and server messages)
+    go through `safe_line()` instead, which also replaces each line break with a space. Bodies
+    keep theirs, through `safe_text()`.
 - **Vault files (D2).**
   - Each file holds exactly the bytes the server returned; never rewrite them.
   - Names are `<uidvalidity>-<uid>:2,<FLAGS>.eml`, and readers also accept `;`.
