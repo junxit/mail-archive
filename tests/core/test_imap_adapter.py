@@ -702,6 +702,23 @@ def test_a_folder_listed_twice_as_sent_is_one_folder(
     assert b'STATUS "Archive" (' in server.received
 
 
+def test_inbox_in_any_spelling_is_one_folder(
+    server: ScriptedServer, session: ReadOnlyImapSession, caplog: pytest.LogCaptureFixture
+) -> None:
+    """INBOX in any case names the one INBOX (RFC 3501, section 5.1), which opens as INBOX."""
+    server.replies["LIST"] = reply(
+        b'* LIST (\\HasNoChildren) "/" INBOX\r\n* LIST () "/" Inbox\r\n* LIST () "/" Sent\r\n'
+    )
+    with caplog.at_level(logging.WARNING, logger="mail_archive"):
+        folders = session.list_folders()
+
+    assert [folder.name for folder in folders] == ["INBOX", "Sent"]
+    assert folders[0].attributes == {"\\HasNoChildren"}
+    assert caplog.text == ""
+    session.status("Inbox")
+    assert b'STATUS "INBOX" (' in server.received
+
+
 def test_search_reads_esearch_ranges_and_plain_search(monkeypatch: pytest.MonkeyPatch) -> None:
     """With ESEARCH the UIDs come as ranges; without it, as a list. Both come back sorted."""
     for after_login in (AFTER_LOGIN, AFTER_LOGIN.replace(" ESEARCH", "")):

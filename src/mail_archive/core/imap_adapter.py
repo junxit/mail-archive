@@ -652,8 +652,9 @@ class ReadOnlyImapSession:
         """List every folder, with ``LIST "" "*"``.
 
         A folder listed twice under the same name, byte for byte, is one folder, and listed
-        once. But two folders can have names that decode alike, such as ``&2AA-``, which isn't
-        valid modified UTF-7 and so is read as written, and ``&-2AA-``. Both are listed, with a
+        once; so is INBOX in any spelling, which names the one INBOX (RFC 3501, section 5.1).
+        But two folders can have names that decode alike, such as ``&2AA-``, which isn't valid
+        modified UTF-7 and so is read as written, and ``&-2AA-``. Both are listed, with a
         warning, and until a LIST no longer shows both, a command naming them raises
         :class:`ImapCommandError` rather than pick one.
 
@@ -666,11 +667,13 @@ class ReadOnlyImapSession:
         sent: set[bytes] = set()
         ambiguous: set[str] = set()
         for attributes, delimiter, wire in rows:
+            name = _folder_name(wire)
             raw = wire.encode() if isinstance(wire, str) else wire
+            if name == "INBOX":
+                raw = b"INBOX"  # Commands call it that, however LIST spells it (_wire_name).
             if raw in sent:
                 continue  # The same folder, listed again.
             sent.add(raw)
-            name = _folder_name(wire)
             if listed.setdefault(name, raw) != raw:
                 ambiguous.add(name)
             folders.append(
