@@ -11,13 +11,17 @@ instead of hanging the test.
     client = GuardedIMAPClient("imap.example.test", 143, ssl=False)
 
 It speaks only enough IMAP for those tests, and no TLS.
+
+:func:`dovecot_header_fields` and :func:`cyrus_header_fields` answer
+``BODY[HEADER.FIELDS (...)]`` as those servers pick fields, so a test can check what a reader
+makes of each one's answer.
 """
 
 import base64
 import binascii
 import io
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
 #: What the server announces before login.
 CAPABILITIES = "IMAP4rev1 LITERAL+ ID ENABLE IDLE STARTTLS AUTH=PLAIN"
@@ -321,6 +325,91 @@ class ScriptedServer:
                 return b'* ESEARCH (TAG "%s") UID ALL 3,5:6\r\n' % _b(tag) + ok
             return b"* SEARCH 6 3 5\r\n" + ok
         return ok
+
+
+def dovecot_header_fields(raw: bytes, names: Iterable[str]) -> bytes:
+    """Answer ``BODY[HEADER.FIELDS (...)]`` as Dovecot 2.4.5 picks fields, read from its source.
+
+    Its header parser (``src/lib-mail/message-header-parser.c``) names a field by the bytes
+    before its line's first colon, less the spaces and tabs just before that colon, and gives a
+    line without a colon no name. Its header filter compares names as C strings, without regard
+    to case, so a NUL ends a name. A line that starts with a space or a tab continues its field,
+    and the first empty line ends the header. The answer holds each field picked, with its
+    folding, in order, then the blank line that ends a header, which Dovecot adds when the
+    message lacks it. Every line ends in CRLF, and a NUL goes out as 0x80, as Dovecot sends it.
+
+    Args:
+        raw: The message.
+        names: The field names asked for.
+
+    Returns:
+        The section.
+    """
+    wanted = {name.lower().encode() for name in names}
+    picked: list[bytes] = []
+    matched = False
+    for line in _header_lines(raw):
+        if line[:1] in (b" ", b"\t"):
+            if matched:
+                picked.append(line)
+            continue
+        name, colon, _ = line.partition(b":")
+        matched = bool(colon) and name.rstrip(b" \t").split(bytes([0]))[0].lower() in wanted
+        if matched:
+            picked.append(line)
+    sent = (line.replace(bytes([0]), bytes([0x80])) for line in picked)
+    return b"".join(line + b"\r\n" for line in sent) + b"\r\n"
+
+
+def cyrus_header_fields(raw: bytes, names: Iterable[str]) -> bytes:
+    """Answer ``BODY[HEADER.FIELDS (...)]`` as Cyrus picks fields, read from its source.
+
+    ``message_pruneheader()`` in ``imap/message.c`` keeps a field only when the bytes before
+    its line's first colon are a name asked for, exactly, without regard to case. A line that
+    starts with a space or a tab continues its field, and one that starts with CR ends the
+    header. The answer holds each field kept, with its folding, in order, then CRLF, the blank
+    line that ends a header. Every line ends in CRLF, as Cyrus stores them.
+
+    Args:
+        raw: The message.
+        names: The field names asked for.
+
+    Returns:
+        The section.
+    """
+    wanted = {name.lower().encode() for name in names}
+    picked: list[bytes] = []
+    matched = False
+    for line in _header_lines(raw):
+        if line[:1] == b"\r":
+            break
+        if line[:1] in (b" ", b"\t"):
+            if matched:
+                picked.append(line)
+            continue
+        name, colon, _ = line.partition(b":")
+        matched = bool(colon) and name.lower() in wanted
+        if matched:
+            picked.append(line)
+    return b"".join(line + b"\r\n" for line in picked) + b"\r\n"
+
+
+def _header_lines(raw: bytes) -> list[bytes]:
+    """Split a message's header into lines, as Dovecot and Cyrus read them.
+
+    Args:
+        raw: The message.
+
+    Returns:
+        Each line before the first empty one, without its LF or the CR before it.
+    """
+    lines = []
+    for line in raw.split(b"\n"):
+        line = line.removesuffix(b"\r")
+        if not line:
+            break
+        lines.append(line)
+    return lines
 
 
 def _plain_accepted(response: bytes) -> bool:

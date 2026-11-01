@@ -161,8 +161,11 @@ TWO_IDS = with_message_ids(
 #: Messages whose Message-ID fields a reader could take in more than one way, by name, each with
 #: the Message-ID that its identity uses: its first Message-ID field, unfolded and normalized, as
 #: core/vault.py reads it from the message's bytes, even when that field is empty or holds no
-#: ID it can read and another field follows. A field name in any letter case counts, and so does
-#: one with white space before its colon, as RFC 5322's obsolete syntax allows.
+#: ID it can read and another field follows. A field name counts in any letter case, but only
+#: as written: one with a space, a tab, a form feed or a CR before its colon, or a vertical tab
+#: before its name, is another field, so the plain one after it is the message's first. Servers
+#: differ on those: for HEADER.FIELDS (MESSAGE-ID), Dovecot returns the ones with a space or a
+#: tab before the colon, and Cyrus none of them.
 MESSAGE_ID_CASES: dict[str, tuple[bytes, str | None]] = {
     "two": (TWO_IDS, "<first-of-two@example.com>"),
     "empty-first": (
@@ -210,6 +213,38 @@ MESSAGE_ID_CASES: dict[str, tuple[bytes, str | None]] = {
             "Message-ID : <spaced@example.com>",
             "Message-ID: <unspaced@example.com>",
         ),
-        "<spaced@example.com>",
+        "<unspaced@example.com>",
+    ),
+    "tab-before-colon": (
+        with_message_ids(
+            "Tab before colon",
+            f"Message-ID{chr(0x09)}: <tabbed@example.com>",
+            "Message-ID: <after-a-tab@example.com>",
+        ),
+        "<after-a-tab@example.com>",
+    ),
+    "form-feed-before-colon": (
+        with_message_ids(
+            "Form feed before colon",
+            f"Message-ID{chr(0x0C)}: <form-feed@example.com>",
+            "Message-ID: <after-a-form-feed@example.com>",
+        ),
+        "<after-a-form-feed@example.com>",
+    ),
+    "cr-before-colon": (
+        with_message_ids(
+            "CR before colon",
+            f"Message-ID{chr(0x0D)}: <carriage-return@example.com>",
+            "Message-ID: <after-a-carriage-return@example.com>",
+        ),
+        "<after-a-carriage-return@example.com>",
+    ),
+    "vertical-tab-before-name": (
+        with_message_ids(
+            "Vertical tab before name",
+            f"{chr(0x0B)}Message-ID: <vertical-tab@example.com>",
+            "Message-ID: <after-a-vertical-tab@example.com>",
+        ),
+        "<after-a-vertical-tab@example.com>",
     ),
 }

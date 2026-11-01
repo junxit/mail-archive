@@ -470,15 +470,36 @@ def iter_header_fields(header: bytes) -> Iterator[tuple[str, bytes]]:
     """Split a message's header into its fields, in order.
 
     Stops at the first empty line, which ends the header, so a whole message can be passed.
-    Lines that aren't fields are skipped.
+    Lines that aren't fields are skipped. A name is read loosely, with the white space around
+    it stripped, which suits fields that are only shown or counted. A Message-ID field, which a
+    message's identity uses, is matched strictly instead (:func:`message_id_fields`).
 
     Args:
         header: The header, or the whole message.
 
     Yields:
-        ``(name, value)`` pairs: the field name lowercased, and the raw value with its folding.
+        ``(name, value)`` pairs: the field name stripped and lowercased, and the raw value with
+        its folding.
     """
-    name: str | None = None
+    for name, value in _raw_header_fields(header):
+        yield name.strip().decode("ascii", "replace").lower(), value
+
+
+def _raw_header_fields(header: bytes) -> Iterator[tuple[bytes, bytes]]:
+    """Split a message's header into its fields, in order, each name exactly as written.
+
+    Each line ends at LF, less the CR before it. A line that starts with a space or a tab
+    continues the field before it; a line without a colon is no field, and neither are the
+    lines that continue it. The first empty line ends the header.
+
+    Args:
+        header: The header, or the whole message.
+
+    Yields:
+        ``(name, value)`` pairs: the bytes before the line's first colon, and the raw value
+        with its folding.
+    """
+    name: bytes | None = None
     value: list[bytes] = []
     for line in header.split(b"\n"):
         line = line.removesuffix(b"\r")
@@ -490,7 +511,7 @@ def iter_header_fields(header: bytes) -> Iterator[tuple[str, bytes]]:
         if name is not None:
             yield name, b"".join(value)
         field, colon, rest = line.partition(b":")
-        name = field.strip().decode("ascii", "replace").lower() if colon else None
+        name = field if colon else None
         value = [rest]
     if name is not None:
         yield name, b"".join(value)
@@ -515,7 +536,17 @@ def parse_header_fields(block: bytes) -> dict[str, str]:
 
 
 def message_id_fields(header: bytes) -> list[str]:
-    """List a header's Message-ID fields, as ``BODY[HEADER.FIELDS (MESSAGE-ID)]`` holds them.
+    """List a header's Message-ID fields, matched strictly by name.
+
+    A field is a Message-ID field when its name, the bytes before its line's first colon, is
+    ``Message-ID`` in any letter case, with nothing stripped: no white space before the colon,
+    and no other byte before or after the name. Servers differ on what else counts as one in
+    ``BODY[HEADER.FIELDS (MESSAGE-ID)]``. Dovecot also returns a field whose name has spaces or
+    tabs before its colon, and Cyrus, which Fastmail runs, only the exact name, as their sources
+    read. Both return every field this matches, in order and with its folding, so the first one
+    read from the section either sends is the first one read from the message's bytes: a field
+    that one returns and this skips is skipped in the bytes too. A looser match, such as
+    stripping the white space around a name, would read a field there that Cyrus never sends.
 
     RFC 5322 allows one. With more, servers differ on which one their ``ENVELOPE`` reports
     (Dovecot's reports the last), so a message's identity takes the first
@@ -529,17 +560,19 @@ def message_id_fields(header: bytes) -> list[str]:
         an empty string.
     """
     return [
-        unfold(value) or "" for name, value in iter_header_fields(header) if name == "message-id"
+        unfold(value) or ""
+        for name, value in _raw_header_fields(header)
+        if name.lower() == b"message-id"
     ]
 
 
 def first_message_id(header: bytes) -> str | None:
     """Read a header's first Message-ID field: the one a message's identity uses.
 
-    The vault reads a message's Message-ID from its bytes the same way
-    (:func:`mail_archive.core.vault.message_id_of`), so a message's header rows, its identity
-    rows and its vault copy agree, whichever field the server's ``ENVELOPE`` reports when there
-    are two.
+    Header rows and identity rows read it from the header section their fetch returns, and the
+    vault from the message's bytes (:func:`mail_archive.core.vault.message_id_of`), all with
+    this function and its strict match by name (:func:`message_id_fields`). So they agree,
+    whichever field the server's ``ENVELOPE`` reports when there are two.
 
     Args:
         header: The header lines, as ``BODY[HEADER.FIELDS (...)]`` holds them, or the whole

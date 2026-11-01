@@ -1,6 +1,7 @@
 """Tests for the session protocol's errors and the helpers that every implementation shares."""
 
 import random
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
@@ -20,6 +21,12 @@ from mail_archive.core.imap import (
     unfold,
 )
 from mail_archive.core.vault import message_id_of
+from tests.scripted_imap import cyrus_header_fields, dovecot_header_fields
+
+#: How two servers pick the fields of ``BODY[HEADER.FIELDS (...)]``, as their sources read.
+PICKERS = {"dovecot": dovecot_header_fields, "cyrus": cyrus_header_fields}
+
+TAB, VT, FF, CR, NUL = (bytes([code]) for code in (9, 11, 12, 13, 0))
 
 
 def test_errors_share_one_base_class() -> None:
@@ -238,6 +245,58 @@ def test_message_id_fields_lists_every_message_id_field() -> None:
     assert message_id_fields(b"\r\n") == []
 
 
+def test_message_id_fields_match_a_name_exactly_in_any_letter_case() -> None:
+    """A field counts only when the bytes before its colon are Message-ID, in any letter case.
+
+    Nothing is stripped: white space before the colon, or any other byte around the name, makes
+    another field, as Cyrus reads it, though iter_header_fields() strips the white space.
+    """
+    header = (
+        b"Message-ID : <spaced@example.com>\r\n"
+        b"Message-ID\t: <tabbed@example.com>\r\n"
+        b"MESSAGE-id: <mixed@example.com>\r\n"
+        b"\r\n"
+    )
+    assert message_id_fields(header) == ["<mixed@example.com>"]
+    assert [name for name, _ in iter_header_fields(header)] == ["message-id"] * 3
+
+
+#: Message-ID fields written with something more before their colon, or before their name.
+#: Dovecot returns those with spaces or tabs before the colon for HEADER.FIELDS (MESSAGE-ID),
+#: and those with a NUL after the name, which ends a name for it; Cyrus returns none of them.
+ODD_NAMES = {
+    "space-before-colon": b"Message-ID ",
+    "tab-before-colon": b"Message-ID" + TAB,
+    "ff-before-colon": b"Message-ID" + FF,
+    "cr-before-colon": b"Message-ID" + CR,
+    "vt-before-name": VT + b"Message-ID",
+    "nul-after-name": b"Message-ID" + NUL,
+}
+
+
+@pytest.mark.parametrize("pick", PICKERS.values(), ids=PICKERS.keys())
+@pytest.mark.parametrize("name", ODD_NAMES.values(), ids=ODD_NAMES.keys())
+@pytest.mark.parametrize("then_plain", [False, True], ids=["alone", "then-plain"])
+def test_a_field_with_more_around_its_name_is_no_message_id_on_any_server(
+    pick: Callable[[bytes, list[str]], bytes], name: bytes, then_plain: bool
+) -> None:
+    """The vault and a server's section agree that an odd field isn't the message's Message-ID.
+
+    Read from what Dovecot or Cyrus returns for HEADER.FIELDS (MESSAGE-ID), the first Message-ID
+    field is the one the vault reads from the message's bytes: none when the odd field is the
+    only one, the plain one when one follows. A reader that stripped the name, as the vault's
+    used to, would read the odd field from the bytes, which Cyrus never returns, and Dovecot
+    returns only some of.
+    """
+    lines = [b"Subject: Hi", name + b": <odd@example.com>"]
+    if then_plain:
+        lines.append(b"Message-ID: <plain@example.com>")
+    raw = b"".join(line + b"\r\n" for line in lines) + b"\r\nHello.\r\n"
+    expected = "<plain@example.com>" if then_plain else None
+    assert message_id_of(raw) == expected
+    assert normalize_message_id(first_message_id(pick(raw, ["MESSAGE-ID"]))) == expected
+
+
 @pytest.mark.parametrize(
     ("header", "expected"),
     [
@@ -263,13 +322,18 @@ def test_first_message_id_takes_the_first_field_empty_or_not(
 
 
 # Pieces of headers that read their Message-ID fields in different ways: names in any letter
-# case or with white space before the colon, values empty, folded, bare, broken or 8-bit,
-# other fields between them, and line endings of CRLF or LF alone.
+# case, or with white space, a form feed or a CR before the colon, or a vertical tab before the
+# name; values empty, folded, bare, broken or 8-bit; other fields between them; and line endings
+# of CRLF or LF alone.
 _NAMES = (
     b"Message-ID",
     b"message-id",
     b"MESSAGE-ID",
     b"Message-Id ",
+    b"Message-ID" + TAB,
+    b"Message-ID" + FF,
+    b"Message-ID" + CR,
+    VT + b"Message-ID",
     b"Message-IDs",
     b"X-Message-ID",
 )
@@ -291,11 +355,13 @@ _OTHERS = (b"Subject: Hi", b"References: <r@example.com>", b"not a field", b" st
 
 
 def test_first_message_id_reads_any_header_as_the_vault_does() -> None:
-    """A few thousand random headers: first_message_id() and the vault agree on each.
+    """A few thousand random headers: each server's section gives the vault's Message-ID.
 
-    Normalized, the first Message-ID field is what core/vault.py's message_id_of() reads from
-    the same bytes. The rows read it from the header section a server returns, which the
-    contract suite checks gives the same Message-ID as BODY.PEEK[] does, on every server.
+    The vault reads a message's Message-ID from its bytes (message_id_of()), and header rows
+    read it from the HEADER.FIELDS (MESSAGE-ID) section the server returns. For each header,
+    the first Message-ID field read from what Dovecot or Cyrus would return, normalized, is
+    the vault's, and so is the one read from the message itself. The contract suite checks the
+    same on Dovecot itself.
     """
     rng = random.Random(68)  # noqa: S311 - test data, not secrets
     for _ in range(3_000):
@@ -307,4 +373,8 @@ def test_first_message_id_reads_any_header_as_the_vault_does() -> None:
             for _ in range(rng.randint(0, 5))
         ]
         message = ending.join(lines) + ending + ending + b"Message-ID: <body@example.com>" + ending
-        assert normalize_message_id(first_message_id(message)) == message_id_of(message), message
+        expected = message_id_of(message)
+        assert normalize_message_id(first_message_id(message)) == expected, message
+        for name, pick in PICKERS.items():
+            section = pick(message, ["MESSAGE-ID"])
+            assert normalize_message_id(first_message_id(section)) == expected, (name, message)

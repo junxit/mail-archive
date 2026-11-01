@@ -370,15 +370,23 @@ each folder in an account:
    the newest message even when nothing is new.
 
    A row's Message-ID, and with it the row's identity, is the message's first Message-ID field
-   in that header section, as the vault reads it from the message's bytes (`message_id_of()` in
-   `core/vault.py`): folded, it is unfolded; empty, or holding no ID that can be read, it means
-   none, even when another field follows. `ENVELOPE` reports a Message-ID too, kept for display,
-   but RFC 5322 allows one, and with two, servers differ on which one `ENVELOPE` reports,
-   Dovecot's the last. So a message's header rows, its minimal rows and its vault copy share one
-   identity on every server (#68), and the field costs no command more. A header section that
-   is missing, or doesn't end in the blank line that ends a header, as an empty one or one cut
-   short doesn't, even at the end of a line, may have lost the Message-ID or the end of it, so
-   its header row can't be read.
+   in that header section, read as the vault reads it from the message's bytes, with the same
+   function (`first_message_id()` in `core/imap.py`, which `message_id_of()` in `core/vault.py`
+   calls): folded, it is unfolded; empty, or holding no ID that can be read, it means none, even
+   when another field follows. A field counts only when the bytes before its colon are
+   `Message-ID`, in any letter case, with nothing stripped. Servers differ on what else
+   `HEADER.FIELDS (MESSAGE-ID)` returns: Dovecot also a field with spaces or tabs before its
+   colon, and Cyrus, which Fastmail runs, only the exact name, as their sources read. Both
+   return every field named exactly so, in order, so the first one in either's section is the
+   first one in the bytes; a looser reading would take a field there, such as `Message-ID :`,
+   that Cyrus never returns. `ENVELOPE` reports a Message-ID too, kept for display, but RFC 5322
+   allows one, and with two, servers differ on which one `ENVELOPE` reports, Dovecot's the last.
+   So on Dovecot, as the contract suite checks, and on Cyrus, as its source reads, a message's
+   header rows, its minimal rows and its vault copy share one identity (#68). Other servers
+   aren't tested here: one whose `HEADER.FIELDS` left out a field named exactly Message-ID would
+   split them. The field costs no command more. A header section that is missing, or doesn't end
+   in the blank line that ends a header, as an empty one or one cut short doesn't, even at the
+   end of a line, may have lost the Message-ID or the end of it, so its header row can't be read.
 
    A message whose header row can't be read, because its reply can't be parsed or its header
    section isn't whole, or can't be stored, because it holds a number too large or text that

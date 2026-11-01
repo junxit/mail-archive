@@ -361,8 +361,10 @@ def test_a_message_has_one_identity_in_its_rows_and_its_vault_copy(
 
     Each takes the first Message-ID field, as core/vault.py reads it from what BODY.PEEK[]
     returns (message_id_of() and vault_identity()), so they give the message one identity, on
-    any server: whichever field its ENVELOPE reports when there are two, Dovecot's the last,
-    and however the first is written, folded, empty or holding no ID that can be read. Off
+    each server here: whichever field its ENVELOPE reports when there are two, Dovecot's the
+    last, and however the fields are written. The first may be folded, empty or hold no ID that
+    can be read, and a field may have something more around its name, which makes it no
+    Message-ID field, though Dovecot's HEADER.FIELDS (MESSAGE-ID) returns some such fields. Off
     Gmail that identity is the key "only copy" (#6) matches by; on Gmail it is the X-GM-MSGID,
     and the Message-ID columns still agree.
     """
