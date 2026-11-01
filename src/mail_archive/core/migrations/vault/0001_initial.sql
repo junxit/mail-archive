@@ -10,9 +10,8 @@
 -- directory it maps to under Maildir/<account>/ (decisions D2). A mapping is chosen once; only
 -- rebuild-index changes it, to record a directory renamed in letter case, or by a character a
 -- disk ignores, and its subfolders' paths with it. Two sibling folders that a case-insensitive
--- disk would treat as one, such as
--- "Work" and "work", get directories that it keeps apart, and this table is where that is
--- recorded.
+-- disk would treat as one, such as "Work" and "work", get directories that it keeps apart, and
+-- this table is where that is recorded.
 CREATE TABLE folders (
     id INTEGER PRIMARY KEY,
     account TEXT NOT NULL,
@@ -20,13 +19,16 @@ CREATE TABLE folders (
     segments TEXT NOT NULL,     -- the name split at the server's hierarchy delimiter
     -- The name as the server lists it. NULL for a row that rebuild-index made from a directory,
     -- until a server folder confirms it; such a row's segments are what its directory decodes
-    -- to, which a disk that lists names decomposed (HFS+, exFAT, FAT32) may have rewritten.
+    -- to, which a disk that lists names decomposed (HFS+, exFAT, FAT32) may have rewritten, so
+    -- they can be another folder's exactly: which folder it belongs to is told from its files.
     name TEXT,
     path TEXT NOT NULL,         -- the directory, relative to Maildir/<account>/, "/" between levels
     path_key TEXT NOT NULL,     -- the path as a case- and normalization-insensitive disk sees it
-    UNIQUE (account, segments),
     UNIQUE (account, path_key)
 ) STRICT;
+
+-- One confirmed row per server folder; an unconfirmed one may share its levels until then.
+CREATE UNIQUE INDEX folders_by_levels ON folders (account, segments) WHERE name IS NOT NULL;
 
 -- One row per message file in the vault: where it came from, and what it held when written.
 CREATE TABLE messages (
@@ -169,4 +171,5 @@ DROP INDEX messages_by_gm_msgid;
 DROP INDEX messages_by_sha256;
 DROP INDEX messages_by_identity;
 DROP TABLE messages;
+DROP INDEX folders_by_levels;
 DROP TABLE folders;

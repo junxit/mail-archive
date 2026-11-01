@@ -122,7 +122,7 @@ def test_archived_files_are_byte_identical_to_body_peek_on_dovecot(
         plan = start_archive(vault, vault_db, cache, ACCOUNT)
         assert plan.job is not None and plan.pending == SIZE
         with dovecot.connect() as session:
-            result = run_archive(session, vault, vault_db, plan.job, listed=plan.listed)
+            result = run_archive(session, vault, vault_db, plan)
         assert (result.state, result.archived, result.failed) == (JobState.DONE, SIZE, 0)
         assert result.size_mismatches == 0  # Dovecot's RFC822.SIZE is the bytes' length.
         report = doctor(vault, vault_db)

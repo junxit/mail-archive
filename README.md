@@ -345,10 +345,10 @@ archive = "e"            # saved now; the TUI starts using [keys] in Phase 1 (#7
 | `accounts[].name` | The name the app shows | the id |
 | `accounts[].email` | The account's address | required |
 | `accounts[].color` | The account's color, as `#rrggbb` | one of six, chosen by the id |
-| `accounts[].host` | The IMAP server | required |
+| `accounts[].host` | The IMAP server, with no spaces, `/` or control characters | required |
 | `accounts[].port` | The IMAP port | 993, or 143 with STARTTLS |
 | `accounts[].tls` | `implicit` (TLS from the start) or `starttls`. Unencrypted IMAP isn't offered | `implicit` |
-| `accounts[].username` | The IMAP login | the email address |
+| `accounts[].username` | The IMAP login, with no control characters or line breaks | the email address |
 | `accounts[].password_cmd` | A command that prints the password (see Passwords) | none: the keychain |
 | `keys.<action>` | A key for a TUI action, such as `archive = "e"` | the built-in keys |
 
@@ -457,17 +457,21 @@ can be on an external drive. Unlike the header cache, it is not disposable.
   named `cur`, `new` or `tmp`. So a folder named `A:B` is the directory `A%3AB`. A level too
   long for a directory name once encoded can't be archived, and archive names its messages as
   failed: over 255 bytes, or 255 bytes decomposed (HFS+ keeps names decomposed, and a copy of
-  the vault on Linux keeps them so), or 255 decomposed characters, as HFS+ counts. Every level is a directory of its own: the vault never writes through
-  a symbolic link, and doctor and rebuild-index don't look through one.
+  the vault on Linux keeps them so), or 255 decomposed characters, as HFS+ counts. Every level
+  is a directory of its own: the vault never writes through a symbolic link, and doctor and
+  rebuild-index don't look through one.
 - **Folders that differ only by case.** macOS's disks usually treat `Work` and `work` as one name,
   so when a server has both, the second gets a directory with each of its letters written as
   `%XX`, such as `%77%6F%72%6B`. The same goes for names that differ only in Unicode
   normalization, or by an invisible character that HFS+ ignores. Which directory each folder has
   is recorded in `vault.db`; it changes only when you rename a directory in letter case and
   `rebuild-index` records the new name. After `vault.db` is lost, `rebuild-index` records each
-  directory as its name reads, and a server folder whose name differs from it only in case or
-  normalization takes it back, unless the server also has a folder of exactly that name, which
-  keeps it.
+  directory as its name reads, which a disk may have rewritten, and the next archive gives it to
+  the server folder its files came from: each file's name holds the UIDVALIDITY and UID it was
+  fetched under, and the header cache knows each folder's messages by those, with their
+  Message-IDs. A folder whose files those aren't gets a directory of its own, so mail is never
+  counted as archived from another folder's files; a directory no listed folder's messages
+  match stays as it is, its records filled in from the cache's folder of exactly its name.
 - **Account directories.** `Maildir/<id>/` has the account's id as its name, exactly. `doctor`
   and `rebuild-index` know it only by that name, so don't rename it, even in letter case: archive
   writes nothing into one renamed, and says to rename it back.
@@ -523,7 +527,9 @@ archived (decision D7).
   the answers. While the vault's drive isn't connected, `account add` can't check, so the check
   is made each time the config file is loaded as well: once the drive is back, an entry under a
   retired id for another server or user, whether added then or written in by hand, makes every
-  command but `rebuild-index` and the `account` commands refuse, naming both.
+  command but `rebuild-index` and the `account` commands refuse, naming both. Such an entry
+  never archived any mail, so `mail-archive account remove <id>` takes it out, and the id stays
+  retired for the server and user its mail came from.
 - **Every other id the vault holds must stay in the config file.** If the file leaves out an
   account whose mail is in the vault and whose id isn't retired, as after changing its id or
   deleting its entry by hand, every command that uses the config refuses to run and names the

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import textwrap
 import time
+import unicodedata
 from collections.abc import Iterator
 from contextlib import closing
 from datetime import UTC, datetime
@@ -481,6 +482,37 @@ def test_doctor_and_rebuild_index_follow_a_folder_renamed_in_case(
     assert main(["doctor"]) == 0
 
 
+def test_new_mail_after_vault_db_is_lost_goes_into_the_decomposed_directory(
+    servers: dict[str, FakeImapServer],
+) -> None:
+    """On a disk that lists a composed folder name decomposed, as HFS+, exFAT and FAT32 do: after
+    vault.db is lost and rebuilt, the next archive writes the folder's new mail into its own
+    directory, and fetches nothing already there."""
+    composed = unicodedata.normalize("NFC", "Caf" + chr(0xE9))
+    write_config(WORK)
+    server = servers["work"] = FakeImapServer()
+    server.add_folder(composed)
+    server.add_message(composed, PLAIN, internal_date=WHEN)
+    server.add_message(composed, INVOICE, internal_date=WHEN)
+    assert main(["sync"]) == 0
+    assert main(["archive", "--account", "work"]) == 0
+    account = vault_root() / MAILDIR / "work"
+    decomposed = account / unicodedata.normalize("NFD", composed)
+    (account / composed).rename(decomposed)  # How such a disk lists it.
+    (vault_root() / DB_FILE).unlink()
+    assert main(["rebuild-index"]) == 0
+    server.add_message(composed, note(4), internal_date=WHEN)
+    assert main(["sync"]) == 0
+    server.calls.clear()
+
+    assert main(["archive", "--account", "work"]) == 0
+
+    assert [call.uids for call in server.calls.matching("fetch_messages")] == [(3,)]
+    assert [path.name for path in account.iterdir()] == [decomposed.name]
+    assert len(list((decomposed / "cur").iterdir())) == 3
+    assert main(["doctor"]) == 0
+
+
 def test_rebuild_index_runs_even_when_vault_db_cant_be_read(
     work: FakeImapServer, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -947,16 +979,19 @@ def test_a_retired_id_written_back_by_hand_for_another_server_is_caught_at_load(
 def test_a_retirement_is_never_taken_over_by_another_account(
     work: FakeImapServer, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Removing an entry for another server under a retired id leaves the record as it was."""
+    """An entry for another server under a retired id, which every command refuses, can be
+    taken out with account remove: it never archived any mail, so it goes, and the record
+    stays as it was, for the account whose mail the vault keeps under the id."""
     assert main(["archive", "--account", "work"]) == 0
     assert main(["account", "remove", "work"]) == 0
     write_config(WORK.replace("mail.work.example", "imap.other.example"))
     capsys.readouterr()
-    assert main(["account", "remove", "work"]) == 1
-    err = capsys.readouterr().err
-    assert "its id is retired already, for user 'jade@work.example' on 'mail.work.example'" in err
+    assert main(["account", "remove", "work"]) == 0
+    out = capsys.readouterr().out
+    assert "The id 'work' stays retired for user 'jade@work.example' on 'mail.work.example'" in out
+    assert "the entry removed, for user 'jade@work.example' on 'imap.other.example'" in out
     assert retired_rows() == [ORIGINAL]
-    assert [account.id for account in load_config(check_vault=False).accounts] == ["work"]
+    assert load_config().accounts == ()
 
 
 @pytest.mark.parametrize(
@@ -1027,6 +1062,26 @@ def test_remove_waits_for_an_archive_under_way(
     assert [account.id for account in load_config().accounts] == ["work"]
 
 
+def test_an_archive_stops_if_its_account_was_removed_before_it_took_the_lock(
+    work: FakeImapServer, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A remove between the archive's load of the config and its lock retires nothing, since the
+    vault holds no mail of the account yet: the archive sees that once it holds the lock, and
+    archives nothing, so no mail reaches the vault under an id neither listed nor retired."""
+    real_lock = cli.vault_lock
+
+    def remove_first(lock_dir: Path, vault: object) -> object:
+        remove_account("work")
+        return real_lock(lock_dir, vault)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli, "vault_lock", remove_first)
+    capsys.readouterr()
+    assert main(["archive", "--account", "work"]) == 1
+    assert "the account was removed from, or changed in, the config file" in capsys.readouterr().err
+    assert cur_files() == []
+    assert load_config().accounts == ()
+
+
 @pytest.mark.parametrize("left", ["a job", "files only"])
 def test_files_without_rows_are_the_accounts_mail_too(
     work: FakeImapServer, capsys: pytest.CaptureFixture[str], left: str
@@ -1084,6 +1139,37 @@ def test_a_server_name_must_print_as_itself(host: str) -> None:
     """Messages show server names, so one with a control character is refused (D20)."""
     with pytest.raises(FieldError, match="isn't a server name"):
         make_account({"id": "work", "email": "a@b.example", "host": host})
+
+
+@pytest.mark.parametrize(
+    "username",
+    [f"jade{ESC}[31m", f"jade{RLO}moc", f"ja{chr(0x2028)}de", f"jade{chr(0x7F)}"],
+    ids=["escape", "bidi", "line-separator", "delete"],
+)
+def test_a_user_name_must_print_as_itself(username: str) -> None:
+    """Messages and prompts show user names too, so one that safe_line() would change is
+    refused (D20)."""
+    fields = {"id": "work", "email": "a@b.example", "host": "h.example", "username": username}
+    with pytest.raises(FieldError, match="can't be a user name"):
+        make_account(fields)
+
+
+def test_a_prompt_shows_a_default_from_vault_db_safely(
+    work: FakeImapServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A retired id's recorded user name is a prompt's default, so the prompt shows it through
+    safe_line(), never raw, and the raw one is refused if taken (D20)."""
+    assert main(["archive", "--account", "work"]) == 0
+    assert main(["account", "remove", "work"]) == 0
+    with closing(sqlite3.connect(vault_root() / DB_FILE)) as connection:
+        connection.execute("UPDATE retired_accounts SET username = ?", (f"jade{ESC}[31m",))
+        connection.commit()
+    monkeypatch.setattr("getpass.getpass", lambda prompt="": "secret")
+    answers = ["", "jade@work.example", "work", "", "", "", "", ""]  # Up to the user name.
+    prompts = answer_prompts(monkeypatch, *answers, "jade@work.example", *[""] * 5)
+    assert main(["account", "add"]) == 1  # That user isn't the one recorded.
+    asked = [prompt for prompt in prompts if prompt.startswith("Username [")]
+    assert asked == ["Username [jade[31m]: "] * 2  # The raw default, taken, was refused.
 
 
 def test_a_refusal_never_prints_what_vault_db_records_raw(

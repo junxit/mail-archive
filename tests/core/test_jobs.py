@@ -202,8 +202,7 @@ def archive_with(
     """
     plan = start_archive(vault, vault_db, cache, ACCOUNT)
     assert plan.job is not None
-    options.setdefault("listed", plan.listed)
-    return run_archive(session, vault, vault_db, plan.job, **options)  # type: ignore[arg-type]
+    return run_archive(session, vault, vault_db, plan, **options)  # type: ignore[arg-type]
 
 
 # --- Byte-exact copies, with provenance -------------------------------------------------------
@@ -485,7 +484,7 @@ def test_gmail_dedupes_when_resuming_a_job_too(
     archive(server, cache, vault, vault_db)  # Another job archives everything.
     server.calls.clear()
     with server.connect() as session:
-        result = run_archive(session, vault, vault_db, load_job(vault_db, plan.job.id))
+        result = run_archive(session, vault, vault_db, plan)  # The job, read again.
     assert (result.already, result.archived) == (2, 0)
     assert server.calls.count("fetch_messages") == 0
 
@@ -713,6 +712,22 @@ class Scripted:
             raise ImapCommandError("NO search failed")
         return self._session.search_all_uids()  # type: ignore[attr-defined]
 
+    def search_uids(self, uids: Iterable[int]) -> list[int]:
+        """Search for some UIDs, unless refused.
+
+        Args:
+            uids: The UIDs.
+
+        Returns:
+            Those the folder holds.
+
+        Raises:
+            ImapCommandError: If the search is refused.
+        """
+        if self._search_refused:
+            raise ImapCommandError("NO search failed")
+        return self._session.search_uids(uids)  # type: ignore[attr-defined]
+
 
 def test_one_message_the_server_wont_send_fails_alone(
     cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
@@ -866,7 +881,7 @@ def test_a_job_object_gone_stale_can_t_run(
     vault_db.execute("UPDATE jobs SET state = 'cancelled' WHERE id = ?", (plan.job.id,))
     server.calls.clear()
     with server.connect() as session, pytest.raises(ValueError, match="isn't an active"):
-        run_archive(session, vault, vault_db, plan.job)
+        run_archive(session, vault, vault_db, plan)
     assert server.calls.count("fetch_messages") == 0
     assert vault_files(vault) == {}
     with pytest.raises(sqlite3.IntegrityError, match="only while their job is active"):
@@ -898,6 +913,34 @@ def test_after_rebuild_index_an_archive_fills_in_what_it_couldnt_restore(
         assert len(server.calls) == 0
         assert rows(rebuilt, f"SELECT {columns} FROM messages ORDER BY uid") == before  # noqa: S608
         assert start_archive(vault, rebuilt, cache, ACCOUNT).filled == 0  # Once is enough.
+
+
+def test_the_fill_in_prefers_the_cache_folder_with_the_rows_own_levels(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A rebuilt row's own levels name its folder best: with no Message-ID to tell two messages
+    apart, it takes what the cache folder with exactly those levels has, never what a folder
+    whose name only differs in case has under the same numbers."""
+    first, second = b"Subject: one\r\n\r\nshort\r\n", b"Subject: two\r\n\r\na longer body\r\n"
+    server = FakeImapServer()
+    server.add_folder("work")
+    server.add_message("work", first, internal_date=WHEN)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    (uidvalidity,) = vault_db.execute("SELECT uidvalidity FROM messages").fetchone()
+    server._next_uidvalidity = uidvalidity  # The same numbers: the fake server has no other way.
+    server.add_folder("Work")
+    server.add_message("Work", second, internal_date=WHEN)
+    sync(server, cache)
+    vault_db.close()
+    vault.db_path.unlink()
+    with closing(open_vault(vault.root, rebuilding=True).open_db()) as rebuilt:
+        rebuild_index(vault, rebuilt)
+        assert rows(rebuilt, "SELECT message_id, rfc822_size FROM messages") == [(None, None)]
+
+        assert start_archive(vault, rebuilt, cache, ACCOUNT, folder="INBOX").filled == 1
+
+        assert rows(rebuilt, "SELECT rfc822_size FROM messages") == [(len(first),)]
 
 
 @pytest.mark.parametrize("reset", [False, True], ids=["expunged", "expunged-at-a-reset"])
@@ -1130,7 +1173,7 @@ def test_items_are_journaled_before_any_message_is_fetched(
 
     server.before("fetch_messages", look)
     with server.connect() as session:
-        run_archive(session, vault, vault_db, plan.job)
+        run_archive(session, vault, vault_db, plan)
     assert seen == [[(1, "pending"), (2, "pending"), (3, "pending")]]
     assert rows(vault_db, "SELECT state, message IS NOT NULL FROM job_items") == [("done", 1)] * 3
     assert rows(vault_db, "SELECT state, finished_at IS NOT NULL FROM jobs") == [("done", 1)]
@@ -1263,7 +1306,7 @@ def test_ctrl_c_leaves_the_job_to_resume_where_it_stopped(
     assert plan.job is not None
     assert (plan.job.id, plan.resumed, plan.added, plan.pending) == (1, True, 1, 3)
     with server.connect() as session:
-        result = run_archive(session, vault, vault_db, plan.job)
+        result = run_archive(session, vault, vault_db, plan)
 
     assert (result.archived, result.temporary_removed, result.state) == (3, 1, JobState.DONE)
     assert temporary_files(vault) == []
@@ -1641,7 +1684,7 @@ def test_kill_9_during_an_archive_leaves_no_partial_file_and_the_next_run_resume
         plan = start_archive(vault, vault_db, cache, ACCOUNT)
         assert plan.job is not None and plan.resumed
         with server.connect() as session:
-            result = run_archive(session, vault, vault_db, plan.job)
+            result = run_archive(session, vault, vault_db, plan)
         assert result.state is JobState.DONE
         assert sorted(vault_files(vault).values()) == expected
         assert len(bases(vault)) == 4
@@ -1818,8 +1861,8 @@ def test_after_a_reset_the_old_items_are_skipped_quietly_once_a_sync_has_the_new
     cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
 ) -> None:
     """The same selection, after the reset and a sync, archives the messages under their new
-    UIDs; the items under the old ones end without a warning, and the run reports no problem,
-    so the command exits 0 rather than 2."""
+    UIDs; the items under the old ones end at the start, without a warning, and the run
+    reports no problem, so the command exits 0 rather than 2."""
     server = plain_server(2)
     sync(server, cache)
     plan = start_archive(vault, vault_db, cache, ACCOUNT)  # Journaled, never run.
@@ -1829,11 +1872,56 @@ def test_after_a_reset_the_old_items_are_skipped_quietly_once_a_sync_has_the_new
 
     result = archive(server, cache, vault, vault_db)
 
+    assert result is not None and (result.archived, result.skipped, result.problems) == (2, 0, [])
+    assert load_job(vault_db, plan.job.id).state is JobState.DONE
+    skipped = rows(
+        vault_db, "SELECT job_id, count(*), error FROM job_items WHERE state = 'skipped'"
+    )
+    assert skipped == [(plan.job.id, 2, jobs_module._SUPERSEDED)]
+    assert len(vault_files(vault)) == 2
+
+
+def test_a_job_of_only_renumbered_items_ends_whatever_archives_their_mail(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A job journaled for INBOX, then INBOX reset and synced, and its mail archived by another
+    selection: the cache has dropped the old rows, and has INBOX under another UIDVALIDITY, so
+    the next start of any archive ends the job, rather than only --folder INBOX again."""
+    server = plain_server(2)
+    server.add_message("Archive", INVOICE, internal_date=WHEN)
+    sync(server, cache)
+    inbox = start_archive(vault, vault_db, cache, ACCOUNT, folder="INBOX")  # Never run.
+    assert inbox.job is not None
+    server.reset_uidvalidity("INBOX")
+    sync(server, cache)
+
+    archive(server, cache, vault, vault_db)  # The whole account, under the new UIDs.
+
+    assert load_job(vault_db, inbox.job.id).state is JobState.DONE
+    assert rows(vault_db, "SELECT count(*) FROM jobs WHERE state = 'active'") == [(0,)]
+    assert len(vault_files(vault)) == 3
+
+
+def test_the_run_skips_old_items_quietly_once_the_job_has_the_new_uids(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """When the cache can't tell the folder was renumbered, as with no UIDVALIDITY of its own
+    yet, the run still knows the job holds the folder's messages under their new UIDs, and
+    skips the old items without calling them a problem."""
+    server = plain_server(2)
+    sync(server, cache)
+    plan = start_archive(vault, vault_db, cache, ACCOUNT)  # Journaled, never run.
+    assert plan.job is not None
+    server.reset_uidvalidity("INBOX")
+    sync(server, cache)
+    cache.execute("UPDATE folders SET uidvalidity = NULL WHERE name = 'INBOX'")
+
+    result = archive(server, cache, vault, vault_db)
+
     assert result is not None and result.job == plan.job.id
     assert (result.archived, result.skipped, result.problems) == (2, 2, [])
     skipped = rows(vault_db, "SELECT count(*), error FROM job_items WHERE state = 'skipped'")
     assert skipped == [(2, jobs_module._SUPERSEDED)]
-    assert len(vault_files(vault)) == 2
 
 
 def test_the_split_breaker_comes_back_on_once_the_server_sends_again(
@@ -1875,9 +1963,9 @@ def test_the_log_names_each_message_that_failed_or_was_skipped(
     assert (result.archived, result.failed, result.skipped) == (1, 2, 1)
     lines = [record.getMessage() for record in caplog.records]
     for expected in (
-        "1 messages of Archive, UIDs 1, failed: the server won't open it: NO not today",
+        "1 message of Archive, UIDs 1, failed: the server won't open it: NO not today",
         "UID 2 of INBOX failed: the server refused the fetch",
-        "UID 3 of INBOX skipped: it is no longer on the server",
+        "1 message of INBOX, UIDs 3, skipped: it is no longer on the server",
     ):
         assert any(line.startswith(expected) for line in lines), expected
     assert jobs_module._uid_set([7, 1, 2, 3, 5, 6, 9]) == "1:3,5:7,9"
@@ -1886,22 +1974,49 @@ def test_the_log_names_each_message_that_failed_or_was_skipped(
 def test_one_search_a_folder_tells_what_left_for_every_batch(
     cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
 ) -> None:
-    """A reply that leaves messages out costs one UID SEARCH a run, not one a batch."""
+    """A reply that leaves messages out costs one UID SEARCH ALL a run, not one a batch; a later
+    batch asks again only about the UIDs it lacks that the search found, with UID SEARCH UID."""
     server = plain_server(6)
     sync(server, cache)
-    searches: list[int] = []
+    server.calls.clear()
     with server.connect() as session:
         dropping = Scripted(session, leave_out=frozenset({1, 3, 5}))
-        real = dropping.search_all_uids
-
-        def counted() -> list[int]:
-            searches.append(1)
-            return real()
-
-        dropping.search_all_uids = counted  # type: ignore[method-assign]
         result = archive_with(dropping, cache, vault, vault_db, batch_size=2)
     assert (result.archived, result.failed) == (3, 3)
-    assert len(searches) == 1
+    assert server.calls.count("search_all_uids") == 1
+    assert [call.uids for call in server.calls.matching("search_uids")] == [(3,), (5,)]
+
+
+@pytest.mark.parametrize("left", [False, True], ids=["no-file", "a-file-a-crash-left"])
+def test_a_message_that_leaves_after_the_folders_search_isnt_failed_as_still_there(
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+    left: bool,
+) -> None:
+    """The folder's one search is trusted only for what it didn't find: a message expunged
+    since, before its own batch, is asked about again, and is gone, not failed for a later job
+    that no sync would give it. And a file a crash left for a message left out of a reply is
+    recorded, whether the message is still there or not, so no such file stays unrecorded."""
+    server = plain_server(3)
+    sync(server, cache)
+    if left:
+        _crash_before_the_first_rows(server, cache, vault, vault_db, monkeypatch)
+    server.before("fetch_messages", lambda: server.expunge("INBOX", [3]), folder="INBOX", nth=3)
+    server.calls.clear()
+    with server.connect() as session:
+        dropping = Scripted(session, leave_out=frozenset({1}))
+        result = archive_with(dropping, cache, vault, vault_db, batch_size=1)
+
+    assert server.calls.count("search_all_uids") == 1  # In batch 1, which UID 3 was still in.
+    if left:
+        assert (result.archived, result.failed, result.skipped, result.problems) == (3, 0, 0, [])
+        assert doctor(vault, vault_db).problems == 0
+    else:
+        assert (result.archived, result.failed, result.skipped) == (1, 1, 1)
+        assert [(uid, reason) for _, uid, reason in result.problems] == [(1, jobs_module._LEFT_OUT)]
+    assert result.state is JobState.DONE
 
 
 @pytest.mark.parametrize("where", ["directory", "write", "read-back"])
@@ -2003,6 +2118,93 @@ def test_a_vault_pulled_out_mid_batch_stops_the_run_as_gone(
         archive(server, cache, vault, vault_db)
     away.rename(vault.root)
     assert rows(vault_db, "SELECT count(*) FROM job_items WHERE state = 'pending'") == [(2,)]
+
+
+def test_a_vault_pulled_out_before_the_run_or_after_its_last_batch_is_told_as_gone(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection, tmp_path: Path
+) -> None:
+    """Starting an archive writes vault.db, and so does a run's end: with the vault's directory
+    gone, both say so with VaultGone rather than vault.db's error, as #29 needs to tell them."""
+    server = plain_server(2)
+    sync(server, cache)
+    away = tmp_path / "unplugged"
+    vault.root.rename(away)
+    with pytest.raises(jobs_module.VaultGone, match="is gone; is its drive connected"):
+        start_archive(vault, vault_db, cache, ACCOUNT)
+    away.rename(vault.root)
+    assert rows(vault_db, "SELECT count(*) FROM jobs") == [(0,)]
+
+    def pull(event: ArchiveProgress) -> None:
+        vault.root.rename(away)
+
+    with pytest.raises(jobs_module.VaultGone):
+        archive(server, cache, vault, vault_db, progress=pull)  # One batch: then the end.
+    away.rename(vault.root)
+    assert load_job(vault_db, 1).state is JobState.ACTIVE
+    assert archive(server, cache, vault, vault_db) is None  # Nothing left: it finishes.
+    assert load_job(vault_db, 1).state is JobState.DONE
+
+
+def test_a_new_file_that_reads_back_other_bytes_fails_and_is_left_as_it_is(
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A file whose bytes on disk aren't the ones fetched fails its message, with no record,
+    and stays where it is for someone to look at; the next archive won't write over it."""
+    server = plain_server(2)
+    sync(server, cache)
+    real_write = vault_module.FolderWriter.write
+
+    def write(self: vault_module.FolderWriter, name: str, data: bytes, sha256: str) -> object:
+        written = real_write(self, name, data, sha256)
+        if name.startswith("1700000001-2:"):
+            (self.directory / "cur" / name).write_bytes(data + b"changed")  # As a failing disk.
+        return written
+
+    monkeypatch.setattr(vault_module.FolderWriter, "write", write)
+    result = archive(server, cache, vault, vault_db)
+
+    assert result is not None and (result.archived, result.failed) == (1, 1)
+    ((folder, uid, reason),) = result.problems
+    assert (folder, uid) == ("INBOX", 2)
+    assert "reads back with sha256" in reason and "the file is left as it is" in reason
+    assert rows(vault_db, "SELECT uid FROM messages") == [(1,)]
+    assert len(vault_files(vault)) == 2
+    monkeypatch.undo()
+    again = archive(server, cache, vault, vault_db)
+    assert again is not None and again.failed == 1
+    assert "holding different bytes; it is left as it is" in again.problems[0][2]
+
+
+def test_the_start_names_a_temporary_file_it_leaves_beside_a_file_a_crash_left(
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Recording a crash's file when its message has left, the start of an archive opens the
+    folder's writer, which keeps a tmp/ file whose name is in cur/; the log says so, as a run's
+    does."""
+    server = plain_server(3)
+    sync(server, cache)
+    _crash_before_the_first_rows(server, cache, vault, vault_db, monkeypatch)
+    folder = vault.maildir / ACCOUNT / "INBOX"
+    (name,) = [path.name for path in (folder / "cur").iterdir() if "-1:" in path.name]
+    (folder / "tmp" / f"0123456789abcdef-{name}").write_bytes(b"half a message")
+    server.expunge("INBOX", [1])
+    sync(server, cache)
+    caplog.set_level(logging.WARNING, logger="mail_archive.core.jobs")
+
+    start_archive(vault, vault_db, cache, ACCOUNT, folder="Archive")
+
+    assert any(
+        record.getMessage().startswith(f"left {MAILDIR}/{ACCOUNT}/INBOX/tmp/0123456789abcdef-")
+        for record in caplog.records
+    )
+    assert (folder / "tmp" / f"0123456789abcdef-{name}").exists()
 
 
 def test_a_new_file_is_verified_right_after_its_write_and_a_found_one_isnt_read_again(

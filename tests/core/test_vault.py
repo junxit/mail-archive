@@ -11,6 +11,7 @@ import itertools
 import json
 import os
 import sqlite3
+import time
 import unicodedata
 from collections.abc import Iterator
 from contextlib import closing
@@ -21,14 +22,17 @@ import pytest
 
 from mail_archive.core import vault as vault_module
 from mail_archive.core.db import CACHE, connect
+from mail_archive.core.jobs import server_folders
 from mail_archive.core.vault import (
     DB_FILE,
     FORMAT,
     MAILDIR,
     MAILDIR_FLAGS,
     MARKER,
+    CachedFolder,
     FolderWriter,
     RetiredAccount,
+    ServerFolders,
     Vault,
     VaultBusy,
     VaultError,
@@ -608,7 +612,7 @@ def test_a_marker_still_being_written_is_waited_for(
     (root / MARKER).write_text("")
     waits.clear()
     monkeypatch.setattr(vault_module, "_sleep", waits.append)
-    with pytest.raises(VaultError, match="isn't a mail-archive vault marker"):
+    with pytest.raises(VaultError, match="is empty: another mail-archive command may be making"):
         open_vault(root)
     assert len(waits) == vault_module._MARKER_TRIES - 1
 
@@ -640,12 +644,12 @@ def test_a_marker_is_written_whole_before_it_has_its_name(
     root = tmp_path / "vault"
     seen: list[str] = []
 
-    def crash(temp: Path, target: Path) -> bool:
-        seen.append(temp.read_text())  # Whole, and flushed, before it has its name.
+    def crash(temp: Path, target: Path) -> None:
+        seen.append(Path(temp).read_text())  # Whole, and flushed, before it has its name.
         raise OSError(errno.EIO, "Input/output error")
 
     with monkeypatch.context() as patched:
-        patched.setattr(vault_module, "_place", crash)
+        patched.setattr(vault_module.os, "replace", crash)
         with pytest.raises(OSError, match="Input/output error"):
             open_vault(root, create=True)
     assert len(seen) == 1 and f"format = {FORMAT}\nid = " in seen[0]
@@ -669,6 +673,110 @@ def test_a_broken_marker_is_refused_with_what_to_do(tmp_path: Path, alone: bool)
     advice = "delete the marker" if alone else "restore it from a backup of the vault"
     assert advice in str(caught.value)
     assert (root / MARKER).read_text() == "format = "
+
+
+def _age(path: Path, seconds: float) -> None:
+    """Make a file look as old as a crash long ago would have left it.
+
+    Args:
+        path: The file.
+        seconds: How old.
+    """
+    then = time.time() - seconds
+    os.utime(path, (then, then))
+
+
+def test_a_vaults_start_a_crash_interrupted_is_made_again_once_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A kill between taking the marker's name and renaming the whole marker over it leaves the
+    marker empty, maybe with its text in a temporary file. Once that is older than any writer
+    takes, and nothing else is there, the next archive makes the vault, and clears both; a
+    command that only reads changes nothing."""
+    monkeypatch.setattr(vault_module, "_sleep", lambda seconds: None)
+    root = tmp_path / "vault"
+    root.mkdir()
+    (root / MARKER).write_bytes(b"")
+    leftover = root / f"{MARKER}.0123456789abcdef.tmp"
+    leftover.write_text("format = 1\n")
+    for path in (root / MARKER, leftover):
+        _age(path, 2 * vault_module._MARKER_STALE)
+    with pytest.raises(VaultError, match="is empty"):
+        open_vault(root)  # doctor and rebuild-index only read.
+    assert (root / MARKER).read_bytes() == b""
+
+    vault = open_vault(root, create=True)
+
+    assert sorted(path.name for path in root.iterdir()) == [MARKER]
+    assert open_vault(root).id == vault.id
+
+
+def test_a_fresh_empty_marker_is_never_taken_over(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A marker another command has only just taken the name of may be written any moment: it is
+    waited for, and if still empty, the command stops and says to try again, changing nothing."""
+    monkeypatch.setattr(vault_module, "_sleep", lambda seconds: None)
+    root = tmp_path / "vault"
+    root.mkdir()
+    (root / MARKER).write_bytes(b"")
+    with pytest.raises(VaultError, match="another mail-archive command may be making the vault"):
+        open_vault(root, create=True)
+    assert sorted(path.name for path in root.iterdir()) == [MARKER]
+    assert (root / MARKER).read_bytes() == b""
+
+
+def test_an_empty_marker_in_a_vault_is_never_written_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With vault.db or mail beside it, an empty marker is damage, however old: the command
+    stops, saying to restore it or write it again."""
+    monkeypatch.setattr(vault_module, "_sleep", lambda seconds: None)
+    root = tmp_path / "vault"
+    root.mkdir()
+    (root / MARKER).write_bytes(b"")
+    (root / DB_FILE).write_bytes(b"")
+    _age(root / MARKER, 2 * vault_module._MARKER_STALE)
+    with pytest.raises(VaultError, match="restore it from a backup of the vault"):
+        open_vault(root, create=True)
+    assert (root / MARKER).read_bytes() == b""
+
+
+def test_only_the_first_process_writes_a_new_vaults_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Taking the marker's name exclusively elects one maker on every file system, exFAT and
+    FAT32 too: a second one finds the name taken, waits for the first's marker, and keeps its
+    id, rather than renaming a marker of its own over it."""
+    root = tmp_path / "vault"
+    root.mkdir()
+    first = "ab" * 16
+
+    def first_writes(seconds: float) -> None:
+        (root / MARKER).write_text(f'format = 1\nid = "{first}"\n')
+
+    monkeypatch.setattr(vault_module, "_sleep", first_writes)
+    # The first maker takes the name just after the second found no marker, and writes it.
+    (root / MARKER).write_bytes(b"")
+    assert vault_module._write_marker(root) == first
+    assert sorted(path.name for path in root.iterdir()) == [MARKER]
+    assert open_vault(root, create=True).id == first
+
+
+def test_a_markers_stale_temporary_files_go_only_when_a_vault_is_made_or_written(
+    tmp_path: Path, vault: Vault
+) -> None:
+    """Leftovers of interrupted marker writes are removed once older than any write takes, and
+    only by a command that writes the vault: one that only reads changes nothing."""
+    stale = vault.root / f"{MARKER}.00000000000000aa.tmp"
+    fresh = vault.root / f"{MARKER}.00000000000000bb.tmp"
+    for path in (stale, fresh):
+        path.write_text("format = 1\n")
+    _age(stale, 2 * vault_module._MARKER_STALE)
+    open_vault(vault.root)
+    assert stale.exists() and fresh.exists()
+    open_vault(vault.root, create=True)
+    assert not stale.exists() and fresh.exists()
 
 
 def test_a_file_where_the_vault_should_be_is_refused(tmp_path: Path) -> None:
@@ -844,6 +952,41 @@ def test_a_vault_out_of_reach_is_told_from_one_never_made(
     for root in (tmp_path / "link", volumes / "Backup", media / "jade" / "Backup"):
         with pytest.raises(VaultError, match="point the vault key elsewhere"):
             archived_accounts(root, strict=True)
+
+
+def test_drive_roots_are_compared_as_the_disk_takes_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A drive root spelled another way, as /volumes for /Volumes on macOS's disk, or reached
+    through a link, is still where drives are mounted."""
+    volumes = tmp_path / "Volumes"
+    volumes.mkdir()
+    monkeypatch.setattr(vault_module, "_DRIVE_ROOTS", (volumes,))
+    (tmp_path / "alias").symlink_to(volumes, target_is_directory=True)
+    assert "where drives are mounted" in str(vault_module._unreachable(tmp_path / "alias" / "B"))
+    lower = tmp_path / "volumes"
+    if lower.exists():  # A case-insensitive disk, as macOS's usually is.
+        assert "where drives are mounted" in str(vault_module._unreachable(lower / "Backup"))
+
+
+def test_a_vault_not_made_yet_on_a_mounted_label_directory_is_no_unplugged_drive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """/media/<label> is a drive itself when it is mounted, not a user's directory of drives,
+    so a missing vault folder on it is one not made yet, and account remove can go ahead."""
+    media = tmp_path / "media"
+    (media / "Backup").mkdir(parents=True)
+    monkeypatch.setattr(vault_module, "_USER_DRIVE_ROOTS", (media,))
+    root = media / "Backup" / "MailArchive"
+    assert "where drives are mounted" in str(vault_module._unreachable(root))  # A user's dir.
+    real_ismount = os.path.ismount
+    monkeypatch.setattr(
+        vault_module.os.path,
+        "ismount",
+        lambda path: Path(path) == root.parent or real_ismount(path),
+    )
+    assert vault_module._unreachable(root) is None
+    assert archived_accounts(root, strict=True) == frozenset()
 
 
 U_LABEL = "mail.b" + chr(0xFC) + "cher.example"
@@ -1682,8 +1825,8 @@ def test_after_vault_db_is_lost_a_decomposed_folder_is_never_archived_twice(
         assert archive(cafe, cache, vault, rebuilt) is None  # All in the vault already.
         assert cafe.calls.count("fetch_messages") == 0
         assert len(vault_files(vault)) == 3
-        listed = folder_levels([(CAFE, "/"), ("INBOX", "/")])
-        place = vault_folder(rebuilt, vault, ACCOUNT, CAFE, "/", listed=listed)
+        server = server_folders(rebuilt, cache, ACCOUNT)
+        place = vault_folder(rebuilt, vault, ACCOUNT, CAFE, "/", server=server)
         assert (place.segments, place.path) == ((CAFE,), unicodedata.normalize("NFD", CAFE))
         row = rebuilt.execute("SELECT segments, name FROM folders WHERE id = ?", (place.id,))
         assert row.fetchone() == (json.dumps([CAFE], ensure_ascii=False), CAFE)
@@ -1740,8 +1883,8 @@ def test_after_vault_db_is_lost_a_folder_renamed_in_case_is_never_archived_twice
         rebuild_index(vault, rebuilt)
         assert archive(server, cache, vault, rebuilt) is None
         assert sorted(path.name for path in (vault.maildir / ACCOUNT).iterdir()) == ["work"]
-        listed = folder_levels([("Work", "/"), ("INBOX", "/")])
-        assert vault_folder(rebuilt, vault, ACCOUNT, "Work", "/", listed=listed).path == "work"
+        server = server_folders(rebuilt, cache, ACCOUNT)
+        assert vault_folder(rebuilt, vault, ACCOUNT, "Work", "/", server=server).path == "work"
 
 
 @pytest.mark.parametrize("shared", [False, True], ids=["own-uidvalidity", "shared-uidvalidity"])
@@ -1806,22 +1949,228 @@ def test_a_sibling_never_takes_the_rebuilt_directory_of_a_folder_the_server_list
         assert doctor(vault, rebuilt).problems == 0
 
 
-def test_a_rebuilt_row_is_taken_for_another_spelling_only_when_the_server_doesnt_list_its_own(
+def _lose_vault_db(vault: Vault, vault_db: sqlite3.Connection) -> sqlite3.Connection:
+    """Delete vault.db, and rebuild it from the files.
+
+    Args:
+        vault: The vault.
+        vault_db: Its vault.db, which is closed.
+
+    Returns:
+        The rebuilt vault.db, for the caller to close.
+    """
+    vault_db.close()
+    vault.db_path.unlink()
+    rebuilt = open_vault(vault.root, rebuilding=True).open_db()
+    rebuild_index(vault, rebuilt)
+    return rebuilt
+
+
+def _share_uidvalidity(server: FakeImapServer, vault_db: sqlite3.Connection) -> None:
+    """Give the next folder the UIDVALIDITY of the archived one, as servers that use one value
+    for every folder do, or Dovecot for two folders made in the same second."""
+    (uidvalidity,) = vault_db.execute("SELECT uidvalidity FROM messages").fetchone()
+    server._next_uidvalidity = uidvalidity  # The fake server has no public way to.
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["own-uidvalidity", "shared-uidvalidity"])
+def test_a_decomposed_twin_never_takes_its_composed_siblings_directory(
+    vault: Vault, vault_db: sqlite3.Connection, cache: sqlite3.Connection, shared: bool
+) -> None:
+    """Only the composed Café was archived, on a disk that lists names decomposed; the server
+    also has its decomposed twin; vault.db is lost. The rebuilt row has the twin's spelling
+    exactly, but its file came from the composed folder, which keeps it; the twin gets its own
+    directory, and its mail is archived, once."""
+    decomposed = unicodedata.normalize("NFD", CAFE)
+    server = FakeImapServer()
+    server.add_folder(CAFE)
+    server.add_message(CAFE, PLAIN)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db, select={"folder": CAFE})
+    if shared:
+        _share_uidvalidity(server, vault_db)
+    server.add_folder(decomposed)
+    server.add_message(decomposed, INVOICE)
+    sync(server, cache)
+    directory = _as_a_decomposing_disk_lists_it(vault, CAFE)
+    with closing(_lose_vault_db(vault, vault_db)) as rebuilt:
+        assert rebuilt.execute("SELECT segments FROM folders").fetchall() == [
+            (json.dumps([decomposed], ensure_ascii=False),)
+        ]
+
+        result = archive(server, cache, vault, rebuilt)
+
+        assert result is not None and (result.archived, result.failed) == (1, 0)
+        assert archive(server, cache, vault, rebuilt) is None
+        twin = encode_segment(decomposed, distinct=True)
+        assert {name.partition("/cur/")[0]: data for name, data in vault_files(vault).items()} == {
+            f"{ACCOUNT}/{directory.name}": PLAIN,
+            f"{ACCOUNT}/{twin}": INVOICE,
+        }
+        rows = rebuilt.execute(
+            "SELECT f.id, f.name, f.path, m.size, m.rfc822_size FROM messages m "
+            "JOIN folders f ON f.id = m.folder_id ORDER BY m.id"
+        ).fetchall()
+        # The composed folder's row waits for a run of that folder to confirm it; its message's
+        # record is filled in from the composed folder's cache row, not the twin's.
+        assert [row[1:] for row in rows] == [
+            (None, directory.name, len(PLAIN), len(PLAIN)),
+            (decomposed, twin, len(INVOICE), len(INVOICE)),
+        ]
+        server = server_folders(rebuilt, cache, ACCOUNT)
+        assert find_vault_folder(rebuilt, ACCOUNT, CAFE, "/", server=server) == rows[0][0]
+        assert find_vault_folder(rebuilt, ACCOUNT, decomposed, "/", server=server) == rows[1][0]
+        assert doctor(vault, rebuilt).problems == 0
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["own-uidvalidity", "shared-uidvalidity"])
+def test_a_new_folder_never_takes_the_directory_of_one_the_server_no_longer_has(
+    vault: Vault, vault_db: sqlite3.Connection, cache: sqlite3.Connection, shared: bool
+) -> None:
+    """work was archived, then deleted on the server, so its mail is only in the vault; a
+    different Work appears; vault.db is lost. Work gets its own directory and its mail is
+    archived, and work's record keeps its own message's size, from the cache's row for it."""
+    server = FakeImapServer()
+    server.add_folder("work")
+    server.add_message("work", PLAIN)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    del server._folders["work"]  # Deleted on the server: the fake server has no public way to.
+    if shared:
+        _share_uidvalidity(server, vault_db)
+    server.add_folder("Work")
+    server.add_message("Work", INVOICE)
+    sync(server, cache)
+    sync(server, cache)  # The folder list read again, which agrees that work is gone.
+    with closing(_lose_vault_db(vault, vault_db)) as rebuilt:
+        result = archive(server, cache, vault, rebuilt)
+
+        assert result is not None and (result.archived, result.failed) == (1, 0)
+        assert archive(server, cache, vault, rebuilt) is None
+        rows = rebuilt.execute(
+            "SELECT f.name, f.path, m.size, m.rfc822_size FROM messages m "
+            "JOIN folders f ON f.id = m.folder_id"
+        ).fetchall()
+        assert sorted(rows, key=str) == sorted(
+            [
+                (None, "work", len(PLAIN), len(PLAIN)),
+                ("Work", "%57%6F%72%6B", len(INVOICE), len(INVOICE)),
+            ],
+            key=str,
+        )
+        assert doctor(vault, rebuilt).problems == 0
+
+
+def test_new_mail_after_vault_db_is_lost_goes_into_the_folders_directory(
+    cafe: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection, cache: sqlite3.Connection
+) -> None:
+    """The run, not only the selection, tells that the directory the disk lists decomposed is
+    the composed folder's: new mail goes into it, and nothing already there is fetched again."""
+    directory = _as_a_decomposing_disk_lists_it(vault, CAFE)
+    cafe.add_message(CAFE, note(5))
+    sync(cafe, cache)
+    with closing(_lose_vault_db(vault, vault_db)) as rebuilt:
+        cafe.calls.clear()
+
+        result = archive(cafe, cache, vault, rebuilt)
+
+        assert result is not None and (result.archived, result.failed) == (1, 0)
+        fetched = [call.uids for call in cafe.calls.matching("fetch_messages")]
+        assert fetched == [(3,)]
+        account = vault.maildir / ACCOUNT
+        assert sorted(path.name for path in account.iterdir()) == sorted(["INBOX", directory.name])
+        assert len(list((directory / "cur").iterdir())) == 3
+        assert archive(cafe, cache, vault, rebuilt) is None
+        assert doctor(vault, rebuilt).problems == 0
+
+
+def _evidence(**folders: dict[tuple[int, int], str]) -> ServerFolders:
+    """Make what the header cache knows of some listed folders.
+
+    Args:
+        **folders: Each folder's messages, its Message-ID by UIDVALIDITY and UID.
+
+    Returns:
+        The folders.
+    """
+    return ServerFolders(
+        frozenset((name,) for name in folders),
+        {
+            (name,): CachedFolder(
+                {number: (message_id, 100) for number, message_id in messages.items()},
+                frozenset(messages.values()),
+            )
+            for name, messages in folders.items()
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("server", "owner"),
+    [
+        (None, None),
+        (_evidence(Work={(7, 1): "<a@x>"}), "Work"),
+        (_evidence(Work={(7, 1): "<b@x>"}), None),
+        (_evidence(Work={(9, 5): "<a@x>"}), "Work"),
+        (_evidence(work={(7, 1): "<a@x>"}, Work={(8, 1): "<c@x>"}), "work"),
+        (_evidence(work={(7, 1): "<a@x>"}, Work={(7, 1): "<a@x>"}), None),
+        (_evidence(work={}, Work={}), "work"),
+        (_evidence(work={(7, 1): "<b@x>"}, Work={}), None),
+    ],
+    ids=[
+        "no-cache",
+        "same-numbers",
+        "another-message",
+        "renumbered",
+        "its-own-spelling",
+        "a-tie",
+        "no-evidence-but-its-spelling",
+        "its-spelling-contradicted",
+    ],
+)
+def test_a_recorded_row_belongs_to_the_folder_its_files_came_from(
+    vault: Vault, vault_db: sqlite3.Connection, server: ServerFolders | None, owner: str | None
+) -> None:
+    """A row rebuild-index recorded, its levels read from a directory, is the server folder's
+    that its file came from, by UIDVALIDITY, UID and Message-ID, whatever the spellings; else
+    the folder of its exact levels, unless the cache contradicts it; else no folder's."""
+    vault_db.execute(
+        "INSERT INTO folders (account, segments, path, path_key) VALUES (?, ?, ?, ?)",
+        (ACCOUNT, json.dumps(["work"]), "work", fold_key("work")),
+    )
+    (row_id,) = vault_db.execute("SELECT id FROM folders").fetchone()
+    vault_db.execute(
+        "INSERT INTO messages (account, folder_id, uidvalidity, uid, message_id, size, sha256, "
+        "file_name, archived_at) VALUES (?, ?, 7, 1, '<a@x>', 100, ?, '7-1:2,.eml', 99)",
+        (ACCOUNT, row_id, SHA),
+    )
+    vault_db.commit()
+
+    found = {
+        name: find_vault_folder(vault_db, ACCOUNT, name, "/", server=server)
+        for name in ("work", "Work")
+    }
+
+    assert found == {name: row_id if name == owner else None for name in found}
+
+
+def test_a_recorded_level_with_no_files_belongs_to_the_one_folder_like_it(
     vault: Vault, vault_db: sqlite3.Connection
 ) -> None:
-    """Without the server's folder list, as before a sync, no rebuilt row is taken at all."""
+    """A level above the folders, with no files of its own, has no evidence: it is the listed
+    folder of its exact levels, or else the only one whose levels match it but for case."""
     vault_db.execute(
         "INSERT INTO folders (account, segments, path, path_key) VALUES (?, ?, ?, ?)",
         (ACCOUNT, json.dumps(["work"]), "work", fold_key("work")),
     )
     vault_db.commit()
     (row_id,) = vault_db.execute("SELECT id FROM folders").fetchone()
-    (vault.maildir / ACCOUNT / "work" / "cur").mkdir(parents=True)
+    renamed = ServerFolders(frozenset({("Work",)}), {})
+    twins = ServerFolders(frozenset({("Work",), ("WORK",)}), {})
 
-    assert find_vault_folder(vault_db, ACCOUNT, "Work", "/", listed={("Work",)}) == row_id
-    assert find_vault_folder(vault_db, ACCOUNT, "Work", "/", listed={("Work",), ("work",)}) is None
+    assert find_vault_folder(vault_db, ACCOUNT, "Work", "/", server=renamed) == row_id
+    assert find_vault_folder(vault_db, ACCOUNT, "Work", "/", server=twins) is None
     assert find_vault_folder(vault_db, ACCOUNT, "Work", "/") is None
-    assert find_vault_folder(vault_db, ACCOUNT, "work", "/") == row_id  # Its own spelling.
     assert vault_folder(vault_db, vault, ACCOUNT, "Work", "/").path == "%57%6F%72%6B"
     assert folder_levels([("A/B/C", "/"), ("A", "/"), ("bad//name", "/")]) == {
         ("A",),

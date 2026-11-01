@@ -263,18 +263,26 @@ mail-archive/
   decomposed), then by how a case-insensitive disk compares it, for a directory renamed only in
   case, whose new name `rebuild-index` records. A row that `rebuild-index` made from a directory
   is unconfirmed (its `name` is NULL), its levels what the directory's name decodes to, until a
-  server folder confirms it. The folder with exactly those levels is its own. A folder whose
-  levels differ from them only in case or Unicode normalization, as a composed name read back
-  decomposed or a directory renamed in case, adopts it, taking the server's spelling, so that it
-  keeps its files rather than getting a second directory, but only when the server lists no
-  folder with exactly the row's levels (the header cache lists the account's folders): if it
-  does, the directory may be that folder's, and adopting it would give one folder another's
-  files and records, so that its own mail counted as archived. Both the archive's selection and
-  its writer apply that rule, and when the cache lists none of the account's folders nothing is
-  adopted. One case stays: on a disk that lists names decomposed, a composed name's directory
-  reads back decomposed, so when the server also has that name's decomposed twin, the twin has
-  exactly the rebuilt row's levels and takes it; #14's verification of copies before any delete
-  catches the wrong file. A level over 255 bytes once encoded, composed or decomposed (or 255
+  server folder confirms it; `vault.db` keeps confirmed rows' levels unique, so an unconfirmed
+  one may share a folder's levels until then. Its levels can't tell whose it is: a disk that
+  lists names decomposed rewrites a composed name into its decomposed twin's, a directory may be
+  renamed in case, and a folder the server no longer lists can keep its directory while another
+  takes a name like it. Its files tell (`_owner`): each name carries the UIDVALIDITY and UID its
+  message was fetched under, and the header cache knows each listed folder's messages by those,
+  with their Message-IDs. Of the listed folders whose levels match the row's but for case and
+  normalization, one with a different message under a file's numbers is ruled out; the one that
+  agrees with the most files (by numbers, then by Message-ID alone, as after a UIDVALIDITY
+  change) owns the row, and a tie leaves it to none. With no evidence either way, as for a level
+  with no files of its own, the row is the listed folder's with exactly its levels, unless that
+  one was ruled out, or for a level with no files the one listed folder like it. The owner
+  confirms the row in its own spelling and keeps its files; any other folder gets a directory of
+  its own, so mail is never counted as archived from another folder's files. The archive's
+  selection and its writer apply the same rule (`ArchivePlan.server`, which `run_archive` takes
+  with the plan), and nothing is confirmed when the cache lists none of the account's folders.
+  The fill-in takes a row's missing size, date and identity from the cache folder with exactly
+  its levels, then any like it, and only from a cache row with the same Message-ID, so a
+  directory no listed folder owns, as a deleted folder's, keeps its own message's record. A
+  level over 255 bytes once encoded, composed or decomposed (or 255
   UTF-16 units decomposed, as HFS+ counts), has no directory, and its messages fail. Every level
   below the vault's directory is a directory of its own: the writer refuses a symbolic link, and
   the scans don't follow one. An account's directory is its id exactly: the scans know it only
@@ -487,9 +495,13 @@ of at most 200 messages and 32 MiB, each fetched with `BODY.PEEK[]`, written and
 recorded in one transaction. A fetch the server refuses is split in halves, down to single
 messages, so a message it won't send fails alone; once every message of a batch has been refused
 one by one, refusals aren't split again until the server sends a message. A message the reply
-leaves out is gone only if `UID SEARCH` says so, from one search of the folder a run; otherwise
-it fails, to be tried by a later job, since unknown never counts as absent. Each item that fails
-or is skipped is logged with its UID and why. A message whose RFC822.SIZE disagrees with its bytes is fetched again first
+leaves out is gone only if `UID SEARCH` says so: one `UID SEARCH ALL` of the folder a run,
+trusted only for what it didn't find, since a used UID never comes back, and a `UID SEARCH UID`
+of just the UIDs it did find, in case they left since; otherwise it fails, to be tried by a
+later job, since unknown never counts as absent. A file a crash left for a message left out is
+recorded either way, so it never stays unrecorded once its item ends. Each item that fails is
+logged with its UID and why, and quiet skips with their UIDs as a set, one line for many. A
+message whose RFC822.SIZE disagrees with its bytes is fetched again first
 (§10); if the server refuses that fetch, or sends different bytes again, matching neither, only
 that message fails. Mail already in the vault, by provenance or on Gmail by `X-GM-MSGID`, isn't
 fetched; after a UIDVALIDITY reset, its bytes' sha256 shows it is already there, and once a
@@ -497,9 +509,9 @@ sync has the folder's new UIDs, the job's items under the old ones are skipped w
 reported as problems. A crash, Ctrl-C or a lost connection leaves the job active, and the same
 selection resumes it; a cancelled job never resumes, and starting any archive rolls the
 account's active jobs forward, ending the items whose messages reached the vault since, and
-those whose messages the header cache shows gone from the server (recorded from the file a
-crash left for one, else skipped), and the jobs left with none pending, so no job waits for its
-own selection again. A crash after a batch's files reach `cur/` but before their rows commit
+those whose messages the header cache shows gone from the server or renumbered since they were
+journaled (recorded from the file a crash left for one, else skipped), and the jobs left with
+none pending, so no job waits for its own selection again. A crash after a batch's files reach `cur/` but before their rows commit
 leaves files that their names alone tie to their messages: an item that can't be fetched any
 more, gone or renumbered, is recorded from its file, and a message fetched under a new
 UIDVALIDITY is matched to such a file by its bytes, so nothing is written twice. A folder whose

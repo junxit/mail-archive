@@ -345,6 +345,14 @@ def _check_host(value: object) -> str:
     return text
 
 
+def _check_username(value: object) -> str:
+    # A user name must print as itself too, since messages and prompts show it (D20).
+    text = _string(value)
+    if safe_line(text) != text:
+        raise _Invalid(f"{text!r} can't be a user name: it holds a control or format character")
+    return text
+
+
 def _check_port(value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise _Invalid(f"must be a whole number, not {_kind(value)}")
@@ -381,7 +389,7 @@ _FIELDS: Mapping[str, Callable[[object], object]] = {
     "host": _check_host,
     "port": _check_port,
     "tls": _check_tls,
-    "username": _string,
+    "username": _check_username,
     "password_cmd": _check_password_cmd,
 }
 
@@ -670,22 +678,25 @@ def remove_account(
     An account whose mail is in the vault is retired first (D7). Its mail stays as it is, and
     ``vault.db`` records the id as retired, with the account's server and login, so that
     loading no longer asks for it, and only that user on that server can carry on with its mail
-    (:func:`add_account`). The vault's lock is held meanwhile, so an archive under way can't
-    write the account's first records between the check and the save.
+    (:func:`add_account`). An entry under an id retired already for another user or server,
+    which loading refuses, as one added while the vault's drive wasn't connected, never
+    archived any mail: it is taken out, and the retirement stays as it was recorded. The
+    vault's lock is held meanwhile, so an archive under way can't write the account's first
+    records between the check and the save.
 
     Args:
         account_id: The id of the account to remove.
         path: The config file; the default is :func:`config_path`.
 
     Returns:
-        The account that was removed, and its id's retirement if the vault holds its mail.
+        The account that was removed, and its id's retirement if the vault holds mail under
+        it: the account's own, or, when it doesn't match the account, another's that stays.
 
     Raises:
         ConfigError: If the file isn't valid, has no account with this id, or can't be
             written; if it can't be told whether the vault holds the account's mail, as when
-            the vault's drive isn't connected or ``vault.db`` is lost; if another command is
-            using the vault; or if the id is retired already for another account. The file is
-            left as it was.
+            the vault's drive isn't connected or ``vault.db`` is lost; or if another command is
+            using the vault. The file is left as it was.
     """
     path = path or config_path()
     document, before, config, existed = _open_for_edit(path)
@@ -698,9 +709,14 @@ def remove_account(
             # Retired before the file is saved, so the id is never both unlisted and not retired.
             retired = None
             if account_id in archived_accounts(config.vault, strict=True):
-                retired = retire_account(
-                    config.vault, account_id, host=removed.host, username=removed.username
-                )
+                retired = retired_accounts(config.vault).get(account_id)
+                if retired is None or retired.matches(removed.host, removed.username):
+                    retired = retire_account(
+                        config.vault, account_id, host=removed.host, username=removed.username
+                    )
+                # Else the id is retired for another account, whose mail the vault keeps under
+                # it: this entry, which loading refuses, never archived any, so it goes, and
+                # the record stays as it is.
             _remove_account_entry(document, index)
             expected = dict(before)
             if "accounts" in document:

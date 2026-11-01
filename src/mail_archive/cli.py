@@ -3,7 +3,9 @@
 With no command it opens the TUI. The commands work without it, for scripts and quick changes.
 Exit codes: 0 on success, 1 on an error, 2 on a usage error, and 130 when interrupted. For
 ``sync`` and ``archive`` (docs/PLAN.md §8), 2 means they finished but something failed; for
-``doctor``, that it found a problem; and for ``rebuild-index``, that it left a file out.
+``doctor``, that it found a problem; and for ``rebuild-index``, that it left a file out, a
+record's file is missing or changed, or the vault holds mail of an id the config neither lists
+nor has retired.
 
 Every string from a server, folder names, vault paths and error messages included, is printed
 through ``safe_line()``, which keeps it to one line (docs/decisions.md, D20).
@@ -265,8 +267,11 @@ def build_parser() -> argparse.ArgumentParser:
             "lost. It keeps what the files can't tell, such as when each was archived, from "
             "the records it has, and never deletes one: a file that is gone keeps its record, "
             "marked missing, and a file whose bytes changed keeps the checksum of the bytes "
-            "the server sent. The files themselves never change. Exits 0 when every file was "
-            "indexed and every record's file is there, unchanged, and 2 otherwise."
+            "the server sent. The files themselves never change. Retired ids are kept only in "
+            "vault.db, so it names each account the vault holds mail of that the config file "
+            "neither lists nor has retired, and how to retire it again. Exits 0 when every file "
+            "was indexed, every record's file is there, unchanged, and every such account is "
+            "listed or retired, and 2 otherwise."
         ),
     )
     rebuild.set_defaults(handler=_rebuild_index)
@@ -383,11 +388,20 @@ def _account_remove(args: argparse.Namespace, path: Path) -> int:
             print("Deleted its password from the keychain.")
         else:
             print("The keychain had no password for it.")
-    if retired is not None:
+    if retired is not None and retired.matches(account.host, account.username):
         print(
             f"Its mail stays in the vault at {config.vault}, and the id {account.id!r} is "
             "retired: an account added with that id again, for the same user on the same "
             "server, carries on with it."
+        )
+    elif retired is not None:
+        print(
+            safe_line(
+                f"The id {account.id!r} stays retired for user {retired.username!r} on "
+                f"{retired.host!r}, whose mail the vault at {config.vault} keeps under it; the "
+                f"entry removed, for user {account.username!r} on {account.host!r}, never "
+                "archived any."
+            )
         )
     return 0
 
@@ -592,6 +606,15 @@ def _archive(args: argparse.Namespace, path: Path) -> int:
             return 1
         vault = open_vault(config.vault, create=True)
         with vault_lock(data_dir() / LOCK_DIR, vault), _vault_db(vault) as vault_db:
+            # account remove holds this lock too: if one came between the load and the lock,
+            # the account is gone from the file, and its mail mustn't reach the vault unretired.
+            if account not in load_config(path, check_vault=False).accounts:
+                print(
+                    f"mail-archive: error: {account.id}: the account was removed from, or changed "
+                    "in, the config file while this archive started; nothing was archived",
+                    file=sys.stderr,
+                )
+                return 1
             plan = start_archive(
                 vault,
                 vault_db,
@@ -617,9 +640,7 @@ def _archive(args: argparse.Namespace, path: Path) -> int:
             progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
             try:
                 with open_session(account) as session:
-                    result = run_archive(
-                        session, vault, vault_db, plan.job, progress=progress, listed=plan.listed
-                    )
+                    result = run_archive(session, vault, vault_db, plan, progress=progress)
             except (ImapError, CredentialError) as error:
                 print(
                     f"mail-archive: error: {account.id}: {safe_line(str(error))}", file=sys.stderr
@@ -1042,8 +1063,12 @@ def _field[T](
 
 
 def _ask(label: str, default: str | None) -> str:
-    """Ask until there's an answer. An empty answer takes the default, when there is one."""
-    prompt = f"{label} [{default}]: " if default else f"{label}: "
+    """Ask until there's an answer. An empty answer takes the default, when there is one.
+
+    The default is shown through safe_line(), since it can come from vault.db (D20); a default
+    that safe_line() changes is one the field's check then refuses.
+    """
+    prompt = f"{label} [{safe_line(default)}]: " if default else f"{label}: "
     while True:
         answer = input(prompt).strip()
         if answer or default is not None:
