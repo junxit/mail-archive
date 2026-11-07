@@ -213,6 +213,18 @@ def test_a_demo_run_touches_no_real_location_and_not_the_keychain(
     assert list(system_tmp.iterdir()) == []
 
 
+def test_account_test_names_the_demos_in_memory_servers(
+    system_tmp: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Nothing connects in a demo run, so account test says where its sessions really went,
+    rather than claim a login to the host the config names, over TLS."""
+    assert main([*TINY, "account", "test"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert "personal: logged in to the demo's in-memory server for imap.example.com." in out
+    assert "work: logged in to the demo's in-memory server for imap.fennick.test." in out
+    assert not [line for line in out if "with TLS" in line]
+
+
 # The temporary directory.
 
 

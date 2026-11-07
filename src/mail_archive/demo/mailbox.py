@@ -190,6 +190,19 @@ class MemoryPasswords:
         return self._passwords.pop(user, None) is not None
 
 
+def describe_server(account: Account) -> str:
+    """Say what a demo session logs in to for an account: the demo's in-memory server, since
+    nothing connects to the host the config file names.
+
+    Args:
+        account: The account.
+
+    Returns:
+        The description, such as ``the demo's in-memory server for imap.example.com``.
+    """
+    return f"the demo's in-memory server for {account.host}"
+
+
 def check_size(size: int) -> int:
     """Check a demo size.
 
@@ -229,7 +242,7 @@ class DemoMailbox:
         servers: Each account's in-memory server, by account id, once :meth:`build` has made
             them. Tests may change their mail as another client would.
         backends: What a run on the demo works on: its config file, its app data dir, sessions
-            on its servers, and passwords kept in memory.
+            on its servers, which :func:`describe_server` names, and passwords kept in memory.
     """
 
     def __init__(self, root: Path, *, size: int = DEFAULT_SIZE, seed: int = DEFAULT_SEED) -> None:
@@ -252,6 +265,7 @@ class DemoMailbox:
             config_path=root / CONFIG_FILE,
             data_dir=root / DATA_DIR,
             open_session=self._open_session,
+            describe_server=describe_server,
             passwords=MemoryPasswords(),
             demo=True,
         )

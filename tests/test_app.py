@@ -23,10 +23,14 @@ def backends(tmp_path: Path) -> Backends:
     def no_session(account: Account) -> ImapSession:
         raise AssertionError("the shell opened a session")
 
+    def no_server(account: Account) -> str:
+        raise AssertionError("the shell described a server")
+
     return Backends(
         config_path=tmp_path / "config.toml",
         data_dir=tmp_path / "data",
         open_session=no_session,
+        describe_server=no_server,
         passwords=MemoryPasswords(),
     )
 

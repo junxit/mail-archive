@@ -15,7 +15,7 @@ import pytest
 
 from mail_archive import cli
 from mail_archive.cli import main
-from mail_archive.config import Account, config_path, data_dir, load_config
+from mail_archive.config import Account, config_path, data_dir, load_config, make_account
 from mail_archive.core.db import CACHE_FILE
 from mail_archive.core.imap import (
     ImapCommandError,
@@ -443,6 +443,21 @@ def test_account_test_reports_capabilities_and_folders(
         "  Folders: 5",
     ]
     assert {call.command for call in server.calls} <= {None, "LIST", "LOGOUT"}
+
+
+@pytest.mark.parametrize(
+    ("tls", "said"),
+    [
+        ("implicit", "mail.work.example:993 with TLS"),
+        ("starttls", "mail.work.example:143 with STARTTLS"),
+    ],
+)
+def test_account_test_names_the_server_port_and_tls(tls: str, said: str) -> None:
+    """What a run that isn't a demo logs in to, as account test reports it."""
+    account = make_account(
+        {"id": "work", "email": "jade@work.example", "host": "mail.work.example", "tls": tls}
+    )
+    assert cli.describe_server(account) == said
 
 
 def test_account_test_prints_server_strings_inert(

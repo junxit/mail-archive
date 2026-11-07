@@ -79,6 +79,9 @@ class Backends:
         open_session: Logs in to an account's server, read-only, and returns the session, to be
             used in a ``with`` block. It raises ``ImapError`` if the server can't be reached or
             refuses the login, and ``CredentialError`` if the password can't be had.
+        describe_server: Says what ``open_session`` logs in to for an account, for messages:
+            what follows "logged in to" in "work: logged in to imap.example.com:993 with
+            TLS.", which is the account's server, port and TLS, or the demo's in-memory server.
         passwords: Where ``account add`` and ``account remove`` keep and delete passwords.
         demo: Whether this is the demo mailbox, so that the command line and the TUI can say so.
             It is for display only: everything a demo run does differently comes from the
@@ -88,5 +91,6 @@ class Backends:
     config_path: Path
     data_dir: Path
     open_session: Callable[[Account], ImapSession]
+    describe_server: Callable[[Account], str]
     passwords: PasswordStore
     demo: bool = False

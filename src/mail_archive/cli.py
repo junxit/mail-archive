@@ -413,6 +413,7 @@ def _backends(args: argparse.Namespace) -> Iterator[Backends]:
             config_path=config_path(),
             data_dir=data_dir(),
             open_session=open_session,
+            describe_server=describe_server,
             passwords=Keychain(),
         )
         configure_logging(backends.data_dir, verbose=args.verbose)
@@ -553,6 +554,20 @@ def open_session(account: Account) -> ImapSession:
     )
 
 
+def describe_server(account: Account) -> str:
+    """Say what :func:`open_session` logs in to for an account: its server, port and TLS, as
+    ``imap.example.com:993 with TLS`` (:attr:`~mail_archive.backends.Backends.describe_server`).
+
+    Args:
+        account: The account.
+
+    Returns:
+        The description.
+    """
+    how = "TLS" if account.tls == "implicit" else "STARTTLS"
+    return f"{account.host}:{account.port} with {how}"
+
+
 def _chosen(config: Config, account_id: str | None, path: Path) -> list[Account]:
     """Pick the accounts a command works on: the one named, or every one.
 
@@ -608,8 +623,7 @@ def _account_test(args: argparse.Namespace, backends: Backends) -> int:
             print(f"mail-archive: error: {account.id}: {safe_line(str(error))}", file=sys.stderr)
             passed = False
             continue
-        how = "TLS" if account.tls == "implicit" else "STARTTLS"
-        print(f"{account.id}: logged in to {account.host}:{account.port} with {how}.")
+        print(f"{account.id}: logged in to {backends.describe_server(account)}.")
         print(f"  Capabilities: {safe_line(' '.join(capabilities))}")
         print(f"  Folders: {len(folders):,}")
     return 0 if passed else 1
