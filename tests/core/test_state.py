@@ -6,8 +6,10 @@ what a search shows. Unknown is never absent (decisions D9, invariant 3).
 """
 
 import dataclasses
+import hashlib
 import json
-from collections.abc import Iterator
+import random
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -16,6 +18,7 @@ import pytest
 from mail_archive.core.db import CACHE, connect, transaction
 from mail_archive.core.imap import ImapCommandError
 from mail_archive.core.jobs import run_archive, start_archive
+from mail_archive.core.models import HeaderRow
 from mail_archive.core.search import index_vault, search
 from mail_archive.core.state import (
     BACKUP_GLYPH,
@@ -39,7 +42,7 @@ from mail_archive.core.state import (
 )
 from mail_archive.core.sync import AccountResult, sync_account
 from mail_archive.core.vault import MAILDIR, open_vault, rebuild_index
-from mail_archive.demo.fake_server import FakeImapServer
+from mail_archive.demo.fake_server import FakeImapServer, FakeImapSession
 from mail_archive.demo.generator import AccountShape
 from tests.archiving import generated_server
 
@@ -73,6 +76,7 @@ class Scenario:
     vault: list[VaultCopy]
     expected: MessageState | None
     swept: bool = True
+    identified: bool = True
     untraceable: bool = False
     recorded_gone: bool = False
 
@@ -105,14 +109,47 @@ SCENARIOS = [
     Scenario("superseded by a UIDVALIDITY change", [SUPERSEDED], [KEPT], UNKNOWN),
     Scenario("superseded, and found again", [SUPERSEDED, PRESENT], [KEPT], IN_VAULT),
     Scenario("recorded gone, then superseded", [SUPERSEDED], [KEPT], ONLY_COPY, recorded_gone=True),
-    Scenario("no identity, folder renumbered", [GONE], [KEPT], UNKNOWN, untraceable=True),
+    Scenario("no identity, gone, nothing like it", [GONE], [KEPT], ONLY_COPY, identified=False),
     Scenario(
-        "no identity, recorded gone, then renumbered",
-        [GONE],
+        "no identity, superseded, nothing like it",
+        [SUPERSEDED],
         [KEPT],
         ONLY_COPY,
+        identified=False,
+    ),
+    Scenario(
+        "no identity, moved or renumbered: one like it",
+        [GONE],
+        [KEPT],
+        UNKNOWN,
+        identified=False,
+        untraceable=True,
+    ),
+    Scenario(
+        "no identity, recorded gone, then one like it",
+        [GONE],
+        [KEPT],
+        UNKNOWN,
+        identified=False,
         untraceable=True,
         recorded_gone=True,
+    ),
+    Scenario(
+        "no identity, recorded gone, superseded, one like it",
+        [SUPERSEDED],
+        [KEPT],
+        UNKNOWN,
+        identified=False,
+        untraceable=True,
+        recorded_gone=True,
+    ),
+    Scenario(
+        "no identity, not swept since",
+        [GONE],
+        [KEPT],
+        UNKNOWN,
+        swept=False,
+        identified=False,
     ),
     Scenario("its file found missing", [PRESENT], [MISSING], SERVER_ONLY),
     Scenario("its file found missing, and gone", [GONE], [MISSING], None),
@@ -150,6 +187,7 @@ def test_the_rule(scenario: Scenario) -> None:
         scenario.server,
         scenario.vault,
         swept=scenario.swept,
+        identified=scenario.identified,
         untraceable=scenario.untraceable,
         recorded_gone=scenario.recorded_gone,
     )
@@ -159,8 +197,8 @@ def test_the_rule(scenario: Scenario) -> None:
 @pytest.mark.parametrize("bits", range(2**8))
 def test_only_a_complete_sweep_with_nothing_unknown_makes_only_copy(bits: int) -> None:
     """For every combination of evidence: "only copy" needs a vault copy, no present server
-    copy, the last complete sweep standing, and either an earlier sweep's record of the message
-    gone or nothing that could hide a server copy."""
+    copy, the last complete sweep standing, nothing on the server that can't be told from it,
+    and either an earlier sweep's record of the message gone or no superseded row of it."""
     names = [field.name for field in dataclasses.fields(Evidence)]
     evidence = Evidence(**{name: bool(bits >> place & 1) for place, name in enumerate(names)})
     state = message_state(evidence)
@@ -168,7 +206,8 @@ def test_only_a_complete_sweep_with_nothing_unknown_makes_only_copy(bits: int) -
         evidence.in_vault
         and not (evidence.on_server or evidence.in_trash)
         and evidence.swept
-        and (evidence.recorded_gone or not (evidence.superseded or evidence.untraceable))
+        and not evidence.untraceable
+        and (evidence.recorded_gone or not evidence.superseded)
     )
     assert (state is not None and state.place is Place.ONLY_COPY) == only
     if state is not None:
@@ -177,6 +216,24 @@ def test_only_a_complete_sweep_with_nothing_unknown_makes_only_copy(bits: int) -
             assert state.detail is Detail.NONE
     else:
         assert not (evidence.in_vault or evidence.on_server or evidence.in_trash)
+
+
+def test_a_record_of_mail_gone_never_outweighs_a_message_like_it() -> None:
+    """server_gone_at resolves a superseded row's doubt, never the doubt of mail without an
+    identity that the server may hold under a UID the cache can't trace."""
+    gone = evidence_from_copies([SUPERSEDED], [KEPT], swept=True, recorded_gone=True)
+    assert message_state(gone) == ONLY_COPY
+    for untraceable in (False, True):
+        unidentified = evidence_from_copies(
+            [SUPERSEDED],
+            [KEPT],
+            swept=True,
+            identified=False,
+            untraceable=untraceable,
+            recorded_gone=True,
+        )
+        assert not unidentified.superseded  # Without an identity, superseded tells nothing.
+        assert message_state(unidentified) == (UNKNOWN if untraceable else ONLY_COPY)
 
 
 def test_each_state_has_its_glyph() -> None:
@@ -490,6 +547,315 @@ def test_mail_without_a_message_id_in_a_renumbered_folder_is_unknown(mailbox: Ma
     assert mailbox.hits("alpha") == [VAULT]
 
 
+@pytest.mark.parametrize("target", ["Trash", "Archive"])
+def test_mail_without_a_message_id_moved_by_another_client_is_not_only_copy(
+    mailbox: Mailbox, target: str
+) -> None:
+    """Moved by another client, it has a new UID in another folder, which nothing links to the
+    copy: unknown while the server has a message like it, and nothing is recorded gone."""
+    uid = mailbox.add("INBOX", letter("alpha", message_id=False))
+    mailbox.sync()
+    mailbox.archive()
+    mailbox.server.expunge("INBOX", [uid])  # Another client's MOVE: a new UID in the target.
+    mailbox.add(target, letter("alpha", message_id=False))
+    assert mailbox.sync().swept
+
+    assert sorted(mailbox.hits("alpha")) == [
+        ("server", target, "☁", ""),
+        ("vault", "INBOX", "▣", "server copy unknown"),
+    ]
+    assert mailbox.hits("state:only") == []
+    assert mailbox.record_gone() == ServerGone()
+    assert mailbox.counts()["INBOX"].unconfirmed == 1
+
+
+def test_mail_without_a_message_id_moved_back_is_not_only_copy(mailbox: Mailbox) -> None:
+    """Moved to Trash, then back to INBOX under a new UID: never only copy on the way."""
+    uid = mailbox.add("INBOX", letter("alpha", message_id=False))
+    mailbox.sync()
+    mailbox.archive()
+    mailbox.server.expunge("INBOX", [uid])
+    in_trash = mailbox.add("Trash", letter("alpha", message_id=False))
+    assert mailbox.sync().swept
+    assert mailbox.record_gone() == ServerGone()
+
+    mailbox.server.expunge("Trash", [in_trash])
+    mailbox.add("INBOX", letter("alpha", message_id=False))
+    assert mailbox.sync().swept
+    assert sorted(mailbox.hits("alpha")) == [SERVER, ("vault", "INBOX", "▣", "server copy unknown")]
+    assert mailbox.record_gone() == ServerGone()
+
+
+def test_mail_without_a_message_id_gone_then_back_is_unknown_again(mailbox: Mailbox) -> None:
+    """Recorded gone, it stays only copy through a renumbering while nothing like it is on the
+    server; restored there, it is unknown again, whatever was recorded."""
+    uid = mailbox.add("INBOX", letter("alpha", message_id=False))
+    mailbox.add("INBOX", letter("bravo"))
+    mailbox.sync()
+    mailbox.archive()
+    mailbox.server.expunge("INBOX", [uid])
+    assert mailbox.sync().swept
+    assert mailbox.record_gone() == ServerGone(gone=1)
+
+    mailbox.server.reset_uidvalidity("INBOX")
+    assert mailbox.sync().swept
+    assert mailbox.hits("alpha") == [("vault", "INBOX", "⊘", "")]
+
+    mailbox.add("INBOX", letter("alpha", message_id=False))  # Restored from a backup.
+    assert mailbox.sync().swept
+    assert sorted(mailbox.hits("alpha")) == [SERVER, ("vault", "INBOX", "▣", "server copy unknown")]
+    assert mailbox.record_gone() == ServerGone()
+
+
+def test_a_missing_file_is_never_recorded_as_only_in_your_vault(mailbox: Mailbox) -> None:
+    """A row whose file rebuild-index found missing is no copy, so its message leaving the
+    server is no news to record: it is in neither place."""
+    uid = mailbox.add("INBOX", letter("alpha"))
+    mailbox.sync()
+    mailbox.archive()
+    for path in (mailbox.vault.root / MAILDIR).rglob("*.eml"):
+        path.unlink()
+    rebuild_index(mailbox.vault, mailbox.vault_db)
+    mailbox.server.expunge("INBOX", [uid])
+    assert mailbox.sync().swept
+
+    assert mailbox.record_gone() == ServerGone()
+    assert mailbox.gone_at() == [None]
+
+
+@pytest.mark.parametrize("gmail_account", [False, True], ids=["imap", "gmail"])
+def test_a_rebuilt_copy_whose_message_moved_is_found_by_message_id(
+    tmp_path: Path, gmail_account: bool
+) -> None:
+    """vault.db rebuilt, so a copy's size and X-GM-MSGID aren't known, and cache.db deleted, so
+    the fill-in can't find them: its message, moved meanwhile, is matched by its Message-ID and
+    length, and shows once, in your vault."""
+    box = Mailbox(tmp_path, gmail=gmail_account)
+    try:
+        source = "[Gmail]/All Mail" if gmail_account else "INBOX"
+        ids = iter(range(101, 110))
+
+        def deliver(folder: str, token: str) -> int:
+            gmail = {"gm_msgid": next(ids)} if gmail_account else {}
+            return box.add(folder, letter(token), **gmail)
+
+        uid = deliver(source, "alpha")
+        deliver(source, "bravo")
+        box.sync()
+        box.archive()
+        box.vault_db.close()
+        box.vault.db_path.unlink()
+        box.vault = open_vault(box.vault.root, rebuilding=True)
+        box.vault_db = box.vault.open_db()
+        rebuild_index(box.vault, box.vault_db)
+        box.server.expunge(source, [uid])  # On Gmail, to Trash.
+        if not gmail_account:
+            deliver("Archive", "alpha")  # Another client's MOVE.
+        deliver(source, "charlie")
+        box.cache.close()
+        for path in tmp_path.glob("cache.db*"):
+            path.unlink()
+        box.cache = connect(tmp_path / "cache.db", CACHE)
+        assert box.sync().swept
+        box.archive(folder=source)  # Confirms the folder; alpha's row stays without identity.
+        (identity,) = box.vault_db.execute(
+            "SELECT identity FROM messages WHERE message_id = ?", ("<alpha@example.com>",)
+        ).fetchone()
+        assert identity is None
+
+        if gmail_account:
+            assert box.hits("alpha") == [("server", "[Gmail]/Trash", "▣", "server copy in Trash")]
+        else:
+            assert box.hits("alpha") == [("server", "Archive", "▣", "")]
+        assert box.record_gone() == ServerGone()
+    finally:
+        box.close()
+
+
+def test_a_rebuilt_copy_whose_message_id_has_another_size_is_unknown(mailbox: Mailbox) -> None:
+    """Another message with the same Message-ID, as some senders reuse one, isn't taken for the
+    copy's: a copy without an identity is unknown while the server has its Message-ID."""
+    mailbox.add("INBOX", letter("alpha"))
+    mailbox.sync()
+    mailbox.archive()
+    with transaction(mailbox.vault_db):  # As rebuild-index leaves a copy whose size isn't known.
+        mailbox.vault_db.execute("UPDATE messages SET identity = NULL, rfc822_size = NULL")
+    mailbox.add("Archive", letter("alpha").replace(b"On alpha.", b"On alpha, and more besides."))
+    mailbox.server.expunge("INBOX", [1])
+    assert mailbox.sync().swept
+
+    assert sorted(mailbox.hits("alpha")) == [
+        ("server", "Archive", "☁", ""),
+        ("vault", "INBOX", "▣", "server copy unknown"),
+    ]
+    assert mailbox.record_gone() == ServerGone()
+
+
+def test_a_copy_found_again_under_another_size_shows_once(
+    mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A server that reports another size after a reset gives the message another identity, so
+    only its bytes link the two: the next archive finds them in the vault and journals the new
+    UID against the copy, which then shows once, in your vault."""
+    mailbox.add("INBOX", letter("alpha"))
+    mailbox.sync()
+    mailbox.archive()
+    mailbox.server.reset_uidvalidity("INBOX")
+    fetch_headers = FakeImapSession.fetch_headers
+
+    def resized(session: FakeImapSession, uids: Iterable[int]) -> list[HeaderRow]:
+        return [
+            dataclasses.replace(row, size=row.size + 7) for row in fetch_headers(session, uids)
+        ]
+
+    monkeypatch.setattr(FakeImapSession, "fetch_headers", resized)
+    assert mailbox.sync().swept
+    assert sorted(mailbox.hits("alpha")) == [SERVER, ("vault", "INBOX", "▣", "server copy unknown")]
+
+    mailbox.archive()
+    assert mailbox.hits("alpha") == [VAULT]
+    assert mailbox.vault_db.execute("SELECT count(*) FROM messages").fetchone() == (1,)
+
+
+def test_a_copy_without_a_uid_is_matched_by_its_message_id(mailbox: Mailbox) -> None:
+    """A vault copy with no server UID, as an import will be (Phase 3), starts as only copy,
+    unless the server has its Message-ID, or, without one, a message it can't be told from."""
+    mailbox.add("INBOX", letter("alpha"))
+    mailbox.sync()
+    mailbox.archive()
+    (folder_id,) = mailbox.vault_db.execute("SELECT folder_id FROM messages").fetchone()
+
+    def imported(token: str, *, message_id: bool = True) -> int:
+        raw = letter(token, message_id=message_id)
+        digest = hashlib.sha256(raw).hexdigest()
+        with transaction(mailbox.vault_db):
+            row_id = mailbox.vault_db.execute(
+                "INSERT INTO messages (account, folder_id, message_id, size, sha256, file_name, "
+                "archived_at) VALUES (?, ?, ?, ?, ?, ?, 0)",
+                (
+                    ACCOUNT,
+                    folder_id,
+                    f"<{token}@example.com>" if message_id else None,
+                    len(raw),
+                    digest,
+                    f"L{digest[:16]}:2,.eml",
+                ),
+            ).lastrowid
+        assert row_id is not None
+        return row_id
+
+    alpha, bravo, charlie = imported("alpha"), imported("bravo"), imported("charlie", message_id=False)
+
+    def states() -> dict[int, MessageState]:
+        with attach_vault(mailbox.cache, mailbox.vault):
+            return vault_row_states(mailbox.cache, [alpha, bravo, charlie])
+
+    assert states() == {alpha: IN_VAULT, bravo: ONLY_COPY, charlie: ONLY_COPY}
+    mailbox.add("Archive", letter("delta", message_id=False))  # One charlie can't be told from.
+    assert mailbox.sync().swept
+    assert states() == {alpha: IN_VAULT, bravo: ONLY_COPY, charlie: UNKNOWN}
+
+
+# --- Ground truth: only copy against what the server holds --------------------------------------
+
+#: The folders of the mailbox the ground-truth test moves mail between.
+FOLDERS = ("INBOX", "Archive", "Trash")
+
+
+def on_the_server(box: Mailbox) -> set[str]:
+    """Read the sha256 of every message the fake server holds, in any folder."""
+    found: set[str] = set()
+    with box.server.connect() as session:
+        for folder in FOLDERS:
+            session.examine(folder)
+            uids = session.search_all_uids()
+            found |= {hashlib.sha256(raw.data).hexdigest() for raw in session.fetch_messages(uids)}
+    return found
+
+
+def where_it_is(box: Mailbox, raw: bytes) -> tuple[str, int] | None:
+    """Find a message on the fake server by its bytes: its folder and UID, or None."""
+    with box.server.connect() as session:
+        for folder in FOLDERS:
+            session.examine(folder)
+            for message in session.fetch_messages(session.search_all_uids()):
+                if message.data == raw:
+                    return folder, message.uid
+    return None
+
+
+def shuffled_by_another_client(box: Mailbox, messages: list[bytes], rng: random.Random) -> None:
+    """Move, trash, delete or leave each message at random, as another mail client would."""
+    for raw in messages:
+        action = rng.choice(("stay", "move", "trash", "delete", "back", "stay"))
+        place = where_it_is(box, raw)
+        if place is None or action == "stay":
+            continue
+        folder, uid = place
+        box.server.expunge(folder, [uid])
+        if action == "move":
+            box.add(rng.choice([name for name in ("INBOX", "Archive") if name != folder]), raw)
+        elif action == "trash":
+            box.add("Trash", raw)
+        elif action == "back":
+            box.add(rng.choice(("INBOX", "Archive")), raw)
+
+
+def only_copies_hold_up(box: Mailbox) -> int:
+    """Check every vault copy shown as only copy against the fake server's own contents.
+
+    Returns:
+        How many only copies there are.
+    """
+    truth = on_the_server(box)
+    rows = box.vault_db.execute(
+        "SELECT id, sha256 FROM messages WHERE missing_since IS NULL"
+    ).fetchall()
+    with attach_vault(box.cache, box.vault):
+        states = vault_row_states(box.cache, [row_id for row_id, _ in rows])
+        listed = {hit.id for hit in search(box.cache, "state:only", limit=1000).hits}
+    only = {row_id for row_id, _ in rows if states[row_id].place is Place.ONLY_COPY}
+    assert {row_id for row_id, digest in rows if row_id in only and digest in truth} == set()
+    assert listed == only
+    return len(only)
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_only_copy_agrees_with_what_the_server_holds(tmp_path: Path, seed: int) -> None:
+    """Ground truth for D9, invariant 3: after another client moves, trashes and deletes mail at
+    random, with and without Message-IDs, across a renumbering and archives in between, no
+    message the server holds, byte for byte, ever shows as only copy."""
+    rng = random.Random(seed)
+    box = Mailbox(tmp_path)
+    try:
+        # Lengths in three groups, so that some messages without a Message-ID look alike.
+        messages = [
+            letter(f"m{seed:02d}x{number:02d}" + "z" * (number % 3), message_id=number % 2 == 0)
+            for number in range(14)
+        ]
+        for raw in messages:
+            box.add(rng.choice(("INBOX", "Archive")), raw)
+        box.sync()
+        box.archive()
+        gone = where_it_is(box, messages[0])  # It has a Message-ID: only copy, once gone.
+        assert gone is not None
+        box.server.expunge(gone[0], [gone[1]])
+        found = 0
+        for round_number in range(3):
+            shuffled_by_another_client(box, messages[1:], rng)
+            if round_number == 1:
+                box.server.reset_uidvalidity(rng.choice(FOLDERS))
+            assert box.sync().swept
+            box.record_gone()
+            found += only_copies_hold_up(box)
+            if rng.random() < 0.5:
+                box.archive()
+                found += only_copies_hold_up(box)
+        assert found
+    finally:
+        box.close()
+
+
 def test_a_gmail_label_removal_is_not_only_copy(gmail: Mailbox) -> None:
     """Removing INBOX's label leaves the message in All Mail: still in your vault."""
     gmail.add("INBOX", letter("alpha"), gm_msgid=101, labels={"Receipts"})
@@ -606,16 +972,23 @@ def test_the_backup_flag_marks_any_place(mailbox: Mailbox) -> None:
 
 def test_an_unconfirmed_folder_hides_mail_without_an_identity(mailbox: Mailbox) -> None:
     """A directory rebuild-index recorded, that no server folder has confirmed, can't trace a
-    message without a Message-ID, so its server copy stays unknown."""
+    message without a Message-ID: its server copy is unknown while the server has any message
+    without one, of any size, and only copy once it has none."""
     uid = mailbox.add("INBOX", letter("alpha", message_id=False))
+    other = mailbox.add("Archive", letter("unrelated-and-longer", message_id=False))
     mailbox.sync()
-    mailbox.archive()
+    mailbox.archive(folder="INBOX")
     mailbox.server.expunge("INBOX", [uid])
     mailbox.sync()
     with transaction(mailbox.vault_db):
         mailbox.vault_db.execute("UPDATE folders SET name = NULL")
 
     assert mailbox.hits("alpha") == [("vault", "INBOX", "▣", "server copy unknown")]
+    assert mailbox.record_gone() == ServerGone()
+
+    mailbox.server.expunge("Archive", [other])
+    assert mailbox.sync().swept
+    assert mailbox.hits("alpha") == [("vault", "INBOX", "⊘", "")]
 
 
 def test_folder_counts_say_how_much_is_in_your_vault(mailbox: Mailbox) -> None:
@@ -715,8 +1088,9 @@ def generated_mailbox(root: Path, shape: AccountShape, *, seed: int) -> Mailbox:
 
 @pytest.mark.parametrize("shape", list(AccountShape), ids=str)
 def test_state_filters_agree_with_each_hits_state(tmp_path: Path, shape: AccountShape) -> None:
-    """Over a generated mailbox, archived, with mail gone, some in Trash and some renumbered,
-    state: finds exactly the hits whose state says so, and every message appears once."""
+    """Over a generated mailbox, archived, with mail gone, some in Trash, and a folder
+    renumbered, state: finds exactly the hits whose state says so, and every message appears
+    once."""
     box = generated_mailbox(tmp_path, shape, seed=11)
     try:
         rows = box.cache.execute(
@@ -733,6 +1107,9 @@ def test_state_filters_agree_with_each_hits_state(tmp_path: Path, shape: Account
             session.examine(trash)
             emptied = session.search_all_uids()[::2]
         box.server.expunge(trash, emptied)  # Deleted for good.
+        assert box.sync().swept
+        box.record_gone()  # As the CLI's sync does after each complete sweep.
+        box.server.reset_uidvalidity(rows[1][0])  # Renumbered, after some of it left.
         assert box.sync().swept
         box.record_gone()
         with transaction(box.vault_db):

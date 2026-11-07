@@ -6,17 +6,24 @@ each operator finds, that accents and parts of words match, and that nothing typ
 as SQL or FTS5 syntax.
 """
 
+import hashlib
+import json
+import re
 import sqlite3
+import unicodedata
+from collections import Counter
 from collections.abc import Iterator
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
 from mail_archive.core import search as search_module
-from mail_archive.core.db import transaction
+from mail_archive.core.db import CACHE, connect, transaction
 from mail_archive.core.search import (
     MAX_BODY_TEXT,
+    MAX_PART_DEPTH,
     OPERATORS,
     AttachmentTerm,
     BodyKey,
@@ -41,6 +48,7 @@ from mail_archive.core.search import (
 from mail_archive.core.state import attach_vault
 from mail_archive.core.vault import MAILDIR
 from mail_archive.demo.generator import BROKEN_CASES, AccountShape, generate
+from tests.archiving import generated_server
 from tests.core.test_state import ACCOUNT, Mailbox
 from tests.messages import INVOICE, NEWSLETTER, crlf
 
@@ -119,6 +127,7 @@ def test_every_operator_is_tested() -> None:
         ("-in:trash", FolderTerm("trash", negated=True)),
         ("-after:2026-01-01", DateTerm(False, date(2026, 1, 1), negated=True)),
         ("--x", TextTerm(Field.ANY, "-x", negated=True)),
+        ("--", TextTerm(Field.ANY, "-", negated=True)),
     ],
 )
 def test_negation(text: str, term: object) -> None:
@@ -159,6 +168,12 @@ def test_a_colon_after_anything_but_letters_is_text() -> None:
         ("after:2026-02-30", 'not "2026-02-30"', 0),
         ("after:2026-1-5", 'not "2026-1-5"', 0),
         ("after:26-01-05", 'not "26-01-05"', 0),
+        ('re:"lunch"', "there's no operator re: (at character 1)", 0),
+        ('re:"lunch"', 'put it in quotes: "re:lunch"', 0),
+        ('x foo:"a b"', 'put it in quotes: "foo:a b"', 2),
+        ("--from:alice", "the '-' at character 1 is doubled", 0),
+        ("a" + chr(0) + "b", "the query holds a NUL character, at character 2", 1),
+        ("x " + chr(0xDCFF), "the query holds bytes that aren't text, at character 3", 2),
     ],
 )
 def test_invalid_queries_get_clear_errors(text: str, message: str, position: int) -> None:
@@ -173,6 +188,28 @@ def test_unknown_operator_errors_name_the_operators() -> None:
     """The error lists what there is."""
     with pytest.raises(QueryError, match="the operators are from:, to:, subject:, has:, is:"):
         parse_query("form:ines")
+
+
+def test_every_operator_comes_with_an_example_that_reads() -> None:
+    """An operator added without an example can't be: the error a missing value gets quotes it,
+    and it is a query the parser takes."""
+    for name, operator in OPERATORS.items():
+        assert operator.example.startswith(f"{name}:")
+        assert parse_query(operator.example).terms
+        with pytest.raises(QueryError, match=f"as in {re.escape(operator.example)}"):
+            parse_query(f"{name}:")
+
+
+def test_a_term_with_no_plan_is_an_error() -> None:
+    """A term type #12 adds without a case in the plan fails plainly, not with a NULL."""
+
+    @dataclass(frozen=True)
+    class Unplanned:
+        negated: bool = False
+
+    query = Query((Unplanned(),))  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="no plan for the term"):
+        search_module._Plan(query, None, None, backups=False)
 
 
 # --- Searching ----------------------------------------------------------------------------------
@@ -637,3 +674,307 @@ def test_indexing_the_vault_reads_each_file_once_and_reports_what_it_cannot(
     assert result.failed == [(f"work/Archive/cur/{unreadable.name}", "Permission denied")]
     with attach_vault(box.cache, box.vault):
         assert index_vault(box.cache, box.vault).indexed == 1
+
+
+def test_one_file_that_cant_be_read_costs_only_itself(
+    box: Mailbox, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Whatever goes wrong reading one file's contents, the others are indexed, and the log
+    names only the error's kind, never what the message says (D16)."""
+    contents = "the-words-of-a-message"
+
+    def reader(raw: bytes) -> Document:
+        if b"zeppelin" in raw:
+            raise ValueError(contents)
+        return read_document(raw)
+
+    with attach_vault(box.cache, box.vault):
+        result = index_vault(box.cache, box.vault, reader=reader)
+    assert result.indexed == 2
+    ((relative, why),) = result.failed
+    assert relative.startswith("work/INBOX/cur/")
+    assert why == "its contents couldn't be read (ValueError)"
+    assert contents not in caplog.text
+    assert subjects(box, "zeppelin") == [NOTES]  # Indexed by the next run, which can read it.
+
+
+def test_a_later_reader_indexes_again_what_an_earlier_one_did(box: Mailbox) -> None:
+    """#8's way in: index_vault with a later source and its own reader replaces each body that
+    an earlier source indexed, and leaves alone what it already covers."""
+    later = BodyText.PLAIN + 1
+
+    def with_html(raw: bytes) -> Document:
+        return replace(read_document(raw), body="text found only in html parts")
+
+    with attach_vault(box.cache, box.vault):
+        assert index_vault(box.cache, box.vault).indexed == 3
+        again = index_vault(box.cache, box.vault, source=later, reader=with_html)  # type: ignore[arg-type]
+        assert again.indexed == 3
+        assert index_vault(box.cache, box.vault, source=later).indexed == 0  # type: ignore[arg-type]
+    assert subjects(box, '"only in html"') == [NOTES, LUNCH_SUBJECT, MENU]
+    assert subjects(box, "zeppelin") == []  # The plain text was replaced.
+
+
+def test_index_body_stores_what_any_reader_gives(cache: sqlite3.Connection) -> None:
+    """A body longer than the index takes is cut, and a surrogate on its own in any field, which
+    SQLite can't store, becomes U+FFFD."""
+    lone, replacement = chr(0xDCFF), chr(0xFFFD)
+    document = Document(
+        subject=f"odd {lone} subject",
+        from_name=lone,
+        recipients=(f"to {lone}",),
+        body="word " * MAX_BODY_TEXT + lone,
+    )
+    assert index_body(cache, ACCOUNT, BodyKey(identity="mid:1:<odd@example.com>"), document)
+    stored = cache.execute("SELECT subject, from_name, recipients FROM bodies").fetchone()
+    assert stored == (f"odd {replacement} subject", replacement, f"to {replacement}")
+
+
+# --- Messages built to break a reader ------------------------------------------------------------
+
+
+def attached(depth: int) -> bytes:
+    """Build a message whose attached message holds one, and so on, ``depth`` levels deep."""
+    inner = b"Subject: core\r\nContent-Type: text/plain\r\n\r\ncore text\r\n"
+    for _ in range(depth):
+        inner = b"Subject: wrap\r\nContent-Type: message/rfc822\r\n\r\n" + inner
+    return (
+        b"From: Odd <odd@example.org>\r\nTo: jade@work.example\r\nSubject: nested deep\r\n"
+        b"Message-ID: <nested@example.org>\r\nMIME-Version: 1.0\r\n" + inner
+    )
+
+
+def nested(depth: int) -> bytes:
+    """Build a message whose multipart holds one, and so on, ``depth`` levels deep."""
+    lines = ["Subject: nested deep", "Message-ID: <deep@example.com>", "MIME-Version: 1.0"]
+    for level in range(depth):
+        lines += [f'Content-Type: multipart/mixed; boundary="b{level}"', "", f"--b{level}"]
+    lines += ["Content-Type: text/plain", "", "bottom text"]
+    lines += [f"--b{level}--" for level in reversed(range(depth))]
+    return ("\r\n".join(lines) + "\r\n").encode()
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [attached(1200), attached(5000), nested(1000), nested(3000)],
+    ids=["attached-1200", "attached-5000", "multipart-1000", "multipart-3000"],
+)
+def test_a_message_too_deep_to_parse_gives_its_headers(raw: bytes) -> None:
+    """Deeper than Python's parser can follow, a message still gives its top-level headers."""
+    document = read_document(raw)
+    assert document.subject == "nested deep"
+    assert document.body == ""
+
+
+def test_parts_deeper_than_the_index_reads_are_left_out() -> None:
+    """Parsed, a message is read MAX_PART_DEPTH levels down, part by part, and no deeper."""
+    assert read_document(nested(MAX_PART_DEPTH - 1)).body.strip() == "bottom text"
+    assert read_document(nested(MAX_PART_DEPTH + 5)).body == ""
+    deep = next(m for m in generate(AccountShape.IMAP, seed=3, size=60) if m.case == "deep-nesting")
+    document = read_document(deep.raw)
+    assert document.has_attachment
+    assert "Here is the whole thread" in document.body
+    assert "where the thread ends" not in document.body
+
+
+def test_a_message_too_deep_to_parse_never_stops_a_search(box: Mailbox) -> None:
+    """In the vault, as a real server would let one be archived, since the archive never
+    parses mail, it is indexed by its headers, and every search goes on."""
+    raw = attached(1200)
+    uid = box.server.add_message("Archive", NO_TO, internal_date=DAY)  # Its stand-in, archived.
+    box.sync()
+    box.archive(folder="Archive")
+    (path,) = (
+        path
+        for path in (box.vault.root / MAILDIR / "work" / "Archive" / "cur").iterdir()
+        if b"nobody" in path.read_bytes()
+    )
+    path.chmod(0o644)
+    path.write_bytes(raw)  # As the server sent it, with its records to match.
+    with transaction(box.vault_db):
+        box.vault_db.execute(
+            "UPDATE messages SET sha256 = ?, size = ?, message_id = ?, identity = NULL "
+            "WHERE file_name = ?",
+            (hashlib.sha256(raw).hexdigest(), len(raw), "<nested@example.org>", path.name),
+        )
+    box.server.expunge("Archive", [uid])  # Only in the vault now.
+    assert box.sync().swept
+
+    assert subjects(box, "nested") == ["nested deep"]
+    assert subjects(box, "zeppelin") == [NOTES]
+
+
+# --- Dates, snapshots and short terms ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "tz", [None, timezone(timedelta(hours=9)), timezone(timedelta(hours=-6)), UTC], ids=str
+)
+def test_days_at_the_edges_of_the_calendar_read(box: Mailbox, tz: timezone | None) -> None:
+    """The first and the last day Python's dates hold work as bounds, in any time zone."""
+    everything = subjects(box, "-zzzzqq", tz=tz)
+    assert subjects(box, "after:0001-01-01", tz=tz) == everything
+    assert subjects(box, "before:9999-12-31", tz=tz) == everything
+    assert subjects(box, "before:0001-01-01", tz=tz) == []
+    assert subjects(box, "after:9999-12-31", tz=tz) == []
+
+
+def test_one_search_reads_one_snapshot(
+    box: Mailbox, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sync that commits while a search runs changes none of what that search shows: the
+    message it marks gone still shows as it was, once; the next search shows it gone."""
+    other = connect(tmp_path / "cache.db", CACHE)
+    side = search_module._side
+
+    def commit_between(
+        cache: sqlite3.Connection, plan: object, which: str, *rest: object
+    ) -> object:
+        rows = side(cache, plan, which, *rest)  # type: ignore[arg-type]
+        if which == "server":
+            with transaction(other):
+                other.execute("UPDATE server_messages SET present = 0 WHERE subject = ?", (NOTES,))
+        return rows
+
+    try:
+        with attach_vault(box.cache, box.vault):
+            index_vault(box.cache, box.vault)
+            with monkeypatch.context() as patch:
+                patch.setattr(search_module, "_side", commit_between)
+                racing = search(box.cache, "zeppelin").hits
+            after = search(box.cache, "zeppelin").hits
+    finally:
+        other.close()
+    assert [(hit.kind, hit.state.glyph) for hit in racing] == [("server", "▣")]
+    assert [(hit.kind, hit.state.glyph) for hit in after] == [("vault", "⊘")]
+
+
+def test_a_decomposed_short_word_falls_back_to_like(box: Mailbox) -> None:
+    """Two letters written with a combining accent are three code points, yet too short for
+    the trigram index: they are matched with LIKE, composed."""
+    decomposed = unicodedata.normalize("NFD", "né")
+    assert len(decomposed) == 3
+    assert subjects(box, decomposed) == subjects(box, "né") == [LUNCH_SUBJECT, MENU]
+
+
+ONE_TO = crlf("Subject: solo\nFrom: a@example.com\nTo: b@example.com\nMessage-ID: <solo@x>\n\nx\n")
+TWO_TO = crlf(
+    "Subject: pair\nFrom: a@example.com\nTo: b@example.com, c@example.com\n"
+    "Message-ID: <pair@x>\n\nx\n"
+)
+NO_TO = crlf("Subject: nobody\nFrom: a@example.com\nMessage-ID: <none@x>\n\nx\n")
+
+
+def test_short_terms_never_match_the_lists_syntax(tmp_path: Path) -> None:
+    """The cache keeps names and addresses as JSON lists, such as ["Ines",null]: a short term
+    matches their values, never their brackets, commas, quotes, escapes or nulls."""
+    box = Mailbox(tmp_path)
+    try:
+        for raw in (ONE_TO, TWO_TO, NO_TO):
+            box.server.add_message("INBOX", raw, internal_date=DAY)
+        box.sync()
+        with transaction(box.cache):  # A name with a tab and one with a backslash, as stored.
+            box.cache.execute(
+                "UPDATE server_messages SET to_names = ? WHERE subject = 'solo'",
+                (json.dumps(["Ra\tbo"]),),
+            )
+            box.cache.execute(
+                "UPDATE server_messages SET to_names = ? WHERE subject = 'pair'",
+                (json.dumps(["O\\Brien", None]),),
+            )
+        for query in ("[", "]", "[]", ",", "nu", "ul", "ll", "tb", "n\\"):
+            assert subjects(box, query) == [], query
+        assert subjects(box, "-[") == ["solo", "pair", "nobody"]
+        assert subjects(box, "\\b") == ["pair"]  # O\Brien, case aside.
+        assert subjects(box, "Br") == ["pair"]
+        assert subjects(box, "bo") == ["solo", "nobody"]  # Ra<tab>bo, and the subject "nobody".
+    finally:
+        box.close()
+
+
+def test_a_query_sqlite_cant_take_is_refused() -> None:
+    """A NUL, or a surrogate on its own, as invalid UTF-8 in argv decodes to, is a QueryError
+    before anything is run."""
+    for text in ("ab" + chr(0) + "cd", chr(0xDCFF) * 3):
+        with pytest.raises(QueryError):
+            search(sqlite3.connect(":memory:"), text)
+
+
+# --- Every way to read a side finds the same ------------------------------------------------------
+
+#: Each way a side can be read, forced: by (_RARE, _WINDOW, _LEAD_COST).
+WAYS = {
+    "lead": (10**9, 500, 1),
+    "walk": (0, 10**9, 1),
+    "window, then walk": (0, 3, 10**9),
+    "window, then lead": (0, 3, 0),
+}
+
+
+@pytest.mark.parametrize("shape", list(AccountShape), ids=str)
+def test_every_way_to_read_a_side_finds_the_same(
+    tmp_path: Path, shape: AccountShape, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Starting from the words' matches, reading in date order, and a window of each followed
+    by the other: the same hits in the same order, page by page, over generated mail with only
+    copies, unknowns and mail never archived."""
+    box = Mailbox(tmp_path)
+    try:
+        box.server, _ = generated_server(shape, seed=13, size=160)
+        box.sync()
+        box.archive()
+        rows = box.cache.execute(
+            "SELECT f.name, s.uid FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+            "WHERE f.special_use IS NOT '\\Trash' ORDER BY s.id"
+        ).fetchall()
+        words = Counter(
+            word.lower()
+            for (subject,) in box.cache.execute("SELECT subject FROM server_messages")
+            for word in (subject or "").split()
+            if len(word) >= 4 and word.isalpha()
+        )
+        common = [word for word, _ in words.most_common(3)]
+        for name, uid in rows[::4]:
+            box.server.expunge(name, [uid])  # On Gmail, to Trash.
+        for name, uid in rows[1::9]:
+            box.add(name, crlf(f"Subject: later {uid}\nMessage-ID: <later{uid}@x>\n\nlater\n"))
+        assert box.sync().swept
+        trash = box.server.special_folder("\\Trash")
+        with box.server.connect() as session:
+            session.examine(trash)
+            emptied = session.search_all_uids()[::2]
+        box.server.expunge(trash, emptied)  # Deleted for good.
+        assert box.sync().swept
+        box.record_gone()
+        queries = [
+            *common,
+            f"{common[0]} {common[1]}",
+            f"-{common[0]}",
+            f"{common[0]} is:unread",
+            f"{common[1]} -state:server",
+            "state:only",
+            "state:vault",
+            "-is:read",
+            "re",
+        ]
+
+        def pages(query: str) -> list[list[tuple[str, int]]]:
+            found = [search(box.cache, query, limit=6, offset=at).hits for at in (0, 6, 12)]
+            found.append(search(box.cache, query, limit=10_000).hits)
+            return [[(hit.kind, hit.id) for hit in hits] for hits in found]
+
+        with attach_vault(box.cache, box.vault):
+            index_vault(box.cache, box.vault)
+            found = {}
+            for way, (rare, window, lead_cost) in WAYS.items():
+                monkeypatch.setattr(search_module, "_RARE", rare)
+                monkeypatch.setattr(search_module, "_WINDOW", window)
+                monkeypatch.setattr(search_module, "_LEAD_COST", lead_cost)
+                found[way] = {query: pages(query) for query in queries}
+        reference = found.pop("lead")
+        for way, results in found.items():
+            assert results == reference, way
+        found_nothing = [query for query in queries if not reference[query][-1]]
+        assert set(found_nothing) <= {queries[3], queries[5], queries[6]}  # Words together.
+    finally:
+        box.close()

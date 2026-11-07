@@ -28,6 +28,7 @@ from mail_archive.demo import generator
 from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.demo.generator import (
     BROKEN_CASES,
+    DEEP_NESTING,
     DEFAULT_END,
     EDGE_CASES,
     LARGE_ATTACHMENT_SIZE,
@@ -85,10 +86,27 @@ def parsed(shape: AccountShape) -> Parsed:
     return parsed_of(shape)
 
 
+#: Deeper than this, a message's parts nest further than a reader should follow, as deep as
+#: Dovecot parses one (search.MAX_PART_DEPTH).
+MAX_DEPTH = 100
+
+
+def depth(message: EmailMessage) -> int:
+    """Count how many levels a message's parts nest below it, without recursion."""
+    deepest, stack = 0, [(message, 0)]
+    while stack:
+        part, level = stack.pop()
+        deepest = max(deepest, level)
+        if part.is_multipart():
+            stack += [(child, level + 1) for child in part.get_payload()]
+    return deepest
+
+
 def problems(raw: bytes) -> list[str]:
-    """List every way a message fails to parse or decode cleanly under ``policy.default``."""
+    """List every way a message fails to parse or decode cleanly under ``policy.default``, or
+    nests its parts deeper than a reader should follow."""
     message = parse(raw)
-    found = []
+    found = [f"nests {depth(message)} levels deep"] if depth(message) > MAX_DEPTH else []
     for part in message.walk():
         found += [f"defect {type(defect).__name__}" for defect in part.defects]
         for name, value in part.items():
@@ -573,6 +591,17 @@ def test_reply_to_mismatch(parsed: Parsed) -> None:
     ((_, message),) = edge(parsed, "reply-to-mismatch")
     reply_to = message["Reply-To"].addresses[0].domain
     assert registrable(reply_to) != registrable(message["From"].addresses[0].domain)
+
+
+def test_deep_nesting(parsed: Parsed) -> None:
+    """A text part and an attached message, which holds one, and so on, DEEP_NESTING deep: far
+    past what Dovecot parses, yet within what Python's parser reads, so the fake server and
+    Dovecot describe it alike, as two parts, since an attached message is one part to them."""
+    ((_, message),) = edge(parsed, "deep-nesting")
+    top = [part.get_content_type() for part in message.iter_parts()]
+    assert top == ["text/plain", "message/rfc822"]
+    assert depth(message) == DEEP_NESTING + 2  # The multipart, then each attached message.
+    assert depth(message) > MAX_DEPTH
 
 
 # Threads.

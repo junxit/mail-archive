@@ -23,35 +23,39 @@ the same function, so the rule lives in one place.
 
 **Matching a vault copy to the server's.** By identity (:mod:`mail_archive.core.identity`):
 ``X-GM-MSGID`` on Gmail, else the normalized Message-ID plus RFC822.SIZE. By provenance, too:
-the vault row's folder, UIDVALIDITY and UID, which is how mail without a Message-ID is matched,
-and which never mistakes one message for another. And by the archive journal: a job that found a
-message's bytes already in the vault, as after a UIDVALIDITY change, links its new UID to that
-copy. A row whose file rebuild-index found missing is no copy.
+the vault row's folder, UIDVALIDITY and UID, which never mistakes one message for another. By
+the archive journal: a job that found a message's bytes already in the vault, as after a
+UIDVALIDITY change, links the UID it found them under to that copy. And a vault copy whose
+identity isn't known, as one rebuild-index restored before its size was filled in, by its
+Message-ID and the file's length, which stands in for the RFC822.SIZE it lacks. A row whose
+file rebuild-index found missing is no copy.
 
 **What "absent" needs.** A message is only copy only while the account reads as completely
 swept (``accounts.last_complete_sweep`` set and ``dirty`` 0), and only when nothing says it may
 still be there:
 
-- a superseded row of it, from before a UIDVALIDITY change, counts as unknown, never as absent;
-- a copy without an identity can be traced only by its folder and UIDVALIDITY. If its folder's
-  directory is one rebuild-index recorded that no server folder has confirmed, or the folder has
-  been renumbered since, the message is unknown. If the server no longer lists the folder, or
-  lists it under the same UIDVALIDITY without the UID, it is absent.
-
-Either doubt yields to ``server_gone_at``: when an earlier complete sweep found the message on
-no folder, which :func:`record_server_gone` records, a later renumbering of its folder can't
-have brought it back, so it stays only copy. The sweep that clears ``server_gone_at`` is one
-that finds the message again.
+- a copy with an identity: a superseded row of it, from before a UIDVALIDITY change, counts as
+  unknown, since the server may have it under a new UID that its identity doesn't match, as when
+  the server reports another size after the reset. That doubt yields to ``server_gone_at``:
+  when an earlier complete sweep found the message on no folder, which
+  :func:`record_server_gone` records, a later renumbering can't have brought it back, so it
+  stays only copy. The sweep that clears ``server_gone_at`` is one that finds it again.
+- a copy without an identity can't be traced once it leaves the UID it was archived from:
+  another client may have moved it to another folder, or the server renumbered its folder. So
+  it is unknown while the server has a message that could be it: one with its Message-ID, of
+  another size; or, for a copy without a Message-ID, one without one, of its size, or of any
+  size when its size isn't known, or its folder has been renumbered since, has no UID, or no
+  server folder has confirmed it. Only the bytes could tell such messages apart, so nothing
+  else resolves that doubt, ``server_gone_at`` included.
 
 **Staleness.** States are as of the last sync: a folder's present rows as of its own last sync,
 and "only copy" as of the account's last complete sweep (:class:`Sweep`).
 
 **Connections.** The SQL here reads the header cache's connection with ``vault.db`` attached as
-the schema ``vault`` (:func:`attach_vault`), so one statement can join the two. Writing
-``vault.db`` goes through its own connection, which keeps the vault's durability settings
-(:func:`record_server_gone`). Each such connection keeps the vault rows that can lack a present
-server copy in a temp table (:func:`unmatched_vault_rows`), filled again whenever either
-database has changed, so that what reads the vault's side reads only those.
+the schema ``vault`` (:func:`attach_vault`), so one statement can join the two; what takes more
+than one statement reads one snapshot of both
+(:func:`~mail_archive.core.db.read_transaction`). Writing ``vault.db`` goes through its own
+connection, which keeps the vault's durability settings (:func:`record_server_gone`).
 
 Typical usage example:
 
@@ -69,7 +73,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
-from mail_archive.core.db import VAULT, connect, transaction
+from mail_archive.core.db import VAULT, connect, read_transaction, transaction
 from mail_archive.core.vault import DB_FILE, Vault
 
 #: The schema name ``vault.db`` is attached under, in the header cache's connection.
@@ -149,10 +153,13 @@ class Evidence:
         in_trash: A present copy in the server's Trash.
         in_vault: A vault copy whose file is there.
         backed_up: One of those vault copies is verified on the backup drive.
-        superseded: The cache has a copy from before its folder's UIDVALIDITY changed, which it
-            hasn't found again. Such a message may be on the server under its new UID.
-        untraceable: The cache couldn't find the message's server copies even if there were
-            some: it has no identity, and its folder is unconfirmed or renumbered.
+        superseded: It has an identity, and the cache has a copy of it from before its folder's
+            UIDVALIDITY changed, which it hasn't found again: the server may have it under a new
+            UID that its identity doesn't match. An earlier sweep's record of it gone resolves
+            this.
+        untraceable: It has no identity, and the server has a present message that could be
+            it, which only the bytes could tell apart: one with its Message-ID, or, without one,
+            one like it. Nothing resolves this.
         swept: The account's last complete sweep stands: no sync has marked mail gone since.
         recorded_gone: ``vault.db`` records that an earlier complete sweep found the message on
             no folder (``server_gone_at``), which no sweep has found it on since.
@@ -187,8 +194,12 @@ def message_state(evidence: Evidence) -> MessageState | None:
         return MessageState(Place.IN_VAULT, detail, backup)
     if not evidence.in_vault:
         return None
-    doubt = evidence.superseded or evidence.untraceable
-    if evidence.swept and (evidence.recorded_gone or not doubt):
+    absent = (
+        evidence.swept
+        and not evidence.untraceable
+        and (evidence.recorded_gone or not evidence.superseded)
+    )
+    if absent:
         return MessageState(Place.ONLY_COPY, backup=backup)
     return MessageState(Place.IN_VAULT, Detail.SERVER_COPY_UNKNOWN, backup)
 
@@ -226,6 +237,7 @@ def evidence_from_copies(
     vault: Iterable[VaultCopy],
     *,
     swept: bool,
+    identified: bool = True,
     untraceable: bool = False,
     recorded_gone: bool = False,
 ) -> Evidence:
@@ -235,7 +247,10 @@ def evidence_from_copies(
         server: Its header cache rows, in any folder of its account.
         vault: Its ``vault.db`` rows.
         swept: Whether the account's last complete sweep stands.
-        untraceable: Whether the cache couldn't find its server copies even if there were some.
+        identified: Whether it has an identity. A superseded row counts as a doubt only for a
+            message that has one; without one, the doubt is ``untraceable``.
+        untraceable: Whether it has no identity, and the server has a present message that
+            could be it.
         recorded_gone: Whether ``vault.db`` records an earlier complete sweep finding it on no
             folder.
 
@@ -250,7 +265,7 @@ def evidence_from_copies(
         in_trash=any(copy.in_trash for copy in present),
         in_vault=bool(vault),
         backed_up=any(copy.backed_up for copy in vault),
-        superseded=any(copy.superseded for copy in server),
+        superseded=identified and any(copy.superseded for copy in server),
         untraceable=untraceable,
         swept=swept,
         recorded_gone=recorded_gone,
@@ -261,14 +276,18 @@ def evidence_from_copies(
 #
 # The header cache is the connection's main schema and vault.db is attached as "vault". Each
 # fragment is a boolean expression, never NULL, over a server row "s" with its folder "f", or a
-# vault row "v" with its folder "vf"; message_state() reads what they say.
+# vault row "v" with its folder "vf"; message_state() reads what they say. Each way of matching
+# a vault copy to a server copy is tested both ways, so that whatever makes a vault copy "on
+# the server" also makes that server row "in your vault", and a search shows the message once.
 
 
 def _server_copy_in_vault(copy: str) -> str:
     """Build the test for a vault copy of a server row's message.
 
-    A copy is found by identity, by provenance, or by the archive journal, which links the
-    UID a job found a message under to the copy that held its bytes.
+    A copy is found by identity, by provenance, by the archive journal, which links the UID a
+    job found a message under to the copy that held its bytes, or, for a copy whose identity
+    isn't known, by Message-ID and size: its identity, with the file's length standing in for
+    the RFC822.SIZE it lacks.
 
     Args:
         copy: What the vault row ``v`` must also meet to count.
@@ -286,12 +305,17 @@ def _server_copy_in_vault(copy: str) -> str:
             ON v.folder_id = vf.id AND v.uidvalidity = s.uidvalidity AND v.uid = s.uid
         WHERE vf.account = s.account AND vf.name = f.name AND {copy}
     )
-    OR (s.identity IS NULL AND EXISTS (
+    OR EXISTS (
         SELECT 1 FROM {VAULT_SCHEMA}.job_items i
             JOIN {VAULT_SCHEMA}.jobs j ON j.id = i.job_id
             JOIN {VAULT_SCHEMA}.messages v ON v.id = i.message
         WHERE i.folder = f.name AND i.uidvalidity = s.uidvalidity AND i.uid = s.uid
             AND i.state = 'done' AND j.account = s.account AND {copy}
+    )
+    OR (s.message_id IS NOT NULL AND EXISTS (
+        SELECT 1 FROM {VAULT_SCHEMA}.messages v
+        WHERE v.account = s.account AND v.message_id = s.message_id AND v.identity IS NULL
+            AND v.size = s.size AND {copy}
     ))
 )"""  # noqa: S608 - built from constants
 
@@ -299,8 +323,19 @@ def _server_copy_in_vault(copy: str) -> str:
 #: A vault copy of the server row's message, whose file is there.
 SERVER_IN_VAULT = _server_copy_in_vault("v.missing_since IS NULL")
 
+#: Whether any vault copy at all is on the backup drive: evaluated once a statement, so that
+#: the backup's probes cost nothing until the backup mirror (#16) has verified a copy. As a
+#: term of its own in a WHERE clause, it skips the whole statement while there is none.
+ANY_BACKED_UP = f"""EXISTS (
+    SELECT 1 FROM {VAULT_SCHEMA}.messages WHERE backed_up_at IS NOT NULL
+)"""  # noqa: S608 - a constant
+
+_SERVER_COPY_BACKED_UP = _server_copy_in_vault(
+    "v.missing_since IS NULL AND v.backed_up_at IS NOT NULL"
+)
+
 #: A vault copy of the server row's message that the backup mirror has verified.
-SERVER_BACKED_UP = _server_copy_in_vault("v.missing_since IS NULL AND v.backed_up_at IS NOT NULL")
+SERVER_BACKED_UP = f"(CASE WHEN {ANY_BACKED_UP} THEN {_SERVER_COPY_BACKED_UP} ELSE 0 END)"
 
 #: A present copy of the server row's message outside the server's Trash: the row itself, or
 #: another with its identity.
@@ -313,72 +348,126 @@ SERVER_ON_SERVER = f"""(
     ))
 )"""  # noqa: S608 - built from constants
 
-#: A present copy of the vault row's message, anywhere on its account's server.
-VAULT_ON_SERVER = f"""(
-    (v.identity IS NOT NULL AND EXISTS (
-        SELECT 1 FROM server_messages o
-        WHERE o.account = v.account AND o.identity = v.identity AND o.present = 1
-    ))
-    OR EXISTS (
+
+def _vault_copy_on_server(*, outside_trash: bool) -> tuple[str, str, str, str]:
+    """Build the tests for a present server copy of a vault row's message, one per way.
+
+    It matches by identity, by provenance, by the archive journal, or, for a copy whose
+    identity isn't known, by Message-ID and size: the ways :func:`_server_copy_in_vault`
+    matches, the other way round.
+
+    Args:
+        outside_trash: Whether only a copy outside the server's Trash counts.
+
+    Returns:
+        A boolean SQL expression over ``v`` and ``vf`` for each way: by identity, by
+        provenance, by the journal, and by Message-ID.
+    """
+    # Matched by identity or Message-ID, a row's folder is read only to leave Trash out.
+    folder = "JOIN folders g ON g.id = o.folder_id" if outside_trash else ""
+    where = f"g.special_use IS NOT '{TRASH}'" if outside_trash else "1"
+    by_identity = f"""(v.identity IS NOT NULL AND EXISTS (
+        SELECT 1 FROM server_messages o {folder}
+        WHERE o.account = v.account AND o.identity = v.identity AND o.present = 1 AND {where}
+    ))"""  # noqa: S608 - built from constants
+    by_provenance = f"""EXISTS (
         SELECT 1 FROM folders g JOIN server_messages o
             ON o.folder_id = g.id AND o.uidvalidity = v.uidvalidity AND o.uid = v.uid
-        WHERE g.account = vf.account AND g.name = vf.name AND o.present = 1
-    )
-    OR (v.identity IS NULL AND EXISTS (
+        WHERE g.account = vf.account AND g.name = vf.name AND o.present = 1 AND {where}
+    )"""  # noqa: S608 - built from constants
+    # The archive's own item for the copy is its provenance, tested above: only the items that
+    # link another UID to the copy are read further.
+    by_journal = f"""EXISTS (
         SELECT 1 FROM {VAULT_SCHEMA}.job_items i
             JOIN folders g ON g.account = v.account AND g.name = i.folder
             JOIN server_messages o
                 ON o.folder_id = g.id AND o.uidvalidity = i.uidvalidity AND o.uid = i.uid
-        WHERE i.message = v.id AND i.state = 'done' AND o.present = 1
-    ))
-)"""  # noqa: S608 - built from constants
+        WHERE i.message = v.id AND i.state = 'done'
+            AND NOT (i.folder IS vf.name AND i.uidvalidity IS v.uidvalidity AND i.uid IS v.uid)
+            AND o.present = 1 AND {where}
+    )"""  # noqa: S608 - built from constants
+    by_message_id = f"""(v.identity IS NULL AND v.message_id IS NOT NULL AND EXISTS (
+        SELECT 1 FROM server_messages o {folder}
+        WHERE o.account = v.account AND o.message_id = v.message_id AND o.size = v.size
+            AND o.present = 1 AND {where}
+    ))"""  # noqa: S608 - built from constants
+    return by_identity, by_provenance, by_journal, by_message_id
 
-#: Like VAULT_ON_SERVER, for a present copy in the server's Trash; with VAULT_ON_SERVER, says
-#: whether its only copies are there.
-VAULT_ON_SERVER_OUTSIDE_TRASH = f"""(
-    (v.identity IS NOT NULL AND EXISTS (
-        SELECT 1 FROM server_messages o JOIN folders g ON g.id = o.folder_id
-        WHERE o.account = v.account AND o.identity = v.identity AND o.present = 1
-            AND g.special_use IS NOT '{TRASH}'
-    ))
-    OR EXISTS (
-        SELECT 1 FROM folders g JOIN server_messages o
-            ON o.folder_id = g.id AND o.uidvalidity = v.uidvalidity AND o.uid = v.uid
-        WHERE g.account = vf.account AND g.name = vf.name AND o.present = 1
-            AND g.special_use IS NOT '{TRASH}'
-    )
-    OR (v.identity IS NULL AND EXISTS (
-        SELECT 1 FROM {VAULT_SCHEMA}.job_items i
-            JOIN folders g ON g.account = v.account AND g.name = i.folder
-            JOIN server_messages o
-                ON o.folder_id = g.id AND o.uidvalidity = i.uidvalidity AND o.uid = i.uid
-        WHERE i.message = v.id AND i.state = 'done' AND o.present = 1
-            AND g.special_use IS NOT '{TRASH}'
-    ))
-)"""  # noqa: S608 - built from constants
 
-#: A superseded copy of the vault row's message: unknown, never absent.
+(
+    VAULT_ON_SERVER_BY_IDENTITY,
+    VAULT_ON_SERVER_BY_PROVENANCE,
+    VAULT_ON_SERVER_BY_JOURNAL,
+    VAULT_ON_SERVER_BY_MESSAGE_ID,
+) = _vault_copy_on_server(outside_trash=False)
+
+#: A present copy of the vault row's message, anywhere on its account's server, found in any
+#: of the four ways above. A search tests the first on its own, and the rest after its cheaper
+#: terms, with the provenance's row already joined.
+VAULT_ON_SERVER = (
+    f"({VAULT_ON_SERVER_BY_IDENTITY} OR {VAULT_ON_SERVER_BY_PROVENANCE} "
+    f"OR {VAULT_ON_SERVER_BY_JOURNAL} OR {VAULT_ON_SERVER_BY_MESSAGE_ID})"
+)
+
+#: Like VAULT_ON_SERVER, for a present copy outside the server's Trash; with VAULT_ON_SERVER,
+#: says whether its only copies are there.
+VAULT_ON_SERVER_OUTSIDE_TRASH = "(" + " OR ".join(_vault_copy_on_server(outside_trash=True)) + ")"
+
+#: A superseded copy of the vault row's message, which has an identity: unknown, never absent,
+#: unless an earlier sweep recorded it gone.
 VAULT_SUPERSEDED = """(
-    (v.identity IS NOT NULL AND EXISTS (
-        SELECT 1 FROM server_messages o
-        WHERE o.account = v.account AND o.identity = v.identity AND o.superseded = 1
-    ))
-    OR EXISTS (
-        SELECT 1 FROM folders g JOIN server_messages o
-            ON o.folder_id = g.id AND o.uidvalidity = v.uidvalidity AND o.uid = v.uid
-        WHERE g.account = vf.account AND g.name = vf.name AND o.superseded = 1
+    v.identity IS NOT NULL AND (
+        EXISTS (
+            SELECT 1 FROM server_messages o
+            WHERE o.account = v.account AND o.identity = v.identity AND o.superseded = 1
+        )
+        OR EXISTS (
+            SELECT 1 FROM folders g JOIN server_messages o
+                ON o.folder_id = g.id AND o.uidvalidity = v.uidvalidity AND o.uid = v.uid
+            WHERE g.account = vf.account AND g.name = vf.name AND o.superseded = 1
+        )
     )
 )"""
 
-#: The vault row's message has no identity, and the cache can't trace it by provenance: its
-#: folder's directory is unconfirmed, or the server lists its folder under another UIDVALIDITY.
+#: The vault row's message has no identity, and the server has a present message that could be
+#: it, which the cache can't tell from it: one with its Message-ID, of another size; or, for
+#: one without a Message-ID, one without one, of its size, as the server reported it or as the
+#: file holds it, or of any size when its size isn't known, or the folder it came from is
+#: unconfirmed or has been renumbered since, or it has no UID. Unknown, never absent, whatever an
+#: earlier sweep recorded.
 VAULT_UNTRACEABLE = """(
     v.identity IS NULL AND (
-        vf.name IS NULL OR v.uid IS NULL OR EXISTS (
-            SELECT 1 FROM folders g
-            WHERE g.account = vf.account AND g.name = vf.name AND g.listed = 1
-                AND g.uidvalidity IS NOT v.uidvalidity
-        )
+        (v.message_id IS NOT NULL AND EXISTS (
+            SELECT 1 FROM server_messages o
+            WHERE o.account = v.account AND o.message_id = v.message_id AND o.present = 1
+        ))
+        OR (v.message_id IS NULL AND (
+            EXISTS (
+                SELECT 1 FROM server_messages o
+                WHERE o.account = v.account AND o.message_id IS NULL AND o.present = 1
+                    AND o.size IN (v.rfc822_size, v.size)
+            )
+            OR (
+                (
+                    v.rfc822_size IS NULL OR vf.name IS NULL OR v.uid IS NULL
+                    OR EXISTS (
+                        SELECT 1 FROM folders g
+                        WHERE g.account = vf.account AND g.name = vf.name AND g.listed = 1
+                            AND g.uidvalidity IS NOT v.uidvalidity
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM folders g JOIN server_messages o
+                            ON o.folder_id = g.id AND o.uidvalidity = v.uidvalidity
+                                AND o.uid = v.uid
+                        WHERE g.account = vf.account AND g.name = vf.name AND o.superseded = 1
+                    )
+                )
+                AND EXISTS (
+                    SELECT 1 FROM server_messages o
+                    WHERE o.account = v.account AND o.message_id IS NULL AND o.present = 1
+                )
+            )
+        ))
     )
 )"""
 
@@ -389,11 +478,12 @@ VAULT_SWEPT = """EXISTS (
 )"""
 
 #: Whether the vault row, which has no present server copy, is only copy (⊘); otherwise its
-#: server copy is unknown. As message_state() says: the last complete sweep stands, and either
-#: an earlier one found the message gone, or nothing could hide a server copy.
+#: server copy is unknown. As message_state() says: the last complete sweep stands, nothing
+#: the cache can't tell from it is on the server, and either an earlier sweep found it gone or
+#: no superseded row of it could hide it.
 VAULT_ONLY_COPY = (
-    f"({VAULT_SWEPT} AND (v.server_gone_at IS NOT NULL "
-    f"OR (NOT {VAULT_SUPERSEDED} AND NOT {VAULT_UNTRACEABLE})))"
+    f"({VAULT_SWEPT} AND NOT {VAULT_UNTRACEABLE} "
+    f"AND (v.server_gone_at IS NOT NULL OR NOT {VAULT_SUPERSEDED}))"
 )
 
 #: The name of the server folder the vault row was archived from; for a directory that
@@ -442,80 +532,11 @@ def attach_vault(cache: sqlite3.Connection, vault: Vault | None) -> Iterator[sql
             vault.open_db().close()
         cache.execute(f"ATTACH DATABASE ? AS {VAULT_SCHEMA}", (str(path),))
         try:
-            _forget_unmatched(cache)
             cache.execute(f"PRAGMA main.cache_size = -{CACHE_PAGES_KIB:d}")
             cache.execute(f"PRAGMA {VAULT_SCHEMA}.cache_size = -{VAULT_PAGES_KIB:d}")
             yield cache
         finally:
-            _forget_unmatched(cache)
             cache.execute(f"DETACH DATABASE {VAULT_SCHEMA}")
-
-
-#: The temp table of :func:`unmatched_vault_rows`, in the connection's temp schema.
-UNMATCHED = "unmatched_vault_rows"
-
-#: When each connection's :data:`UNMATCHED` was filled, by ``id()``: both databases'
-#: ``PRAGMA data_version`` then, and the connection's ``total_changes`` once it was filled.
-#: :func:`attach_vault` forgets a connection's on both sides of its block, so an id that a
-#: closed connection's successor takes never finds one.
-_unmatched_as_of: dict[int, tuple[int, int, int]] = {}
-
-
-def _forget_unmatched(cache: sqlite3.Connection) -> None:
-    """Drop a connection's :data:`UNMATCHED`, so that the next search fills it afresh.
-
-    Args:
-        cache: The connection.
-    """
-    _unmatched_as_of.pop(id(cache), None)
-    cache.execute(f"DROP TABLE IF EXISTS temp.{UNMATCHED}")
-
-
-def unmatched_vault_rows(cache: sqlite3.Connection) -> str:
-    """Name a temp table holding every vault row that can lack a present server copy.
-
-    It holds the vault rows whose identity no present server row has, and those without an
-    identity, found in one pass that sets the vault's identities against the server's. Every
-    vault row the server has no present copy of is among them, with few others, so a search's
-    vault side tests only these, with :data:`VAULT_ON_SERVER`.
-
-    The table is filled again whenever either database may have changed since it was filled:
-    a commit by another connection, such as a sync's, changes the database's
-    ``PRAGMA data_version``, and a write by this connection its ``total_changes``. Each version
-    is read before the table is filled, so a commit during the fill only fills it again.
-
-    Args:
-        cache: The header cache, with ``vault.db`` attached (:func:`attach_vault`).
-
-    Returns:
-        The table's qualified name.
-    """
-    name = f"temp.{UNMATCHED}"
-    main = cache.execute("PRAGMA main.data_version").fetchone()[0]
-    attached = cache.execute(f"PRAGMA {VAULT_SCHEMA}.data_version").fetchone()[0]
-    filled = cache.execute(
-        "SELECT 1 FROM temp.sqlite_schema WHERE type = 'table' AND name = ?", (UNMATCHED,)
-    ).fetchone()
-    if filled and _unmatched_as_of.get(id(cache)) == (main, attached, cache.total_changes):
-        return name
-    cache.execute(f"CREATE TEMP TABLE IF NOT EXISTS {UNMATCHED} (id INTEGER PRIMARY KEY)")
-    cache.execute(f"DELETE FROM {name}")  # noqa: S608 - a constant
-    cache.execute(
-        f"""
-        INSERT OR IGNORE INTO {name} (id)
-        SELECT v.id FROM (
-            SELECT account, identity FROM {VAULT_SCHEMA}.messages WHERE identity IS NOT NULL
-            EXCEPT
-            SELECT account, identity FROM server_messages
-            WHERE identity IS NOT NULL AND present = 1
-        ) AS absent CROSS JOIN {VAULT_SCHEMA}.messages v
-            ON v.account = absent.account AND v.identity = absent.identity
-        UNION ALL
-        SELECT id FROM {VAULT_SCHEMA}.messages WHERE identity IS NULL
-        """  # noqa: S608 - built from constants
-    )
-    _unmatched_as_of[id(cache)] = (main, attached, cache.total_changes)
-    return name
 
 
 @dataclass(frozen=True, slots=True)
@@ -675,7 +696,8 @@ def folder_counts(cache: sqlite3.Connection, account: str) -> list[FolderCounts]
 
     One counts each swept folder's messages on the server, and how many of them have a vault
     copy. The other counts the vault copies that the server has no copy of, by the folder they
-    were archived from, which may be one the server no longer lists.
+    were archived from, which may be one the server no longer lists. Both read one snapshot of
+    the two databases.
 
     Args:
         cache: The header cache, with ``vault.db`` attached (:func:`attach_vault`).
@@ -685,34 +707,34 @@ def folder_counts(cache: sqlite3.Connection, account: str) -> list[FolderCounts]
         Each folder's counts, by name.
     """
     counts: dict[str, FolderCounts] = {}
-    for name, as_of, stale, messages, in_vault, backed_up in cache.execute(
-        f"""
-        SELECT f.name, f.last_complete_sweep, f.stale, count(s.id),
-            coalesce(sum(s.id IS NOT NULL AND {SERVER_IN_VAULT}), 0),
-            coalesce(sum(s.id IS NOT NULL AND {SERVER_BACKED_UP}), 0)
-        FROM folders f LEFT JOIN server_messages s ON s.folder_id = f.id AND s.present = 1
-        WHERE f.account = ? AND f.listed = 1 AND f.swept = 1
-        GROUP BY f.id
-        """,  # noqa: S608 - the fragments are constants
-        (account,),
-    ):
-        counts[name] = FolderCounts(
-            account, name, messages, in_vault, backed_up, as_of=as_of, stale=bool(stale)
-        )
-    unmatched = unmatched_vault_rows(cache)
-    for name, only_copy, unconfirmed in cache.execute(
-        f"""
-        SELECT name, sum(only), count(*) - sum(only) FROM (
-            SELECT vf.id AS folder, {VAULT_FOLDER_NAME} AS name, {VAULT_ONLY_COPY} AS only
-            FROM {VAULT_SCHEMA}.messages v
-                JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id
-            WHERE v.id IN {unmatched} AND v.account = ? AND v.missing_since IS NULL
-                AND NOT {VAULT_ON_SERVER}
-        )
-        GROUP BY folder
-        """,  # noqa: S608 - the fragments are constants
-        (account,),
-    ):
+    with read_transaction(cache):
+        for name, as_of, stale, messages, in_vault, backed_up in cache.execute(
+            f"""
+            SELECT f.name, f.last_complete_sweep, f.stale, count(s.id),
+                coalesce(sum(s.id IS NOT NULL AND {SERVER_IN_VAULT}), 0),
+                coalesce(sum(s.id IS NOT NULL AND {SERVER_BACKED_UP}), 0)
+            FROM folders f LEFT JOIN server_messages s ON s.folder_id = f.id AND s.present = 1
+            WHERE f.account = ? AND f.listed = 1 AND f.swept = 1
+            GROUP BY f.id
+            """,  # noqa: S608 - the fragments are constants
+            (account,),
+        ):
+            counts[name] = FolderCounts(
+                account, name, messages, in_vault, backed_up, as_of=as_of, stale=bool(stale)
+            )
+        vault_side = cache.execute(
+            f"""
+            SELECT name, sum(only), count(*) - sum(only) FROM (
+                SELECT vf.id AS folder, {VAULT_FOLDER_NAME} AS name, {VAULT_ONLY_COPY} AS only
+                FROM {VAULT_SCHEMA}.messages v
+                    JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id
+                WHERE v.account = ? AND v.missing_since IS NULL AND NOT {VAULT_ON_SERVER}
+            )
+            GROUP BY folder
+            """,  # noqa: S608 - the fragments are constants
+            (account,),
+        ).fetchall()
+    for name, only_copy, unconfirmed in vault_side:
         known = counts.get(name, FolderCounts(account, name))
         counts[name] = FolderCounts(
             account,
@@ -750,8 +772,10 @@ def record_server_gone(
     too. It sets ``server_gone_at`` to the time of that sweep on each vault row of the account
     whose message the sweep found in no folder, Trash included, unless it is set already, and
     clears it on each row whose message the server has again. A message whose server copy is
-    unknown, as one superseded by a UIDVALIDITY change, changes neither way. While the account
-    doesn't read as completely swept, nothing changes at all.
+    unknown, as one superseded by a UIDVALIDITY change, or one without an identity while the
+    server has a message that could be it, changes neither way; so does a row whose file
+    rebuild-index found missing, which is no copy. While the account doesn't read as completely
+    swept, nothing changes at all.
 
     The state itself is always worked out afresh from the cache and ``vault.db``; this records
     the finding with the mail, since ``vault.db`` travels with the vault and the cache doesn't.
@@ -765,16 +789,19 @@ def record_server_gone(
     Returns:
         How many rows changed each way.
     """
-    sweep = sweeps(cache).get(account)
-    if sweep is None or not sweep.complete:
-        return ServerGone()
-    gone = _vault_ids(
-        cache,
-        f"v.server_gone_at IS NULL AND NOT {VAULT_ON_SERVER} AND NOT {VAULT_SUPERSEDED} "
-        f"AND NOT {VAULT_UNTRACEABLE}",
-        account,
-    )
-    back = _vault_ids(cache, f"v.server_gone_at IS NOT NULL AND {VAULT_ON_SERVER}", account)
+    # One snapshot for both lists, ended before vault.db is written: the attachment's read
+    # lock would keep vault.db's own connection from committing.
+    with read_transaction(cache):
+        sweep = sweeps(cache).get(account)
+        if sweep is None or not sweep.complete:
+            return ServerGone()
+        gone = _vault_ids(
+            cache,
+            f"v.server_gone_at IS NULL AND NOT {VAULT_ON_SERVER} AND NOT {VAULT_SUPERSEDED} "
+            f"AND NOT {VAULT_UNTRACEABLE}",
+            account,
+        )
+        back = _vault_ids(cache, f"v.server_gone_at IS NOT NULL AND {VAULT_ON_SERVER}", account)
     if not gone and not back:
         return ServerGone()
     with transaction(vault_db):
@@ -792,7 +819,7 @@ def record_server_gone(
 
 
 def _vault_ids(cache: sqlite3.Connection, condition: str, account: str) -> Sequence[int]:
-    """Find an account's vault rows that meet a condition.
+    """Find an account's vault rows whose file is there that meet a condition.
 
     Args:
         cache: The header cache, with ``vault.db`` attached.
@@ -809,7 +836,7 @@ def _vault_ids(cache: sqlite3.Connection, condition: str, account: str) -> Seque
             f"""
             SELECT v.id
             FROM {VAULT_SCHEMA}.messages v JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id
-            WHERE v.account = ? AND {condition}
+            WHERE v.account = ? AND v.missing_since IS NULL AND {condition}
             """,  # noqa: S608 - built from constant fragments
             (account,),
         )

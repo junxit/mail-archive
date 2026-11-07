@@ -44,31 +44,34 @@ Typical usage example:
 """
 
 import email
+import email.parser
 import json
 import logging
 import re
 import sqlite3
-from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
+import unicodedata
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time, tzinfo
 from email import policy
 from email.message import EmailMessage
 from enum import IntEnum, StrEnum
 from typing import Literal
 
-from mail_archive.core.db import transaction
+from mail_archive.core.db import read_transaction, transaction
 from mail_archive.core.identity import normalize_address
 from mail_archive.core.state import (
+    ANY_BACKED_UP,
     SERVER_BACKED_UP,
     SERVER_IN_VAULT,
-    UNMATCHED,
     VAULT_FOLDER_NAME,
-    VAULT_ON_SERVER,
+    VAULT_ON_SERVER_BY_IDENTITY,
+    VAULT_ON_SERVER_BY_JOURNAL,
+    VAULT_ON_SERVER_BY_MESSAGE_ID,
     VAULT_ONLY_COPY,
     VAULT_SCHEMA,
     MessageState,
     server_row_states,
-    unmatched_vault_rows,
     vault_row_states,
 )
 from mail_archive.core.text import replace_surrogates, safe_line
@@ -206,6 +209,22 @@ class Query:
 #: Reads an operator's value into its term: (value, negated, position) -> term.
 type OperatorParser = Callable[[str, bool, int], Term]
 
+
+@dataclass(frozen=True, slots=True)
+class Operator:
+    """One operator of the query language.
+
+    Attributes:
+        parse: Reads its value into its term.
+        example: How it is written, for the error that a missing value gets, such as
+            ``from:alice``.
+    """
+
+    parse: OperatorParser
+    example: str
+
+
+#: An operator's name: letters only, then a colon.
 _OPERATOR = re.compile(r"([A-Za-z]+):")
 _DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
@@ -298,18 +317,22 @@ def _date(before: bool) -> OperatorParser:
     return parse
 
 
-#: Each operator, by name, with the parser of its value. #12 adds to:me, from:me, relative
-#: dates and is:needs-reply here.
-OPERATORS: dict[str, OperatorParser] = {
-    "from": _text(Field.FROM),
-    "to": _text(Field.TO),
-    "subject": _text(Field.SUBJECT),
-    "has": _has,
-    "is": _is,
-    "state": _state,
-    "in": _in,
-    "before": _date(before=True),
-    "after": _date(before=False),
+#: Each operator, by name: what reads its value, and an example of it. A name is letters only
+#: (:data:`_OPERATOR`). #12's to:me, from:me, relative dates and is:needs-reply are values of
+#: operators already here, so #12 changes their parsers, a term dataclass where a value means
+#: something new, and a case in ``_Plan._term()``; and gives :func:`search` what those values
+#: need, which no parser can see now: each account's own addresses for "me", and a clock for
+#: relative dates. Until then, ``to:me`` is the text "me".
+OPERATORS: dict[str, Operator] = {
+    "from": Operator(_text(Field.FROM), "from:alice"),
+    "to": Operator(_text(Field.TO), "to:alice"),
+    "subject": Operator(_text(Field.SUBJECT), 'subject:"lunch on friday"'),
+    "has": Operator(_has, "has:attachment"),
+    "is": Operator(_is, "is:unread"),
+    "state": Operator(_state, "state:only"),
+    "in": Operator(_in, "in:inbox"),
+    "before": Operator(_date(before=True), "before:2026-01-31"),
+    "after": Operator(_date(before=False), "after:2026-01-31"),
 }
 
 
@@ -331,6 +354,7 @@ def parse_query(text: str) -> Query:
     Raises:
         QueryError: If it can't be read, saying what is wrong and where.
     """
+    _check_characters(text)
     terms: list[Term] = []
     position = 0
     while True:
@@ -348,11 +372,43 @@ def parse_query(text: str) -> Query:
                     "out, as in -from:alice",
                     start,
                 )
+            if text[position] == "-" and _OPERATOR.match(text, position + 1):
+                raise QueryError(
+                    f"the '-' at character {start + 1} is doubled; one '-' leaves out what "
+                    "follows it, as in -from:alice",
+                    start,
+                )
         term, position = _term(text, position, start, negated)
         terms.append(term)
     if not terms:
         raise QueryError("there's nothing to search for", 0)
     return Query(tuple(terms))
+
+
+def _check_characters(text: str) -> None:
+    """Refuse what no message's text can hold, and SQLite can't take.
+
+    Args:
+        text: The query.
+
+    Raises:
+        QueryError: At a NUL character, or a surrogate on its own, as invalid UTF-8 in a
+            command's arguments decodes to.
+    """
+    for position, character in enumerate(text):
+        code = ord(character)
+        if code == 0:
+            raise QueryError(
+                f"the query holds a NUL character, at character {position + 1}, which no "
+                "message's text holds",
+                position,
+            )
+        if 0xD800 <= code <= 0xDFFF:
+            raise QueryError(
+                f"the query holds bytes that aren't text, at character {position + 1}: "
+                "write it in UTF-8",
+                position,
+            )
 
 
 def _term(text: str, position: int, start: int, negated: bool) -> tuple[Term, int]:
@@ -378,14 +434,15 @@ def _term(text: str, position: int, start: int, negated: bool) -> tuple[Term, in
         end = _bare_end(text, position)
         return TextTerm(Field.ANY, text[position:end], negated), end
     name = operator.group(1).lower()
-    parse = OPERATORS.get(name)
-    if parse is None:
-        end = _bare_end(text, operator.end())
-        known = ", ".join(f"{known}:" for known in OPERATORS)
+    known = OPERATORS.get(name)
+    if known is None:
+        # Before the value is read, which an unknown operator's may not be, as with re:"lunch".
+        value = _loose_value(text, operator.end())
+        names = ", ".join(f"{one}:" for one in OPERATORS)
         raise QueryError(
             f"there's no operator {operator.group(1)}: (at character {start + 1}); the "
-            f"operators are {known}. To search for the text itself, put it in quotes: "
-            f'"{text[position:end]}"',
+            f"operators are {names}. To search for the text itself, put it in quotes: "
+            f'"{operator.group(1)}:{value}"',
             start,
         )
     value_start = operator.end()
@@ -397,24 +454,31 @@ def _term(text: str, position: int, start: int, negated: bool) -> tuple[Term, in
     if not value:
         raise QueryError(
             f"{name}: at character {start + 1} needs a value right after the colon, as in "
-            f"{_EXAMPLES[name]}",
+            f"{known.example}",
             start,
         )
-    return parse(value, negated, start), end
+    return known.parse(value, negated, start), end
 
 
-#: An example of each operator, for the error that a missing value gets.
-_EXAMPLES = {
-    "from": "from:alice",
-    "to": "to:alice",
-    "subject": 'subject:"lunch on friday"',
-    "has": "has:attachment",
-    "is": "is:unread",
-    "state": "state:only",
-    "in": "in:inbox",
-    "before": "before:2026-01-31",
-    "after": "after:2026-01-31",
-}
+def _loose_value(text: str, position: int) -> str:
+    """Read what follows an unknown operator's colon, for its error, never failing.
+
+    Args:
+        text: The query.
+        position: Where the value starts.
+
+    Returns:
+        A quoted phrase's text, or the word up to white space, without quotes.
+    """
+    if position < len(text) and text[position] == '"':
+        close = text.find('"', position + 1)
+        value = text[position + 1 :] if close < 0 else text[position + 1 : close]
+    else:
+        end = position
+        while end < len(text) and not text[end].isspace():
+            end += 1
+        value = text[position:end]
+    return value.replace('"', "")
 
 
 def _quoted(text: str, position: int) -> tuple[str, int]:
@@ -484,6 +548,11 @@ class BodyText(IntEnum):
 #: character, and no message written by a person runs this long.
 MAX_BODY_TEXT = 256 * 1024
 
+#: The deepest a MIME part is read, counting the message itself as level 0: as deep as Dovecot
+#: parses, and as the IMAP adapter reads a ``BODYSTRUCTURE``. A message can nest parts far
+#: deeper, which no person writes, and reading them part by part would exhaust the stack.
+MAX_PART_DEPTH = 100
+
 
 @dataclass(frozen=True, slots=True)
 class Document:
@@ -517,7 +586,8 @@ def read_document(raw: bytes) -> Document:
 
     It never fails on a malformed message: a header that can't be read is left out, and a part
     whose charset isn't known is decoded as UTF-8 with replacement characters. Parts of an
-    attached message count too.
+    attached message count too, down to :data:`MAX_PART_DEPTH` levels. A message nested too
+    deeply for Python's parser to read at all gives its top-level headers alone.
 
     Args:
         raw: The message's bytes, as the server sent them.
@@ -525,14 +595,20 @@ def read_document(raw: bytes) -> Document:
     Returns:
         What it says.
     """
-    message = email.message_from_bytes(raw, policy=policy.default)
+    try:
+        message = email.message_from_bytes(raw, policy=policy.default)
+        parts = list(_parts(message)) if isinstance(message, EmailMessage) else []
+    except RecursionError:
+        # The parser recurses once a level, and a crafted message can nest a thousand.
+        logger.debug("a message nests its parts too deeply to read; reading its headers alone")
+        message = email.parser.BytesParser(policy=policy.default).parsebytes(raw, headersonly=True)
+        parts = []
     if not isinstance(message, EmailMessage):  # policy.default always makes one.
         return Document()
     sender = next(iter(_addresses(message, "from")), None)
     recipients: list[str] = []
     for name, address in (*_addresses(message, "to"), *_addresses(message, "cc")):
         recipients += [part for part in (name, address) if part]
-    parts = list(message.walk())
     texts: list[str] = []
     length = 0
     for part in parts:
@@ -551,6 +627,25 @@ def read_document(raw: bytes) -> Document:
         has_attachment=any(_is_attachment(part) for part in parts),
         body=replace_surrogates("\n".join(texts)[:MAX_BODY_TEXT]),
     )
+
+
+def _parts(message: EmailMessage) -> Iterator[EmailMessage]:
+    """Walk a message's MIME parts in order, as ``walk()`` does, without recursion.
+
+    Args:
+        message: The message.
+
+    Yields:
+        Each part, the message itself first, down to :data:`MAX_PART_DEPTH` levels.
+    """
+    stack: list[tuple[EmailMessage, int]] = [(message, 0)]
+    while stack:
+        part, depth = stack.pop()
+        yield part
+        if depth < MAX_PART_DEPTH and part.is_multipart():
+            children = part.get_payload()
+            if isinstance(children, list):
+                stack.extend((child, depth + 1) for child in reversed(children))
 
 
 def _header(message: EmailMessage, name: str) -> str | None:
@@ -772,9 +867,11 @@ def index_body(
     parts. #8 calls it with the text of HTML parts too, under a later ``source``, for mail it
     fetches or archives, and indexes again the bodies that :func:`stale_bodies` lists.
 
-    A body indexed from a later source than ``source`` stands: a plain-text indexer never
-    undoes an HTML one. It runs in the caller's transaction when one is open, so that many
-    bodies can be indexed in one, and else in one of its own.
+    Whatever text it is given, the body is cut to :data:`MAX_BODY_TEXT` characters, and each
+    surrogate on its own in any field, which SQLite can't store, becomes U+FFFD. A body indexed
+    from a later source than ``source`` stands: a plain-text indexer never undoes an HTML one.
+    It runs in the caller's transaction when one is open, so that many bodies can be indexed in
+    one, and else in one of its own.
 
     Args:
         cache: The header cache.
@@ -793,6 +890,29 @@ def index_body(
         return _store_body(cache, account, key, document, source, now)
     with transaction(cache):
         return _store_body(cache, account, key, document, source, now)
+
+
+def _storable(document: Document) -> Document:
+    """Make a document fit to store: its body cut to the most indexed, and no lone surrogate.
+
+    Args:
+        document: The document, from any reader.
+
+    Returns:
+        The same document, so changed.
+    """
+
+    def clean(text: str | None) -> str | None:
+        return None if text is None else replace_surrogates(text)
+
+    return replace(
+        document,
+        subject=clean(document.subject),
+        from_name=clean(document.from_name),
+        from_address=clean(document.from_address),
+        recipients=tuple(replace_surrogates(one) for one in document.recipients),
+        body=replace_surrogates(document.body[:MAX_BODY_TEXT]),
+    )
 
 
 def _store_body(
@@ -816,6 +936,7 @@ def _store_body(
     Returns:
         True if it was indexed.
     """
+    document = _storable(document)
     condition, params = key.condition("b")
     row = cache.execute(
         f"SELECT id, source FROM bodies b WHERE b.account = ? AND {condition}",  # noqa: S608
@@ -927,6 +1048,8 @@ def index_vault(
     vault: Vault,
     *,
     account: str | None = None,
+    source: BodyText = BodyText.PLAIN,
+    reader: Callable[[bytes], Document] = read_document,
     progress: Callable[[IndexProgress], object] | None = None,
     batch_size: int = 100,
     clock: Callable[[], datetime] = _now,
@@ -934,16 +1057,20 @@ def index_vault(
     """Index the archived mail that isn't indexed yet, from its vault files.
 
     Each vault file whose message has no body in the index, or only one indexed from less than
-    :data:`BodyText.PLAIN` covers, is read and indexed (:func:`index_body`), once per key. A file
-    rebuild-index found missing is passed over, and one that can't be read is reported and
-    left for the next run. Batches are written one transaction each, so Ctrl-C keeps what was
-    done.
+    ``source`` covers, is read and indexed (:func:`index_body`), once per key. A file
+    rebuild-index found missing is passed over. One that can't be read, or whose contents the
+    reader can't make out, is reported, logged by its path alone, and left for the next run;
+    the others are indexed all the same. Batches are written one transaction each, so Ctrl-C
+    keeps what was done.
 
     Args:
         cache: The header cache, with ``vault.db`` attached
             (:func:`~mail_archive.core.state.attach_vault`).
         vault: The vault, whose files are read.
         account: Only this account's mail; None for every account's.
+        source: What the reader's text covers. #8 passes a later one, with a reader that adds
+            the text of HTML parts, to index again what an earlier source indexed.
+        reader: Reads a file's bytes into what is indexed.
         progress: Called with an :class:`IndexProgress` after each batch.
         batch_size: How many files one transaction indexes.
         clock: Tells the time, for ``indexed_at``.
@@ -965,7 +1092,7 @@ def index_vault(
             AND NOT {_VAULT_BODY_INDEXED}
         ORDER BY v.id
         """,  # noqa: S608 - the fragments are constants
-        {"account": account, "source": int(BodyText.PLAIN)},
+        {"account": account, "source": int(source)},
     ).fetchall()
     work: dict[tuple[str, BodyKey], tuple[str, str]] = {}
     for owner, path, file_name, identity, folder, uidvalidity, uid, sha256 in rows:
@@ -987,11 +1114,19 @@ def index_vault(
                 logger.warning("couldn't index %s: %s", safe_line(relative), why)
                 result.failed.append((relative, why))
                 continue
-            documents.append((owner, key, read_document(raw)))
+            try:
+                document = reader(raw)
+            except Exception as error:  # A bug a message could trigger: it costs that one alone.
+                # Only the error's kind: what it says could quote the message (D16).
+                why = f"its contents couldn't be read ({type(error).__name__})"
+                logger.warning("couldn't index %s: %s", safe_line(relative), why)
+                result.failed.append((relative, why))
+                continue
+            documents.append((owner, key, document))
         now = int(clock().timestamp())
         with transaction(cache):
             for owner, key, document in documents:
-                result.indexed += _store_body(cache, owner, key, document, BodyText.PLAIN, now)
+                result.indexed += _store_body(cache, owner, key, document, source, now)
         if progress is not None:
             progress(IndexProgress(min(start + batch_size, len(items)), len(items)))
     if result.indexed or result.failed:
@@ -1041,6 +1176,12 @@ _BODY_COLUMNS = {
     Field.SUBJECT: ("subject",),
 }
 
+#: The header cache's columns that hold JSON lists, such as ``["Ines Moreau",null]``.
+_LISTS = frozenset({"to_names", "to_addresses", "cc_names", "cc_addresses"})
+
+#: What a short term can match in a JSON list's own syntax, rather than in its values.
+_JSON_SYNTAX = frozenset('[]",\\')
+
 #: The FTS5 column each field matches; None for every column.
 _FTS_COLUMNS = {
     Field.ANY: None,
@@ -1051,6 +1192,36 @@ _FTS_COLUMNS = {
 
 #: The shortest text the trigram index can match.
 _TRIGRAM = 3
+
+#: Below this many index matches, the words a query needs are rare, and each side of a search
+#: starts from their matches, which costs less than reading any mail in date order.
+_RARE = 2000
+
+#: How many of a side's newest rows a search reads first, in date order, when the words it
+#: needs are common. If they hold no page, it weighs reading on against starting from the
+#: words' matches (:func:`_side`). A page's worth of matches in so few rows means reading on
+#: is cheap; fewer, and what it read was little.
+_WINDOW = 500
+
+#: What testing one of the words' matches costs, against reading one row in date order: about
+#: the same, as measured on the bench's corpus.
+_LEAD_COST = 1
+
+
+def _indexable(text: str) -> bool:
+    """Say whether text is long enough for the trigram index, as FTS5 sees it.
+
+    FTS5 folds accents away, so a letter written with a combining mark (decomposed, NFD) is one
+    character to it, though two code points.
+
+    Args:
+        text: The text.
+
+    Returns:
+        Whether it holds at least three characters, not counting combining marks.
+    """
+    composed = unicodedata.normalize("NFC", text)
+    return sum(not unicodedata.combining(character) for character in composed) >= _TRIGRAM
 
 
 def _fts(term_field: Field, text: str) -> str:
@@ -1071,7 +1242,7 @@ def _fts(term_field: Field, text: str) -> str:
     return phrase if column is None else f"{column} : {phrase}"
 
 
-#: Of a server row "s": its body's row, when it has one. It reads the folder's name itself
+#: Of a server row "s": its body's row "b", when it has one. It reads the folder's name itself
 #: rather than through "f", so that a term holding it can be tested before any folder is read.
 _SERVER_BODY = """b.account = s.account AND (
     (s.identity IS NOT NULL AND b.identity = s.identity)
@@ -1079,22 +1250,66 @@ _SERVER_BODY = """b.account = s.account AND (
         AND b.folder = (SELECT name FROM folders WHERE id = s.folder_id))
 )"""
 
-#: Where a vault row "v" comes from, for a search: its folder "vf", its body "b" if indexed, and
-#: the header cache's row "o" of it where it was archived from, if the cache has one, with that
-#: row's folder "g".
-_VAULT_ROWS = f"""
-FROM {VAULT_SCHEMA}.messages v
-    JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id
-    LEFT JOIN bodies b ON b.account = v.account AND (
-        (v.identity IS NOT NULL AND b.identity = v.identity)
-        OR (v.identity IS NULL AND vf.name IS NOT NULL AND v.uid IS NOT NULL
-            AND b.folder = vf.name AND b.uidvalidity = v.uidvalidity AND b.uid = v.uid)
-        OR (v.identity IS NULL AND (vf.name IS NULL OR v.uid IS NULL) AND b.sha256 = v.sha256)
-    )
-    LEFT JOIN folders g ON g.account = vf.account AND g.name = vf.name
-    LEFT JOIN server_messages o
-        ON o.folder_id = g.id AND o.uidvalidity = v.uidvalidity AND o.uid = v.uid
-"""
+#: A vault row "v"'s folder "vf".
+_VAULT_FOLDER = f"CROSS JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id"
+
+#: A vault row's body "b", if indexed, by its key (BodyKey.of).
+_VAULT_BODY = """LEFT JOIN bodies b ON b.account = v.account AND (
+    (v.identity IS NOT NULL AND b.identity = v.identity)
+    OR (v.identity IS NULL AND vf.name IS NOT NULL AND v.uid IS NOT NULL
+        AND b.folder = vf.name AND b.uidvalidity = v.uidvalidity AND b.uid = v.uid)
+    OR (v.identity IS NULL AND (vf.name IS NULL OR v.uid IS NULL) AND b.sha256 = v.sha256)
+)"""
+
+#: The header cache's row "o" of a vault row where it was archived from, if the cache has one,
+#: in its folder "g".
+_VAULT_CACHE_ROW = """LEFT JOIN folders g ON g.account = vf.account AND g.name = vf.name
+LEFT JOIN server_messages o
+    ON o.folder_id = g.id AND o.uidvalidity = v.uidvalidity AND o.uid = v.uid"""
+
+#: Everything a vault row joins, for a search: its folder, its body and its cache row. The body
+#: comes before the cache row, so that terms on the body are tested before what reads both.
+_VAULT_JOINS = f"{_VAULT_FOLDER}\n{_VAULT_BODY}\n{_VAULT_CACHE_ROW}"
+
+#: A vault row's date, by which it sorts: its INTERNALDATE, else the cache row's, else its Date
+#: header (D18).
+_VAULT_DATE = "coalesce(v.internal_date, o.internal_date, b.date)"
+
+#: That the vault row has no present server copy, in two terms, so that SQLite tests the
+#: cheaper one first, with one probe, and the other only once the row has passed the query's
+#: own terms. The second finds the copy where the vault row was archived from in the cache row
+#: the statement has joined, rather than looking it up again.
+_VAULT_NOT_ON_SERVER = (
+    f"NOT {VAULT_ON_SERVER_BY_IDENTITY}",
+    f"NOT (ifnull(o.present = 1, 0) OR {VAULT_ON_SERVER_BY_JOURNAL} "
+    f"OR {VAULT_ON_SERVER_BY_MESSAGE_ID})",
+)
+
+#: The condition of a side that a term rules out whole, as ``state:only`` does the server side.
+#: SQLite can't read such a side through the index it is told to use, so it isn't read at all.
+_NEVER = "0"
+
+#: A statement that gives no rows.
+_NOTHING = "SELECT NULL, NULL WHERE 0"
+
+#: Which side of a search a statement reads: the header cache's rows, or the vault's.
+type Side = Literal["server", "vault"]
+
+#: How a statement reads a side: newest first through an index by date, from the words'
+#: matches, or (the vault's) the rows without an INTERNALDATE.
+type How = Literal["walk", "lead", "undated"]
+
+#: A row's place in a side's order: its date, and its id.
+type Edge = tuple[int, int]
+
+#: The rows after an edge in a side's order, with ``{0}`` the rows' alias and a dot, or
+#: nothing: as a range of the index by date, with the rows of the edge's own date after it.
+_AFTER = "{0}internal_date <= :after_date AND ({0}internal_date < :after_date OR {0}id > :after_id)"
+
+#: The rows up to an edge, the edge's own included, in the same way.
+_UNTIL = (
+    "{0}internal_date >= :until_date AND ({0}internal_date > :until_date OR {0}id <= :until_id)"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1149,6 +1364,12 @@ def search(
 ) -> SearchResults:
     """Find the messages that match a query, newest first.
 
+    Every statement reads one snapshot of the cache and the vault
+    (:func:`~mail_archive.core.db.read_transaction`), so a sync or an archive that commits
+    meanwhile changes none of what one search shows, and the next one sees all of it. What
+    the indexes find for its words is kept for the search in temp tables, which the snapshot's
+    end drops.
+
     Args:
         cache: The header cache, with ``vault.db`` attached
             (:func:`~mail_archive.core.state.attach_vault`).
@@ -1169,68 +1390,165 @@ def search(
         raise ValueError(f"no page with limit {limit} and offset {offset}")
     if isinstance(query, str):
         query = parse_query(query)
-    sql, params = _Plan(query, account, tz).sql()
-    unmatched_vault_rows(cache)
-    rows = cache.execute(sql, {**params, "limit": limit + 1, "offset": offset}).fetchall()
-    page = rows[:limit]
-    found = _hits(cache, [kind for kind, _ in page], [row_id for _, row_id in page])
-    return SearchResults(found, more=len(rows) > limit)
+    wanted = offset + limit + 1  # One more than the page, to say whether more match.
+    with read_transaction(cache):
+        (backups,) = cache.execute(f"SELECT {ANY_BACKED_UP}").fetchone()
+        plan = _Plan(query, account, tz, backups=bool(backups))
+        try:
+            matches = plan.look_up(cache)
+            server = _side(cache, plan, "server", wanted, None, matches)
+            # A vault row older than the server side's last needn't be read: that many are newer.
+            floor = server[-1][0] if len(server) == wanted else None
+            vault = _side(cache, plan, "vault", wanted, floor, matches)
+            found = sorted(
+                [(when, 0, row_id) for when, row_id in server]
+                + [(when, 1, row_id) for when, row_id in vault],
+                key=lambda row: (row[0] is None, -(row[0] or 0), row[1], row[2]),
+            )[offset:wanted]
+            page = found[:limit]
+            kinds = [kind for _, kind, _ in page]
+            hits = _hits(cache, kinds, [row_id for _, _, row_id in page])
+        finally:
+            plan.forget(cache)
+    return SearchResults(hits, more=len(found) > limit)
+
+
+def _together(query: Query) -> list[TextTerm]:
+    """Pick the text terms the indexes look up together: those that must match, long enough.
+
+    Args:
+        query: The query.
+
+    Returns:
+        The terms, in the order typed.
+    """
+    return [
+        term
+        for term in query.terms
+        if isinstance(term, TextTerm) and not term.negated and _indexable(term.text)
+    ]
+
+
+def _expression(terms: Sequence[TextTerm]) -> str:
+    """Join text terms into one FTS5 expression that matches what holds them all.
+
+    Args:
+        terms: The terms.
+
+    Returns:
+        The expression.
+    """
+    return " AND ".join(_fts(term.field, term.text) for term in terms)
+
+
+def _side(
+    cache: sqlite3.Connection,
+    plan: _Plan,
+    side: Side,
+    wanted: int,
+    floor: int | None,
+    matches: int,
+) -> list[tuple[int | None, int]]:
+    """Find the first matching rows of one side of a search, newest first.
+
+    A query with no words to look up reads the side newest first, as far as a page needs. One
+    whose words are rare starts from their matches. Otherwise it reads the side's newest
+    :data:`_WINDOW` rows at most; if those hold no page, it reads on in date order when that
+    should cost less, at the pace it found matches so far, than testing every match of the
+    words, and else tests the matches older than what it read.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached.
+        plan: The query's plan, its words looked up (:meth:`_Plan.look_up`).
+        side: Which side.
+        wanted: How many rows it needs at most.
+        floor: For the vault side, the date of the server side's last row when that side gave
+            ``wanted``: no older row can be on the page. None otherwise.
+        matches: How many matches the words have in both indexes, or 0 without words.
+
+    Returns:
+        Each row's date and id, at most ``wanted`` of them, and newest first but for the rows
+        without a date, which come after.
+    """
+
+    def read(how: How, count: int, **options: Edge | None) -> list[tuple[int | None, int]]:
+        sql, params = plan.statement(side, how, count, floor=floor, **options)
+        return cache.execute(sql, params).fetchall()
+
+    def undated() -> list[tuple[int | None, int]]:
+        return read("undated", wanted) if side == "vault" else []
+
+    if plan.leads is None:
+        return read("walk", wanted) + undated()
+    if matches < _RARE:
+        return read("lead", wanted)
+    edge = cache.execute(*plan.edge(side, _WINDOW, floor)).fetchone()
+    if edge is None:  # No more rows than the window holds.
+        return read("walk", wanted) + undated()
+    edge = (edge[0], edge[1])
+    window = read("walk", wanted, until=edge)
+    if len(window) >= wanted:
+        return window
+    rest = wanted - len(window)
+    pace = _WINDOW / max(len(window), 1)  # Rows read for each one found.
+    if rest * pace <= matches * _LEAD_COST:
+        return window + read("walk", rest, after=edge) + undated()
+    return window + read("lead", rest, after=edge)
 
 
 class _Plan:
-    """A query's SQL: which rows each of its terms lets through, on each side of the union.
+    """A query's SQL: which rows each of its terms lets through, on each side of a search.
 
     The server side reads header cache rows ``s``, in their folders ``f`` when a term needs
     them; the vault side reads vault rows ``v`` in their folders ``vf``, with their bodies ``b``
-    and the cache's rows ``o`` of them where they were archived from (:data:`_VAULT_ROWS`).
+    when a term needs them, and the cache's rows ``o`` of them where they were archived from
+    (:data:`_VAULT_JOINS`). Each side gives its first rows newest first (:func:`_side`), and
+    :func:`search` merges them.
 
-    - **Words find their candidates through the indexes**, so a search never reads every row to
-      find one. The words that must appear are looked up together, in one lookup of each index:
-      a message matches them when its cached headers hold them all, or its own bytes do, which
+    - **The words that must appear are looked up together**, in one lookup of each index: a
+      message matches them when its cached headers hold them all, or its own bytes do, which
       hold its headers too. That is every word in either, but for a message whose headers the
       server decodes otherwise than its bytes say, such as one in a charset no decoder knows,
-      whose words are found only where they are all on one side. A negated word is looked up
-      on its own, since it leaves out a message that holds it in either.
-    - **The vault side** reads only vault rows that can lack a present server copy
-      (:func:`~mail_archive.core.state.unmatched_vault_rows`): those its words match, or all of
-      them for a query without words to look up. So it reads as many rows as match, however
-      many only copies the vault holds, and :data:`VAULT_ON_SERVER` tells each exactly.
+      whose words are found only where they are all on one side. A side either starts from
+      those matches (``lead``), so a rare word never reads every row to find a few, or reads its
+      rows newest first through an index by date (``walk``), testing each row against what the
+      lookups found, so a common word, a filter or a negation reads as many rows as a page
+      needs. A negated word is always such a test, since it leaves out a message that holds it
+      in either.
+    - **Each lookup is done once a search**, into the temp tables ``search_h<n>``, the header
+      cache's rows that match, and ``search_b<n>``, the bodies that match (:meth:`look_up`).
+    - **The vault side** keeps the vault rows the server has no present copy of
+      (:data:`_VAULT_NOT_ON_SERVER`); one with a present copy shows as that copy's server row.
     """
 
-    def __init__(self, query: Query, account: str | None, tz: tzinfo | None) -> None:
+    def __init__(
+        self, query: Query, account: str | None, tz: tzinfo | None, *, backups: bool
+    ) -> None:
         """Plan a query.
 
         Args:
             query: The query.
             account: Only this account's mail, or None.
             tz: The time zone of its days, or None for the local one.
+            backups: Whether any vault copy is on the backup drive yet; while none is,
+                ``state:backup`` matches nothing, and reads no row.
         """
         self.params: dict[str, object] = {"account": account}
-        self.ctes: list[str] = []
+        self.lookups: list[str] = []  # Each lookup's FTS5 expression, by number.
         self.server: list[str] = []
         self.vault: list[str] = []
         self.tz = tz
-        self.indexed = 0  # How many lookups go through the index, which numbers their CTEs.
+        self.backups = backups
         self.folders = False  # Whether a term reads the server row's folder, "f".
-        # The terms the index finds together, in one lookup of each index: a message matches
-        # them all when its headers do, or its own bytes do, which hold its headers too. Each
-        # negated one is looked up on its own, as it must leave out a message that holds it in
-        # either.
-        together = [
-            term
-            for term in query.terms
-            if isinstance(term, TextTerm) and not term.negated and len(term.text) >= _TRIGRAM
-        ]
+        self.bodies = False  # Whether a term reads the vault row's body, "b".
+        # The words that must appear: a test of each row a side reads in date order, and the
+        # CTEs that give their matches, which a side can start from.
+        self.member: tuple[str, str] | None = None
+        self.leads: tuple[str, str] | None = None
+        together = _together(query)
         if together:
-            expression = " AND ".join(_fts(term.field, term.text) for term in together)
-            server, vault = self._indexed(expression, drive=True)
-            self.server.append(server)
-            self.vault.append(vault)
-        else:
-            # The vault side reads only the vault rows that can lack a present server copy,
-            # which search() keeps current (state.unmatched_vault_rows()), rather than test
-            # every vault row; VAULT_ON_SERVER then tells exactly.
-            self.vault.append(f"v.id IN temp.{UNMATCHED}")
+            self.member = self._indexed(_expression(together))
+            self.leads = ("s", "v")
         for term in query.terms:
             if any(term is found for found in together):
                 continue
@@ -1240,36 +1558,177 @@ class _Plan:
             self.server.append(server)
             self.vault.append(vault)
 
-    def sql(self) -> tuple[str, dict[str, object]]:
-        """Write the statement.
+    def look_up(self, cache: sqlite3.Connection) -> int:
+        """Look up each of the query's words in the indexes, into this search's temp tables.
+
+        Args:
+            cache: The header cache, in the search's read transaction.
 
         Returns:
-            The statement, which takes ``:limit`` and ``:offset`` too, and its parameters.
+            How many header rows and bodies hold the words that must appear, or 0 when the
+            query has none.
         """
-        server = " AND ".join(self.server)
-        vault = " AND ".join(self.vault)
-        with_ctes = f"WITH {', '.join(self.ctes)}" if self.ctes else ""
+        counts = []
+        for n, expression in enumerate(self.lookups):
+            found = 0
+            for table, index in ((f"search_h{n}", "header_index"), (f"search_b{n}", "body_index")):
+                cache.execute(f"CREATE TEMP TABLE IF NOT EXISTS {table} (id INTEGER PRIMARY KEY)")
+                cache.execute(f"DELETE FROM temp.{table}")  # noqa: S608 - a name this made
+                found += cache.execute(
+                    f"INSERT INTO temp.{table} SELECT rowid FROM {index} WHERE {index} MATCH ?",  # noqa: S608
+                    (expression,),
+                ).rowcount
+            counts.append(found)
+        return counts[0] if self.member is not None else 0
+
+    def forget(self, cache: sqlite3.Connection) -> None:
+        """Drop this search's temp tables, if a transaction the caller holds kept them.
+
+        Args:
+            cache: The header cache.
+        """
+        for n in range(len(self.lookups)):
+            for table in (f"search_h{n}", f"search_b{n}"):
+                cache.execute(f"DROP TABLE IF EXISTS temp.{table}")
+
+    def statement(
+        self,
+        side: Side,
+        how: How,
+        wanted: int,
+        *,
+        floor: int | None = None,
+        until: Edge | None = None,
+        after: Edge | None = None,
+    ) -> tuple[str, dict[str, object]]:
+        """Write a statement that gives a side's first matching rows, newest first.
+
+        Args:
+            side: Which side.
+            how: How it reads the side.
+            wanted: How many rows it gives at most.
+            floor: For the vault side, the date no row it gives is as old as; or None.
+            until: Give only the rows up to this one in the side's order, itself included.
+            after: Give only the rows after this one in the side's order.
+
+        Returns:
+            The statement, giving each row's date and id, and its parameters.
+
+        Raises:
+            ValueError: For ``lead`` in a query without words to look up.
+        """
+        conditions = self.server if side == "server" else self.vault
+        if _NEVER in conditions:
+            return _NOTHING, {}
+        if how == "lead" and self.leads is None:
+            raise ValueError("a query without words to look up has no matches to start from")
+        params: dict[str, object] = {**self.params, "wanted": wanted}
+        terms = list(conditions)
+        if how == "walk" and self.member is not None:
+            terms.insert(0, self.member[0 if side == "server" else 1])
+        bounds: list[str] = []
+        if until is not None:
+            params["until_date"], params["until_id"] = until
+            bounds.append(_UNTIL)
+        if after is not None:
+            params["after_date"], params["after_id"] = after
+            bounds.append(_AFTER)
+        if side == "server":
+            return self._server(how, terms, bounds, params)
+        params["floor"] = floor
+        return self._vault(how, terms, bounds, params)
+
+    def _server(
+        self, how: How, terms: list[str], bounds: list[str], params: dict[str, object]
+    ) -> tuple[str, dict[str, object]]:
+        """Write a statement of the server side; see :meth:`statement`."""
+        if how == "lead":
+            prefix = f"WITH {_LEAD_BODIES}, {_LEAD_SERVER}"
+            rows = "s0 CROSS JOIN server_messages s ON s.id = s0.id"
+        else:
+            # The index by date gives the order, so the statement stops at a page.
+            prefix = ""
+            rows = "server_messages s INDEXED BY server_messages_present_by_date"
         folders = "CROSS JOIN folders f ON f.id = s.folder_id" if self.folders else ""
-        # "+s.present" keeps SQLite from reading the rows through the index of present rows
-        # by identity, which holds nearly all of them: it would fetch each row on its own. A
-        # term that goes through the trigram index drives this side by row id instead.
+        conditions = " AND ".join(["1", *(bound.format("s.") for bound in bounds), *terms])
         statement = f"""
-            {with_ctes}
-            SELECT kind, id FROM (
-                SELECT 0 AS kind, s.id AS id, s.internal_date AS sort_date
-                FROM server_messages s {folders}
-                WHERE +s.present = 1 AND (:account IS NULL OR s.account = :account)
-                    AND {server}
-                UNION ALL
-                SELECT 1, v.id, coalesce(v.internal_date, o.internal_date, b.date)
-                {_VAULT_ROWS}
-                WHERE v.missing_since IS NULL AND (:account IS NULL OR v.account = :account)
-                    AND NOT {VAULT_ON_SERVER} AND {vault}
-            )
-            ORDER BY sort_date IS NULL, sort_date DESC, kind, id
-            LIMIT :limit OFFSET :offset
+            {prefix}
+            SELECT s.internal_date, s.id
+            FROM {rows} {folders}
+            WHERE s.present = 1 AND (:account IS NULL OR s.account = :account) AND {conditions}
+            ORDER BY s.internal_date DESC, s.id
+            LIMIT :wanted
         """  # noqa: S608 - built from constant fragments; every value is a parameter
-        return statement, self.params
+        return statement, params
+
+    def _vault(
+        self, how: How, terms: list[str], bounds: list[str], params: dict[str, object]
+    ) -> tuple[str, dict[str, object]]:
+        """Write a statement of the vault side; see :meth:`statement`."""
+        prefix = ""
+        dates = [bound.format("v.") for bound in bounds]
+        if how == "walk":
+            # Only rows with an INTERNALDATE, which is then their date.
+            terms = [term.replace(_VAULT_DATE, "v.internal_date") for term in terms]
+            when = "v.internal_date"
+            rows = f"{VAULT_SCHEMA}.messages AS v INDEXED BY messages_by_date"
+            # Ranges of the index, so that the statement stops at the floor.
+            floor = [] if params["floor"] is None else ["v.internal_date > :floor"]
+            dates = ["v.internal_date IS NOT NULL", *floor, *dates]
+            joins = _VAULT_JOINS if self.bodies else f"{_VAULT_FOLDER}\n{_VAULT_CACHE_ROW}"
+        else:
+            when = _VAULT_DATE
+            joins = _VAULT_JOINS
+            if how == "lead":
+                prefix = f"WITH {_LEAD_BODIES}, {_LEAD_VAULT}"
+                rows = f"v0 CROSS JOIN {VAULT_SCHEMA}.messages v ON v.id = v0.id"
+                body = "LEFT JOIN bodies b ON b.id = v0.body"  # Found with the row (_LEAD_VAULT).
+                joins = f"{_VAULT_FOLDER}\n{body}\n{_VAULT_CACHE_ROW}"
+                # A row without an INTERNALDATE comes after every dated one.
+                dates = [f"(v.internal_date IS NULL OR ({' AND '.join(dates or ['1'])}))"]
+            else:
+                rows = f"{VAULT_SCHEMA}.messages AS v INDEXED BY messages_undated"
+                dates = ["v.internal_date IS NULL"]
+            dates.append(f"(:floor IS NULL OR {_VAULT_DATE} > :floor)")
+        conditions = " AND ".join(["1", *terms])
+        statement = f"""
+            {prefix}
+            SELECT {when}, v.id
+            FROM {rows} {joins}
+            WHERE {" AND ".join(dates)} AND v.missing_since IS NULL
+                AND (:account IS NULL OR v.account = :account)
+                AND {_VAULT_NOT_ON_SERVER[0]} AND {conditions} AND {_VAULT_NOT_ON_SERVER[1]}
+            ORDER BY 1 DESC, v.id
+            LIMIT :wanted
+        """  # noqa: S608 - built from constant fragments; every value is a parameter
+        return statement, params
+
+    def edge(self, side: Side, budget: int, floor: int | None) -> tuple[str, dict[str, object]]:
+        """Write the statement that finds the last row of a side's window, in its order.
+
+        Args:
+            side: Which side.
+            budget: How many of the side's newest rows the window holds.
+            floor: For the vault side, the date no row it reads is as old as; or None.
+
+        Returns:
+            The statement, giving that row's date and id, or no row when the side holds no
+            more than the window; and its parameters. The index by date alone answers it.
+        """
+        if side == "server":
+            sql = (
+                "SELECT internal_date, id FROM server_messages "
+                "INDEXED BY server_messages_present_by_date WHERE present = 1 "
+                "ORDER BY internal_date DESC, id LIMIT 1 OFFSET :skip"
+            )
+            return sql, {"skip": budget - 1}
+        above = "" if floor is None else "AND internal_date > :floor "
+        sql = (
+            f"SELECT internal_date, id FROM {VAULT_SCHEMA}.messages "  # noqa: S608 - constants
+            f"INDEXED BY messages_by_date WHERE internal_date IS NOT NULL {above}"
+            "ORDER BY internal_date DESC, id LIMIT 1 OFFSET :skip"
+        )
+        return sql, {"skip": budget - 1, "floor": floor}
 
     def _param(self, value: object) -> str:
         """Add a parameter.
@@ -1293,10 +1752,13 @@ class _Plan:
         Returns:
             Its condition on the server side, and on the vault side. Neither is ever NULL,
             except where the term can't be known for a row, which then never matches.
+
+        Raises:
+            TypeError: For a term this plan has no case for.
         """
         match term:
             case TextTerm(field=term_field, text=text):
-                if len(text) >= _TRIGRAM:
+                if _indexable(text):
                     return self._indexed(_fts(term_field, text))
                 return self._like(term_field, text)
             case FlagTerm(flag=flag):
@@ -1304,6 +1766,7 @@ class _Plan:
             case StateTerm(state=state):
                 return self._state(state)
             case AttachmentTerm():
+                self.bodies = True
                 return (
                     "coalesce(s.has_attachment, "  # noqa: S608 - a constant
                     f"(SELECT b.has_attachment FROM bodies b WHERE {_SERVER_BODY})) = 1",
@@ -1312,110 +1775,45 @@ class _Plan:
             case FolderTerm(name=name):
                 return self._folder(name)
             case DateTerm(before=before, day=day):
-                start = datetime.combine(day, time(), tzinfo=self.tz)
-                moment = self._param(int((start if self.tz else start.astimezone()).timestamp()))
+                moment = self._param(_day_start(day, self.tz))
                 operator = "<" if before else ">="
                 return (
                     f"s.internal_date {operator} {moment}",
-                    f"coalesce(v.internal_date, o.internal_date, b.date) {operator} {moment}",
+                    f"{_VAULT_DATE} {operator} {moment}",
                 )
+            case _:
+                raise TypeError(f"search has no plan for the term {term!r}")
 
-    def _indexed(self, fts: str, *, drive: bool = False) -> tuple[str, str]:
-        """Match text terms through the trigram indexes.
+    def _indexed(self, fts: str) -> tuple[str, str]:
+        """Match text terms through the trigram indexes, by testing each row a side reads.
 
-        The server side's candidates are the rows whose headers match, and the rows whose
-        message's body matches, by identity or by where it was fetched from. A vault row
-        matches by its own body, or, until its file is indexed, by the header cache's row of it
-        where it was archived from.
+        A server row matches when its headers do, or its message's body does, by identity or
+        by where it was fetched from. A vault row matches by its own body, or, until its file is
+        indexed, by the header cache's row of it where it was archived from.
 
         Args:
             fts: An FTS5 expression of quoted strings (:func:`_fts`), ANDed when several.
-            drive: Whether these terms find the vault side's candidates, too: the vault rows
-                they match among those that can lack a present server copy, so that the vault
-                side reads as few rows as the matches, however many only copies the vault
-                holds. Otherwise the condition tests the body and the header row that the
-                vault side has joined.
 
         Returns:
-            The two conditions.
+            The two conditions, over the lookup's temp tables.
         """
-        expression = self._param(fts)
-        n = self.indexed
-        self.indexed += 1
-        # Each index is read once: the header rows that match, and the bodies that match. The
-        # joins from them are CROSS JOINs, which SQLite never reorders, so that each of these
-        # short lists drives its join instead of a scan of every row probing it.
-        self.ctes.append(
-            f"h{n} AS MATERIALIZED ("  # noqa: S608 - the value is a placeholder
-            f"SELECT rowid AS id FROM header_index WHERE header_index MATCH {expression})"
+        n = len(self.lookups)
+        self.lookups.append(fts)
+        self.bodies = True
+        body = (
+            f"EXISTS (SELECT 1 FROM bodies b WHERE {_SERVER_BODY} "  # noqa: S608 - constants
+            f"AND b.id IN temp.search_b{n})"
         )
-        self.ctes.append(
-            f"""b{n} AS MATERIALIZED (
-                SELECT b.id, b.account, b.identity, b.folder, b.uidvalidity, b.uid, b.sha256
-                FROM body_index CROSS JOIN bodies b ON b.id = body_index.rowid
-                WHERE body_index MATCH {expression}
-            )"""  # noqa: S608 - the value is a placeholder
+        return (
+            f"(s.id IN temp.search_h{n} OR {body})",
+            f"(ifnull(b.id IN temp.search_b{n}, 0) OR ifnull(o.id IN temp.search_h{n}, 0))",
         )
-        self.ctes.append(
-            f"""s{n} AS MATERIALIZED (
-                SELECT id FROM h{n}
-                UNION
-                SELECT s.id FROM b{n} CROSS JOIN server_messages s
-                    ON s.account = b{n}.account AND s.identity = b{n}.identity
-                WHERE b{n}.identity IS NOT NULL
-                UNION
-                SELECT s.id FROM b{n}
-                    CROSS JOIN folders f ON f.account = b{n}.account AND f.name = b{n}.folder
-                    CROSS JOIN server_messages s ON s.folder_id = f.id
-                        AND s.uidvalidity = b{n}.uidvalidity AND s.uid = b{n}.uid
-                WHERE b{n}.folder IS NOT NULL AND s.identity IS NULL
-            )"""  # noqa: S608 - names this plan made
-        )
-        if not drive:
-            body = f"ifnull(b.id IN (SELECT id FROM b{n}), 0)"  # noqa: S608 - a name this made
-            return f"s.id IN s{n}", f"({body} OR ifnull(o.id IN h{n}, 0))"
-        # The vault rows whose body matches, by its key (BodyKey.of), or whose header row where
-        # they were archived from, no longer present, does: only those that can lack a present
-        # server copy, as no other is on the vault side.
-        self.ctes.append(
-            f"""v{n} AS MATERIALIZED (
-                SELECT id FROM (
-                    SELECT v.id FROM b{n} CROSS JOIN {VAULT_SCHEMA}.messages v
-                        ON v.account = b{n}.account AND v.identity = b{n}.identity
-                    WHERE b{n}.identity IS NOT NULL
-                    UNION
-                    SELECT v.id FROM b{n}
-                        CROSS JOIN {VAULT_SCHEMA}.folders vf
-                            ON vf.account = b{n}.account AND vf.name = b{n}.folder
-                        CROSS JOIN {VAULT_SCHEMA}.messages v ON v.folder_id = vf.id
-                            AND v.uidvalidity = b{n}.uidvalidity AND v.uid = b{n}.uid
-                    WHERE b{n}.folder IS NOT NULL AND v.identity IS NULL
-                    UNION
-                    SELECT v.id FROM b{n}
-                        CROSS JOIN {VAULT_SCHEMA}.folders vf ON vf.account = b{n}.account
-                        CROSS JOIN {VAULT_SCHEMA}.messages v
-                            ON v.folder_id = vf.id AND v.sha256 = b{n}.sha256
-                    WHERE b{n}.sha256 IS NOT NULL
-                    UNION
-                    SELECT v.id FROM h{n} CROSS JOIN server_messages o ON o.id = h{n}.id
-                        CROSS JOIN folders g ON g.id = o.folder_id
-                        CROSS JOIN {VAULT_SCHEMA}.folders vf
-                            ON vf.account = g.account AND vf.name = g.name
-                        CROSS JOIN {VAULT_SCHEMA}.messages v ON v.folder_id = vf.id
-                            AND v.uidvalidity = o.uidvalidity AND v.uid = o.uid
-                    WHERE o.present = 0
-                )
-                -- "+": a filter of each match. As an index constraint, SQLite would try every
-                -- row of the table against each match.
-                WHERE +id IN temp.{UNMATCHED}
-            )"""  # noqa: S608 - names this plan made
-        )
-        return f"s.id IN s{n}", f"v.id IN v{n}"
 
     def _like(self, term_field: Field, text: str) -> tuple[str, str]:
         """Match a text term too short for the trigram index with LIKE, outside body text.
 
-        A row whose headers sync couldn't read is matched in its body's headers instead.
+        A row whose headers sync couldn't read is matched in its body's headers instead. In the
+        cache's JSON lists, only the values are matched, never the list's own syntax.
 
         Args:
             term_field: Where the text must appear.
@@ -1424,13 +1822,34 @@ class _Plan:
         Returns:
             The two conditions.
         """
-        escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        self.bodies = True
+        composed = unicodedata.normalize("NFC", text)
+        escaped = composed.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         pattern = self._param(f"%{escaped}%")
+        # A term that could match a list's brackets, commas, quotes, escapes or nulls is matched
+        # in each value; any other matches the list's text as it is, but for one with an escape.
+        plain = not (
+            any(character in _JSON_SYNTAX or ord(character) < 0x20 for character in composed)
+            or composed.lower() in "null"
+        )
+
+        def like(column: str) -> str:
+            return f"ifnull({column} LIKE {pattern} ESCAPE '\\', 0)"
+
+        def matches(alias: str, column: str) -> str:
+            qualified = f"{alias}.{column}"
+            if column not in _LISTS:
+                return like(qualified)
+            values = (
+                f"EXISTS (SELECT 1 FROM json_each(iif(json_valid({qualified}), {qualified}, "  # noqa: S608
+                f"'[]')) WHERE {like('value')})"
+            )
+            if not plain:
+                return values
+            return f"(CASE WHEN instr({qualified}, '\\') THEN {values} ELSE {like(qualified)} END)"
 
         def any_of(alias: str, columns: Iterable[str]) -> str:
-            return " OR ".join(
-                f"ifnull({alias}.{column} LIKE {pattern} ESCAPE '\\', 0)" for column in columns
-            )
+            return " OR ".join(matches(alias, column) for column in columns)
 
         server_columns, body_columns = _SERVER_COLUMNS[term_field], _BODY_COLUMNS[term_field]
         server = (
@@ -1466,16 +1885,19 @@ class _Plan:
 
         Returns:
             The two conditions. A server row is never only copy; a vault row the server has no
-            copy of is never server only.
+            copy of is never server only; and while no copy is on the backup drive, nothing is
+            on it.
         """
         self.folders = True  # SERVER_IN_VAULT matches by the folder's name.
         match state:
             case "server":
-                return f"NOT {SERVER_IN_VAULT}", "0"
+                return f"NOT {SERVER_IN_VAULT}", _NEVER
             case "vault":
                 return SERVER_IN_VAULT, f"NOT {VAULT_ONLY_COPY}"
             case "only":
-                return "0", VAULT_ONLY_COPY
+                return _NEVER, VAULT_ONLY_COPY
+            case _ if not self.backups:
+                return _NEVER, _NEVER
             case _:
                 return SERVER_BACKED_UP, "v.backed_up_at IS NOT NULL"
 
@@ -1511,6 +1933,97 @@ class _Plan:
         return server, vault
 
 
+# The matches of the words that must appear (lookup 0), for a side to start from. The joins from
+# each short list are CROSS JOINs, which SQLite never reorders, so that the list drives its join
+# instead of a scan of every row probing it.
+
+#: The bodies that match, with their keys, from the index that holds those alone.
+_LEAD_BODIES = """d0 AS MATERIALIZED (
+    SELECT b.id, b.account, b.identity, b.folder, b.uidvalidity, b.uid, b.sha256
+    FROM temp.search_b0 CROSS JOIN bodies b INDEXED BY bodies_keys ON b.id = search_b0.id
+)"""
+
+#: The header cache's present rows that match, by their headers, or their message's body; the
+#: latter through the index of present rows, so that mail gone from the server isn't read.
+_LEAD_SERVER = """s0 AS MATERIALIZED (
+    SELECT id FROM temp.search_h0
+    UNION
+    SELECT s.id FROM d0 CROSS JOIN server_messages s
+        ON s.account = d0.account AND s.identity = d0.identity AND s.present = 1
+    WHERE d0.identity IS NOT NULL
+    UNION
+    SELECT s.id FROM d0
+        CROSS JOIN folders f ON f.account = d0.account AND f.name = d0.folder
+        CROSS JOIN server_messages s ON s.folder_id = f.id
+            AND s.uidvalidity = d0.uidvalidity AND s.uid = d0.uid AND s.present = 1
+    WHERE d0.folder IS NOT NULL AND s.identity IS NULL
+)"""
+
+#: The vault rows whose body matches, by its key (BodyKey.of), or whose header row where they
+#: were archived from, no longer present, does: none dated before the statement's floor. Each
+#: comes with its body's row, so that the statement needn't find it by its key again: the one
+#: that matched, else, for a row found by its header row, the one its key finds, if any. Rows of
+#: the same bytes have the same body, so a row found more than one way may take any of them.
+_LEAD_VAULT = f"""v0 AS MATERIALIZED (
+    SELECT id, max(body) AS body FROM (
+        SELECT v.id, v.internal_date, d0.id AS body FROM d0
+            CROSS JOIN {VAULT_SCHEMA}.messages v
+                ON v.account = d0.account AND v.identity = d0.identity
+        WHERE d0.identity IS NOT NULL
+        UNION ALL
+        SELECT v.id, v.internal_date, d0.id FROM d0
+            CROSS JOIN {VAULT_SCHEMA}.folders vf
+                ON vf.account = d0.account AND vf.name = d0.folder
+            CROSS JOIN {VAULT_SCHEMA}.messages v ON v.folder_id = vf.id
+                AND v.uidvalidity = d0.uidvalidity AND v.uid = d0.uid
+        WHERE d0.folder IS NOT NULL AND v.identity IS NULL
+        UNION ALL
+        SELECT v.id, v.internal_date, d0.id FROM d0
+            CROSS JOIN {VAULT_SCHEMA}.folders vf ON vf.account = d0.account
+            CROSS JOIN {VAULT_SCHEMA}.messages v
+                ON v.folder_id = vf.id AND v.sha256 = d0.sha256
+        WHERE d0.sha256 IS NOT NULL
+        UNION ALL
+        SELECT v.id, v.internal_date, (
+            SELECT b.id FROM bodies b WHERE b.account = v.account AND (
+                (v.identity IS NOT NULL AND b.identity = v.identity)
+                OR (v.identity IS NULL AND v.uid IS NOT NULL AND b.folder = vf.name
+                    AND b.uidvalidity = v.uidvalidity AND b.uid = v.uid)
+                OR (v.identity IS NULL AND v.uid IS NULL AND b.sha256 = v.sha256)
+            )
+        ) FROM temp.search_h0
+            CROSS JOIN server_messages o ON o.id = search_h0.id
+            CROSS JOIN folders g ON g.id = o.folder_id
+            CROSS JOIN {VAULT_SCHEMA}.folders vf
+                ON vf.account = g.account AND vf.name = g.name
+            CROSS JOIN {VAULT_SCHEMA}.messages v ON v.folder_id = vf.id
+                AND v.uidvalidity = o.uidvalidity AND v.uid = o.uid
+        WHERE o.present = 0
+    )
+    WHERE :floor IS NULL OR internal_date IS NULL OR internal_date > :floor
+    GROUP BY id
+)"""  # noqa: S608 - built from constants
+
+
+def _day_start(day: date, tz: tzinfo | None) -> int:
+    """Find when a day starts, in Unix seconds, for ``before:`` and ``after:``.
+
+    Args:
+        day: The day.
+        tz: Its time zone; None for the local one.
+
+    Returns:
+        The moment it starts there. A day at the edge of what Python's dates hold, whose start
+        in the local zone can't be worked out, starts at midnight UTC: no mail is dated near
+        enough to tell the difference.
+    """
+    start = datetime.combine(day, time(), tzinfo=tz)
+    try:
+        return int((start if tz is not None else start.astimezone()).timestamp())
+    except ValueError, OverflowError, OSError:
+        return int(datetime.combine(day, time(), tzinfo=UTC).timestamp())
+
+
 def _hits(cache: sqlite3.Connection, kinds: Sequence[int], ids: Sequence[int]) -> list[Hit]:
     """Read a page of hits, in order, with their states.
 
@@ -1542,11 +2055,10 @@ def _hits(cache: sqlite3.Connection, kinds: Sequence[int], ids: Sequence[int]) -
         row[0]: row[1:]
         for row in cache.execute(
             f"""
-            SELECT v.id, v.account, {VAULT_FOLDER_NAME},
-                coalesce(v.internal_date, o.internal_date, b.date),
+            SELECT v.id, v.account, {VAULT_FOLDER_NAME}, {_VAULT_DATE},
                 coalesce(b.from_name, o.from_name), coalesce(b.from_address, o.from_address),
                 coalesce(b.subject, o.subject)
-            {_VAULT_ROWS}
+            FROM {VAULT_SCHEMA}.messages v {_VAULT_JOINS}
             WHERE v.id IN (SELECT value FROM json_each(?))
             """,  # noqa: S608 - the fragments are constants
             (json.dumps(vault_ids),),
@@ -1559,7 +2071,7 @@ def _hits(cache: sqlite3.Connection, kinds: Sequence[int], ids: Sequence[int]) -
         rows, states = (server, server_states) if kind == 0 else (vault, vault_states)
         state = states.get(row_id)
         if row_id not in rows or state is None:
-            continue  # Changed since the search, as by a sync in another thread.
+            continue  # Gone between the statements; within one snapshot, never.
         account, folder, internal_date, from_name, from_address, subject = rows[row_id]
         found.append(
             Hit(

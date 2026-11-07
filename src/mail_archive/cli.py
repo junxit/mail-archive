@@ -48,6 +48,7 @@ import shutil
 import signal
 import sqlite3
 import sys
+import unicodedata
 from collections.abc import Callable, Iterator, Sequence
 from datetime import date, datetime, time
 from pathlib import Path
@@ -420,21 +421,56 @@ def _demo_size(text: str) -> int:
 _SEARCH_OPTIONS = {"-h": False, "--help": False, "--account": True, "--limit": True}
 
 
-def _query_after_dashes(argv: Sequence[str]) -> list[str]:
+def _command_at(arguments: Sequence[str], parser: argparse.ArgumentParser) -> int | None:
+    """Find where the command is among the arguments: the first that isn't an option, nor the
+    value of an option before it that takes one.
+
+    Args:
+        arguments: The arguments.
+        parser: The command line's parser, which says which options take a value.
+
+    Returns:
+        The command's place, or None when there's none.
+    """
+    takes_value = {
+        option
+        for action in parser._actions  # noqa: SLF001 - argparse lists its options nowhere else
+        for option in action.option_strings
+        if action.nargs != 0
+    }
+    place = 0
+    while place < len(arguments):
+        word = arguments[place]
+        if word == "--" or word[:1] != "-":
+            return None if word == "--" else place
+        name = word.split("=", 1)[0]
+        # A unique prefix of a long option stands for it, as argparse allows.
+        named = [option for option in takes_value if option == name] or (
+            [option for option in takes_value if option.startswith(name)]
+            if name.startswith("--")
+            else []
+        )
+        place += 2 if len(named) == 1 and "=" not in word else 1
+    return None
+
+
+def _query_after_dashes(argv: Sequence[str], parser: argparse.ArgumentParser) -> list[str]:
     """Move a search's query after ``--``, so that argparse reads none of its terms as options.
 
     A negated term, such as ``-is:read``, looks like an option, and ``-has:attachment`` like
     ``-h``. After the search command, every argument but search's own options, and long
-    options that argparse should refuse, is a query term, kept in order.
+    options that argparse should refuse, is a query term, kept in order. The command is found
+    past the options before it and their values, such as ``--demo-size 20000``.
 
     Args:
         argv: The arguments.
+        parser: The command line's parser.
 
     Returns:
         The same arguments, a search's rearranged.
     """
     arguments = list(argv)
-    command = next((place for place, word in enumerate(arguments) if word[:1] != "-"), None)
+    command = _command_at(arguments, parser)
     if command is None or arguments[command] != "search":
         return arguments
     options: list[str] = []
@@ -465,7 +501,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         The process exit code.
     """
     parser = build_parser()
-    args = parser.parse_args(_query_after_dashes(sys.argv[1:] if argv is None else argv))
+    args = parser.parse_args(_query_after_dashes(sys.argv[1:] if argv is None else argv, parser))
     if not args.demo and (args.demo_size is not None or args.demo_seed is not None):
         parser.error("--demo-size and --demo-seed need --demo")
     try:
@@ -1025,31 +1061,44 @@ def _archive(args: argparse.Namespace, backends: Backends) -> int:
             finally:
                 if progress is not None:
                     progress.clear()
-            _index_archived(cache, vault, account.id)
-    return _report_archive(account.id, result)
+        # Reported first, so that nothing indexing does can lose what the archive did; and
+        # indexed outside the vault's lock, which it doesn't need, as it only reads the vault.
+        status = _report_archive(account.id, result)
+        _index_archived(cache, vault, account.id)
+    return status
 
 
 def _index_archived(cache: sqlite3.Connection, vault: Vault, account: str) -> None:
     """Index for search the account's archived mail that isn't indexed yet, warning of failures.
 
-    A failure costs only the search of that mail: the archive itself is done, and the next
-    archive or search indexes what is left.
+    Best-effort: a failure costs only the search of that mail, since the archive itself is
+    done, and the next archive or search indexes what is left.
     """
     progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
     try:
         with attach_vault(cache, vault):
             result = index_vault(cache, vault, account=account, progress=progress)
-    except (VaultError, DatabaseError, sqlite3.Error) as error:
-        print(
-            f"mail-archive: warning: {account}: couldn't index the archived mail for search: "
-            f"{safe_line(str(error))}",
-            file=sys.stderr,
-        )
+    except Exception as error:  # Whatever it is, the archive stands.
+        _warn_unindexed(error, account)
         return
     finally:
         if progress is not None:
             progress.clear()
     _report_unindexed(result.failed)
+
+
+def _warn_unindexed(error: Exception, account: str | None = None) -> None:
+    """Warn that archived mail couldn't be indexed for search, and why.
+
+    The log gets the error's kind alone, since what it says could quote mail (D16).
+    """
+    logger.warning("indexing archived mail for search failed: %s", type(error).__name__)
+    whose = "" if account is None else f"{account}: "
+    print(
+        f"mail-archive: warning: {whose}couldn't index the archived mail for search, so its "
+        f"bodies may not be found yet: {type(error).__name__}: {safe_line(str(error))}",
+        file=sys.stderr,
+    )
 
 
 def _report_unindexed(failed: Sequence[tuple[str, str]]) -> None:
@@ -1084,26 +1133,82 @@ def _search(args: argparse.Namespace, backends: Backends) -> int:
     with contextlib.closing(connect_database(data_dir() / CACHE_FILE, CACHE)) as cache:
         with attach_vault(cache, vault):
             if vault is not None:
-                progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
-                try:
-                    indexed = index_vault(cache, vault, progress=progress)
-                finally:
-                    if progress is not None:
-                        progress.clear()
-                _report_unindexed(indexed.failed)
+                _index_before_searching(cache, vault)
             results = search(cache, query, account=args.account, limit=args.limit)
             known = sweeps(cache)
     _print_hits(results, known, args.limit)
     return 0
 
 
-#: The widest the folder and sender columns of search's output get.
+def _index_before_searching(cache: sqlite3.Connection, vault: Vault) -> None:
+    """Index the archived mail no archive has indexed, as after cache.db was deleted.
+
+    Best-effort: whatever goes wrong, the search runs, and only that mail's bodies are missed.
+    """
+    progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
+    try:
+        indexed = index_vault(cache, vault, progress=progress)
+    except Exception as error:  # A search shows what it can.
+        _warn_unindexed(error)
+        return
+    finally:
+        if progress is not None:
+            progress.clear()
+    _report_unindexed(indexed.failed)
+
+
+#: The widest the folder and sender columns of search's output get, in terminal cells.
 _COLUMN = 24
 
 
+def _width(text: str) -> int:
+    """Measure how many terminal cells text takes: two for a wide character, such as one of
+    Chinese or most emoji, and none for a combining mark or an invisible format character."""
+    return sum(
+        0
+        if unicodedata.category(character) in ("Mn", "Me", "Cf")
+        else 2
+        if unicodedata.east_asian_width(character) in ("W", "F")
+        else 1
+        for character in text
+    )
+
+
 def _clip(text: str, width: int = _COLUMN) -> str:
-    """Cut text to a column's width, with an ellipsis where it was cut."""
-    return text if len(text) <= width else text[: width - 1] + "…"
+    """Cut text to a column's width in cells, with an ellipsis where it was cut."""
+    if _width(text) <= width:
+        return text
+    kept = ""
+    for character in text:
+        if _width(kept + character) > width - 1:
+            break
+        kept += character
+    return kept + "…"
+
+
+def _pad(text: str, width: int) -> str:
+    """Pad text with spaces to a width in cells."""
+    return text + " " * (width - _width(text))
+
+
+#: Why an account's vault copies show "server copy unknown", by whether its last complete
+#: sweep stands; and what would tell.
+_WHY_UNKNOWN = {
+    "unswept": (
+        "no full sync of it has finished yet, so a server copy it can't see shows as unknown, "
+        "never as gone; run mail-archive sync"
+    ),
+    "dirty": (
+        "mail has left the server since its last full sync, so a server copy it can't see "
+        "shows as unknown, never as gone; run mail-archive sync"
+    ),
+    "complete": (
+        "the server may still hold these under other UIDs, as after it renumbered their folder "
+        "or another client moved mail that has no Message-ID, so their server copy shows as "
+        "unknown, never as gone. A sync won't tell; archiving the folder again links the ones "
+        "still there under its new numbers, by their bytes"
+    ),
+}
 
 
 def _print_hits(results: SearchResults, known: dict[str, Sweep], limit: int) -> None:
@@ -1112,9 +1217,9 @@ def _print_hits(results: SearchResults, known: dict[str, Sweep], limit: int) -> 
         print("No messages match.")
         return
     rows = [_hit_row(hit) for hit in results.hits]
-    widths = [max(len(row[column]) for row in rows) for column in range(5)]
+    widths = [max(_width(row[column]) for row in rows) for column in range(5)]
     for row in rows:
-        cells = [cell.ljust(width) for cell, width in zip(row[:5], widths, strict=True)]
+        cells = [_pad(cell, width) for cell, width in zip(row[:5], widths, strict=True)]
         print("  ".join([*cells, row[5]]).rstrip())
     if results.more:
         print(
@@ -1126,22 +1231,17 @@ def _print_hits(results: SearchResults, known: dict[str, Sweep], limit: int) -> 
     )
     for account in unknown:
         sweep = known.get(account)
-        why = (
-            "no full sync of it has finished yet"
-            if sweep is None or sweep.completed_at is None
-            else "mail has left the server since its last full sync"
-        )
-        print(
-            f"mail-archive: note: {account}: {why}, so a server copy it can't see shows as "
-            "unknown, never as gone; run mail-archive sync",
-            file=sys.stderr,
-        )
+        if sweep is None or sweep.completed_at is None:
+            why = _WHY_UNKNOWN["unswept"]
+        else:
+            why = _WHY_UNKNOWN["complete" if sweep.complete else "dirty"]
+        print(f"mail-archive: note: {safe_line(account)}: {why}", file=sys.stderr)
     if sys.stdout.isatty():
         legend = "  ".join(f"{GLYPHS[place]} {NAMES[place]}" for place in GLYPHS)
         print(f"{legend}  {BACKUP_GLYPH} on backup drive", file=sys.stderr)
         accounts = sorted({hit.account for hit in results.hits})
         times = [
-            f"{account} at {_moment(sweep.completed_at)}"
+            f"{safe_line(account)} at {_moment(sweep.completed_at)}"
             for account in accounts
             if (sweep := known.get(account)) is not None and sweep.completed_at is not None
         ]
@@ -1149,14 +1249,22 @@ def _print_hits(results: SearchResults, known: dict[str, Sweep], limit: int) -> 
             print(f"As of the last full sync of {', '.join(times)}.", file=sys.stderr)
 
 
+#: What a date that can't be shown prints as: one before year 1 or after 9999 in the local
+#: time zone, as a Date header can claim.
+_NO_DATE = "-" * 16
+
+
 def _moment(seconds: int) -> str:
-    """Write a time as the local date and minute (D18)."""
-    return datetime.fromtimestamp(seconds).astimezone().strftime("%Y-%m-%d %H:%M")
+    """Write a time as the local date and minute (D18); one out of range, as dashes."""
+    try:
+        return datetime.fromtimestamp(seconds).astimezone().strftime("%Y-%m-%d %H:%M")
+    except ValueError, OverflowError, OSError:
+        return _NO_DATE
 
 
 def _hit_row(hit: Hit) -> tuple[str, str, str, str, str, str]:
     """Lay out one hit: date, account, folder, state, sender, then subject and detail."""
-    when = "-" * 16 if hit.internal_date is None else _moment(hit.internal_date)
+    when = _NO_DATE if hit.internal_date is None else _moment(hit.internal_date)
     sender = hit.from_name or hit.from_address
     subject = "(no subject)" if hit.subject is None else safe_line(hit.subject)
     if hit.state.detail:

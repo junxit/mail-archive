@@ -89,6 +89,22 @@ END;
 CREATE INDEX server_messages_present_by_identity ON server_messages (account, identity)
     WHERE present = 1;
 
+-- The present rows by Message-ID, for a vault copy whose identity isn't known, as one that
+-- rebuild-index restored before its size was filled in: state matches it by Message-ID and the
+-- file's length, and a row with its Message-ID and another size leaves it unknown.
+CREATE INDEX server_messages_present_by_message_id ON server_messages (account, message_id)
+    WHERE present = 1;
+
+-- The present rows without a Message-ID, by size. A vault copy without one can't be traced once
+-- it leaves the UID it was archived from, so state calls it only copy only when none of these
+-- could be it.
+CREATE INDEX server_messages_present_without_message_id ON server_messages (account, size)
+    WHERE present = 1 AND message_id IS NULL;
+
+-- The present rows newest first, which search reads in that order until a page is full.
+CREATE INDEX server_messages_present_by_date ON server_messages (internal_date DESC)
+    WHERE present = 1;
+
 -- The rows synced before this migration.
 INSERT INTO header_index (rowid, subject, sender, recipients)
 SELECT
@@ -140,6 +156,10 @@ CREATE UNIQUE INDEX bodies_by_place ON bodies (account, folder, uidvalidity, uid
     WHERE folder IS NOT NULL;
 CREATE UNIQUE INDEX bodies_by_sha256 ON bodies (account, sha256) WHERE sha256 IS NOT NULL;
 
+-- Each body's keys by its row, for a search that starts from the bodies a word matches: far
+-- fewer pages than the rows, which hold the headers too.
+CREATE INDEX bodies_keys ON bodies (id, account, identity, folder, uidvalidity, uid, sha256);
+
 CREATE VIRTUAL TABLE body_index USING fts5(
     subject, sender, recipients, body,
     content='', contentless_delete=1, tokenize='trigram remove_diacritics 1'
@@ -154,10 +174,14 @@ END;
 
 DROP TRIGGER bodies_unindexed;
 DROP TABLE body_index;
+DROP INDEX bodies_keys;
 DROP INDEX bodies_by_sha256;
 DROP INDEX bodies_by_place;
 DROP INDEX bodies_by_identity;
 DROP TABLE bodies;
+DROP INDEX server_messages_present_by_date;
+DROP INDEX server_messages_present_without_message_id;
+DROP INDEX server_messages_present_by_message_id;
 DROP INDEX server_messages_present_by_identity;
 DROP TRIGGER server_messages_unindexed;
 DROP TRIGGER server_messages_reindexed;

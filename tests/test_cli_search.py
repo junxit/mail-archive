@@ -3,6 +3,7 @@
 Every string from mail goes through safe_line() before it reaches the terminal (D20).
 """
 
+import hashlib
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -16,7 +17,8 @@ from mail_archive.config import Account, data_dir, load_config
 from mail_archive.core import vault as vault_module
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
 from mail_archive.core.imap import ImapSession
-from mail_archive.core.vault import DB_FILE, MARKER
+from mail_archive.core.sync import LOCK_DIR
+from mail_archive.core.vault import DB_FILE, MAILDIR, MARKER, Vault, message_file_name, vault_lock
 from mail_archive.demo.fake_server import FakeImapServer
 from tests.messages import INVOICE, PLAIN, crlf, note
 from tests.test_config import write_config
@@ -303,3 +305,163 @@ def test_on_a_terminal_search_explains_the_glyphs(
     err = capsys.readouterr().err
     assert "☁ server only  ▣ in your vault  ⊘ only copy  • on backup drive" in err
     assert "As of the last full sync of work at " in err
+
+
+def test_when_the_last_full_sync_stands_search_says_what_unknown_means(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A copy the server may hold under another UID, after a renumbering, is unknown although
+    the sweep stands: a sync won't tell, and the note says so, and what would."""
+    assert main(["archive", "--account", "work"]) == 0
+    server.expunge("INBOX", [1])
+    server.reset_uidvalidity("INBOX")
+    assert main(["sync"]) == 0
+    capsys.readouterr()
+
+    assert main(["search", "lunch"]) == 0
+
+    out = capsys.readouterr()
+    assert out.out.splitlines()[0].endswith("Lunch on Friday?  [server copy unknown]")
+    assert "work: the server may still hold these under other UIDs" in out.err
+    assert "A sync won't tell; archiving the folder again links" in out.err
+    assert "run mail-archive sync" not in out.err
+
+
+def test_wide_characters_keep_the_columns_aligned(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A sender's name in Chinese takes two cells a character, and the subjects still start in
+    one column."""
+    wide = crlf(
+        "Date: Thu, 24 Sep 2026 10:48:00 +0200\n"
+        f"From: =?UTF-8?B?{_b64('王小明')}?= <wang@example.org>\n"
+        "To: jade@work.example\nSubject: Notes from the example office\n"
+        "Message-ID: <wide@example.org>\n\nBody.\n"
+    )
+    server.add_message("INBOX", wide, internal_date=WHEN + timedelta(days=1))
+    assert main(["sync"]) == 0
+    capsys.readouterr()
+
+    assert main(["search", "example"]) == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    columns = {
+        cli._width(line[: line.index(subject)])
+        for line, subject in zip(
+            lines,
+            ["Notes from the example office", "Note 1", "Lunch on Friday?", "Invoice"],
+            strict=True,
+        )
+    }
+    assert len(columns) == 1
+    assert cli._clip("王小明" * 10, 7) == "王小明…"
+
+
+def test_a_date_no_calendar_holds_prints_as_dashes() -> None:
+    """A Date header can claim a moment past year 9999 in the local zone; it prints as dashes."""
+    assert cli._moment(253402343999 + 86400) == "-" * 16
+    assert cli._moment(-(10**15)) == "-" * 16
+
+
+def test_options_before_search_keep_their_values() -> None:
+    """Options before the command that take a value, as --demo-size N will (#5), are passed
+    over with it, so that the command is found, and its negated terms are kept as terms."""
+    parser = cli.build_parser()
+    parser.add_argument("--demo", action="store_true")
+    parser.add_argument("--demo-size", type=int)
+    parser.add_argument("--demo-seed", type=int)
+    arranged = cli._query_after_dashes(
+        ["--demo", "--demo-size", "20000", "--demo-seed=7", "search", "-is:read", "x"], parser
+    )
+    assert arranged == [
+        "--demo", "--demo-size", "20000", "--demo-seed=7", "search", "--", "-is:read", "x",
+    ]  # fmt: skip
+    # A unique prefix stands for its option, as argparse lets it.
+    assert cli._query_after_dashes(["--demo-si", "5", "search", "-has:attachment"], parser) == [
+        "--demo-si", "5", "search", "--", "-has:attachment",
+    ]  # fmt: skip
+    args = parser.parse_args(arranged)
+    assert (args.demo_size, args.demo_seed, args.query) == (20000, 7, ["-is:read", "x"])
+
+
+def test_archive_reports_before_it_indexes_and_indexing_never_fails_it(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What the archive did is printed first; then indexing, outside the vault's lock, warns of
+    whatever stops it, and the archive's exit status stands."""
+    events: list[str] = []
+
+    def broken_index(cache: object, vault: Vault, **options: object) -> None:
+        with vault_lock(data_dir() / LOCK_DIR, vault):  # Free: the archive let go of it.
+            events.append("index")
+        raise RuntimeError("an indexer bug")
+
+    real_report = cli._report_archive
+
+    def report(*args: object) -> int:
+        events.append("report")
+        return real_report(*args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli, "index_vault", broken_index)
+    monkeypatch.setattr(cli, "_report_archive", report)
+    capsys.readouterr()
+
+    assert main(["archive", "--account", "work"]) == 0
+
+    out = capsys.readouterr()
+    assert events == ["report", "index"]
+    assert "Archived work: 3 messages" in out.out
+    assert "couldn't index the archived mail for search" in out.err
+    assert "RuntimeError: an indexer bug" in out.err
+
+    assert main(["search", "lunch"]) == 0  # Search warns the same, and searches all the same.
+    out = capsys.readouterr()
+    assert "Lunch on Friday?" in out.out
+    assert "RuntimeError: an indexer bug" in out.err
+
+
+def test_a_message_too_deep_to_parse_never_stops_the_commands(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """As the reviewers placed one in the vault: archive and search carry on, and it is found by
+    its headers."""
+    assert main(["archive", "--account", "work"]) == 0
+    vault_root = load_config(check_vault=False).vault
+    inner = b"Subject: core\r\nContent-Type: text/plain\r\n\r\ncore text\r\n"
+    for _ in range(1200):
+        inner = b"Subject: wrap\r\nContent-Type: message/rfc822\r\n\r\n" + inner
+    raw = (
+        b"From: Odd <odd@example.org>\r\nTo: jade@work.example\r\nSubject: nested deep\r\n"
+        b"Message-ID: <nested@example.org>\r\nMIME-Version: 1.0\r\n" + inner
+    )
+    with closing(sqlite3.connect(vault_root / DB_FILE)) as db:
+        folder_id, path, uidvalidity = db.execute(
+            "SELECT vf.id, vf.path, m.uidvalidity FROM folders vf JOIN messages m "
+            "ON m.folder_id = vf.id LIMIT 1"
+        ).fetchone()
+        name = message_file_name(uidvalidity, 77, ())
+        (vault_root / MAILDIR / "work" / path / "cur" / name).write_bytes(raw)
+        with db:
+            db.execute(
+                "INSERT INTO messages (account, folder_id, uidvalidity, uid, message_id, "
+                "identity, rfc822_size, size, sha256, file_name, internal_date, archived_at) "
+                "VALUES ('work', ?, ?, 77, '<nested@example.org>', ?, ?, ?, ?, ?, 0, 0)",
+                (
+                    folder_id,
+                    uidvalidity,
+                    f"mid:{len(raw)}:<nested@example.org>",
+                    len(raw),
+                    len(raw),
+                    hashlib.sha256(raw).hexdigest(),
+                    name,
+                ),
+            )
+    capsys.readouterr()
+
+    assert main(["search", "nested"]) == 0
+    (line,) = capsys.readouterr().out.splitlines()
+    assert line.endswith("  ⊘  Odd  nested deep")  # Its identity is on no server row.
+    server.add_message("INBOX", INVOICE, internal_date=WHEN + timedelta(days=2))
+    assert main(["sync"]) == 0
+    assert main(["archive", "--account", "work"]) == 0
+    assert "Archived work: 1 message" in capsys.readouterr().out
