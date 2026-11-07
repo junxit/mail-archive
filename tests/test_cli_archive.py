@@ -1726,8 +1726,8 @@ def test_archive_refuses_under_a_bind_mount_whose_drive_isnt_plugged_in(
     ReadWritePaths= or BindPaths= names it, that directory is bound onto itself, so Linux's
     mount table listed it, and archive made the vault there (the re-check of #75). The mount
     point isn't the same directory as the source, which can't be found, so archive refuses,
-    and makes nothing."""
-    _, mount_point, root = _bind_vault(tmp_path, fstab, kind)
+    and makes nothing, naming the drive's mount point, the one to mount (round 5 of #75)."""
+    source, mount_point, root = _bind_vault(tmp_path, fstab, kind)
     _synced(servers)
     capsys.readouterr()
 
@@ -1735,7 +1735,7 @@ def test_archive_refuses_under_a_bind_mount_whose_drive_isnt_plugged_in(
 
     assert capsys.readouterr().err == (
         f"mail-archive: error: can't make the vault at {root}: {fstab} mounts its drive at "
-        f"{mount_point}, and nothing is mounted there, so the vault would be made on the disk "
+        f"{source.parent}, and nothing is mounted there, so the vault would be made on the disk "
         "that holds that directory instead; mount the drive, then try again\n"
     )
     assert list(mount_point.iterdir()) == []
@@ -1755,8 +1755,9 @@ def test_remove_refuses_while_a_bind_mounts_drive_isnt_plugged_in(
     """With the drive unplugged, the bind isn't mounted, and its mount point stays behind,
     empty, which a systemd unit's ReadWritePaths= or BindPaths= binds onto itself, so the mount
     table listed it, and remove took the vault for one never made (the re-check of #75). It
-    refuses, naming the mount point, and leaves the config, the keychain and the vault as they
-    were; once the drive is back and the bind mounted, it retires the id."""
+    refuses, naming the drive's mount point (round 5 of #75), and leaves the config, the
+    keychain and the vault as they were; once the drive is back and the bind mounted, it
+    retires the id."""
     source, mount_point, root = _bind_vault(tmp_path, fstab, kind)
     mounted.add(source.parent)  # The drive is plugged in, and the bind mounted.
     bound[mount_point] = source
@@ -1777,7 +1778,7 @@ def test_remove_refuses_while_a_bind_mounts_drive_isnt_plugged_in(
 
     assert (
         f"can't tell which accounts' mail the vault at {root} holds: {fstab} mounts its drive at "
-        f"{mount_point}, and nothing is mounted there; mount the drive, and if"
+        f"{source.parent}, and nothing is mounted there; mount the drive, and if"
     ) in capsys.readouterr().err
     assert config_path().read_text() == config_text
     assert memory_keyring.passwords == {("mail-archive", "work"): "secret"}
@@ -1806,25 +1807,25 @@ def test_something_else_mounted_at_a_bind_mounts_mount_point_stops_archive_and_r
     """With the bind's drive plugged in but the bind itself not mounted, something else mounted
     at the bind's mount point, by hand or by a systemd unit's BindPaths=, isn't the bind, though
     ismount() says yes, which counted (round 4 of #75). archive refuses and makes nothing, and
-    remove refuses, leaving the config and the keychain as they were."""
+    remove refuses, leaving the config and the keychain as they were, each saying so in a
+    bind's words, since something is mounted there and the drive is (round 5 of #75)."""
     source, mount_point, root = _bind_vault(tmp_path, fstab, kind)
     source.mkdir()  # The drive is plugged in, with the bind's source on it,
     mounted.update({source.parent, mount_point})  # and something else is at the mount point.
     _synced(servers)
     store_password("work", "secret")
     config_text = config_path().read_text()
+    unbound = f"{fstab} binds {source} at {mount_point}, and that bind isn't mounted there"
     capsys.readouterr()
 
     assert main(["archive", "--account", "work"]) == 1
     assert capsys.readouterr().err == (
-        f"mail-archive: error: can't make the vault at {root}: {fstab} mounts its drive at "
-        f"{mount_point}, and nothing is mounted there, so the vault would be made on the disk "
-        "that holds that directory instead; mount the drive, then try again\n"
+        f"mail-archive: error: can't make the vault at {root}: {unbound}, so the vault wouldn't "
+        f"be made in {source}; mount it, then try again\n"
     )
     assert main(["account", "remove", "work"]) == 1
     assert (
-        f"can't tell which accounts' mail the vault at {root} holds: {fstab} mounts its drive at "
-        f"{mount_point}, and nothing is mounted there; mount the drive, and if"
+        f"can't tell which accounts' mail the vault at {root} holds: {unbound}; mount it, and if"
     ) in capsys.readouterr().err
 
     assert list(mount_point.iterdir()) == []

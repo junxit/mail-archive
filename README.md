@@ -508,9 +508,12 @@ can be on an external drive. Unlike the header cache, it is not disposable.
     mount point is the same directory as its source, the entry's first field. So one from a
     directory on the same disk is found, though it has no device of its own; and while the
     bind isn't mounted, as when its source is on a drive that isn't plugged in, its mount point
-    reads as nothing mounted, even with something else mounted there. Running mail-archive from
-    a systemd unit whose `ReadWritePaths=` or `BindPaths=` names an empty mount point, which
-    systemd then binds onto itself, doesn't change that, for a drive's mount point or a bind's.
+    reads as nothing mounted, even with something else mounted there. The refusal then says that
+    `/etc/fstab` binds the source at the mount point, and that the bind isn't mounted there,
+    unless a drive below the source isn't mounted either: then it names that drive's mount
+    point, as the one to mount. Running mail-archive from a systemd unit whose
+    `ReadWritePaths=` or `BindPaths=` names an empty mount point, which systemd then binds onto
+    itself, doesn't change that, for a drive's mount point or a bind's.
     A mounted bind's source is then checked the same way, along the vault's own path below it:
     a bind mounted by hand from a directory left on the internal disk, under a drive's mount
     point with nothing mounted, counts as nothing mounted too, and so does a bind whose source

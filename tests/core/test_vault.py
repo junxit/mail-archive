@@ -1097,19 +1097,20 @@ def test_the_deepest_fstab_mount_point_that_holds_a_directory_decides(
     inner.mkdir(parents=True)
     write_fstab(fstab, Path("/"), outer, inner)
     unmounted = vault_module._unmounted
+    at_inner, at_outer = vault_module._Unmounted(str(inner)), vault_module._Unmounted(str(outer))
 
-    assert unmounted(inner / "MailArchive") == str(inner)
-    assert unmounted(inner) == str(inner)  # The drive's top: the mount point itself.
-    assert unmounted(inner / "Mail" / "Archive") == str(inner)
-    assert unmounted(outer / "other" / "MailArchive") == str(outer)
-    assert unmounted(Path(f"{inner}2") / "MailArchive") == str(outer)  # backup2 isn't backup.
+    assert unmounted(inner / "MailArchive") == at_inner
+    assert unmounted(inner) == at_inner  # The drive's top: the mount point itself.
+    assert unmounted(inner / "Mail" / "Archive") == at_inner
+    assert unmounted(outer / "other" / "MailArchive") == at_outer
+    assert unmounted(Path(f"{inner}2") / "MailArchive") == at_outer  # backup2 isn't backup.
     assert unmounted(tmp_path / "mnt-backup" / "MailArchive") is None  # Under / alone.
     mounted.add(inner)
     assert unmounted(inner / "MailArchive") is None  # Though nothing is mounted above it.
-    assert unmounted(outer / "other" / "MailArchive") == str(outer)
+    assert unmounted(outer / "other" / "MailArchive") == at_outer
     mounted.remove(inner)
     mounted.add(outer)
-    assert unmounted(inner / "MailArchive") == str(inner)  # The drive above isn't the vault's.
+    assert unmounted(inner / "MailArchive") == at_inner  # The drive above isn't the vault's.
 
 
 def test_fstab_mount_points_and_vaults_are_compared_with_links_followed(
@@ -1126,8 +1127,9 @@ def test_fstab_mount_points_and_vaults_are_compared_with_links_followed(
     link = tmp_path / "MailArchive"
     link.symlink_to(real / "backup" / "MailArchive")
 
-    assert vault_module._unmounted(link) == str(listed)
-    assert vault_module._unmounted(real / "backup" / "MailArchive") == str(listed)
+    named = vault_module._Unmounted(str(listed))  # As fstab spells it.
+    assert vault_module._unmounted(link) == named
+    assert vault_module._unmounted(real / "backup" / "MailArchive") == named
     mounted.add(real / "backup")
     assert vault_module._unmounted(link) is None
 
@@ -1353,7 +1355,7 @@ def test_an_automount_point_counts_as_mounted_only_once_its_drive_mounts(
 
     monkeypatch.setattr(vault_module, "_enter", unplugged)
     for root in (mount_point, mount_point / "MailArchive"):
-        assert vault_module._unmounted(root) == str(mount_point)
+        assert vault_module._unmounted(root) == vault_module._Unmounted(str(mount_point))
         with pytest.raises(VaultError, match="nothing is mounted there, so the vault would be"):
             open_vault(root, create=True)
         with pytest.raises(VaultError, match="nothing is mounted there; mount the drive, and if"):
@@ -1411,7 +1413,7 @@ def test_a_mount_point_is_gone_into_before_ismount_is_asked(
     monkeypatch.setattr(vault_module, "_ismount", ismount)
     monkeypatch.setattr(vault_module, "_samefile", samefile)
     write_fstab(fstab, mount_point, options="noauto,nofail,x-systemd.automount")
-    assert vault_module._unmounted(root) == str(mount_point)
+    assert vault_module._unmounted(root) == vault_module._Unmounted(str(mount_point))
     assert asked == [("enter", str(mount_point))]
 
     plugged_in = True
@@ -1428,7 +1430,7 @@ def test_a_mount_point_is_gone_into_before_ismount_is_asked(
     has_a_device = False
     write_fstab(fstab, mount_point)  # A drive's entry: nothing more is asked.
     asked.clear()
-    assert vault_module._unmounted(root) == str(mount_point)
+    assert vault_module._unmounted(root) == vault_module._Unmounted(str(mount_point))
     assert asked == [("enter", str(mount_point)), ("ismount", str(mount_point))]
 
 
@@ -1449,9 +1451,10 @@ def test_a_bind_mount_counts_while_its_mount_point_is_its_source(
     mount_point = Path.home() / "Mail Archive"
     mount_point.mkdir()
     write_bind(fstab, source, mount_point)
-    assert vault_module._unmounted(mount_point) == str(mount_point)  # No source at all.
+    unbound = vault_module._Unmounted(str(mount_point), str(source))
+    assert vault_module._unmounted(mount_point) == unbound  # No source at all.
     source.mkdir(parents=True)
-    assert vault_module._unmounted(mount_point) == str(mount_point)  # Another directory.
+    assert vault_module._unmounted(mount_point) == unbound  # Another directory.
 
     bound[mount_point] = source
     assert vault_module._unmounted(mount_point) is None
@@ -1473,7 +1476,7 @@ def test_a_bind_mount_counts_while_its_mount_point_is_its_source(
     # Can't be read, as in a directory this user can't look into, or any other error.
     for code in (errno.EACCES, errno.EIO, errno.ELOOP):
         monkeypatch.setattr(vault_module.os, "stat", failing(code))
-        assert vault_module._unmounted(mount_point / "MailArchive") == str(mount_point)
+        assert vault_module._unmounted(mount_point / "MailArchive") == unbound
     monkeypatch.setattr(vault_module.os, "stat", real_stat)
 
     source.rmdir()
@@ -1481,7 +1484,8 @@ def test_a_bind_mount_counts_while_its_mount_point_is_its_source(
     write_fstab(fstab)  # but a relative source names something else in each working directory.
     write_bind(fstab, source.relative_to(tmp_path), mount_point)
     monkeypatch.chdir(tmp_path)  # Where it would name the mount point itself.
-    assert vault_module._unmounted(mount_point) == str(mount_point)
+    relative = vault_module._Unmounted(str(mount_point), str(source.relative_to(tmp_path)))
+    assert vault_module._unmounted(mount_point) == relative
 
 
 def test_a_bind_mount_from_a_drive_that_isnt_plugged_in_has_nothing_mounted(
@@ -1491,8 +1495,9 @@ def test_a_bind_mount_from_a_drive_that_isnt_plugged_in_has_nothing_mounted(
     point is an empty directory on the internal disk, which a systemd unit's ReadWritePaths= or
     BindPaths= binds onto itself, so Linux's mount table listed it as mounted, and the vault was
     made there (the re-check of #75). Its source can't be looked up, so nothing is mounted: no
-    vault is made at the mount point or in a folder in it, and account remove refuses. Once
-    the drive is back and the bind mounted, it counts."""
+    vault is made at the mount point or in a folder in it, and account remove refuses. Each
+    names the drive's mount point rather than the bind's, as the one to mount (round 5 of #75).
+    Once the drive is back and the bind mounted, it counts."""
     drive = tmp_path / "mnt" / "backup"
     drive.mkdir(parents=True)  # Left behind, empty, while the drive isn't plugged in.
     source = drive / "mail"
@@ -1501,11 +1506,13 @@ def test_a_bind_mount_from_a_drive_that_isnt_plugged_in_has_nothing_mounted(
     write_fstab(fstab, drive)
     write_bind(fstab, source, mount_point)
     for root in (mount_point, mount_point / "Mail"):
-        assert vault_module._unmounted(root) == str(mount_point)
-        with pytest.raises(VaultError, match="nothing is mounted there, so the vault would be"):
+        assert vault_module._unmounted(root) == vault_module._Unmounted(str(drive))
+        with pytest.raises(VaultError) as made:
             open_vault(root, create=True)
-        with pytest.raises(VaultError, match="nothing is mounted there; mount the drive, and if"):
+        assert f"mounts its drive at {drive}, and nothing is mounted there, so " in str(made.value)
+        with pytest.raises(VaultError) as asked:
             archived_accounts(root, strict=True)
+        assert f"mounts its drive at {drive}, and nothing is mounted there; " in str(asked.value)
     assert list(mount_point.iterdir()) == []
     mounted.add(drive)  # The drive is back, and the bind mounted.
     bound[mount_point] = source
@@ -1517,21 +1524,63 @@ def test_something_else_mounted_at_a_bind_mounts_mount_point_isnt_the_bind(
 ) -> None:
     """A mounted bind shows its source at its mount point, from the same disk or another, so
     anything else mounted there, by hand or by a systemd unit's BindPaths=, isn't the bind,
-    which counted while ismount() said yes (round 4 of #75). Nothing is mounted there: no vault
-    is made at the mount point or in a folder in it, and account remove refuses."""
+    which counted while ismount() said yes (round 4 of #75). The bind isn't mounted there: no
+    vault is made at the mount point or in a folder in it, and account remove refuses, each
+    saying so in a bind's words rather than a drive's, since something is mounted there
+    (round 5 of #75)."""
     source = tmp_path / "srv" / "mail"
     source.mkdir(parents=True)  # There, but not what is mounted at the bind's mount point.
     mount_point = Path.home() / "MailArchive"
     mount_point.mkdir()
     write_bind(fstab, source, mount_point)
     mounted.add(mount_point)  # Something else: ismount() says yes.
+    unbound = f"{fstab} binds {source} at {mount_point}, and that bind isn't mounted there"
     for root in (mount_point, mount_point / "Mail"):
-        assert vault_module._unmounted(root) == str(mount_point)
-        with pytest.raises(VaultError, match="nothing is mounted there, so the vault would be"):
+        assert vault_module._unmounted(root) == vault_module._Unmounted(
+            str(mount_point), str(source)
+        )
+        with pytest.raises(VaultError) as made:
             open_vault(root, create=True)
-        with pytest.raises(VaultError, match="nothing is mounted there; mount the drive, and if"):
+        assert str(made.value) == (
+            f"can't make the vault at {root}: {unbound}, so the vault wouldn't be made in "
+            f"{source}; mount it, then try again"
+        )
+        with pytest.raises(VaultError) as asked:
             archived_accounts(root, strict=True)
+        assert f"holds: {unbound}; mount it, and if that vault is gone" in str(asked.value)
     assert list(mount_point.iterdir()) == []
+
+
+def test_a_bind_that_isnt_mounted_is_named_after_a_drive_below_its_source(
+    tmp_path: Path, fstab: Path, mounted: set[Path]
+) -> None:
+    """A bind's refusal says, in a bind's words, what fstab binds where, and that it isn't
+    mounted: for a noauto bind whose drive is mounted, mounting the drive wouldn't help (round 5
+    of #75). The vault's path below the source is checked first, so a drive that isn't mounted
+    there is named instead, as the one to mount, for a bind of a directory onto itself too
+    (/x /x) while the drive, and the directory with it, are gone."""
+    drive = tmp_path / "mnt" / "backup"
+    source = drive / "mail"
+    source.mkdir(parents=True)
+    mount_point = Path.home() / "MailArchive"
+    mount_point.mkdir()
+    write_fstab(fstab, drive)
+    write_bind(fstab, source, mount_point, options="bind,noauto")
+    mounted.add(drive)  # The drive is mounted; the noauto bind isn't.
+    root = mount_point / "Mail"
+    assert vault_module._unmounted(root) == vault_module._Unmounted(str(mount_point), str(source))
+    with pytest.raises(VaultError) as caught:
+        open_vault(root)
+    assert str(caught.value) == (
+        f"can't find the vault at {root}: {fstab} binds {source} at {mount_point}, and that bind "
+        "isn't mounted there; mount it, then try again"
+    )
+
+    itself = drive / "x"  # Gone with the drive.
+    write_fstab(fstab, drive)
+    write_bind(fstab, itself, itself)
+    mounted.clear()
+    assert vault_module._unmounted(itself / "Mail") == vault_module._Unmounted(str(drive))
 
 
 def test_a_bind_mount_counts_only_while_its_sources_drive_is_mounted(
@@ -1552,7 +1601,7 @@ def test_a_bind_mount_counts_only_while_its_sources_drive_is_mounted(
     write_bind(fstab, source, mount_point)
     bound[mount_point] = source  # Bound by hand, from that directory.
     for root in (mount_point, mount_point / "Mail"):
-        assert vault_module._unmounted(root) == str(drive)
+        assert vault_module._unmounted(root) == vault_module._Unmounted(str(drive))
         with pytest.raises(VaultError) as made:
             open_vault(root, create=True)
         assert f"mounts its drive at {drive}, and nothing is mounted there, so " in str(made.value)
@@ -1591,7 +1640,7 @@ def test_a_drive_mounted_below_a_bind_mounts_source_decides(
     bound[mount_point] = data
     root = mount_point / "backup" if where == "top" else mount_point / "backup" / "MailArchive"
 
-    assert vault_module._unmounted(root) == str(drive)
+    assert vault_module._unmounted(root) == vault_module._Unmounted(str(drive))
     with pytest.raises(VaultError) as made:
         open_vault(root, create=True)
     assert f"mounts its drive at {drive}, and nothing is mounted there, so " in str(made.value)
@@ -1629,7 +1678,7 @@ def test_a_loop_of_bind_mounts_ends(
         return fake(source, mount_point)
 
     monkeypatch.setattr(vault_module, "_samefile", samefile)
-    assert vault_module._unmounted(first / "MailArchive") == str(drive)
+    assert vault_module._unmounted(first / "MailArchive") == vault_module._Unmounted(str(drive))
     assert asked == [first, second]
     mounted.add(drive)
     assert vault_module._unmounted(first / "MailArchive") is None
@@ -1649,7 +1698,8 @@ def test_a_chain_of_bind_mounts_is_followed_only_so_far(
     for mount_point, source in itertools.pairwise(points):
         write_bind(fstab, source, mount_point)
         bound[mount_point] = source
-    deepest = None if binds == vault_module._BIND_DEPTH else str(points[-2])
+    unbound = vault_module._Unmounted(str(points[-2]), str(points[-1]))  # The last bind's.
+    deepest = None if binds == vault_module._BIND_DEPTH else unbound
     assert vault_module._unmounted(points[0] / "MailArchive") == deepest
 
 
@@ -1664,7 +1714,9 @@ def test_the_real_mount_checks_tell_a_drive_from_a_directory(tmp_path: Path, fst
     mount_point.mkdir(parents=True)
     write_fstab(fstab, Path("/dev"), mount_point)
     assert vault_module._unmounted(Path("/dev") / "MailArchive") is None
-    assert vault_module._unmounted(mount_point / "MailArchive") == str(mount_point)
+    assert vault_module._unmounted(mount_point / "MailArchive") == vault_module._Unmounted(
+        str(mount_point)
+    )
 
     target = Path.home() / "MailArchive"
     target.mkdir()
@@ -1672,9 +1724,16 @@ def test_the_real_mount_checks_tell_a_drive_from_a_directory(tmp_path: Path, fst
     link.symlink_to(target, target_is_directory=True)
     write_bind(fstab, link, target)
     assert vault_module._unmounted(target / "Mail") is None
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
     write_fstab(fstab, Path("/dev"), mount_point)
-    write_bind(fstab, mount_point, target)
-    assert vault_module._unmounted(target / "Mail") == str(target)
+    write_bind(fstab, elsewhere, target)
+    assert vault_module._unmounted(target / "Mail") == vault_module._Unmounted(
+        str(target), str(elsewhere)
+    )
+    write_fstab(fstab, Path("/dev"), mount_point)  # A bind from below a drive that isn't
+    write_bind(fstab, mount_point / "mail", target)  # mounted, for real, names the drive.
+    assert vault_module._unmounted(target / "Mail") == vault_module._Unmounted(str(mount_point))
 
 
 def test_a_writer_makes_nothing_where_the_vaults_marker_is_gone(

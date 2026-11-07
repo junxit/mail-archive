@@ -315,8 +315,11 @@ mail-archive/
   source must then pass the same check, the bind set aside, so a bind mounted by hand from a
   directory left on the internal disk, below a drive's mount point with nothing mounted,
   doesn't count, nor does one whose source holds a drive's mount point, with the vault on that
-  drive, while the drive isn't mounted; that mount point is the one named. Binds of binds are
-  followed up to eight deep, each set aside, so a loop ends. `account remove` makes the same check before it decides whether the vault
+  drive, while the drive isn't mounted; that mount point is the one named. For a bind that
+  isn't mounted, the same path below the source is checked first, so a drive that isn't
+  mounted there is named, as the one to mount; else the refusal says, in a bind's words, that
+  fstab binds the source at the mount point and the bind isn't mounted there. Binds of binds
+  are followed up to eight deep, each set aside, so a loop ends. `account remove` makes the same check before it decides whether the vault
   holds an account's mail, and refuses while the drive isn't mounted, naming the mount point;
   `doctor` and `rebuild-index`, which make no vault, name it too when they find none. A vault
   already there opens either way, and archive keeps using it, though one an earlier build made
