@@ -117,7 +117,8 @@ says `DEMO` first, on stderr. Nothing in it reads or changes your own config fil
 vault or keychain:
 the demo has a config file, an app data directory and a vault of its own, keeps any password
 you give `account add` in memory, and its accounts are on in-memory servers, so it never
-connects to anything.
+connects to anything. If its config file goes missing, as a cleaner of the temporary directory
+could make happen, the run stops with an error rather than fall back on the default vault.
 
 - **Two accounts.** `personal`, Gmail-style, with labels, and `work`, on a plain IMAP server
   with nested folders. They share the demo's messages, half each. The mail is made up: every

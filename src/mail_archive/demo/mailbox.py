@@ -49,7 +49,7 @@ Typical usage example:
 
     with temporary_demo(size=5_000, seed=1) as demo:
         demo.build()
-        config = load_config(demo.backends.config_path)
+        config = load_config(demo.backends.config_path, default_vault=demo.vault_root)
 """
 
 import dataclasses
@@ -246,6 +246,10 @@ class DemoMailbox:
         self.servers: dict[str, FakeImapServer] = {}
         self.backends = Backends(
             config_path=root / CONFIG_FILE,
+            # The config file always names the vault, and a demo run refuses one that doesn't;
+            # whatever falls back stays in the demo's own directory all the same (D12).
+            default_vault=root / VAULT_DIR,
+            config_required=True,
             data_dir=root / DATA_DIR,
             open_session=self._open_session,
             describe_server=describe_server,
@@ -286,9 +290,12 @@ class DemoMailbox:
         self.backends.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         sizes = account_sizes(self.size)
         plans = {demo.id: _plan(demo, sizes[demo.id], self.seed) for demo in ACCOUNTS}
-        accounts = {
-            account.id: account for account in load_config(self.backends.config_path).accounts
-        }
+        config = load_config(
+            self.backends.config_path,
+            default_vault=self.backends.default_vault,
+            required=self.backends.config_required,
+        )
+        accounts = {account.id: account for account in config.accounts}
         uids: dict[str, dict[int, int]] = {}
         for demo in ACCOUNTS:
             plan = plans[demo.id]

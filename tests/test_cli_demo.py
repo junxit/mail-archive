@@ -106,6 +106,7 @@ def real_locations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         "mail_archive.config.default_vault",
         "mail_archive.cli.config_path",
         "mail_archive.cli.data_dir",
+        "mail_archive.cli.default_vault",
         "mail_archive.cli.open_session",
         "mail_archive.cli.get_password",
         "mail_archive.credentials.get_password",
@@ -270,6 +271,58 @@ def test_a_demo_that_cant_be_built_says_why_on_one_line(
     err = capsys.readouterr().err
     assert re.fullmatch(f"mail-archive: error: {said}", err.splitlines()[-1])
     assert ESC not in err
+    assert list(system_tmp.iterdir()) == []
+
+
+@pytest.mark.parametrize("how", ["deleted", "vault-less"])
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["doctor"],
+        ["rebuild-index"],
+        [
+            "account",
+            "add",
+            "--id",
+            "extra",
+            "--email",
+            "r@example.org",
+            "--host",
+            "imap.example.org",
+        ],
+    ],
+    ids=["doctor", "rebuild-index", "account-add"],
+)
+def test_a_demo_refuses_a_config_file_it_lost(
+    real_locations: Path,
+    system_tmp: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    how: str,
+) -> None:
+    """If the demo's config file goes, or stops naming the vault, as a cleaner of the temporary
+    directory could make happen, the run refuses it, rather than read the defaults, whose vault
+    is the real one (D12; review of #77, from its probe). The real locations are sentinels."""
+    real_build = mailbox.DemoMailbox.build
+
+    def build_then_lose(demo: mailbox.DemoMailbox, **options: object) -> None:
+        real_build(demo, **options)
+        config = demo.backends.config_path
+        if how == "deleted":
+            config.unlink()
+        else:
+            config.write_text(re.sub(r"(?m)^vault = .*\n", "", config.read_text()))
+
+    monkeypatch.setattr(mailbox.DemoMailbox, "build", build_then_lose)
+    monkeypatch.setattr("getpass.getpass", lambda prompt="": "app-" + "pass")
+    assert main([*TINY, *argv]) == 1
+    said = {
+        "deleted": "doesn't exist, and this run needs it",
+        "vault-less": "vault: missing, and this run needs the file to name the vault",
+    }[how]
+    assert capsys.readouterr().err.splitlines()[-1].endswith(f"config.toml: {said}")
+    assert not real_locations.exists()
     assert list(system_tmp.iterdir()) == []
 
 

@@ -7,14 +7,16 @@ picks once per run, so ``--demo`` is one swap rather than a test in each command
 
 - **The user's own**, built by :func:`mail_archive.cli.main`: the config file at
   :func:`~mail_archive.config.config_path`, the app data dir at
-  :func:`~mail_archive.config.data_dir`, the vault the config names, the OS keychain
+  :func:`~mail_archive.config.data_dir`, the vault the config names, or else
+  :func:`~mail_archive.config.default_vault`, the OS keychain
   (:class:`~mail_archive.credentials.Keychain`), and read-only sessions on real servers.
 - **The demo mailbox's**, from :class:`mail_archive.demo.mailbox.DemoMailbox`: a config file,
   data dir and vault in a temporary directory, passwords kept in memory, and sessions on
   in-memory servers. A demo run never reads or writes the user's own config, app data, vault or
   keychain.
 
-The vault is where the config file says, so swapping the config file swaps the vault too.
+The vault is where the config file says, or the run's default vault when it names none, so
+swapping the two swaps the vault too.
 
 Typical usage example:
 
@@ -75,6 +77,12 @@ class Backends:
     Attributes:
         config_path: The config file, which lists the accounts and names the vault. It may not
             exist yet.
+        default_vault: The vault when the config file names none, or doesn't exist yet:
+            ``~/MailArchive`` for the user's own run, and the demo's own vault for a demo run,
+            so that no fallback reaches the real vault (D12).
+        config_required: Whether the config file must exist and name the vault, as the demo's
+            always does: then one that has gone, or names no vault, is refused rather than read
+            as the defaults.
         data_dir: The app data dir, for ``cache.db``, ``locks/``, ``logs/`` and the log salt.
         open_session: Logs in to an account's server, read-only, and returns the session, to be
             used in a ``with`` block. It raises ``ImapError`` if the server can't be reached or
@@ -89,6 +97,8 @@ class Backends:
     """
 
     config_path: Path
+    default_vault: Path
+    config_required: bool
     data_dir: Path
     open_session: Callable[[Account], ImapSession]
     describe_server: Callable[[Account], str]

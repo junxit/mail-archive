@@ -28,6 +28,8 @@ def backends(tmp_path: Path) -> Backends:
 
     return Backends(
         config_path=tmp_path / "config.toml",
+        default_vault=tmp_path / "vault",
+        config_required=False,
         data_dir=tmp_path / "data",
         open_session=no_session,
         describe_server=no_server,

@@ -15,7 +15,14 @@ import pytest
 
 from mail_archive import cli
 from mail_archive.cli import main
-from mail_archive.config import Account, config_path, data_dir, load_config, make_account
+from mail_archive.config import (
+    Account,
+    config_path,
+    data_dir,
+    default_vault,
+    load_config,
+    make_account,
+)
 from mail_archive.core.db import CACHE_FILE
 from mail_archive.core.imap import (
     ImapCommandError,
@@ -910,7 +917,7 @@ def test_sync_shows_the_retrys_progress_on_a_terminal(monkeypatch: pytest.Monkey
 def test_open_session_logs_in_as_the_account(monkeypatch: pytest.MonkeyPatch) -> None:
     """The CLI's session uses the account's server, TLS mode, username and stored password."""
     write_config(WORK + 'tls = "starttls"\nusername = "jade"\n')
-    (account,) = load_config(config_path()).accounts
+    (account,) = load_config(config_path(), default_vault=default_vault()).accounts
     store_password("work", "app-" + "pass")
     calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
 

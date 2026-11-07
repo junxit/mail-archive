@@ -155,7 +155,7 @@ def mailbox_digest(demo: DemoMailbox) -> str:
 
 def test_the_demo_has_two_accounts_each_on_a_server_of_its_own(demo: DemoMailbox) -> None:
     """personal is Gmail-style, with labels; work is plain IMAP, with nested folders (D12)."""
-    config = load_config(demo.backends.config_path)
+    config = load_config(demo.backends.config_path, default_vault=demo.vault_root)
     assert config.vault == demo.vault_root
     assert [account.id for account in config.accounts] == ["personal", "work"]
     personal, work = config.accounts
@@ -177,7 +177,7 @@ def test_the_demo_has_two_accounts_each_on_a_server_of_its_own(demo: DemoMailbox
 def test_the_config_file_is_private_and_names_the_demos_own_vault(demo: DemoMailbox) -> None:
     """Only the user can read it, so loading it gives no warning."""
     assert demo.backends.config_path.stat().st_mode & 0o077 == 0
-    assert load_config(demo.backends.config_path).warnings == ()
+    assert load_config(demo.backends.config_path, default_vault=demo.vault_root).warnings == ()
     assert demo.backends.config_path.parent == demo.root
     assert demo.backends.data_dir.parent == demo.root
     assert demo.backends.demo
@@ -299,7 +299,7 @@ def test_a_build_leaves_empty_call_logs_and_the_next_sync_finds_the_new_mail(
     built = DemoMailbox(tmp_path / "demo", size=MIN_SIZE, seed=SEED)
     built.build()
     assert all(len(server.calls) == 0 for server in built.servers.values())
-    config = load_config(built.backends.config_path)
+    config = load_config(built.backends.config_path, default_vault=built.vault_root)
     with closing(connect_database(built.backends.data_dir / CACHE_FILE, CACHE)) as cache:
         for account in config.accounts:
             plan = plan_of(built, account.id)
@@ -371,7 +371,7 @@ def test_sizes_run_from_each_accounts_edge_cases_to_100000() -> None:
 
 def test_a_session_for_an_account_without_a_demo_server_fails(demo: DemoMailbox) -> None:
     """As for an account added during a demo run: there's nothing to connect to."""
-    (personal, _) = load_config(demo.backends.config_path).accounts
+    (personal, _) = load_config(demo.backends.config_path, default_vault=demo.vault_root).accounts
     stranger = dataclasses.replace(personal, id="stranger")
     with pytest.raises(ImapConnectionError, match="no server for account 'stranger'"):
         demo.backends.open_session(stranger)
@@ -403,7 +403,9 @@ def test_the_config_file_can_be_written_before_the_build(tmp_path: Path) -> None
     usage; the build then keeps that file, and gives the same mailbox as one built at once."""
     first = DemoMailbox(tmp_path / "first", size=MIN_SIZE, seed=SEED)
     first.write_config()
-    config = load_config(first.backends.config_path, check_vault=False)
+    config = load_config(
+        first.backends.config_path, default_vault=first.vault_root, check_vault=False
+    )
     assert [account.id for account in config.accounts] == [one.id for one in ACCOUNTS]
     assert config.vault == first.vault_root
     assert not first.vault_root.exists()
@@ -748,7 +750,7 @@ def test_gmails_folder_size_limits_never_keep_the_demos_sweeps_from_completing(
     assert len(homes(built.servers["personal"])) == (
         len(plan.messages) - len(dodged.deleted) - len(dodged.left_out)
     )
-    (account, _) = load_config(built.backends.config_path).accounts
+    (account, _) = load_config(built.backends.config_path, default_vault=built.vault_root).accounts
     with closing(connect_database(built.backends.data_dir / CACHE_FILE, CACHE)) as cache:
         with built.backends.open_session(account) as session:
             assert sync_account(session, cache, account.id).swept

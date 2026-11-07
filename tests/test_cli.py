@@ -12,7 +12,14 @@ import pytest
 from mail_archive import __version__
 from mail_archive import config as config_module
 from mail_archive.cli import main
-from mail_archive.config import Account, config_path, data_dir, load_config, make_account
+from mail_archive.config import (
+    Account,
+    config_path,
+    data_dir,
+    default_vault,
+    load_config,
+    make_account,
+)
 from mail_archive.core.logs import LOG_FILE
 from mail_archive.credentials import CredentialError, get_password
 from tests.conftest import MemoryKeyring
@@ -101,7 +108,7 @@ def test_add_list_remove_with_a_preset(
     out = capsys.readouterr().out
     assert "Gmail needs an app password" in out
     assert f"Added account 'personal' (jade@example.com) to {config_path()}." in out
-    (account,) = load_config(config_path()).accounts
+    (account,) = load_config(config_path(), default_vault=default_vault()).accounts
     assert account == Account(
         id="personal",
         name="Gmail",
@@ -131,7 +138,7 @@ def test_add_list_remove_with_a_preset(
     out = capsys.readouterr().out
     assert "Removed account 'personal'" in out
     assert "Deleted its password from the keychain." in out
-    assert load_config(config_path()).accounts == ()
+    assert load_config(config_path(), default_vault=default_vault()).accounts == ()
     assert memory_keyring.passwords == {}
     assert archived.read_bytes() == b"Subject: kept\r\n\r\nstill here\r\n"
 
@@ -157,7 +164,10 @@ def test_add_with_password_cmd(
     monkeypatch.setattr("getpass.getpass", lambda prompt="": pytest.fail("asked for a password"))
     command = "security find-generic-password -s mail-archive-test -w"
     assert add_gmail("--password-cmd", command) == 0
-    assert load_config(config_path()).accounts[0].password_cmd == command
+    assert (
+        load_config(config_path(), default_vault=default_vault()).accounts[0].password_cmd
+        == command
+    )
     assert memory_keyring.passwords == {}
     capsys.readouterr()
     assert main(["account", "list"]) == 0
@@ -200,7 +210,7 @@ def test_interactive_add_asks_for_each_field(
         "Color [#e5739a]: ",
         "Password command (leave empty to keep the password in the keychain): ",
     ]
-    assert load_config(config_path()).accounts == (
+    assert load_config(config_path(), default_vault=default_vault()).accounts == (
         make_account(
             {
                 "id": "work",
@@ -224,7 +234,7 @@ def test_interactive_icloud_login_is_the_local_part(monkeypatch: pytest.MonkeyPa
     prompts = answer_prompts(monkeypatch, "jade@icloud.com", "me", "icloud", "", "", "", "")
     assert main(["account", "add", "--preset", "icloud"]) == 0
     assert "Username [jade]: " in prompts
-    account = load_config(config_path()).accounts[1]
+    account = load_config(config_path(), default_vault=default_vault()).accounts[1]
     assert (account.id, account.host, account.username) == ("icloud", "imap.mail.me.com", "jade")
 
 
@@ -334,7 +344,7 @@ def test_credentials_never_reach_the_log_even_when_verbose(
         main(["--verbose", "account", "add", *work, "--password-cmd", f"{python} -c {prints}"]) == 0
     )
     assert main(["--verbose", "account", "list"]) == 0
-    personal, work_account = load_config(config_path()).accounts
+    personal, work_account = load_config(config_path(), default_vault=default_vault()).accounts
     assert get_password(personal) == get_password(work_account) == SECRET
     with pytest.raises(CredentialError, match="exited with status 1"):
         get_password(dataclasses.replace(work_account, password_cmd=f"{python} -c {fails}"))

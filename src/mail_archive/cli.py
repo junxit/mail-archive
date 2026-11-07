@@ -63,6 +63,7 @@ from mail_archive.config import (
     check_account_field,
     config_path,
     data_dir,
+    default_vault,
     load_config,
     make_account,
     remove_account,
@@ -412,6 +413,8 @@ def _backends(args: argparse.Namespace) -> Iterator[Backends]:
     if not args.demo:
         backends = Backends(
             config_path=config_path(),
+            default_vault=default_vault(),
+            config_required=False,
             data_dir=data_dir(),
             open_session=open_session,
             describe_server=describe_server,
@@ -462,20 +465,30 @@ def _open_tui(backends: Backends) -> int:
     return 0
 
 
-def _load(path: Path, *, check_vault: bool = True) -> Config:
-    """Load the config, printing its warnings.
+def _load(backends: Backends, *, check_vault: bool = True) -> Config:
+    """Load the run's config, printing its warnings.
 
     The account commands load it without checking it against the vault, so that a config that
     leaves out an account the vault holds can be put right with them.
     """
-    config = load_config(path, check_vault=check_vault)
+    config = _config(backends, check_vault=check_vault)
     for warning in config.warnings:
         print(f"mail-archive: warning: {warning}", file=sys.stderr)
     return config
 
 
+def _config(backends: Backends, *, check_vault: bool = True) -> Config:
+    """Read the run's config file, with the run's default vault, as the run needs it (D12)."""
+    return load_config(
+        backends.config_path,
+        default_vault=backends.default_vault,
+        required=backends.config_required,
+        check_vault=check_vault,
+    )
+
+
 def _account_list(args: argparse.Namespace, backends: Backends) -> int:
-    config = _load(backends.config_path, check_vault=False)
+    config = _load(backends, check_vault=False)
     if not config.accounts:
         print("No accounts yet. Add one with: mail-archive account add")
         return 0
@@ -502,9 +515,15 @@ def _account_list(args: argparse.Namespace, backends: Backends) -> int:
 
 def _account_remove(args: argparse.Namespace, backends: Backends) -> int:
     path = backends.config_path
-    config = _load(path, check_vault=False)
+    config = _load(backends, check_vault=False)
     # Retires its id if the vault holds its mail (D7).
-    account, retired = remove_account(args.id, path, lock_dir=backends.data_dir / LOCK_DIR)
+    account, retired = remove_account(
+        args.id,
+        path,
+        lock_dir=backends.data_dir / LOCK_DIR,
+        default_vault=backends.default_vault,
+        required=backends.config_required,
+    )
     print(f"Removed account {account.id!r} from {path}.")
     if account.password_cmd is None:
         where = backends.passwords.where
@@ -601,7 +620,7 @@ def _check_usage(args: argparse.Namespace, backends: Backends) -> None:
     """
     check = getattr(args, "check", None)
     if check is not None:
-        check(args, load_config(backends.config_path, check_vault=False))
+        check(args, _config(backends, check_vault=False))
 
 
 def _named_account(args: argparse.Namespace, config: Config) -> list[Account]:
@@ -614,7 +633,7 @@ def _named_account(args: argparse.Namespace, config: Config) -> list[Account]:
 
 
 def _account_test(args: argparse.Namespace, backends: Backends) -> int:
-    accounts = _named_account(args, _load(backends.config_path, check_vault=False))
+    accounts = _named_account(args, _load(backends, check_vault=False))
     if not accounts:
         print("No accounts yet. Add one with: mail-archive account add", file=sys.stderr)
         return 1
@@ -648,7 +667,7 @@ def _sync_accounts(args: argparse.Namespace, config: Config) -> list[Account]:
 
 
 def _sync(args: argparse.Namespace, backends: Backends) -> int:
-    accounts = _sync_accounts(args, _load(backends.config_path))
+    accounts = _sync_accounts(args, _load(backends))
     if not accounts:
         print("No accounts yet. Add one with: mail-archive account add", file=sys.stderr)
         return 1
@@ -787,8 +806,7 @@ def _archive_account(args: argparse.Namespace, config: Config) -> Account:
 
 
 def _archive(args: argparse.Namespace, backends: Backends) -> int:
-    path = backends.config_path
-    config = _load(path)
+    config = _load(backends)
     account = _archive_account(args, config)
     with contextlib.closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
         problem = _unarchivable(cache, account.id, args.folder)
@@ -799,7 +817,7 @@ def _archive(args: argparse.Namespace, backends: Backends) -> int:
         with vault_lock(backends.data_dir / LOCK_DIR, vault), _vault_db(vault) as vault_db:
             # account remove holds this lock too: if one came between the load and the lock,
             # the account is gone from the file, and its mail mustn't reach the vault unretired.
-            if account not in load_config(path, check_vault=False).accounts:
+            if account not in _config(backends, check_vault=False).accounts:
                 print(
                     f"mail-archive: error: {account.id}: the account was removed from, or changed "
                     "in, the config file while this archive started; nothing was archived",
@@ -994,7 +1012,7 @@ def _report_archive(account: str, result: ArchiveResult) -> int:
 
 
 def _doctor(args: argparse.Namespace, backends: Backends) -> int:
-    vault = open_vault(_load(backends.config_path).vault)
+    vault = open_vault(_load(backends).vault)
     progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
     with vault_lock(backends.data_dir / LOCK_DIR, vault), _vault_db(vault) as vault_db:
         try:
@@ -1035,7 +1053,7 @@ def _doctor(args: argparse.Namespace, backends: Backends) -> int:
 
 def _rebuild_index(args: argparse.Namespace, backends: Backends) -> int:
     # Not checked against the vault: a vault.db that can't be read is what rebuild-index is for.
-    config = _load(backends.config_path, check_vault=False)
+    config = _load(backends, check_vault=False)
     vault = open_vault(config.vault, rebuilding=True)
     progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
     with vault_lock(backends.data_dir / LOCK_DIR, vault), _vault_db(vault) as vault_db:
@@ -1115,7 +1133,7 @@ def _size(count: int) -> str:
 
 def _account_add(args: argparse.Namespace, backends: Backends) -> int:
     path, passwords = backends.config_path, backends.passwords
-    config = _load(path, check_vault=False)
+    config = _load(backends, check_vault=False)
     taken = {account.id for account in config.accounts}
     interactive = sys.stdin.isatty()
     if interactive:
@@ -1206,7 +1224,9 @@ def _account_add(args: argparse.Namespace, backends: Backends) -> int:
         passwords.store(account.id, password)
         del password
     try:
-        resumed = add_account(account, path)
+        resumed = add_account(
+            account, path, default_vault=backends.default_vault, required=backends.config_required
+        )
     except BaseException:
         if account.password_cmd is None:
             with contextlib.suppress(CredentialError):
