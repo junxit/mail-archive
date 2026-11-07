@@ -303,9 +303,10 @@ saved, and 130 when interrupted.
 - **One at a time.** While `archive`, `doctor` or `rebuild-index` runs, another of them on the
   same vault says the vault is in use and stops. That lock is on this machine, so the vault is
   for one machine at a time: two machines sharing a vault on a network drive aren't kept apart.
-- **Indexed for search.** Once the messages are saved, archive reads each new file again to
-  index its text for `search`, showing its progress on a terminal. A file it can't read is named,
-  and indexed by the next archive or search.
+- **Indexed for search.** Once the messages are saved and the archive has said what it did, it
+  reads each new file again to index its text for `search`, showing its progress on a terminal,
+  without holding the vault's lock. A file it can't read is named, and indexed by the next
+  archive or search; if indexing fails, it says why, and the archive and its exit status stand.
 
 Search:
 
@@ -335,12 +336,22 @@ account and folder, where it lives, its sender and its subject.
 
 - `[server copy in Trash]`: the server's only copies are in its Trash, which still counts as on
   the server, until Trash is emptied.
-- `[server copy unknown]`: the header cache can't tell whether the server still has it, as
-  before an account's first complete sweep, or after a sync of one folder found mail gone. Unknown
-  never counts as gone: run `mail-archive sync`, and the next complete sweep tells. search says so
-  on stderr, too. A message without a Message-ID can be traced only by its folder and UID, so after
-  the server renumbers that folder (a UIDVALIDITY change) it reads as unknown, and its server copy
-  as server only, until the next archive of the folder matches the two by their bytes.
+- `[server copy unknown]`: the header cache can't tell whether the server still has it. Unknown
+  never counts as gone, and search says why on stderr:
+  - before an account's first complete sweep, or after a sync of one folder found mail gone: run
+    `mail-archive sync`, and the next complete sweep tells;
+  - when the server may hold it under another UID that nothing ties to the copy, which a sync
+    can't tell. That happens after the server renumbers a folder (a UIDVALIDITY change) and
+    reports another size for a message, and to mail without a Message-ID once it leaves the UID
+    it was archived from: when the server renumbers its folder, or another client moves it. Such
+    mail stays unknown while the server holds a message without a Message-ID that could be it.
+    The next archive of a renumbered folder links what is still there by its bytes; a message
+    moved to another folder shows there as server only, and archiving that folder saves it
+    again.
+
+  Mail archived by an earlier build of mail-archive may have been read with another Message-ID:
+  before relying on these states, delete `cache.db`, sync again, and run
+  `mail-archive rebuild-index`.
 
 Every term must match. A term matches inside words, and ignores case and accents: `cafe` finds
 "Café", and `isket` finds "Brisket".
@@ -361,8 +372,13 @@ Every term must match. A term matches inside words, and ignores case and accents
 - **Short terms.** A term of one or two characters is too short for the index: it matches
   subjects, names and addresses, but not bodies.
 - **Bodies.** The plain-text parts of archived mail are searched; HTML parts come with the reader,
-  in a later version. Before it searches, search indexes any archived mail not indexed yet, as
-  after the header cache was deleted.
+  in a later version. A message's parts are read 100 levels deep, and a message nested too
+  deeply to read at all is searched by its headers. Before it searches, search indexes any
+  archived mail not indexed yet, as after the header cache was deleted; if that fails, it says
+  why, and searches anyway.
+- **Speed.** A search takes a few milliseconds over 50,000 messages, rarely over 25, whatever
+  the share of mail only in your vault: it reads mail newest first, and stops once it has a
+  page, or starts from the matches of a rare word.
 - **Mistakes are errors.** A word with a colon after letters, such as `re:lunch`, is an
   operator, so one that doesn't exist is an error; put it in quotes to search for the text. An
   error says what is wrong and where, and exits with 2.
@@ -541,7 +557,7 @@ Logs go to the `logs/` folder of the app data directory:
 
 | Path | What it holds |
 |---|---|
-| `cache.db` | Each account's folders and the headers of their messages: senders, subjects, dates, flags and Gmail labels; only the size and Message-ID of a message whose headers can't be read. The search index over them and over the text of archived mail, with the headers of each archived file. SQLite, in WAL mode |
+| `cache.db` | Each account's folders and the headers of their messages: senders, subjects, dates, flags and Gmail labels; only the size and Message-ID of a message whose headers can't be read. The search index over them and over the text of archived mail, with the headers of each archived file. The index takes about four times the text it holds: for generated mail, about 70 MiB for the bodies of 30,000 archived messages and 20 MiB for the headers of 50,000; long real mail takes more. SQLite, in WAL mode |
 | `locks/<account>.lock` | One empty file per account, which a running sync locks so that no second sync of that account starts |
 | `locks/vault-<id>.lock` | One empty file per vault, which `archive`, `doctor` and `rebuild-index` lock while they run |
 

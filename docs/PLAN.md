@@ -385,23 +385,39 @@ stateDiagram-v2
 once, over the cache's connection with `vault.db` attached as `vault`; per-folder counts ("in
 your vault 790/812") take two queries per account, never one per message.
 
-- **Matching a vault copy to the server's.** By identity (§5.5), by provenance (folder,
-  UIDVALIDITY, UID), which is how mail without a Message-ID is matched, and by the archive
-  journal: an archive that finds a message's bytes already in the vault, as after a UIDVALIDITY
-  change, links the UID it found the message under to that copy. A row whose file `rebuild-index`
-  found missing is no copy.
-- **Unknown is shown as such:** ▣ with "server copy unknown", never ⊘, while the account doesn't
-  read as completely swept, while a superseded row of the message stands (it may be on the server
-  under a new UID), and for mail without a Message-ID whose folder is unconfirmed or renumbered.
-  The last two yield to `server_gone_at`: an earlier complete sweep that found the message on no
-  folder can't be undone by a renumbering. Mail without a Message-ID that is still on the server
-  when its folder is renumbered shows twice, its vault copy unknown and its server copy server
-  only, until the next archive of the folder matches the two by their bytes.
+- **Matching a vault copy to the server's.** By identity (§5.5); by provenance (folder,
+  UIDVALIDITY, UID), which never mistakes one message for another; by the archive journal: an
+  archive that finds a message's bytes already in the vault, as after a UIDVALIDITY change, links
+  the UID it found the message under to that copy; and, for a copy without an identity, as one
+  `rebuild-index` restored before its size was filled in, by Message-ID and the file's length,
+  which stands in for the RFC822.SIZE it lacks. Each way works both ways round, so a message
+  shows once. A row whose file `rebuild-index` found missing is no copy.
+- **Unknown is shown as such:** ▣ with "server copy unknown", never ⊘:
+  - while the account doesn't read as completely swept;
+  - for a copy with an identity, while a superseded row of the message stands: the server may
+    hold it under a new UID that its identity doesn't match, as when it reports another size
+    after the reset. This doubt yields to `server_gone_at`: an earlier complete sweep that found
+    the message on no folder can't be undone by a renumbering;
+  - for a copy without an identity, while the server holds a message that could be it, which
+    only the bytes could tell apart: one with its Message-ID, of another size; or, for one
+    without a Message-ID, one without one, of its size, or of any size when its size isn't
+    known, or its folder is unconfirmed or has been renumbered since, or it has no UID (as an
+    import won't). Such a copy can't be traced once it leaves the UID it was archived from:
+    another client may have moved it, or the server renumbered its folder. Nothing resolves this
+    doubt but the bytes, `server_gone_at` included.
+
+  So mail without a Message-ID that is still on the server, after its folder is renumbered or
+  another client moves it, shows twice: its vault copy unknown, and its server copy server
+  only. The next archive of a renumbered folder matches the two by their bytes, and #78 will
+  match them after sync. A message moved to another folder stays so while it is there, and
+  archiving that folder gives it a second file. The ground-truth test checks every only copy
+  against the fake server's own contents, after another client's random moves.
 - **Recorded with the mail.** After each complete sweep, `record_server_gone()` sets `vault.db`'s
   `server_gone_at` to the sweep's time on each vault copy whose message it found on no folder,
-  and clears it on one found again. `vault.db` travels with the vault; the cache doesn't.
+  and clears it on one found again; a copy whose server copy is unknown, or whose file is
+  missing, changes neither way. `vault.db` travels with the vault; the cache doesn't.
 - **The backup flag** is `vault.db`'s `backed_up_at`, which the backup mirror (#16) sets once it
-  has verified a copy.
+  has verified a copy. Until one is set, `state:backup` and the backup counts read nothing.
 
 **Search** (`core/search.py`) finds each message the server has, once per folder holding it,
 and each vault copy the server has none of, with its state, newest first by INTERNALDATE. Its
@@ -410,13 +426,23 @@ indexes are contentless FTS5 tables in `cache.db`, with the trigram tokenizer an
 in step by triggers on `server_messages`, so sync indexes headers as it writes them; and
 `body_index`, over what each message's own bytes say, keyed by identity, else by where it was
 fetched from, filled through `index_body()`: by `index_vault()` from archived files' text/plain
-parts, and by #8 from HTML. The words a query needs find their candidates together, in one
-lookup of each index: a message matches when its cached headers hold them all, or its own bytes
-do, which hold its headers too. A negated word is looked up on its own; one shorter than three
-characters falls back to `LIKE` over headers. The vault side reads only the vault rows that can
-lack a present server copy: the vault's identities set against the server's present ones in one
-pass, which each connection keeps until either database changes (`PRAGMA data_version`, or its
-own writes).
+parts, and by #8 from HTML. A message is read 100 levels of parts deep, part by part without
+recursion, and one too deep for Python's parser gives its headers alone.
+
+- **Words.** The words a query needs are looked up together, once a search, into temp tables:
+  a message matches when its cached headers hold them all, or its own bytes do, which hold its
+  headers too. A negated word is a lookup of its own; one shorter than three characters falls
+  back to `LIKE` over headers, matching a JSON list's values, never its syntax.
+- **Two sides, newest first.** The server side reads present header rows, the vault side the
+  vault rows the server has no present copy of. Each gives its first rows of a page, and search
+  merges them. A side reads its rows through an index by date and stops at a page, so a filter,
+  a negation or a common word costs as many rows as the page needs; and the vault side reads no
+  row older than the server side's last, once that side has a page. While the words a query
+  needs have fewer than 2,000 matches, a side starts from them instead; with more, it reads its
+  newest 500 rows first, then reads on, or starts from the matches older than those, whichever
+  should cost less at the pace it found them.
+- **One snapshot.** A search's statements run in one read transaction, so a sync or an archive
+  that commits meanwhile changes nothing it shows, and the next search sees all of it.
 
 ### 5.5 Sync
 
