@@ -1614,3 +1614,77 @@ def test_remove_retires_the_id_of_a_vault_on_a_bind_mount_from_the_same_disk(
 
     assert retired_rows() == [ORIGINAL]
     assert memory_keyring.passwords == {}
+
+
+@pytest.mark.parametrize("kind", ["folder", "top"])
+def test_archive_refuses_under_a_drives_mount_point_that_systemd_binds_onto_itself(
+    servers: dict[str, FakeImapServer],
+    tmp_path: Path,
+    fstab: Path,
+    mountinfo: Path,
+    mounted: set[Path],
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+) -> None:
+    """Run from a systemd unit with ReadWritePaths= or BindPaths= naming it, the drive's empty
+    mount point is bound onto itself, so Linux's mount table lists it though the drive isn't
+    mounted. archive made the vault there, on the internal disk (the re-check of #75); only a
+    bind mount's fstab entry asks the table, so it refuses, and makes nothing."""
+    mount_point, root = _fstab_vault(tmp_path, fstab, kind)
+    write_mountinfo(mountinfo, mount_point, onto_itself=True)
+    _synced(servers)
+    capsys.readouterr()
+
+    assert main(["archive", "--account", "work"]) == 1
+
+    assert capsys.readouterr().err == (
+        f"mail-archive: error: can't make the vault at {root}: {fstab} mounts its drive at "
+        f"{mount_point}, and nothing is mounted there, so the vault would be made on the disk "
+        "that holds that directory instead; mount the drive, then try again\n"
+    )
+    assert list(mount_point.iterdir()) == []
+
+
+@pytest.mark.parametrize("kind", ["folder", "top"])
+def test_remove_refuses_while_a_drives_mount_point_is_bound_onto_itself(
+    servers: dict[str, FakeImapServer],
+    tmp_path: Path,
+    fstab: Path,
+    mountinfo: Path,
+    mounted: set[Path],
+    memory_keyring: MemoryKeyring,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+) -> None:
+    """With the drive unmounted and its empty mount point bound onto itself, as systemd's
+    ReadWritePaths= and BindPaths= do, the mount table lists the mount point, so remove took
+    the vault for one never made (the re-check of #75). It refuses, naming the mount point, and
+    leaves the config and the keychain as they were; once the drive is back, it retires the id."""
+    mount_point, root = _fstab_vault(tmp_path, fstab, kind)
+    mounted.add(mount_point)
+    _synced(servers)
+    assert main(["archive", "--account", "work"]) == 0
+    store_password("work", "secret")
+    config_text = config_path().read_text()
+    drive = tmp_path / "drive"
+    mount_point.rename(drive)  # Unmounted: the drive goes, and its mount point stays, empty.
+    mount_point.mkdir()
+    mounted.clear()
+    write_mountinfo(mountinfo, mount_point, onto_itself=True)
+    capsys.readouterr()
+
+    assert main(["account", "remove", "work"]) == 1
+
+    assert (
+        f"can't tell which accounts' mail the vault at {root} holds: {fstab} mounts its drive at "
+        f"{mount_point}, and nothing is mounted there; mount the drive, and if"
+    ) in capsys.readouterr().err
+    assert config_path().read_text() == config_text
+    assert memory_keyring.passwords == {("mail-archive", "work"): "secret"}
+    assert list(mount_point.iterdir()) == []
+    mount_point.rmdir()
+    drive.rename(mount_point)
+    mounted.add(mount_point)
+    assert main(["account", "remove", "work"]) == 0
+    assert retired_rows() == [ORIGINAL]
+    assert memory_keyring.passwords == {}

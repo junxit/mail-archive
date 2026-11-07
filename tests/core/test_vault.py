@@ -1025,7 +1025,7 @@ def test_fstab_is_read_as_mount_reads_it(fstab: Path) -> None:
         b"/dev/sde1 /mnt/crlf\r\n"
         b"/dev/sdf1 /mnt/last ext4 defaults 0 2"
     )
-    assert vault_module._fstab_mount_points(fstab) == [
+    assert [entry.path for entry in vault_module._fstab_mount_points(fstab)] == [
         "/",
         "/boot/efi",
         "/proc",
@@ -1042,6 +1042,30 @@ def test_fstab_is_read_as_mount_reads_it(fstab: Path) -> None:
         "/mnt/dos",
         "/mnt/crlf",
         "/mnt/last",
+    ]
+
+
+def test_an_fstab_entry_is_a_bind_mount_when_its_options_say_bind_or_rbind(fstab: Path) -> None:
+    """Among its options, split at commas once their octal escapes are decoded, as mount(8)
+    reads them; an option that only holds the word, or an entry with no options, isn't one."""
+    fstab.parent.mkdir()
+    fstab.write_bytes(
+        b"/srv/a /mnt/bind none bind 0 0\n"
+        b"/srv/b /mnt/rbind none nofail,rbind,x-systemd.requires=/srv 0 0\n"
+        b"/srv/c /mnt/escaped none ro\\054bind 0 0\n"  # \054 is a comma.
+        b"LABEL=D /mnt/drive ext4 defaults,nofail 0 2\n"
+        b"LABEL=E /mnt/unbindable ext4 make-unbindable,x-bind 0 2\n"
+        b"LABEL=F /mnt/bare ext4\n"
+        b"/srv/g /mnt/upper none BIND 0 0\n"
+    )
+    assert [(entry.path, entry.bind) for entry in vault_module._fstab_mount_points(fstab)] == [
+        ("/mnt/bind", True),
+        ("/mnt/rbind", True),
+        ("/mnt/escaped", True),
+        ("/mnt/drive", False),
+        ("/mnt/unbindable", False),
+        ("/mnt/bare", False),
+        ("/mnt/upper", False),  # mount(8) takes options in their letter case.
     ]
 
 
@@ -1358,6 +1382,29 @@ def test_a_bind_mount_from_the_same_disk_is_found_in_linuxs_mount_table(
     mountinfo.unlink()
     mountinfo.mkdir()  # A table that can't be read.
     assert vault_module._unmounted(mount_point / "MailArchive") == str(mount_point)
+
+
+def test_a_drives_mount_point_that_systemd_binds_onto_itself_has_nothing_mounted(
+    tmp_path: Path, fstab: Path, mountinfo: Path, mounted: set[Path]
+) -> None:
+    """systemd's ReadWritePaths= and BindPaths= bind a directory that isn't a mount point yet
+    onto itself, so the mount table lists the drive's mount point while the drive isn't mounted.
+    Only a bind mount's entry asks the table (the re-check of #75): for a drive's, ismount()
+    decides, and that bind has its parent's device. So no vault is made there, at the drive's
+    top or in a folder on it, and account remove refuses; once the drive mounts, it counts."""
+    mount_point = tmp_path / "mnt" / "backup"
+    mount_point.mkdir(parents=True)
+    write_fstab(fstab, mount_point)
+    write_mountinfo(mountinfo, mount_point, onto_itself=True)
+    for root in (mount_point, mount_point / "MailArchive"):
+        assert vault_module._unmounted(root) == str(mount_point)
+        with pytest.raises(VaultError, match="nothing is mounted there, so the vault would be"):
+            open_vault(root, create=True)
+        with pytest.raises(VaultError, match="nothing is mounted there; mount the drive, and if"):
+            archived_accounts(root, strict=True)
+    assert list(mount_point.iterdir()) == []
+    mounted.add(mount_point)
+    assert vault_module._unmounted(mount_point / "MailArchive") is None
 
 
 def test_the_real_mount_checks_tell_a_drive_from_a_directory(tmp_path: Path, fstab: Path) -> None:

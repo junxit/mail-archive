@@ -763,7 +763,8 @@ _FSTAB = Path("/etc/fstab")
 
 #: Linux's table of what is mounted where, as this process sees it (proc(5)). It lists a bind
 #: mount from a directory on the same file system, which :data:`_ismount` takes for a plain
-#: directory, since it has no device of its own. macOS has none. Tests replace it.
+#: directory, since it has no device of its own, so it is asked for an fstab entry that is a
+#: bind mount (:func:`_mounted`). macOS has none. Tests replace it.
 _MOUNTINFO = Path("/proc/self/mountinfo")
 
 #: Says whether a directory has a file system mounted on it, without reading a mount table.
@@ -797,6 +798,23 @@ _ESCAPE = re.compile(rb"\\([0-7]{3})")
 # What separates an fstab line's fields for libmount, which mount(8) uses: spaces and tabs.
 _FIELDS = re.compile(rb"[ \t]+")
 
+# The mount options that make an fstab entry a bind mount, as mount(8) names them.
+_BIND = frozenset({b"bind", b"rbind"})
+
+
+@dataclass(frozen=True, slots=True)
+class _MountPoint:
+    """A mount point that fstab lists.
+
+    Attributes:
+        path: Where it is, as fstab spells it once decoded.
+        bind: Its entry's options say ``bind`` or ``rbind``: a directory from elsewhere is
+            mounted there.
+    """
+
+    path: str
+    bind: bool
+
 
 def _unescape(field: bytes) -> bytes:
     """Decode the octal escapes in a path from fstab or Linux's mount table, as libmount does.
@@ -814,20 +832,21 @@ def _unescape(field: bytes) -> bytes:
     return decoded.partition(b"\0")[0]
 
 
-def _fstab_mount_points(path: Path) -> list[str]:
+def _fstab_mount_points(path: Path) -> list[_MountPoint]:
     """List the mount points an fstab file gives, as libmount, which mount(8) uses, reads them.
 
     A line ends at a line feed, less a carriage return just before it, and its fields are split
     at spaces and tabs alone. Comments and blank lines are skipped, and so are entries with no
     real mount point: swap's, and any whose mount point isn't an absolute path, such as
-    ``none``. Octal escapes, such as ``\\040`` for a space, are decoded (:func:`_unescape`).
+    ``none``. Octal escapes, such as ``\\040`` for a space, are decoded (:func:`_unescape`), in
+    the mount options too, which are then split at commas.
 
     Args:
         path: The file: ``/etc/fstab``, or a test's.
 
     Returns:
-        The mount points, in the file's order, each spelled as the file spells it once decoded;
-        none when there's no such file.
+        The mount points, in the file's order, each spelled as the file spells it once decoded,
+        and whether its entry is a bind mount; none when there's no such file.
 
     Raises:
         VaultError: If the file is there but can't be read, saying so and what to do. It may
@@ -852,7 +871,8 @@ def _fstab_mount_points(path: Path) -> list[str]:
             continue
         mount_point = os.fsdecode(_unescape(fields[1]))
         if mount_point.startswith("/"):
-            mount_points.append(mount_point)
+            options = _unescape(fields[3]).split(b",") if len(fields) > 3 else []
+            mount_points.append(_MountPoint(mount_point, not _BIND.isdisjoint(options)))
     return mount_points
 
 
@@ -863,7 +883,7 @@ def _unmounted(directory: Path) -> str | None:
     decides, as the directory is on whatever is mounted there; ``/`` is always mounted. Both are
     compared with their symbolic links followed, so a vault reached through a link, or a mount
     point listed through one, is found. Whether a drive is mounted there is asked of the mount
-    point itself (:func:`_mounted`).
+    point itself, as its entry says what is mounted there (:func:`_mounted`).
 
     Args:
         directory: The vault's directory, from the config file, whether or not it exists.
@@ -880,35 +900,43 @@ def _unmounted(directory: Path) -> str | None:
     if not listed:
         return None  # As on a usual macOS install: the directory isn't even looked at.
     target = Path(os.path.realpath(directory))
-    deepest: tuple[Path, str] | None = None
-    for mount_point in listed:
-        resolved = Path(os.path.realpath(mount_point))
+    deepest: tuple[Path, _MountPoint] | None = None
+    for entry in listed:
+        resolved = Path(os.path.realpath(entry.path))
         if target.is_relative_to(resolved) and (
             deepest is None or len(resolved.parts) > len(deepest[0].parts)
         ):
-            deepest = (resolved, mount_point)
-    if deepest is None or deepest[0] == Path("/") or _mounted(deepest[0]):
+            deepest = (resolved, entry)
+    if deepest is None:
         return None
-    return deepest[1]
+    resolved, entry = deepest
+    if resolved == Path("/") or _mounted(resolved, bind=entry.bind):
+        return None
+    return entry.path
 
 
-def _mounted(mount_point: Path) -> bool:
+def _mounted(mount_point: Path, *, bind: bool) -> bool:
     """Say whether a drive is mounted at a mount point, so that what is under it is on the drive.
 
     :data:`_ismount` tells a file system mounted there by its device, which differs from the
     parent directory's. A bind mount from a directory on the same file system has the same one,
-    so Linux's mount table (:data:`_MOUNTINFO`) is asked as well when it says no. Either way,
-    the mount point counts only once it can be gone into (:func:`_enter`). With
-    ``x-systemd.automount`` in fstab, what is mounted there while the drive isn't plugged in is
-    autofs, standing in for the drive; going in tries to mount the drive, and fails.
+    so for an fstab entry that is a bind mount, Linux's mount table (:data:`_MOUNTINFO`) is
+    asked as well when it says no. For any other entry it isn't: the table also lists an empty
+    mount point that systemd binds onto itself, as ``ReadWritePaths=`` and ``BindPaths=`` do to
+    a directory that isn't a mount point yet, while the drive isn't mounted there. Such a bind
+    has its parent's device, so :data:`_ismount` says no. Either way, the mount point counts
+    only once it can be gone into (:func:`_enter`). With ``x-systemd.automount`` in fstab, what
+    is mounted there while the drive isn't plugged in is autofs, standing in for the drive;
+    going in tries to mount the drive, and fails.
 
     Args:
         mount_point: The mount point, with its symbolic links followed.
+        bind: Its fstab entry is a bind mount.
 
     Returns:
         True if a file system is mounted there, and can be gone into.
     """
-    if not (_ismount(mount_point) or str(mount_point) in _mount_table(_MOUNTINFO)):
+    if not (_ismount(mount_point) or (bind and str(mount_point) in _mount_table(_MOUNTINFO))):
         return False
     try:
         _enter(mount_point)

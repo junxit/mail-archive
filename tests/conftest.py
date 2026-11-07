@@ -138,7 +138,7 @@ def write_fstab(path: Path, *mount_points: Path, options: str = "defaults,nofail
     path.write_text("\n".join(lines) + "\n")
 
 
-def write_mountinfo(path: Path, *mount_points: Path) -> None:
+def write_mountinfo(path: Path, *mount_points: Path, onto_itself: bool = False) -> None:
     """Write a mount table as Linux's ``/proc/self/mountinfo`` gives it, with ``/`` mounted, and
     a directory of the same file system bind-mounted at each of some others.
 
@@ -146,11 +146,14 @@ def write_mountinfo(path: Path, *mount_points: Path) -> None:
         path: The file, such as the ``mountinfo`` fixture's.
         *mount_points: Where each is mounted. A space, tab, newline or backslash in one is
             written as an octal escape, as the kernel writes it.
+        onto_itself: Bind each of them onto itself instead, as systemd's ``ReadWritePaths=``
+            and ``BindPaths=`` do to a directory that isn't a mount point yet.
     """
     options = "rw,relatime shared:1 - ext4 /dev/sda1 rw,errors=remount-ro"
     lines = [f"22 1 8:1 / / {options}"]
     for number, mount_point in enumerate(mount_points, 40):
-        lines.append(f"{number} 22 8:1 /srv/mail{number} {escaped(mount_point)} {options}")
+        root = escaped(mount_point) if onto_itself else f"/srv/mail{number}"
+        lines.append(f"{number} 22 8:1 {root} {escaped(mount_point)} {options}")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n")
 
