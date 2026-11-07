@@ -59,6 +59,7 @@ import re
 import shutil
 import signal
 import sqlite3
+import stat
 import sys
 import tempfile
 import threading
@@ -474,8 +475,9 @@ def remove_stale_demos(directory: Path) -> list[Path]:
 
     Only a directory in ``directory`` that is named with :data:`TEMPORARY_PREFIX`, isn't a
     symbolic link, belongs to this user, and whose :data:`OWNER_FILE` names a process that is no
-    longer running. One without that file, as a run makes its directory before it writes it, or
-    whose owner can't be told, is left alone.
+    longer running. One without that file, or whose owner can't be told, is left alone, and so
+    is one whose owner file isn't a regular file, as a run writes it: a FIFO or a symbolic link
+    is never read (:func:`_owner`).
 
     Args:
         directory: The directory that holds them: the system's temporary directory.
@@ -497,10 +499,10 @@ def remove_stale_demos(directory: Path) -> list[Path]:
                 continue
             if entry.stat(follow_symlinks=False).st_uid != os.getuid():
                 continue
-            text = (path / OWNER_FILE).read_text(encoding="ascii")
-        except OSError, ValueError:  # No owner recorded yet, or not as a run records one.
+        except OSError:
             continue
-        if not _PID.fullmatch(text) or _running(int(text)):
+        owner = _owner(path)
+        if owner is None or _running(owner):
             continue
         _remove_directory(path)
         removed.append(path)
@@ -508,7 +510,36 @@ def remove_stale_demos(directory: Path) -> list[Path]:
 
 
 #: What :data:`OWNER_FILE` holds: a process id, then a line break.
-_PID = re.compile(r"[1-9][0-9]{0,9}\n")
+_PID = re.compile(rb"[1-9][0-9]{0,9}\n")
+
+
+def _owner(directory: Path) -> int | None:
+    """Read the process id that a demo directory's :data:`OWNER_FILE` records.
+
+    The file is opened without following a symbolic link or waiting on a FIFO, and only the
+    first bytes of a regular file are read, so that nothing put in its place can stall the
+    sweep.
+
+    Args:
+        directory: The demo directory.
+
+    Returns:
+        The process id, or None if there's no such file yet, as a run makes its directory
+        before it writes one, or it doesn't hold a process id as a run writes it.
+    """
+    try:
+        descriptor = os.open(directory / OWNER_FILE, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return None
+        text = os.read(descriptor, 16)
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+    return int(text) if _PID.fullmatch(text) else None
 
 
 def _running(pid: int) -> bool:

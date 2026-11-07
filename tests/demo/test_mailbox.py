@@ -711,6 +711,38 @@ def test_only_directories_whose_owner_is_gone_are_swept(system_tmp: Path, tmp_pa
     assert len(left) == len(kept) + 2
 
 
+def test_an_owner_file_that_isnt_a_runs_is_left_alone_and_never_waited_on(
+    system_tmp: Path, tmp_path: Path
+) -> None:
+    """The sweep reads only a regular file, a few bytes of it, and never through a symbolic
+    link: a FIFO named owner-pid would otherwise stop every later demo run, and a link to
+    /dev/zero would be read forever (review of #77, from its probe; /dev/zero itself isn't
+    tried here, as a regression would read it until memory ran out). None of them is a run's,
+    so each directory stays."""
+    gone = dead_pid()
+    fifo = system_tmp / f"{TEMPORARY_PREFIX}fifo"
+    fifo.mkdir()
+    os.mkfifo(fifo / OWNER_FILE)
+    linked = system_tmp / f"{TEMPORARY_PREFIX}linked"
+    linked.mkdir()
+    (tmp_path / "pid").write_text(f"{gone}\n", encoding="ascii")
+    (linked / OWNER_FILE).symlink_to(tmp_path / "pid")
+    folder = system_tmp / f"{TEMPORARY_PREFIX}folder"
+    (folder / OWNER_FILE).mkdir(parents=True)
+    swept: list[list[Path]] = []
+    worker = threading.Thread(
+        target=lambda: swept.append(mailbox.remove_stale_demos(system_tmp)), daemon=True
+    )
+    worker.start()
+    worker.join(10)
+    if worker.is_alive():  # Let it go, so that the test can fail rather than hang.
+        os.close(os.open(fifo / OWNER_FILE, os.O_WRONLY | os.O_NONBLOCK))
+        worker.join(10)
+        pytest.fail("the sweep waited on a FIFO")
+    assert swept == [[]]
+    assert all(path.is_dir() for path in (fifo, linked, folder))
+
+
 def test_a_removal_cut_short_leaves_the_owner_file_for_the_next_sweep(
     system_tmp: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
