@@ -367,6 +367,10 @@ def test_a_message_has_one_identity_in_its_rows_and_its_vault_copy(
     Message-ID field, though Dovecot's HEADER.FIELDS (MESSAGE-ID) returns some such fields. Off
     Gmail that identity is the key "only copy" (#6) matches by; on Gmail it is the X-GM-MSGID,
     and the Message-ID columns still agree.
+
+    Each server holds the bytes appended, and its RFC822.SIZE counts the bytes BODY[] sends.
+    Dovecot's back door can't append a bare CR, so the Dovecot run leaves that case out
+    (``carries()``).
     """
     cases = {
         **MESSAGE_ID_CASES,
@@ -374,6 +378,7 @@ def test_a_message_has_one_identity_in_its_rows_and_its_vault_copy(
         "folded": (FOLDED_ID, "<a-message-id-long-enough-to-fold@example.com>"),
         "none": (NO_ID, None),
     }
+    cases = {name: case for name, case in cases.items() if server.carries(case[0])}
     names = {
         server.append("INBOX", raw, internal_date=WHEN): name for name, (raw, _) in cases.items()
     }
@@ -384,6 +389,8 @@ def test_a_message_has_one_identity_in_its_rows_and_its_vault_copy(
     assert set(headers) == set(identities) == set(copies) == set(names)
     for uid, name in names.items():
         header, identity, copy = headers[uid], identities[uid], copies[uid]
+        assert copy.data == cases[name][0], name
+        assert len(copy.data) == copy.size, name
         expected = cases[name][1]
         message_ids = (
             normalize_message_id(header.message_id),

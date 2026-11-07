@@ -67,6 +67,9 @@ HOW_TO = (
 
 _TIMEOUT = 30.0
 
+#: A CR or an LF that isn't part of a CRLF.
+_BARE_LINE_BREAK = re.compile(rb"\r(?!\n)|(?<!\r)\n")
+
 
 def context() -> ssl.SSLContext:
     """Make a TLS context that trusts only the harness's CA, and checks everything.
@@ -200,6 +203,21 @@ class DovecotContractServer:
         match = re.search(rb"\[APPENDUID [0-9]+ ([0-9]+)\]", reply)
         assert match, f"no APPENDUID in Dovecot's reply: {reply!r}"
         return int(match[1])
+
+    def carries(self, raw: bytes) -> bool:
+        """Tell whether :meth:`append` delivers a message's bytes as they are.
+
+        The back door's APPEND goes through imaplib, which rewrites each bare CR and each bare
+        LF, one that isn't part of a CRLF, to CRLF before sending the message (``MapCRLF`` in
+        ``IMAP4.append()``). So Dovecot would hold, and size, other bytes than the test's.
+
+        Args:
+            raw: The message's bytes.
+
+        Returns:
+            True unless they hold a bare CR or a bare LF.
+        """
+        return _BARE_LINE_BREAK.search(raw) is None
 
     def set_flags(self, folder: str, uid: int, flags: Iterable[str]) -> None:
         """Replace a message's flags with STORE.

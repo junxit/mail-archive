@@ -153,14 +153,15 @@ def test_each_message_has_one_identity_in_the_cache_and_the_vault_on_dovecot(
 
     So does the vault, from the bytes it archives, so each message's vault row holds the
     Message-ID and the identity of its cache row, however its Message-ID fields are written,
-    and "only copy" (#6) can match each copy to its server copy (#68).
+    and "only copy" (#6) can match each copy to its server copy (#68). The back door can't
+    append a bare CR, so that case is left out (``DovecotContractServer.carries()``).
     """
     when = datetime(2026, 9, 25, 8, 0, tzinfo=UTC)
+    cases = {name: case for name, case in MESSAGE_ID_CASES.items() if dovecot.carries(case[0])}
     uids = {
-        name: dovecot.append("INBOX", raw, internal_date=when)
-        for name, (raw, _) in MESSAGE_ID_CASES.items()
+        name: dovecot.append("INBOX", raw, internal_date=when) for name, (raw, _) in cases.items()
     }
-    expected = {uids[name]: message_id for name, (_, message_id) in MESSAGE_ID_CASES.items()}
+    expected = {uids[name]: message_id for name, (_, message_id) in cases.items()}
     with dovecot.connect() as session:
         assert sync_account(session, cache, ACCOUNT).swept
         session.examine("INBOX")

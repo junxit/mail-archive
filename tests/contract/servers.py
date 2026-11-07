@@ -60,6 +60,18 @@ class ContractServer(Protocol):
         """
         ...
 
+    def carries(self, raw: bytes) -> bool:
+        """Tell whether :meth:`append` delivers a message's bytes as they are.
+
+        Args:
+            raw: The message's bytes.
+
+        Returns:
+            False if the back door would change them on the way, so that the server would hold
+            other bytes than the test's.
+        """
+        ...
+
     def set_flags(self, folder: str, uid: int, flags: Iterable[str]) -> None:
         """Replace a message's flags, as another client's ``STORE`` would.
 
@@ -132,6 +144,17 @@ class FakeContractServer:
             Its UID in the folder.
         """
         return self.server.add_message(folder, raw, flags=flags, internal_date=internal_date)
+
+    def carries(self, raw: bytes) -> bool:
+        """Tell whether a message's bytes reach the server as they are, which they always do.
+
+        Args:
+            raw: The message's bytes.
+
+        Returns:
+            True: the fake server holds the bytes it is given.
+        """
+        return True
 
     def set_flags(self, folder: str, uid: int, flags: Iterable[str]) -> None:
         """Replace a message's flags.
