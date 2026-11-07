@@ -36,8 +36,14 @@ attachments, and the edge cases its docstring lists.
 
 **Deterministic.** The same size and seed give the same mailbox: each server's folders,
 UIDVALIDITY values, UIDs, flags, labels and bytes, and the vault's files, name for name and
-byte for byte. Only what the app records of time, such as when a file was archived or a sweep
-ended, differs from one build to the next.
+byte for byte. From one build to the next, only these differ, so tests shouldn't compare them:
+
+- what the app records of time, such as when a file was archived or a sweep ended;
+- the vault's id, which each new vault draws at random: in its ``.mail-archive-vault`` marker,
+  and in the name of its lock file in the app data dir;
+- the log salt, which the app data dir gets once logging is set up there;
+- paths that name the demo's directory, such as the config file's ``vault``, and the process
+  id in a temporary demo's :data:`OWNER_FILE`.
 
 Typical usage example:
 
