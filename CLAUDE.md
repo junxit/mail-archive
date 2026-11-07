@@ -57,7 +57,8 @@ Status lives on the GitHub milestones, not in these docs.
 - **Dependencies.**
   - Pin exactly, and add a dependency in the pull request that first imports it.
   - No GPL or AGPL.
-  - Dependabot can't update Python packages until it supports 3.15, so check pins by hand (D5).
+  - Dependabot updates the Python packages too (D5); its pull requests are reviewed and merged
+    like any other.
 - **Never in the repo or tests:** real mail or credentials. Tests generate mail with
   `mail_archive.demo`.
 - **Bidirectional controls.** Never write U+202A–U+202E or U+2066–U+2069 literally: not in

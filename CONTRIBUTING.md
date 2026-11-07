@@ -86,11 +86,10 @@ A release renames `[Unreleased]` to `[YYYY-MM-DD] - Version X.Y.Z`.
   project is proprietary. [Decision D5](docs/decisions.md#d5-stack-and-dependencies) lists the
   libraries already chosen.
 - Upgrades are deliberate: change the pin, then run lint, tests and a build before committing.
-- Dependabot proposes upgrades weekly for GitHub Actions and for the Dovecot image the
-  integration tests run against, pinned by tag and digest in `tests/integration/Dockerfile`. It
-  can't handle Python packages until it supports Python 3.15
-  ([D5](docs/decisions.md#d5-stack-and-dependencies)), so check those pins by hand whenever you
-  touch dependencies.
+- Dependabot proposes upgrades weekly for the Python packages, for GitHub Actions, and for the
+  Dovecot image the integration tests run against, pinned by tag and digest in
+  `tests/integration/Dockerfile` ([D5](docs/decisions.md#d5-stack-and-dependencies)). Its pull
+  requests keep the pins exact; they are reviewed and merged like any other.
 
 ## Pull Request Process
 

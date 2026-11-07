@@ -135,12 +135,14 @@ import. There is no special path for it.
 - **Licenses.** Check the license before adding a dependency. GPL and AGPL packages are not
   allowed.
 - **Rejected:** aioimaplib (GPL-3.0-only) and html2text (GPL-3.0-or-later).
-- **Known gap, accepted 2026-10-30.** Dependabot's uv support stops at Python 3.14. With the 3.15
-  floor, it can't open update pull requests for Python packages, or build the dependency graph
-  that Python security alerts need. Its weekly uv runs fail for that reason.
-  - Updates for GitHub Actions still work.
-  - Until Dependabot supports 3.15, Python pins are upgraded by hand, deliberately.
-  - Re-check the gap when touching dependencies.
+- **Dependabot.** Each week it proposes updates for the Python packages, GitHub Actions and the
+  Dovecot test image, and it builds the dependency graph that Python security alerts need. Each
+  update is a pull request that keeps the pins exact, and it merges only once CI passes and the
+  owner approves it.
+  - Changed 2026-11-07. Dependabot's uv support used to stop at Python 3.14, so with the 3.15
+    floor it could neither open Python updates nor build the graph, and Python pins were upgraded
+    by hand (a gap accepted on 2026-10-30). Its uv run first succeeded on 2026-11-06, with #80
+    and #81, and the dependency graph built on 2026-11-07.
 
 Libraries already chosen. Pin each one when it is first used, re-checking for a newer release
 at that time:
@@ -248,7 +250,10 @@ The seven invariants in [PLAN §5.6](PLAN.md#56-archive-then-delete) bind every 
 | **Archive & delete** | Archive, verify, then remove from the server |
 | **Server only**, **in your vault**, **only copy**, **on backup drive** | The per-message states |
 | **Server copy in Trash** | The row detail while archived mail waits in the server's Trash (D9) |
+| **Server copy unknown** | The row detail while it isn't known whether the server still holds archived mail: before a complete sweep, or when the cache can't trace the message. Unknown never reads as only copy (D9) |
 | **Plain delete** | Delete without archiving: the mail goes to Trash and is recorded in the deleted-mail bin |
+
+**Server copy unknown** was added on 2026-11-07, for #6's pull request, #79.
 
 Server deletion moves mail to Trash by default (`server_delete = "trash"`). Expunging instead
 (`"expunge"`) is opt-in, per account.
