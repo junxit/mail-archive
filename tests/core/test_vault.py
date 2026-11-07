@@ -1384,8 +1384,8 @@ def test_a_mount_point_is_gone_into_before_ismount_is_asked(
     """ismount() looks up the mount point's .. through it, which goes in too, so with an
     automount point's drive unplugged, asking it first made each check wait for systemd's device
     timeout twice (the re-check of #75). Going in comes first, and once it fails nothing else is
-    asked; once it succeeds, ismount() is, and when it says no, whether the mount point is the
-    bind's source, only for a bind mount's entry."""
+    asked; once it succeeds, ismount() is, for a drive's entry, and for a bind mount's, only
+    whether the mount point is the bind's source (round 4 of #75)."""
     mount_point = tmp_path / "mnt" / "backup"
     mount_point.mkdir(parents=True)
     source = tmp_path / "srv" / "mail"
@@ -1419,17 +1419,13 @@ def test_a_mount_point_is_gone_into_before_ismount_is_asked(
     assert vault_module._unmounted(root) is None
     assert asked == [("enter", str(mount_point)), ("ismount", str(mount_point))]
 
-    has_a_device = False  # As a bind mount from the same disk: the mount point is its source.
-    write_fstab(fstab)
+    write_fstab(fstab)  # A bind mount's entry: ismount() isn't asked, whatever it would say.
     write_bind(fstab, source, mount_point)
     asked.clear()
     assert vault_module._unmounted(root) is None
-    assert asked == [
-        ("enter", str(mount_point)),
-        ("ismount", str(mount_point)),
-        ("samefile", str(source), str(mount_point)),
-    ]
+    assert asked == [("enter", str(mount_point)), ("samefile", str(source), str(mount_point))]
 
+    has_a_device = False
     write_fstab(fstab, mount_point)  # A drive's entry: nothing more is asked.
     asked.clear()
     assert vault_module._unmounted(root) == str(mount_point)
@@ -1508,6 +1504,28 @@ def test_a_bind_mount_from_a_drive_that_isnt_plugged_in_has_nothing_mounted(
     mounted.add(drive)  # The drive is back, and the bind mounted.
     bind(source, mount_point)
     assert vault_module._unmounted(mount_point / "Mail") is None
+
+
+def test_something_else_mounted_at_a_bind_mounts_mount_point_isnt_the_bind(
+    tmp_path: Path, fstab: Path, mounted: set[Path]
+) -> None:
+    """A mounted bind shows its source at its mount point, from the same disk or another, so
+    anything else mounted there, by hand or by a systemd unit's BindPaths=, isn't the bind,
+    which counted while ismount() said yes (round 4 of #75). Nothing is mounted there: no vault
+    is made at the mount point or in a folder in it, and account remove refuses."""
+    source = tmp_path / "srv" / "mail"
+    source.mkdir(parents=True)  # There, but not what is mounted at the bind's mount point.
+    mount_point = Path.home() / "MailArchive"
+    mount_point.mkdir()
+    write_bind(fstab, source, mount_point)
+    mounted.add(mount_point)  # Something else: ismount() says yes.
+    for root in (mount_point, mount_point / "Mail"):
+        assert vault_module._unmounted(root) == str(mount_point)
+        with pytest.raises(VaultError, match="nothing is mounted there, so the vault would be"):
+            open_vault(root, create=True)
+        with pytest.raises(VaultError, match="nothing is mounted there; mount the drive, and if"):
+            archived_accounts(root, strict=True)
+    assert list(mount_point.iterdir()) == []
 
 
 def test_the_real_mount_checks_tell_a_drive_from_a_directory(tmp_path: Path, fstab: Path) -> None:

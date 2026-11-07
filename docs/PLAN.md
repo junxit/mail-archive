@@ -306,19 +306,19 @@ mail-archive/
   symbolic links followed. Something is mounted there only once a look inside, a `stat()` with
   a trailing slash, succeeds, which mounts an automount point's drive, or fails while that
   drive is unplugged; it comes first, since `os.path.ismount()` goes in too, so an unplugged
-  drive is waited for once. Then `os.path.ismount()` must say so, or, for an entry whose
-  options say `bind` or `rbind`, since a bind mount from the same file system has no device of
-  its own, the mount point must be the same directory as the entry's source
-  (`os.path.samefile()`), as it is only while the bind is mounted: not while the source is on
-  a drive that isn't plugged in, nor when systemd binds the empty mount point onto itself, as
-  `ReadWritePaths=` and `BindPaths=` do. `account remove` makes the same check before it
-  decides whether the vault holds an account's mail, and refuses while the drive isn't
-  mounted, naming the mount point; `doctor` and `rebuild-index`, which make no vault, name it
-  too when they find none. A vault already there opens either way, and archive keeps using it,
-  though one an earlier build made under a mount point with nothing mounted is on the disk
-  below. The check against the vault that loading the config makes (D7) goes into the vault's
-  directory once first, and reads nothing more when that fails, as nothing below it could be
-  found either, so it waits for an unplugged automount drive once.
+  drive is waited for once. Then, for a drive's entry, `os.path.ismount()` must say so. For an
+  entry whose options say `bind` or `rbind`, the mount point must instead be the same
+  directory as the entry's source (`os.path.samefile()`), as it is only while the bind is
+  mounted, from the same disk or another: not while the source is on a drive that isn't
+  plugged in, nor when systemd binds the empty mount point onto itself, as `ReadWritePaths=`
+  and `BindPaths=` do, nor while something else is mounted there. `account remove` makes the
+  same check before it decides whether the vault holds an account's mail, and refuses while
+  the drive isn't mounted, naming the mount point; `doctor` and `rebuild-index`, which make no
+  vault, name it too when they find none. A vault already there opens either way, and archive
+  keeps using it, though one an earlier build made under a mount point with nothing mounted is
+  on the disk below. The check against the vault that loading the config makes (D7) goes into
+  the vault's directory once first, and reads nothing more when that fails, as nothing below
+  it could be found either, so it waits for an unplugged automount drive once.
 - **`cache.db` is disposable.** A re-sync and re-index rebuild it, the same way gmail-archiver's
   index works.
 - **File names follow MailVault's style:** a Maildir info suffix, then `.eml`

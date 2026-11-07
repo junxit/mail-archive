@@ -1786,3 +1786,42 @@ def test_remove_refuses_while_a_bind_mounts_drive_isnt_plugged_in(
     assert main(["account", "remove", "work"]) == 0
     assert retired_rows() == [ORIGINAL]
     assert memory_keyring.passwords == {}
+
+
+@pytest.mark.parametrize("kind", ["folder", "top"])
+def test_something_else_mounted_at_a_bind_mounts_mount_point_stops_archive_and_remove(
+    servers: dict[str, FakeImapServer],
+    tmp_path: Path,
+    fstab: Path,
+    mounted: set[Path],
+    memory_keyring: MemoryKeyring,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+) -> None:
+    """With the bind's drive plugged in but the bind itself not mounted, something else mounted
+    at the bind's mount point, by hand or by a systemd unit's BindPaths=, isn't the bind, though
+    ismount() says yes, which counted (round 4 of #75). archive refuses and makes nothing, and
+    remove refuses, leaving the config and the keychain as they were."""
+    source, mount_point, root = _bind_vault(tmp_path, fstab, kind)
+    source.mkdir()  # The drive is plugged in, with the bind's source on it,
+    mounted.update({source.parent, mount_point})  # and something else is at the mount point.
+    _synced(servers)
+    store_password("work", "secret")
+    config_text = config_path().read_text()
+    capsys.readouterr()
+
+    assert main(["archive", "--account", "work"]) == 1
+    assert capsys.readouterr().err == (
+        f"mail-archive: error: can't make the vault at {root}: {fstab} mounts its drive at "
+        f"{mount_point}, and nothing is mounted there, so the vault would be made on the disk "
+        "that holds that directory instead; mount the drive, then try again\n"
+    )
+    assert main(["account", "remove", "work"]) == 1
+    assert (
+        f"can't tell which accounts' mail the vault at {root} holds: {fstab} mounts its drive at "
+        f"{mount_point}, and nothing is mounted there; mount the drive, and if"
+    ) in capsys.readouterr().err
+
+    assert list(mount_point.iterdir()) == []
+    assert config_path().read_text() == config_text
+    assert memory_keyring.passwords == {("mail-archive", "work"): "secret"}

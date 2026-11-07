@@ -973,16 +973,17 @@ def _mounted(mount_point: Path, *, source: str | None) -> bool:
     looks up the mount point's parent through it (``..``), so asked first, it would wait for an
     unplugged drive as well, and the drive would be waited for twice.
 
-    Then :data:`_ismount` tells a file system mounted there by its device, which differs from
-    the parent directory's. A bind mount from a directory on the same file system has the same
-    one, so for an fstab entry that is a bind mount, the mount point counts as well while it is
-    the same directory as the bind's source, by device and inode (``os.path.samefile()``). It
-    doesn't while the source can't be looked up, as on a drive that isn't plugged in, and an
-    empty mount point that systemd binds onto itself, as ``ReadWritePaths=`` and
-    ``BindPaths=`` do to a directory that isn't a mount point yet, is still that directory,
-    with its parent's device, so for a drive's entry and a bind's alike, nothing is mounted
-    there. A source that isn't an absolute path is passed over, since what it names would
-    depend on this process's working directory.
+    Then, for a drive's entry, :data:`_ismount` tells a file system mounted there by its
+    device, which differs from the parent directory's. For an entry that is a bind mount, the
+    mount point counts only while it is the same directory as the bind's source, by device and
+    inode (``os.path.samefile()``): a mounted bind shows its source there, from the same disk or
+    another, so anything else mounted there isn't the bind. The mount point doesn't count while
+    the source can't be looked up, as on a drive that isn't plugged in, and an empty mount
+    point that systemd binds onto itself, as ``ReadWritePaths=`` and ``BindPaths=`` do to a
+    directory that isn't a mount point yet, is still that directory, with its parent's device,
+    so for a drive's entry and a bind's alike, nothing is mounted there. A source that isn't an
+    absolute path is passed over, since what it names would depend on this process's working
+    directory.
 
     Args:
         mount_point: The mount point, with its symbolic links followed.
@@ -993,9 +994,9 @@ def _mounted(mount_point: Path, *, source: str | None) -> bool:
     """
     try:
         _enter(mount_point)
-        return _ismount(mount_point) or (
-            source is not None and os.path.isabs(source) and os.path.samefile(source, mount_point)
-        )
+        if source is None:
+            return _ismount(mount_point)
+        return os.path.isabs(source) and os.path.samefile(source, mount_point)
     except OSError:
         # An automount point whose drive won't mount, as while it is unplugged, or a bind's
         # source that can't be looked up, as on such a drive.

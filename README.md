@@ -504,13 +504,13 @@ can be on an external drive. Unlike the header cache, it is not disposable.
     The check of the config file against the vault, which every command but `rebuild-index`
     and the `account` commands makes as it starts, looks once and stops there, so `sync` waits
     once, then goes on. `x-systemd.device-timeout=` in the entry's options shortens each wait.
-  - A bind mount, an entry whose options say `bind` or `rbind`, counts as mounted while its
+  - A bind mount, an entry whose options say `bind` or `rbind`, counts as mounted only while its
     mount point is the same directory as its source, the entry's first field. So one from a
     directory on the same disk is found, though it has no device of its own; and while the
     bind isn't mounted, as when its source is on a drive that isn't plugged in, its mount point
-    reads as nothing mounted. Running mail-archive from a systemd unit whose `ReadWritePaths=`
-    or `BindPaths=` names an empty mount point, which systemd then binds onto itself, doesn't
-    change that, for a drive's mount point or a bind's.
+    reads as nothing mounted, even with something else mounted there. Running mail-archive from
+    a systemd unit whose `ReadWritePaths=` or `BindPaths=` names an empty mount point, which
+    systemd then binds onto itself, doesn't change that, for a drive's mount point or a bind's.
   - A mount point that `/etc/fstab` doesn't list, such as one you mount by hand, isn't checked.
   - A vault that is already there opens whatever `/etc/fstab` says, even under a mount point
     with nothing mounted on it, and archive keeps using it. Such a vault is on the disk that
