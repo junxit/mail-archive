@@ -1289,6 +1289,44 @@ def test_a_command_that_makes_no_vault_names_a_mount_point_with_nothing_mounted(
     assert list(mount_point.iterdir()) == []
 
 
+def test_a_command_that_makes_no_vault_names_an_automount_point_it_cant_list(
+    tmp_path: Path, fstab: Path, mounted: set[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """At an automount point's top, with its drive unplugged, the mount point itself can be
+    looked at, but listing it goes in, which tries to mount the drive, and fails: doctor and
+    rebuild-index name the mount point and say to mount the drive, rather than give that bare
+    "No such file or directory" (the re-check of #75). With the drive mounted, a directory that
+    can't be listed for another reason gives its own error, as before."""
+    mount_point = tmp_path / "mnt" / "backup"
+    mount_point.mkdir(parents=True)
+    write_fstab(fstab, mount_point, options="noauto,nofail,x-systemd.automount")
+    mounted.add(mount_point)  # autofs, standing in for the drive.
+    code = errno.ENOENT  # How listing the mount point fails.
+    real_listdir = os.listdir
+
+    def listdir(path: str) -> list[str]:
+        if Path(path) == mount_point:
+            raise OSError(code, os.strerror(code), str(path))
+        return real_listdir(path)
+
+    def unplugged(directory: Path) -> None:  # Going in tries to mount the drive, and fails.
+        raise OSError(errno.ENOENT, os.strerror(errno.ENOENT), str(directory))
+
+    monkeypatch.setattr(vault_module.os, "listdir", listdir)
+    monkeypatch.setattr(vault_module, "_enter", unplugged)
+    for rebuilding in (False, True):
+        with pytest.raises(VaultError) as caught:
+            open_vault(mount_point, rebuilding=rebuilding)
+        assert str(caught.value) == (
+            f"can't find the vault at {mount_point}: {fstab} mounts its drive at {mount_point}, "
+            "and nothing is mounted there; mount the drive, then try again"
+        )
+    monkeypatch.setattr(vault_module, "_enter", lambda directory: None)  # The drive mounts.
+    code = errno.EACCES
+    with pytest.raises(PermissionError):
+        open_vault(mount_point)
+
+
 @pytest.mark.parametrize("code", [errno.ENOENT, errno.ENODEV], ids=["ENOENT", "ENODEV"])
 def test_an_automount_point_counts_as_mounted_only_once_its_drive_mounts(
     tmp_path: Path,

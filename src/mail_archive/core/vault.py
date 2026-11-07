@@ -306,11 +306,13 @@ def open_vault(root: Path, *, create: bool = False, rebuilding: bool = False) ->
     Raises:
         VaultError: If there's no vault and ``create`` is false, naming the mount point when
             that is because the drive ``/etc/fstab`` mounts it on isn't mounted
-            (:func:`_no_vault`); the directory isn't empty and isn't a vault; its marker can't
-            be read or is from a newer version; the directory above it doesn't exist; the drive
-            ``/etc/fstab`` mounts it on isn't mounted, or ``/etc/fstab`` is there but can't be
-            read, when the vault would be made; or ``vault.db`` is missing while the vault holds
-            mail.
+            (:func:`_no_vault`), as when the directory, an automount point, can't be listed
+            while its drive is unplugged; the directory isn't empty and isn't a vault; its
+            marker can't be read or is from a newer version; the directory above it doesn't
+            exist; the drive ``/etc/fstab`` mounts it on isn't mounted, or ``/etc/fstab`` is
+            there but can't be read, when the vault would be made; or ``vault.db`` is missing
+            while the vault holds mail.
+        OSError: If the directory can't be listed for another reason.
     """
     marker = root / MARKER
     if create and not marker.exists():
@@ -340,7 +342,17 @@ def open_vault(root: Path, *, create: bool = False, rebuilding: bool = False) ->
             _refuse_unmounted(root)  # Making it again is making it.
             vault_id = _start_again(root)
     else:
-        if not all(_harmless(name) for name in os.listdir(root)):
+        try:
+            names = os.listdir(root)
+        except OSError:
+            # As at an automount point's top while its drive is unplugged: the directory can be
+            # looked at, but listing it goes in, which tries to mount the drive, and fails. When
+            # making a vault, _refuse_unmounted() has already found the drive mounted.
+            why = None if create else _not_mounted(root)
+            if why is None:
+                raise
+            raise VaultError(why) from None
+        if not all(_harmless(name) for name in names):
             raise VaultError(
                 f"{root} isn't empty, and it isn't a mail-archive vault: it has no {MARKER} "
                 "file. Choose an empty or new directory for the vault (the vault key in the "
@@ -387,7 +399,7 @@ def _no_vault(root: Path) -> str:
 
     While nothing is mounted where ``/etc/fstab`` mounts the directory's drive, that is why,
     and archive would refuse to make the vault there too, so the mount point is named instead
-    (:func:`_unmounted`); so is an ``/etc/fstab`` that can't be read.
+    (:func:`_not_mounted`); so is an ``/etc/fstab`` that can't be read.
 
     Args:
         root: The vault's directory, from the config file, which holds no vault.
@@ -395,12 +407,26 @@ def _no_vault(root: Path) -> str:
     Returns:
         The message, for a :class:`VaultError`.
     """
+    return _not_mounted(root) or f"there's no vault at {root} yet; mail-archive archive makes one"
+
+
+def _not_mounted(root: Path) -> str | None:
+    """Say that no vault can be found at a directory because its drive isn't mounted, if so.
+
+    Args:
+        root: The vault's directory, from the config file, where no vault can be found.
+
+    Returns:
+        The message, for a :class:`VaultError`: the mount point where ``/etc/fstab`` mounts the
+        directory's drive, while nothing is mounted there (:func:`_unmounted`), or that
+        ``/etc/fstab`` can't be read. None when neither is so.
+    """
     try:
         mount_point = _unmounted(root)
     except VaultError as error:
         return f"can't find the vault at {root}: {error}, then try again"
     if mount_point is None:
-        return f"there's no vault at {root} yet; mail-archive archive makes one"
+        return None
     return (
         f"can't find the vault at {root}: {_FSTAB} mounts its drive at {mount_point}, and "
         "nothing is mounted there; mount the drive, then try again"

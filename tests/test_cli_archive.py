@@ -1424,6 +1424,44 @@ def test_doctor_and_rebuild_index_name_a_mount_point_with_nothing_mounted(
     assert list(mount_point.iterdir()) == []
 
 
+@pytest.mark.parametrize("command", ["doctor", "rebuild-index"])
+def test_doctor_and_rebuild_index_name_an_automount_point_whose_drive_wont_mount(
+    tmp_path: Path,
+    fstab: Path,
+    mounted: set[Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+) -> None:
+    """With the vault at the drive's top and the drive unplugged, autofs keeps the mount point,
+    which can be looked at, but listing it or going in tries to mount the drive, and fails.
+    Each names the mount point and says to mount the drive, rather than give a bare "No such
+    file or directory" (the re-check of #75)."""
+    mount_point, root = _fstab_vault(tmp_path, fstab, "top")
+    fstab.write_text(fstab.read_text().replace("defaults,nofail", "noauto,x-systemd.automount"))
+    mounted.add(mount_point)  # autofs, standing in for the drive.
+    real_listdir = vault_module.os.listdir
+
+    def unplugged(path: str | Path) -> None:
+        if Path(path) == mount_point:
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(path))
+
+    def listdir(path: str) -> list[str]:
+        unplugged(path)
+        return real_listdir(path)
+
+    monkeypatch.setattr(vault_module, "_enter", unplugged)
+    monkeypatch.setattr(vault_module.os, "listdir", listdir)
+
+    assert main([command]) == 1
+
+    assert capsys.readouterr().err == (
+        f"mail-archive: error: can't find the vault at {root}: {fstab} mounts its drive at "
+        f"{mount_point}, and nothing is mounted there; mount the drive, then try again\n"
+    )
+    assert real_listdir(mount_point) == []
+
+
 @pytest.mark.parametrize("kind", ["folder", "top"])
 def test_remove_refuses_while_the_vaults_fstab_mount_point_has_nothing_mounted(
     servers: dict[str, FakeImapServer],
