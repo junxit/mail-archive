@@ -311,11 +311,12 @@ mail-archive/
   directory as the entry's source (`os.path.samefile()`), as it is only while the bind is
   mounted, from the same disk or another: not while the source is on a drive that isn't
   plugged in, nor when systemd binds the empty mount point onto itself, as `ReadWritePaths=`
-  and `BindPaths=` do, nor while something else is mounted there. The source must then pass
-  the same check, the bind set aside, so a bind mounted by hand from a directory left on the
-  internal disk, below a drive's mount point with nothing mounted, doesn't count, and that
-  mount point is the one named; binds of binds are followed up to eight deep, each set aside,
-  so a loop ends. `account remove` makes the same check before it decides whether the vault
+  and `BindPaths=` do, nor while something else is mounted there. The vault's path below the
+  source must then pass the same check, the bind set aside, so a bind mounted by hand from a
+  directory left on the internal disk, below a drive's mount point with nothing mounted,
+  doesn't count, nor does one whose source holds a drive's mount point, with the vault on that
+  drive, while the drive isn't mounted; that mount point is the one named. Binds of binds are
+  followed up to eight deep, each set aside, so a loop ends. `account remove` makes the same check before it decides whether the vault
   holds an account's mail, and refuses while the drive isn't mounted, naming the mount point;
   `doctor` and `rebuild-index`, which make no vault, name it too when they find none. A vault
   already there opens either way, and archive keeps using it, though one an earlier build made

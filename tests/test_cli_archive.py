@@ -1874,3 +1874,75 @@ def test_a_bind_mounted_by_hand_from_the_internal_disk_stops_archive_and_remove(
     assert list(source.iterdir()) == []
     assert config_path().read_text() == config_text
     assert memory_keyring.passwords == {("mail-archive", "work"): "secret"}
+
+
+@pytest.mark.parametrize("kind", ["folder", "top"])
+@pytest.mark.parametrize("option", ["bind", "rbind"])
+def test_a_drive_below_a_bind_mounts_source_stops_archive_and_remove(
+    servers: dict[str, FakeImapServer],
+    tmp_path: Path,
+    fstab: Path,
+    mounted: set[Path],
+    bound: dict[Path, Path],
+    memory_keyring: MemoryKeyring,
+    capsys: pytest.CaptureFixture[str],
+    option: str,
+    kind: str,
+) -> None:
+    """~/data shows /srv/data, and a drive mounts at /srv/data/backup, so the vault at
+    ~/data/backup, or in a folder there, is on the drive. Only the bind's source was checked:
+    while the drive wasn't mounted, archive made the vault on the internal disk, and remove
+    took out the account without retiring its id (round 5 of #75). The vault's own path below
+    the source decides: archive refuses and makes nothing, and remove refuses, both naming the
+    drive's mount point, the config, the keychain and the vault as they were; once the drive is
+    mounted, both go through."""
+    data = tmp_path / "srv" / "data"
+    drive = data / "backup"
+    drive.mkdir(parents=True)  # Left behind, empty, while the drive isn't mounted.
+    mount_point = Path.home() / "data"
+    view = mount_point / "backup"  # The drive's mount point, as the bind shows it.
+    view.mkdir(parents=True)
+    write_fstab(fstab, Path("/"), drive)
+    write_bind(fstab, data, mount_point, options=f"{option},nofail")
+    bound[mount_point] = data
+    root = view / "MailArchive" if kind == "folder" else view
+    write_config(f'vault = "{root}"\n' + WORK)
+    _synced(servers)
+    capsys.readouterr()
+
+    assert main(["archive", "--account", "work"]) == 1
+    assert capsys.readouterr().err == (
+        f"mail-archive: error: can't make the vault at {root}: {fstab} mounts its drive at "
+        f"{drive}, and nothing is mounted there, so the vault would be made on the disk that "
+        "holds that directory instead; mount the drive, then try again\n"
+    )
+    assert list(view.iterdir()) == []
+
+    mounted.add(drive)  # Plugged in: archive makes the vault on it.
+    assert main(["archive", "--account", "work"]) == 0
+    store_password("work", "secret")
+    config_text = config_path().read_text()
+    before = vault_contents()
+    records = (root / DB_FILE).read_bytes()
+    away = tmp_path / "drive"
+    mounted.clear()  # Unplugged: the vault goes with the drive,
+    view.rename(away)
+    view.mkdir()  # leaving its mount point behind, empty, as the bind shows it.
+    capsys.readouterr()
+
+    assert main(["account", "remove", "work"]) == 1
+    assert (
+        f"can't tell which accounts' mail the vault at {root} holds: {fstab} mounts its drive at "
+        f"{drive}, and nothing is mounted there; mount the drive, and if"
+    ) in capsys.readouterr().err
+    assert config_path().read_text() == config_text
+    assert memory_keyring.passwords == {("mail-archive", "work"): "secret"}
+    assert list(view.iterdir()) == []
+    view.rmdir()
+    away.rename(view)  # Plugged in again.
+    mounted.add(drive)
+    assert vault_contents() == before
+    assert (root / DB_FILE).read_bytes() == records
+    assert main(["account", "remove", "work"]) == 0
+    assert retired_rows() == [ORIGINAL]
+    assert memory_keyring.passwords == {}

@@ -1564,6 +1564,46 @@ def test_a_bind_mount_counts_only_while_its_sources_drive_is_mounted(
     assert vault_module._unmounted(mount_point / "Mail") is None
 
 
+@pytest.mark.parametrize("where", ["top", "folder"])
+@pytest.mark.parametrize("option", ["bind", "rbind"])
+def test_a_drive_mounted_below_a_bind_mounts_source_decides(
+    tmp_path: Path,
+    fstab: Path,
+    mounted: set[Path],
+    bound: dict[Path, Path],
+    option: str,
+    where: str,
+) -> None:
+    """With a directory that holds a drive's mount point bound elsewhere, the vault can be on the
+    drive through the bind: ~/data shows /srv/data, and the drive mounts at /srv/data/backup, so
+    ~/data/backup is the drive's top. Only the bind's source was checked, so while the drive
+    wasn't mounted, the vault was made on the internal disk (round 5 of #75). The vault's own
+    path below the source decides: no vault is made at the drive's top or in a folder on it,
+    and account remove refuses, both naming the drive's mount point; once the drive is mounted,
+    the vault is made."""
+    data = tmp_path / "srv" / "data"
+    drive = data / "backup"
+    drive.mkdir(parents=True)  # Left behind, empty, while the drive isn't mounted.
+    mount_point = Path.home() / "data"
+    (mount_point / "backup").mkdir(parents=True)  # The same directory, as the bind shows it.
+    write_fstab(fstab, Path("/"), drive)
+    write_bind(fstab, data, mount_point, options=f"{option},nofail")
+    bound[mount_point] = data
+    root = mount_point / "backup" if where == "top" else mount_point / "backup" / "MailArchive"
+
+    assert vault_module._unmounted(root) == str(drive)
+    with pytest.raises(VaultError) as made:
+        open_vault(root, create=True)
+    assert f"mounts its drive at {drive}, and nothing is mounted there, so " in str(made.value)
+    with pytest.raises(VaultError) as asked:
+        archived_accounts(root, strict=True)
+    assert f"mounts its drive at {drive}, and nothing is mounted there; " in str(asked.value)
+    assert list((mount_point / "backup").iterdir()) == []
+    mounted.add(drive)
+    assert vault_module._unmounted(root) is None
+    assert (open_vault(root, create=True).root / MARKER).is_file()
+
+
 def test_a_loop_of_bind_mounts_ends(
     tmp_path: Path,
     fstab: Path,

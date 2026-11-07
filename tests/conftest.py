@@ -148,7 +148,7 @@ def write_fstab(path: Path, *mount_points: Path, options: str = "defaults,nofail
     path.write_text("\n".join(lines) + "\n")
 
 
-def write_bind(path: Path, source: Path, mount_point: Path) -> None:
+def write_bind(path: Path, source: Path, mount_point: Path, options: str = "bind,nofail") -> None:
     """Add an fstab entry that bind-mounts a directory at another, as a system's does.
 
     Args:
@@ -156,10 +156,11 @@ def write_bind(path: Path, source: Path, mount_point: Path) -> None:
         source: The directory mounted there. A space, tab, newline or backslash in it is
             written as fstab's octal escape, as in the mount point.
         mount_point: Where it is mounted.
+        options: The entry's mount options, which make it a bind mount: ``bind`` or ``rbind``.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a") as file:
-        file.write(f"{escaped(source)}\t{escaped(mount_point)}\tnone\tbind,nofail\t0\t0\n")
+        file.write(f"{escaped(source)}\t{escaped(mount_point)}\tnone\t{options}\t0\t0\n")
 
 
 def escaped(path: Path) -> str:

@@ -940,9 +940,10 @@ def _unmounted(directory: Path) -> str | None:
     compared with their symbolic links followed, so a vault reached through a link, or a mount
     point listed through one, is found. Whether something is mounted there is asked of the
     mount point itself, as its entry says what that is: a drive (:func:`_mounted`), or a bind
-    mount (:func:`_bound`). A mounted bind shows its source there, so the source is then
-    checked the same way, since it may be a directory left on the disk below a drive's mount
-    point with nothing mounted, as when a bind is mounted by hand while the drive isn't
+    mount (:func:`_bound`). A mounted bind shows its source there, so the directory's path
+    below the source is then checked the same way, since it may be on a directory left on the
+    disk below a drive's mount point with nothing mounted: the source's own, as when a bind is
+    mounted by hand while the drive isn't, or one mounted further down the directory's path
     (:func:`_unmounted_among`).
 
     Args:
@@ -950,9 +951,9 @@ def _unmounted(directory: Path) -> str | None:
 
     Returns:
         The mount point, as ``/etc/fstab`` spells it, while nothing is mounted there: the one
-        that holds the directory, or, through a mounted bind, the one that holds its source.
-        Else None, as when no mount point but ``/`` holds the directory, or there's no
-        ``/etc/fstab``.
+        that holds the directory, or, through a mounted bind, the one that holds its path below
+        the source. Else None, as when no mount point but ``/`` holds the directory, or there's
+        no ``/etc/fstab``.
 
     Raises:
         VaultError: If ``/etc/fstab`` is there but can't be read, saying so and what to do; the
@@ -967,10 +968,13 @@ def _unmounted(directory: Path) -> str | None:
 def _unmounted_among(listed: list[_MountPoint], directory: Path, depth: int) -> str | None:
     """Find the mount point with nothing mounted that a directory is on, among fstab's entries.
 
-    As :func:`_unmounted` says. Through a mounted bind, its source is looked for among the other
-    entries, the bind itself set aside, as is each bind followed before it: a bind of a
-    directory onto itself is then decided by what holds that directory, and a loop of binds
-    ends. A chain of binds deeper than :data:`_BIND_DEPTH` counts as nothing mounted.
+    As :func:`_unmounted` says. Through a mounted bind, the directory is the same path below the
+    bind's source, so that path is looked for among the other entries, and the deepest that
+    holds it decides: the source's own drive, or one mounted further down, along the
+    directory's path (round 5 of #75). The bind itself is set aside, as is each bind followed
+    before it: a bind of a directory onto itself is then decided by what holds that directory,
+    and a loop of binds ends. A chain of binds deeper than :data:`_BIND_DEPTH` counts as
+    nothing mounted.
 
     Args:
         listed: The entries that may hold the directory.
@@ -998,7 +1002,8 @@ def _unmounted_among(listed: list[_MountPoint], directory: Path, depth: int) -> 
     if depth == _BIND_DEPTH or not _bound(resolved, entry.source):
         return entry.path
     others = [other for other in listed if other is not entry]
-    return _unmounted_among(others, Path(entry.source), depth + 1)
+    through = Path(entry.source) / target.relative_to(resolved)
+    return _unmounted_among(others, through, depth + 1)
 
 
 def _mounted(mount_point: Path) -> bool:
