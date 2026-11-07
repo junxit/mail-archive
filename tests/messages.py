@@ -1,9 +1,9 @@
 """A few synthetic messages, written out byte for byte, for the IMAP session tests.
 
 The mail generator (#27) makes mail in bulk. These cover what the session tests check:
-encoded headers, folding, the extra header fields, and MIME trees with and without an
-attachment. Every name is made up, and every address is in a domain reserved for examples
-(RFC 2606).
+encoded headers, folding, the extra header fields, MIME trees with and without an attachment,
+and Message-ID fields that a reader could take in more than one way. Every name is made up, and
+every address is in a domain reserved for examples (RFC 2606).
 """
 
 
@@ -124,3 +124,130 @@ JVBERi0xLjQgc3ludGhldGljIHRlc3QgYXR0YWNobWVudCwgbm90IGEgcmVhbCBkb2N1bWVudA==
 --mixed--
 """
 )
+
+
+def with_message_ids(subject: str, *fields: str) -> bytes:
+    """Build a short text/plain message whose header holds some Message-ID lines, as written.
+
+    Args:
+        subject: Its subject, which names it in its body too.
+        *fields: Its Message-ID lines, in order, each without its line break. A line that
+            starts with white space continues the one before it, as folding does.
+
+    Returns:
+        The message's bytes, with CRLF line endings.
+    """
+    lines = "".join(f"{field}\n" for field in fields)
+    return crlf(
+        "Date: Fri, 25 Sep 2026 08:00:00 +0000\n"
+        "From: Ines Moreau <ines@example.com>\n"
+        "To: tobias@example.org\n"
+        f"Subject: {subject}\n"
+        f"{lines}"
+        "MIME-Version: 1.0\n"
+        "Content-Type: text/plain; charset=utf-8\n"
+        "\n"
+        f"This is {subject.lower()}.\n"
+    )
+
+
+#: A message with two Message-ID fields, where RFC 5322 allows one. Servers differ on which one
+#: their ENVELOPE reports: Dovecot's the last, and the fake server's the first, unless it is told
+#: to report the last. The message's identity takes the first, as its vault copy's does (#68).
+TWO_IDS = with_message_ids(
+    "Two ids", "Message-ID: <first-of-two@example.com>", "Message-ID: <second-of-two@example.com>"
+)
+
+#: Messages whose Message-ID fields a reader could take in more than one way, by name, each with
+#: the Message-ID that its identity uses: its first Message-ID field, unfolded and normalized, as
+#: core/vault.py reads it from the message's bytes, even when that field is empty or holds no
+#: ID it can read and another field follows. A field name counts in any letter case, but only
+#: as written: one with a space, a tab, a form feed or a CR before its colon, or a vertical tab
+#: before its name, is another field, so the plain one after it is the message's first. Servers
+#: differ on those: for HEADER.FIELDS (MESSAGE-ID), Dovecot returns the ones with a space or a
+#: tab before the colon, and Cyrus none of them. The CR is a bare one, with no LF after it, so
+#: the Dovecot runs leave that case out: their mail goes in by imaplib's APPEND, which rewrites
+#: each bare CR and bare LF to CRLF before sending, so Dovecot never gets those bytes
+#: (``DovecotContractServer.carries()`` in tests/integration/harness.py).
+MESSAGE_ID_CASES: dict[str, tuple[bytes, str | None]] = {
+    "two": (TWO_IDS, "<first-of-two@example.com>"),
+    "empty-first": (
+        with_message_ids(
+            "Empty first", "Message-ID:", "Message-ID: <after-an-empty-one@example.com>"
+        ),
+        None,
+    ),
+    "unreadable-first": (
+        with_message_ids(
+            "Unreadable first",
+            "Message-ID: <>",
+            "Message-ID: <after-an-unreadable-one@example.com>",
+        ),
+        None,
+    ),
+    "bare-first": (
+        with_message_ids(
+            "Bare first",
+            "Message-ID: bare-first@example.com",
+            "Message-ID: <after-a-bare-one@example.com>",
+        ),
+        "<bare-first@example.com>",
+    ),
+    "folded-first": (
+        with_message_ids(
+            "Folded first",
+            "Message-ID:",
+            " <folded-first@example.com>",
+            "Message-ID: <after-a-folded-one@example.com>",
+        ),
+        "<folded-first@example.com>",
+    ),
+    "letter-case": (
+        with_message_ids(
+            "Letter case",
+            "message-id: <lower-case@example.com>",
+            "MESSAGE-ID: <upper-case@example.com>",
+        ),
+        "<lower-case@example.com>",
+    ),
+    "space-before-colon": (
+        with_message_ids(
+            "Space before colon",
+            "Message-ID : <spaced@example.com>",
+            "Message-ID: <unspaced@example.com>",
+        ),
+        "<unspaced@example.com>",
+    ),
+    "tab-before-colon": (
+        with_message_ids(
+            "Tab before colon",
+            f"Message-ID{chr(0x09)}: <tabbed@example.com>",
+            "Message-ID: <after-a-tab@example.com>",
+        ),
+        "<after-a-tab@example.com>",
+    ),
+    "form-feed-before-colon": (
+        with_message_ids(
+            "Form feed before colon",
+            f"Message-ID{chr(0x0C)}: <form-feed@example.com>",
+            "Message-ID: <after-a-form-feed@example.com>",
+        ),
+        "<after-a-form-feed@example.com>",
+    ),
+    "cr-before-colon": (
+        with_message_ids(
+            "CR before colon",
+            f"Message-ID{chr(0x0D)}: <carriage-return@example.com>",
+            "Message-ID: <after-a-carriage-return@example.com>",
+        ),
+        "<after-a-carriage-return@example.com>",
+    ),
+    "vertical-tab-before-name": (
+        with_message_ids(
+            "Vertical tab before name",
+            f"{chr(0x0B)}Message-ID: <vertical-tab@example.com>",
+            "Message-ID: <after-a-vertical-tab@example.com>",
+        ),
+        "<after-a-vertical-tab@example.com>",
+    ),
+}

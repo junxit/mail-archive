@@ -77,7 +77,7 @@ from pathlib import Path
 
 from mail_archive.core.db import BUSY_TIMEOUT, VAULT, connect, is_corrupt, transaction
 from mail_archive.core.identity import message_identity, normalize_message_id
-from mail_archive.core.imap import iter_header_fields, unfold
+from mail_archive.core.imap import first_message_id
 from mail_archive.core.locks import hold_lock
 
 # --- Layout -----------------------------------------------------------------------------------
@@ -1589,9 +1589,8 @@ def _owner(
       Message-ID (or, neither having one, the same size), or, failing a message under those
       numbers, one with the same Message-ID, as after a UIDVALIDITY change;
     - it disagrees with a file when the cache has a message with another Message-ID under the
-      file's numbers: another message, or the same one with two Message-ID fields, since until
-      #68 the cache takes the one ENVELOPE reports, Dovecot's the last, and the file's is read
-      from the first;
+      file's numbers: another message, since the cache and the file both take a message's first
+      Message-ID field, whichever one ENVELOPE reports (#68);
     - a size alone never disagrees, since servers report sizes that differ from the bytes
       (docs/PLAN.md §10);
     - a folder whose disagreements are at least as many as its agreements is ruled out; of the
@@ -1875,19 +1874,22 @@ def sha256_file(path: Path) -> str:
 def message_id_of(data: bytes) -> str | None:
     """Read a message's Message-ID, as its identity uses it.
 
+    It reads the first Message-ID field with
+    :func:`~mail_archive.core.imap.first_message_id`, the reader that header rows and identity
+    rows use too, so a vault copy's Message-ID is theirs. A field counts by its exact name, in
+    any letter case, as :func:`~mail_archive.core.imap.message_id_fields` says.
+
     Args:
         data: The message's bytes, or at least its header.
 
     Returns:
-        The first Message-ID header, normalized by
-        :func:`~mail_archive.core.identity.normalize_message_id`, or None if there's none.
+        The first Message-ID field, normalized by
+        :func:`~mail_archive.core.identity.normalize_message_id`, or None if there's none, or
+        the first holds no ID.
     """
     end = _HEADER_END.search(data)
     header = data if end is None else data[: end.end()]
-    for name, value in iter_header_fields(header):
-        if name == "message-id":
-            return normalize_message_id(unfold(value))
-    return None
+    return normalize_message_id(first_message_id(header))
 
 
 def vault_identity(

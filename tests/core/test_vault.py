@@ -2040,10 +2040,10 @@ def test_one_odd_message_never_takes_a_folders_own_directory_away(
     differs: str,
 ) -> None:
     """After vault.db is lost, a folder keeps its directory though the cache disagrees about one
-    of its messages: its Message-ID, as ENVELOPE reports the last of two fields while the file's
-    is the first, until #68, or the size of one without a Message-ID, which servers report
-    differently from the bytes. Nothing is fetched again, no second directory is made, and a
-    later rebuild-index keeps every file in vault.db."""
+    of its messages: its Message-ID, as a file edited since it was archived would, or the size
+    of one without a Message-ID, which servers report differently from the bytes. Nothing is
+    fetched again, no second directory is made, and a later rebuild-index keeps every file in
+    vault.db."""
     server = FakeImapServer(gmail=gmail)
     for raw in (PLAIN, INVOICE, NO_ID):
         server.add_message("INBOX", raw)

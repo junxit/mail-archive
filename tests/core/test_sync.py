@@ -45,8 +45,9 @@ from mail_archive.core.sync import (
     account_lock,
     sync_account,
 )
+from mail_archive.core.vault import message_id_of, vault_identity
 from mail_archive.demo.fake_server import FakeImapServer, FakeImapSession
-from tests.messages import INVOICE, NEWSLETTER, PLAIN, crlf, note
+from tests.messages import INVOICE, NEWSLETTER, PLAIN, TWO_IDS, crlf, note
 
 ACCOUNT = "work"
 WHEN = datetime(2026, 9, 24, 7, 30, tzinfo=UTC)
@@ -775,31 +776,55 @@ def test_a_message_the_minimal_fetch_cant_read_keeps_the_folder_incomplete(
     assert account_sweep(cache) is None
 
 
-def test_a_message_with_two_message_ids_gets_no_minimal_row(
+def vault_copy_identity(server: FakeImapServer, folder: str, uid: int) -> tuple[str | None, ...]:
+    """Work out a message's Message-ID and identity as the vault does, from BODY.PEEK[].
+
+    Args:
+        server: The server.
+        folder: The message's folder.
+        uid: Its UID there.
+
+    Returns:
+        Its Message-ID, as ``message_id_of()`` reads it, and its identity, as
+        ``vault_identity()`` gives it off Gmail.
+    """
+    with server.connect() as session:
+        session.examine(folder)
+        (copy,) = session.fetch_messages([uid])
+    message_id = message_id_of(copy.data)
+    return message_id, vault_identity(None, message_id, copy.size)
+
+
+def test_a_message_with_two_message_ids_gets_a_minimal_row_with_its_vault_identity(
     cache: sqlite3.Connection, clock: Clock
 ) -> None:
-    """Which of two Message-ID fields a message's header rows hold depends on the server.
+    """A message with two Message-ID fields whose header row can't be read gets a minimal row.
 
-    So when its header row can't be read, the minimal fetch leaves it out, rather than give it
-    an identity its other rows may not have. It is unknown: its folder fails, and no sweep
-    completes.
+    Its identity is the one the vault gives its copy, from its first field, and so is its
+    header row's in another folder, though this server's ENVELOPE reports the last, as
+    Dovecot's does. Its folder completes, and so does the account's sweep.
     """
-    server = plain_server()
+    server = plain_server(envelope_message_id="last")
+    server.add_message("Archive", TWO_IDS, internal_date=WHEN)
     server.add_message("INBOX", note(1), internal_date=WHEN)
-    twice = crlf(
-        "From: Ines Moreau <ines@example.com>\nSubject: Two ids\n"
-        "Message-ID: <first-of-two@example.com>\nMessage-ID: <second-of-two@example.com>\n"
-        "\nHello.\n"
-    )
-    uid = server.add_message("INBOX", twice, internal_date=WHEN)
+    uid = server.add_message("INBOX", TWO_IDS, internal_date=WHEN)
 
     result = run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={uid}))
 
-    assert failed(result) == {"INBOX"}
-    assert not result.swept
-    assert uids(cache, "INBOX") == [1]
-    assert folder_row(cache, "INBOX")["stale"] == 1
-    assert account_sweep(cache) is None
+    assert result.swept
+    assert not failed(result)
+    (inbox,) = [folder for folder in result.folders if folder.folder == "INBOX"]
+    assert (inbox.new, inbox.unreadable) == (2, 1)
+    (readable,) = messages(cache, "Archive")
+    minimal = messages(cache, "INBOX")[-1]
+    assert (readable["unreadable_headers"], minimal["unreadable_headers"]) == (0, 1)
+    first = "<first-of-two@example.com>"
+    expected = (first, message_identity(gm_msgid=None, message_id=first, size=len(TWO_IDS)))
+    assert vault_copy_identity(server, "INBOX", uid) == expected
+    assert (minimal["message_id"], minimal["identity"]) == expected
+    assert (readable["message_id"], readable["identity"]) == expected
+    assert folder_row(cache, "INBOX")["stale"] == 0
+    assert complete_sweep(cache) == stamp(clock)
 
 
 def test_a_refused_minimal_fetch_keeps_the_folder_incomplete(
@@ -1243,6 +1268,39 @@ def test_a_quiet_second_sync_costs_one_status_per_folder(
     assert server.calls.count("EXAMINE") == 0
     assert server.calls.count("UID SEARCH") == 0
     assert server.calls.count("LIST") == 1
+
+
+def test_mail_with_two_message_ids_costs_no_command_more(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """The first Message-ID field comes with the header fetch that sync already sends.
+
+    So on a server whose ENVELOPE reports the last of two fields, as Dovecot's does, the first
+    sync fetches each folder's new mail in one header fetch, plus the minimal fetch for the
+    message whose header row can't be read, as for any mail. Once nothing changes, a sync sends
+    LIST, one STATUS per folder and LOGOUT, and nothing else, minimal row and all.
+    """
+    server = plain_server(envelope_message_id="last")
+    server.add_message("INBOX", note(1), internal_date=WHEN)
+    server.add_message("INBOX", TWO_IDS, internal_date=WHEN)
+    server.add_message("Archive", TWO_IDS, internal_date=WHEN)
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2})).swept
+    assert [(call.folder, call.uids) for call in server.calls.matching("fetch_headers")] == [
+        ("INBOX", (1, 2)),
+        ("Archive", (1,)),
+    ]
+    assert [call.uids for call in server.calls.matching("fetch_identities")] == [(2,)]
+    server.calls.clear()
+    clock.advance(timedelta(minutes=5))
+
+    result = run(server, cache, clock)
+
+    assert result.swept
+    assert all(folder.unchanged for folder in result.folders)
+    (inbox,) = [folder for folder in result.folders if folder.folder == "INBOX"]
+    assert inbox.unreadable == 1
+    sent = sorted(call.command for call in server.calls if call.command is not None)
+    assert sent == ["LIST", "LOGOUT", *["STATUS"] * 5]
 
 
 def test_new_mail_is_fetched_in_batches_written_one_transaction_each(
@@ -1968,6 +2026,9 @@ def test_a_row_fetched_again_unreadable_becomes_a_minimal_row(
 def another_message_id(uid: int) -> Callable[[HeaderRow], HeaderRow]:
     """Make a rewrite that gives one message's header row another Message-ID, so another identity.
 
+    It changes the Message-ID that the row's identity uses, its first Message-ID field, not the
+    one ENVELOPE reports.
+
     Args:
         uid: The message's UID.
 
@@ -1978,8 +2039,7 @@ def another_message_id(uid: int) -> Callable[[HeaderRow], HeaderRow]:
     def rewrite(row: HeaderRow) -> HeaderRow:
         if row.uid != uid:
             return row
-        envelope = dataclasses.replace(row.envelope, message_id="<another@example.com>")
-        return dataclasses.replace(row, envelope=envelope)
+        return dataclasses.replace(row, message_id="<another@example.com>")
 
     return rewrite
 
@@ -2007,6 +2067,8 @@ NO_MESSAGE_ID = crlf("From: Ines Moreau <ines@example.com>\nSubject: No id\n\nHe
         pytest.param(False, note(1), "Note 1", id="plain"),
         pytest.param(True, note(1), "Note 1", id="gmail"),
         pytest.param(False, NO_MESSAGE_ID, "No id", id="no-message-id"),
+        pytest.param(False, TWO_IDS, "Two ids", id="two-message-ids"),
+        pytest.param(True, TWO_IDS, "Two ids", id="two-message-ids-gmail"),
     ],
 )
 def test_a_minimal_row_whose_headers_now_read_becomes_a_header_row(
@@ -2024,11 +2086,15 @@ def test_a_minimal_row_whose_headers_now_read_becomes_a_header_row(
     header row alone, after the new mail's. The row keeps its place and its identity, so it still
     matches the message's other rows and its vault copy, and it holds what a header row fetched
     afresh holds, column for column. That holds for a message with no Message-ID too, whose
-    identity is NULL off Gmail, before the retry and after. It isn't new mail: the folder's new
-    count is the mail that arrived. The log names its UID. Once it is read, the folder has
-    nothing left to retry.
+    identity is NULL off Gmail, before the retry and after, and for one with two Message-ID
+    fields, whose rows both take the first, though this server's ENVELOPE reports the last, as
+    Dovecot's does. It isn't new mail: the folder's new count is the mail that arrived. The log
+    names its UID. Once it is read, the folder has nothing left to retry.
     """
-    server = FakeImapServer(gmail=True) if gmail else plain_server()
+    if gmail:
+        server = FakeImapServer(gmail=True, envelope_message_id="last")
+    else:
+        server = plain_server(envelope_message_id="last")
     folder = "[Gmail]/All Mail" if gmail else "INBOX"
     for message in (note(0), raw, note(2)):
         server.add_message("INBOX", message, flags={"\\Seen"}, internal_date=WHEN)

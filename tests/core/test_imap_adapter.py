@@ -11,10 +11,12 @@ import io
 import logging
 import re
 import socket
+import sqlite3
 import ssl
 import sys
 from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import imapclient
 import pytest
@@ -25,7 +27,8 @@ from imapclient.imapclient import Quota
 from rich.console import Console
 from rich.traceback import Traceback
 
-from mail_archive.core import imap_adapter, imap_guard
+from mail_archive.core import db, imap_adapter, imap_guard
+from mail_archive.core.identity import normalize_message_id
 from mail_archive.core.imap import (
     ImapCommandError,
     ImapConnectionError,
@@ -61,12 +64,15 @@ from mail_archive.core.models import (
     IdentityRow,
     SelectInfo,
 )
+from mail_archive.core.sync import sync_account
+from mail_archive.core.vault import message_id_of
 from tests.scripted_imap import (
     AFTER_LOGIN,
     CAPABILITIES,
     NON_ASCII_PASSWORD,
     PASSWORD,
     ScriptedServer,
+    dovecot_header_fields,
 )
 
 HOST = "imap.example.test"
@@ -1454,9 +1460,21 @@ def test_changed_since_needs_condstore(monkeypatch: pytest.MonkeyPatch) -> None:
         assert b"MODSEQ" not in server.received
 
 
+#: The header section's FETCH item, as a server names it in its reply.
+SECTION = b"BODY[HEADER.FIELDS (REFERENCES LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED MESSAGE-ID)]"
+
+
 def test_fetch_headers_builds_a_row(server: ScriptedServer, session: ReadOnlyImapSession) -> None:
-    """A FETCH reply becomes a header row: envelope, MIME tree and extra fields decoded."""
-    fields = b"References: <a@example.com>\r\n <b@example.com>\r\nPrecedence: bulk\r\n\r\n"
+    """A FETCH reply becomes a header row: envelope, MIME tree and extra fields decoded.
+
+    The Message-ID that the row's identity uses comes from the header section, in the same
+    command: the first Message-ID field, here not the one ENVELOPE reports, as Dovecot's does
+    for a message with two.
+    """
+    fields = (
+        b"References: <a@example.com>\r\n <b@example.com>\r\nPrecedence: bulk\r\n"
+        b"Message-ID: <first@lea.example.net>\r\nMessage-ID: <m@lea.example.net>\r\n\r\n"
+    )
     server.replies["UID FETCH"] = reply(
         b'* 1 FETCH (UID 3 FLAGS (\\Seen) INTERNALDATE " 4-Sep-2026 09:30:00 -0500" '
         b"RFC822.SIZE 1234 ENVELOPE "
@@ -1464,8 +1482,7 @@ def test_fetch_headers_builds_a_row(server: ScriptedServer, session: ReadOnlyIma
         b'(("=?UTF-8?Q?Boulangerie_L=C3=A9a?=" NIL "news" "lea.example.net")) NIL NIL '
         b'(("Moreau, Ines" NIL "ines" "example.com")) NIL NIL NIL "<m@lea.example.net>") '
         b'BODYSTRUCTURE ("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 25 1 NIL NIL NIL NIL) '
-        b"BODY[HEADER.FIELDS (REFERENCES LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED)] %s)\r\n"
-        % literal(fields)
+        b"%s %s)\r\n" % (SECTION, literal(fields))
     )
     session.examine("INBOX")
     (row,) = session.fetch_headers([3])
@@ -1478,6 +1495,7 @@ def test_fetch_headers_builds_a_row(server: ScriptedServer, session: ReadOnlyIma
     assert row.envelope.sender == ()
     assert row.envelope.to == (Address("Moreau, Ines", "ines@example.com"),)
     assert row.envelope.message_id == "<m@lea.example.net>"
+    assert row.message_id == "<first@lea.example.net>"
     assert row.envelope.in_reply_to is None
     assert row.body.content_type == "text/plain"
     assert row.body.params == {"charset": "utf-8"}
@@ -1486,25 +1504,27 @@ def test_fetch_headers_builds_a_row(server: ScriptedServer, session: ReadOnlyIma
     assert row.list_unsubscribe is None
     assert (row.gm_msgid, row.gm_thrid, row.gm_labels) == (None, None, None)
     sent = bytes(server.received)
+    assert server.commands.count("UID FETCH") == 1
     assert (
-        b"BODY.PEEK[HEADER.FIELDS (REFERENCES LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED)]" in sent
-    )
+        b" UID FETCH 3 (FLAGS INTERNALDATE RFC822.SIZE ENVELOPE BODYSTRUCTURE BODY.PEEK"
+        b"[HEADER.FIELDS (REFERENCES LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED MESSAGE-ID)])\r\n"
+    ) in sent
     assert b"X-GM-MSGID" not in sent
 
 
 def test_fetch_identities_asks_for_what_identifies_a_message(
     server: ScriptedServer, session: ReadOnlyImapSession
 ) -> None:
-    """The minimal fetch asks for RFC822.SIZE and, with BODY.PEEK, the Message-ID header alone.
+    """The minimal fetch asks for RFC822.SIZE and, with BODY.PEEK, the message's whole header.
 
-    A header section of just the blank line that ends the header means the message has no
-    Message-ID.
+    The row's Message-ID is the header's first Message-ID field, unfolded. A header without one
+    means the message has none.
     """
-    block = b"Message-ID:\r\n <m@lea.example.net>\r\n\r\n"
+    header = b"Subject: Hi\r\nMessage-ID:\r\n <m@lea.example.net>\r\nX-Other: 1\r\n\r\n"
     server.replies["UID FETCH"] = reply(
-        b"* 1 FETCH (UID 3 RFC822.SIZE 1234 BODY[HEADER.FIELDS (MESSAGE-ID)] %s)\r\n"
-        b"* 2 FETCH (UID 4 RFC822.SIZE 99 BODY[HEADER.FIELDS (MESSAGE-ID)] %s)\r\n"
-        % (literal(block), literal(b"\r\n"))
+        b"* 1 FETCH (UID 3 RFC822.SIZE 1234 BODY[HEADER] %s)\r\n"
+        b"* 2 FETCH (UID 4 RFC822.SIZE 99 BODY[HEADER] %s)\r\n"
+        % (literal(header), literal(b"Subject: Hi\r\n\r\n"))
     )
     session.examine("INBOX")
     assert session.fetch_identities([4, 3]) == [
@@ -1512,7 +1532,7 @@ def test_fetch_identities_asks_for_what_identifies_a_message(
         IdentityRow(4, 99, None),
     ]
     sent = bytes(server.received)
-    assert b" UID FETCH 3:4 (RFC822.SIZE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])\r\n" in sent
+    assert b" UID FETCH 3:4 (RFC822.SIZE BODY.PEEK[HEADER])\r\n" in sent
 
 
 def test_fetch_identities_on_gmail_asks_for_x_gm_msgid(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1521,86 +1541,133 @@ def test_fetch_identities_on_gmail_asks_for_x_gm_msgid(monkeypatch: pytest.Monke
     monkeypatch.setattr(socket, "create_connection", server.accept)
     server.replies["UID FETCH"] = reply(
         b"* 1 FETCH (UID 3 RFC822.SIZE 12 X-GM-MSGID 1800000000000000001 "
-        b"BODY[HEADER.FIELDS (MESSAGE-ID)] {2}\r\n\r\n)\r\n"
-        b"* 2 FETCH (UID 4 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] {2}\r\n\r\n)\r\n"
+        b"BODY[HEADER] {2}\r\n\r\n)\r\n"
+        b"* 2 FETCH (UID 4 RFC822.SIZE 12 BODY[HEADER] {2}\r\n\r\n)\r\n"
     )
     with ReadOnlyImapSession(plain_client()) as session:
         session.examine("INBOX")
         rows = session.fetch_identities([3, 4])
     assert rows == [IdentityRow(3, 12, None, 1_800_000_000_000_000_001)]
-    assert b"(RFC822.SIZE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)] X-GM-MSGID)" in server.received
+    assert b"(RFC822.SIZE BODY.PEEK[HEADER] X-GM-MSGID)" in server.received
 
 
-def test_an_identity_reply_without_its_header_section_is_left_out(
+def identity_reply(
+    sequence: int, uid: int, *, size: int | None = 99, header: bytes | None = literal(b"\r\n")
+) -> bytes:
+    """Write one message's reply to fetch_identities.
+
+    Args:
+        sequence: Its sequence number.
+        uid: Its UID.
+        size: Its RFC822.SIZE; None leaves the item out.
+        header: Its BODY[HEADER], as the reply writes it: a literal, a quoted string or NIL.
+            None leaves the item out. The default is the blank line alone, a header with no
+            fields.
+
+    Returns:
+        The untagged FETCH line.
+    """
+    items = [b"UID %d" % uid]
+    if size is not None:
+        items.append(b"RFC822.SIZE %d" % size)
+    if header is not None:
+        items.append(b"BODY[HEADER] %s" % header)
+    return b"* %d FETCH (%s)\r\n" % (sequence, b" ".join(items))
+
+
+def test_an_identity_reply_without_its_whole_header_is_left_out(
     server: ScriptedServer, session: ReadOnlyImapSession, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Without the header section, or with NIL for it, a reply can't say whether there is a
-    Message-ID, so the message is left out, with a warning, rather than given an identity it
-    may not have. So is one without its size.
+    """Without the header, or with NIL for it, a reply can't say whether there is a Message-ID,
+    so the message is left out, with a warning, rather than given an identity it may not have.
+    So is one without its size.
 
-    A section that doesn't end in the blank line that ends a header may have been cut short,
-    and lost its Message-ID or the end of it. That holds for an empty one, as a quoted string or
-    as a literal, and one cut off mid-line, which would otherwise read as ``<ab>``. It holds as
-    well for one cut at the end of a line: after a folded Message-ID's first line, which would
-    read as none; after ``<ab``; or after the first of two Message-ID fields, which would read
-    as one. Those are left out too. A section of just the blank line is whole, and means there
-    is no Message-ID, with lines ending in CRLF or in LF alone.
+    A header that doesn't end in the blank line that ends a header may have been cut short, and
+    lost its Message-ID or the end of it: an empty one, as a quoted string or as a literal; one
+    cut off mid-line, which would otherwise read as ``<ab>``; or one cut at the end of a line,
+    after ``<ab``, after a folded Message-ID's first line, before the Message-ID, or after a
+    line that looks whole, which the next line could still have continued. Those are left out
+    too, unless the header is exactly as long as the message's RFC822.SIZE: then it is the
+    whole message, one with no body and no blank line, which RFC 3501 returns without that
+    line. One byte short of the size, it is left out, and so is an empty header with a size of
+    0, which may be all a server sends for a message it can't read. A header that ends in the
+    blank line is whole, with lines ending in CRLF or in LF alone, and the blank line alone
+    means there is no Message-ID.
     """
+    bodiless = b"Subject: No body\r\nMessage-ID: <no-body@example.com>"
+    # Each reply's RFC822.SIZE and BODY[HEADER], as identity_reply() takes them.
+    unreadable: list[tuple[int | None, bytes | None]] = [
+        (99, None),
+        (99, b"NIL"),
+        (None, literal(b"\r\n")),
+        (99, b'""'),
+        (99, literal(b"")),
+        (99, literal(b"Message-ID: <ab")),
+        (99, literal(b"Message-ID: <ab\r\n")),
+        (99, literal(b"Message-ID:\r\n")),  # A folded Message-ID, cut after its first line.
+        (99, literal(b"Subject: Hi\r\n")),  # Cut before its Message-ID.
+        (99, literal(b"Message-ID: <first@example.com>\r\n")),  # The next line could go on.
+        (len(bodiless) + 1, literal(bodiless)),
+        (0, literal(b"")),  # Sized 0: maybe a message the server can't read.
+    ]
+    whole: list[tuple[int, bytes, str | None]] = [
+        (99, literal(b"\r\n"), None),
+        (99, literal(b"\n"), None),
+        (99, literal(b"Message-ID: <lf@example.com>\n\n"), "<lf@example.com>"),
+        (len(bodiless), literal(bodiless), "<no-body@example.com>"),
+    ]
+    replies = [*unreadable, *((size, header) for size, header, _ in whole)]
     server.replies["UID FETCH"] = reply(
-        b"* 1 FETCH (UID 3 RFC822.SIZE 12)\r\n"
-        b"* 2 FETCH (UID 4 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] NIL)\r\n"
-        b"* 3 FETCH (UID 5 BODY[HEADER.FIELDS (MESSAGE-ID)] {2}\r\n\r\n)\r\n"
-        b"* 4 FETCH (UID 6 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] {2}\r\n\r\n)\r\n"
-        b'* 5 FETCH (UID 7 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] "")\r\n'
-        b"* 6 FETCH (UID 8 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] {0}\r\n)\r\n"
-        b"* 7 FETCH (UID 9 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] %s)\r\n"
-        b"* 8 FETCH (UID 10 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] %s)\r\n"
-        b"* 9 FETCH (UID 11 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] %s)\r\n"
-        b"* 10 FETCH (UID 12 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] %s)\r\n"
-        b"* 11 FETCH (UID 13 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] %s)\r\n"
-        b"* 12 FETCH (UID 14 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] %s)\r\n"
-        % (
-            literal(b"Message-ID: <ab"),
-            literal(b"Message-ID:\r\n"),  # A folded Message-ID, cut after its first line.
-            literal(b"Message-ID: <ab\r\n"),
-            literal(b"Message-ID: <first@example.com>\r\n"),  # Cut before a second field.
-            literal(b"\n"),
-            literal(b"Message-ID: <lf@example.com>\n\n"),
+        b"".join(
+            identity_reply(sequence, sequence + 2, size=size, header=header)
+            for sequence, (size, header) in enumerate(replies, start=1)
         )
     )
     session.examine("INBOX")
     with caplog.at_level(logging.WARNING, logger="mail_archive"):
-        rows = session.fetch_identities(range(3, 15))
+        rows = session.fetch_identities(range(3, 3 + len(replies)))
+    first_whole = 3 + len(unreadable)
     assert rows == [
-        IdentityRow(6, 12, None),
-        IdentityRow(13, 12, None),
-        IdentityRow(14, 12, "<lf@example.com>"),
+        IdentityRow(uid, size, message_id)
+        for uid, (size, _, message_id) in enumerate(whole, start=first_whole)
     ]
-    for uid in (3, 4, 5, 7, 8, 9, 10, 11, 12):
+    for uid in range(3, first_whole):
         assert f"left out UID {uid}" in caplog.text
 
 
-def test_an_identity_reply_with_two_message_ids_is_left_out(
+def test_an_identity_reply_reads_the_header_as_the_vault_does(
     server: ScriptedServer, session: ReadOnlyImapSession, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A section with two Message-ID fields can't say which one the message's header rows hold.
+    """A header with two Message-ID fields gives the first, as a header row's section does.
 
-    Servers differ on which one their ENVELOPE reports, Dovecot the last, so the message is
-    left out, with a warning, rather than given an identity its other rows may not have.
+    Whichever one the server's ENVELOPE reports, Dovecot's the last, the message's header rows,
+    its identity rows and its vault copy all read the first, so they agree. A first field that
+    is empty means no Message-ID, though another follows, and a field with a space before its
+    colon is no Message-ID field, as the vault reads them from the message's bytes too.
     """
-    two = b"Message-ID: <a@example.com>\r\nMessage-ID: <b@example.com>\r\n\r\n"
-    one = b"Message-ID: <a@example.com>\r\n\r\n"
+    headers = [
+        b"Message-ID: <a@example.com>\r\nMessage-ID: <b@example.com>\r\n\r\n",
+        b"Message-ID:\r\nMessage-ID: <b@example.com>\r\n\r\n",
+        b"Message-ID : <spaced@example.com>\r\nMessage-ID: <plain@example.com>\r\n\r\n",
+    ]
     server.replies["UID FETCH"] = reply(
-        b"* 1 FETCH (UID 3 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] %s)\r\n"
-        b"* 2 FETCH (UID 4 RFC822.SIZE 12 BODY[HEADER.FIELDS (MESSAGE-ID)] %s)\r\n"
-        % (literal(two), literal(one))
+        b"".join(
+            identity_reply(sequence, sequence + 2, header=literal(header))
+            for sequence, header in enumerate(headers, start=1)
+        )
     )
     session.examine("INBOX")
     with caplog.at_level(logging.WARNING, logger="mail_archive"):
-        rows = session.fetch_identities([3, 4])
-    assert rows == [IdentityRow(4, 12, "<a@example.com>")]
-    assert "left out UID 3" in caplog.text
-    assert "more than one" in caplog.text
+        rows = session.fetch_identities([3, 4, 5])
+    assert rows == [
+        IdentityRow(3, 99, "<a@example.com>"),
+        IdentityRow(4, 99, None),
+        IdentityRow(5, 99, "<plain@example.com>"),
+    ]
+    assert [normalize_message_id(row.message_id) for row in rows] == [
+        message_id_of(header + b"Hello.\r\n") for header in headers
+    ]
+    assert "left out" not in caplog.text
 
 
 def test_gmail_items_are_fetched_and_decoded(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1639,7 +1706,13 @@ PLAIN_TEXT = b'("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 1 1 NIL NIL NI
 
 
 def header_reply(
-    sequence: int, uid: int, *, subject: bytes = b"Hi", body: bytes = PLAIN_TEXT
+    sequence: int,
+    uid: int,
+    *,
+    subject: bytes = b"Hi",
+    body: bytes = PLAIN_TEXT,
+    section: bytes | None = literal(b"\r\n"),
+    size: int = 1,
 ) -> bytes:
     """Write one message's reply to fetch_headers.
 
@@ -1648,16 +1721,286 @@ def header_reply(
         uid: Its UID.
         subject: Its subject, sent as a literal.
         body: Its BODYSTRUCTURE.
+        section: Its header section, as the reply writes it: a literal, a quoted string or
+            NIL. None leaves the item out. The default is the blank line alone, a message with
+            none of the fields asked for.
+        size: Its RFC822.SIZE.
 
     Returns:
         The untagged FETCH line.
     """
+    item = b"" if section is None else b" %s %s" % (SECTION, section)
     return (
-        b'* %d FETCH (UID %d FLAGS () INTERNALDATE "24-Sep-2026 09:30:00 +0200" RFC822.SIZE 1 '
-        b"ENVELOPE (NIL %s NIL NIL NIL NIL NIL NIL NIL NIL) BODYSTRUCTURE %s "
-        b"BODY[HEADER.FIELDS (REFERENCES LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED)] %s)\r\n"
-        % (sequence, uid, literal(subject), body, literal(b"\r\n"))
+        b'* %d FETCH (UID %d FLAGS () INTERNALDATE "24-Sep-2026 09:30:00 +0200" RFC822.SIZE %d '
+        b"ENVELOPE (NIL %s NIL NIL NIL NIL NIL NIL NIL NIL) BODYSTRUCTURE %s%s)\r\n"
+        % (sequence, uid, size, literal(subject), body, item)
     )
+
+
+def test_a_header_reply_without_its_whole_header_section_is_left_out(
+    server: ScriptedServer, session: ReadOnlyImapSession, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A header row takes its Message-ID, and so its identity, from its header section, so the
+    section must end in the blank line that ends a header, as an identity row's must.
+
+    Without the section, or with NIL or nothing for it, the reply can't say what the
+    Message-ID is. A section cut short, anywhere before that blank line, may have lost it, or
+    the end of it, even cut at the end of a line: before the Message-ID, which would read as
+    none; after a folded Message-ID's first line, also none; inside an ID, as ``<ab>``; or after
+    a line that looks whole, which the next line could still have continued. Each such message
+    is left out, with a warning, so it never gets an identity from what it holds, and sync takes
+    the minimal path for it instead. A section that ends in the blank line is whole, with lines
+    ending in CRLF or in LF alone, and its first Message-ID field is the row's: none for the
+    blank line alone, the first of two.
+    """
+    unreadable = [
+        None,
+        b"NIL",
+        b'""',
+        literal(b""),
+        literal(b"Message-ID: <ab"),
+        literal(b"Message-ID: <ab\r\n"),
+        literal(b"Message-ID:\r\n"),  # A folded Message-ID, cut after its first line.
+        literal(b"References: <a@example.com>\r\n"),  # Cut before its Message-ID.
+        literal(b"Message-ID: <first@example.com>\r\n"),  # The next line could continue it.
+        literal(b"Message-ID: <first@example.com>\r\nMessage-ID: <second@example.com>\r\n"),
+    ]
+    whole = {
+        literal(b"\r\n"): None,
+        literal(b"\n"): None,
+        literal(b"Message-ID: <lf@example.com>\n\n"): "<lf@example.com>",
+        literal(
+            b"References: <a@example.com>\r\nMessage-ID:\r\n <first@example.com>\r\n"
+            b"Message-ID: <second@example.com>\r\n\r\n"
+        ): "<first@example.com>",
+    }
+    sections = [*unreadable, *whole]
+    server.replies["UID FETCH"] = reply(
+        b"".join(
+            header_reply(sequence, sequence + 2, section=section)
+            for sequence, section in enumerate(sections, start=1)
+        )
+    )
+    session.examine("INBOX")
+    with caplog.at_level(logging.WARNING, logger="mail_archive"):
+        rows = session.fetch_headers(range(3, 3 + len(sections)))
+    first_whole = 3 + len(unreadable)
+    assert [(row.uid, row.message_id) for row in rows] == [
+        (uid, message_id) for uid, message_id in enumerate(whole.values(), start=first_whole)
+    ]
+    for uid in range(3, first_whole):
+        assert (
+            f"left out UID {uid}, whose reply couldn't be read: no readable header" in caplog.text
+        )
+
+
+def test_a_sync_never_takes_an_identity_from_a_header_section_cut_short(
+    server: ScriptedServer, session: ReadOnlyImapSession, tmp_path: Path
+) -> None:
+    """Through the adapter, a message whose header section is cut short gets a minimal row.
+
+    The scripted server cuts UID 5's section inside its Message-ID, which would read as
+    ``<fi>``, and UID 6's before its Message-ID, which would read as none. Neither gets a header
+    row, so neither gets an identity from what its section held: each gets a minimal row with
+    the identity its whole header gives, and the account's sweep completes.
+    """
+    server.replies["LIST"] = reply(b'* LIST (\\HasNoChildren) "/" INBOX\r\n')
+    server.replies["STATUS"] = reply(
+        b"* STATUS INBOX (MESSAGES 3 UIDNEXT 9 UIDVALIDITY 7 HIGHESTMODSEQ 40)\r\n"
+    )
+    headers = {
+        3: b"Message-ID: <three@example.com>\r\n\r\n",
+        5: b"Message-ID: <fi",
+        6: b"References: <a@example.com>\r\n",
+    }
+    identities = {
+        5: b"Subject: Five\r\nMessage-ID: <five@example.com>\r\n\r\n",
+        6: b"References: <a@example.com>\r\nMessage-ID: <six@example.com>\r\n\r\n",
+    }
+
+    def fetch(tag: str, command: bytes) -> bytes:
+        if b"ENVELOPE" in command:
+            lines = [
+                header_reply(sequence, uid, section=literal(headers[uid]))
+                for sequence, uid in enumerate(sorted(headers), start=1)
+            ]
+        else:
+            lines = [
+                b"* %d FETCH (UID %d RFC822.SIZE 1 BODY[HEADER] %s)\r\n"
+                % (sequence, uid, literal(identities[uid]))
+                for sequence, uid in enumerate(sorted(identities), start=1)
+            ]
+        return b"".join(lines) + b"%s OK done\r\n" % tag.encode()
+
+    server.replies["UID FETCH"] = fetch
+    with contextlib.closing(db.connect(tmp_path / "cache.db", db.CACHE)) as cache:
+        result = sync_account(session, cache, "work")
+        rows = cache.execute(
+            "SELECT uid, unreadable_headers, message_id, identity FROM server_messages ORDER BY uid"
+        ).fetchall()
+    assert result.swept
+    assert rows == [
+        (3, 0, "<three@example.com>", "mid:1:<three@example.com>"),
+        (5, 1, "<five@example.com>", "mid:1:<five@example.com>"),
+        (6, 1, "<six@example.com>", "mid:1:<six@example.com>"),
+    ]
+
+
+def uids_asked(command: bytes) -> set[int]:
+    """Read the UIDs a scripted ``UID FETCH`` asks for.
+
+    Args:
+        command: The whole command.
+
+    Returns:
+        The UIDs in its set, such as ``3,5:6``.
+    """
+    found = re.search(rb"UID FETCH ([0-9:,]+) ", command)
+    assert found is not None, command
+    uids: set[int] = set()
+    for part in found.group(1).split(b","):
+        low, _, high = part.partition(b":")
+        uids.update(range(int(low), int(high or low) + 1))
+    return uids
+
+
+def test_a_sweep_completes_where_a_server_sends_nothing_for_no_matching_field(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A server that answers HEADER.FIELDS with an empty section, ``{0}``, for a message with
+    none of the fields asked for, as go-imap's issue 774 reports Strato's does, still gets a
+    complete sweep, and then a quiet sync.
+
+    That section doesn't end in the blank line that ends a header, so UID 5, which has none of
+    the five fields, gets no header row. The minimal fetch reads its whole header instead,
+    which does, so UID 5 gets a minimal row, with no Message-ID, as the vault reads it, and the
+    folder completes. A sync after that costs one STATUS, as a quiet one should (D15).
+
+    The server picks HEADER.FIELDS as Dovecot does. UID 6's first Message-ID field has a form
+    feed before its colon, which Dovecot doesn't return, so its header row takes the plain one
+    after it, as the vault reads its bytes.
+    """
+    form_feed = bytes([0x0C])
+
+    def message(*lines: bytes) -> bytes:
+        head = (b"Date: Fri, 25 Sep 2026 08:00:00 +0000", b"From: Ines <ines@example.com>")
+        return b"".join(line + b"\r\n" for line in (*head, b"Subject: Hi", *lines)) + (
+            b"\r\nHello.\r\n"
+        )
+
+    mail = {
+        3: message(b"Message-ID: <three@example.com>"),
+        5: message(),
+        6: message(
+            b"Message-ID" + form_feed + b": <form-feed@example.com>",
+            b"Message-ID: <plain@example.com>",
+        ),
+    }
+
+    def fetch(tag: str, command: bytes) -> bytes:
+        asked = re.search(rb"BODY\.PEEK\[HEADER\.FIELDS \(([^)]*)\)\]", command)
+        lines = []
+        for sequence, (uid, raw) in enumerate(sorted(mail.items()), start=1):
+            if uid not in uids_asked(command):
+                continue
+            if asked is not None:
+                section = dovecot_header_fields(raw, asked.group(1).decode().split())
+                if section == b"\r\n":
+                    section = b""  # Nothing matched: an empty section, without the blank line.
+                lines.append(header_reply(sequence, uid, section=literal(section), size=len(raw)))
+            else:
+                assert b"BODY.PEEK[HEADER]" in command, command
+                header = raw[: raw.index(b"\r\n\r\n") + 4]
+                lines.append(
+                    b"* %d FETCH (UID %d RFC822.SIZE %d BODY[HEADER] %s)\r\n"
+                    % (sequence, uid, len(raw), literal(header))
+                )
+        return b"".join(lines) + b"%s OK done\r\n" % tag.encode()
+
+    def sync_once(cache: sqlite3.Connection) -> tuple[bool, list[str]]:
+        scripted = ScriptedServer()
+        scripted.replies["LIST"] = reply(b'* LIST (\\HasNoChildren) "/" INBOX\r\n')
+        scripted.replies["STATUS"] = reply(
+            b"* STATUS INBOX (MESSAGES 3 UIDNEXT 9 UIDVALIDITY 7 HIGHESTMODSEQ 40)\r\n"
+        )
+        scripted.replies["UID FETCH"] = fetch
+        monkeypatch.setattr(socket, "create_connection", scripted.accept)
+        with ReadOnlyImapSession(plain_client()) as session:
+            swept = sync_account(session, cache, "work").swept
+        return swept, [name for name in scripted.commands if name not in ("CAPABILITY", "LOGIN")]
+
+    with contextlib.closing(db.connect(tmp_path / "cache.db", db.CACHE)) as cache:
+        swept, commands = sync_once(cache)
+        assert swept
+        assert commands.count("UID FETCH") == 2  # The header fetch, then UID 5's minimal fetch.
+        swept, commands = sync_once(cache)
+        assert swept
+        assert commands == ["ENABLE", "LIST", "STATUS", "LOGOUT"]
+        rows = cache.execute(
+            "SELECT uid, unreadable_headers, message_id, identity FROM server_messages ORDER BY uid"
+        ).fetchall()
+    assert rows == [
+        (3, 0, "<three@example.com>", f"mid:{len(mail[3])}:<three@example.com>"),
+        (5, 1, None, None),
+        (6, 0, "<plain@example.com>", f"mid:{len(mail[6])}:<plain@example.com>"),
+    ]
+    assert [message_id for _, _, message_id, _ in rows] == [
+        message_id_of(mail[uid]) for uid in mail
+    ]
+
+
+def test_a_message_sized_0_with_an_empty_header_fails_its_folder(
+    server: ScriptedServer,
+    session: ReadOnlyImapSession,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A server that sizes a message 0 and sends nothing for its header fails its folder.
+
+    ``RFC822.SIZE 0``, with ``{0}`` for the header fields and for the whole header alike, may be
+    all a server sends for a message it can't read. Taken for a whole message of no octets, it
+    would give UID 5 a minimal row with no Message-ID, so with no identity, and once #6 lands
+    its vault copy could show "only copy" while the message is still on the server (D9). So
+    UID 5 is unknown: its folder fails, the sweep isn't complete, and the rest of the folder is
+    cached. A real message of no octets fails its folder too.
+    """
+    server.replies["LIST"] = reply(b'* LIST (\\HasNoChildren) "/" INBOX\r\n')
+    server.replies["STATUS"] = reply(
+        b"* STATUS INBOX (MESSAGES 3 UIDNEXT 9 UIDVALIDITY 7 HIGHESTMODSEQ 40)\r\n"
+    )
+    headers = {
+        3: b"Message-ID: <three@example.com>\r\n\r\n",
+        5: b"",
+        6: b"Message-ID: <six@example.com>\r\n\r\n",
+    }
+
+    def fetch(tag: str, command: bytes) -> bytes:
+        lines = []
+        for sequence, (uid, header) in enumerate(sorted(headers.items()), start=1):
+            if uid not in uids_asked(command):
+                continue
+            size = 0 if uid == 5 else 99
+            if b"ENVELOPE" in command:
+                lines.append(header_reply(sequence, uid, section=literal(header), size=size))
+            else:
+                lines.append(
+                    b"* %d FETCH (UID %d RFC822.SIZE %d BODY[HEADER] %s)\r\n"
+                    % (sequence, uid, size, literal(header))
+                )
+        return b"".join(lines) + b"%s OK done\r\n" % tag.encode()
+
+    server.replies["UID FETCH"] = fetch
+    with contextlib.closing(db.connect(tmp_path / "cache.db", db.CACHE)) as cache:
+        with caplog.at_level(logging.WARNING, logger="mail_archive"):
+            result = sync_account(session, cache, "work")
+        rows = cache.execute("SELECT uid, message_id FROM server_messages ORDER BY uid").fetchall()
+    (inbox,) = [folder for folder in result.folders if folder.folder == "INBOX"]
+    assert inbox.error == (
+        "1 message couldn't be read, not even enough to identify it; the log says which"
+    )
+    assert "couldn't read UID 5 of INBOX, not even enough to identify it" in caplog.text
+    assert not result.swept
+    assert rows == [(3, "<three@example.com>"), (6, "<six@example.com>")]
 
 
 def nested(depth: int) -> bytes:

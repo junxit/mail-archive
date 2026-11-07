@@ -2,8 +2,8 @@
 -- and its account's sweep can complete (decisions D9, invariant 3; docs/PLAN.md §5.5).
 --
 -- What a minimal row holds. Sync fetches only what the message's identity and presence need:
--- UID FETCH of RFC822.SIZE and BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)], plus X-GM-MSGID on Gmail.
--- So a row with unreadable_headers = 1 holds:
+-- UID FETCH of RFC822.SIZE and BODY.PEEK[HEADER], the whole header, which it reads the
+-- Message-ID from, plus X-GM-MSGID on Gmail. So a row with unreadable_headers = 1 holds:
 -- - account, folder_id, uidvalidity and uid, as every row does: where the message is;
 -- - identity, from mail_archive.core.identity.message_identity(), with the same RFC822.SIZE and
 --   Message-ID as any other row for the message, so it matches the message's other rows and its

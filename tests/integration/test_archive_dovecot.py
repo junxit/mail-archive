@@ -9,6 +9,7 @@ folders with non-ASCII names, archived byte for byte, without a flag changing.
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -26,6 +27,7 @@ from mail_archive.core.vault import (
 )
 from mail_archive.demo.generator import AccountShape, account_spec, generate
 from tests.integration.harness import DovecotContractServer
+from tests.messages import MESSAGE_ID_CASES
 
 pytestmark = pytest.mark.integration
 
@@ -142,3 +144,43 @@ def test_archived_files_are_byte_identical_to_body_peek_on_dovecot(
         assert parsed.flags == flags & NAMED
     assert peek_all(dovecot, folders) == before  # Not even \Seen changed.
     assert (vault.root / MAILDIR / ACCOUNT / "Clients" / "Café Rosière" / "cur").is_dir()
+
+
+def test_each_message_has_one_identity_in_the_cache_and_the_vault_on_dovecot(
+    dovecot: DovecotContractServer, cache: sqlite3.Connection, vault: Vault
+) -> None:
+    """Dovecot's ENVELOPE reports the last of two Message-ID fields; the cache takes the first.
+
+    So does the vault, from the bytes it archives, so each message's vault row holds the
+    Message-ID and the identity of its cache row, however its Message-ID fields are written,
+    and "only copy" (#6) can match each copy to its server copy (#68). The back door can't
+    append a bare CR, so that case is left out (``DovecotContractServer.carries()``).
+    """
+    when = datetime(2026, 9, 25, 8, 0, tzinfo=UTC)
+    cases = {name: case for name, case in MESSAGE_ID_CASES.items() if dovecot.carries(case[0])}
+    uids = {
+        name: dovecot.append("INBOX", raw, internal_date=when) for name, (raw, _) in cases.items()
+    }
+    expected = {uids[name]: message_id for name, (_, message_id) in cases.items()}
+    with dovecot.connect() as session:
+        assert sync_account(session, cache, ACCOUNT).swept
+        session.examine("INBOX")
+        (two,) = session.fetch_headers([uids["two"]])
+    # What this test is about: were ENVELOPE to report the first, it would show nothing here.
+    assert (two.envelope.message_id, two.message_id) == (
+        "<second-of-two@example.com>",
+        "<first-of-two@example.com>",
+    )
+    cached = cache.execute(
+        "SELECT uid, message_id, identity FROM server_messages ORDER BY uid"
+    ).fetchall()
+    assert {uid: message_id for uid, message_id, _ in cached} == expected
+    with closing(vault.open_db()) as vault_db:
+        plan = start_archive(vault, vault_db, cache, ACCOUNT)
+        with dovecot.connect() as session:
+            result = run_archive(session, vault, vault_db, plan)
+        assert (result.state, result.archived, result.failed) == (JobState.DONE, len(expected), 0)
+        stored = vault_db.execute(
+            "SELECT uid, message_id, identity FROM messages ORDER BY uid"
+        ).fetchall()
+    assert stored == cached

@@ -12,7 +12,7 @@ runs it (``tests/integration/harness.py``).
 
 from collections.abc import Iterable
 from datetime import datetime
-from typing import Protocol
+from typing import Literal, Protocol
 
 import pytest
 
@@ -60,6 +60,18 @@ class ContractServer(Protocol):
         """
         ...
 
+    def carries(self, raw: bytes) -> bool:
+        """Tell whether :meth:`append` delivers a message's bytes as they are.
+
+        Args:
+            raw: The message's bytes.
+
+        Returns:
+            False if the back door would change them on the way, so that the server would hold
+            other bytes than the test's.
+        """
+        ...
+
     def set_flags(self, folder: str, uid: int, flags: Iterable[str]) -> None:
         """Replace a message's flags, as another client's ``STORE`` would.
 
@@ -87,13 +99,16 @@ class ContractServer(Protocol):
 class FakeContractServer:
     """The in-memory fake server, in plain or Gmail mode."""
 
-    def __init__(self, *, gmail: bool = False) -> None:
+    def __init__(
+        self, *, gmail: bool = False, envelope_message_id: Literal["first", "last"] = "first"
+    ) -> None:
         """Start a fake server with the folders the suite expects.
 
         Args:
             gmail: Use Gmail mode, which has those folders already.
+            envelope_message_id: Which of two Message-ID fields ``ENVELOPE`` reports.
         """
-        self.server = FakeImapServer(gmail=gmail)
+        self.server = FakeImapServer(gmail=gmail, envelope_message_id=envelope_message_id)
         if not gmail:
             for name in ("Drafts", "Junk", "Sent", "Trash"):
                 self.server.add_folder(name, special_use=f"\\{name}")
@@ -130,6 +145,17 @@ class FakeContractServer:
         """
         return self.server.add_message(folder, raw, flags=flags, internal_date=internal_date)
 
+    def carries(self, raw: bytes) -> bool:
+        """Tell whether a message's bytes reach the server as they are, which they always do.
+
+        Args:
+            raw: The message's bytes.
+
+        Returns:
+            True: the fake server holds the bytes it is given.
+        """
+        return True
+
     def set_flags(self, folder: str, uid: int, flags: Iterable[str]) -> None:
         """Replace a message's flags.
 
@@ -162,9 +188,22 @@ def _fake_gmail() -> FakeContractServer:
     return FakeContractServer(gmail=True)
 
 
+def _fake_last_message_id() -> FakeContractServer:
+    """Build the fake server with an ``ENVELOPE`` that reports the last of two Message-ID fields.
+
+    Dovecot's does, so the default run shows what only the Dovecot run would otherwise: that a
+    message's identity doesn't depend on which field ``ENVELOPE`` reports.
+
+    Returns:
+        The server.
+    """
+    return FakeContractServer(envelope_message_id="last")
+
+
 #: Every server the contract suite runs against.
 SERVERS = [
     pytest.param(FakeContractServer, id="fake"),
     pytest.param(_fake_gmail, id="fake-gmail"),
+    pytest.param(_fake_last_message_id, id="fake-last-message-id"),
     pytest.param(DovecotContractServer, id="dovecot", marks=pytest.mark.integration),
 ]

@@ -184,7 +184,9 @@ class Envelope:
         cc: The Cc addresses.
         bcc: The Bcc addresses, which received mail rarely has.
         in_reply_to: The In-Reply-To header as written, such as ``"<a@example.com>"``.
-        message_id: The Message-ID header as written, such as ``"<b@example.com>"``.
+        message_id: The Message-ID header as written, such as ``"<b@example.com>"``. When a
+            message has two Message-ID fields, the server chooses which one this is (Dovecot's
+            the last), so the message's identity uses :attr:`HeaderRow.message_id` instead.
     """
 
     date: datetime | None = None
@@ -298,6 +300,10 @@ class HeaderRow:
         size: RFC822.SIZE, the message's size in octets.
         envelope: The main headers, from ``ENVELOPE``.
         body: The MIME tree, from ``BODYSTRUCTURE``.
+        message_id: The first Message-ID field, unfolded, from the header section
+            (:func:`~mail_archive.core.imap.first_message_id`): the one the message's identity
+            uses, as its identity rows and its vault copy read it. None if the message has none,
+            or its first is empty. ``envelope.message_id`` can be another, with two fields.
         references: The References header, unfolded, or None if missing.
         list_unsubscribe: The List-Unsubscribe header, unfolded, or None if missing.
         precedence: The Precedence header, such as ``"bulk"``, or None if missing.
@@ -313,6 +319,7 @@ class HeaderRow:
     size: int
     envelope: Envelope
     body: BodyPart
+    message_id: str | None = None
     references: str | None = None
     list_unsubscribe: str | None = None
     precedence: str | None = None
@@ -345,7 +352,9 @@ class IdentityRow:
     Attributes:
         uid: The message's UID in the open folder.
         size: RFC822.SIZE, the message's size in octets.
-        message_id: The Message-ID header, unfolded, as written; None if the message has none.
+        message_id: The first Message-ID field, unfolded, as written, read from the message's
+            whole header (:func:`~mail_archive.core.imap.first_message_id`), as in its header
+            rows and its vault copy; None if the message has none, or its first is empty.
         gm_msgid: Gmail's X-GM-MSGID, the message's identity across folders; None elsewhere.
     """
 

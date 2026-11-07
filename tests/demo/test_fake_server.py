@@ -8,6 +8,7 @@ Each test here sets up one scenario from #2 and checks what a session observes.
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
 import pytest
 
@@ -228,14 +229,16 @@ x
     assert bare_row.envelope.sender == ()
 
 
-def test_the_server_reads_a_message_id_as_servers_do() -> None:
-    """The minimal fetch takes the Message-ID field, unfolded; an empty one is none.
+@pytest.mark.parametrize("reported", ["first", "last"])
+def test_the_server_reads_a_message_id_as_servers_do(reported: Literal["first", "last"]) -> None:
+    """Header rows and identity rows take the first Message-ID field, unfolded; empty is none.
 
-    It reads the header alone, as ``BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]`` does, and agrees with
-    the envelope. A message with two Message-ID fields gets no identity row, as the protocol
-    says, though this server's envelope reports the first.
+    They read it from the header alone, as ``BODY.PEEK[HEADER.FIELDS (... MESSAGE-ID)]`` and
+    ``BODY.PEEK[HEADER]`` do, without parsing the rest of the message. For a message with two
+    Message-ID fields the envelope reports the first, or the last when the server is made to,
+    as Dovecot's does, and the rows still take the first.
     """
-    server = FakeImapServer()
+    server = FakeImapServer(envelope_message_id=reported)
     folded = b"Message-ID:\r\n <folded@example.com>\r\n\r\nHi.\r\n"
     empty = b"Message-ID:\r\nSubject: Hi\r\n\r\nHi.\r\n"
     twice = b"Message-ID: <first@example.com>\r\nMessage-ID: <second@example.com>\r\n\r\nHi.\r\n"
@@ -243,15 +246,26 @@ def test_the_server_reads_a_message_id_as_servers_do() -> None:
         server.add_message("INBOX", raw, internal_date=WHEN)
     with server.connect() as session:
         session.examine("INBOX")
-        first, second = session.fetch_identities([1, 2, 3])
+        identities = session.fetch_identities([1, 2, 3])
         headers = session.fetch_headers([1, 2, 3])
-    assert (first.uid, first.size, first.message_id) == (1, len(folded), "<folded@example.com>")
-    assert (second.uid, second.message_id, second.gm_msgid) == (2, None, None)
-    assert [row.envelope.message_id for row in headers] == [
-        first.message_id,
-        second.message_id,
-        "<first@example.com>",
+    first = ["<folded@example.com>", None, "<first@example.com>"]
+    assert [(row.uid, row.size, row.message_id) for row in identities] == [
+        (uid, len(raw), message_id)
+        for uid, raw, message_id in zip((1, 2, 3), (folded, empty, twice), first, strict=True)
     ]
+    assert [row.gm_msgid for row in identities] == [None, None, None]
+    assert [row.message_id for row in headers] == first
+    assert [row.envelope.message_id for row in headers] == [
+        "<folded@example.com>",
+        None,
+        "<second@example.com>" if reported == "last" else "<first@example.com>",
+    ]
+
+
+def test_the_envelope_reports_the_first_or_the_last_message_id() -> None:
+    """Only those two choices exist; the first is the default."""
+    with pytest.raises(ValueError, match="envelope_message_id"):
+        FakeImapServer(envelope_message_id="middle")  # type: ignore[arg-type]
 
 
 def test_flags_are_put_in_canonical_form() -> None:

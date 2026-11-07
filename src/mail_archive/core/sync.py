@@ -41,6 +41,15 @@ Message-ID as any other row for the message, so it matches that message's other 
 vault copy. Flag changes leave it alone. :attr:`FolderResult.unreadable` counts a folder's
 minimal rows on every sync, so the CLI can say how many there are.
 
+**Identity.** Every row, header row or minimal row, takes the message's first Message-ID
+field, read as the vault reads it from the message's bytes: a header row from the header
+section its fetch returns, a minimal row from the message's whole header. ``ENVELOPE`` reports
+a Message-ID too, but when a message has two, the server chooses which one (Dovecot's the
+last), so a row that took it could disagree with the vault copy. A header row whose header
+section doesn't end in the blank line that ends a header may have lost its Message-ID, so it
+counts as unreadable, and the message gets a minimal row instead. So does a message with none
+of the fields asked for, on a server that sends an empty section for it.
+
 **The daily retry.** Once a day at most, a sync that examines the folder anyway, because
 something changed there or its hourly flags fetch is due, fetches the header rows of its minimal
 rows again. One that reads now, and can be stored, replaces its minimal row in place, as long as
@@ -1406,6 +1415,10 @@ class _AccountSync:
     def _row_values(self, folder_id: int, uidvalidity: int, row: HeaderRow) -> dict[str, object]:
         """Turn a header row into the values of its cache row.
 
+        The identity and the Message-ID come from the message's first Message-ID field
+        (:attr:`HeaderRow.message_id`), as for a minimal row and the vault copy, never from
+        ``ENVELOPE``, which reports the field the server chooses when there are two.
+
         Args:
             folder_id: The folder's id in the cache.
             uidvalidity: The UIDVALIDITY its UID belongs to.
@@ -1425,9 +1438,9 @@ class _AccountSync:
             "uidvalidity": uidvalidity,
             "uid": _int64(row.uid),
             "identity": message_identity(
-                gm_msgid=_int64(row.gm_msgid), message_id=envelope.message_id, size=row.size
+                gm_msgid=_int64(row.gm_msgid), message_id=row.message_id, size=row.size
             ),
-            "message_id": normalize_message_id(envelope.message_id),
+            "message_id": normalize_message_id(row.message_id),
             "gm_msgid": row.gm_msgid,
             "gm_thrid": _int64(row.gm_thrid),
             "labels": None if row.gm_labels is None else _json(sorted(row.gm_labels)),

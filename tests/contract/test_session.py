@@ -13,8 +13,9 @@ import pytest
 from mail_archive.core.identity import message_identity, normalize_message_id
 from mail_archive.core.imap import ImapCommandError, ImapConnectionError, ImapSession
 from mail_archive.core.models import Address, FolderInfo, IdentityRow
+from mail_archive.core.vault import message_id_of, vault_identity
 from tests.contract.servers import ContractServer
-from tests.messages import INVOICE, NEWSLETTER, PLAIN, crlf, note
+from tests.messages import INVOICE, MESSAGE_ID_CASES, NEWSLETTER, PLAIN, TWO_IDS, crlf, note
 
 WHEN = datetime(2026, 9, 24, 9, 30, tzinfo=timezone(timedelta(hours=2)))
 
@@ -312,21 +313,6 @@ NO_BODY = crlf(
     "Subject: No body"
 )
 
-#: A message with two Message-ID fields, where RFC 5322 allows one. Servers differ on which one
-#: their ENVELOPE reports: Dovecot's reports the last, and the fake server's the first.
-TWO_IDS = crlf(
-    """\
-Date: Fri, 25 Sep 2026 08:00:00 +0000
-From: Ines Moreau <ines@example.com>
-To: tobias@example.org
-Subject: Two ids
-Message-ID: <first-of-two@example.com>
-Message-ID: <second-of-two@example.com>
-
-Hello.
-"""
-)
-
 
 def test_fetch_identities_reads_only_what_identifies_a_message(
     server: ContractServer, session: ImapSession
@@ -347,46 +333,107 @@ def test_fetch_identities_agrees_with_fetch_headers(
 ) -> None:
     """A message's identity is the same from its identity row as from its header row.
 
-    So a minimal row matches the message's header rows in other folders, on any server. A
-    message with two Message-ID fields gets no identity row, on any server: which field its
-    header row holds depends on the server, and off Gmail its identity with it, so no identity
-    row could promise to agree.
+    So a minimal row matches the message's header rows in other folders, on any server. That
+    holds for a message with two Message-ID fields too: both rows take the first, whichever one
+    the server's ENVELOPE reports.
     """
     raws = [PLAIN, NEWSLETTER, INVOICE, FOLDED_ID, NO_ID, TWO_IDS]
     uids = [server.append("INBOX", raw, internal_date=WHEN) for raw in raws]
     session.examine("INBOX")
     headers = session.fetch_headers(uids)
     identities = session.fetch_identities(uids)
-    assert [row.uid for row in headers] == uids
-    assert [row.uid for row in identities] == uids[:-1]  # Every one but TWO_IDS.
-    for header, identity in zip(headers[:-1], identities, strict=True):
+    assert [row.uid for row in headers] == [row.uid for row in identities] == uids
+    for header, identity in zip(headers, identities, strict=True):
         assert (identity.size, identity.gm_msgid) == (header.size, header.gm_msgid)
-        assert normalize_message_id(identity.message_id) == normalize_message_id(
-            header.envelope.message_id
-        )
+        assert identity.message_id == header.message_id
         assert message_identity(
             gm_msgid=identity.gm_msgid, message_id=identity.message_id, size=identity.size
         ) == message_identity(
-            gm_msgid=header.gm_msgid, message_id=header.envelope.message_id, size=header.size
+            gm_msgid=header.gm_msgid, message_id=header.message_id, size=header.size
         )
+    assert headers[-1].message_id == "<first-of-two@example.com>"
+
+
+def test_a_message_has_one_identity_in_its_rows_and_its_vault_copy(
+    server: ContractServer, session: ImapSession
+) -> None:
+    """A message's header row, its identity row and its vault copy agree on its Message-ID.
+
+    Each takes the first Message-ID field, as core/vault.py reads it from what BODY.PEEK[]
+    returns (message_id_of() and vault_identity()), so they give the message one identity, on
+    each server here: whichever field its ENVELOPE reports when there are two, Dovecot's the
+    last, and however the fields are written. The first may be folded, empty or hold no ID that
+    can be read, and a field may have something more around its name, which makes it no
+    Message-ID field, though Dovecot's HEADER.FIELDS (MESSAGE-ID) returns some such fields. Off
+    Gmail that identity is the key "only copy" (#6) matches by; on Gmail it is the X-GM-MSGID,
+    and the Message-ID columns still agree.
+
+    Each server holds the bytes appended, and its RFC822.SIZE counts the bytes BODY[] sends.
+    Dovecot's back door can't append a bare CR, so the Dovecot run leaves that case out
+    (``carries()``).
+    """
+    cases = {
+        **MESSAGE_ID_CASES,
+        "plain": (PLAIN, "<lunch-friday@example.com>"),
+        "folded": (FOLDED_ID, "<a-message-id-long-enough-to-fold@example.com>"),
+        "none": (NO_ID, None),
+    }
+    cases = {name: case for name, case in cases.items() if server.carries(case[0])}
+    names = {
+        server.append("INBOX", raw, internal_date=WHEN): name for name, (raw, _) in cases.items()
+    }
+    session.examine("INBOX")
+    headers = {row.uid: row for row in session.fetch_headers(names)}
+    identities = {row.uid: row for row in session.fetch_identities(names)}
+    copies = {copy.uid: copy for copy in session.fetch_messages(names)}
+    assert set(headers) == set(identities) == set(copies) == set(names)
+    for uid, name in names.items():
+        header, identity, copy = headers[uid], identities[uid], copies[uid]
+        assert copy.data == cases[name][0], name
+        assert len(copy.data) == copy.size, name
+        expected = cases[name][1]
+        message_ids = (
+            normalize_message_id(header.message_id),
+            normalize_message_id(identity.message_id),
+            message_id_of(copy.data),
+        )
+        assert message_ids == (expected, expected, expected), name
+        identities_of = (
+            message_identity(
+                gm_msgid=header.gm_msgid, message_id=header.message_id, size=header.size
+            ),
+            message_identity(
+                gm_msgid=identity.gm_msgid, message_id=identity.message_id, size=identity.size
+            ),
+            vault_identity(header.gm_msgid, message_id_of(copy.data), copy.size),
+        )
+        want = message_identity(
+            gm_msgid=header.gm_msgid, message_id=expected, size=len(cases[name][0])
+        )
+        assert identities_of == (want, want, want), name
 
 
 def test_a_message_with_no_body_and_no_blank_line_gets_an_identity_row(
     server: ContractServer, session: ImapSession
 ) -> None:
-    """The minimal fetch needs the blank line that ends a header, which this message lacks.
+    """Header rows need the blank line that ends a header, which this message lacks.
 
     RFC 3501 leaves that line out of such a message's header fetches, but every server here
-    adds it, Dovecot included, so the message still gets its identity row. It gets the same one
-    when it is fetched again, as Dovecot may then answer from its cache.
+    adds it to HEADER.FIELDS, Dovecot included, so the message still gets its header row. It
+    gets the same one when it is fetched again, as Dovecot may then answer from its cache. The
+    minimal fetch reads BODY[HEADER], which for this message is the whole message: one that
+    leaves the blank line out, as RFC 3501 says, is exactly as long as RFC822.SIZE, so nothing
+    was cut from it either way, and the message gets its identity row too, each time.
     """
     assert not NO_BODY.endswith(b"\n")
     uid = server.append("INBOX", NO_BODY, internal_date=WHEN)
     session.examine("INBOX")
-    (header,) = session.fetch_headers([uid])
+    first, again = (session.fetch_headers([uid]) for _ in range(2))
+    assert first == again
+    (header,) = first
+    assert header.message_id == header.envelope.message_id == "<no-body@example.com>"
     expected = IdentityRow(uid, header.size, "<no-body@example.com>", header.gm_msgid)
     assert [session.fetch_identities([uid]) for _ in range(2)] == [[expected], [expected]]
-    assert header.envelope.message_id == "<no-body@example.com>"
 
 
 def test_fetches_come_back_ascending_without_missing_uids(

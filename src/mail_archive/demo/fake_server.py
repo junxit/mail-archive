@@ -35,6 +35,12 @@ and ``X-GM-LABELS``.
 **Capabilities.** ``FakeImapServer(without={"CONDSTORE"})`` is a server without CONDSTORE, and
 the same works for MOVE, UIDPLUS and the rest of :data:`CAPABILITIES`.
 
+**Two Message-ID fields.** RFC 5322 allows one, but nothing stops a sender writing two, and
+servers differ on which one ``ENVELOPE`` reports. This one's reports the first, and
+``FakeImapServer(envelope_message_id="last")`` the last, as Dovecot's does. Header rows and
+identity rows take the first either way, as they read it from the header section, so a test
+can show that a message's identity doesn't depend on the server's choice.
+
 Sessions on one server may run in different threads, as the TUI's two connections per account
 do (D6). Each session is used by one thread at a time, as a real connection is.
 """
@@ -42,13 +48,13 @@ do (D6). Each session is used by one thread at a time, as a real connection is.
 import threading
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from email import message_from_bytes, policy
 from email.message import Message
 from email.utils import collapse_rfc2231_value, getaddresses
 from types import TracebackType
-from typing import NamedTuple, Self
+from typing import Literal, NamedTuple, Self
 
 from mail_archive.core.imap import (
     HEADER_FIELDS,
@@ -56,6 +62,7 @@ from mail_archive.core.imap import (
     ImapConnectionError,
     ImapError,
     decode_text,
+    first_message_id,
     iter_header_fields,
     message_id_fields,
     parse_date,
@@ -503,7 +510,12 @@ class FakeImapServer:
     """
 
     def __init__(
-        self, *, gmail: bool = False, delimiter: str = "/", without: Iterable[str] = ()
+        self,
+        *,
+        gmail: bool = False,
+        delimiter: str = "/",
+        without: Iterable[str] = (),
+        envelope_message_id: Literal["first", "last"] = "first",
     ) -> None:
         """Start a server with only INBOX, or with Gmail's folders.
 
@@ -513,15 +525,23 @@ class FakeImapServer:
             without: Capabilities to leave out, such as ``"CONDSTORE"``. Without CONDSTORE
                 there are no mod-sequences, without SPECIAL-USE no special-use attributes, and
                 without CHILDREN no ``\\HasChildren`` attributes.
+            envelope_message_id: Which Message-ID field ``ENVELOPE`` reports for a message
+                that has more than one: the ``"first"``, or the ``"last"``, as Dovecot's does.
+                Header rows and identity rows hold the first either way.
 
         Raises:
-            ValueError: If the delimiter isn't one character, or Gmail's; or if ``without``
-                names a capability the server wouldn't have.
+            ValueError: If the delimiter isn't one character, or Gmail's; if ``without`` names
+                a capability the server wouldn't have; or if ``envelope_message_id`` is neither
+                ``"first"`` nor ``"last"``.
         """
         if len(delimiter) != 1:
             raise ValueError(f"the delimiter must be one character, not {delimiter!r}")
         if gmail and delimiter != "/":
             raise ValueError("Gmail's delimiter is '/'")
+        if envelope_message_id not in ("first", "last"):
+            raise ValueError(
+                f"envelope_message_id must be 'first' or 'last', not {envelope_message_id!r}"
+            )
         base = GMAIL_CAPABILITIES if gmail else CAPABILITIES
         dropped = {name.upper() for name in without}
         if unknown := dropped - base:
@@ -529,6 +549,7 @@ class FakeImapServer:
         self._capabilities = base - dropped
         self._gmail = gmail
         self._delimiter = delimiter
+        self._envelope_reports_last = envelope_message_id == "last"
         self._lock = threading.RLock()
         self._folders: dict[str, _Folder] = {}
         # Gmail mode: the folder for each attribute (\All, \Trash, ...) and system label.
@@ -1032,6 +1053,10 @@ class FakeImapServer:
     def _fetch_headers(self, session: FakeImapSession, uids: tuple[int, ...]) -> list[HeaderRow]:
         """Build header rows, as the ``UID FETCH`` of :meth:`FakeImapSession.fetch_headers` does.
 
+        A row's Message-ID is the message's first Message-ID field, read from the header as
+        ``BODY.PEEK[HEADER.FIELDS (... MESSAGE-ID)]`` gives it, whichever one the envelope
+        reports.
+
         Args:
             session: The session.
             uids: The UIDs, ascending, without repeats.
@@ -1045,6 +1070,8 @@ class FakeImapServer:
         rows = []
         for uid, message in self._fetched(session, uids):
             envelope, body, fields = message.parsed()
+            if self._envelope_reports_last and (found := message_id_fields(message.raw)):
+                envelope = replace(envelope, message_id=found[-1] or None)
             rows.append(
                 HeaderRow(
                     uid=uid,
@@ -1053,6 +1080,7 @@ class FakeImapServer:
                     size=len(message.raw),
                     envelope=envelope,
                     body=body,
+                    message_id=first_message_id(message.raw),
                     references=fields.get("references"),
                     list_unsubscribe=fields.get("list-unsubscribe"),
                     precedence=fields.get("precedence"),
@@ -1070,35 +1098,31 @@ class FakeImapServer:
         """Build identity rows, as the ``UID FETCH`` of :meth:`FakeImapSession.fetch_identities`
         does.
 
-        The Message-ID comes from the header alone, as ``BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]``
-        gives it, without parsing the rest of the message. A message with more than one
-        Message-ID field is left out, as the protocol says, though this server's envelope
-        reports the first: Dovecot's reports the last.
+        The Message-ID comes from the header alone, as ``BODY.PEEK[HEADER]`` gives it, without
+        parsing the rest of the message: the first Message-ID field, as in a header row.
+        :func:`~mail_archive.core.imap.first_message_id` stops at the blank line that ends the
+        header, so reading the message's bytes reads just what ``BODY.PEEK[HEADER]`` returns,
+        the whole message when it has no blank line.
 
         Args:
             session: The session.
             uids: The UIDs, ascending, without repeats.
 
         Returns:
-            A row for each UID in the open folder, but those left out.
+            A row for each UID in the open folder.
         """
         if not uids:
             return []
         gmail = "X-GM-EXT-1" in self._capabilities
-        rows = []
-        for uid, message in self._fetched(session, uids):
-            found = message_id_fields(message.raw)
-            if len(found) > 1:
-                continue
-            rows.append(
-                IdentityRow(
-                    uid=uid,
-                    size=len(message.raw),
-                    message_id=(found[0] or None) if found else None,
-                    gm_msgid=message.gm_msgid if gmail else None,
-                )
+        return [
+            IdentityRow(
+                uid=uid,
+                size=len(message.raw),
+                message_id=first_message_id(message.raw),
+                gm_msgid=message.gm_msgid if gmail else None,
             )
-        return rows
+            for uid, message in self._fetched(session, uids)
+        ]
 
     def _fetch_flags(self, session: FakeImapSession, uids: tuple[int, ...]) -> list[FlagRow]:
         """Build flag rows, as ``UID FETCH (FLAGS)`` does.
