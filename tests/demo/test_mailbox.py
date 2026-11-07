@@ -469,21 +469,27 @@ def test_a_temporary_demo_is_removed_however_the_block_ends(
     assert list(system_tmp.iterdir()) == []
 
 
-def test_ctrl_c_while_it_is_removed_still_removes_all_of_it(
-    system_tmp: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "interruption",
+    [KeyboardInterrupt(), SystemExit(128 + signal.SIGTERM)],
+    ids=["ctrl-c", "the-other-signal"],
+)
+def test_an_interruption_while_it_is_removed_still_removes_all_of_it(
+    system_tmp: Path, monkeypatch: pytest.MonkeyPatch, interruption: BaseException
 ) -> None:
-    """A second Ctrl-C, landing while the directory is being removed, can't leave half of it."""
+    """A second Ctrl-C, or SIGTERM after SIGHUP, landing while the directory is being removed,
+    can't leave half of it (review of #77)."""
     real_rmtree = mailbox.shutil.rmtree
     calls: list[Path] = []
 
     def interrupted_once(path: Path, **options: object) -> None:
         calls.append(path)
         if len(calls) == 1:
-            raise KeyboardInterrupt
+            raise interruption
         real_rmtree(path, **options)
 
     monkeypatch.setattr(mailbox.shutil, "rmtree", interrupted_once)
-    with pytest.raises(KeyboardInterrupt), temporary_demo(size=MIN_SIZE) as demo:
+    with pytest.raises(type(interruption)), temporary_demo(size=MIN_SIZE) as demo:
         demo.build()
     assert calls.count(calls[0]) == 2  # What the interruption stopped was removed after all.
     assert list(system_tmp.iterdir()) == []
@@ -709,6 +715,22 @@ def test_only_directories_whose_owner_is_gone_are_swept(system_tmp: Path, tmp_pa
         left = sorted(path.name for path in system_tmp.iterdir() if path != demo.root)
     assert f"{TEMPORARY_PREFIX}killed-again" not in left
     assert len(left) == len(kept) + 2
+
+
+def test_another_users_directory_is_never_swept(
+    system_tmp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Even once its owner is gone: only this user's demo directories are this user's runs'
+    to remove (review of #77)."""
+    theirs = system_tmp / f"{TEMPORARY_PREFIX}theirs"
+    (theirs / "vault").mkdir(parents=True)
+    (theirs / OWNER_FILE).write_text(f"{dead_pid()}\n", encoding="ascii")
+    uid = os.getuid()
+    with monkeypatch.context() as patch:
+        patch.setattr(mailbox.os, "getuid", lambda: uid + 1)  # As if theirs were another's.
+        assert mailbox.remove_stale_demos(system_tmp) == []
+    assert (theirs / "vault").is_dir()
+    assert mailbox.remove_stale_demos(system_tmp) == [theirs]  # Once it is this user's.
 
 
 def test_an_owner_file_that_isnt_a_runs_is_left_alone_and_never_waited_on(
