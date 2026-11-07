@@ -704,9 +704,7 @@ def test_a_copy_found_again_under_another_size_shows_once(
     fetch_headers = FakeImapSession.fetch_headers
 
     def resized(session: FakeImapSession, uids: Iterable[int]) -> list[HeaderRow]:
-        return [
-            dataclasses.replace(row, size=row.size + 7) for row in fetch_headers(session, uids)
-        ]
+        return [dataclasses.replace(row, size=row.size + 7) for row in fetch_headers(session, uids)]
 
     monkeypatch.setattr(FakeImapSession, "fetch_headers", resized)
     assert mailbox.sync().swept
@@ -744,7 +742,11 @@ def test_a_copy_without_a_uid_is_matched_by_its_message_id(mailbox: Mailbox) -> 
         assert row_id is not None
         return row_id
 
-    alpha, bravo, charlie = imported("alpha"), imported("bravo"), imported("charlie", message_id=False)
+    alpha, bravo, charlie = (
+        imported("alpha"),
+        imported("bravo"),
+        imported("charlie", message_id=False),
+    )
 
     def states() -> dict[int, MessageState]:
         with attach_vault(mailbox.cache, mailbox.vault):
@@ -825,7 +827,7 @@ def test_only_copy_agrees_with_what_the_server_holds(tmp_path: Path, seed: int) 
     """Ground truth for D9, invariant 3: after another client moves, trashes and deletes mail at
     random, with and without Message-IDs, across a renumbering and archives in between, no
     message the server holds, byte for byte, ever shows as only copy."""
-    rng = random.Random(seed)
+    rng = random.Random(seed)  # noqa: S311 - test data, not secrets
     box = Mailbox(tmp_path)
     try:
         # Lengths in three groups, so that some messages without a Message-ID look alike.

@@ -13,6 +13,7 @@ import sqlite3
 import unicodedata
 from collections import Counter
 from collections.abc import Iterator
+from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
@@ -895,9 +896,10 @@ def test_short_terms_never_match_the_lists_syntax(tmp_path: Path) -> None:
 def test_a_query_sqlite_cant_take_is_refused() -> None:
     """A NUL, or a surrogate on its own, as invalid UTF-8 in argv decodes to, is a QueryError
     before anything is run."""
-    for text in ("ab" + chr(0) + "cd", chr(0xDCFF) * 3):
-        with pytest.raises(QueryError):
-            search(sqlite3.connect(":memory:"), text)
+    with closing(sqlite3.connect(":memory:")) as nowhere:
+        for text in ("ab" + chr(0) + "cd", chr(0xDCFF) * 3):
+            with pytest.raises(QueryError):
+                search(nowhere, text)
 
 
 # --- Every way to read a side finds the same ------------------------------------------------------
