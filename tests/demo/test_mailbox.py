@@ -24,7 +24,7 @@ from mail_archive.core.imap import ImapConnectionError
 from mail_archive.core.jobs import ArchiveProgress
 from mail_archive.core.sync import FolderStarted, sync_account
 from mail_archive.core.vault import DB_FILE, MAILDIR, doctor, open_vault
-from mail_archive.demo import mailbox
+from mail_archive.demo import generator, mailbox
 from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.demo.generator import account_spec, generate
 from mail_archive.demo.mailbox import (
@@ -355,6 +355,8 @@ def test_the_same_seed_gives_the_same_mailbox_in_another_process(
 
 def test_sizes_run_from_each_accounts_edge_cases_to_100000() -> None:
     """The size is shared between the accounts, personal taking the odd message."""
+    # Written out, so the command line needn't load the generator: one edge case per slot.
+    assert MIN_SIZE == 2 * generator.MIN_SIZE
     assert check_size(MIN_SIZE) == MIN_SIZE
     assert check_size(MAX_SIZE) == MAX_SIZE == 100_000
     for wrong in (MIN_SIZE - 1, MAX_SIZE + 1, 0, -5):

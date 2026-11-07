@@ -527,3 +527,48 @@ def test_the_seed_picks_the_mailbox(system_tmp: Path, capsys: pytest.CaptureFixt
         assert "(seed 7)" in captured.err
         outputs.append(re.sub(r"/[^ ]+/vault", "VAULT", captured.out))
     assert outputs[0] == outputs[1]
+
+
+# What a run loads.
+
+
+def test_only_a_demo_run_loads_the_demo_mailbox(tmp_path: Path) -> None:
+    """Every run builds the parser, which shows the demo's sizes, but the demo mailbox, with its
+    generator and fake server, loads only for --demo, so that other runs don't pay for it.
+
+    In an interpreter of its own, since this one has loaded them already. The home and XDG
+    directories, and the temporary one, are the test's.
+    """
+    code = (
+        "import sys\n"
+        "from mail_archive.cli import main\n"
+        "def loaded():\n"
+        "    names = [name for name in sys.modules if name.startswith('mail_archive.demo.')]\n"
+        "    print('loaded:', *sorted(names))\n"
+        "assert main(['account', 'list']) == 0\n"
+        "loaded()\n"
+        f"assert main([{', '.join(map(repr, TINY))}, 'account', 'list']) == 0\n"
+        "loaded()\n"
+    )
+    home = tmp_path / "home"
+    environment = {
+        **os.environ,
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / "config"),
+        "XDG_DATA_HOME": str(home / "data"),
+        "TMPDIR": str(tmp_path),
+    }
+    result = subprocess.run(  # noqa: S603 - runs this interpreter on code written above
+        [sys.executable, "-c", code],
+        capture_output=True,
+        check=True,
+        cwd=ROOT,
+        env=environment,
+        text=True,
+    )
+    plain, demo = [
+        line.split()[1:] for line in result.stdout.splitlines() if line.startswith("loaded:")
+    ]
+    assert plain == []
+    assert {"mail_archive.demo.mailbox", "mail_archive.demo.generator"} <= set(demo)
+    assert "mail_archive.demo.fake_server" in demo

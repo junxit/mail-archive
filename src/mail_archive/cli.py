@@ -102,14 +102,7 @@ from mail_archive.core.vault import (
     vault_lock,
 )
 from mail_archive.credentials import CredentialError, Keychain, get_password
-from mail_archive.demo.mailbox import (
-    DEFAULT_SEED,
-    DEFAULT_SIZE,
-    MAX_SIZE,
-    MIN_SIZE,
-    check_size,
-    temporary_demo,
-)
+from mail_archive.demo import DEFAULT_SEED, DEFAULT_SIZE, MAX_SIZE, MIN_SIZE, check_size
 
 
 class _UsageError(Exception):
@@ -419,6 +412,10 @@ def _backends(args: argparse.Namespace) -> Iterator[Backends]:
         configure_logging(backends.data_dir, verbose=args.verbose)
         yield backends
         return
+    # Imported here, so that a run that isn't a demo doesn't pay for loading the demo mailbox,
+    # with its generator and fake server.
+    from mail_archive.demo.mailbox import temporary_demo
+
     size = DEFAULT_SIZE if args.demo_size is None else args.demo_size
     seed = DEFAULT_SEED if args.demo_seed is None else args.demo_seed
     print(_demo_notice(size, seed), file=sys.stderr)

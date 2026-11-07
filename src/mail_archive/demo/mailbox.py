@@ -81,21 +81,14 @@ from mail_archive.core.sync import (
     sync_account,
 )
 from mail_archive.core.vault import open_vault, vault_lock
-from mail_archive.demo import generator
+
+# The demo's sizes and default seed live in the package, so that the command line can read them
+# without loading this module; MAX_SIZE and MIN_SIZE are here only to be imported from it.
+from mail_archive.demo import DEFAULT_SEED, DEFAULT_SIZE, check_size
+from mail_archive.demo import MAX_SIZE as MAX_SIZE
+from mail_archive.demo import MIN_SIZE as MIN_SIZE
 from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.demo.generator import AccountShape, GeneratedMessage, account_spec, generate
-
-#: How many messages the demo holds when no size is given (D12).
-DEFAULT_SIZE = 5_000
-
-#: The most messages the demo holds, for the benchmarks (D12).
-MAX_SIZE = 100_000
-
-#: The fewest messages the demo holds: enough for each account's edge cases.
-MIN_SIZE = 2 * generator.MIN_SIZE
-
-#: The seed when none is given.
-DEFAULT_SEED = 1
 
 #: The most messages archived from each account as the demo starts: few enough to start in a few
 #: seconds, since each file is flushed to the disk itself as it is written. A small demo
@@ -201,23 +194,6 @@ def describe_server(account: Account) -> str:
         The description, such as ``the demo's in-memory server for imap.example.com``.
     """
     return f"the demo's in-memory server for {account.host}"
-
-
-def check_size(size: int) -> int:
-    """Check a demo size.
-
-    Args:
-        size: How many messages the demo is to hold.
-
-    Returns:
-        The size.
-
-    Raises:
-        ValueError: If it isn't from :data:`MIN_SIZE` to :data:`MAX_SIZE`.
-    """
-    if not MIN_SIZE <= size <= MAX_SIZE:
-        raise ValueError(f"the demo holds from {MIN_SIZE:,} to {MAX_SIZE:,} messages, not {size:,}")
-    return size
 
 
 def account_sizes(size: int) -> dict[str, int]:
