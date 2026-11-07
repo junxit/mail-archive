@@ -63,7 +63,7 @@ import sys
 import tempfile
 import threading
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
@@ -448,8 +448,10 @@ def temporary_demo(*, size: int = DEFAULT_SIZE, seed: int = DEFAULT_SEED) -> Ite
     """
     check_size(size)
     temporary = Path(tempfile.gettempdir())
-    remove_stale_demos(temporary)
     with _exiting_on(CLEANUP_SIGNALS):
+        # With the handlers in place, so that a signal during the sweep ends the run as one
+        # later would; what it cuts short keeps its owner file for the next sweep.
+        remove_stale_demos(temporary)
         root = Path(tempfile.mkdtemp(prefix=TEMPORARY_PREFIX, dir=temporary))
         try:
             (root / OWNER_FILE).write_text(f"{os.getpid()}\n", encoding="ascii")
@@ -491,7 +493,7 @@ def remove_stale_demos(directory: Path) -> list[Path]:
             continue
         if not _PID.fullmatch(text) or _running(int(text)):
             continue
-        shutil.rmtree(path, ignore_errors=True)
+        _remove_directory(path)
         removed.append(path)
     return removed
 
@@ -614,17 +616,50 @@ def _signal_unless_raised(
 
 
 def _remove(root: Path) -> None:
-    """Remove the demo's directory and everything in it.
+    """Remove the demo's directory and everything in it, its owner file last.
 
     Args:
         root: The directory.
     """
     try:
-        shutil.rmtree(root, ignore_errors=True)
+        _remove_directory(root)
     except BaseException:
-        # Ctrl-C, SIGTERM or SIGHUP again, while it was being removed: finish, then stop.
-        shutil.rmtree(root, ignore_errors=True)
+        # Ctrl-C, or the other of SIGTERM and SIGHUP, while it was being removed: finish, then
+        # stop. The same signal again ends the run at once, which leaves the owner file.
+        _remove_directory(root)
         raise
+
+
+def _remove_directory(root: Path) -> None:
+    """Remove a demo's directory and everything in it, its :data:`OWNER_FILE` last.
+
+    So a removal cut short, as by SIGKILL, still leaves a directory that the next demo run's
+    sweep recognizes, and removes (:func:`remove_stale_demos`). As with ``shutil.rmtree``,
+    which removes what is in it, a symbolic link is removed, never followed, and the directory
+    itself isn't one.
+
+    Args:
+        root: The directory.
+    """
+    try:
+        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return  # Gone already, or not a directory of its own.
+    try:
+        with os.scandir(directory) as entries:
+            found = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
+        for name, is_directory in sorted(found, key=lambda one: one[0] == OWNER_FILE):
+            if is_directory:
+                shutil.rmtree(name, dir_fd=directory, ignore_errors=True)
+            else:
+                with suppress(OSError):
+                    os.unlink(name, dir_fd=directory)
+    except OSError:
+        pass  # As rmtree(ignore_errors=True) would: what can't go stays.
+    finally:
+        os.close(directory)
+    with suppress(OSError):
+        os.rmdir(root)
 
 
 @dataclass(frozen=True, slots=True)

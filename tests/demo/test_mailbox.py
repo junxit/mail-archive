@@ -485,7 +485,7 @@ def test_ctrl_c_while_it_is_removed_still_removes_all_of_it(
     monkeypatch.setattr(mailbox.shutil, "rmtree", interrupted_once)
     with pytest.raises(KeyboardInterrupt), temporary_demo(size=MIN_SIZE) as demo:
         demo.build()
-    assert len(calls) == 2
+    assert calls.count(calls[0]) == 2  # What the interruption stopped was removed after all.
     assert list(system_tmp.iterdir()) == []
 
 
@@ -661,17 +661,65 @@ def test_only_directories_whose_owner_is_gone_are_swept(system_tmp: Path, tmp_pa
     (elsewhere / OWNER_FILE).write_text(f"{gone}\n", encoding="ascii")
     link = system_tmp / f"{TEMPORARY_PREFIX}a-link"
     link.symlink_to(elsewhere, target_is_directory=True)
+    # The killed run's directory holds links out of it, which go without what they point at.
+    precious = tmp_path / "precious"
+    precious.mkdir()
+    (precious / "keep.txt").write_text("keep\n", encoding="ascii")
+    (killed / "out").symlink_to(precious, target_is_directory=True)
+    (killed / "vault" / "out").symlink_to(precious, target_is_directory=True)
 
     assert mailbox.remove_stale_demos(system_tmp) == [killed]
     assert not killed.exists()
     assert all(path.is_dir() for path in kept)
     assert plain.is_file() and link.is_symlink() and (elsewhere / "vault").is_dir()
+    assert (precious / "keep.txt").is_file()
 
     directory(f"{TEMPORARY_PREFIX}killed-again", f"{gone}\n")
     with temporary_demo(size=MIN_SIZE) as demo:
         left = sorted(path.name for path in system_tmp.iterdir() if path != demo.root)
     assert f"{TEMPORARY_PREFIX}killed-again" not in left
     assert len(left) == len(kept) + 2
+
+
+def test_a_removal_cut_short_leaves_the_owner_file_for_the_next_sweep(
+    system_tmp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The owner file goes last, so a removal stopped partway, as SIGKILL would stop it, leaves
+    a directory that the next demo run's sweep still recognizes, and removes."""
+    root = system_tmp / f"{TEMPORARY_PREFIX}cut-short"
+    for name in ("config.toml", "data/cache.db", "data/logs/mail-archive.log", "vault/vault.db"):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text("x", encoding="ascii")
+    (root / OWNER_FILE).write_text(f"{dead_pid()}\n", encoding="ascii")
+    real_rmtree = mailbox.shutil.rmtree
+
+    def stopped(*args: object, **options: object) -> None:
+        raise SystemExit(-signal.SIGKILL)  # Nothing after this runs, as after a SIGKILL.
+
+    monkeypatch.setattr(mailbox.shutil, "rmtree", stopped)
+    with pytest.raises(SystemExit):
+        mailbox._remove_directory(root)
+    assert (root / OWNER_FILE).is_file()
+    monkeypatch.setattr(mailbox.shutil, "rmtree", real_rmtree)
+    assert mailbox.remove_stale_demos(system_tmp) == [root]
+    assert list(system_tmp.iterdir()) == []
+
+
+def test_the_handlers_are_in_place_before_the_sweep(
+    system_tmp: Path, default_signals: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """So a SIGTERM while the sweep runs ends the run as one later would."""
+    seen: list[object] = []
+    real_sweep = mailbox.remove_stale_demos
+
+    def sweep(directory: Path) -> list[Path]:
+        seen.append(signal.getsignal(signal.SIGTERM))
+        return real_sweep(directory)
+
+    monkeypatch.setattr(mailbox, "remove_stale_demos", sweep)
+    with temporary_demo(size=MIN_SIZE):
+        pass
+    assert seen == [mailbox._exit_on_signal]
 
 
 # Gmail's folder size limits.
