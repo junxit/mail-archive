@@ -498,8 +498,10 @@ def test_a_size_out_of_range_makes_no_directory(system_tmp: Path) -> None:
 
 @pytest.fixture
 def default_signals() -> Iterator[None]:
-    """Give SIGTERM and SIGHUP their default action for a test, then put back what they had."""
-    before = {signum: signal.getsignal(signum) for signum in CLEANUP_SIGNALS}
+    """Give SIGTERM and SIGHUP their default action for a test, and SIGINT Python's, which
+    raises KeyboardInterrupt, then put back what they had."""
+    before = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, *CLEANUP_SIGNALS)}
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     for signum in CLEANUP_SIGNALS:
         signal.signal(signum, signal.SIG_DFL)
     yield
@@ -612,6 +614,34 @@ def test_a_signal_python_cant_raise_still_ends_the_run(tmp_path: Path) -> None:
     assert (left / OWNER_FILE).is_file()
     assert mailbox.remove_stale_demos(tmp) == [left]
     assert list(tmp.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("signum", "error"),
+    [(signal.SIGTERM, SystemExit), (signal.SIGINT, KeyboardInterrupt)],
+    ids=["SIGTERM", "SIGINT"],
+)
+def test_a_signal_as_the_directory_is_made_leaves_nothing(
+    system_tmp: Path,
+    default_signals: None,
+    monkeypatch: pytest.MonkeyPatch,
+    signum: signal.Signals,
+    error: type[BaseException],
+) -> None:
+    """A signal that comes after the directory is made, but before its owner file is written,
+    waits until the removal is sure, so it can't leave a directory that no sweep would ever
+    recognize (review of #77, from its probe)."""
+    real_mkdtemp = tempfile.mkdtemp
+
+    def made_then_signalled(*args: object, **options: object) -> str:
+        made = real_mkdtemp(*args, **options)
+        signal.raise_signal(signum)  # As if it came just after the directory was made.
+        return made
+
+    monkeypatch.setattr(tempfile, "mkdtemp", made_then_signalled)
+    with pytest.raises(error), temporary_demo(size=MIN_SIZE):
+        pytest.fail("the block ran")
+    assert list(system_tmp.iterdir()) == []
 
 
 def test_a_demo_records_its_owner(system_tmp: Path) -> None:

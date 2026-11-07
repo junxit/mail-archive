@@ -434,7 +434,9 @@ def temporary_demo(*, size: int = DEFAULT_SIZE, seed: int = DEFAULT_SEED) -> Ite
 
     A run that a signal ends at once, as SIGKILL does, can't remove its directory, so the
     directory records its owner's PID in :data:`OWNER_FILE`, and each temporary demo first
-    removes the directories that runs no longer running left.
+    removes the directories that runs no longer running left. Ctrl-C, SIGTERM and SIGHUP wait
+    while the directory is made and that file written, so that none can leave a directory
+    without one.
 
     Args:
         size: How many messages the demo is to hold.
@@ -452,12 +454,19 @@ def temporary_demo(*, size: int = DEFAULT_SIZE, seed: int = DEFAULT_SEED) -> Ite
         # With the handlers in place, so that a signal during the sweep ends the run as one
         # later would; what it cuts short keeps its owner file for the next sweep.
         remove_stale_demos(temporary)
-        root = Path(tempfile.mkdtemp(prefix=TEMPORARY_PREFIX, dir=temporary))
+        # Signals wait while the directory is made and its owner file written, so that none
+        # can leave a directory that no sweep would recognize; then they land in the try.
+        held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, *CLEANUP_SIGNALS})
+        root: Path | None = None
         try:
+            root = Path(tempfile.mkdtemp(prefix=TEMPORARY_PREFIX, dir=temporary))
             (root / OWNER_FILE).write_text(f"{os.getpid()}\n", encoding="ascii")
+            signal.pthread_sigmask(signal.SIG_SETMASK, held)
             yield DemoMailbox(root, size=size, seed=seed)
         finally:
-            _remove(root)
+            if root is not None:
+                _remove(root)
+            signal.pthread_sigmask(signal.SIG_SETMASK, held)
 
 
 def remove_stale_demos(directory: Path) -> list[Path]:
