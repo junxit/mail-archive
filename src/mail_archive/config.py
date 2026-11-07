@@ -67,6 +67,7 @@ from mail_archive.core.vault import (
     resume_account,
     retire_account,
     retired_accounts,
+    vault_accounts,
 )
 
 APP_NAME = "mail-archive"
@@ -514,7 +515,8 @@ def check_vault_accounts(config: Config) -> None:
     rather than with :func:`remove_account`, which retires it. And a listed account whose id is
     retired must be the account it was retired for: the same user on the same server. However
     it was listed again (with ``account add`` while the vault's drive wasn't connected, or by
-    hand), another would mix two accounts' mail under one id.
+    hand), another would mix two accounts' mail under one id. A vault that can't be reached has
+    nothing to check, and costs one lookup (:func:`vault_accounts`).
 
     Args:
         config: The settings.
@@ -524,8 +526,7 @@ def check_vault_accounts(config: Config) -> None:
             naming it; or if ``vault.db`` can't be read.
     """
     try:
-        held = archived_accounts(config.vault)
-        retired = retired_accounts(config.vault)
+        held, retired = vault_accounts(config.vault)
     except sqlite3.Error as error:
         raise ConfigError(
             config.path,

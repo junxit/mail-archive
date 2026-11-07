@@ -751,6 +751,32 @@ def archived_accounts(root: Path, *, strict: bool = False) -> frozenset[str]:
     return frozenset(held)
 
 
+def vault_accounts(root: Path) -> tuple[frozenset[str], dict[str, RetiredAccount]]:
+    """List the accounts whose mail the vault holds, and the retired ones, for the config's check.
+
+    The vault's directory is gone into first, once (:func:`_enter`), and nothing else is looked
+    up when that fails, since nothing below it could be found either. So while the vault is on
+    an automount point's drive that isn't plugged in, loading the config waits once for
+    systemd's device timeout, rather than once for each file it looks for (#75). Otherwise the
+    answer is the same.
+
+    Args:
+        root: The vault's directory, from the config file.
+
+    Returns:
+        What :func:`archived_accounts` and :func:`retired_accounts` return; none of either when
+        the directory can't be gone into, as when it isn't there.
+
+    Raises:
+        sqlite3.Error: If ``vault.db`` can't be read.
+    """
+    try:
+        _enter(root)
+    except OSError:
+        return frozenset(), {}
+    return archived_accounts(root), retired_accounts(root)
+
+
 def _account_directories(maildir: Path) -> set[str]:
     """List the account directories under ``Maildir/`` that hold anything.
 

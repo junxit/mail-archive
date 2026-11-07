@@ -501,7 +501,9 @@ can be on an external drive. Unlike the header cache, it is not disposable.
     in, each look for a file or directory on it waits for systemd's device timeout, 90 seconds
     by default, then fails, and a command makes more than one such look before it refuses, so
     `archive`, `account remove`, `doctor` and `rebuild-index` can each take minutes to say so.
-    `x-systemd.device-timeout=` in the entry's options shortens each wait.
+    The check of the config file against the vault, which every command but `rebuild-index`
+    and the `account` commands makes as it starts, looks once and stops there, so `sync` waits
+    once, then goes on. `x-systemd.device-timeout=` in the entry's options shortens each wait.
   - A bind mount, an entry whose options say `bind` or `rbind`, counts as mounted while its
     mount point is the same directory as its source, the entry's first field. So one from a
     directory on the same disk is found, though it has no device of its own; and while the

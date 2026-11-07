@@ -316,7 +316,9 @@ mail-archive/
   mounted, naming the mount point; `doctor` and `rebuild-index`, which make no vault, name it
   too when they find none. A vault already there opens either way, and archive keeps using it,
   though one an earlier build made under a mount point with nothing mounted is on the disk
-  below.
+  below. The check against the vault that loading the config makes (D7) goes into the vault's
+  directory once first, and reads nothing more when that fails, as nothing below it could be
+  found either, so it waits for an unplugged automount drive once.
 - **`cache.db` is disposable.** A re-sync and re-index rebuild it, the same way gmail-archiver's
   index works.
 - **File names follow MailVault's style:** a Maildir info suffix, then `.eml`

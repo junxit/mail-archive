@@ -643,6 +643,40 @@ def test_a_config_missing_an_account_the_vault_holds_fails_to_load(
     assert main(["doctor"]) == 0
 
 
+def test_the_check_goes_into_a_vault_it_cant_reach_once(
+    servers: dict[str, FakeImapServer],
+    work: FakeImapServer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the vault on an automount point's drive that isn't plugged in, each look for a file
+    in it waits for systemd's device timeout, and the check looked for vault.db, the marker and
+    vault.db again, so sync and every other command waited three times before going on (#75).
+    It goes into the vault's directory once, and looks no further when that fails, as nothing
+    below it could be found either. Once the drive is back, it checks as
+    before. The config names the account otherwise, so any other look into the vault would
+    find its mail and fail the load."""
+    assert main(["archive", "--account", "work"]) == 0
+    write_config(WORK.replace('"work"', '"office"'))
+    servers["office"] = work
+    root = vault_root()
+    entered: list[Path] = []
+
+    def unplugged(directory: Path) -> None:
+        entered.append(directory)
+        raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(directory))
+
+    monkeypatch.setattr(vault_module, "_enter", unplugged)
+    assert [account.id for account in load_config().accounts] == ["office"]
+    assert entered == [root]
+    entered.clear()
+    assert main(["sync"]) == 0
+    assert entered == [root]
+
+    monkeypatch.setattr(vault_module, "_enter", lambda directory: None)  # Plugged in again.
+    with pytest.raises(ConfigError, match="holds mail archived from account 'work'"):
+        load_config()
+
+
 def test_a_missing_config_file_with_a_vault_that_holds_mail_fails_too(
     work: FakeImapServer,
 ) -> None:
