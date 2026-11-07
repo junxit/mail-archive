@@ -5,6 +5,7 @@ or depend on the machine's own ``/etc/fstab``.
 """
 
 import logging
+import os
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -107,6 +108,30 @@ def mounted(monkeypatch: pytest.MonkeyPatch) -> set[Path]:
     return mounts
 
 
+@pytest.fixture
+def bound(monkeypatch: pytest.MonkeyPatch) -> dict[Path, Path]:
+    """Fake which bind mounts are mounted, as ``os.path.samefile()`` sees them.
+
+    No test can mount anything. While a bind mount is mounted, its mount point is the same
+    directory as its source, which is all the vault asks of one, so for each mount point here
+    this says so of its source, and of no other path. It compares any other two for real.
+
+    Returns:
+        Each mounted bind's mount point, with its source: none at first. Tests add and remove
+        them.
+    """
+    assert vault._samefile is os.path.samefile  # What the app asks.
+    binds: dict[Path, Path] = {}
+
+    def samefile(source: str, mount_point: Path) -> bool:
+        if Path(mount_point) in binds:
+            return Path(source) == binds[Path(mount_point)]
+        return os.path.samefile(source, mount_point)
+
+    monkeypatch.setattr(vault, "_samefile", samefile)
+    return binds
+
+
 def write_fstab(path: Path, *mount_points: Path, options: str = "defaults,nofail") -> None:
     """Write an fstab file that mounts a drive at each of some directories, as a system's does.
 
@@ -135,21 +160,6 @@ def write_bind(path: Path, source: Path, mount_point: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a") as file:
         file.write(f"{escaped(source)}\t{escaped(mount_point)}\tnone\tbind,nofail\t0\t0\n")
-
-
-def bind(source: Path, mount_point: Path) -> None:
-    """Have a bind mount's source and its mount point be one directory, as while it is mounted.
-
-    No test can mount anything, so the source becomes a symbolic link to the mount point
-    instead. Then ``os.path.samefile()`` finds the two the same directory, by device and inode,
-    which is all the vault asks of a bind mount.
-
-    Args:
-        source: The bind's source, which mustn't exist yet.
-        mount_point: Where it is mounted, a directory.
-    """
-    source.parent.mkdir(parents=True, exist_ok=True)
-    source.symlink_to(mount_point, target_is_directory=True)
 
 
 def escaped(path: Path) -> str:

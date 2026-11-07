@@ -511,6 +511,10 @@ can be on an external drive. Unlike the header cache, it is not disposable.
     reads as nothing mounted, even with something else mounted there. Running mail-archive from
     a systemd unit whose `ReadWritePaths=` or `BindPaths=` names an empty mount point, which
     systemd then binds onto itself, doesn't change that, for a drive's mount point or a bind's.
+    A mounted bind's source is then checked the same way: a bind mounted by hand from a
+    directory left on the internal disk, under a drive's mount point with nothing mounted,
+    counts as nothing mounted too, and the refusal names that drive's mount point. A bind of a
+    bind is followed up to eight deep.
   - A mount point that `/etc/fstab` doesn't list, such as one you mount by hand, isn't checked.
   - A vault that is already there opens whatever `/etc/fstab` says, even under a mount point
     with nothing mounted on it, and archive keeps using it. Such a vault is on the disk that

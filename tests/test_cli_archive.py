@@ -35,7 +35,7 @@ from mail_archive.core.sync import LOCK_DIR
 from mail_archive.core.vault import DB_FILE, MAILDIR, MARKER, open_vault, retired_accounts
 from mail_archive.credentials import store_password
 from mail_archive.demo.fake_server import FakeImapServer
-from tests.conftest import MemoryKeyring, bind, write_bind, write_fstab
+from tests.conftest import MemoryKeyring, write_bind, write_fstab
 from tests.messages import INVOICE, PLAIN, note
 from tests.test_cli import answer_prompts
 from tests.test_config import write_config
@@ -1689,6 +1689,7 @@ def test_remove_retires_the_id_of_a_vault_on_a_bind_mount_from_the_same_disk(
     tmp_path: Path,
     fstab: Path,
     mounted: set[Path],
+    bound: dict[Path, Path],
     memory_keyring: MemoryKeyring,
 ) -> None:
     """Such a bind mount has its parent's device, so ismount() takes ~/MailArchive for a plain
@@ -1701,7 +1702,7 @@ def test_remove_retires_the_id_of_a_vault_on_a_bind_mount_from_the_same_disk(
     assert main(["archive", "--account", "work"]) == 0  # Before fstab listed the bind mount.
     source = tmp_path / "srv" / "mail"
     write_bind(fstab, source, root)
-    bind(source, root)
+    bound[root] = source
     assert main(["archive", "--account", "work"]) == 0
     store_password("work", "secret")
 
@@ -1746,6 +1747,7 @@ def test_remove_refuses_while_a_bind_mounts_drive_isnt_plugged_in(
     tmp_path: Path,
     fstab: Path,
     mounted: set[Path],
+    bound: dict[Path, Path],
     memory_keyring: MemoryKeyring,
     capsys: pytest.CaptureFixture[str],
     kind: str,
@@ -1756,7 +1758,8 @@ def test_remove_refuses_while_a_bind_mounts_drive_isnt_plugged_in(
     refuses, naming the mount point, and leaves the config, the keychain and the vault as they
     were; once the drive is back and the bind mounted, it retires the id."""
     source, mount_point, root = _bind_vault(tmp_path, fstab, kind)
-    bind(source, mount_point)  # The drive is plugged in, and the bind mounted.
+    mounted.add(source.parent)  # The drive is plugged in, and the bind mounted.
+    bound[mount_point] = source
     _synced(servers)
     assert main(["archive", "--account", "work"]) == 0
     store_password("work", "secret")
@@ -1764,7 +1767,8 @@ def test_remove_refuses_while_a_bind_mounts_drive_isnt_plugged_in(
     before = vault_contents()
     records = (root / DB_FILE).read_bytes()
     drive = tmp_path / "drive"
-    source.unlink()  # Unplugged: the source goes with the drive, and so does the vault,
+    mounted.clear()  # Unplugged: the source goes with the drive, and so does the vault,
+    bound.clear()
     mount_point.rename(drive)
     mount_point.mkdir()  # leaving the bind's mount point behind, empty.
     capsys.readouterr()
@@ -1780,7 +1784,8 @@ def test_remove_refuses_while_a_bind_mounts_drive_isnt_plugged_in(
     assert list(mount_point.iterdir()) == []
     mount_point.rmdir()
     drive.rename(mount_point)  # Plugged in again, and the bind mounted.
-    bind(source, mount_point)
+    mounted.add(source.parent)
+    bound[mount_point] = source
     assert vault_contents() == before
     assert (root / DB_FILE).read_bytes() == records
     assert main(["account", "remove", "work"]) == 0
@@ -1823,5 +1828,49 @@ def test_something_else_mounted_at_a_bind_mounts_mount_point_stops_archive_and_r
     ) in capsys.readouterr().err
 
     assert list(mount_point.iterdir()) == []
+    assert config_path().read_text() == config_text
+    assert memory_keyring.passwords == {("mail-archive", "work"): "secret"}
+
+
+@pytest.mark.parametrize("kind", ["folder", "top"])
+def test_a_bind_mounted_by_hand_from_the_internal_disk_stops_archive_and_remove(
+    servers: dict[str, FakeImapServer],
+    tmp_path: Path,
+    fstab: Path,
+    mounted: set[Path],
+    bound: dict[Path, Path],
+    memory_keyring: MemoryKeyring,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+) -> None:
+    """With the drive unplugged, a directory can be left on the internal disk where the bind's
+    source would be, under the drive's empty mount point, and a bind mounted by hand from it
+    (mount --bind, or mount -a) shows it at the bind's mount point, which counted (round 4 of
+    #75). The source is checked as the vault's directory is: the drive's mount point has nothing
+    mounted, so archive refuses, naming it, and makes nothing, and remove refuses, leaving the
+    config and the keychain as they were."""
+    source, mount_point, root = _bind_vault(tmp_path, fstab, kind)
+    drive = source.parent
+    source.mkdir()  # Left on the internal disk, under the drive's empty mount point,
+    bound[mount_point] = source  # and bound by hand at the bind's mount point.
+    _synced(servers)
+    store_password("work", "secret")
+    config_text = config_path().read_text()
+    capsys.readouterr()
+
+    assert main(["archive", "--account", "work"]) == 1
+    assert capsys.readouterr().err == (
+        f"mail-archive: error: can't make the vault at {root}: {fstab} mounts its drive at "
+        f"{drive}, and nothing is mounted there, so the vault would be made on the disk that "
+        "holds that directory instead; mount the drive, then try again\n"
+    )
+    assert main(["account", "remove", "work"]) == 1
+    assert (
+        f"can't tell which accounts' mail the vault at {root} holds: {fstab} mounts its drive at "
+        f"{drive}, and nothing is mounted there; mount the drive, and if"
+    ) in capsys.readouterr().err
+
+    assert list(mount_point.iterdir()) == []
+    assert list(source.iterdir()) == []
     assert config_path().read_text() == config_text
     assert memory_keyring.passwords == {("mail-archive", "work"): "secret"}

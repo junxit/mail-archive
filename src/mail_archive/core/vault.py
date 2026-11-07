@@ -817,6 +817,14 @@ _FSTAB = Path("/etc/fstab")
 #: Tests replace it.
 _ismount: Callable[[Path], bool] = os.path.ismount
 
+#: Says whether two paths are one directory, by device and inode, as a bind mount's source and
+#: its mount point are while it is mounted. Tests replace it, since no test can mount.
+_samefile: Callable[[str, Path], bool] = os.path.samefile
+
+#: How many bind mounts deep a bind's source is followed, through other binds, before what is
+#: left counts as nothing mounted: farther than any real chain of binds goes.
+_BIND_DEPTH = 8
+
 
 def _enter(directory: Path) -> None:
     """Look a directory up as a path that goes into it does, so that an automount point mounts.
@@ -930,15 +938,21 @@ def _unmounted(directory: Path) -> str | None:
     The deepest mount point ``/etc/fstab`` lists that holds the directory, or is the directory,
     decides, as the directory is on whatever is mounted there; ``/`` is always mounted. Both are
     compared with their symbolic links followed, so a vault reached through a link, or a mount
-    point listed through one, is found. Whether a drive is mounted there is asked of the mount
-    point itself, as its entry says what is mounted there (:func:`_mounted`).
+    point listed through one, is found. Whether something is mounted there is asked of the
+    mount point itself, as its entry says what that is: a drive (:func:`_mounted`), or a bind
+    mount (:func:`_bound`). A mounted bind shows its source there, so the source is then
+    checked the same way, since it may be a directory left on the disk below a drive's mount
+    point with nothing mounted, as when a bind is mounted by hand while the drive isn't
+    (:func:`_unmounted_among`).
 
     Args:
         directory: The vault's directory, from the config file, whether or not it exists.
 
     Returns:
-        The mount point, as ``/etc/fstab`` spells it, while nothing is mounted there; else None,
-        as when no mount point but ``/`` holds the directory, or there's no ``/etc/fstab``.
+        The mount point, as ``/etc/fstab`` spells it, while nothing is mounted there: the one
+        that holds the directory, or, through a mounted bind, the one that holds its source.
+        Else None, as when no mount point but ``/`` holds the directory, or there's no
+        ``/etc/fstab``.
 
     Raises:
         VaultError: If ``/etc/fstab`` is there but can't be read, saying so and what to do; the
@@ -947,6 +961,25 @@ def _unmounted(directory: Path) -> str | None:
     listed = _fstab_mount_points(_FSTAB)
     if not listed:
         return None  # As on a usual macOS install: the directory isn't even looked at.
+    return _unmounted_among(listed, directory, 0)
+
+
+def _unmounted_among(listed: list[_MountPoint], directory: Path, depth: int) -> str | None:
+    """Find the mount point with nothing mounted that a directory is on, among fstab's entries.
+
+    As :func:`_unmounted` says. Through a mounted bind, its source is looked for among the other
+    entries, the bind itself set aside, as is each bind followed before it: a bind of a
+    directory onto itself is then decided by what holds that directory, and a loop of binds
+    ends. A chain of binds deeper than :data:`_BIND_DEPTH` counts as nothing mounted.
+
+    Args:
+        listed: The entries that may hold the directory.
+        directory: The directory, whether or not it exists.
+        depth: How many binds were followed to get here.
+
+    Returns:
+        The mount point, as ``/etc/fstab`` spells it, while nothing is mounted there; else None.
+    """
     target = Path(os.path.realpath(directory))
     deepest: tuple[Path, _MountPoint] | None = None
     for entry in listed:
@@ -958,13 +991,18 @@ def _unmounted(directory: Path) -> str | None:
     if deepest is None:
         return None
     resolved, entry = deepest
-    if resolved == Path("/") or _mounted(resolved, source=entry.source):
+    if resolved == Path("/"):
         return None
-    return entry.path
+    if entry.source is None:
+        return None if _mounted(resolved) else entry.path
+    if depth == _BIND_DEPTH or not _bound(resolved, entry.source):
+        return entry.path
+    others = [other for other in listed if other is not entry]
+    return _unmounted_among(others, Path(entry.source), depth + 1)
 
 
-def _mounted(mount_point: Path, *, source: str | None) -> bool:
-    """Say whether a drive is mounted at a mount point, so that what is under it is on the drive.
+def _mounted(mount_point: Path) -> bool:
+    """Say whether a drive is mounted at a mount point fstab lists for one.
 
     The mount point counts only once it can be gone into (:func:`_enter`). With
     ``x-systemd.automount`` in fstab, what is mounted there while the drive isn't plugged in is
@@ -973,34 +1011,47 @@ def _mounted(mount_point: Path, *, source: str | None) -> bool:
     looks up the mount point's parent through it (``..``), so asked first, it would wait for an
     unplugged drive as well, and the drive would be waited for twice.
 
-    Then, for a drive's entry, :data:`_ismount` tells a file system mounted there by its
-    device, which differs from the parent directory's. For an entry that is a bind mount, the
-    mount point counts only while it is the same directory as the bind's source, by device and
-    inode (``os.path.samefile()``): a mounted bind shows its source there, from the same disk or
-    another, so anything else mounted there isn't the bind. The mount point doesn't count while
-    the source can't be looked up, as on a drive that isn't plugged in, and an empty mount
-    point that systemd binds onto itself, as ``ReadWritePaths=`` and ``BindPaths=`` do to a
-    directory that isn't a mount point yet, is still that directory, with its parent's device,
-    so for a drive's entry and a bind's alike, nothing is mounted there. A source that isn't an
-    absolute path is passed over, since what it names would depend on this process's working
-    directory.
+    Then :data:`_ismount` tells a file system mounted there by its device, which differs from
+    the parent directory's. An empty mount point that systemd binds onto itself, as
+    ``ReadWritePaths=`` and ``BindPaths=`` do to a directory that isn't a mount point yet, is
+    still that directory, with its parent's device, so nothing is mounted there.
 
     Args:
         mount_point: The mount point, with its symbolic links followed.
-        source: For a bind mount's entry, the directory it mounts there; None for any other.
 
     Returns:
         True if a file system is mounted there, and can be gone into.
     """
     try:
         _enter(mount_point)
-        if source is None:
-            return _ismount(mount_point)
-        return os.path.isabs(source) and os.path.samefile(source, mount_point)
     except OSError:
-        # An automount point whose drive won't mount, as while it is unplugged, or a bind's
-        # source that can't be looked up, as on such a drive.
-        return False
+        return False  # An automount point whose drive won't mount, as while it is unplugged.
+    return _ismount(mount_point)
+
+
+def _bound(mount_point: Path, source: str) -> bool:
+    """Say whether a bind mount is mounted at a mount point fstab lists for one.
+
+    It is gone into first, as for a drive (:func:`_mounted`). Then the mount point counts only
+    while it is the same directory as the bind's source, by device and inode
+    (:data:`_samefile`): a mounted bind shows its source there, from the same disk or another,
+    so anything else mounted there isn't the bind, and an empty mount point that systemd binds
+    onto itself is still itself. It doesn't count while the source can't be looked up, as on a
+    drive that isn't plugged in. A source that isn't an absolute path is passed over, since what
+    it names would depend on this process's working directory.
+
+    Args:
+        mount_point: The mount point, with its symbolic links followed.
+        source: The directory the bind mounts there, from its entry.
+
+    Returns:
+        True if the bind is mounted there, and can be gone into.
+    """
+    try:
+        _enter(mount_point)
+        return os.path.isabs(source) and _samefile(source, mount_point)
+    except OSError:
+        return False  # Going in failed, or the source can't be looked up.
 
 
 def _unreachable(root: Path) -> str | None:
