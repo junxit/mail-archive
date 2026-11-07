@@ -59,6 +59,7 @@ import re
 import shutil
 import signal
 import sqlite3
+import sys
 import tempfile
 import threading
 from collections.abc import Callable, Iterable, Iterator
@@ -415,15 +416,18 @@ def temporary_demo(*, size: int = DEFAULT_SIZE, seed: int = DEFAULT_SEED) -> Ite
 
     The directory is made fresh, private to the user, in the system's temporary directory, its
     name starting with :data:`TEMPORARY_PREFIX`. It is removed however the block ends: normally,
-    by an exception, by Ctrl-C, and by SIGTERM or SIGHUP, which closing a terminal window sends,
-    even when a second one comes while it is being removed. SIGTERM and SIGHUP would end the
-    process without its ``finally`` blocks, so while the block runs each raises
-    ``SystemExit(128 + signal)``, 143 or 129, as a shell reports a process they ended; a signal
-    that is ignored, as under ``nohup``, or handled already, is left so, and the handlers come
-    back when the block ends (:data:`CLEANUP_SIGNALS`).
+    by an exception, by Ctrl-C, even a second one while it is being removed, and by SIGTERM or
+    SIGHUP, which closing a terminal window sends. SIGTERM and SIGHUP would end the process
+    without its ``finally`` blocks, so while the block runs the first of each raises
+    ``SystemExit(128 + signal)``, 143 or 129, as a shell reports a process they ended. The same
+    signal again ends the run at once, as it would without the demo, and so does one whose exit
+    Python can't raise, as in a weakref callback. A signal that is ignored, as under ``nohup``,
+    or handled already, is left so, and the handlers come back when the block ends
+    (:data:`CLEANUP_SIGNALS`).
 
-    SIGKILL can't be caught, so the directory records its owner's PID in :data:`OWNER_FILE`,
-    and each temporary demo first removes the directories that runs no longer running left.
+    A run that a signal ends at once, as SIGKILL does, can't remove its directory, so the
+    directory records its owner's PID in :data:`OWNER_FILE`, and each temporary demo first
+    removes the directories that runs no longer running left.
 
     Args:
         size: How many messages the demo is to hold.
@@ -515,6 +519,11 @@ def _exiting_on(signals: Iterable[signal.Signals]) -> Iterator[None]:
     ignored, or that has a handler already, keeps it. Each comes back when the block ends.
     Signals are handled only in the main thread, so elsewhere this changes nothing.
 
+    Python can't raise an exception out of a weakref callback or ``__del__``: it reports one
+    raised there as ignored, through ``sys.unraisablehook``, and goes on. So while the handlers
+    are in place, that hook sends the signal again, which its default now handles, and the run
+    ends at once rather than carry on (:func:`_exit_on_signal`).
+
     Args:
         signals: The signals.
 
@@ -527,15 +536,42 @@ def _exiting_on(signals: Iterable[signal.Signals]) -> Iterator[None]:
             if signal.getsignal(signum) is signal.SIG_DFL:
                 signal.signal(signum, _exit_on_signal)
                 replaced[signum] = signal.SIG_DFL
+    previous = sys.unraisablehook
+    hook = _signal_unless_raised(previous) if replaced else None
+    if hook is not None:
+        sys.unraisablehook = hook
     try:
         yield
     finally:
+        if hook is not None and sys.unraisablehook is hook:
+            sys.unraisablehook = previous
         for signum, handler in replaced.items():
             signal.signal(signum, handler)
 
 
+class _SignalExit(SystemExit):
+    """What SIGTERM or SIGHUP raises while a demo exists: ``SystemExit(128 + signal)``.
+
+    Attributes:
+        signum: The signal's number.
+    """
+
+    def __init__(self, signum: int) -> None:
+        """Make the exit for a signal.
+
+        Args:
+            signum: The signal's number.
+        """
+        super().__init__(128 + signum)
+        self.signum = signum
+
+
 def _exit_on_signal(signum: int, frame: FrameType | None) -> NoReturn:
     """End the run as the signal would, but by raising, so that ``finally`` blocks run.
+
+    The signal's default action comes back first, so the same signal again ends the run at
+    once, as it would without the demo; the next demo run's sweep then removes what that left
+    (:func:`remove_stale_demos`).
 
     Args:
         signum: The signal's number.
@@ -544,7 +580,30 @@ def _exit_on_signal(signum: int, frame: FrameType | None) -> NoReturn:
     Raises:
         SystemExit: Always, with 128 plus the signal's number.
     """
-    raise SystemExit(128 + signum)
+    signal.signal(signum, signal.SIG_DFL)
+    raise _SignalExit(signum)
+
+
+def _signal_unless_raised(
+    previous: Callable[[sys.UnraisableHookArgs], object],
+) -> Callable[[sys.UnraisableHookArgs], None]:
+    """Wrap ``sys.unraisablehook``, so that a signal's exit that Python couldn't raise, as in a
+    weakref callback or ``__del__``, still ends the run.
+
+    Args:
+        previous: The hook to pass every other exception to.
+
+    Returns:
+        The hook.
+    """
+
+    def hook(unraisable: sys.UnraisableHookArgs) -> None:
+        if isinstance(unraisable.exc_value, _SignalExit):
+            # Its handler put the signal's default back, so this ends the run at once.
+            signal.raise_signal(unraisable.exc_value.signum)
+        previous(unraisable)
+
+    return hook
 
 
 def _remove(root: Path) -> None:
