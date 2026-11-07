@@ -875,31 +875,43 @@ class _Unmounted:
         mount_point: Where, as fstab spells it once decoded.
         source: For a bind mount's entry, the directory it mounts there, as fstab spells it;
             None for a drive's.
+        denied: Why this user may not look the bind's source up, as the system words it, when
+            that is why it can't be told whether the bind is mounted; None otherwise.
     """
 
     mount_point: str
     source: str | None = None
+    denied: str | None = None
 
     @property
     def reason(self) -> str:
         """Say what isn't mounted, for a message."""
         if self.source is None:
             return f"{_FSTAB} mounts its drive at {self.mount_point}, and nothing is mounted there"
+        if self.denied is not None:
+            return (
+                f"{_FSTAB} binds {self.source} at {self.mount_point}, but {self.source} can't "
+                f"be looked up ({self.denied}), so it can't be told whether that bind is mounted"
+            )
         return (
             f"{_FSTAB} binds {self.source} at {self.mount_point}, and that bind isn't mounted there"
         )
 
     @property
     def outcome(self) -> str:
-        """Say what making a vault would do instead, after a comma."""
+        """Say what making a vault would do instead, after a comma, if that can be told."""
         if self.source is None:
             return ", so the vault would be made on the disk that holds that directory instead"
+        if self.denied is not None:
+            return ""
         return f", so the vault wouldn't be made in {self.source}"
 
     @property
     def remedy(self) -> str:
         """Say what to do about it."""
-        return "mount the drive" if self.source is None else "mount it"
+        if self.source is None:
+            return "mount the drive"
+        return "mount it" if self.denied is None else "give this user access to it"
 
 
 def _unescape(field: bytes) -> bytes:
@@ -1006,11 +1018,12 @@ def _unmounted_among(listed: list[_MountPoint], directory: Path, depth: int) -> 
     holds it decides: the source's own drive, or one mounted further down, along the
     directory's path (round 5 of #75). For a bind that isn't mounted, that path is looked for
     too, and a drive that isn't mounted there is named rather than the bind, since mounting the
-    drive comes first; with nothing wrong there, the bind is named. The bind itself is set
-    aside, as is each bind followed before it: a bind of a directory onto itself is then
-    decided by what holds that directory, and a loop of binds ends. A chain of binds deeper
-    than :data:`_BIND_DEPTH` counts as nothing mounted, as does a bind whose source isn't an
-    absolute path, which isn't followed.
+    drive comes first; with nothing wrong there, the bind is named. A bind whose source this
+    user may not look up counts as nothing mounted too, since it can't be told, and is named
+    with the error (round 5 of #75). The bind itself is set aside, as is each bind followed
+    before it: a bind of a directory onto itself is then decided by what holds that directory,
+    and a loop of binds ends. A chain of binds deeper than :data:`_BIND_DEPTH` counts as
+    nothing mounted, as does a bind whose source isn't an absolute path, which isn't followed.
 
     Args:
         listed: The entries that may hold the directory.
@@ -1038,7 +1051,10 @@ def _unmounted_among(listed: list[_MountPoint], directory: Path, depth: int) -> 
     bind = _Unmounted(entry.path, entry.source)
     if depth == _BIND_DEPTH or not os.path.isabs(entry.source):
         return bind
-    mounted = _bound(resolved, entry.source)
+    try:
+        mounted = _bound(resolved, entry.source)
+    except PermissionError as error:  # It can't be told: say so, rather than to mount it.
+        return _Unmounted(entry.path, entry.source, error.strerror or str(error))
     others = [other for other in listed if other is not entry]
     through = Path(entry.source) / target.relative_to(resolved)
     below = _unmounted_among(others, through, depth + 1)
@@ -1080,8 +1096,9 @@ def _bound(mount_point: Path, source: str) -> bool:
     while it is the same directory as the bind's source, by device and inode
     (:data:`_samefile`): a mounted bind shows its source there, from the same disk or another,
     so anything else mounted there isn't the bind, and an empty mount point that systemd binds
-    onto itself is still itself. It doesn't count while the source can't be looked up, as on a
-    drive that isn't plugged in.
+    onto itself is still itself. It doesn't count while the source can't be found, as on a
+    drive that isn't plugged in. One this user may not look up, as in a directory only root may
+    enter, is another matter: then it can't be told at all, which the caller says.
 
     Args:
         mount_point: The mount point, with its symbolic links followed.
@@ -1090,12 +1107,20 @@ def _bound(mount_point: Path, source: str) -> bool:
 
     Returns:
         True if the bind is mounted there, and can be gone into.
+
+    Raises:
+        PermissionError: If this user may not look the source up (EACCES or EPERM).
     """
     try:
         _enter(mount_point)
-        return _samefile(source, mount_point)
     except OSError:
-        return False  # Going in failed, or the source can't be looked up.
+        return False  # Going in failed, as for an automount point that won't mount.
+    try:
+        return _samefile(source, mount_point)
+    except PermissionError:
+        raise
+    except OSError:
+        return False  # The source can't be found, or is no directory.
 
 
 def _unreachable(root: Path) -> str | None:

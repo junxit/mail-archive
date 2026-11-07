@@ -1473,8 +1473,12 @@ def test_a_bind_mount_counts_while_its_mount_point_is_its_source(
 
         return stat
 
-    # Can't be read, as in a directory this user can't look into, or any other error.
-    for code in (errno.EACCES, errno.EIO, errno.ELOOP):
+    # This user may not look it up, as in a directory only root may enter: that is said.
+    for code in (errno.EACCES, errno.EPERM):
+        monkeypatch.setattr(vault_module.os, "stat", failing(code))
+        denied = vault_module._Unmounted(str(mount_point), str(source), os.strerror(code))
+        assert vault_module._unmounted(mount_point / "MailArchive") == denied
+    for code in (errno.EIO, errno.ELOOP):  # Any other error: the bind isn't mounted there.
         monkeypatch.setattr(vault_module.os, "stat", failing(code))
         assert vault_module._unmounted(mount_point / "MailArchive") == unbound
     monkeypatch.setattr(vault_module.os, "stat", real_stat)
@@ -1581,6 +1585,44 @@ def test_a_bind_that_isnt_mounted_is_named_after_a_drive_below_its_source(
     write_bind(fstab, itself, itself)
     mounted.clear()
     assert vault_module._unmounted(itself / "Mail") == vault_module._Unmounted(str(drive))
+
+
+def test_a_bind_whose_source_this_user_may_not_look_up_is_refused_saying_so(
+    tmp_path: Path, fstab: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the bind's source in a directory only root may enter, the bind may be mounted and
+    work, but it can't be told, so it still counts as nothing mounted: the vault isn't made
+    there, and account remove refuses. Each now names the source and the error, and says to give
+    this user access to it, rather than to mount a drive (round 5 of #75)."""
+    source = tmp_path / "srv" / "private" / "jade-mail"
+    source.mkdir(parents=True)
+    mount_point = Path.home() / "MailArchive"
+    mount_point.mkdir()
+    write_bind(fstab, source, mount_point)
+
+    def denied(first: str, second: Path) -> bool:
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), first)
+
+    monkeypatch.setattr(vault_module, "_samefile", denied)
+    why = (
+        f"{fstab} binds {source} at {mount_point}, but {source} can't be looked up "
+        f"({os.strerror(errno.EACCES)}), so it can't be told whether that bind is mounted"
+    )
+    with pytest.raises(VaultError) as made:
+        open_vault(mount_point, create=True)
+    assert str(made.value) == (
+        f"can't make the vault at {mount_point}: {why}; give this user access to it, then try again"
+    )
+    with pytest.raises(VaultError) as found:
+        open_vault(mount_point / "Mail")
+    assert str(found.value) == (
+        f"can't find the vault at {mount_point / 'Mail'}: {why}; give this user access to it, "
+        "then try again"
+    )
+    with pytest.raises(VaultError) as asked:
+        archived_accounts(mount_point, strict=True)
+    assert f"holds: {why}; give this user access to it, and if that vault" in str(asked.value)
+    assert list(mount_point.iterdir()) == []
 
 
 def test_a_bind_mount_counts_only_while_its_sources_drive_is_mounted(

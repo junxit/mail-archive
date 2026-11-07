@@ -1947,3 +1947,78 @@ def test_a_drive_below_a_bind_mounts_source_stops_archive_and_remove(
     assert main(["account", "remove", "work"]) == 0
     assert retired_rows() == [ORIGINAL]
     assert memory_keyring.passwords == {}
+
+
+def test_a_bind_whose_source_this_user_may_not_look_up_stops_archive_and_remove(
+    servers: dict[str, FakeImapServer],
+    tmp_path: Path,
+    fstab: Path,
+    memory_keyring: MemoryKeyring,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """/srv/private, which only root may enter, holds the bind's source, so this user reaches
+    the vault through the bind but can't look the source up, and it can't be told whether the
+    bind is mounted. Both still refuse, but they said "nothing is mounted there; mount the
+    drive", which can't help; they name the source and the error, and say to give this user
+    access to it (round 5 of #75). Nothing is made, and the config and keychain stay as they
+    were."""
+    source = tmp_path / "srv" / "private" / "jade-mail"
+    source.mkdir(parents=True)
+    mount_point = Path.home() / "MailArchive"
+    mount_point.mkdir()
+    write_bind(fstab, source, mount_point)
+    write_config(f'vault = "{mount_point}"\n' + WORK)
+
+    def denied(first: str, second: Path) -> bool:
+        raise PermissionError(errno.EACCES, "Permission denied", first)
+
+    monkeypatch.setattr(vault_module, "_samefile", denied)
+    _synced(servers)
+    store_password("work", "secret")
+    config_text = config_path().read_text()
+    why = (
+        f"{fstab} binds {source} at {mount_point}, but {source} can't be looked up (Permission "
+        "denied), so it can't be told whether that bind is mounted; give this user access to it"
+    )
+    capsys.readouterr()
+
+    assert main(["archive", "--account", "work"]) == 1
+    assert capsys.readouterr().err == (
+        f"mail-archive: error: can't make the vault at {mount_point}: {why}, then try again\n"
+    )
+    assert main(["account", "remove", "work"]) == 1
+    assert (
+        f"can't tell which accounts' mail the vault at {mount_point} holds: {why}, and if that "
+        "vault is gone for good"
+    ) in capsys.readouterr().err
+
+    assert list(mount_point.iterdir()) == []
+    assert config_path().read_text() == config_text
+    assert memory_keyring.passwords == {("mail-archive", "work"): "secret"}
+
+
+def test_a_binds_refusal_prints_its_source_inert(
+    servers: dict[str, FakeImapServer],
+    tmp_path: Path,
+    fstab: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """fstab's paths are decoded, so a bind's source can hold an escape sequence, a
+    right-to-left override or a line break, and a bind's refusal names it (round 5 of #75).
+    Each command prints it through safe_line() (D20), so it can't color the terminal, reorder
+    the line or forge another."""
+    source = tmp_path / f"srv{ESC}[31m{RLO}mail{chr(10)}x"  # Not there: the bind isn't mounted.
+    mount_point = Path.home() / "MailArchive"
+    mount_point.mkdir()
+    write_bind(fstab, source, mount_point)
+    write_config(f'vault = "{mount_point}"\n' + WORK)
+    _synced(servers)
+    capsys.readouterr()
+
+    for command in (["archive", "--account", "work"], ["account", "remove", "work"], ["doctor"]):
+        assert main(command) == 1
+        err = capsys.readouterr().err
+        assert ESC not in err and RLO not in err
+        assert err.count("\n") == 1, err
+        assert f"binds {tmp_path}/srv[31mmail x at {mount_point}, and that bind" in err

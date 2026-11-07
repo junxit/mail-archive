@@ -519,6 +519,10 @@ can be on an external drive. Unlike the header cache, it is not disposable.
     point with nothing mounted, counts as nothing mounted too, and so does a bind whose source
     holds a drive's mount point, with the vault on that drive, while the drive isn't mounted;
     the refusal names the drive's mount point. A bind of a bind is followed up to eight deep.
+    A bind whose source this user may not look up, as one in a directory only root may enter,
+    counts as nothing mounted too, since it can't be told whether the bind is mounted, even
+    when it is and the vault works through it: the refusal names the source and the error, and
+    giving this user access to the source puts it right.
   - A mount point that `/etc/fstab` doesn't list, such as one you mount by hand, isn't checked.
   - A vault that is already there opens whatever `/etc/fstab` says, even under a mount point
     with nothing mounted on it, and archive keeps using it. Such a vault is on the disk that

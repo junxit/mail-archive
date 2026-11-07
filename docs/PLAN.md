@@ -318,8 +318,10 @@ mail-archive/
   drive, while the drive isn't mounted; that mount point is the one named. For a bind that
   isn't mounted, the same path below the source is checked first, so a drive that isn't
   mounted there is named, as the one to mount; else the refusal says, in a bind's words, that
-  fstab binds the source at the mount point and the bind isn't mounted there. Binds of binds
-  are followed up to eight deep, each set aside, so a loop ends. `account remove` makes the same check before it decides whether the vault
+  fstab binds the source at the mount point and the bind isn't mounted there. With a source
+  this user may not look up (`EACCES`, `EPERM`), it can't be told whether the bind is mounted,
+  so that counts as nothing mounted too, and the refusal names the source and the error. Binds
+  of binds are followed up to eight deep, each set aside, so a loop ends. `account remove` makes the same check before it decides whether the vault
   holds an account's mail, and refuses while the drive isn't mounted, naming the mount point;
   `doctor` and `rebuild-index`, which make no vault, name it too when they find none. A vault
   already there opens either way, and archive keeps using it, though one an earlier build made
