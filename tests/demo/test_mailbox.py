@@ -518,10 +518,12 @@ def default_signals() -> Iterator[None]:
 def test_while_a_demo_exists_sigterm_and_sighup_end_the_run_by_raising(
     system_tmp: Path, default_signals: None
 ) -> None:
-    """Each raises SystemExit(128 + its number), so the directory's removal runs, and puts its
-    default back first, so the same signal again ends the run at once. The signals themselves
-    are sent in tests/test_cli_demo.py."""
+    """Each raises SystemExit(128 + its number), so the directory's removal runs. A second
+    SIGTERM then ends the run at once, as its default comes back first, while a second SIGHUP,
+    such as zsh sends a moment after the kernel's, is ignored, so the removal still finishes
+    (re-check of #77). The signals themselves are sent in tests/test_cli_demo.py."""
     hook = sys.unraisablehook
+    repeated = {signal.SIGTERM: signal.SIG_DFL, signal.SIGHUP: signal.SIG_IGN}
     with temporary_demo(size=MIN_SIZE):
         assert sys.unraisablehook is not hook
         for signum in CLEANUP_SIGNALS:
@@ -530,7 +532,7 @@ def test_while_a_demo_exists_sigterm_and_sighup_end_the_run_by_raising(
             with pytest.raises(SystemExit) as exit_info:
                 handler(signum, None)
             assert exit_info.value.code == 128 + signum
-            assert signal.getsignal(signum) is signal.SIG_DFL
+            assert signal.getsignal(signum) is repeated[signum]
     assert [signal.getsignal(signum) for signum in CLEANUP_SIGNALS] == [signal.SIG_DFL] * 2
     assert sys.unraisablehook is hook
     assert list(system_tmp.iterdir()) == []
@@ -574,13 +576,13 @@ def test_outside_the_main_thread_no_handler_is_touched(
 
 #: A demo run in a process of its own, whose SIGTERM comes while a weakref callback runs, where
 #: Python can only report the handler's SystemExit as ignored (review of #77, from its probe).
-SWALLOWED = f"""\
+SWALLOWED = """\
 import signal
 import weakref
 
 from mail_archive.demo import mailbox
 
-signal.signal(signal.SIGTERM, signal.SIG_DFL)
+signal.signal(signal.{signal}, signal.SIG_DFL)
 
 
 class Thing:
@@ -588,10 +590,10 @@ class Thing:
 
 
 def callback(ref):
-    signal.raise_signal(signal.SIGTERM)  # As if SIGTERM came while this callback ran.
+    signal.raise_signal(signal.{signal})  # As if it came while this callback ran.
 
 
-with mailbox.temporary_demo(size={MIN_SIZE}):
+with mailbox.temporary_demo(size={size}):
     thing = Thing()
     ref = weakref.ref(thing, callback)
     del thing
@@ -599,21 +601,24 @@ with mailbox.temporary_demo(size={MIN_SIZE}):
 """
 
 
-def test_a_signal_python_cant_raise_still_ends_the_run(tmp_path: Path) -> None:
-    """Python ignores an exception raised in a weakref callback or ``__del__``, so a SIGTERM
-    handled there would let the run carry on. The signal ends it anyway, at once, and the next
-    demo run's sweep removes what it left."""
+@pytest.mark.parametrize("signum", CLEANUP_SIGNALS, ids=lambda signum: signum.name)
+def test_a_signal_python_cant_raise_still_ends_the_run(
+    tmp_path: Path, signum: signal.Signals
+) -> None:
+    """Python ignores an exception raised in a weakref callback or ``__del__``, so a SIGTERM or
+    SIGHUP handled there would let the run carry on. The signal ends it anyway, at once, and
+    the next demo run's sweep removes what it left (reviews of #77, from their probes)."""
     tmp = tmp_path / "tmp"
     tmp.mkdir()
     ended = subprocess.run(  # noqa: S603 - runs this interpreter on code written above
-        [sys.executable, "-c", SWALLOWED],
+        [sys.executable, "-c", SWALLOWED.format(signal=signum.name, size=MIN_SIZE)],
         capture_output=True,
         check=False,
         cwd=ROOT,
         env={**os.environ, "TMPDIR": str(tmp)},
         text=True,
     )
-    assert ended.returncode == -signal.SIGTERM, ended.stderr
+    assert ended.returncode == -signum, ended.stderr
     assert "the run went on" not in ended.stdout
     assert "Exception ignored" not in ended.stderr
     (left,) = tmp.iterdir()

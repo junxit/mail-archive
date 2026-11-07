@@ -18,6 +18,7 @@ import tempfile
 import termios
 import time
 from pathlib import Path
+from typing import Any
 
 import keyring
 import pytest
@@ -392,9 +393,32 @@ def default_signals() -> None:
         signal.signal(signum, signal.SIG_DFL)
 
 
-def signal_a_demo_run(tmp: Path, signum: int) -> tuple[subprocess.Popen[str], str]:
+#: How long after the kernel's SIGHUP zsh, macOS's default shell, sends its foreground job its
+#: own, as their terminal closes: about 55 microseconds (re-check of #77, measured).
+ZSH_SECOND_HANGUP_NS = 55_000
+
+
+def send_signal(process: subprocess.Popen[Any], signum: int, *, times: int = 1) -> None:
+    """Send a process a signal, again about :data:`ZSH_SECOND_HANGUP_NS` later for each repeat,
+    as zsh repeats the kernel's SIGHUP."""
+    process.send_signal(signum)
+    for _ in range(times - 1):
+        again = time.perf_counter_ns() + ZSH_SECOND_HANGUP_NS
+        while time.perf_counter_ns() < again:  # Spin: a sleep can't be that short.
+            pass
+        process.send_signal(signum)
+
+
+def signal_a_demo_run(
+    tmp: Path, signum: int, *, times: int = 1
+) -> tuple[subprocess.Popen[str], str]:
     """Run ``mail-archive --demo --demo-size 20000 sync`` in a process of its own, with ``tmp``
     as its temporary directory, and send it a signal while the demo's first sync runs.
+
+    Args:
+        tmp: Its temporary directory.
+        signum: The signal.
+        times: How many times to send it, as :func:`send_signal` does.
 
     Returns:
         The process, ended, and what it wrote to stderr.
@@ -414,7 +438,7 @@ def signal_a_demo_run(tmp: Path, signum: int) -> tuple[subprocess.Popen[str], st
             assert process.poll() is None, process.communicate()
             assert time.monotonic() < deadline, "the demo's first sync never started"
             time.sleep(0.01)
-        process.send_signal(signum)
+        send_signal(process, signum, times=times)
         _, err = process.communicate(timeout=60)
     finally:
         if process.poll() is None:
@@ -424,16 +448,25 @@ def signal_a_demo_run(tmp: Path, signum: int) -> tuple[subprocess.Popen[str], st
 
 
 @pytest.mark.parametrize(
-    ("signum", "status"),
-    [(signal.SIGINT, 130), (signal.SIGTERM, 143), (signal.SIGHUP, 129)],
-    ids=["SIGINT", "SIGTERM", "SIGHUP"],
+    ("signum", "times", "status"),
+    [
+        (signal.SIGINT, 1, 130),
+        (signal.SIGTERM, 1, 143),
+        (signal.SIGHUP, 1, 129),
+        (signal.SIGHUP, 2, 129),
+    ],
+    ids=["SIGINT", "SIGTERM", "SIGHUP", "SIGHUP-twice-as-zsh-sends-it"],
 )
-def test_a_signal_in_a_real_run_removes_the_demo(tmp_path: Path, signum: int, status: int) -> None:
+def test_a_signal_in_a_real_run_removes_the_demo(
+    tmp_path: Path, signum: int, times: int, status: int
+) -> None:
     """A real Ctrl-C, SIGTERM or SIGHUP, while the demo's first sync runs, ends the run with
-    128 plus the signal's number, as a shell reports one, and leaves nothing behind."""
+    128 plus the signal's number, as a shell reports one, and leaves nothing behind. So does
+    SIGHUP twice, about 55 microseconds apart, as zsh sends it when its terminal closes: the
+    second is ignored (re-check of #77)."""
     tmp = tmp_path / "tmp"
     tmp.mkdir()
-    process, err = signal_a_demo_run(tmp, signum)
+    process, err = signal_a_demo_run(tmp, signum, times=times)
     assert process.returncode == status, err
     assert "Traceback" not in err
     assert list(tmp.iterdir()) == []
@@ -480,9 +513,12 @@ def read_some(fd: int) -> bytes:
         return b""
 
 
-def test_sighup_to_the_tui_removes_the_demo(tmp_path: Path) -> None:
+@pytest.mark.parametrize("times", [1, 2], ids=["once", "twice-as-zsh-sends-it"])
+def test_sighup_to_the_tui_removes_the_demo(tmp_path: Path, times: int) -> None:
     """Closing the terminal window sends the TUI SIGHUP: the run ends with 129, and the demo's
-    directory is gone. The real TUI, on a pseudo-terminal.
+    directory is gone. The real TUI, on a pseudo-terminal. Under zsh, macOS's default shell,
+    the job gets SIGHUP twice, about 55 microseconds apart: the second is ignored, so the
+    directory goes all the same (re-check of #77).
 
     The signal interrupts whichever of Textual's tasks is running, so asyncio may report that
     task's exception as the process ends; #7 routes the signal to ``app.exit()`` instead. That
@@ -511,7 +547,7 @@ def test_sighup_to_the_tui_removes_the_demo(tmp_path: Path) -> None:
             assert time.monotonic() < deadline, "the TUI never came up"
             shown += read_some(controller)
         assert list(tmp.glob(f"{TEMPORARY_PREFIX}*/{DATA_DIR}/{CACHE_FILE}"))
-        process.send_signal(signal.SIGHUP)
+        send_signal(process, signal.SIGHUP, times=times)
         deadline = time.monotonic() + 30
         while process.poll() is None:  # Read on, so that its output never blocks it.
             assert time.monotonic() < deadline, "the TUI didn't end on SIGHUP"
