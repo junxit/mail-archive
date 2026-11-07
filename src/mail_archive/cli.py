@@ -6,7 +6,8 @@ Exit codes: 0 on success, 1 on an error, 2 on a usage error, and 130 when interr
 ``doctor``, that it found a problem; and for ``rebuild-index``, that it left a file out, a
 record's file is missing or changed, or the vault holds mail of an id the config neither lists
 nor has retired. A ``--demo`` run that SIGTERM or SIGHUP stops exits with 143 or 129, once its
-demo is removed.
+demo is removed, or with 120 when its terminal window was closed, as Python can't flush its last
+output to a terminal that is gone.
 
 Every string from a server, folder names, vault paths and error messages included, is printed
 through ``safe_line()``, which keeps it to one line (docs/decisions.md, D20).

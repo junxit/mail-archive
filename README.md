@@ -110,7 +110,8 @@ uv run mail-archive --demo --demo-size 20000 --demo-seed 7 sync
 the system's temporary directory (`$TMPDIR`, named `mail-archive-demo-…`), and deletes it when
 the run ends, so one run never sees what another did. That holds on Ctrl-C, and on SIGTERM and
 SIGHUP (which closing the terminal window sends) too: such a run removes its directory, then
-exits with 143 or 129. A run killed outright, as by `kill -9`, or by the same signal a second
+exits with 143 or 129, or with 120 when its terminal window was closed, since Python can't
+write its last output to a terminal that is gone. A run killed outright, as by `kill -9`, or by the same signal a second
 time, can't, so its directory records the run's process id, and the next `--demo` run removes
 it once that process is gone. The run
 says `DEMO` first, on stderr. Nothing in it reads or changes your own config file, app data,
