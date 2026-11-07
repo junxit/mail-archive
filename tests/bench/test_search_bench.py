@@ -1,7 +1,11 @@
 """Benchmark: search over 50,000 generated messages stays under 50 ms at p95 (D15, #6).
 
-CI's bench job runs it (``uv run pytest -m bench``), over the corpus that
-:mod:`tests.bench.search_corpus` builds from the demo generator (#27).
+CI's bench job runs it (``uv run pytest -m bench``), over two corpora that
+:mod:`tests.bench.search_corpus` builds from the demo generator (#27): the usual one, and a
+vault-heavy one whose archived mail is mostly gone from the server, as after Phase 3 clears it.
+Each times the mix of queries warm, and cold: the first search after another connection
+commits to both databases, as a sync and an archive do, which drops the pages a search had
+read.
 """
 
 import sqlite3
@@ -11,15 +15,18 @@ from collections.abc import Iterator
 
 import pytest
 
-from mail_archive.core.db import CACHE, connect
+from mail_archive.core.db import CACHE, connect, transaction
 from mail_archive.core.search import search
 from mail_archive.core.state import Place, attach_vault
-from tests.bench.search_corpus import SIZE, build_corpus
+from mail_archive.core.vault import Vault
+from tests.bench.search_corpus import GONE, SIZE, build_corpus
 
 pytestmark = pytest.mark.bench
 
 #: A mix of what people search for: words, parts of words, accents, senders, recipients,
-#: phrases, operators with words, negation, filters alone, and a term too short for the index.
+#: phrases, operators with words, negation, filters alone, and a term too short for the index;
+#: then what reads the most rows: each state alone, common trigrams, and filters that match
+#: much of the mail.
 QUERIES = (
     "brisket",
     "isket",
@@ -39,60 +46,130 @@ QUERIES = (
     "state:vault receipt",
     "is:starred",
     "re",
+    "state:server",
+    "state:vault",
+    "-state:server",
+    "state:backup",
+    "the",
+    "ing",
+    "-the",
+    "-is:read",
+    "has:attachment",
 )
 
-#: How many times each query runs, after a warm-up.
+#: How many times each query runs warm, after a warm-up; and cold.
 RUNS = 20
+COLD_RUNS = 6
+
+#: D15's target, for p95.
+TARGET = 0.050
 
 
-@pytest.fixture(scope="module")
-def corpus(tmp_path_factory: pytest.TempPathFactory) -> Iterator[sqlite3.Connection]:
-    """Build the corpus once for the module.
+@pytest.fixture(scope="module", params=list(GONE), ids=str)
+def corpus(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[tuple[sqlite3.Connection, sqlite3.Connection, Vault, str]]:
+    """Build each corpus once for the module.
 
     Yields:
-        The header cache, with ``vault.db`` attached.
+        The header cache, with ``vault.db`` attached; another connection to the cache, for
+        commits; the vault; and the corpus's name.
     """
-    root = tmp_path_factory.mktemp("search-bench")
+    name = request.param
+    root = tmp_path_factory.mktemp(f"search-bench-{name}")
     started = time.perf_counter()
-    vault = build_corpus(root)
-    print(f"\nbuilt the {SIZE:,}-message corpus in {time.perf_counter() - started:.0f} s")
+    vault = build_corpus(root, gone=GONE[name])
+    print(f"\nbuilt the {name} {SIZE:,}-message corpus in {time.perf_counter() - started:.0f} s")
     cache = connect(root / "cache.db", CACHE)
+    other = connect(root / "cache.db", CACHE)
     try:
         with attach_vault(cache, vault):
-            yield cache
+            yield cache, other, vault, name
     finally:
+        other.close()
         cache.close()
 
 
+def p95(runs: list[float]) -> float:
+    """The 95th percentile of some timings."""
+    ordered = sorted(runs)
+    return ordered[round(len(ordered) * 0.95) - 1]
+
+
+def report(name: str, how: str, timings: dict[str, list[float]]) -> float:
+    """Print each query's timings and the p95 of them all.
+
+    Returns:
+        The p95 of every run.
+    """
+    every = [run for runs in timings.values() for run in runs]
+    print(f"\n  {name}, {how}:")
+    for query, runs in timings.items():
+        print(
+            f"    {query:<26} median {statistics.median(runs) * 1000:5.1f} ms, "
+            f"slowest {max(runs) * 1000:5.1f} ms"
+        )
+    print(f"    p95 of {len(every)} runs: {p95(every) * 1000:.1f} ms")
+    return p95(every)
+
+
 def test_search_over_50k_messages_is_under_50_ms_at_p95(
-    corpus: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+    corpus: tuple[sqlite3.Connection, sqlite3.Connection, Vault, str],
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Each query of the mix runs 20 times after a warm-up; p95 of every run is under 50 ms."""
+    cache, _, _, name = corpus
     timings: dict[str, list[float]] = {}
     for query in QUERIES:
-        search(corpus, query)  # The first run reads its pages from the disk.
+        search(cache, query)  # The first run reads its pages from the disk.
         runs = timings[query] = []
         for _ in range(RUNS):
             start = time.perf_counter()
-            search(corpus, query)
+            search(cache, query)
             runs.append(time.perf_counter() - start)
-    every = sorted(run for runs in timings.values() for run in runs)
-    p95 = every[round(len(every) * 0.95) - 1]
     with capsys.disabled():
-        for query, runs in timings.items():
-            print(
-                f"  {query:<26} median {statistics.median(runs) * 1000:5.1f} ms, "
-                f"slowest {max(runs) * 1000:5.1f} ms"
-            )
-        print(f"  p95 of {len(every)} runs: {p95 * 1000:.1f} ms")
-    assert p95 < 0.050
+        assert report(name, "warm", timings) < TARGET
 
 
-def test_the_corpus_has_mail_in_each_state(corpus: sqlite3.Connection) -> None:
-    """The timings cover each side of a search: server rows, archived or not, and only copies."""
+def test_the_first_search_after_a_commit_is_under_50_ms_at_p95(
+    corpus: tuple[sqlite3.Connection, sqlite3.Connection, Vault, str],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Before each run, another connection commits to the cache and to vault.db, as a sync and
+    an archive do, so each run reads what it needs again; p95 is still under 50 ms."""
+    cache, other, vault, name = corpus
+    vault_db = vault.open_db()
+    timings: dict[str, list[float]] = {}
+    try:
+        for query in QUERIES:
+            runs = timings[query] = []
+            for _ in range(COLD_RUNS):
+                with transaction(other):
+                    other.execute("UPDATE folders SET stale = stale")
+                with transaction(vault_db):
+                    vault_db.execute("UPDATE messages SET archived_at = archived_at WHERE id = 1")
+                start = time.perf_counter()
+                search(cache, query)
+                runs.append(time.perf_counter() - start)
+    finally:
+        vault_db.close()
+    with capsys.disabled():
+        assert report(name, "cold", timings) < TARGET
+
+
+def test_the_corpus_has_mail_in_each_state(
+    corpus: tuple[sqlite3.Connection, sqlite3.Connection, Vault, str],
+) -> None:
+    """The timings cover each side of a search: server rows, archived or not, and only copies,
+    which the vault-heavy corpus holds most of its archived mail as."""
+    cache, _, _, name = corpus
     places = {
         hit.state.place
         for query in ("lighthouse", "state:only")
-        for hit in search(corpus, query, limit=500).hits
+        for hit in search(cache, query, limit=500).hits
     }
     assert places == {Place.SERVER_ONLY, Place.IN_VAULT, Place.ONLY_COPY}
+    (gone,) = cache.execute(
+        "SELECT count(*) FROM vault.messages WHERE server_gone_at IS NOT NULL"
+    ).fetchone()
+    assert gone > (20_000 if name == "vault-heavy" else 500)

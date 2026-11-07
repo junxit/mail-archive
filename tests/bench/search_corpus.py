@@ -1,9 +1,11 @@
-"""The search benchmark's corpus: 50,000 generated messages, synced, partly archived and indexed.
+"""The search benchmark's corpora: 50,000 generated messages, synced, partly archived and indexed.
 
 The demo generator's work account (#27) is synced from the fake server into a header cache, so
 its headers are indexed as sync indexes them. Six in ten messages are archived, with their bodies
-indexed, and one in fifty of those then leaves the server, so the next complete sweep makes it
-an only copy.
+indexed, and some of those then leave the server, so the next complete sweep makes them only
+copies, which ``vault.db`` records as the CLI's sync does (``record_server_gone()``). The usual
+corpus loses one archived message in fifty; the vault-heavy one, as after Phase 3 clears a
+server, eight in ten.
 
 The archived messages' vault rows are written straight into ``vault.db``, as the archive job
 would record them, without their files: fsyncing 30,000 files would take most of the bench
@@ -13,12 +15,13 @@ would send them.
 """
 
 import hashlib
+from collections import defaultdict
 from pathlib import Path
 
 from mail_archive.core.db import CACHE, connect, transaction
 from mail_archive.core.models import SPECIAL_USE
 from mail_archive.core.search import BodyKey, index_body, read_document
-from mail_archive.core.state import attach_vault
+from mail_archive.core.state import attach_vault, record_server_gone
 from mail_archive.core.sync import sync_account
 from mail_archive.core.vault import (
     Vault,
@@ -36,14 +39,19 @@ ACCOUNT = "work"
 #: How many messages it holds.
 SIZE = 50_000
 
+#: Of every fifty archived messages, how many leave the server, by corpus: one in the usual
+#: corpus; forty, eight in ten, in the vault-heavy one.
+GONE = {"usual": 1, "vault-heavy": 40}
 
-def build_corpus(root: Path, *, size: int = SIZE, seed: int = 2026) -> Vault:
-    """Build the corpus in a directory: ``cache.db`` and a vault at ``vault/``.
+
+def build_corpus(root: Path, *, size: int = SIZE, seed: int = 2026, gone: int = 1) -> Vault:
+    """Build a corpus in a directory: ``cache.db`` and a vault at ``vault/``.
 
     Args:
         root: The directory, which must exist and be empty.
         size: How many messages to generate.
         seed: The generator's seed.
+        gone: Of every fifty archived messages, how many leave the server afterwards.
 
     Returns:
         The vault. The cache is ``root / "cache.db"``.
@@ -106,23 +114,29 @@ def build_corpus(root: Path, *, size: int = SIZE, seed: int = 2026) -> Vault:
                             internal_date,
                         ),
                     )
+            with attach_vault(cache, vault):
+                with transaction(cache):
+                    for name, uid, raw in archived:
+                        uidvalidity, identity, *_ = rows[(name, uid)]
+                        key = BodyKey.of(
+                            identity=identity, folder=name, uidvalidity=uidvalidity, uid=uid
+                        )
+                        if key is None:
+                            raise AssertionError(f"UID {uid} of {name} has no body key")
+                        index_body(cache, ACCOUNT, key, read_document(raw))
+            leaving: dict[str, list[int]] = defaultdict(list)
+            for number, (name, uid, _) in enumerate(archived):
+                if number % 50 < gone:
+                    leaving[name].append(uid)
+            for name, uids in leaving.items():
+                server.expunge(name, uids)
+            with server.connect() as session:
+                if not sync_account(session, cache, ACCOUNT).swept:
+                    raise AssertionError("the corpus's second sync didn't complete a sweep")
+            with attach_vault(cache, vault):
+                record_server_gone(cache, vault_db, ACCOUNT)
         finally:
             vault_db.close()
-        with attach_vault(cache, vault):
-            with transaction(cache):
-                for name, uid, raw in archived:
-                    uidvalidity, identity, *_ = rows[(name, uid)]
-                    key = BodyKey.of(
-                        identity=identity, folder=name, uidvalidity=uidvalidity, uid=uid
-                    )
-                    if key is None:
-                        raise AssertionError(f"UID {uid} of {name} has no body key")
-                    index_body(cache, ACCOUNT, key, read_document(raw))
-        for name, uid, _ in archived[::50]:
-            server.expunge(name, [uid])
-        with server.connect() as session:
-            if not sync_account(session, cache, ACCOUNT).swept:
-                raise AssertionError("the corpus's second sync didn't complete a sweep")
     finally:
         cache.close()
     return vault
