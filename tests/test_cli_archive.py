@@ -1697,13 +1697,16 @@ def test_remove_refuses_while_a_drives_mount_point_is_bound_onto_itself(
     """With the drive unmounted and its empty mount point bound onto itself, as systemd's
     ReadWritePaths= and BindPaths= do, the mount table lists the mount point, so remove took
     the vault for one never made (the re-check of #75). It refuses, naming the mount point, and
-    leaves the config and the keychain as they were; once the drive is back, it retires the id."""
+    leaves the config, the keychain and the vault as they were; once the drive is back, it
+    retires the id."""
     mount_point, root = _fstab_vault(tmp_path, fstab, kind)
     mounted.add(mount_point)
     _synced(servers)
     assert main(["archive", "--account", "work"]) == 0
     store_password("work", "secret")
     config_text = config_path().read_text()
+    before = vault_contents()
+    records = (root / DB_FILE).read_bytes()
     drive = tmp_path / "drive"
     mount_point.rename(drive)  # Unmounted: the drive goes, and its mount point stays, empty.
     mount_point.mkdir()
@@ -1723,6 +1726,8 @@ def test_remove_refuses_while_a_drives_mount_point_is_bound_onto_itself(
     mount_point.rmdir()
     drive.rename(mount_point)
     mounted.add(mount_point)
+    assert vault_contents() == before
+    assert (root / DB_FILE).read_bytes() == records
     assert main(["account", "remove", "work"]) == 0
     assert retired_rows() == [ORIGINAL]
     assert memory_keyring.passwords == {}
