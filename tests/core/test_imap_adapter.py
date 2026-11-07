@@ -1589,9 +1589,10 @@ def test_an_identity_reply_without_its_whole_header_is_left_out(
     line that looks whole, which the next line could still have continued. Those are left out
     too, unless the header is exactly as long as the message's RFC822.SIZE: then it is the
     whole message, one with no body and no blank line, which RFC 3501 returns without that
-    line, or an empty message. One byte short of the size, it is left out. A header that ends
-    in the blank line is whole, with lines ending in CRLF or in LF alone, and the blank line
-    alone means there is no Message-ID.
+    line. One byte short of the size, it is left out, and so is an empty header with a size of
+    0, which may be all a server sends for a message it can't read. A header that ends in the
+    blank line is whole, with lines ending in CRLF or in LF alone, and the blank line alone
+    means there is no Message-ID.
     """
     bodiless = b"Subject: No body\r\nMessage-ID: <no-body@example.com>"
     # Each reply's RFC822.SIZE and BODY[HEADER], as identity_reply() takes them.
@@ -1607,13 +1608,13 @@ def test_an_identity_reply_without_its_whole_header_is_left_out(
         (99, literal(b"Subject: Hi\r\n")),  # Cut before its Message-ID.
         (99, literal(b"Message-ID: <first@example.com>\r\n")),  # The next line could go on.
         (len(bodiless) + 1, literal(bodiless)),
+        (0, literal(b"")),  # Sized 0: maybe a message the server can't read.
     ]
     whole: list[tuple[int, bytes, str | None]] = [
         (99, literal(b"\r\n"), None),
         (99, literal(b"\n"), None),
         (99, literal(b"Message-ID: <lf@example.com>\n\n"), "<lf@example.com>"),
         (len(bodiless), literal(bodiless), "<no-body@example.com>"),
-        (0, literal(b""), None),  # An empty message.
     ]
     replies = [*unreadable, *((size, header) for size, header, _ in whole)]
     server.replies["UID FETCH"] = reply(
@@ -1946,6 +1947,60 @@ def test_a_sweep_completes_where_a_server_sends_nothing_for_no_matching_field(
     assert [message_id for _, _, message_id, _ in rows] == [
         message_id_of(mail[uid]) for uid in mail
     ]
+
+
+def test_a_message_sized_0_with_an_empty_header_fails_its_folder(
+    server: ScriptedServer,
+    session: ReadOnlyImapSession,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A server that sizes a message 0 and sends nothing for its header fails its folder.
+
+    ``RFC822.SIZE 0``, with ``{0}`` for the header fields and for the whole header alike, may be
+    all a server sends for a message it can't read. Taken for a whole message of no octets, it
+    would give UID 5 a minimal row with no Message-ID, so with no identity, and once #6 lands
+    its vault copy could show "only copy" while the message is still on the server (D9). So
+    UID 5 is unknown: its folder fails, the sweep isn't complete, and the rest of the folder is
+    cached. A real message of no octets fails its folder too.
+    """
+    server.replies["LIST"] = reply(b'* LIST (\\HasNoChildren) "/" INBOX\r\n')
+    server.replies["STATUS"] = reply(
+        b"* STATUS INBOX (MESSAGES 3 UIDNEXT 9 UIDVALIDITY 7 HIGHESTMODSEQ 40)\r\n"
+    )
+    headers = {
+        3: b"Message-ID: <three@example.com>\r\n\r\n",
+        5: b"",
+        6: b"Message-ID: <six@example.com>\r\n\r\n",
+    }
+
+    def fetch(tag: str, command: bytes) -> bytes:
+        lines = []
+        for sequence, (uid, header) in enumerate(sorted(headers.items()), start=1):
+            if uid not in uids_asked(command):
+                continue
+            size = 0 if uid == 5 else 99
+            if b"ENVELOPE" in command:
+                lines.append(header_reply(sequence, uid, section=literal(header), size=size))
+            else:
+                lines.append(
+                    b"* %d FETCH (UID %d RFC822.SIZE %d BODY[HEADER] %s)\r\n"
+                    % (sequence, uid, size, literal(header))
+                )
+        return b"".join(lines) + b"%s OK done\r\n" % tag.encode()
+
+    server.replies["UID FETCH"] = fetch
+    with contextlib.closing(db.connect(tmp_path / "cache.db", db.CACHE)) as cache:
+        with caplog.at_level(logging.WARNING, logger="mail_archive"):
+            result = sync_account(session, cache, "work")
+        rows = cache.execute("SELECT uid, message_id FROM server_messages ORDER BY uid").fetchall()
+    (inbox,) = [folder for folder in result.folders if folder.folder == "INBOX"]
+    assert inbox.error == (
+        "1 message couldn't be read, not even enough to identify it; the log says which"
+    )
+    assert "couldn't read UID 5 of INBOX, not even enough to identify it" in caplog.text
+    assert not result.swept
+    assert rows == [(3, "<three@example.com>"), (6, "<six@example.com>")]
 
 
 def nested(depth: int) -> bytes:

@@ -226,8 +226,8 @@ class ImapSession(Protocol):
             One row per message, in ascending UID order. UIDs that aren't in the folder are left
             out, and so is a message whose reply lacks what was asked for, or may have lost part
             of it: its header must end in the blank line that ends a header, or be exactly as
-            long as its RFC822.SIZE, as the whole of a message with no body and no blank line
-            is. No UIDs means no command and no rows.
+            long as its RFC822.SIZE, when that isn't 0, as the whole of a message with no body
+            and no blank line is. No UIDs means no command and no rows.
 
         Raises:
             ImapCommandError: If no folder is open.

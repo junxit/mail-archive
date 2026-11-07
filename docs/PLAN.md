@@ -397,23 +397,26 @@ each folder in an account:
    read from as the vault reads it, so no server's choice of fields decides it. The row,
    written with its batch, is marked `unreadable_headers`. A header that ends in the blank line
    that ends a header is whole, and so is one exactly as long as the message's RFC822.SIZE,
-   since then it is the whole message: one with no body and no blank line, which RFC 3501
-   returns without that line, though it includes it in every other header fetch. Any other
-   header gives no row either, so on a server whose RFC822.SIZE differs from the bytes, such a
-   bodiless message fails its folder. So the minimal fetch reads mail whose header rows can't
-   be read for want of that line: a message with none of the five fields asked for, on a
-   server that answers `HEADER.FIELDS` for it with an empty section, as go-imap's issue 774
-   reports Strato's does; every message, on a server that left the line out of every
-   `HEADER.FIELDS` answer, which would leave the cache without subjects, dates or flags; and,
-   on Dovecot, which adds the line even for a bodiless message, as the contract suite checks,
-   such a message whose last line, without a line break, is one of the fields asked for, when
-   Dovecot answers from its cache. Dovecot reads `BODY[HEADER]` from the message itself, as its
-   source reads. A minimal row holds no flags, dates or addresses, flag
-   changes leave it alone, the hourly flags fetch (step 4) doesn't ask for its flags, and only
-   the daily retry (step 6) fetches it again; `migrations/cache/0002_unreadable_headers.sql`
-   says what it holds. Its identity is computed as any row's is, so it matches the message's
-   other rows and its vault copy. Sync's output says how many such messages each folder holds,
-   on every run.
+   when that isn't 0, since then it is the whole message: one with no body and no blank line,
+   which RFC 3501 returns without that line, though it includes it in every other header fetch.
+   Any other header gives no row either, so on a server whose RFC822.SIZE differs from the
+   bytes, such a bodiless message fails its folder. So does a message sized 0 with an empty
+   header, which may be all a server sends for a message it can't read: a row from it would
+   give the message no Message-ID, and off Gmail no identity, so its vault copy could match no
+   copy on the server. A real message of no octets fails its folder too, a cost taken for that.
+   So the minimal fetch reads mail whose header rows can't be read for want of the blank line:
+   a message with none of the five fields asked for, on a server that answers `HEADER.FIELDS`
+   for it with an empty section, as go-imap's issue 774 reports Strato's does; every message,
+   on a server that left the line out of every `HEADER.FIELDS` answer, which would leave the
+   cache without subjects, dates or flags; and, on Dovecot, which adds the line even for a
+   bodiless message, as the contract suite checks, such a message whose last line, without a
+   line break, is one of the fields asked for, when Dovecot answers from its cache. Dovecot
+   reads `BODY[HEADER]` from the message itself, as its source reads. A minimal row holds no
+   flags, dates or addresses, flag changes leave it alone, the hourly flags fetch (step 4)
+   doesn't ask for its flags, and only the daily retry (step 6) fetches it again;
+   `migrations/cache/0002_unreadable_headers.sql` says what it holds. Its identity is computed
+   as any row's is, so it matches the message's other rows and its vault copy. Sync's output
+   says how many such messages each folder holds, on every run.
 4. **Flag changes.** `UID FETCH 1:* (FLAGS) (CHANGEDSINCE <modseq>)` when the server has CONDSTORE,
    from the HIGHESTMODSEQ the cache holds. Without it, `STATUS` can't see flag changes, so every
    message's flags are fetched once an hour, even when `STATUS` shows nothing changed.
