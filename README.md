@@ -129,6 +129,9 @@ connects to anything.
   and control characters.
 - **Archiving takes a while.** Each file is flushed to the disk as it is written, as in your own
   vault, so `--demo archive --account personal` takes about half a minute at the default size.
+- **Bigger demos need more memory.** The demo's servers hold all of their mail in memory, so a
+  run takes about 300 MB at the default size, and about 1 GB at `--demo-size 100000`, which
+  also takes about half a minute to start.
 
 Your own mail:
 
