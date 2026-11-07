@@ -1285,8 +1285,8 @@ _VAULT_NOT_ON_SERVER = (
     f"OR {VAULT_ON_SERVER_BY_MESSAGE_ID})",
 )
 
-#: The condition of a side that a term rules out whole, as ``state:only`` does the server side.
-#: SQLite can't read such a side through the index it is told to use, so it isn't read at all.
+#: The condition of a side that a term rules out whole, as ``state:only`` does the server side,
+#: which is then not read at all.
 _NEVER = "0"
 
 #: A statement that gives no rows.
@@ -1646,9 +1646,11 @@ class _Plan:
             prefix = f"WITH {_LEAD_BODIES}, {_LEAD_SERVER}"
             rows = "s0 CROSS JOIN server_messages s ON s.id = s0.id"
         else:
-            # The index by date gives the order, so the statement stops at a page.
+            # SQLite reads the present rows through their index by date, which gives the order,
+            # so the statement stops at a page. It isn't forced: without the index, as in a
+            # cache an earlier build made, the statement reads every row instead, and is slow.
             prefix = ""
-            rows = "server_messages s INDEXED BY server_messages_present_by_date"
+            rows = "server_messages s"
         folders = "CROSS JOIN folders f ON f.id = s.folder_id" if self.folders else ""
         conditions = " AND ".join(["1", *(bound.format("s.") for bound in bounds), *terms])
         statement = f"""
@@ -1671,7 +1673,8 @@ class _Plan:
             # Only rows with an INTERNALDATE, which is then their date.
             terms = [term.replace(_VAULT_DATE, "v.internal_date") for term in terms]
             when = "v.internal_date"
-            rows = f"{VAULT_SCHEMA}.messages AS v INDEXED BY messages_by_date"
+            # Through the index by date, as on the server side, unforced.
+            rows = f"{VAULT_SCHEMA}.messages AS v"
             # Ranges of the index, so that the statement stops at the floor.
             floor = [] if params["floor"] is None else ["v.internal_date > :floor"]
             dates = ["v.internal_date IS NOT NULL", *floor, *dates]
@@ -1687,7 +1690,7 @@ class _Plan:
                 # A row without an INTERNALDATE comes after every dated one.
                 dates = [f"(v.internal_date IS NULL OR ({' AND '.join(dates or ['1'])}))"]
             else:
-                rows = f"{VAULT_SCHEMA}.messages AS v INDEXED BY messages_undated"
+                rows = f"{VAULT_SCHEMA}.messages AS v"  # Through messages_undated.
                 dates = ["v.internal_date IS NULL"]
             dates.append(f"(:floor IS NULL OR {_VAULT_DATE} > :floor)")
         conditions = " AND ".join(["1", *terms])
@@ -1717,15 +1720,14 @@ class _Plan:
         """
         if side == "server":
             sql = (
-                "SELECT internal_date, id FROM server_messages "
-                "INDEXED BY server_messages_present_by_date WHERE present = 1 "
+                "SELECT internal_date, id FROM server_messages WHERE present = 1 "
                 "ORDER BY internal_date DESC, id LIMIT 1 OFFSET :skip"
             )
             return sql, {"skip": budget - 1}
         above = "" if floor is None else "AND internal_date > :floor "
         sql = (
             f"SELECT internal_date, id FROM {VAULT_SCHEMA}.messages "  # noqa: S608 - constants
-            f"INDEXED BY messages_by_date WHERE internal_date IS NOT NULL {above}"
+            f"WHERE internal_date IS NOT NULL {above}"
             "ORDER BY internal_date DESC, id LIMIT 1 OFFSET :skip"
         )
         return sql, {"skip": budget - 1, "floor": floor}
@@ -1937,10 +1939,10 @@ class _Plan:
 # each short list are CROSS JOINs, which SQLite never reorders, so that the list drives its join
 # instead of a scan of every row probing it.
 
-#: The bodies that match, with their keys, from the index that holds those alone.
+#: The bodies that match, with their keys.
 _LEAD_BODIES = """d0 AS MATERIALIZED (
     SELECT b.id, b.account, b.identity, b.folder, b.uidvalidity, b.uid, b.sha256
-    FROM temp.search_b0 CROSS JOIN bodies b INDEXED BY bodies_keys ON b.id = search_b0.id
+    FROM temp.search_b0 CROSS JOIN bodies b ON b.id = search_b0.id
 )"""
 
 #: The header cache's present rows that match, by their headers, or their message's body; the

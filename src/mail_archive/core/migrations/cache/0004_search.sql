@@ -156,10 +156,6 @@ CREATE UNIQUE INDEX bodies_by_place ON bodies (account, folder, uidvalidity, uid
     WHERE folder IS NOT NULL;
 CREATE UNIQUE INDEX bodies_by_sha256 ON bodies (account, sha256) WHERE sha256 IS NOT NULL;
 
--- Each body's keys by its row, for a search that starts from the bodies a word matches: far
--- fewer pages than the rows, which hold the headers too.
-CREATE INDEX bodies_keys ON bodies (id, account, identity, folder, uidvalidity, uid, sha256);
-
 CREATE VIRTUAL TABLE body_index USING fts5(
     subject, sender, recipients, body,
     content='', contentless_delete=1, tokenize='trigram remove_diacritics 1'
@@ -174,7 +170,6 @@ END;
 
 DROP TRIGGER bodies_unindexed;
 DROP TABLE body_index;
-DROP INDEX bodies_keys;
 DROP INDEX bodies_by_sha256;
 DROP INDEX bodies_by_place;
 DROP INDEX bodies_by_identity;

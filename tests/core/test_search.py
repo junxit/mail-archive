@@ -893,6 +893,19 @@ def test_short_terms_never_match_the_lists_syntax(tmp_path: Path) -> None:
         box.close()
 
 
+def test_search_finds_the_same_without_its_indexes_by_date(box: Mailbox) -> None:
+    """A cache or vault.db that this pull request's first build made has its schema versions
+    without the indexes search reads in date order: searching is slower, never wrong."""
+    queries = ("cafe", "-zzzzqq", "state:vault", "is:unread", "lu")
+    expected = {query: subjects(box, query) for query in queries}
+    with transaction(box.cache):
+        box.cache.execute("DROP INDEX server_messages_present_by_date")
+    with transaction(box.vault_db):
+        box.vault_db.execute("DROP INDEX messages_by_date")
+        box.vault_db.execute("DROP INDEX messages_undated")
+    assert {query: subjects(box, query) for query in queries} == expected
+
+
 def test_a_query_sqlite_cant_take_is_refused() -> None:
     """A NUL, or a surrogate on its own, as invalid UTF-8 in argv decodes to, is a QueryError
     before anything is run."""
