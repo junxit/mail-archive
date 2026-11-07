@@ -221,7 +221,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     remove.add_argument("id", help="the account's id")
-    remove.set_defaults(handler=_account_remove)
+    remove.set_defaults(handler=_account_remove, check=_named_account)
 
     test = actions.add_parser(
         "test",
@@ -232,7 +232,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     test.add_argument("id", nargs="?", help="the account's id (default: every account)")
-    test.set_defaults(handler=_account_test)
+    test.set_defaults(handler=_account_test, check=_named_account)
 
     sync = commands.add_parser(
         "sync",
@@ -253,7 +253,7 @@ def build_parser() -> argparse.ArgumentParser:
             "account, so it can't show a message as only in your vault"
         ),
     )
-    sync.set_defaults(handler=_sync)
+    sync.set_defaults(handler=_sync, check=_sync_accounts)
 
     archive = commands.add_parser(
         "archive",
@@ -286,7 +286,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=_day,
         help="only mail the server received before this day, written YYYY-MM-DD",
     )
-    archive.set_defaults(handler=_archive)
+    archive.set_defaults(handler=_archive, check=_archive_account)
 
     check = commands.add_parser(
         "doctor",
@@ -398,10 +398,15 @@ def _backends(args: argparse.Namespace) -> Iterator[Backends]:
     It is the user's own config file, app data dir, vault, keychain and servers, or with
     ``--demo`` the demo mailbox's: made for this run in a new temporary directory, which is
     removed when the run ends, on Ctrl-C, SIGTERM or SIGHUP too (docs/decisions.md, D12). This
-    is the only place the two differ.
+    is the only place the two differ. A demo run checks the command's usage against the demo's
+    config file before it builds the rest, which takes seconds.
 
     Yields:
         The run's backends.
+
+    Raises:
+        ConfigError: If the command names an account the demo doesn't have.
+        _UsageError: If the command's options can't go together.
     """
     if not args.demo:
         backends = Backends(
@@ -419,6 +424,8 @@ def _backends(args: argparse.Namespace) -> Iterator[Backends]:
     with temporary_demo(size=size, seed=seed) as demo:
         log = configure_logging(demo.backends.data_dir, verbose=args.verbose)
         try:
+            demo.write_config()
+            _check_usage(args, demo.backends)
             progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
             try:
                 demo.build(progress=progress)
@@ -564,8 +571,8 @@ def _check_usage(args: argparse.Namespace, backends: Backends) -> None:
     """Refuse a command whose arguments the config file alone shows can't work.
 
     A demo run checks this before it builds its demo, which takes seconds, so that a mistyped
-    command says so at once. The command checks the same again, with the same functions, as it
-    starts.
+    command says so at once. A command's check is one that the command makes again as it
+    starts, with the same error, so a run says the same with ``--demo`` or without.
 
     Raises:
         ConfigError: If the command names an account the config file doesn't list, or the
@@ -747,12 +754,23 @@ class _Progress:
 _MAX_PROBLEMS = 20
 
 
+def _archive_account(args: argparse.Namespace, config: Config) -> Account:
+    """Pick the account ``archive`` works on, and check its days.
+
+    Raises:
+        ConfigError: If no account has the id ``--account`` gives.
+        _UsageError: If ``--after`` isn't a day before ``--before``.
+    """
+    (account,) = _chosen(config, args.account, config.path)
+    if args.after is not None and args.before is not None and args.after >= args.before:
+        raise _UsageError("--after must be a day before --before")
+    return account
+
+
 def _archive(args: argparse.Namespace, backends: Backends) -> int:
     path = backends.config_path
     config = _load(path)
-    (account,) = _chosen(config, args.account, path)
-    if args.after is not None and args.before is not None and args.after >= args.before:
-        raise _UsageError("--after must be a day before --before")
+    account = _archive_account(args, config)
     with contextlib.closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
         problem = _unarchivable(cache, account.id, args.folder)
         if problem is not None:

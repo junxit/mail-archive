@@ -395,6 +395,26 @@ def test_a_built_demo_isnt_built_again(tmp_path: Path) -> None:
         DemoMailbox(tmp_path / "demo", size=MIN_SIZE, seed=SEED).build()
 
 
+def test_the_config_file_can_be_written_before_the_build(tmp_path: Path) -> None:
+    """So a caller can read the accounts at once, as the command line does to check a command's
+    usage; the build then keeps that file, and gives the same mailbox as one built at once."""
+    first = DemoMailbox(tmp_path / "first", size=MIN_SIZE, seed=SEED)
+    first.write_config()
+    config = load_config(first.backends.config_path, check_vault=False)
+    assert [account.id for account in config.accounts] == [one.id for one in ACCOUNTS]
+    assert config.vault == first.vault_root
+    assert not first.vault_root.exists()
+    written = first.backends.config_path.read_bytes()
+    first.write_config()  # Again: nothing changes.
+    first.build()
+    assert first.backends.config_path.read_bytes() == written
+    at_once = DemoMailbox(tmp_path / "at-once", size=MIN_SIZE, seed=SEED)
+    at_once.build()
+    assert mailbox_digest(first) == mailbox_digest(at_once)
+    with pytest.raises(ValueError, match="holds a demo mailbox already"):
+        DemoMailbox(tmp_path / "first", size=MIN_SIZE, seed=SEED).write_config()
+
+
 def test_the_build_reports_its_progress(tmp_path: Path) -> None:
     """As the sync and archive commands do."""
     events: list[object] = []

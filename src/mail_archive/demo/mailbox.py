@@ -255,6 +255,7 @@ class DemoMailbox:
             passwords=MemoryPasswords(),
             demo=True,
         )
+        self._config_written = False
 
     @property
     def vault_root(self) -> Path:
@@ -266,7 +267,8 @@ class DemoMailbox:
     ) -> None:
         """Make the demo mailbox: its servers, config file, header cache and vault.
 
-        The steps are in the module's docstring. The servers' call logs are cleared at the end,
+        The steps are in the module's docstring. The config file is written first, unless
+        :meth:`write_config` wrote it already. The servers' call logs are cleared at the end,
         so that they hold only what the run does.
 
         Args:
@@ -274,17 +276,17 @@ class DemoMailbox:
                 ``sync`` and ``archive`` commands report them.
 
         Raises:
-            ValueError: If the directory holds a config file, a vault or a header cache
-                already, as when it was built before.
+            ValueError: If the directory holds a vault or a header cache already, or a config
+                file that this demo didn't write, as when it was built before.
             OSError: If the directory or a file in it can't be written.
         """
-        made = (self.backends.config_path, self.vault_root, self.backends.data_dir / CACHE_FILE)
+        made = (self.vault_root, self.backends.data_dir / CACHE_FILE)
         if any(path.exists() for path in made):
             raise ValueError(f"{self.root} holds a demo mailbox already")
+        self.write_config()
         self.backends.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         sizes = account_sizes(self.size)
         plans = {demo.id: _plan(demo, sizes[demo.id], self.seed) for demo in ACCOUNTS}
-        self._write_config()
         accounts = {
             account.id: account for account in load_config(self.backends.config_path).accounts
         }
@@ -347,8 +349,23 @@ class DemoMailbox:
             with self.backends.open_session(account) as session:
                 return sync_account(session, cache, account.id, progress=progress)
 
-    def _write_config(self) -> None:
-        """Write the demo's config file: its vault and its accounts, private to the user."""
+    def write_config(self) -> None:
+        """Write the demo's config file: its vault and its accounts, private to the user.
+
+        :meth:`build` writes it, unless this did first. Written first, it lets a caller read
+        the demo's accounts at once, rather than after the seconds a build takes: the command
+        line checks a command's usage against them. Writing it again changes nothing.
+
+        Raises:
+            ValueError: If the directory holds a config file that this demo didn't write, as
+                when it was built before.
+            OSError: If the directory or the file can't be written.
+        """
+        if self._config_written:
+            return
+        if self.backends.config_path.exists():
+            raise ValueError(f"{self.root} holds a demo mailbox already")
+        self.root.mkdir(parents=True, exist_ok=True)
         document = tomlkit.document()
         for line in _CONFIG_COMMENT:
             document.add(tomlkit.comment(line))
@@ -369,6 +386,7 @@ class DemoMailbox:
             tables.append({name: value for name, value in fields.items() if value is not None})
         document["accounts"] = tables
         write_atomically(self.backends.config_path, tomlkit.dumps(document).encode(), mode=0o600)
+        self._config_written = True
 
     def _open_session(self, account: Account) -> ImapSession:
         """Open a session on an account's in-memory server: the demo's session factory.

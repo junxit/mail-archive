@@ -24,6 +24,7 @@ import pytest
 from keyring.backend import KeyringBackend
 from textual.pilot import Pilot
 
+from mail_archive import cli
 from mail_archive.cli import main
 from mail_archive.core.db import CACHE_FILE
 from mail_archive.demo import mailbox
@@ -422,6 +423,75 @@ def test_the_demo_options_need_demo(argv: list[str], capsys: pytest.CaptureFixtu
         main(argv)
     assert exit_info.value.code == 2
     assert "--demo-size and --demo-seed need --demo" in capsys.readouterr().err
+
+
+#: Commands that the demo's config file alone shows can't work, with the status each exits with
+#: and the end of its error.
+MISTYPED = {
+    "sync-folder-without-account": (
+        ["sync", "--folder", "INBOX"],
+        2,
+        "--folder needs --account, to say which account the folder is in",
+    ),
+    "sync-of-no-such-account": (
+        ["sync", "--account", "nosuch"],
+        1,
+        "accounts: there's no account with the id 'nosuch'",
+    ),
+    "archive-of-no-such-account": (
+        ["archive", "--account", "nosuch"],
+        1,
+        "accounts: there's no account with the id 'nosuch'",
+    ),
+    "archive-after-not-before-before": (
+        ["archive", "--account", "work", "--after", "2025-01-01", "--before", "2024-01-01"],
+        2,
+        "--after must be a day before --before",
+    ),
+    "account-test-of-no-such-account": (
+        ["account", "test", "nosuch"],
+        1,
+        "accounts: there's no account with the id 'nosuch'",
+    ),
+    "account-remove-of-no-such-account": (
+        ["account", "remove", "nosuch"],
+        1,
+        "accounts: there's no account with the id 'nosuch'",
+    ),
+}
+
+
+@pytest.mark.parametrize(("argv", "status", "error"), list(MISTYPED.values()), ids=list(MISTYPED))
+def test_a_usage_error_comes_before_the_build(
+    system_tmp: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    status: int,
+    error: str,
+) -> None:
+    """A mistyped command says so at once, rather than after the seconds that building the demo
+    takes, and with the error that the command itself gives once the demo is built."""
+    real_build = mailbox.DemoMailbox.build
+
+    def unbuilt(demo: mailbox.DemoMailbox, **options: object) -> None:
+        raise AssertionError("the demo was built before the command's usage was checked")
+
+    monkeypatch.setattr(mailbox.DemoMailbox, "build", unbuilt)
+    assert main([*TINY, *argv]) == status
+    early = capsys.readouterr().err.splitlines()[-1]
+    assert early.startswith("mail-archive: error: ")
+    assert early.endswith(error)
+    assert list(system_tmp.iterdir()) == []
+
+    # Without the early check, the command finds the same once the demo is built.
+    monkeypatch.setattr(mailbox.DemoMailbox, "build", real_build)
+    monkeypatch.setattr(cli, "_check_usage", lambda args, backends: None)
+    assert main([*TINY, *argv]) == status
+    late = capsys.readouterr().err.splitlines()[-1]
+    each_run = rf"{TEMPORARY_PREFIX}[^/]+"  # Its own directory.
+    assert re.sub(each_run, TEMPORARY_PREFIX, late) == re.sub(each_run, TEMPORARY_PREFIX, early)
+    assert list(system_tmp.iterdir()) == []
 
 
 @pytest.mark.parametrize("size", [str(MIN_SIZE - 1), str(MAX_SIZE + 1), "lots", "1e4", ""])
