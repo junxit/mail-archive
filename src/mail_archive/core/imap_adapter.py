@@ -1444,14 +1444,15 @@ def _whole_header(reply: dict[bytes, object], size: int) -> bytes:
 
     It must end in the blank line that ends a header (:func:`_ends_header`), or be exactly as
     long as the message's RFC822.SIZE, when that isn't 0: then it is the whole message, one with
-    no body and no blank line, which RFC 3501, section 6.4.5, returns without that line. Either
-    way nothing was cut from it. Anything else may have been cut short, and lost the Message-ID
-    or the end of it, so the message is left out, which is the safe side. So is one on a server
-    whose RFC822.SIZE differs from the bytes it sends (docs/PLAN.md §10), if its header has no
-    blank line. So is an empty header with an RFC822.SIZE of 0, which may be all a server sends
-    for a message it can't read: a row from it would say the message has no Message-ID, which
-    off Gmail gives it no identity, so its vault copy could match no copy on the server. Its
-    folder fails instead, as does a real message of no octets, a cost taken for that.
+    no body and no blank line, which RFC 3501, section 6.4.5, returns without that line, on a
+    server whose RFC822.SIZE counts the bytes it sends. Either way nothing was cut from it.
+    Anything else may have been cut short, and lost the Message-ID or the end of it, so the
+    message is left out, which is the safe side. So is one on a server whose RFC822.SIZE
+    differs from the bytes it sends (docs/PLAN.md §10), if its header has no blank line. So is
+    an empty header with an RFC822.SIZE of 0, which may be all a server sends for a message it
+    can't read: a row from it would say the message has no Message-ID, which off Gmail gives it
+    no identity, so its vault copy could match no copy on the server. Its folder fails instead,
+    as does a real message of no octets, a cost taken for that.
 
     Args:
         reply: The message's FETCH items.

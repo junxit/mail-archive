@@ -168,8 +168,9 @@ from there.
   mail-archive can't read, or with something it can't store, such as a number too large. Such a
   message still counts as on the server: sync fetches just its size and its header, reads its
   Message-ID from that (on Gmail, it fetches its X-GM-MSGID too), which is enough to identify
-  it, and caches only that, so the sweep can complete. The cache has no subject, sender, date or flags for it. A message that can't be read
-  even that far fails its folder, so no sweep completes while it stays on the server.
+  it, and caches only that, so the sweep can complete. The cache has no subject, sender, date or
+  flags for it. A message that can't be read even that far fails its folder, so no sweep
+  completes while it stays on the server.
   - **Asked again daily.** Once a day at most, a sync that has to open the folder anyway,
     because something changed there or its hourly flags fetch is due, asks for those headers
     again, and a message whose headers can be read now gets them. A sync that doesn't open the
