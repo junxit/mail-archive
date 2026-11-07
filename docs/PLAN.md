@@ -308,13 +308,15 @@ mail-archive/
   drive is unplugged; it comes first, since `os.path.ismount()` goes in too, so an unplugged
   drive is waited for once. Then `os.path.ismount()` must say so, or, for an entry whose
   options say `bind` or `rbind`, since a bind mount from the same file system has no device of
-  its own, Linux's `/proc/self/mountinfo` must list it (no other entry asks the table, which
-  also lists an empty mount point that systemd binds onto itself, as `ReadWritePaths=` and
-  `BindPaths=` do). `account remove` makes the same check before it decides whether the vault
-  holds an account's mail, and refuses while the drive isn't mounted, naming the mount point;
-  `doctor` and `rebuild-index`, which make no vault, name it too when they find none. A vault
-  already there opens either way, and archive keeps using it, though one an earlier build made
-  under a mount point with nothing mounted is on the disk below.
+  its own, the mount point must be the same directory as the entry's source
+  (`os.path.samefile()`), as it is only while the bind is mounted: not while the source is on
+  a drive that isn't plugged in, nor when systemd binds the empty mount point onto itself, as
+  `ReadWritePaths=` and `BindPaths=` do. `account remove` makes the same check before it
+  decides whether the vault holds an account's mail, and refuses while the drive isn't
+  mounted, naming the mount point; `doctor` and `rebuild-index`, which make no vault, name it
+  too when they find none. A vault already there opens either way, and archive keeps using it,
+  though one an earlier build made under a mount point with nothing mounted is on the disk
+  below.
 - **`cache.db` is disposable.** A re-sync and re-index rebuild it, the same way gmail-archiver's
   index works.
 - **File names follow MailVault's style:** a Maildir info suffix, then `.eml`

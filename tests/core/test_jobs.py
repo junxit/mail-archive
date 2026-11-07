@@ -1642,10 +1642,9 @@ from tests.core.test_jobs import plain_server, WHEN
 from tests.messages import INVOICE
 
 root, point = Path(sys.argv[1]), sys.argv[2]
-# As tests/conftest.py's fixtures have it, which a child doesn't inherit: no fstab, and no mount
-# table, so the machine's own never decide whether the vault can be made.
+# As tests/conftest.py's fixture has it, which a child doesn't inherit: no fstab, so the
+# machine's own never decides whether the vault can be made.
 vault_module._FSTAB = root / "etc" / "fstab"
-vault_module._MOUNTINFO = root / "proc" / "self" / "mountinfo"
 server = plain_server(3)
 server.add_message("Archive", INVOICE, internal_date=WHEN)
 count = 0

@@ -1,7 +1,7 @@
 """Isolation for every test: an in-memory keychain, and a throwaway home, config and data dir.
 
 Nothing in the suite may touch the real keychain, ``~/.config``, the app data dir or the vault,
-or depend on the machine's own ``/etc/fstab`` or mount table.
+or depend on the machine's own ``/etc/fstab``.
 """
 
 import logging
@@ -92,21 +92,6 @@ def fstab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return path
 
 
-@pytest.fixture(autouse=True)
-def mountinfo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Have the vault read Linux's mount table from tmp_path, where there's none until a test
-    writes it, as on macOS.
-
-    Returns:
-        The file the vault reads in place of ``/proc/self/mountinfo``. Its directory doesn't
-        exist yet.
-    """
-    assert vault._MOUNTINFO == Path("/proc/self/mountinfo")  # What the app reads.
-    path = tmp_path / "proc" / "self" / "mountinfo"
-    monkeypatch.setattr(vault, "_MOUNTINFO", path)
-    return path
-
-
 @pytest.fixture
 def mounted(monkeypatch: pytest.MonkeyPatch) -> set[Path]:
     """Fake which directories have a drive mounted on them, as ``os.path.ismount()`` sees it.
@@ -138,28 +123,37 @@ def write_fstab(path: Path, *mount_points: Path, options: str = "defaults,nofail
     path.write_text("\n".join(lines) + "\n")
 
 
-def write_mountinfo(path: Path, *mount_points: Path, onto_itself: bool = False) -> None:
-    """Write a mount table as Linux's ``/proc/self/mountinfo`` gives it, with ``/`` mounted, and
-    a directory of the same file system bind-mounted at each of some others.
+def write_bind(path: Path, source: Path, mount_point: Path) -> None:
+    """Add an fstab entry that bind-mounts a directory at another, as a system's does.
 
     Args:
-        path: The file, such as the ``mountinfo`` fixture's.
-        *mount_points: Where each is mounted. A space, tab, newline or backslash in one is
-            written as an octal escape, as the kernel writes it.
-        onto_itself: Bind each of them onto itself instead, as systemd's ``ReadWritePaths=``
-            and ``BindPaths=`` do to a directory that isn't a mount point yet.
+        path: The file, such as the ``fstab`` fixture's.
+        source: The directory mounted there. A space, tab, newline or backslash in it is
+            written as fstab's octal escape, as in the mount point.
+        mount_point: Where it is mounted.
     """
-    options = "rw,relatime shared:1 - ext4 /dev/sda1 rw,errors=remount-ro"
-    lines = [f"22 1 8:1 / / {options}"]
-    for number, mount_point in enumerate(mount_points, 40):
-        root = escaped(mount_point) if onto_itself else f"/srv/mail{number}"
-        lines.append(f"{number} 22 8:1 {root} {escaped(mount_point)} {options}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines) + "\n")
+    with path.open("a") as file:
+        file.write(f"{escaped(source)}\t{escaped(mount_point)}\tnone\tbind,nofail\t0\t0\n")
+
+
+def bind(source: Path, mount_point: Path) -> None:
+    """Have a bind mount's source and its mount point be one directory, as while it is mounted.
+
+    No test can mount anything, so the source becomes a symbolic link to the mount point
+    instead. Then ``os.path.samefile()`` finds the two the same directory, by device and inode,
+    which is all the vault asks of a bind mount.
+
+    Args:
+        source: The bind's source, which mustn't exist yet.
+        mount_point: Where it is mounted, a directory.
+    """
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.symlink_to(mount_point, target_is_directory=True)
 
 
 def escaped(path: Path) -> str:
-    """Write a path as fstab and Linux's mount table do.
+    """Write a path as fstab does.
 
     Args:
         path: The path.

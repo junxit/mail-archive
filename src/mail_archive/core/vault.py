@@ -787,12 +787,6 @@ _USER_DRIVE_ROOTS: tuple[Path, ...] = (Path("/media"), Path("/run/media"))
 #: usually stays behind as an empty directory while the drive isn't mounted. Tests replace it.
 _FSTAB = Path("/etc/fstab")
 
-#: Linux's table of what is mounted where, as this process sees it (proc(5)). It lists a bind
-#: mount from a directory on the same file system, which :data:`_ismount` takes for a plain
-#: directory, since it has no device of its own, so it is asked for an fstab entry that is a
-#: bind mount (:func:`_mounted`). macOS has none. Tests replace it.
-_MOUNTINFO = Path("/proc/self/mountinfo")
-
 #: Says whether a directory has a file system mounted on it, without reading a mount table.
 #: Tests replace it.
 _ismount: Callable[[Path], bool] = os.path.ismount
@@ -817,8 +811,8 @@ def _enter(directory: Path) -> None:
     os.stat(f"{directory}/")
 
 
-# The octal escapes of fstab and of Linux's mount table: a backslash and three octal digits
-# stand for one byte, as \040 does for a space and \011 for a tab in a mount point.
+# The octal escapes of fstab: a backslash and three octal digits stand for one byte, as \040
+# does for a space and \011 for a tab in a mount point.
 _ESCAPE = re.compile(rb"\\([0-7]{3})")
 
 # What separates an fstab line's fields for libmount, which mount(8) uses: spaces and tabs.
@@ -834,22 +828,22 @@ class _MountPoint:
 
     Attributes:
         path: Where it is, as fstab spells it once decoded.
-        bind: Its entry's options say ``bind`` or ``rbind``: a directory from elsewhere is
-            mounted there.
+        source: For a bind mount, whose entry's options say ``bind`` or ``rbind``, the
+            directory mounted there: the entry's first field, decoded. None for any other entry.
     """
 
     path: str
-    bind: bool
+    source: str | None
 
 
 def _unescape(field: bytes) -> bytes:
-    """Decode the octal escapes in a path from fstab or Linux's mount table, as libmount does.
+    """Decode the octal escapes in a field of fstab, as libmount does.
 
-    Each stands for its value modulo 256, the byte libmount stores, and the path ends at a NUL
+    Each stands for its value modulo 256, the byte libmount stores, and the field ends at a NUL
     byte, as libmount's C string does: one written ``\\000``, or ``\\400``, which is 256.
 
     Args:
-        field: The path, as the file spells it.
+        field: The field, such as a path, as the file spells it.
 
     Returns:
         Its bytes.
@@ -865,14 +859,14 @@ def _fstab_mount_points(path: Path) -> list[_MountPoint]:
     at spaces and tabs alone. Comments and blank lines are skipped, and so are entries with no
     real mount point: swap's, and any whose mount point isn't an absolute path, such as
     ``none``. Octal escapes, such as ``\\040`` for a space, are decoded (:func:`_unescape`), in
-    the mount options too, which are then split at commas.
+    the source and the mount options too, which are then split at commas.
 
     Args:
         path: The file: ``/etc/fstab``, or a test's.
 
     Returns:
         The mount points, in the file's order, each spelled as the file spells it once decoded,
-        and whether its entry is a bind mount; none when there's no such file.
+        with its source if its entry is a bind mount; none when there's no such file.
 
     Raises:
         VaultError: If the file is there but can't be read, saying so and what to do. It may
@@ -898,7 +892,9 @@ def _fstab_mount_points(path: Path) -> list[_MountPoint]:
         mount_point = os.fsdecode(_unescape(fields[1]))
         if mount_point.startswith("/"):
             options = _unescape(fields[3]).split(b",") if len(fields) > 3 else []
-            mount_points.append(_MountPoint(mount_point, not _BIND.isdisjoint(options)))
+            bind = not _BIND.isdisjoint(options)
+            source = os.fsdecode(_unescape(fields[0])) if bind else None
+            mount_points.append(_MountPoint(mount_point, source))
     return mount_points
 
 
@@ -936,12 +932,12 @@ def _unmounted(directory: Path) -> str | None:
     if deepest is None:
         return None
     resolved, entry = deepest
-    if resolved == Path("/") or _mounted(resolved, bind=entry.bind):
+    if resolved == Path("/") or _mounted(resolved, source=entry.source):
         return None
     return entry.path
 
 
-def _mounted(mount_point: Path, *, bind: bool) -> bool:
+def _mounted(mount_point: Path, *, source: str | None) -> bool:
     """Say whether a drive is mounted at a mount point, so that what is under it is on the drive.
 
     The mount point counts only once it can be gone into (:func:`_enter`). With
@@ -953,49 +949,31 @@ def _mounted(mount_point: Path, *, bind: bool) -> bool:
 
     Then :data:`_ismount` tells a file system mounted there by its device, which differs from
     the parent directory's. A bind mount from a directory on the same file system has the same
-    one, so for an fstab entry that is a bind mount, Linux's mount table (:data:`_MOUNTINFO`)
-    is asked as well when it says no. For any other entry it isn't: the table also lists an
+    one, so for an fstab entry that is a bind mount, the mount point counts as well while it is
+    the same directory as the bind's source, by device and inode (``os.path.samefile()``). It
+    doesn't while the source can't be looked up, as on a drive that isn't plugged in, and an
     empty mount point that systemd binds onto itself, as ``ReadWritePaths=`` and
-    ``BindPaths=`` do to a directory that isn't a mount point yet, while the drive isn't
-    mounted there. Such a bind has its parent's device, so :data:`_ismount` says no.
+    ``BindPaths=`` do to a directory that isn't a mount point yet, is still that directory,
+    with its parent's device, so for a drive's entry and a bind's alike, nothing is mounted
+    there. A source that isn't an absolute path is passed over, since what it names would
+    depend on this process's working directory.
 
     Args:
         mount_point: The mount point, with its symbolic links followed.
-        bind: Its fstab entry is a bind mount.
+        source: For a bind mount's entry, the directory it mounts there; None for any other.
 
     Returns:
         True if a file system is mounted there, and can be gone into.
     """
     try:
         _enter(mount_point)
+        return _ismount(mount_point) or (
+            source is not None and os.path.isabs(source) and os.path.samefile(source, mount_point)
+        )
     except OSError:
-        return False  # An automount point whose drive won't mount, as while it is unplugged.
-    return _ismount(mount_point) or (bind and str(mount_point) in _mount_table(_MOUNTINFO))
-
-
-def _mount_table(path: Path) -> frozenset[str]:
-    """List the mount points in a mount table such as Linux's ``/proc/self/mountinfo``.
-
-    Each line's fifth field is a mount point, with a space, tab, line feed or backslash in it
-    written as an octal escape, as in fstab (:func:`_unescape`).
-
-    Args:
-        path: The table: :data:`_MOUNTINFO`, or a test's.
-
-    Returns:
-        The mount points; none when the table can't be read, as on macOS, which has none. Then
-        :data:`_ismount` alone decides, which takes a bind mount from the same file system for
-        nothing mounted: the safe way to be wrong.
-    """
-    try:
-        data = path.read_bytes()
-    except OSError:
-        return frozenset()
-    return frozenset(
-        os.fsdecode(_unescape(fields[4]))
-        for fields in (line.split(b" ") for line in data.split(b"\n"))
-        if len(fields) > 4
-    )
+        # An automount point whose drive won't mount, as while it is unplugged, or a bind's
+        # source that can't be looked up, as on such a drive.
+        return False
 
 
 def _unreachable(root: Path) -> str | None:

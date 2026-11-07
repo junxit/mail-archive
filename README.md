@@ -502,16 +502,13 @@ can be on an external drive. Unlike the header cache, it is not disposable.
     by default, then fails, and a command makes more than one such look before it refuses, so
     `archive`, `account remove`, `doctor` and `rebuild-index` can each take minutes to say so.
     `x-systemd.device-timeout=` in the entry's options shortens each wait.
-  - A bind mount from a directory on the same disk has no device of its own, so for an entry
-    whose options say `bind` or `rbind`, archive also looks for its mount point in Linux's
-    `/proc/self/mountinfo`. It doesn't for any other entry: when mail-archive runs from a
-    systemd unit whose `ReadWritePaths=` or `BindPaths=` names a directory that isn't a mount
-    point yet, systemd binds that directory onto itself, so the table lists a drive's mount
-    point while the drive isn't mounted. For a bind mount's own entry, such a unit can still
-    make its mount point look mounted while the bind isn't. Where the table can't be read, as
-    without `/proc`, a bind mount from the same disk reads as nothing mounted: archive won't
-    make a vault under it, and `account remove` refuses for one already there. To remove an
-    account then, point the `vault` key at the bind mount's source for the removal.
+  - A bind mount, an entry whose options say `bind` or `rbind`, counts as mounted while its
+    mount point is the same directory as its source, the entry's first field. So one from a
+    directory on the same disk is found, though it has no device of its own; and while the
+    bind isn't mounted, as when its source is on a drive that isn't plugged in, its mount point
+    reads as nothing mounted. Running mail-archive from a systemd unit whose `ReadWritePaths=`
+    or `BindPaths=` names an empty mount point, which systemd then binds onto itself, doesn't
+    change that, for a drive's mount point or a bind's.
   - A mount point that `/etc/fstab` doesn't list, such as one you mount by hand, isn't checked.
   - A vault that is already there opens whatever `/etc/fstab` says, even under a mount point
     with nothing mounted on it, and archive keeps using it. Such a vault is on the disk that

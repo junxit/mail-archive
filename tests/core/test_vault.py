@@ -13,10 +13,11 @@ import os
 import sqlite3
 import time
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -62,7 +63,7 @@ from mail_archive.core.vault import (
 )
 from mail_archive.demo.fake_server import FakeImapServer
 from tests.archiving import ACCOUNT, archive, bases, sync, vault_files
-from tests.conftest import escaped, write_fstab, write_mountinfo
+from tests.conftest import bind, write_bind, write_fstab
 from tests.messages import INVOICE, NEWSLETTER, PLAIN, note
 
 SHA = "0123456789abcdef" * 4
@@ -1047,25 +1048,26 @@ def test_fstab_is_read_as_mount_reads_it(fstab: Path) -> None:
 
 def test_an_fstab_entry_is_a_bind_mount_when_its_options_say_bind_or_rbind(fstab: Path) -> None:
     """Among its options, split at commas once their octal escapes are decoded, as mount(8)
-    reads them; an option that only holds the word, or an entry with no options, isn't one."""
+    reads them; an option that only holds the word, or an entry with no options, isn't one. A
+    bind mount's source is its first field, decoded the same way; another entry has none."""
     fstab.parent.mkdir()
     fstab.write_bytes(
         b"/srv/a /mnt/bind none bind 0 0\n"
         b"/srv/b /mnt/rbind none nofail,rbind,x-systemd.requires=/srv 0 0\n"
-        b"/srv/c /mnt/escaped none ro\\054bind 0 0\n"  # \054 is a comma.
+        b"/srv/my\\040c /mnt/escaped none ro\\054bind 0 0\n"  # \054 is a comma.
         b"LABEL=D /mnt/drive ext4 defaults,nofail 0 2\n"
         b"LABEL=E /mnt/unbindable ext4 make-unbindable,x-bind 0 2\n"
         b"LABEL=F /mnt/bare ext4\n"
         b"/srv/g /mnt/upper none BIND 0 0\n"
     )
-    assert [(entry.path, entry.bind) for entry in vault_module._fstab_mount_points(fstab)] == [
-        ("/mnt/bind", True),
-        ("/mnt/rbind", True),
-        ("/mnt/escaped", True),
-        ("/mnt/drive", False),
-        ("/mnt/unbindable", False),
-        ("/mnt/bare", False),
-        ("/mnt/upper", False),  # mount(8) takes options in their letter case.
+    assert [(entry.path, entry.source) for entry in vault_module._fstab_mount_points(fstab)] == [
+        ("/mnt/bind", "/srv/a"),
+        ("/mnt/rbind", "/srv/b"),
+        ("/mnt/escaped", "/srv/my c"),
+        ("/mnt/drive", None),
+        ("/mnt/unbindable", None),
+        ("/mnt/bare", None),
+        ("/mnt/upper", None),  # mount(8) takes options in their letter case.
     ]
 
 
@@ -1382,147 +1384,142 @@ def test_a_mount_point_is_gone_into_before_ismount_is_asked(
     """ismount() looks up the mount point's .. through it, which goes in too, so with an
     automount point's drive unplugged, asking it first made each check wait for systemd's device
     timeout twice (the re-check of #75). Going in comes first, and once it fails nothing else is
-    asked; once it succeeds, ismount() is, and when it says no, the mount table, only for a bind
-    mount's entry."""
+    asked; once it succeeds, ismount() is, and when it says no, whether the mount point is the
+    bind's source, only for a bind mount's entry."""
     mount_point = tmp_path / "mnt" / "backup"
     mount_point.mkdir(parents=True)
+    source = tmp_path / "srv" / "mail"
     root = mount_point / "MailArchive"
-    asked: list[tuple[str, Path]] = []
+    asked: list[tuple[str, ...]] = []
     plugged_in = False
     has_a_device = True
 
     def enter(directory: Path) -> None:
-        asked.append(("enter", directory))
+        asked.append(("enter", str(directory)))
         if not plugged_in:
             raise OSError(errno.ENOENT, os.strerror(errno.ENOENT), str(directory))
 
     def ismount(path: Path) -> bool:
-        asked.append(("ismount", Path(path)))
+        asked.append(("ismount", str(path)))
         return has_a_device
 
-    def mount_table(path: Path) -> frozenset[str]:
-        asked.append(("mount table", path))
-        return frozenset({str(mount_point)})
+    def samefile(first: str, second: Path) -> bool:
+        asked.append(("samefile", str(first), str(second)))
+        return True
 
     monkeypatch.setattr(vault_module, "_enter", enter)
     monkeypatch.setattr(vault_module, "_ismount", ismount)
-    monkeypatch.setattr(vault_module, "_mount_table", mount_table)
+    monkeypatch.setattr(vault_module.os.path, "samefile", samefile)
     write_fstab(fstab, mount_point, options="noauto,nofail,x-systemd.automount")
     assert vault_module._unmounted(root) == str(mount_point)
-    assert asked == [("enter", mount_point)]
+    assert asked == [("enter", str(mount_point))]
 
     plugged_in = True
     asked.clear()
     assert vault_module._unmounted(root) is None
-    assert asked == [("enter", mount_point), ("ismount", mount_point)]
+    assert asked == [("enter", str(mount_point)), ("ismount", str(mount_point))]
 
-    has_a_device = False  # As a bind mount from the same disk: the table lists it.
-    write_fstab(fstab, mount_point, options="bind")
+    has_a_device = False  # As a bind mount from the same disk: the mount point is its source.
+    write_fstab(fstab)
+    write_bind(fstab, source, mount_point)
     asked.clear()
     assert vault_module._unmounted(root) is None
     assert asked == [
-        ("enter", mount_point),
-        ("ismount", mount_point),
-        ("mount table", vault_module._MOUNTINFO),
+        ("enter", str(mount_point)),
+        ("ismount", str(mount_point)),
+        ("samefile", str(source), str(mount_point)),
     ]
 
-    write_fstab(fstab, mount_point)  # A drive's entry: the table isn't asked.
+    write_fstab(fstab, mount_point)  # A drive's entry: nothing more is asked.
     asked.clear()
     assert vault_module._unmounted(root) == str(mount_point)
-    assert asked == [("enter", mount_point), ("ismount", mount_point)]
+    assert asked == [("enter", str(mount_point)), ("ismount", str(mount_point))]
 
 
-def test_linuxs_mount_table_is_read_as_the_kernel_writes_it(mountinfo: Path) -> None:
-    """Each line's fifth field is a mount point, its octal escapes decoded as fstab's are; a
-    table that isn't there, as on macOS, or can't be read, lists nothing."""
-    mountinfo.parent.mkdir(parents=True)
-    mountinfo.write_bytes(
-        b"22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw,errors=remount-ro\n"
-        b"23 22 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw\n"
-        b"41 22 8:1 /srv/mail /home/jade/My\\040Mail rw,relatime shared:1 - ext4 /dev/sda1 rw\n"
-        b"42 22 0:52 / /mnt/back\\134slash\\011tab rw,relatime shared:30 - autofs systemd-1 rw\n"
-    )
-    assert vault_module._mount_table(mountinfo) == {
-        "/",
-        "/proc",
-        "/home/jade/My Mail",
-        "/mnt/back\\slash\ttab",
-    }
-    assert vault_module._mount_table(mountinfo.parent / "missing") == frozenset()
-    assert vault_module._mount_table(mountinfo.parent) == frozenset()  # A directory.
-
-
-def test_a_bind_mount_from_the_same_disk_is_found_in_linuxs_mount_table(
-    tmp_path: Path, fstab: Path, mountinfo: Path, mounted: set[Path]
+def test_a_bind_mount_counts_while_its_mount_point_is_its_source(
+    tmp_path: Path, fstab: Path, mounted: set[Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """It has the same device as its parent, so ismount() takes it for a plain directory; the
-    mount table lists it. So the vault is made there, and account remove reads it, rather than
-    refuse for good (the review of #75). Without the table, as without /proc, it reads as
-    nothing mounted: no vault is made, the safe way to be wrong."""
-    source = tmp_path / "srv" / "mail"
-    source.mkdir(parents=True)
+    """A bind mount from the same disk has its parent's device, so ismount() takes it for a
+    plain directory; while it is mounted, its mount point is the same directory as its source,
+    by device and inode. So the vault is made there, and account remove reads it, rather than
+    refuse for good (the review of #75), with no mount table to read. Its source missing, or
+    another directory than the mount point, or one that can't be looked up, whatever the error,
+    means nothing is mounted there (the re-check of #75), and so does a relative source."""
+    source = tmp_path / "srv" / "my mail"  # Written \040 in fstab.
     mount_point = Path.home() / "Mail Archive"
     mount_point.mkdir()
-    fstab.parent.mkdir()
-    fstab.write_text(f"{escaped(source)} {escaped(mount_point)} none bind 0 0\n")
-    assert vault_module._unmounted(mount_point) == str(mount_point)  # ismount() alone: no.
+    write_bind(fstab, source, mount_point)
+    assert vault_module._unmounted(mount_point) == str(mount_point)  # No source at all.
+    source.mkdir(parents=True)
+    assert vault_module._unmounted(mount_point) == str(mount_point)  # Another directory.
+    source.rmdir()
 
-    write_mountinfo(mountinfo, mount_point)
+    bind(source, mount_point)
     assert vault_module._unmounted(mount_point) is None
     assert (open_vault(mount_point, create=True).root / MARKER).is_file()
     assert vault_module._unreachable(mount_point) is None
     assert archived_accounts(mount_point, strict=True) == frozenset()
 
-    mountinfo.unlink()
-    mountinfo.mkdir()  # A table that can't be read.
-    assert vault_module._unmounted(mount_point / "MailArchive") == str(mount_point)
+    real_stat = os.stat
+
+    def failing(code: int) -> Callable[..., os.stat_result]:
+        def stat(path: object, *args: Any, **kwargs: Any) -> os.stat_result:
+            if str(path) == str(source):
+                raise OSError(code, os.strerror(code), str(path))
+            return real_stat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+        return stat
+
+    # Can't be read, as in a directory this user can't look into, or any other error.
+    for code in (errno.EACCES, errno.EIO, errno.ELOOP):
+        monkeypatch.setattr(vault_module.os, "stat", failing(code))
+        assert vault_module._unmounted(mount_point / "MailArchive") == str(mount_point)
+    monkeypatch.setattr(vault_module.os, "stat", real_stat)
+
+    write_fstab(fstab)  # A relative source names something else in each working directory.
+    write_bind(fstab, source.relative_to(tmp_path), mount_point)
+    monkeypatch.chdir(tmp_path)  # Where it would name the bound source.
+    assert vault_module._unmounted(mount_point) == str(mount_point)
 
 
-def test_a_drives_mount_point_that_systemd_binds_onto_itself_has_nothing_mounted(
-    tmp_path: Path, fstab: Path, mountinfo: Path, mounted: set[Path]
+def test_a_bind_mount_from_a_drive_that_isnt_plugged_in_has_nothing_mounted(
+    tmp_path: Path, fstab: Path, mounted: set[Path]
 ) -> None:
-    """systemd's ReadWritePaths= and BindPaths= bind a directory that isn't a mount point yet
-    onto itself, so the mount table lists the drive's mount point while the drive isn't mounted.
-    Only a bind mount's entry asks the table (the re-check of #75): for a drive's, ismount()
-    decides, and that bind has its parent's device. So no vault is made there, at the drive's
-    top or in a folder on it, and account remove refuses; once the drive mounts, it counts."""
-    mount_point = tmp_path / "mnt" / "backup"
-    mount_point.mkdir(parents=True)
-    write_fstab(fstab, mount_point)
-    write_mountinfo(mountinfo, mount_point, onto_itself=True)
-    for root in (mount_point, mount_point / "MailArchive"):
+    """With its source on a drive that isn't plugged in, a bind isn't mounted, and its mount
+    point is an empty directory on the internal disk, which a systemd unit's ReadWritePaths= or
+    BindPaths= binds onto itself, so Linux's mount table listed it as mounted, and the vault was
+    made there (the re-check of #75). Its source can't be looked up, so nothing is mounted: no
+    vault is made at the mount point or in a folder in it, and account remove refuses. Once
+    the drive is back and the bind mounted, it counts."""
+    drive = tmp_path / "mnt" / "backup"
+    drive.mkdir(parents=True)  # Left behind, empty, while the drive isn't plugged in.
+    source = drive / "mail"
+    mount_point = Path.home() / "MailArchive"
+    mount_point.mkdir()
+    write_fstab(fstab, drive)
+    write_bind(fstab, source, mount_point)
+    for root in (mount_point, mount_point / "Mail"):
         assert vault_module._unmounted(root) == str(mount_point)
         with pytest.raises(VaultError, match="nothing is mounted there, so the vault would be"):
             open_vault(root, create=True)
         with pytest.raises(VaultError, match="nothing is mounted there; mount the drive, and if"):
             archived_accounts(root, strict=True)
     assert list(mount_point.iterdir()) == []
-    mounted.add(mount_point)
-    assert vault_module._unmounted(mount_point / "MailArchive") is None
+    mounted.add(drive)  # The drive is back, and the bind mounted.
+    bind(source, mount_point)
+    assert vault_module._unmounted(mount_point / "Mail") is None
 
 
 def test_the_real_mount_checks_tell_a_drive_from_a_directory(tmp_path: Path, fstab: Path) -> None:
     """Only the files are the test's: os.path.ismount() and the look inside run for real
     (the review of #75). /dev has a file system of its own on macOS and Linux alike; a
-    directory in tmp_path has none, and the test's mount table, which isn't there, lists
-    nothing."""
+    directory in tmp_path has none."""
     assert vault_module._ismount is os.path.ismount
     mount_point = tmp_path / "mnt" / "backup"
     mount_point.mkdir(parents=True)
     write_fstab(fstab, Path("/dev"), mount_point)
     assert vault_module._unmounted(Path("/dev") / "MailArchive") is None
     assert vault_module._unmounted(mount_point / "MailArchive") == str(mount_point)
-
-
-def test_linuxs_own_mount_table_is_read_where_there_is_one() -> None:
-    """On Linux, as in CI, /proc/self/mountinfo lists / and /proc at least. macOS has none,
-    which lists nothing, so os.path.ismount() alone decides there."""
-    real = Path("/proc/self/mountinfo")
-    table = vault_module._mount_table(real)
-    if real.exists():
-        assert {"/", "/proc"} <= table
-    else:
-        assert table == frozenset()
 
 
 def test_a_writer_makes_nothing_where_the_vaults_marker_is_gone(
