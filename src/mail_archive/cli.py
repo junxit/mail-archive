@@ -102,7 +102,14 @@ from mail_archive.core.vault import (
     vault_lock,
 )
 from mail_archive.credentials import CredentialError, Keychain, get_password
-from mail_archive.demo import DEFAULT_SEED, DEFAULT_SIZE, MAX_SIZE, MIN_SIZE, check_size
+from mail_archive.demo import (
+    DEFAULT_SEED,
+    DEFAULT_SIZE,
+    MAX_SIZE,
+    MIN_SIZE,
+    DemoBuildError,
+    check_size,
+)
 
 
 class _UsageError(Exception):
@@ -368,9 +375,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (VaultError, VaultBusy) as error:
         print(f"mail-archive: error: {safe_line(str(error))}", file=sys.stderr)
         return 1
-    except (ConfigError, CredentialError, OSError) as error:
+    except (ConfigError, CredentialError, OSError, DemoBuildError) as error:
         # Through safe_line() as well (D20): a message can quote what vault.db records, such as
-        # a retired account's server, and a path can hold a folder's name.
+        # a retired account's server, a path can hold a folder's name, and a demo that can't be
+        # built says what its sync or archive reported.
         print(f"mail-archive: error: {safe_line(str(error))}", file=sys.stderr)
         return 1
     except (DatabaseError, sqlite3.Error) as error:

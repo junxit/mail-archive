@@ -2,10 +2,10 @@
 
 The generated mail also feeds the benchmarks (decisions D12).
 
-How big the demo mailbox can be, and its default seed, are here rather than only in
-:mod:`mail_archive.demo.mailbox`, which has them too: the command line shows and checks
-``--demo-size`` and ``--demo-seed`` on every run, and loads the mailbox, with the generator and
-the fake server it needs, only for a demo run.
+How big the demo mailbox can be, its default seed, and the error raised when it can't be built
+are here rather than only in :mod:`mail_archive.demo.mailbox`, which has them too: the command
+line shows and checks ``--demo-size`` and ``--demo-seed``, and handles that error, on every run,
+and loads the mailbox, with the generator and the fake server it needs, only for a demo run.
 """
 
 #: How many messages the demo mailbox holds when no size is given (D12).
@@ -20,6 +20,15 @@ MIN_SIZE = 46
 
 #: The seed when none is given.
 DEFAULT_SEED = 1
+
+
+class DemoBuildError(RuntimeError):
+    """The demo mailbox couldn't be built as planned, as when its archive or its last sync fell
+    short, which a regression in either would make happen.
+
+    Its message can quote what that sync or archive reported, which is untrusted text, so it
+    goes through ``safe_line()`` before it reaches the terminal (docs/decisions.md, D20).
+    """
 
 
 def check_size(size: int) -> int:

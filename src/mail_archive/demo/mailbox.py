@@ -84,7 +84,7 @@ from mail_archive.core.vault import open_vault, vault_lock
 
 # The demo's sizes and default seed live in the package, so that the command line can read them
 # without loading this module; MAX_SIZE and MIN_SIZE are here only to be imported from it.
-from mail_archive.demo import DEFAULT_SEED, DEFAULT_SIZE, check_size
+from mail_archive.demo import DEFAULT_SEED, DEFAULT_SIZE, DemoBuildError, check_size
 from mail_archive.demo import MAX_SIZE as MAX_SIZE
 from mail_archive.demo import MIN_SIZE as MIN_SIZE
 from mail_archive.demo.fake_server import FakeImapServer
@@ -268,6 +268,8 @@ class DemoMailbox:
         Raises:
             ValueError: If the directory holds a vault or a header cache already, or a config
                 file that this demo didn't write, as when it was built before.
+            DemoBuildError: If the demo can't be made as planned, as when an account's archive
+                or its last sync falls short, which a regression in either would make happen.
             OSError: If the directory or a file in it can't be written.
         """
         made = (self.vault_root, self.backends.data_dir / CACHE_FILE)
@@ -304,14 +306,14 @@ class DemoMailbox:
                 with self.backends.open_session(account) as session:
                     archived = run_archive(session, vault, vault_db, job, progress=progress)
                 if archived.archived != len(ids) or archived.error is not None:
-                    raise RuntimeError(
+                    raise DemoBuildError(
                         f"the demo archived {archived.archived:,} of {len(ids):,} messages of "
                         f"{account.id}: {archived.error or archived.problems}"
                     )
                 _delete(server, plan, uids[demo.id])
                 swept = self._sync(account, cache, progress)
                 if not swept.swept:
-                    raise RuntimeError(
+                    raise DemoBuildError(
                         f"the demo's sync of {account.id} didn't complete a sweep, which only "
                         f"copy needs: {swept.incomplete}"
                     )
@@ -624,7 +626,7 @@ def _plan(demo: DemoAccount, size: int, seed: int) -> _Plan:
         ):
             deleted_count += 1
         if deleted_count > len(archived):
-            raise RuntimeError("the demo can't keep Gmail's All Mail clear of its size limits")
+            raise DemoBuildError("the demo can't keep Gmail's All Mail clear of its size limits")
     return _Plan(
         messages=messages,
         new=tuple(arriving[len(arriving) - new_count :]),

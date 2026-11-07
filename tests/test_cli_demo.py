@@ -47,6 +47,8 @@ SMALL = 200
 #: The smallest demo, for runs that only need one.
 TINY = ["--demo", "--demo-size", str(MIN_SIZE)]
 
+ESC = chr(0x1B)
+
 
 @pytest.fixture
 def system_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -223,6 +225,52 @@ def test_account_test_names_the_demos_in_memory_servers(
     assert "personal: logged in to the demo's in-memory server for imap.example.com." in out
     assert "work: logged in to the demo's in-memory server for imap.fennick.test." in out
     assert not [line for line in out if "with TLS" in line]
+
+
+@pytest.mark.parametrize(
+    ("target", "changes", "said"),
+    [
+        (
+            "sync_account",
+            {"swept": False, "incomplete": f"[Gmail]/Trash{ESC}[2J\nheld 1,000"},
+            re.escape(
+                "the demo's sync of personal didn't complete a sweep, which only copy needs: "
+                "[Gmail]/Trash[2J held 1,000"
+            ),
+        ),
+        (
+            "run_archive",
+            {"error": f"lost{ESC}]0;owned\nthe connection"},
+            r"the demo archived \d+ of \d+ messages of personal: lost\]0;owned the connection",
+        ),
+    ],
+    ids=["sweep", "archive"],
+)
+def test_a_demo_that_cant_be_built_says_why_on_one_line(
+    system_tmp: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    target: str,
+    changes: dict[str, object],
+    said: str,
+) -> None:
+    """A build that falls short, as a regression in sync or the archive job would make it, ends
+    in an error line rather than a traceback, through safe_line(), since it quotes what that
+    sync or archive reported (D20). It exits 1, and leaves nothing behind."""
+    real = getattr(mailbox, target)
+
+    def short(*args: object, **options: object) -> object:
+        result = real(*args, **options)
+        for name, value in changes.items():
+            setattr(result, name, value)
+        return result
+
+    monkeypatch.setattr(mailbox, target, short)
+    assert main([*TINY, "sync"]) == 1
+    err = capsys.readouterr().err
+    assert re.fullmatch(f"mail-archive: error: {said}", err.splitlines()[-1])
+    assert ESC not in err
+    assert list(system_tmp.iterdir()) == []
 
 
 # The temporary directory.

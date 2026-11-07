@@ -36,6 +36,7 @@ from mail_archive.demo.mailbox import (
     NEW,
     OWNER_FILE,
     TEMPORARY_PREFIX,
+    DemoBuildError,
     DemoMailbox,
     MemoryPasswords,
     account_sizes,
@@ -706,7 +707,7 @@ def test_without_the_dodge_the_limits_would_stop_the_sweep(
     plan = mailbox._plan(personal, account_sizes(LIMITS_SIZE)["personal"], SEED)
     trash = gmail_counts(plan)["trash"]
     monkeypatch.setattr(sync_module, "GMAIL_FOLDER_LIMITS", frozenset({trash}))
-    with pytest.raises(RuntimeError, match="didn't complete a sweep"):
+    with pytest.raises(DemoBuildError, match="didn't complete a sweep"):
         DemoMailbox(tmp_path / "demo", size=LIMITS_SIZE, seed=SEED).build()
 
 
