@@ -944,16 +944,20 @@ def _unmounted(directory: Path) -> str | None:
 def _mounted(mount_point: Path, *, bind: bool) -> bool:
     """Say whether a drive is mounted at a mount point, so that what is under it is on the drive.
 
-    :data:`_ismount` tells a file system mounted there by its device, which differs from the
-    parent directory's. A bind mount from a directory on the same file system has the same one,
-    so for an fstab entry that is a bind mount, Linux's mount table (:data:`_MOUNTINFO`) is
-    asked as well when it says no. For any other entry it isn't: the table also lists an empty
-    mount point that systemd binds onto itself, as ``ReadWritePaths=`` and ``BindPaths=`` do to
-    a directory that isn't a mount point yet, while the drive isn't mounted there. Such a bind
-    has its parent's device, so :data:`_ismount` says no. Either way, the mount point counts
-    only once it can be gone into (:func:`_enter`). With ``x-systemd.automount`` in fstab, what
-    is mounted there while the drive isn't plugged in is autofs, standing in for the drive;
-    going in tries to mount the drive, and fails.
+    The mount point counts only once it can be gone into (:func:`_enter`). With
+    ``x-systemd.automount`` in fstab, what is mounted there while the drive isn't plugged in is
+    autofs, standing in for the drive; going in tries to mount the drive, and fails once
+    systemd's device timeout is up. Going in comes first: :data:`_ismount` goes in too, as it
+    looks up the mount point's parent through it (``..``), so asked first, it would wait for an
+    unplugged drive as well, and the drive would be waited for twice.
+
+    Then :data:`_ismount` tells a file system mounted there by its device, which differs from
+    the parent directory's. A bind mount from a directory on the same file system has the same
+    one, so for an fstab entry that is a bind mount, Linux's mount table (:data:`_MOUNTINFO`)
+    is asked as well when it says no. For any other entry it isn't: the table also lists an
+    empty mount point that systemd binds onto itself, as ``ReadWritePaths=`` and
+    ``BindPaths=`` do to a directory that isn't a mount point yet, while the drive isn't
+    mounted there. Such a bind has its parent's device, so :data:`_ismount` says no.
 
     Args:
         mount_point: The mount point, with its symbolic links followed.
@@ -962,13 +966,11 @@ def _mounted(mount_point: Path, *, bind: bool) -> bool:
     Returns:
         True if a file system is mounted there, and can be gone into.
     """
-    if not (_ismount(mount_point) or (bind and str(mount_point) in _mount_table(_MOUNTINFO))):
-        return False
     try:
         _enter(mount_point)
     except OSError:
         return False  # An automount point whose drive won't mount, as while it is unplugged.
-    return True
+    return _ismount(mount_point) or (bind and str(mount_point) in _mount_table(_MOUNTINFO))
 
 
 def _mount_table(path: Path) -> frozenset[str]:

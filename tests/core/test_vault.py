@@ -1376,6 +1376,62 @@ def test_going_into_a_mount_point_looks_it_up_with_a_trailing_slash(tmp_path: Pa
         vault_module._enter(tmp_path / "missing")
 
 
+def test_a_mount_point_is_gone_into_before_ismount_is_asked(
+    tmp_path: Path, fstab: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ismount() looks up the mount point's .. through it, which goes in too, so with an
+    automount point's drive unplugged, asking it first made each check wait for systemd's device
+    timeout twice (the re-check of #75). Going in comes first, and once it fails nothing else is
+    asked; once it succeeds, ismount() is, and when it says no, the mount table, only for a bind
+    mount's entry."""
+    mount_point = tmp_path / "mnt" / "backup"
+    mount_point.mkdir(parents=True)
+    root = mount_point / "MailArchive"
+    asked: list[tuple[str, Path]] = []
+    plugged_in = False
+    has_a_device = True
+
+    def enter(directory: Path) -> None:
+        asked.append(("enter", directory))
+        if not plugged_in:
+            raise OSError(errno.ENOENT, os.strerror(errno.ENOENT), str(directory))
+
+    def ismount(path: Path) -> bool:
+        asked.append(("ismount", Path(path)))
+        return has_a_device
+
+    def mount_table(path: Path) -> frozenset[str]:
+        asked.append(("mount table", path))
+        return frozenset({str(mount_point)})
+
+    monkeypatch.setattr(vault_module, "_enter", enter)
+    monkeypatch.setattr(vault_module, "_ismount", ismount)
+    monkeypatch.setattr(vault_module, "_mount_table", mount_table)
+    write_fstab(fstab, mount_point, options="noauto,nofail,x-systemd.automount")
+    assert vault_module._unmounted(root) == str(mount_point)
+    assert asked == [("enter", mount_point)]
+
+    plugged_in = True
+    asked.clear()
+    assert vault_module._unmounted(root) is None
+    assert asked == [("enter", mount_point), ("ismount", mount_point)]
+
+    has_a_device = False  # As a bind mount from the same disk: the table lists it.
+    write_fstab(fstab, mount_point, options="bind")
+    asked.clear()
+    assert vault_module._unmounted(root) is None
+    assert asked == [
+        ("enter", mount_point),
+        ("ismount", mount_point),
+        ("mount table", vault_module._MOUNTINFO),
+    ]
+
+    write_fstab(fstab, mount_point)  # A drive's entry: the table isn't asked.
+    asked.clear()
+    assert vault_module._unmounted(root) == str(mount_point)
+    assert asked == [("enter", mount_point), ("ismount", mount_point)]
+
+
 def test_linuxs_mount_table_is_read_as_the_kernel_writes_it(mountinfo: Path) -> None:
     """Each line's fifth field is a mount point, its octal escapes decoded as fstab's are; a
     table that isn't there, as on macOS, or can't be read, lists nothing."""

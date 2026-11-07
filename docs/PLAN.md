@@ -303,14 +303,15 @@ mail-archive/
   On Linux a drive's mount point usually stays behind as an empty directory while the drive
   isn't mounted, so the deepest mount point `/etc/fstab` lists that holds the directory, or is
   it, must have something mounted on it too (`/` always has), both paths compared with their
-  symbolic links followed. Something is mounted there when `os.path.ismount()` says so, or,
-  for an entry whose options say `bind` or `rbind`, since a bind mount from the same file
-  system has no device of its own, when Linux's `/proc/self/mountinfo` lists it (no other
-  entry asks the table, which also lists an empty mount point that systemd binds onto itself,
-  as `ReadWritePaths=` and `BindPaths=` do); and only once a look inside, a `stat()` with a
-  trailing slash, succeeds, which mounts an automount point's drive, or fails while that drive
-  is unplugged. `account remove` makes the same check before it decides whether the vault holds
-  an account's mail, and refuses while the drive isn't mounted, naming the mount point;
+  symbolic links followed. Something is mounted there only once a look inside, a `stat()` with
+  a trailing slash, succeeds, which mounts an automount point's drive, or fails while that
+  drive is unplugged; it comes first, since `os.path.ismount()` goes in too, so an unplugged
+  drive is waited for once. Then `os.path.ismount()` must say so, or, for an entry whose
+  options say `bind` or `rbind`, since a bind mount from the same file system has no device of
+  its own, Linux's `/proc/self/mountinfo` must list it (no other entry asks the table, which
+  also lists an empty mount point that systemd binds onto itself, as `ReadWritePaths=` and
+  `BindPaths=` do). `account remove` makes the same check before it decides whether the vault
+  holds an account's mail, and refuses while the drive isn't mounted, naming the mount point;
   `doctor` and `rebuild-index`, which make no vault, name it too when they find none. A vault
   already there opens either way, and archive keeps using it, though one an earlier build made
   under a mount point with nothing mounted is on the disk below.

@@ -497,8 +497,11 @@ can be on an external drive. Unlike the header cache, it is not disposable.
   mount the drive; `doctor` and `rebuild-index`, which never make one, say so too when they find
   no vault there. `/` always counts as mounted.
   - An `x-systemd.automount` entry counts as mounted only once its drive is. Archive looks
-    inside the mount point, which has systemd mount the drive; while the drive isn't plugged in,
-    that can last systemd's device timeout, 90 seconds by default, before archive refuses.
+    inside the mount point, which has systemd mount the drive. While the drive isn't plugged
+    in, each look for a file or directory on it waits for systemd's device timeout, 90 seconds
+    by default, then fails, and a command makes more than one such look before it refuses, so
+    `archive`, `account remove`, `doctor` and `rebuild-index` can each take minutes to say so.
+    `x-systemd.device-timeout=` in the entry's options shortens each wait.
   - A bind mount from a directory on the same disk has no device of its own, so for an entry
     whose options say `bind` or `rbind`, archive also looks for its mount point in Linux's
     `/proc/self/mountinfo`. It doesn't for any other entry: when mail-archive runs from a
