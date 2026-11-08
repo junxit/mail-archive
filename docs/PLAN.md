@@ -746,8 +746,10 @@ message from a label folder only removes the label, so the mail stays in All Mai
 - **Two IMAP connections per account.** IMAPClient is synchronous. A background connection handles
   sync and IDLE; a foreground connection handles opening messages and changing flags. Opening mail
   never waits behind a sync, in line with MailVault's rule that a lagging click is a defect.
-- **The UI thread never touches the network or writes to disk.** Network and disk writes run in
-  Textual thread workers. The UI thread only reads SQLite (in WAL mode) and renders.
+- **The UI thread never touches the network or the disk.** Network and disk writes run in Textual
+  thread workers. The TUI's reads of SQLite run on a data thread of its own (`tui/data.py`, one
+  thread worker with one connection), since an attached `vault.db`, in rollback-journal mode, can
+  make a reader wait on a writer's commit; the UI thread only renders.
 - **One sync per account at a time, across processes.** A `filelock` stops the TUI and the
   background service from colliding. The TUI notices writes from other processes by polling
   `PRAGMA data_version`.
