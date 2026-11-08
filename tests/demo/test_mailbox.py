@@ -53,7 +53,7 @@ SEED = 11
 
 #: The demo the folder size limit tests build: the smallest whose Gmail Trash and Spam hold at
 #: least two messages each, for this seed.
-LIMITS_SIZE = 200
+LIMITS_SIZE = 107
 
 
 @pytest.fixture(scope="module")

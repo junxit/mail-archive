@@ -102,7 +102,7 @@ uv run mail-archive --demo
 uv run mail-archive --demo sync
 uv run mail-archive --demo archive --account personal
 
-# A bigger or another demo: from 46 to 100,000 messages (5,000 by default), and any seed (1 by
+# A bigger or another demo: from 48 to 100,000 messages (5,000 by default), and any seed (1 by
 # default). The same seed always gives the same mail
 uv run mail-archive --demo --demo-size 20000 --demo-seed 7 sync
 ```

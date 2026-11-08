@@ -16,7 +16,7 @@ MAX_SIZE = 100_000
 
 #: The fewest messages it holds: enough for each account's edge cases, so twice the
 #: generator's :data:`~mail_archive.demo.generator.MIN_SIZE`, as a test checks.
-MIN_SIZE = 46
+MIN_SIZE = 48
 
 #: The seed when none is given.
 DEFAULT_SEED = 1
