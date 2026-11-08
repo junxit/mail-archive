@@ -65,18 +65,16 @@ trailers for AI tools.
 
 ### Changelog
 
-Every pull request adds lines to `changelog.txt` under an `[Unreleased]` entry at the top,
-creating the entry if it isn't there:
+Every pull request adds its own file, `changelog.d/<n>.txt`, where `<n>` is the issue it
+closes, or the branch's slug if there's none. It holds one line per change:
 
 ```text
-[Unreleased]
-- Added: <feature>
-- Changed: <modification>
-- Fixed: <bug fix>
-- Removed: <deprecated item>
+- Added|Changed|Fixed|Removed: <one sentence of about 150 characters at most> (#<n>)
 ```
 
-A release renames `[Unreleased]` to `[YYYY-MM-DD] - Version X.Y.Z`.
+Why and how go in the pull request. Nothing new goes into `changelog.txt`, whose entries
+stay as they are. A release moves the files' lines, with the `[Unreleased]` entries, into
+its `[YYYY-MM-DD] - Version X.Y.Z` section, and deletes the files.
 
 ### Dependencies
 
@@ -94,15 +92,25 @@ A release renames `[Unreleased]` to `[YYYY-MM-DD] - Version X.Y.Z`.
 ## Pull Request Process
 
 1. Push your branch and open a pull request against `main`.
-2. Title it like a commit (`feat: add the sync engine`). In the description, cover:
+2. Title it like a commit (`feat: add the sync engine`). The description describes the
+   current state, not the history, under these headings:
    - what changed and why;
    - `Closes #<issue>`;
-   - how you verified it: the commands you ran, and a screenshot or snapshot diff for any
+   - how it was verified: the commands you ran, and a screenshot or snapshot diff for any
      TUI change;
-   - anything deferred, with a follow-up issue.
+   - the acceptance criteria;
+   - deviations from the ticket or the docs;
+   - Known limits, one line each, with a follow-up issue for any that needs real work;
+   - Calls I made: each reversible choice made without the owner, and how to undo it;
+   - worth a close look.
+
+   Each round edits these in place, and the commits record the rounds. Aim for under
+   8,000 characters.
 3. CI must pass: `ruff check`, `ruff format --check` and `pytest`, plus the integration job
    once it exists.
-4. The repository owner reviews every pull request. Coding agents open the pull request and stop
+4. Reviews follow [ORCHESTRATION.md's Reviews section](docs/ORCHESTRATION.md#reviews): a
+   tier by risk, a severity scale and a merge bar.
+5. The repository owner reviews every pull request. Coding agents open the pull request and stop
    there. The owner either merges it or approves it in an orchestrating session, which then
    squash-merges it ([docs/ORCHESTRATION.md](docs/ORCHESTRATION.md)). Nothing merges without
    the owner's explicit approval.
