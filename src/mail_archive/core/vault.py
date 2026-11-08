@@ -289,7 +289,10 @@ def open_vault(root: Path, *, create: bool = False, rebuilding: bool = False) ->
 
     A vault is made only in a directory that doesn't exist yet, or is empty, and only when the
     directory above it exists. So a vault on an external drive that isn't connected is never
-    quietly made again on the internal disk.
+    quietly made again on the internal disk. Nor is a vault under a mount point that
+    ``/etc/fstab`` lists, while nothing is mounted there: on Linux, such a mount point usually
+    stays behind as an empty directory while its drive isn't mounted (:func:`_unmounted`).
+    Opening a vault that is already there depends on neither check.
 
     Args:
         root: The vault's directory, from the config file.
@@ -301,14 +304,22 @@ def open_vault(root: Path, *, create: bool = False, rebuilding: bool = False) ->
         The vault.
 
     Raises:
-        VaultError: If there's no vault and ``create`` is false; the directory isn't empty and
-            isn't a vault; its marker can't be read or is from a newer version; the directory
-            above it doesn't exist; or ``vault.db`` is missing while the vault holds mail.
+        VaultError: If there's no vault and ``create`` is false, naming the mount point when
+            that is because the drive ``/etc/fstab`` mounts it on isn't mounted
+            (:func:`_no_vault`), as when the directory, an automount point, can't be listed
+            while its drive is unplugged; the directory isn't empty and isn't a vault; its
+            marker can't be read or is from a newer version; the directory above it doesn't
+            exist; the drive ``/etc/fstab`` mounts it on isn't mounted, or ``/etc/fstab`` is
+            there but can't be read, when the vault would be made; or ``vault.db`` is missing
+            while the vault holds mail.
+        OSError: If the directory can't be listed for another reason.
     """
     marker = root / MARKER
+    if create and not marker.exists():
+        _refuse_unmounted(root)  # Before anything is made, and before the checks it explains.
     if not root.exists():
         if not create:
-            raise VaultError(f"there's no vault at {root} yet; mail-archive archive makes one")
+            raise VaultError(_no_vault(root))
         if not root.parent.is_dir():
             raise VaultError(
                 f"can't make the vault at {root}, because {root.parent} doesn't exist; if the "
@@ -328,16 +339,27 @@ def open_vault(root: Path, *, create: bool = False, rebuilding: bool = False) ->
         except _EmptyMarker:
             if not create or not _interrupted_start(root):
                 raise
+            _refuse_unmounted(root)  # Making it again is making it.
             vault_id = _start_again(root)
     else:
-        if not all(_harmless(name) for name in os.listdir(root)):
+        try:
+            names = os.listdir(root)
+        except OSError:
+            # As at an automount point's top while its drive is unplugged: the directory can be
+            # looked at, but listing it goes in, which tries to mount the drive, and fails. When
+            # making a vault, _refuse_unmounted() has already found the drive mounted.
+            why = None if create else _not_mounted(root)
+            if why is None:
+                raise
+            raise VaultError(why) from None
+        if not all(_harmless(name) for name in names):
             raise VaultError(
                 f"{root} isn't empty, and it isn't a mail-archive vault: it has no {MARKER} "
                 "file. Choose an empty or new directory for the vault (the vault key in the "
                 "config file)"
             )
         if not create:
-            raise VaultError(f"there's no vault at {root} yet; mail-archive archive makes one")
+            raise VaultError(_no_vault(root))
         vault_id = _write_marker(root)
     if create:
         _remove_stale_marker_files(root)
@@ -348,6 +370,66 @@ def open_vault(root: Path, *, create: bool = False, rebuilding: bool = False) ->
             "mail-archive rebuild-index to rebuild it from the files"
         )
     return vault
+
+
+def _refuse_unmounted(root: Path) -> None:
+    """Refuse to make a vault on the disk under a drive's mount point while nothing is mounted.
+
+    Args:
+        root: The vault's directory, from the config file.
+
+    Raises:
+        VaultError: If ``/etc/fstab`` mounts the vault's drive at a mount point where nothing
+            is mounted, naming it, or binds a directory there that isn't mounted there, or
+            whose source can't be looked up, naming both, or if a bind the vault's path goes
+            through doesn't show the drive mounted below its source, naming the bind too
+            (:class:`_Unmounted`); or if ``/etc/fstab`` is there but can't be read.
+    """
+    try:
+        unmounted = _unmounted(root)
+    except VaultError as error:
+        raise VaultError(f"can't make the vault at {root}: {error}, then try again") from None
+    if unmounted is not None:
+        raise VaultError(
+            f"can't make the vault at {root}: {unmounted.reason}{unmounted.outcome}; "
+            f"{unmounted.remedy}, then try again"
+        )
+
+
+def _no_vault(root: Path) -> str:
+    """Say there's no vault at a directory, for a command that doesn't make one.
+
+    While nothing is mounted where ``/etc/fstab`` mounts the directory's drive, that is why,
+    and archive would refuse to make the vault there too, so the mount point is named instead
+    (:func:`_not_mounted`); so is an ``/etc/fstab`` that can't be read.
+
+    Args:
+        root: The vault's directory, from the config file, which holds no vault.
+
+    Returns:
+        The message, for a :class:`VaultError`.
+    """
+    return _not_mounted(root) or f"there's no vault at {root} yet; mail-archive archive makes one"
+
+
+def _not_mounted(root: Path) -> str | None:
+    """Say that no vault can be found at a directory because its drive isn't mounted, if so.
+
+    Args:
+        root: The vault's directory, from the config file, where no vault can be found.
+
+    Returns:
+        The message, for a :class:`VaultError`: what ``/etc/fstab`` mounts where the directory
+        is, while it isn't mounted there (:func:`_unmounted`), or that ``/etc/fstab`` can't be
+        read. None when neither is so.
+    """
+    try:
+        unmounted = _unmounted(root)
+    except VaultError as error:
+        return f"can't find the vault at {root}: {error}, then try again"
+    if unmounted is None:
+        return None
+    return f"can't find the vault at {root}: {unmounted.reason}; {unmounted.remedy}, then try again"
 
 
 def _harmless(name: str) -> bool:
@@ -647,15 +729,16 @@ def archived_accounts(root: Path, *, strict: bool = False) -> frozenset[str]:
     Args:
         root: The vault's directory, from the config file.
         strict: Refuse to answer when the vault's records can't be read: when the vault is on
-            a drive that isn't connected, which :func:`_unreachable` tells, or when a vault
-            (with its marker) holds mail but ``vault.db`` is missing or has no records.
+            a drive that isn't connected or mounted, which :func:`_unreachable` tells, or when
+            a vault (with its marker) holds mail but ``vault.db`` is missing or has no records.
 
     Returns:
         The account ids, or none when there's no vault, as when it doesn't exist yet or,
         unless ``strict``, is on a drive that isn't connected.
 
     Raises:
-        VaultError: If ``strict``, and the vault's records can't be read.
+        VaultError: If ``strict``, and the vault's records can't be read, or ``/etc/fstab`` is
+            there but can't be read.
         sqlite3.Error: If ``vault.db`` can't be read.
     """
     if strict:
@@ -665,6 +748,32 @@ def archived_accounts(root: Path, *, strict: bool = False) -> frozenset[str]:
     if (root / MARKER).is_file():  # Only a vault's directories are an account's.
         held |= _account_directories(root / MAILDIR)
     return frozenset(held)
+
+
+def vault_accounts(root: Path) -> tuple[frozenset[str], dict[str, RetiredAccount]]:
+    """List the accounts whose mail the vault holds, and the retired ones, for the config's check.
+
+    The vault's directory is gone into first, once (:func:`_enter`), and nothing else is looked
+    up when that fails, since nothing below it could be found either. So while the vault is on
+    an automount point's drive that isn't plugged in, loading the config waits once for
+    systemd's device timeout, rather than once for each file it looks for (#75). Otherwise the
+    answer is the same.
+
+    Args:
+        root: The vault's directory, from the config file.
+
+    Returns:
+        What :func:`archived_accounts` and :func:`retired_accounts` return; none of either when
+        the directory can't be gone into, as when it isn't there.
+
+    Raises:
+        sqlite3.Error: If ``vault.db`` can't be read.
+    """
+    try:
+        _enter(root)
+    except OSError:
+        return frozenset(), {}
+    return archived_accounts(root), retired_accounts(root)
 
 
 def _account_directories(maildir: Path) -> set[str]:
@@ -699,33 +808,452 @@ _DRIVE_ROOTS: tuple[Path, ...] = (Path("/Volumes"), Path("/mnt"), Path("/media")
 #: The directories that hold one directory of mounted drives per user, as Linux's udisks does.
 _USER_DRIVE_ROOTS: tuple[Path, ...] = (Path("/media"), Path("/run/media"))
 
+#: fstab(5), which lists the file systems to mount and where. A drive's mount point there
+#: usually stays behind as an empty directory while the drive isn't mounted. Tests replace it.
+_FSTAB = Path("/etc/fstab")
+
+#: Says whether a directory has a file system mounted on it, without reading a mount table.
+#: Tests replace it.
+_ismount: Callable[[Path], bool] = os.path.ismount
+
+#: Says whether two paths are one directory, by device and inode, as a bind mount's source and
+#: its mount point are while it is mounted. Tests replace it, since no test can mount.
+_samefile: Callable[[str, Path], bool] = os.path.samefile
+
+#: How many bind mounts deep a bind's source is followed, through other binds, before what is
+#: left counts as nothing mounted: farther than any real chain of binds goes.
+_BIND_DEPTH = 8
+
+
+def _enter(directory: Path) -> None:
+    """Look a directory up as a path that goes into it does, so that an automount point mounts.
+
+    ``x-systemd.automount`` in fstab has systemd put autofs on the mount point, which counts as
+    mounted (:data:`_ismount`) whether the drive is plugged in or not, and mounts the drive once
+    something goes in. A plain ``stat()`` of the mount point doesn't go in, as stat(2) says,
+    but one with a trailing slash does, and needs no permission on the directory itself. While
+    the drive isn't plugged in, it waits for systemd's device timeout, 90 seconds by default,
+    then fails. Tests replace it.
+
+    Args:
+        directory: The directory.
+
+    Raises:
+        OSError: If it can't be looked up, as when an automount point's drive won't mount.
+    """
+    os.stat(f"{directory}/")
+
+
+# The octal escapes of fstab: a backslash and three octal digits stand for one byte, as \040
+# does for a space and \011 for a tab in a mount point.
+_ESCAPE = re.compile(rb"\\([0-7]{3})")
+
+# What separates an fstab line's fields for libmount, which mount(8) uses: spaces and tabs.
+_FIELDS = re.compile(rb"[ \t]+")
+
+# The mount options that make an fstab entry a bind mount, as mount(8) names them.
+_BIND = frozenset({b"bind", b"rbind"})
+
+
+@dataclass(frozen=True, slots=True)
+class _MountPoint:
+    """A mount point that fstab lists.
+
+    Attributes:
+        path: Where it is, as fstab spells it once decoded.
+        source: For a bind mount, whose entry's options say ``bind`` or ``rbind``, the
+            directory mounted there: the entry's first field, decoded. None for any other entry.
+        recursive: Whether its options say ``rbind``, which mounts what is mounted below the
+            source along with it, where a plain ``bind`` mounts the source's directory alone.
+    """
+
+    path: str
+    source: str | None
+    recursive: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _Unmounted:
+    """What fstab mounts where the vault's directory is, while it isn't mounted there.
+
+    Attributes:
+        mount_point: Where, as fstab spells it once decoded.
+        source: For a bind mount's entry, the directory it mounts there, as fstab spells it;
+            None for a drive's.
+        error: The number of the error that looking the bind's source up gave, such as EACCES
+            or EIO, when that is why it can't be told whether the bind is mounted; None
+            otherwise.
+        unshown_by: The entry of a mounted bind that the vault's path goes through, below
+            whose source this is mounted, when the bind doesn't show it, as a plain bind mounted
+            after it doesn't (:func:`_unshown`); None otherwise.
+    """
+
+    mount_point: str
+    source: str | None = None
+    error: int | None = None
+    unshown_by: _MountPoint | None = None
+
+    @property
+    def reason(self) -> str:
+        """Say what isn't mounted, for a message."""
+        what = (
+            f"{_FSTAB} mounts its drive at {self.mount_point}"
+            if self.source is None
+            else f"{_FSTAB} binds {self.source} at {self.mount_point}"
+        )
+        if self.unshown_by is not None:
+            shown = "drive" if self.source is None else "bind"
+            return f"{what}, but the bind at {self.unshown_by.path} doesn't show that {shown}"
+        if self.source is None:
+            return f"{what}, and nothing is mounted there"
+        if self.error is not None:
+            return (
+                f"{what}, but {self.source} can't be looked up ({os.strerror(self.error)}), so it "
+                "can't be told whether that bind is mounted"
+            )
+        return f"{what}, and that bind isn't mounted there"
+
+    @property
+    def outcome(self) -> str:
+        """Say what making a vault would do instead, after a comma, if that can be told."""
+        if self.unshown_by is not None:
+            return ", so the vault would be made on the disk below it instead"
+        if self.source is None:
+            return ", so the vault would be made on the disk that holds that directory instead"
+        if self.error is not None:
+            return ""
+        return f", so the vault wouldn't be made in {self.source}"
+
+    @property
+    def remedy(self) -> str:
+        """Say what to do about it."""
+        if self.unshown_by is not None:
+            # A plain bind mounted again still leaves out what is mounted below its source; an
+            # rbind mounted again takes it along.
+            if self.unshown_by.recursive:
+                return f"mount the bind at {self.unshown_by.path} again"
+            return f"make the bind at {self.unshown_by.path} rbind in {_FSTAB} and mount it again"
+        if self.source is None:
+            return "mount the drive"
+        if self.error is None:
+            return "mount it"
+        if self.error in {errno.EACCES, errno.EPERM}:
+            return "give this user access to it"
+        return "fix that"
+
+
+def _unescape(field: bytes) -> bytes:
+    """Decode the octal escapes in a field of fstab, as libmount does.
+
+    Each stands for its value modulo 256, the byte libmount stores, and the field ends at a NUL
+    byte, as libmount's C string does: one written ``\\000``, or ``\\400``, which is 256.
+
+    Args:
+        field: The field, such as a path, as the file spells it.
+
+    Returns:
+        Its bytes.
+    """
+    decoded = _ESCAPE.sub(lambda match: bytes([int(match[1], 8) & 0xFF]), field)
+    return decoded.partition(b"\0")[0]
+
+
+def _fstab_mount_points(path: Path) -> list[_MountPoint]:
+    """List the mount points an fstab file gives, as libmount, which mount(8) uses, reads them.
+
+    A line ends at a line feed, less a carriage return just before it, and its fields are split
+    at spaces and tabs alone. Comments and blank lines are skipped, and so are entries with no
+    real mount point: swap's, and any whose mount point isn't an absolute path, such as
+    ``none``. Octal escapes, such as ``\\040`` for a space, are decoded (:func:`_unescape`), in
+    the source and the mount options too, which are then split at commas.
+
+    Args:
+        path: The file: ``/etc/fstab``, or a test's.
+
+    Returns:
+        The mount points, in the file's order, each spelled as the file spells it once decoded,
+        with its source if its entry is a bind mount, and whether that is an ``rbind``; none
+        when there's no such file.
+
+    Raises:
+        VaultError: If the file is there but can't be read, saying so and what to do. It may
+            list the vault's drive, so the caller can't go on as if it said nothing.
+    """
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return []
+    except OSError as error:
+        raise VaultError(
+            f"{path}, which says where drives are mounted, can't be read "
+            f"({error.strerror or error}), so it can't be told whether the vault's drive is "
+            "mounted; make it readable"
+        ) from None
+    mount_points = []
+    for line in data.split(b"\n"):
+        fields = _FIELDS.split(line.removesuffix(b"\r").strip(b" \t"))
+        if len(fields) < 2 or fields[0].startswith(b"#"):
+            continue  # A blank line, a comment, or no mount point at all.
+        if len(fields) > 2 and fields[2] == b"swap":
+            continue
+        mount_point = os.fsdecode(_unescape(fields[1]))
+        if mount_point.startswith("/"):
+            options = _unescape(fields[3]).split(b",") if len(fields) > 3 else []
+            bind = not _BIND.isdisjoint(options)
+            source = os.fsdecode(_unescape(fields[0])) if bind else None
+            mount_points.append(_MountPoint(mount_point, source, b"rbind" in options))
+    return mount_points
+
+
+def _unmounted(directory: Path) -> _Unmounted | None:
+    """Find what /etc/fstab mounts where a directory is, when it isn't mounted there.
+
+    The deepest mount point ``/etc/fstab`` lists that holds the directory, or is the directory,
+    decides, as the directory is on whatever is mounted there; ``/`` is always mounted. Both are
+    compared with their symbolic links followed, so a vault reached through a link, or a mount
+    point listed through one, is found. Whether something is mounted there is asked of the
+    mount point itself, as its entry says what that is: a drive (:func:`_mounted`), or a bind
+    mount (:func:`_bound`). A mounted bind shows its source there, so the directory's path
+    below the source is then checked the same way, since it may be on a directory left on the
+    disk below a drive's mount point with nothing mounted: the source's own, as when a bind is
+    mounted by hand while the drive isn't, or one mounted further down the directory's path.
+    One further down must also be shown by the bind, at the same path below its mount point,
+    which a plain bind mounted after it doesn't do (:func:`_unshown`). That path is checked
+    first for a bind that isn't mounted, too, so that a drive that isn't mounted below it is
+    what is named, as the one to mount (:func:`_unmounted_among`).
+
+    Args:
+        directory: The vault's directory, from the config file, whether or not it exists.
+
+    Returns:
+        What isn't mounted: a drive at its mount point, the one that holds the directory, or,
+        through a bind, the one that holds its path below the source; a bind that isn't
+        mounted, at its mount point, or one whose source can't be looked up, with the error; or
+        a mount point below a bind's source that the bind doesn't show, with the bind. Else
+        None, as when no mount point but ``/`` holds the directory, or there's no
+        ``/etc/fstab``.
+
+    Raises:
+        VaultError: If ``/etc/fstab`` is there but can't be read, saying so and what to do; the
+            caller says what that stops.
+    """
+    listed = _fstab_mount_points(_FSTAB)
+    if not listed:
+        return None  # As on a usual macOS install: the directory isn't even looked at.
+    return _unmounted_among(listed, directory, 0)
+
+
+def _unmounted_among(
+    listed: list[_MountPoint],
+    directory: Path,
+    depth: int,
+    via: tuple[Path, Path, _MountPoint] | None = None,
+) -> _Unmounted | None:
+    """Find what isn't mounted where a directory is, among some of fstab's entries.
+
+    As :func:`_unmounted` says. Through a mounted bind, the directory is the same path below the
+    bind's source, so that path is looked for among the other entries, and the deepest that
+    holds it decides: the source's own drive, or one mounted further down, along the
+    directory's path (round 5 of #75). One further down must also be what the bind shows, at
+    the same path below its mount point (:func:`_unshown`, round 6 of #75). For a bind that
+    isn't mounted, that path is looked for too, and a drive that isn't mounted there is named
+    rather than the bind, since mounting the drive comes first; with nothing wrong there, the
+    bind is named. A bind whose source can't be looked up counts as nothing mounted too, since
+    it can't be told, and is named with the error (round 5 of #75; round 6 for errors other
+    than EACCES and EPERM). When this user may not look the source up, that is at once, since a
+    look at what holds the source could fail the same way, and read as a drive not mounted.
+    After any other error, that path is looked for first, as for a bind that isn't mounted,
+    since an automount point at the source or above it gives such an error while its drive
+    won't mount, and that drive is the one to mount. The bind itself is set aside, as is
+    each bind followed before it: a bind of a directory onto itself is then decided by what
+    holds that directory, and a loop of binds ends. A chain of binds deeper than
+    :data:`_BIND_DEPTH` counts as nothing mounted, as does a bind whose source isn't an
+    absolute path, which isn't followed.
+
+    Args:
+        listed: The entries that may hold the directory.
+        directory: The directory, whether or not it exists.
+        depth: How many binds were followed to get here.
+        via: The mounted bind followed to get here, if any: its mount point and its source,
+            each with its symbolic links followed, and its entry.
+
+    Returns:
+        What isn't mounted there; else None.
+    """
+    target = Path(os.path.realpath(directory))
+    deepest: tuple[Path, _MountPoint] | None = None
+    for entry in listed:
+        resolved = Path(os.path.realpath(entry.path))
+        if target.is_relative_to(resolved) and (
+            deepest is None or len(resolved.parts) > len(deepest[0].parts)
+        ):
+            deepest = (resolved, entry)
+    if deepest is None:
+        return None
+    resolved, entry = deepest
+    if resolved == Path("/"):
+        return None
+    if entry.source is None:
+        if not _mounted(resolved):
+            return _Unmounted(entry.path)
+        return _unshown(via, resolved, entry)
+    bind = _Unmounted(entry.path, entry.source)
+    if depth == _BIND_DEPTH or not os.path.isabs(entry.source):
+        return bind
+    try:
+        mounted = _bound(resolved, entry.source)
+    except PermissionError as error:  # A look at what holds the source could fail too.
+        return _Unmounted(entry.path, entry.source, error.errno)
+    except OSError as error:  # Can't be told; the path below the source is checked first.
+        mounted, bind = False, _Unmounted(entry.path, entry.source, error.errno)
+    others = [other for other in listed if other is not entry]
+    through = Path(entry.source) / target.relative_to(resolved)
+    if not mounted:
+        return _unmounted_among(others, through, depth + 1) or bind
+    unshown = _unshown(via, resolved, entry)
+    if unshown is not None:
+        return unshown
+    source = Path(os.path.realpath(entry.source))
+    return _unmounted_among(others, through, depth + 1, (resolved, source, entry))
+
+
+def _unshown(
+    via: tuple[Path, Path, _MountPoint] | None, mount_point: Path, entry: _MountPoint
+) -> _Unmounted | None:
+    """Say so when the bind followed to get here doesn't show what is mounted below its source.
+
+    A mounted bind shows its source at its mount point, and what is mounted below the source
+    shows at the same path below the mount point only while the bind carries it. ``rbind``
+    carries what was mounted before it, and a bind of either kind what is mounted after it, by
+    shared propagation, systemd's default; a plain bind mounted after a drive below its source
+    shows the directory that drive is mounted over instead, on the disk below (round 6 of #75).
+    So the bind's view of the mount point must be the same directory as the mount point itself
+    (:data:`_samefile`), and a view that can't be looked up shows nothing there. The source's
+    own drive, at the source or above it, needs no such look: the bind's source is on it, and
+    :func:`_bound` compared that.
+
+    Args:
+        via: The mounted bind followed to get here, as :func:`_unmounted_among` takes it, if
+            any.
+        mount_point: The mount point found, with something mounted on it, its symbolic links
+            followed.
+        entry: Its entry.
+
+    Returns:
+        What isn't shown, with the bind; None when the bind shows it, or there's no bind.
+    """
+    if via is None:
+        return None
+    bind_point, bind_source, bind = via
+    if mount_point == bind_source or not mount_point.is_relative_to(bind_source):
+        return None  # The source's own drive.
+    view = bind_point / mount_point.relative_to(bind_source)
+    try:
+        if _samefile(str(view), mount_point):
+            return None
+    except OSError:
+        pass  # The view can't be looked up, so it can't show the mount point either.
+    return _Unmounted(entry.path, entry.source, unshown_by=bind)
+
+
+def _mounted(mount_point: Path) -> bool:
+    """Say whether a drive is mounted at a mount point fstab lists for one.
+
+    The mount point counts only once it can be gone into (:func:`_enter`). With
+    ``x-systemd.automount`` in fstab, what is mounted there while the drive isn't plugged in is
+    autofs, standing in for the drive; going in tries to mount the drive, and fails once
+    systemd's device timeout is up. Going in comes first: :data:`_ismount` goes in too, as it
+    looks up the mount point's parent through it (``..``), so asked first, it would wait for an
+    unplugged drive as well, and the drive would be waited for twice.
+
+    Then :data:`_ismount` tells a file system mounted there by its device, which differs from
+    the parent directory's. An empty mount point that systemd binds onto itself, as
+    ``ReadWritePaths=`` and ``BindPaths=`` do to a directory that isn't a mount point yet, is
+    still that directory, with its parent's device, so nothing is mounted there.
+
+    Args:
+        mount_point: The mount point, with its symbolic links followed.
+
+    Returns:
+        True if a file system is mounted there, and can be gone into.
+    """
+    try:
+        _enter(mount_point)
+    except OSError:
+        return False  # An automount point whose drive won't mount, as while it is unplugged.
+    return _ismount(mount_point)
+
+
+def _bound(mount_point: Path, source: str) -> bool:
+    """Say whether a bind mount is mounted at a mount point fstab lists for one.
+
+    It is gone into first, as for a drive (:func:`_mounted`). Then the mount point counts only
+    while it is the same directory as the bind's source, by device and inode
+    (:data:`_samefile`): a mounted bind shows its source there, from the same disk or another,
+    so anything else mounted there isn't the bind, and an empty mount point that systemd binds
+    onto itself is still itself. It doesn't count while the source isn't there, as on a drive
+    that isn't plugged in. Any other error looking the source up is another matter, whether
+    this user may not, as in a directory only root may enter, or it is EIO, ELOOP or the like:
+    then it can't be told at all, which the caller says (round 6 of #75 for the others).
+
+    Args:
+        mount_point: The mount point, with its symbolic links followed.
+        source: The directory the bind mounts there, from its entry: an absolute path, since
+            what a relative one names would depend on this process's working directory.
+
+    Returns:
+        True if the bind is mounted there, and can be gone into.
+
+    Raises:
+        OSError: If the source can't be looked up, other than because it isn't there (ENOENT,
+            ENOTDIR): a PermissionError if this user may not (EACCES or EPERM).
+    """
+    try:
+        _enter(mount_point)
+    except OSError:
+        return False  # Going in failed, as for an automount point that won't mount.
+    try:
+        return _samefile(source, mount_point)
+    except FileNotFoundError, NotADirectoryError:
+        return False  # The source isn't there, as on a drive that isn't plugged in.
+
 
 def _unreachable(root: Path) -> str | None:
-    """Say why the vault at a directory can't be reached, as when its drive isn't connected.
+    """Say why the vault at a directory can't be reached, and what to do about it.
 
-    A missing vault directly in a directory drives are mounted in is a drive's top, whose drive
-    isn't connected. So is one in a user's directory of mounted drives, such as
-    ``/media/<user>``, unless that is itself a mounted drive, such as ``/media/<label>``, which a
-    vault in a folder on it hasn't been made on yet. The directories are compared as the disk
-    takes names, so ``/volumes`` is ``/Volumes`` on macOS.
+    A vault under a mount point that ``/etc/fstab`` lists, while nothing is mounted there, is on
+    a drive that isn't mounted, even when its directory seems to be there: the mount point is
+    left behind, empty (:func:`_unmounted`). A missing vault directly in a directory drives are
+    mounted in is a drive's top, whose drive isn't connected. So is one in a user's directory of
+    mounted drives, such as ``/media/<user>``, unless that is itself a mounted drive, such as
+    ``/media/<label>``, which a vault in a folder on it hasn't been made on yet. The directories
+    are compared as the disk takes names, so ``/volumes`` is ``/Volumes`` on macOS.
 
     Args:
         root: The vault's directory, from the config file.
 
     Returns:
-        Why, or None when it is there, or when it has never been made.
+        Why, and what to do, or None when it is there, or when it has never been made. An
+        ``/etc/fstab`` that is there but can't be read is a why: it may list the vault's drive.
     """
+    try:
+        unmounted = _unmounted(root)
+    except VaultError as error:
+        return str(error)
+    if unmounted is not None:
+        return f"{unmounted.reason}; {unmounted.remedy}"
+    connect = "if the vault is on an external drive, connect it"
     if os.path.lexists(root) and not root.exists():
-        return f"it is a link to {os.readlink(root)}, which isn't there"
+        return f"it is a link to {os.readlink(root)}, which isn't there; {connect}"
     if root.exists():
         return None
     parent = Path(os.path.abspath(root)).parent
     if not parent.is_dir():
-        return f"{parent} doesn't exist"
+        return f"{parent} doesn't exist; {connect}"
     if _is_one_of(parent, _DRIVE_ROOTS) or (
-        _is_one_of(parent.parent, _USER_DRIVE_ROOTS) and not os.path.ismount(parent)
+        _is_one_of(parent.parent, _USER_DRIVE_ROOTS) and not _ismount(parent)
     ):
-        return f"it isn't there, and {parent} is where drives are mounted"
+        return f"it isn't there, and {parent} is where drives are mounted; {connect}"
     return None
 
 
@@ -755,16 +1283,17 @@ def _check_records_readable(root: Path) -> None:
         root: The vault's directory, from the config file.
 
     Raises:
-        VaultError: If the vault is on a drive that isn't connected, or holds mail while
+        VaultError: If the vault is on a drive that isn't connected or mounted, or that
+            ``/etc/fstab``, there but unreadable, may say isn't; or if it holds mail while
             ``vault.db`` is missing or has no records.
         sqlite3.Error: If ``vault.db`` can't be read.
     """
     why = _unreachable(root)
     if why is not None:
         raise VaultError(
-            f"can't tell which accounts' mail the vault at {root} holds: {why}; if the vault is "
-            "on an external drive, connect it, and if that vault is gone for good, point the "
-            "vault key elsewhere, or take the account out of the config file by hand"
+            f"can't tell which accounts' mail the vault at {root} holds: {why}, and if that "
+            "vault is gone for good, point the vault key elsewhere, or take the account out of "
+            "the config file by hand"
         )
     if not (root / MARKER).is_file() or not _holds_mail(root / MAILDIR):
         return
@@ -1980,6 +2509,32 @@ def _check_account_directory(vault: Vault, account: str) -> None:
             )
 
 
+def check_vault_present(root: Path, cause: BaseException | None = None) -> None:
+    """Make sure the vault is still at its directory, as its drive may have been pulled.
+
+    Its marker is looked for, not only its directory. A drive unmounted while a job runs, as by
+    a lazy unmount (``umount -l``), leaves its mount point behind: for a vault at the drive's
+    top, that is the vault's directory, there still but empty, on the disk that holds it, where
+    nothing of the vault may be made again (#66).
+
+    Args:
+        root: The vault's directory.
+        cause: The error that made it worth asking, if any.
+
+    Raises:
+        VaultGone: If the directory or its marker is gone.
+    """
+    if not root.is_dir():
+        raise VaultGone(
+            f"the vault's directory, {root}, is gone; is its drive connected?"
+        ) from cause
+    if not (root / MARKER).is_file():
+        raise VaultGone(
+            f"the vault's marker, {root / MARKER}, is gone, as when the vault's drive is no "
+            f"longer mounted at {root}; is its drive connected and mounted?"
+        ) from cause
+
+
 def _make_directories(path: Path, root: Path) -> None:
     """Make a directory and any missing ones above it, inside the vault, for this user only.
 
@@ -1990,15 +2545,15 @@ def _make_directories(path: Path, root: Path) -> None:
 
     Args:
         path: The directory, inside ``root``.
-        root: The vault's directory, which must still exist.
+        root: The vault's directory, which must still exist, with its marker.
 
     Raises:
-        VaultGone: If the vault's directory is gone, as when its drive was disconnected.
+        VaultGone: If the vault's directory or its marker is gone, as when its drive was
+            disconnected or unmounted (:func:`check_vault_present`).
         VaultError: If a level is a symbolic link, or something other than a directory.
         OSError: If a directory can't be made.
     """
-    if not root.is_dir():
-        raise VaultGone(f"the vault's directory, {root}, is gone; is its drive connected?")
+    check_vault_present(root)
     current = root
     for part in path.relative_to(root).parts:
         current = current / part
@@ -2123,7 +2678,7 @@ class FolderWriter:
             folder: The folder, from :func:`vault_folder`.
 
         Raises:
-            VaultGone: If the vault's directory is gone.
+            VaultGone: If the vault's directory or its marker is gone.
             VaultError: If a level of the folder's directory is a symbolic link, or a file; or
                 the account's directory has been renamed in letter case.
             OSError: If a directory can't be made or read.

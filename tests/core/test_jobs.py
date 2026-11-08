@@ -1642,6 +1642,9 @@ from tests.core.test_jobs import plain_server, WHEN
 from tests.messages import INVOICE
 
 root, point = Path(sys.argv[1]), sys.argv[2]
+# As tests/conftest.py's fixture has it, which a child doesn't inherit: no fstab, so the
+# machine's own never decides whether the vault can be made.
+vault_module._FSTAB = root / "etc" / "fstab"
 server = plain_server(3)
 server.add_message("Archive", INVOICE, internal_date=WHEN)
 count = 0
@@ -2200,6 +2203,50 @@ def test_a_vault_pulled_out_before_the_run_or_after_its_last_batch_is_told_as_go
     assert load_job(vault_db, 1).state is JobState.ACTIVE
     assert archive(server, cache, vault, vault_db) is None  # Nothing left: it finishes.
     assert load_job(vault_db, 1).state is JobState.DONE
+
+
+@pytest.mark.parametrize("when", ["between-folders", "between-batches"])
+def test_a_vault_at_a_drives_top_unmounted_mid_run_stops_it_with_nothing_made_below(
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    tmp_path: Path,
+    when: str,
+) -> None:
+    """A lazy unmount (umount -l) keeps vault.db open on the drive, and leaves the drive's mount
+    point behind: for a vault at the drive's top, its directory, there still but empty, on the
+    disk below. The run stops with VaultGone, its marker gone, before a folder whose directory
+    and row were made by an earlier job gets its Maildir/ directories made again there, and
+    its mail written there (#66). Once the drive is back, the next run finishes, with nothing
+    archived twice."""
+    server = plain_server(1)
+    server.add_message("Archive", INVOICE, internal_date=WHEN)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)  # Both folders have their rows and directories.
+    for folder, number in (("Archive", 3), ("INBOX", 1), ("INBOX", 2)):
+        server.add_message(folder, note(number), internal_date=WHEN)
+    sync(server, cache)
+    drive = tmp_path / "drive"
+
+    def unmount(event: ArchiveProgress) -> None:
+        if not drive.exists() and (when == "between-folders" or event.folder == "INBOX"):
+            vault.root.rename(drive)  # The drive goes, vault.db still open on it,
+            vault.root.mkdir()  # and its mount point stays, empty.
+
+    server.calls.clear()
+    with pytest.raises(jobs_module.VaultGone, match="marker, .* is gone, as when the vault's"):
+        archive(server, cache, vault, vault_db, batch_size=1, progress=unmount)
+    assert list(vault.root.iterdir()) == []  # Nothing made on the disk below.
+    vault.root.rmdir()
+    drive.rename(vault.root)
+    fetched = [call.folder for call in server.calls.matching("fetch_messages")]
+    assert fetched == (["Archive"] if when == "between-folders" else ["Archive", "INBOX"])
+    assert load_job(vault_db, 2).state is JobState.ACTIVE
+    done = len(fetched)
+    assert rows(vault_db, "SELECT count(*) FROM messages") == [(2 + done,)]
+    result = archive(server, cache, vault, vault_db)
+    assert result is not None and (result.job, result.archived) == (2, 3 - done)
+    assert len(vault_files(vault)) == 5
 
 
 def test_a_new_file_that_reads_back_other_bytes_fails_and_is_left_as_it_is(

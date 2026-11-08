@@ -300,6 +300,43 @@ mail-archive/
   so, and the writer refuses one renamed in letter case until it is renamed back.
 - **The vault is made only where it is safe.** In a directory that is new or empty, and whose
   parent exists, so a vault on a disconnected drive is never made again on the internal disk.
+  On Linux a drive's mount point usually stays behind as an empty directory while the drive
+  isn't mounted, so the deepest mount point `/etc/fstab` lists that holds the directory, or is
+  it, must have something mounted on it too (`/` always has), both paths compared with their
+  symbolic links followed. Something is mounted there only once a look inside, a `stat()` with
+  a trailing slash, succeeds, which mounts an automount point's drive, or fails while that
+  drive is unplugged; it comes first, since `os.path.ismount()` goes in too, so an unplugged
+  drive is waited for once. Then, for a drive's entry, `os.path.ismount()` must say so. For an
+  entry whose options say `bind` or `rbind`, the mount point must instead be the same
+  directory as the entry's source (`os.path.samefile()`), as it is only while the bind is
+  mounted, from the same disk or another: not while the source is on a drive that isn't
+  plugged in, nor when systemd binds the empty mount point onto itself, as `ReadWritePaths=`
+  and `BindPaths=` do, nor while something else is mounted there. The vault's path below the
+  source must then pass the same check, the bind set aside, so a bind mounted by hand from a
+  directory left on the internal disk, below a drive's mount point with nothing mounted,
+  doesn't count, nor does one whose source holds a drive's mount point, with the vault on that
+  drive, while the drive isn't mounted; that mount point is the one named. A mount point found
+  there, below the source, must also be what the bind shows at the same path below its own
+  mount point (`os.path.samefile()` again): a plain `bind` mounted after a drive below its
+  source leaves the drive out, and shows the directory the drive is mounted over, on the disk
+  below, so that counts as nothing mounted, and the refusal names the bind and says to make it
+  `rbind` and mount it again. For a bind that isn't mounted, the same path below the source is
+  checked first, so a drive that isn't mounted there is named, as the one to mount; else the
+  refusal says, in a bind's words, that fstab binds the source at the mount point and the bind
+  isn't mounted there. With a source that can't be looked up, other than because it isn't
+  there, it can't be told whether the bind is mounted, so that counts as nothing mounted too,
+  and the refusal names the source and the error: at once when this user may not look it up
+  (`EACCES`, `EPERM`), and otherwise after the same path below it, since an automount drive
+  that holds the source gives such an error while it won't mount, and is the one to mount.
+  Binds of binds are followed up to eight deep, each set aside, so a loop ends.
+  `account remove` makes the same check before it decides whether the vault holds an
+  account's mail, and refuses while the drive isn't mounted, naming the mount point; `doctor`
+  and `rebuild-index`, which make no vault, name it too when they find none. A vault already
+  there opens either way, and archive keeps using it, though one an earlier build made under
+  a mount point with nothing mounted is on the disk below. The check against the vault that
+  loading the config makes (D7) goes into the vault's directory once first, and reads nothing
+  more when that fails, as nothing below it could be found either, so it waits for an
+  unplugged automount drive once.
 - **`cache.db` is disposable.** A re-sync and re-index rebuild it, the same way gmail-archiver's
   index works.
 - **File names follow MailVault's style:** a Maildir info suffix, then `.eml`
@@ -558,8 +595,10 @@ leaves files that their names alone tie to their messages: an item that can't be
 more, gone or renumbered, is recorded from its file, and a message fetched under a new
 UIDVALIDITY is matched to such a file by its bytes, so nothing is written twice. A folder whose
 directory can't be made, or a file that can't be written, fails only its messages; a full,
-read-only or failing disk, or a vault whose directory is gone, stops the run, the last checked
-before each folder and batch so that it is told as such rather than as `vault.db`'s error. A file
+read-only or failing disk, or a vault whose directory or marker is gone, stops the run, the last
+checked before each folder and batch so that it is told as such rather than as `vault.db`'s
+error. The marker counts because a drive unmounted from under a vault at its top leaves its
+mount point behind, the vault's directory, empty, on the disk below (#66). A file
 written by the run is read back from the disk right after its write; a file found already in the
 vault, or recorded from a file a crash left, is hashed as it is read, maybe from the system's
 cache, and done without being compared with the server's bytes, so #14's delete steps must

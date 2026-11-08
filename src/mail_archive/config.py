@@ -67,6 +67,7 @@ from mail_archive.core.vault import (
     resume_account,
     retire_account,
     retired_accounts,
+    vault_accounts,
 )
 
 APP_NAME = "mail-archive"
@@ -514,7 +515,8 @@ def check_vault_accounts(config: Config) -> None:
     rather than with :func:`remove_account`, which retires it. And a listed account whose id is
     retired must be the account it was retired for: the same user on the same server. However
     it was listed again (with ``account add`` while the vault's drive wasn't connected, or by
-    hand), another would mix two accounts' mail under one id.
+    hand), another would mix two accounts' mail under one id. A vault that can't be reached has
+    nothing to check, and costs one lookup (:func:`vault_accounts`).
 
     Args:
         config: The settings.
@@ -524,8 +526,7 @@ def check_vault_accounts(config: Config) -> None:
             naming it; or if ``vault.db`` can't be read.
     """
     try:
-        held = archived_accounts(config.vault)
-        retired = retired_accounts(config.vault)
+        held, retired = vault_accounts(config.vault)
     except sqlite3.Error as error:
         raise ConfigError(
             config.path,
@@ -706,8 +707,9 @@ def remove_account(
     Raises:
         ConfigError: If the file isn't valid, has no account with this id, or can't be
             written; if it can't be told whether the vault holds the account's mail, as when
-            the vault's drive isn't connected or ``vault.db`` is lost; or if another command is
-            using the vault. The file is left as it was.
+            the vault's drive isn't connected or mounted, ``/etc/fstab`` can't be read, or
+            ``vault.db`` is lost; or if another command is using the vault. The file is left as
+            it was.
     """
     path = path or config_path()
     document, before, config, existed = _open_for_edit(path)
@@ -788,6 +790,8 @@ def _vault(value: object, path: Path) -> Path:
         text = _string(value)
     except _Invalid as error:
         raise ConfigError(path, "vault", str(error)) from None
+    if "\0" in text:
+        raise ConfigError(path, "vault", f"{text!r} holds a NUL character, which no path can")
     vault = Path(text).expanduser()
     if not vault.is_absolute():
         raise ConfigError(path, "vault", f"{text!r} must be an absolute path, or start with ~")

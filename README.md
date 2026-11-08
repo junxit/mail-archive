@@ -231,7 +231,7 @@ saved, and 130 when interrupted.
   reply, fails alone, and so do the messages of a folder whose directory can't be made, such as
   one whose name is too long for a directory; the rest are saved, and a later archive tries the
   failed ones again. A full or read-only disk stops the archive, and so does a vault whose drive
-  is disconnected while it runs, to be carried on later. A message whose file went missing from
+  is disconnected or unmounted while it runs, to be carried on later. A message whose file went missing from
   the vault, and whose bytes the server now sends differently from the ones its record keeps,
   fails every time, so that record is never replaced: restore its file from a backup.
 - **Gmail.** Each message is saved once, from All Mail, with its labels recorded in the vault:
@@ -490,6 +490,59 @@ can be on an external drive. Unlike the header cache, it is not disposable.
   be on APFS, HFS+, exFAT or FAT32: HFS+, exFAT and FAT32 give back a folder name with an
   accented letter, or a Korean or Japanese one, in decomposed form, and `doctor`,
   `rebuild-index` and archive all take it for the name it was written as.
+- **Drives that `/etc/fstab` mounts.** On Linux, a drive's mount point usually stays behind as an
+  empty directory while the drive isn't mounted, so archive also reads `/etc/fstab`: if the
+  deepest mount point listed there that holds the vault's directory, or is that directory, has
+  nothing mounted on it, archive refuses to make the vault, names the mount point, and says to
+  mount the drive; `doctor` and `rebuild-index`, which never make one, say so too when they find
+  no vault there. `/` always counts as mounted.
+  - An `x-systemd.automount` entry counts as mounted only once its drive is. Archive looks
+    inside the mount point, which has systemd mount the drive. While the drive isn't plugged
+    in, each look for a file or directory on it waits for systemd's device timeout, 90 seconds
+    by default, then fails, and a command makes more than one such look before it refuses, so
+    `archive`, `account remove`, `doctor` and `rebuild-index` can each take minutes to say so.
+    The check of the config file against the vault, which every command but `rebuild-index`
+    and the `account` commands makes as it starts, looks once and stops there, so `sync` waits
+    once, then goes on. `x-systemd.device-timeout=` in the entry's options shortens each wait.
+  - A bind mount, an entry whose options say `bind` or `rbind`, counts as mounted only while its
+    mount point is the same directory as its source, the entry's first field. So one from a
+    directory on the same disk is found, though it has no device of its own; and while the
+    bind isn't mounted, as when its source is on a drive that isn't plugged in, its mount point
+    reads as nothing mounted, even with something else mounted there. The refusal then says that
+    `/etc/fstab` binds the source at the mount point, and that the bind isn't mounted there,
+    unless a drive below the source isn't mounted either: then it names that drive's mount
+    point, as the one to mount. Running mail-archive from a systemd unit whose
+    `ReadWritePaths=` or `BindPaths=` names an empty mount point, which systemd then binds onto
+    itself, doesn't change that, for a drive's mount point or a bind's.
+    A mounted bind's source is then checked the same way, along the vault's own path below it:
+    a bind mounted by hand from a directory left on the internal disk, under a drive's mount
+    point with nothing mounted, counts as nothing mounted too, and so does a bind whose source
+    holds a drive's mount point, with the vault on that drive, while the drive isn't mounted;
+    the refusal names the drive's mount point. A drive mounted there must also show through the
+    bind. A plain `bind` mounted after the drive leaves it out, and shows the directory the
+    drive is mounted over instead, on the disk below: that counts as nothing mounted too, and
+    the refusal names the drive's mount point and the bind, and says to make the bind `rbind`
+    in `/etc/fstab` and mount it again. An `rbind` takes along what is mounted below its source
+    when it is mounted, and with systemd's shared propagation, a bind of either kind shows what
+    is mounted there after it, so unmounting the drive and mounting it again, once the bind is
+    mounted, puts a plain bind right too. A bind of a bind is followed up to eight deep, and
+    checked the same way.
+    A bind whose source can't be looked up counts as nothing mounted too, since it can't be
+    told whether the bind is mounted, even when it is and the vault works through it: the
+    refusal names the source and the error. When this user may not look the source up, as in a
+    directory only root may enter, giving this user access to it puts it right; any other
+    error, such as an I/O error, has to be fixed first.
+  - A mount point that `/etc/fstab` doesn't list, such as one you mount by hand, isn't checked.
+    Below a bind's source, that means a drive can be mounted and still hidden: one mounted
+    there by hand, by udisks or by a systemd mount unit is left out by a plain `bind` mounted
+    after it, so archive would make a new vault on the disk below, and `account remove` could
+    take out an account without retiring its id. Make such a bind `rbind` in `/etc/fstab`.
+  - A vault that is already there opens whatever `/etc/fstab` says, even under a mount point
+    with nothing mounted on it, and archive keeps using it. Such a vault is on the disk that
+    holds the mount point: an earlier build of mail-archive, which didn't read `/etc/fstab`, may
+    have made it there while the drive wasn't mounted. To check, look in the mount point while
+    the drive isn't mounted: a `.mail-archive-vault` file there is the marker of a vault on that
+    disk.
 - **Reserved.** `Local/` and `.bin/`, at the vault's top, are reserved for mail that exists only
   on this machine and for files removed from the vault, in later versions.
 
@@ -511,14 +564,15 @@ archived (decision D7).
   directory in `Maildir/` holds anything, such as files an interrupted archive left. When it
   can't tell, `account remove` refuses, rather than leave the id neither listed nor retired:
   while the vault's drive isn't connected (a folder on the drive, the drive's top such as
-  `/Volumes/Backup`, or a symbolic link to either), while `vault.db` is missing or has no
-  records, or while another command is using the vault. If the drive is gone for good, point
+  `/Volumes/Backup`, or a symbolic link to either); while nothing is mounted at the drive's
+  mount point in `/etc/fstab`, which it finds as archive does, an automount point included (see
+  Drives that `/etc/fstab` mounts, above), and names; while `vault.db` is missing or has no
+  records; or while another command is using the vault. If the drive is gone for good, point
   the `vault` key elsewhere, or take the entry out of the config file by hand. A drive mounted
-  anywhere but `/Volumes`, `/mnt`, `/media` or `/run/media/<user>`, such as at a mount point
-  from `/etc/fstab`, can leave an empty directory behind when it isn't connected, which looks
-  like a vault not made yet: then the removal goes through without retiring the id, and once the
-  drive is back, every command names the id; add the account again and remove it, which retires
-  it.
+  at a directory that `/etc/fstab` doesn't list, such as one mounted by hand, can leave that
+  directory behind, empty, while it isn't mounted, which looks like a vault not made yet: then
+  the removal goes through without retiring the id, and once the drive is back, every command
+  names the id; add the account again and remove it, which retires it.
 - **Adding the id again resumes it.** `mail-archive account add --id <id>` for the same user on
   the same server carries on with the mail already in the vault, and the id is no longer
   retired. For another server or user name it refuses, naming both, so that two accounts' mail
@@ -526,12 +580,12 @@ archived (decision D7).
   connection spells them, so letter case, a trailing dot, and a Unicode name or its punycode
   form all name one server; user names must match exactly, letter case included. In a terminal,
   `account add` says so as soon as you give a retired id, and offers its server and user name as
-  the answers. While the vault's drive isn't connected, `account add` can't check, so the check
-  is made each time the config file is loaded as well: once the drive is back, an entry under a
-  retired id for another server or user, whether added then or written in by hand, makes every
-  command but `rebuild-index` and the `account` commands refuse, naming both. Such an entry
-  never archived any mail, so `mail-archive account remove <id>` takes it out, and the id stays
-  retired for the server and user its mail came from.
+  the answers. While the vault's drive isn't connected or mounted, `account add` can't check, so
+  the check is made each time the config file is loaded as well: once the drive is back, an
+  entry under a retired id for another server or user, whether added then or written in by hand,
+  makes every command but `rebuild-index` and the `account` commands refuse, naming both. Such
+  an entry never archived any mail, so `mail-archive account remove <id>` takes it out, and the
+  id stays retired for the server and user its mail came from.
 - **Every other id the vault holds must stay in the config file.** If the file leaves out an
   account whose mail is in the vault and whose id isn't retired, as after changing its id or
   deleting its entry by hand, every command that uses the config refuses to run and names the
@@ -696,8 +750,8 @@ password it saved:
 
 First, for each account in `mail-archive account list`, run `mail-archive account remove <id>`,
 which deletes its keychain password and its config entry. Mail archived from an account stays in
-the vault, and its id is retired there. If the vault is on an external drive, connect it first,
-since `account remove` refuses while it can't read the vault's records.
+the vault, and its id is retired there. If the vault is on an external drive, connect and mount
+it first, since `account remove` refuses while it can't read the vault's records.
 
 **The vault is your mail.** Mail you deleted from the server after archiving it exists nowhere
 else, so copy the vault somewhere first if you want to keep it: its `.eml` files open without
