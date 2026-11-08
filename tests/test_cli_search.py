@@ -22,7 +22,7 @@ from mail_archive.core.sync import LOCK_DIR
 from mail_archive.core.vault import DB_FILE, MAILDIR, MARKER, Vault, message_file_name, vault_lock
 from mail_archive.demo.fake_server import FakeImapServer
 from tests.conftest import write_fstab
-from tests.messages import INVOICE, PLAIN, crlf, note
+from tests.messages import INVOICE, PLAIN, crlf, note, with_message_ids
 from tests.test_config import write_config
 
 WHEN = datetime(2026, 9, 24, 7, 30, tzinfo=UTC)
@@ -277,6 +277,35 @@ def test_sync_records_archived_mail_gone_from_the_server(
     assert "only in your vault" not in capsys.readouterr().out
 
 
+def test_sync_links_archived_mail_another_client_moved_by_its_bytes(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Another client moves an archived message without a Message-ID to Archive. The sync after
+    it fetches the message there, finds the copy's bytes, and says so: search shows the message
+    once, in your vault, where it is now. The next sync fetches nothing (#78)."""
+    raw = with_message_ids("Without an id")
+    uid = server.add_message("INBOX", raw, internal_date=WHEN)
+    assert main(["sync"]) == 0
+    assert main(["archive", "--account", "work"]) == 0
+    server.expunge("INBOX", [uid])
+    server.add_message("Archive", raw, internal_date=WHEN)
+    capsys.readouterr()
+
+    assert main(["sync"]) == 0
+
+    assert (
+        "  Found 1 archived message on the server by its bytes, under another UID or in another "
+        "folder." in capsys.readouterr().out.splitlines()
+    )
+    assert main(["search", "without"]) == 0
+    (line,) = capsys.readouterr().out.splitlines()
+    assert "  work  Archive  ▣  Ines Moreau  Without an id" in line
+    server.calls.clear()
+    assert main(["sync"]) == 0
+    assert server.calls.count("fetch_messages") == 0
+    assert "by its bytes" not in capsys.readouterr().out
+
+
 def test_a_partial_sync_leaves_gone_mail_unknown(
     server: FakeImapServer, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -399,7 +428,8 @@ def test_when_the_last_full_sync_stands_search_says_what_unknown_means(
     server: FakeImapServer, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """A copy the server may hold under another UID, after a renumbering, is unknown although
-    the sweep stands: a sync won't tell, and the note says so, and what would."""
+    the sweep stands, when the sync found no message whose bytes are its own: the note says so,
+    and that another sync won't help."""
     assert main(["archive", "--account", "work"]) == 0
     server.expunge("INBOX", [1])
     server.reset_uidvalidity("INBOX")
@@ -411,8 +441,7 @@ def test_when_the_last_full_sync_stands_search_says_what_unknown_means(
     out = capsys.readouterr()
     assert out.out.splitlines()[0].endswith("Lunch on Friday?  [server copy unknown]")
     assert "work: the server may still hold these under other UIDs" in out.err
-    assert "A sync won't tell: archiving a renumbered folder again links" in out.err
-    assert "mail moved to another folder shows there as server only" in out.err
+    assert "Each full sync matches such mail to the server's by its bytes where it can" in out.err
     assert "run mail-archive sync" not in out.err
 
 
