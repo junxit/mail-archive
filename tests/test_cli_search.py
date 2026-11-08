@@ -15,7 +15,7 @@ from mail_archive import cli
 from mail_archive.cli import main
 from mail_archive.config import Account, data_dir, load_config
 from mail_archive.core import vault as vault_module
-from mail_archive.core.db import CACHE, CACHE_FILE, connect
+from mail_archive.core.db import CACHE, CACHE_FILE, connect, transaction
 from mail_archive.core.imap import ImapSession
 from mail_archive.core.sync import LOCK_DIR
 from mail_archive.core.vault import DB_FILE, MAILDIR, MARKER, Vault, message_file_name, vault_lock
@@ -338,8 +338,36 @@ def test_when_the_last_full_sync_stands_search_says_what_unknown_means(
     out = capsys.readouterr()
     assert out.out.splitlines()[0].endswith("Lunch on Friday?  [server copy unknown]")
     assert "work: the server may still hold these under other UIDs" in out.err
-    assert "A sync won't tell; archiving the folder again links" in out.err
+    assert "A sync won't tell: archiving a renumbered folder again links" in out.err
+    assert "mail moved to another folder shows there as server only" in out.err
     assert "run mail-archive sync" not in out.err
+
+
+def test_the_note_reads_the_sweeps_the_states_were_worked_out_from(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sync that commits while a search runs changes neither its hits nor its notes: the
+    sweeps the notes explain are read in the search's own snapshot."""
+    assert main(["archive", "--account", "work"]) == 0
+    server.expunge("INBOX", [1])
+    server.reset_uidvalidity("INBOX")
+    assert main(["sync"]) == 0
+    capsys.readouterr()
+    real_search = cli.search
+
+    def search_then_sync(*args: object, **options: object) -> object:
+        results = real_search(*args, **options)  # type: ignore[arg-type]
+        with closing(connect(data_dir() / CACHE_FILE, CACHE)) as other:
+            with transaction(other):  # As a sync of one folder that found mail gone.
+                other.execute("UPDATE accounts SET dirty = 1")
+        return results
+
+    monkeypatch.setattr(cli, "search", search_then_sync)
+    assert main(["search", "lunch"]) == 0
+
+    err = capsys.readouterr().err
+    assert "work: the server may still hold these under other UIDs" in err
+    assert "run mail-archive sync" not in err
 
 
 def test_wide_characters_keep_the_columns_aligned(

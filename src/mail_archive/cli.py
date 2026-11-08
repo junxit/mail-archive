@@ -75,7 +75,7 @@ from mail_archive.config import (
     retirement_conflict,
     unused_color,
 )
-from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError, is_corrupt
+from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError, is_corrupt, read_transaction
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.imap import ImapError, ImapSession
 from mail_archive.core.jobs import ArchiveProgress, ArchiveResult, run_archive, start_archive
@@ -1137,8 +1137,9 @@ def _search(args: argparse.Namespace, backends: Backends) -> int:
         with attach_vault(cache, vault):
             if vault is not None:
                 _index_before_searching(cache, vault)
-            results = search(cache, query, account=args.account, limit=limit)
-            known = sweeps(cache)
+            with read_transaction(cache):  # The sweeps the hits' states were worked out from.
+                results = search(cache, query, account=args.account, limit=limit)
+                known = sweeps(cache)
     _print_hits(results, known, limit)
     return 0
 
@@ -1208,8 +1209,9 @@ _WHY_UNKNOWN = {
     "complete": (
         "the server may still hold these under other UIDs, as after it renumbered their folder "
         "or another client moved mail that has no Message-ID, so their server copy shows as "
-        "unknown, never as gone. A sync won't tell; archiving the folder again links the ones "
-        "still there under its new numbers, by their bytes"
+        "unknown, never as gone. A sync won't tell: archiving a renumbered folder again links "
+        "the ones still there, by their bytes, and mail moved to another folder shows there as "
+        "server only, and archiving that folder saves it again"
     ),
 }
 
