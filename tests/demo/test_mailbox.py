@@ -53,7 +53,7 @@ SEED = 11
 
 #: The demo the folder size limit tests build: the smallest whose Gmail Trash and Spam hold at
 #: least two messages each, for this seed.
-LIMITS_SIZE = 200
+LIMITS_SIZE = 107
 
 
 @pytest.fixture(scope="module")
@@ -208,7 +208,8 @@ def test_each_server_holds_the_generators_mail_but_what_was_deleted(
 def test_some_mail_is_archived_and_some_of_that_is_gone_from_the_server(
     demo: DemoMailbox, account: str
 ) -> None:
-    """The vault holds the archived mail, a third of it deleted from the server since."""
+    """The vault holds the archived mail, a third of it deleted from the server since, which
+    vault.db records as gone, as mail-archive sync does after a complete sweep."""
     plan = plan_of(demo, account)
     files = vault_files(demo, account)
     assert 0 < len(plan.archived) <= ARCHIVED
@@ -223,6 +224,14 @@ def test_some_mail_is_archived_and_some_of_that_is_gone_from_the_server(
         demo.vault_root / DB_FILE, "SELECT count(*) FROM messages WHERE account = ?", account
     )
     assert recorded == [(len(plan.archived),)]
+    gone = query(
+        demo.vault_root / DB_FILE,
+        "SELECT sha256 FROM messages WHERE account = ? AND server_gone_at IS NOT NULL",
+        account,
+    )
+    assert sorted(digest for (digest,) in gone) == sorted(
+        hashlib.sha256(plan.messages[n].raw).hexdigest() for n in plan.deleted
+    )
 
 
 @pytest.mark.parametrize("account", ["personal", "work"])

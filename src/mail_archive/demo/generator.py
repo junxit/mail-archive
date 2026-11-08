@@ -62,10 +62,13 @@ examples.
 - ``impersonation``: two From display names that impersonate. One holds a different address; the
   other is a frequent correspondent's name on an unknown address.
 - ``reply-to-mismatch``: a Reply-To on a different registrable domain from the From address.
+- ``deep-nesting``: a forwarded thread as an attached message that holds an attached message,
+  and so on, 300 levels deep.
 
-Deliberately broken (``BROKEN_CASES``). These four register defects with the stdlib ``email``
-package under ``policy.default``, decode to replacement characters, or fail to decode, on
-purpose. Every other message parses without defects:
+Deliberately broken (``BROKEN_CASES``). These five register defects with the stdlib ``email``
+package under ``policy.default``, decode to replacement characters, fail to decode, or nest
+their parts deeper than a reader should follow, on purpose. Every other message parses without
+defects:
 
 - ``raw-8bit-headers``: the From and Cc headers register ``UndecodableBytesDefect``, and the
   subject decodes to U+FFFD.
@@ -73,6 +76,9 @@ purpose. Every other message parses without defects:
   U+FFFD.
 - ``mislabeled-charset``: the body doesn't decode as the UTF-8 it claims to be.
 - ``control-characters``: the From header registers ``NonPrintableDefect``.
+- ``deep-nesting``: three times as deep as Dovecot parses a message, or the search index reads
+  one (``mail_archive.core.search.MAX_PART_DEPTH``). Python's parser still reads it whole; one
+  that recursed once a level, without a limit, would run out of stack not far below.
 
 Typical usage example:
 
@@ -89,6 +95,7 @@ Attributes:
     MIN_SIZE: The smallest size ``generate()`` accepts: one slot per edge-case message.
     DEFAULT_END: The default end of the timeline.
     LARGE_ATTACHMENT_SIZE: The size of the ``large-attachment`` file, in bytes.
+    DEEP_NESTING: How many attached messages deep the ``deep-nesting`` message goes.
 """
 
 import base64
@@ -116,6 +123,7 @@ from mail_archive.demo import _vocabulary as vocab
 
 __all__ = [
     "BROKEN_CASES",
+    "DEEP_NESTING",
     "DEFAULT_END",
     "EDGE_CASES",
     "LARGE_ATTACHMENT_SIZE",
@@ -220,12 +228,22 @@ EDGE_CASES: Mapping[str, str] = MappingProxyType(
         "auth-forged": "a forged passing Authentication-Results below the provider's failing one",
         "impersonation": "display names that impersonate another sender",
         "reply-to-mismatch": "a Reply-To on a different domain from From",
+        "deep-nesting": "attached messages nested 300 levels deep",
     }
 )
 
 BROKEN_CASES = frozenset(
-    {"raw-8bit-headers", "unknown-charset", "mislabeled-charset", "control-characters"}
+    {
+        "raw-8bit-headers",
+        "unknown-charset",
+        "mislabeled-charset",
+        "control-characters",
+        "deep-nesting",
+    }
 )
+
+#: How deep the ``deep-nesting`` message nests its attached messages.
+DEEP_NESTING = 300
 
 # Edge cases that need more than one message.
 _EDGE_COPIES = {"duplicate-message-id": 2, "impersonation": 2}
@@ -1647,8 +1665,26 @@ class _Mailbox:
             "auth-forged": self._edge_auth,
             "impersonation": self._edge_impersonation,
             "reply-to-mismatch": self._edge_reply_to_mismatch,
+            "deep-nesting": self._edge_deep_nesting,
         }
         return builders[s.case or ""](s)
+
+    def _edge_deep_nesting(self, s: _Slot) -> bytes:
+        head = self._edge_head(
+            s, "Matryoshka Lists <loops@matryoshka.test>", "matryoshka.test",
+            "Fwd: the thread that never ends",
+        )  # fmt: skip
+        text = "Here is the whole thread, as it reached me, attached.\r\n"
+        inner = (
+            b'Subject: The last word\r\nContent-Type: text/plain; charset="utf-8"\r\n\r\n'
+            b"And that is where the thread ends.\r\n"
+        )
+        for _ in range(DEEP_NESTING):
+            inner = b"Subject: Fwd: the thread\r\nContent-Type: message/rfc822\r\n\r\n" + inner
+        thread = (b"Content-Type: message/rfc822\r\nContent-Disposition: attachment\r\n", inner)
+        return _message(
+            head, _multipart("mixed", self._boundary(s, "mix"), [self._edge_text(s, text), thread])
+        )
 
     def _edge_head(
         self, s: _Slot, sender: str, domain: str, subject: str, *extra: str,

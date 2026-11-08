@@ -226,13 +226,13 @@ mail-archive/
 ~/MailArchive/                        the vault: you choose it, and it can live on an external drive
 ├── .mail-archive-vault               marker: format version, vault id
 ├── vault.db                          custody: folder directories, provenance, server-gone dates,
-│                                     retired accounts, job journal, tags, views
+│                                     backup checks, retired accounts, job journal, tags, views
 ├── Maildir/<account>/<folder>/       cur/ new/ tmp/
 │   └── cur/<uidvalidity>-<uid>:2,<FLAGS>.eml
 └── .bin/                             anything removed from the vault, kept for N days
 
 <data dir>/mail-archive/              ~/Library/Application Support on macOS, the XDG data dir on Linux
-├── cache.db                          header cache, folder sync state, FTS5 index; safe to drop
+├── cache.db                          header cache, folder sync state, FTS5 indexes; safe to drop
 ├── bodies/                           On Demand cache; evictable, never counted as a vault copy
 ├── locks/                            <account>.lock, so two syncs of one account never run at once;
 │                                     vault-<id>.lock, so archive, doctor and rebuild-index never do
@@ -379,6 +379,95 @@ stateDiagram-v2
   completes (§5.5). Unknown never counts as absent; gmail-archiver's tombstone pass and MailVault's
   database rules both work this way.
 - **When offline, the list header says how old the state is:** "as of 09:14".
+
+`core/state.py` holds the rule as one pure function, `message_state()`, of what the cache and
+`vault.db` say about a message, and set-based SQL that gathers the same evidence for many rows at
+once, over the cache's connection with `vault.db` attached as `vault`; per-folder counts ("in
+your vault 790/812") take two queries per account, never one per message.
+
+- **Matching a vault copy to the server's.** By identity (§5.5); by provenance (folder,
+  UIDVALIDITY, UID), which never mistakes one message for another; by the archive journal: an
+  archive that finds a message's bytes already in the vault, as after a UIDVALIDITY change, links
+  the UID it found the message under to that copy; and, for a copy without an identity, as one
+  `rebuild-index` restored before its size was filled in, by Message-ID and the file's length,
+  which stands in for the RFC822.SIZE it lacks. Each way works both ways round, so a message
+  shows once. A row whose file `rebuild-index` found missing is no copy.
+- **Unknown is shown as such:** ▣ with "server copy unknown", never ⊘:
+  - while the account doesn't read as completely swept;
+  - for a copy with an identity, while a superseded row of the message stands: the server may
+    hold it under a new UID that its identity doesn't match, as when it reports another size
+    after the reset. This doubt yields to `server_gone_at`: an earlier complete sweep that found
+    the message on no folder can't be undone by a renumbering;
+  - for a copy without an identity, while the server holds a message that could be it, which
+    only the bytes could tell apart: one with its Message-ID, of another size; or, for one
+    without a Message-ID, one without one, of its size, or of any size when its size isn't
+    known, or its folder is unconfirmed or has been renumbered since, or it has no UID (as an
+    import won't), or a message without a Message-ID of its size was in a folder that has been
+    renumbered since, as after another client moved it there: a server may report another size
+    for what it renumbered. Such a copy can't be traced once it leaves the UID it was archived
+    from: another client may have moved it, or the server renumbered its folder. Nothing
+    resolves this doubt but the bytes, `server_gone_at` included.
+
+  So mail without a Message-ID that is still on the server, after its folder is renumbered or
+  another client moves it, shows twice: its vault copy unknown, and its server copy server
+  only. The next archive of a renumbered folder matches the two by their bytes, and #78 will
+  match them after sync. A message moved to another folder stays so while it is there, and
+  archiving that folder gives it a second file. Two cases can still show mail that is on the
+  server as only copy, both on a server that reports another size for what it renumbered,
+  which no one has observed. One is mail that another client moves into a folder that the
+  server renumbers before a sync sees the move. The other is any mail in a renumbered folder
+  once cache.db is new, deleted or on another machine: a new cache holds no superseded rows to
+  doubt it by. In both, the copy has no Message-ID, or an identity that holds its size, as off
+  Gmail. The ground-truth test checks every only copy, and every copy newly recorded gone,
+  against the fake server's own contents after another client's random moves, and again on a
+  server that reports another size for what it renumbered.
+- **Recorded with the mail.** After each complete sweep, `record_server_gone()` sets `vault.db`'s
+  `server_gone_at` to the sweep's time on each vault copy whose message it found on no folder,
+  and clears it on one found again; a copy whose server copy is unknown, or whose file is
+  missing, changes neither way. `vault.db` travels with the vault; the cache doesn't.
+- **The backup flag** is `vault.db`'s `backed_up_at`, which the backup mirror (#16) sets once it
+  has verified a copy. Until one is set, `state:backup` and the backup counts read nothing.
+
+**Search** (`core/search.py`) finds each message the server has, once per folder holding it,
+and each vault copy the server has none of, with its state, newest first by INTERNALDATE. Its
+indexes are contentless FTS5 tables in `cache.db`, with the trigram tokenizer and
+`remove_diacritics 1`: `header_index`, over each cached row's subject, sender and recipients, kept
+in step by triggers on `server_messages`, so sync indexes headers as it writes them; and
+`body_index`, over what each message's own bytes say, keyed by identity, else by where it was
+fetched from, filled through `index_body()`: by `index_vault()` from archived files' text/plain
+parts, and by #8 from HTML. A message is read 100 levels of parts deep, part by part without
+recursion, and one too deep for Python's parser gives its headers alone.
+
+- **Words.** The words a query needs are looked up together, once a search, into temp tables:
+  a message matches when its cached headers hold them all, or its own bytes do, which hold its
+  headers too. A negated word is a lookup of its own; one shorter than three characters falls
+  back to `LIKE` over headers, matching a JSON list's values, never its syntax.
+- **Two sides, newest first.** The server side reads present header rows, the vault side the
+  vault rows the server has no present copy of. Each gives its first rows of a page, and search
+  merges them. A side reads its rows with an INTERNALDATE through an index by date and stops at
+  a page, so a filter, a negation or a common word that matches much of the mail costs about as
+  many rows as the page needs; and the vault side reads no row older than the server side's
+  last, once that side has a page. While the words a query needs have fewer than 2,000
+  matches, a side starts from them instead; with more, it reads its newest 500 dated rows
+  first, then reads on, or starts from the matches older than those, whichever should cost
+  less at the pace it found them.
+- **Rows without an INTERNALDATE** are read on their own, and tested for the words as any row
+  is. A server row whose headers sync couldn't read has no date, so it comes after every dated
+  row. A vault copy without one is dated by its cache row, else by its Date header (D18), so
+  any of them can come first, and a search reads them all unless it starts from a rare word's
+  matches. Such copies are archived from rows sync couldn't read, or made by rebuilding a lost
+  vault.db: `rebuild-index` on an existing vault.db keeps each row's INTERNALDATE, and the next
+  archive fills a rebuilt row's in from its cache row. A row whose mail has left the server has
+  no cache row once cache.db is new too, deleted or on another machine, so it stays without an
+  INTERNALDATE for good.
+- **What it costs.** Most searches over 50,000 messages take a few milliseconds on an Apple
+  Silicon Mac. Some that match little read every row instead, and take far longer: a rare term
+  of two letters, which the trigram index can't find, or a common word with a filter that
+  matches little, such as a small folder's name, takes 45 to 90 ms over the bench's
+  vault-heavy corpus, nearly half of whose mail is only in the vault. The bench holds them to
+  a bound of their own, outside its mix and D15's 50 ms.
+- **One snapshot.** A search's statements run in one read transaction, so a sync or an archive
+  that commits meanwhile changes nothing it shows, and the next search sees all of it.
 
 ### 5.5 Sync
 
@@ -961,7 +1050,7 @@ mail-archive backup --to PATH                              Phase 3
 mail-archive export --mbox|--eml ...  /  import mbox|eml PATH              Phase 3
 mail-archive bin list|restore|purge                        Phase 2
 mail-archive send FILE                                     Phase 4
-mail-archive search QUERY
+mail-archive search [--account A] [--limit N] QUERY
 mail-archive doctor  /  rebuild-index
 mail-archive service install|uninstall                     Phase 5
 ```

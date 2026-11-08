@@ -5,11 +5,13 @@ Exit codes: 0 on success, 1 on an error, 2 on a usage error, and 130 when interr
 ``sync`` and ``archive`` (docs/PLAN.md §8), 2 means they finished but something failed; for
 ``doctor``, that it found a problem; and for ``rebuild-index``, that it left a file out, a
 record's file is missing or changed, or the vault holds mail of an id the config neither lists
-nor has retired. A ``--demo`` run that SIGTERM or SIGHUP stops ends by that signal once its demo
-is removed, as it would without the demo, so a shell reports 143 or 129.
+nor has retired. ``search`` exits 0 whether or not anything matches, and 2 when the query can't
+be read. A ``--demo`` run that SIGTERM or SIGHUP stops ends by that signal once its demo is
+removed, as it would without the demo, so a shell reports 143 or 129.
 
-Every string from a server, folder names, vault paths and error messages included, is printed
-through ``safe_line()``, which keeps it to one line (docs/decisions.md, D20).
+Every string from a server or from mail, folder names, vault paths, subjects, senders and error
+messages included, is printed through ``safe_line()``, which keeps it to one line
+(docs/decisions.md, D20).
 
 **What a run works on.** :func:`main` picks it once, as a :class:`~mail_archive.backends.Backends`,
 and every command and the TUI reach the config file, the app data dir, the vault, passwords and
@@ -31,6 +33,7 @@ Typical usage example:
     mail-archive sync
     mail-archive sync --account personal --folder INBOX
     mail-archive archive --account work --folder INBOX --after 2024-01-01 --before 2025-01-01
+    mail-archive search 'from:ines "lunch on friday" -is:read'
     mail-archive doctor
     mail-archive rebuild-index
 """
@@ -45,6 +48,7 @@ import shutil
 import signal
 import sqlite3
 import sys
+import unicodedata
 from collections.abc import Callable, Iterator, Sequence
 from datetime import date, datetime, time
 from pathlib import Path
@@ -71,11 +75,30 @@ from mail_archive.config import (
     retirement_conflict,
     unused_color,
 )
-from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError, is_corrupt
+from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError, is_corrupt, read_transaction
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.imap import ImapError, ImapSession
 from mail_archive.core.jobs import ArchiveProgress, ArchiveResult, run_archive, start_archive
 from mail_archive.core.logs import configure_logging
+from mail_archive.core.search import (
+    Hit,
+    IndexProgress,
+    QueryError,
+    SearchResults,
+    index_vault,
+    parse_query,
+    search,
+)
+from mail_archive.core.state import (
+    BACKUP_GLYPH,
+    GLYPHS,
+    NAMES,
+    Detail,
+    Sweep,
+    attach_vault,
+    record_server_gone,
+    sweeps,
+)
 from mail_archive.core.sync import (
     LOCK_DIR,
     FolderResult,
@@ -90,12 +113,14 @@ from mail_archive.core.sync import (
 from mail_archive.core.text import safe_line
 from mail_archive.core.vault import (
     DB_FILE,
+    MARKER,
     MOVE_ASIDE,
     Checked,
     RetiredAccount,
     Vault,
     VaultBusy,
     VaultError,
+    _unreachable,
     archived_accounts,
     doctor,
     open_vault,
@@ -112,6 +137,8 @@ from mail_archive.demo import (
     DemoBuildError,
     check_size,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class _UsageError(Exception):
@@ -290,6 +317,44 @@ def build_parser() -> argparse.ArgumentParser:
     )
     archive.set_defaults(handler=_archive, check=_archive_account)
 
+    finder = commands.add_parser(
+        "search",
+        help="search every message, offline",
+        # Abbreviations off: a query term after an option's prefix would be taken for its value.
+        allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Search the mail the last sync found and the mail in the vault, without the "
+            "network, newest first. Each message shows the day the server received it, its "
+            "account and folder, where it lives, its sender and its subject. Every term must "
+            "match, and a term matches inside words, ignoring case and accents. Archived mail "
+            "not yet indexed is indexed first.\n\n"
+            '  word, "a phrase"      anywhere: subject, names, addresses, body\n'
+            "  from:, to:, subject:  in that field; to: covers Cc too\n"
+            "  has:attachment        is:unread, is:read, is:starred\n"
+            "  state:server          server only (also vault, only and backup)\n"
+            "  in:FOLDER             a folder; inbox, sent, trash, junk... or a Gmail label\n"
+            "  after:YYYY-MM-DD      received that day or later; before: is before the day\n"
+            "  -term                 leave out what the term matches\n\n"
+            "Quote the whole query in the shell when it holds spaces or quotes, as in: "
+            "mail-archive search 'from:ines \"lunch on friday\"'. Bodies are searched for "
+            "terms of three characters or more."
+        ),
+    )
+    # "*", so that a missing query gets search's own error, which says how to write one.
+    finder.add_argument("query", nargs="*", metavar="QUERY", help="what to find")
+    finder.add_argument(
+        "--account", metavar="A", help="search only this account (default: every one)"
+    )
+    finder.add_argument(
+        "--limit",
+        metavar="N",
+        type=int,
+        default=50,
+        help="show at most N messages, the newest (default: 50)",
+    )
+    finder.set_defaults(handler=_search)
+
     check = commands.add_parser(
         "doctor",
         help="check every vault file against the vault's records",
@@ -353,6 +418,82 @@ def _demo_size(text: str) -> int:
         ) from None
 
 
+#: search's own options, and whether each takes a value.
+_SEARCH_OPTIONS = {"-h": False, "--help": False, "--account": True, "--limit": True}
+
+#: The most messages a search shows, whatever --limit says: more than any mailbox holds, so the
+#: same as every match, and far below SQLite's largest integer, which a search's page and the
+#: one more it reads, to tell whether more match, must fit in.
+_MOST_HITS = 10**12
+
+
+def _command_at(arguments: Sequence[str], parser: argparse.ArgumentParser) -> int | None:
+    """Find where the command is among the arguments: the first that isn't an option, nor the
+    value of an option before it that takes one.
+
+    Args:
+        arguments: The arguments.
+        parser: The command line's parser, which says which options take a value.
+
+    Returns:
+        The command's place, or None when there's none.
+    """
+    takes_value = {
+        option: action.nargs != 0
+        for action in parser._actions  # noqa: SLF001 - argparse lists its options nowhere else
+        for option in action.option_strings
+    }
+    place = 0
+    while place < len(arguments):
+        word = arguments[place]
+        if word == "--" or word[:1] != "-":
+            return None if word == "--" else place
+        name = word.split("=", 1)[0]
+        # An option's own name, else a unique prefix of a long option, as argparse allows.
+        named = [name] if name in takes_value else []
+        if not named and name.startswith("--"):
+            named = [option for option in takes_value if option.startswith(name)]
+        place += 2 if len(named) == 1 and takes_value[named[0]] and "=" not in word else 1
+    return None
+
+
+def _query_after_dashes(argv: Sequence[str], parser: argparse.ArgumentParser) -> list[str]:
+    """Move a search's query after ``--``, so that argparse reads none of its terms as options.
+
+    A negated term, such as ``-is:read``, looks like an option, and ``-has:attachment`` like
+    ``-h``. After the search command, every argument but search's own options, and long
+    options that argparse should refuse, is a query term, kept in order. The command is found
+    past the options before it and their values, such as ``--demo-size 20000``.
+
+    Args:
+        argv: The arguments.
+        parser: The command line's parser.
+
+    Returns:
+        The same arguments, a search's rearranged.
+    """
+    arguments = list(argv)
+    command = _command_at(arguments, parser)
+    if command is None or arguments[command] != "search":
+        return arguments
+    options: list[str] = []
+    query: list[str] = []
+    rest = iter(arguments[command + 1 :])
+    for argument in rest:
+        if argument == "--":
+            query += rest
+        elif argument in _SEARCH_OPTIONS:
+            options.append(argument)
+            value = next(rest, None) if _SEARCH_OPTIONS[argument] else None
+            if value is not None:
+                options.append(value)
+        elif argument.startswith("--"):
+            options.append(argument)  # Such as --limit=5, or an option that argparse refuses.
+        else:
+            query.append(argument)
+    return [*arguments[: command + 1], *options, *(["--", *query] if query else [])]
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line: a command, or the TUI when there is none.
 
@@ -363,7 +504,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         The process exit code.
     """
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(_query_after_dashes(sys.argv[1:] if argv is None else argv, parser))
     if not args.demo and (args.demo_size is not None or args.demo_seed is not None):
         parser.error("--demo-size and --demo-seed need --demo")
     try:
@@ -680,14 +821,16 @@ def _sync_accounts(args: argparse.Namespace, config: Config) -> list[Account]:
 
 
 def _sync(args: argparse.Namespace, backends: Backends) -> int:
-    accounts = _sync_accounts(args, _load(backends))
+    config = _load(backends)
+    accounts = _sync_accounts(args, config)
     if not accounts:
         print("No accounts yet. Add one with: mail-archive account add", file=sys.stderr)
         return 1
     progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
     with contextlib.closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
         outcomes = [
-            _sync_account(account, cache, args.folder, progress, backends) for account in accounts
+            _sync_account(account, cache, args.folder, progress, backends, config.vault)
+            for account in accounts
         ]
     if all(outcome == "ok" for outcome in outcomes):
         return 0
@@ -702,17 +845,24 @@ def _sync_account(
     folder: str | None,
     progress: _Progress | None,
     backends: Backends,
+    vault_root: Path,
 ) -> Literal["ok", "partial", "failed"]:
     """Sync one account and print what happened.
+
+    After a complete sweep, still holding the account's lock, it records in ``vault.db`` which
+    of the account's archived messages the server no longer has (decisions D9, invariant 3).
 
     Returns:
         ``ok`` if everything asked for synced, ``failed`` if nothing did, else ``partial``.
     """
     print(f"Syncing {account.id} ({account.host})")
+    gone_note: str | None = None
     try:
         with account_lock(backends.data_dir / LOCK_DIR, account.id):
             with backends.open_session(account) as session:
                 result = sync_account(session, cache, account.id, folder=folder, progress=progress)
+            if result.swept:
+                gone_note = _record_gone(backends, vault_root, cache, account.id)
     except SyncAlreadyRunning as error:
         print(f"mail-archive: error: {error}", file=sys.stderr)
         return "failed"
@@ -737,6 +887,8 @@ def _sync_account(
         if result.failed:
             line += f"; {len(result.failed):,} failed"
         print(f"{line}.")
+    if gone_note is not None:
+        print(gone_note)
     if result.error is not None:
         print(f"mail-archive: error: {account.id}: {safe_line(result.error)}", file=sys.stderr)
         return "partial" if synced else "failed"
@@ -746,6 +898,47 @@ def _sync_account(
         warning = safe_line(result.incomplete)
         print(f"mail-archive: warning: {account.id}: {warning}", file=sys.stderr)
     return "ok"
+
+
+def _record_gone(
+    backends: Backends, vault_root: Path, cache: sqlite3.Connection, account: str
+) -> str | None:
+    """Record, after a complete sweep, which of an account's archived messages the server lacks.
+
+    Nothing is recorded when there's no vault yet, or another command is using it; the state
+    shown is worked out afresh either way, and the next complete sweep records it.
+
+    Returns:
+        Lines saying what changed, or None when nothing did.
+    """
+    if not (vault_root / MARKER).is_file():
+        return None
+    try:
+        vault = open_vault(vault_root)
+        with vault_lock(backends.data_dir / LOCK_DIR, vault), _vault_db(vault) as vault_db:
+            with attach_vault(cache, vault):
+                gone = record_server_gone(cache, vault_db, account)
+    except VaultBusy:
+        logger.info("the vault is in use, so %s's mail gone from the server waits", account)
+        return None
+    except (VaultError, DatabaseError, sqlite3.Error) as error:
+        print(
+            f"mail-archive: warning: {account}: couldn't record which archived messages the "
+            f"server no longer has: {safe_line(str(error))}",
+            file=sys.stderr,
+        )
+        return None
+    lines = []
+    if gone.gone:
+        verb = "is" if gone.gone == 1 else "are"
+        lines.append(
+            f"  {_count(gone.gone, 'archived message')} {verb} no longer on the server, so "
+            f"{'it is' if gone.gone == 1 else 'they are'} only in your vault now."
+        )
+    if gone.back:
+        verb = "is" if gone.back == 1 else "are"
+        lines.append(f"  {_count(gone.back, 'archived message')} {verb} on the server again.")
+    return "\n".join(lines) or None
 
 
 def _changes(folders: list[FolderResult]) -> str:
@@ -774,8 +967,10 @@ class _Progress:
         self._stream = stream
         self._width = 0
 
-    def __call__(self, event: SyncEvent | ArchiveProgress | Checked) -> None:
-        if isinstance(event, FolderStarted):
+    def __call__(self, event: SyncEvent | ArchiveProgress | Checked | IndexProgress) -> None:
+        if isinstance(event, IndexProgress):
+            self._show(f"  indexing for search: {event.done:,} of {event.total:,} messages")
+        elif isinstance(event, FolderStarted):
             self._show(f"  {safe_line(event.folder)} ({event.number:,} of {event.count:,})")
         elif isinstance(event, HeadersFetched):
             self._show(f"  {safe_line(event.folder)}: fetched {event.fetched:,} of {event.total:,}")
@@ -871,7 +1066,234 @@ def _archive(args: argparse.Namespace, backends: Backends) -> int:
             finally:
                 if progress is not None:
                     progress.clear()
-    return _report_archive(account.id, result)
+        # Reported first, so that nothing indexing does can lose what the archive did; and
+        # indexed outside the vault's lock, which it doesn't need, as it only reads the vault.
+        status = _report_archive(account.id, result)
+        _index_archived(cache, vault, account.id)
+    return status
+
+
+def _index_archived(cache: sqlite3.Connection, vault: Vault, account: str) -> None:
+    """Index for search the account's archived mail that isn't indexed yet, warning of failures.
+
+    Best-effort: a failure costs only the search of that mail, since the archive itself is
+    done, and the next archive or search indexes what is left.
+    """
+    progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
+    try:
+        with attach_vault(cache, vault):
+            result = index_vault(cache, vault, account=account, progress=progress)
+    except Exception as error:  # Whatever it is, the archive stands.
+        _warn_unindexed(error, account)
+        return
+    finally:
+        if progress is not None:
+            progress.clear()
+    _report_unindexed(result.failed)
+
+
+def _warn_unindexed(error: Exception, account: str | None = None) -> None:
+    """Warn that archived mail couldn't be indexed for search, and why.
+
+    The log gets the error's kind alone, since what it says could quote mail (D16).
+    """
+    logger.warning("indexing archived mail for search failed: %s", type(error).__name__)
+    whose = "" if account is None else f"{account}: "
+    print(
+        f"mail-archive: warning: {whose}couldn't index the archived mail for search, so its "
+        f"bodies may not be found yet: {type(error).__name__}: {safe_line(str(error))}",
+        file=sys.stderr,
+    )
+
+
+def _report_unindexed(failed: Sequence[tuple[str, str]]) -> None:
+    """Warn of the vault files that couldn't be read for the index, the first few by name."""
+    for relative, why in failed[:_MAX_PROBLEMS]:
+        print(
+            f"mail-archive: warning: couldn't read {safe_line(relative)} in the vault to index it "
+            f"for search: {safe_line(why)}",
+            file=sys.stderr,
+        )
+    if len(failed) > _MAX_PROBLEMS:
+        more = len(failed) - _MAX_PROBLEMS
+        print(f"mail-archive: warning: and {more:,} more; the log has them all", file=sys.stderr)
+
+
+def _search(args: argparse.Namespace, backends: Backends) -> int:
+    config = _load(backends)
+    if args.account is not None:
+        _chosen(config, args.account, config.path)
+    if args.limit < 1:
+        raise _UsageError("--limit must be at least 1")
+    limit = min(args.limit, _MOST_HITS)
+    if not args.query:
+        raise _UsageError("search needs a query, such as: mail-archive search 'from:ines lunch'")
+    try:
+        query = parse_query(" ".join(args.query))
+    except QueryError as error:
+        raise _UsageError(f"can't read the query: {safe_line(str(error))}") from None
+    # A vault on a drive that isn't connected or mounted can't say what it holds: searching
+    # without it would show archived mail as only on the server. _unreachable() reads
+    # /etc/fstab too, so a mount point left behind, empty, while its drive isn't mounted is
+    # refused as well (#75). Its reason ends in what to do; the config check's advice about
+    # the accounts doesn't help a search, so search says its own.
+    why = _unreachable(config.vault)
+    if why is not None:
+        raise VaultError(
+            f"search can't read the vault at {config.vault}: {why}, then search again; if that "
+            "vault is gone for good, point the vault key elsewhere"
+        )
+    archived_accounts(config.vault, strict=True)  # As for a vault with mail but no records.
+    vault = open_vault(config.vault) if (config.vault / MARKER).is_file() else None
+    with contextlib.closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        with attach_vault(cache, vault):
+            if vault is not None:
+                _index_before_searching(cache, vault)
+            with read_transaction(cache):  # The sweeps the hits' states were worked out from.
+                results = search(cache, query, account=args.account, limit=limit)
+                known = sweeps(cache)
+    _print_hits(results, known, limit)
+    return 0
+
+
+def _index_before_searching(cache: sqlite3.Connection, vault: Vault) -> None:
+    """Index the archived mail no archive has indexed, as after cache.db was deleted.
+
+    Best-effort: whatever goes wrong, the search runs, and only that mail's bodies are missed.
+    """
+    progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
+    try:
+        indexed = index_vault(cache, vault, progress=progress)
+    except Exception as error:  # A search shows what it can.
+        _warn_unindexed(error)
+        return
+    finally:
+        if progress is not None:
+            progress.clear()
+    _report_unindexed(indexed.failed)
+
+
+#: The widest the folder and sender columns of search's output get, in terminal cells.
+_COLUMN = 24
+
+
+def _width(text: str) -> int:
+    """Measure how many terminal cells text takes: two for a wide character, such as one of
+    Chinese or most emoji, and none for a combining mark or an invisible format character."""
+    return sum(
+        0
+        if unicodedata.category(character) in ("Mn", "Me", "Cf")
+        else 2
+        if unicodedata.east_asian_width(character) in ("W", "F")
+        else 1
+        for character in text
+    )
+
+
+def _clip(text: str, width: int = _COLUMN) -> str:
+    """Cut text to a column's width in cells, with an ellipsis where it was cut."""
+    if _width(text) <= width:
+        return text
+    kept = ""
+    for character in text:
+        if _width(kept + character) > width - 1:
+            break
+        kept += character
+    return kept + "…"
+
+
+def _pad(text: str, width: int) -> str:
+    """Pad text with spaces to a width in cells."""
+    return text + " " * (width - _width(text))
+
+
+#: Why an account's vault copies show "server copy unknown", by whether its last complete
+#: sweep stands; and what would tell.
+_WHY_UNKNOWN = {
+    "unswept": (
+        "no full sync of it has finished yet, so a server copy it can't see shows as unknown, "
+        "never as gone; run mail-archive sync"
+    ),
+    "dirty": (
+        "mail has left the server since its last full sync, so a server copy it can't see "
+        "shows as unknown, never as gone; run mail-archive sync"
+    ),
+    "complete": (
+        "the server may still hold these under other UIDs, as after it renumbered their folder "
+        "or another client moved mail that has no Message-ID, so their server copy shows as "
+        "unknown, never as gone. A sync won't tell: archiving a renumbered folder again links "
+        "the ones still there, by their bytes, and mail moved to another folder shows there as "
+        "server only, and archiving that folder saves it again"
+    ),
+}
+
+
+def _print_hits(results: SearchResults, known: dict[str, Sweep], limit: int) -> None:
+    """Print a search's hits, one a line, and what the states mean to a terminal."""
+    if not results.hits:
+        print("No messages match.")
+        return
+    rows = [_hit_row(hit) for hit in results.hits]
+    widths = [max(_width(row[column]) for row in rows) for column in range(5)]
+    for row in rows:
+        cells = [_pad(cell, width) for cell, width in zip(row[:5], widths, strict=True)]
+        print("  ".join([*cells, row[5]]).rstrip())
+    if results.more:
+        print(
+            f"Showing the newest {limit:,}; more match. Narrow the search, or raise --limit.",
+            file=sys.stderr,
+        )
+    unknown = sorted(
+        {hit.account for hit in results.hits if hit.state.detail is Detail.SERVER_COPY_UNKNOWN}
+    )
+    for account in unknown:
+        sweep = known.get(account)
+        if sweep is None or sweep.completed_at is None:
+            why = _WHY_UNKNOWN["unswept"]
+        else:
+            why = _WHY_UNKNOWN["complete" if sweep.complete else "dirty"]
+        print(f"mail-archive: note: {safe_line(account)}: {why}", file=sys.stderr)
+    if sys.stdout.isatty():
+        legend = "  ".join(f"{GLYPHS[place]} {NAMES[place]}" for place in GLYPHS)
+        print(f"{legend}  {BACKUP_GLYPH} on backup drive", file=sys.stderr)
+        accounts = sorted({hit.account for hit in results.hits})
+        times = [
+            f"{safe_line(account)} at {_moment(sweep.completed_at)}"
+            for account in accounts
+            if (sweep := known.get(account)) is not None and sweep.completed_at is not None
+        ]
+        if times:
+            print(f"As of the last full sync of {', '.join(times)}.", file=sys.stderr)
+
+
+#: What a date that can't be shown prints as: one before year 1 or after 9999 in the local
+#: time zone, as a Date header can claim.
+_NO_DATE = "-" * 16
+
+
+def _moment(seconds: int) -> str:
+    """Write a time as the local date and minute (D18); one out of range, as dashes."""
+    try:
+        return datetime.fromtimestamp(seconds).astimezone().strftime("%Y-%m-%d %H:%M")
+    except ValueError, OverflowError, OSError:
+        return _NO_DATE
+
+
+def _hit_row(hit: Hit) -> tuple[str, str, str, str, str, str]:
+    """Lay out one hit: date, account, folder, state, sender, then subject and detail."""
+    when = _NO_DATE if hit.internal_date is None else _moment(hit.internal_date)
+    sender = hit.from_name or hit.from_address
+    subject = "(no subject)" if hit.subject is None else safe_line(hit.subject)
+    if hit.state.detail:
+        subject += f"  [{hit.state.detail}]"
+    return (
+        when,
+        safe_line(hit.account),
+        _clip(safe_line(hit.folder)),
+        hit.state.glyph,
+        _clip("(no sender)" if sender is None else safe_line(sender)),
+        subject,
+    )
 
 
 def _nothing_to_archive(account: str, matched: int, *, selected: bool) -> str:

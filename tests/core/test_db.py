@@ -3,6 +3,7 @@
 import sqlite3
 import threading
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -56,9 +57,17 @@ def schema(connection: sqlite3.Connection) -> list[tuple[str, str, str]]:
     )
 
 
+#: Migrations that only repair a database an earlier build made, so that one the migrations
+#: before them made as they are now gains nothing: vault 0003 makes 0002's indexes again (#6).
+REPAIRS = {(VAULT, 3)}
+
+
 @pytest.mark.parametrize("kind", [CACHE, VAULT], ids=["cache", "vault"])
 def test_every_migration_applies_and_rolls_back(blank: sqlite3.Connection, kind: Schema) -> None:
-    """Each migration's Up and Down sections run, and Down leaves the schema as it found it."""
+    """Each migration's Up and Down sections run, and Down leaves the schema as it found it.
+
+    Each changes the schema, but for a repair, which changes nothing in a new database.
+    """
     migrations = load_migrations(kind)
     assert migrations, f"the {kind.name} has no migrations"
     before = [schema(blank)]
@@ -66,7 +75,10 @@ def test_every_migration_applies_and_rolls_back(blank: sqlite3.Connection, kind:
         migrate(blank, migrations, migration.number)
         assert schema_version(blank) == migration.number
         before.append(schema(blank))
-        assert before[-1] != before[-2], f"migration {migration.number} changed nothing"
+        if (kind, migration.number) in REPAIRS:
+            assert before[-1] == before[-2], f"repair {migration.number} changed a new database"
+        else:
+            assert before[-1] != before[-2], f"migration {migration.number} changed nothing"
     for migration in reversed(migrations):
         migrate(blank, migrations, migration.number - 1)
         assert schema_version(blank) == migration.number - 1
@@ -408,6 +420,45 @@ def test_the_first_vault_migration_creates_the_custody_tables(blank: sqlite3.Con
             "INSERT INTO jobs (kind, account, params, created_at, updated_at) "
             "VALUES ('archive', 'a', '{}', 'now', 1)"
         )
+
+
+#: Vault migration 0002's Up as this pull request's first commit had it, before 0002 changed in
+#: place (#6): what a vault.db that commit's build made holds at version 2.
+FIRST_VAULT_0002 = """
+ALTER TABLE messages ADD COLUMN backed_up_at INTEGER;
+CREATE INDEX folders_by_name ON folders (account, name) WHERE name IS NOT NULL;
+CREATE INDEX job_items_by_message ON job_items (folder, uidvalidity, uid) WHERE state = 'done';
+CREATE INDEX job_items_by_copy ON job_items (message) WHERE state = 'done';
+"""
+
+
+@pytest.mark.parametrize(
+    "earlier",
+    [FIRST_VAULT_0002, "ALTER TABLE messages ADD COLUMN backed_up_at INTEGER;"],
+    ids=["first-commit", "no-indexes"],
+)
+def test_a_vault_db_at_version_2_without_0002s_indexes_gets_them(
+    blank: sqlite3.Connection, tmp_path: Path, earlier: str
+) -> None:
+    """Opening a vault.db at version 2 that lacks the indexes 0002 adds now, as an earlier
+    commit of #6's pull request left one, gives it them through 0003, each as 0002 defines it,
+    so it ends up as a new vault.db does."""
+    migrate(blank, load_migrations(VAULT), 1)
+    blank.executescript(earlier)
+    blank.execute("PRAGMA user_version = 2")
+    indexes = {name for kind, name, _ in schema(blank) if kind == "index"}
+    assert not indexes & {
+        "messages_without_identity",
+        "messages_backed_up",
+        "messages_by_date",
+        "messages_undated",
+    }
+
+    connect(tmp_path / "blank.db", VAULT).close()
+
+    assert schema_version(blank) == len(load_migrations(VAULT))
+    with closing(connect(tmp_path / "new.db", VAULT)) as new:
+        assert schema(blank) == schema(new)
 
 
 def test_the_vault_uses_a_rollback_journal_and_full_syncs(tmp_path: Path) -> None:

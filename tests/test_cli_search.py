@@ -1,0 +1,596 @@
+"""The search command, and what sync and archive do for state and search (#6).
+
+Every string from mail goes through safe_line() before it reaches the terminal (D20).
+"""
+
+import argparse
+import hashlib
+import sqlite3
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from mail_archive import cli
+from mail_archive.cli import main
+from mail_archive.config import Account, config_path, data_dir, default_vault, load_config
+from mail_archive.core import vault as vault_module
+from mail_archive.core.db import CACHE, CACHE_FILE, connect, transaction
+from mail_archive.core.imap import ImapSession
+from mail_archive.core.sync import LOCK_DIR
+from mail_archive.core.vault import DB_FILE, MAILDIR, MARKER, Vault, message_file_name, vault_lock
+from mail_archive.demo.fake_server import FakeImapServer
+from tests.conftest import write_fstab
+from tests.messages import INVOICE, PLAIN, crlf, note
+from tests.test_config import write_config
+
+WHEN = datetime(2026, 9, 24, 7, 30, tzinfo=UTC)
+ESC = chr(0x1B)
+BEL = chr(0x07)
+RLO = chr(0x202E)
+
+WORK = """\
+[[accounts]]
+id = "work"
+email = "jade@work.example"
+host = "mail.work.example"
+"""
+
+
+def configured_vault() -> Path:
+    """The vault the test's config file names, or the default one."""
+    return load_config(config_path(), default_vault=default_vault(), check_vault=False).vault
+
+
+@pytest.fixture
+def server(monkeypatch: pytest.MonkeyPatch) -> FakeImapServer:
+    """The work account's server, with three messages in two folders, synced once.
+
+    Returns:
+        The server.
+    """
+    write_config(WORK)
+    fake = FakeImapServer()
+
+    def fake_session(account: Account) -> ImapSession:
+        return fake.connect()
+
+    monkeypatch.setattr(cli, "open_session", fake_session)
+    fake.add_folder("Archive")
+    fake.add_message("INBOX", PLAIN, flags={"\\Seen"}, internal_date=WHEN)
+    fake.add_message("INBOX", note(1), internal_date=WHEN + timedelta(hours=1))
+    fake.add_message("Archive", INVOICE, internal_date=WHEN - timedelta(days=1))
+    assert main(["sync"]) == 0
+    return fake
+
+
+def local(moment: datetime) -> str:
+    """Write a time as search prints it: the local date and minute."""
+    return moment.astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def test_search_prints_each_message_on_a_line(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Date, account, folder, state, sender and subject, newest first, aligned."""
+    capsys.readouterr()
+
+    assert main(["search", "example"]) == 0
+
+    out = capsys.readouterr()
+    rows = [
+        (WHEN + timedelta(hours=1), "INBOX", "Ines Moreau", "Note 1"),
+        (WHEN, "INBOX", "Ines Moreau", "Lunch on Friday?"),
+        (WHEN - timedelta(days=1), "Archive", "Larkspur Utilities", "Invoice LU-2026-0917"),
+    ]
+    assert out.out.splitlines() == [
+        f"{local(when)}  work  {folder:<7}  ☁  {sender:<18}  {subject}"
+        for when, folder, sender, subject in rows
+    ]
+    assert out.err == ""  # Not a terminal: no legend.
+
+
+def test_search_says_when_nothing_matches(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """No match is no error."""
+    capsys.readouterr()
+    assert main(["search", "zeppelin"]) == 0
+    assert capsys.readouterr().out == "No messages match.\n"
+
+
+def test_the_query_can_be_given_in_parts(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The arguments are joined with spaces, as the shell split them, negated terms included,
+    which argparse would take for options."""
+    capsys.readouterr()
+    assert main(["search", "from:ines", '"lunch on"', "-is:unread"]) == 0
+    (line,) = capsys.readouterr().out.splitlines()
+    assert line.endswith("Lunch on Friday?")
+    assert main(["search", "-is:read", "--limit", "5", "-has:attachment"]) == 0
+    (line,) = capsys.readouterr().out.splitlines()
+    assert line.endswith("Note 1")
+    with pytest.raises(SystemExit) as refused:  # Still an unknown option, as argparse says.
+        main(["search", "--bogus", "lunch"])
+    assert refused.value.code == 2
+    assert "unrecognized arguments: --bogus" in capsys.readouterr().err
+    with pytest.raises(SystemExit) as helped:
+        main(["search", "-h"])
+    assert helped.value.code == 0
+    assert "-term                 leave out what the term matches" in capsys.readouterr().out
+    assert main(["search"]) == 2
+    assert "search needs a query" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("query", "problem"),
+    [
+        ("re:lunch", "there's no operator re:"),
+        ('"lunch', "the quote at character 1 has no closing quote"),
+        ("is:unred", "it takes is:unread, is:read, is:starred"),
+        ("after:2026-13-01", "after: needs a day written YYYY-MM-DD"),
+    ],
+)
+def test_a_query_that_cant_be_read_is_a_usage_error(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str], query: str, problem: str
+) -> None:
+    """Exit 2, saying what is wrong with the query."""
+    capsys.readouterr()
+    assert main(["search", query]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("mail-archive: error: can't read the query: ")
+    assert problem in err
+
+
+def test_limit_shows_the_newest_and_says_more_match(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--limit keeps the newest; stderr says there are more."""
+    capsys.readouterr()
+    assert main(["search", "--limit", "1", "example"]) == 0
+    out = capsys.readouterr()
+    assert [line.rsplit("  ", 1)[-1] for line in out.out.splitlines()] == ["Note 1"]
+    assert "Showing the newest 1; more match" in out.err
+    assert main(["search", "--limit", "0", "x"]) == 2
+
+
+def test_a_limit_past_any_mailbox_shows_every_match(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A --limit too big for SQLite's integers, even SQLite's largest, which leaves no room for
+    the one more a search reads, is the same as every match."""
+    capsys.readouterr()
+    assert main(["search", "example"]) == 0
+    every = capsys.readouterr().out
+    for limit in (2**63 - 1, 10**30):
+        assert main(["search", "--limit", str(limit), "example"]) == 0
+        out = capsys.readouterr()
+        assert out.out == every
+        assert "more match" not in out.err
+
+
+def test_an_unknown_account_is_an_error(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--account must name an account."""
+    capsys.readouterr()
+    assert main(["search", "--account", "nobody", "lunch"]) == 1
+    assert "there's no account with the id 'nobody'" in capsys.readouterr().err
+    assert main(["search", "--account", "work", "lunch"]) == 0
+
+
+def test_mail_text_reaches_the_terminal_inert(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Escape sequences, bidirectional controls and line breaks in a subject and sender print
+    as plain text, on the hit's own line (D20)."""
+    hostile = crlf(
+        "Date: Thu, 24 Sep 2026 10:48:00 +0200\n"
+        f"From: =?UTF-8?B?{_b64(f'Evil{ESC}[31m Corp')}?= <evil@example.com>\n"
+        "To: tobias@example.org\n"
+        f"Subject: =?UTF-8?B?{_b64(f'Pay {ESC}]0;owned{BEL} now{RLO}fdp.exe\nForged')}?=\n"
+        "Message-ID: <evil@example.com>\n"
+        "\n"
+        "Body.\n"
+    )
+    server.add_message("INBOX", hostile, internal_date=WHEN + timedelta(days=1))
+    assert main(["sync"]) == 0
+    capsys.readouterr()
+
+    assert main(["search", "evil"]) == 0
+
+    out = capsys.readouterr().out
+    (line,) = out.splitlines()
+    assert ESC not in out and BEL not in out and RLO not in out
+    assert "Pay ]0;owned nowfdp.exe Forged" in line
+    assert "Evil[31m Corp" in line
+
+
+def _b64(text: str) -> str:
+    """Base64 for an encoded word."""
+    import base64
+
+    return base64.b64encode(text.encode()).decode()
+
+
+def test_archived_mail_is_found_by_its_body(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """archive indexes what it saved, so its bodies are searched; the state shows ▣."""
+    assert main(["search", "river"]) == 0
+    assert capsys.readouterr().out == "No messages match.\n"  # The body isn't indexed yet.
+
+    assert main(["archive", "--account", "work", "--folder", "INBOX"]) == 0
+    with closing(connect(data_dir() / CACHE_FILE, CACHE)) as cache:
+        assert cache.execute("SELECT count(*) FROM bodies").fetchone() == (2,)
+    capsys.readouterr()
+
+    assert main(["search", "river"]) == 0
+    (line,) = capsys.readouterr().out.splitlines()
+    assert "  ▣  Ines Moreau" in line and line.endswith("Lunch on Friday?")
+
+
+def test_search_indexes_archived_mail_it_finds_unindexed(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Archived mail indexed by nothing yet, as after cache.db was deleted, is indexed first."""
+    assert main(["archive", "--account", "work"]) == 0
+    (data_dir() / CACHE_FILE).unlink()
+    for leftover in data_dir().glob(f"{CACHE_FILE}-*"):
+        leftover.unlink()
+    capsys.readouterr()
+
+    assert main(["search", "river"]) == 0
+    (line,) = capsys.readouterr().out.splitlines()
+    assert line.endswith("Lunch on Friday?  [server copy unknown]")  # Not synced since.
+
+
+def test_sync_records_archived_mail_gone_from_the_server(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A complete sweep that finds an archived message on no folder says so, records it in
+    vault.db, and search shows it as only copy."""
+    assert main(["archive", "--account", "work"]) == 0
+    server.expunge("INBOX", [1])
+    capsys.readouterr()
+
+    assert main(["sync"]) == 0
+
+    out = capsys.readouterr().out
+    assert (
+        "  1 archived message is no longer on the server, so it is only in your vault now."
+        in out.splitlines()
+    )
+    vault_db = configured_vault() / DB_FILE
+    with closing(sqlite3.connect(vault_db)) as connection:
+        gone = connection.execute(
+            "SELECT message_id FROM messages WHERE server_gone_at IS NOT NULL"
+        ).fetchall()
+    assert gone == [("<lunch-friday@example.com>",)]
+    assert main(["search", "state:only"]) == 0
+    (line,) = capsys.readouterr().out.splitlines()
+    assert "  work  INBOX  ⊘  Ines Moreau  Lunch on Friday?" in line
+
+    assert main(["sync"]) == 0  # Recorded already: nothing more to say.
+    assert "only in your vault" not in capsys.readouterr().out
+
+
+def test_a_partial_sync_leaves_gone_mail_unknown(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A one-folder sync that sees an expunge can't make an only copy: search says why."""
+    assert main(["archive", "--account", "work"]) == 0
+    server.expunge("INBOX", [1])
+    assert main(["sync", "--account", "work", "--folder", "INBOX"]) == 0
+    capsys.readouterr()
+
+    assert main(["search", "lunch"]) == 0
+
+    out = capsys.readouterr()
+    (line,) = out.out.splitlines()
+    assert line.endswith("Lunch on Friday?  [server copy unknown]")
+    assert "work: mail has left the server since its last full sync" in out.err
+    assert "run mail-archive sync" in out.err
+
+
+def test_without_a_vault_search_shows_server_mail_only(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before the first archive, there's no vault: nothing is made, and all is server only."""
+    capsys.readouterr()
+    assert main(["search", "lunch"]) == 0
+    assert "  ☁  " in capsys.readouterr().out
+    assert not (configured_vault() / MARKER).exists()
+
+
+def test_search_refuses_a_vault_on_a_drive_that_isnt_connected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """It can't tell what the vault holds, so it won't show archived mail as server only."""
+    monkeypatch.setattr(vault_module, "_DRIVE_ROOTS", (tmp_path / "Volumes",))
+    (tmp_path / "Volumes").mkdir()
+    root = tmp_path / "Volumes" / "Backup"
+    write_config(f'vault = "{root}"\n' + WORK)
+
+    assert main(["search", "lunch"]) == 1
+    assert capsys.readouterr().err == (
+        f"mail-archive: error: search can't read the vault at {root}: it isn't there, and "
+        f"{tmp_path / 'Volumes'} is where drives are mounted; if the vault is on an external "
+        "drive, connect it, then search again; if that vault is gone for good, point the vault "
+        "key elsewhere\n"
+    )
+
+
+@pytest.mark.parametrize("kind", ["folder", "top"])
+def test_search_refuses_a_vault_whose_fstab_drive_isnt_mounted(
+    server: FakeImapServer,
+    tmp_path: Path,
+    fstab: Path,
+    mounted: set[Path],
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+) -> None:
+    """On Linux a drive's mount point stays behind, empty, while the drive isn't mounted, as if
+    no vault had been made there, whether the vault is below it or is it: search refuses,
+    naming the mount point, rather than show archived mail as server only (#75), and says only
+    what helps a search, not the config check's advice about accounts. With the drive mounted
+    again, it searches."""
+    mount_point = tmp_path / "mnt" / "my backup"
+    mount_point.mkdir(parents=True)
+    write_fstab(fstab, Path("/"), mount_point)
+    root = mount_point / "MailArchive" if kind == "folder" else mount_point
+    write_config(f'vault = "{root}"\n' + WORK)
+    mounted.add(mount_point)
+    assert main(["archive", "--account", "work"]) == 0
+    drive = tmp_path / "drive"
+    mount_point.rename(drive)  # Unmounted: the drive goes, and its mount point stays, empty.
+    mount_point.mkdir()
+    mounted.discard(mount_point)
+    capsys.readouterr()
+
+    assert main(["search", "lunch"]) == 1
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err == (
+        f"mail-archive: error: search can't read the vault at {root}: {fstab} mounts its drive "
+        f"at {mount_point}, and nothing is mounted there; mount the drive, then search again; "
+        "if that vault is gone for good, point the vault key elsewhere\n"
+    )
+
+    mount_point.rmdir()
+    drive.rename(mount_point)
+    mounted.add(mount_point)
+    assert main(["search", "lunch"]) == 0
+    assert capsys.readouterr().out.splitlines()[0].endswith("▣  Ines Moreau  Lunch on Friday?")
+
+
+def test_search_keeps_the_reason_when_fstab_cant_be_read(
+    server: FakeImapServer, fstab: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """/etc/fstab may list the vault's drive, so a search doesn't go on without it: it says why,
+    as #75 does, to make it readable, and to search again."""
+    fstab.mkdir(parents=True)  # Reading it fails, as for a file that can't be read.
+    capsys.readouterr()
+
+    assert main(["search", "lunch"]) == 1
+    assert capsys.readouterr().err == (
+        f"mail-archive: error: search can't read the vault at {configured_vault()}: {fstab}, "
+        "which says where drives are mounted, can't be read (Is a directory), so it can't be "
+        "told whether the vault's drive is mounted; make it readable, then search again; if "
+        "that vault is gone for good, point the vault key elsewhere\n"
+    )
+
+
+def test_on_a_terminal_search_explains_the_glyphs(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The legend, and when each account's states date from, go to stderr."""
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    capsys.readouterr()
+    assert main(["search", "lunch"]) == 0
+    err = capsys.readouterr().err
+    assert "☁ server only  ▣ in your vault  ⊘ only copy  • on backup drive" in err
+    assert "As of the last full sync of work at " in err
+
+
+def test_when_the_last_full_sync_stands_search_says_what_unknown_means(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A copy the server may hold under another UID, after a renumbering, is unknown although
+    the sweep stands: a sync won't tell, and the note says so, and what would."""
+    assert main(["archive", "--account", "work"]) == 0
+    server.expunge("INBOX", [1])
+    server.reset_uidvalidity("INBOX")
+    assert main(["sync"]) == 0
+    capsys.readouterr()
+
+    assert main(["search", "lunch"]) == 0
+
+    out = capsys.readouterr()
+    assert out.out.splitlines()[0].endswith("Lunch on Friday?  [server copy unknown]")
+    assert "work: the server may still hold these under other UIDs" in out.err
+    assert "A sync won't tell: archiving a renumbered folder again links" in out.err
+    assert "mail moved to another folder shows there as server only" in out.err
+    assert "run mail-archive sync" not in out.err
+
+
+def test_the_note_reads_the_sweeps_the_states_were_worked_out_from(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sync that commits while a search runs changes neither its hits nor its notes: the
+    sweeps the notes explain are read in the search's own snapshot."""
+    assert main(["archive", "--account", "work"]) == 0
+    server.expunge("INBOX", [1])
+    server.reset_uidvalidity("INBOX")
+    assert main(["sync"]) == 0
+    capsys.readouterr()
+    real_search = cli.search
+
+    def search_then_sync(*args: object, **options: object) -> object:
+        results = real_search(*args, **options)  # type: ignore[arg-type]
+        with closing(connect(data_dir() / CACHE_FILE, CACHE)) as other:
+            with transaction(other):  # As a sync of one folder that found mail gone.
+                other.execute("UPDATE accounts SET dirty = 1")
+        return results
+
+    monkeypatch.setattr(cli, "search", search_then_sync)
+    assert main(["search", "lunch"]) == 0
+
+    err = capsys.readouterr().err
+    assert "work: the server may still hold these under other UIDs" in err
+    assert "run mail-archive sync" not in err
+
+
+def test_wide_characters_keep_the_columns_aligned(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A sender's name in Chinese takes two cells a character, and the subjects still start in
+    one column."""
+    wide = crlf(
+        "Date: Thu, 24 Sep 2026 10:48:00 +0200\n"
+        f"From: =?UTF-8?B?{_b64('王小明')}?= <wang@example.org>\n"
+        "To: jade@work.example\nSubject: Notes from the example office\n"
+        "Message-ID: <wide@example.org>\n\nBody.\n"
+    )
+    server.add_message("INBOX", wide, internal_date=WHEN + timedelta(days=1))
+    assert main(["sync"]) == 0
+    capsys.readouterr()
+
+    assert main(["search", "example"]) == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    columns = {
+        cli._width(line[: line.index(subject)])
+        for line, subject in zip(
+            lines,
+            ["Notes from the example office", "Note 1", "Lunch on Friday?", "Invoice"],
+            strict=True,
+        )
+    }
+    assert len(columns) == 1
+    assert cli._clip("王小明" * 10, 7) == "王小明…"
+
+
+def test_a_date_no_calendar_holds_prints_as_dashes() -> None:
+    """A Date header can claim a moment past year 9999 in the local zone; it prints as dashes."""
+    assert cli._moment(253402343999 + 86400) == "-" * 16
+    assert cli._moment(-(10**15)) == "-" * 16
+
+
+def test_options_before_search_keep_their_values() -> None:
+    """The options before the command that take a value, --demo-size N and --demo-seed S (#5),
+    are passed over with it, so that the command is found, and its negated terms are kept as
+    terms."""
+    parser = cli.build_parser()
+    arranged = cli._query_after_dashes(
+        ["--demo", "--demo-size", "20000", "--demo-seed=7", "search", "-is:read", "x"], parser
+    )
+    assert arranged == [
+        "--demo", "--demo-size", "20000", "--demo-seed=7", "search", "--", "-is:read", "x",
+    ]  # fmt: skip
+    # A unique prefix stands for its option, as argparse lets it.
+    assert cli._query_after_dashes(["--demo-si", "5", "search", "-has:attachment"], parser) == [
+        "--demo-si", "5", "search", "--", "-has:attachment",
+    ]  # fmt: skip
+    args = parser.parse_args(arranged)
+    assert (args.demo, args.demo_size, args.demo_seed) == (True, 20000, 7)
+    assert (args.command, args.query) == ("search", ["-is:read", "x"])
+
+
+def test_an_option_named_in_full_is_never_another_s_prefix() -> None:
+    """A flag whose name begins the only option that takes a value is that flag, as argparse
+    reads it: the word after it is the command. #77's --demo begins two, --demo-size and
+    --demo-seed, so a parser of the test's own, with --demo-size alone, shows it."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--demo", action="store_true")
+    parser.add_argument("--demo-size", type=int)
+    parser.add_subparsers(dest="command").add_parser("search").add_argument("query", nargs="*")
+    arranged = cli._query_after_dashes(["--demo", "search", "-is:read"], parser)
+    assert arranged == ["--demo", "search", "--", "-is:read"]
+    args = parser.parse_args(arranged)
+    assert (args.demo, args.demo_size, args.query) == (True, None, ["-is:read"])
+
+
+def test_archive_reports_before_it_indexes_and_indexing_never_fails_it(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What the archive did is printed first; then indexing, outside the vault's lock, warns of
+    whatever stops it, and the archive's exit status stands."""
+    events: list[str] = []
+
+    def broken_index(cache: object, vault: Vault, **options: object) -> None:
+        with vault_lock(data_dir() / LOCK_DIR, vault):  # Free: the archive let go of it.
+            events.append("index")
+        raise RuntimeError("an indexer bug")
+
+    real_report = cli._report_archive
+
+    def report(*args: object) -> int:
+        events.append("report")
+        return real_report(*args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli, "index_vault", broken_index)
+    monkeypatch.setattr(cli, "_report_archive", report)
+    capsys.readouterr()
+
+    assert main(["archive", "--account", "work"]) == 0
+
+    out = capsys.readouterr()
+    assert events == ["report", "index"]
+    assert "Archived work: 3 messages" in out.out
+    assert "couldn't index the archived mail for search" in out.err
+    assert "RuntimeError: an indexer bug" in out.err
+
+    assert main(["search", "lunch"]) == 0  # Search warns the same, and searches all the same.
+    out = capsys.readouterr()
+    assert "Lunch on Friday?" in out.out
+    assert "RuntimeError: an indexer bug" in out.err
+
+
+def test_a_message_too_deep_to_parse_never_stops_the_commands(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """As the reviewers placed one in the vault: archive and search carry on, and it is found by
+    its headers."""
+    assert main(["archive", "--account", "work"]) == 0
+    vault_root = configured_vault()
+    inner = b"Subject: core\r\nContent-Type: text/plain\r\n\r\ncore text\r\n"
+    for _ in range(1200):
+        inner = b"Subject: wrap\r\nContent-Type: message/rfc822\r\n\r\n" + inner
+    raw = (
+        b"From: Odd <odd@example.org>\r\nTo: jade@work.example\r\nSubject: nested deep\r\n"
+        b"Message-ID: <nested@example.org>\r\nMIME-Version: 1.0\r\n" + inner
+    )
+    with closing(sqlite3.connect(vault_root / DB_FILE)) as db:
+        folder_id, path, uidvalidity = db.execute(
+            "SELECT vf.id, vf.path, m.uidvalidity FROM folders vf JOIN messages m "
+            "ON m.folder_id = vf.id LIMIT 1"
+        ).fetchone()
+        name = message_file_name(uidvalidity, 77, ())
+        (vault_root / MAILDIR / "work" / path / "cur" / name).write_bytes(raw)
+        with db:
+            db.execute(
+                "INSERT INTO messages (account, folder_id, uidvalidity, uid, message_id, "
+                "identity, rfc822_size, size, sha256, file_name, internal_date, archived_at) "
+                "VALUES ('work', ?, ?, 77, '<nested@example.org>', ?, ?, ?, ?, ?, 0, 0)",
+                (
+                    folder_id,
+                    uidvalidity,
+                    f"mid:{len(raw)}:<nested@example.org>",
+                    len(raw),
+                    len(raw),
+                    hashlib.sha256(raw).hexdigest(),
+                    name,
+                ),
+            )
+    capsys.readouterr()
+
+    assert main(["search", "nested"]) == 0
+    (line,) = capsys.readouterr().out.splitlines()
+    assert line.endswith("  ⊘  Odd  nested deep")  # Its identity is on no server row.
+    server.add_message("INBOX", INVOICE, internal_date=WHEN + timedelta(days=2))
+    assert main(["sync"]) == 0
+    assert main(["archive", "--account", "work"]) == 0
+    assert "Archived work: 1 message" in capsys.readouterr().out

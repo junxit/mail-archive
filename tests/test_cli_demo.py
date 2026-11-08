@@ -196,6 +196,8 @@ def test_a_demo_run_touches_no_real_location_and_not_the_keychain(
         ["sync"],
         ["sync", "--account", "work", "--folder", "INBOX"],
         ["archive", "--account", "work"],
+        ["search", "invoice"],
+        ["search", "-is:read", "state:only"],
         ["doctor"],
         ["rebuild-index"],
         ["account", "list"],

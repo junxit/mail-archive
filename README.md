@@ -13,7 +13,8 @@ and reimplemented from scratch for the terminal in Python and [Textual](https://
 **Status:** Phase 1 has begun. You can add, list, test and remove accounts with
 `mail-archive account`, keep a local cache of every message's headers in step with the server
 with `mail-archive sync`, save the mail to your vault as `.eml` files with
-`mail-archive archive`, and check or rebuild the vault with `mail-archive doctor` and
+`mail-archive archive`, search all of it offline, and see where each message lives, with
+`mail-archive search`, and check or rebuild the vault with `mail-archive doctor` and
 `mail-archive rebuild-index`. `mail-archive` opens an empty three-pane shell. Add `--demo` to
 try any of it on a made-up mailbox, with no account. Phases 1–5 are planned as
 [GitHub milestones](https://github.com/junxit/mail-archive/milestones).
@@ -101,7 +102,7 @@ uv run mail-archive --demo
 uv run mail-archive --demo sync
 uv run mail-archive --demo archive --account personal
 
-# A bigger or another demo: from 46 to 100,000 messages (5,000 by default), and any seed (1 by
+# A bigger or another demo: from 48 to 100,000 messages (5,000 by default), and any seed (1 by
 # default). The same seed always gives the same mail
 uv run mail-archive --demo --demo-size 20000 --demo-seed 7 sync
 ```
@@ -216,6 +217,10 @@ from there.
   no message shows as "only copy" until a sweep completes again, since that mail may have moved
   to a folder the sync didn't reach. A folder that drops out of the server's folder list counts
   as gone only once the list has been read again and agrees.
+- **Archived mail gone from the server.** After a complete sweep, sync records in the vault's
+  `vault.db` which archived messages it found on no folder, and says how many are now only in your
+  vault; one found on the server again, as after a restore, is recorded as back. While another
+  command is using the vault, the next complete sweep records it instead.
 - **Headers that can't be read.** Now and then a server describes a message in a way
   mail-archive can't read, or with something it can't store, such as a number too large. Such a
   message still counts as on the server: sync fetches just its size and its header, reads its
@@ -298,6 +303,92 @@ saved, and 130 when interrupted.
 - **One at a time.** While `archive`, `doctor` or `rebuild-index` runs, another of them on the
   same vault says the vault is in use and stops. That lock is on this machine, so the vault is
   for one machine at a time: two machines sharing a vault on a network drive aren't kept apart.
+- **Indexed for search.** Once the messages are saved and the archive has said what it did, it
+  reads each new file again to index its text for `search`, showing its progress on a terminal,
+  without holding the vault's lock. A file it can't read is named, and indexed by the next
+  archive or search; if indexing fails, it says why, and the archive and its exit status stand.
+
+Search:
+
+```bash
+# Search the mail the last sync found, and the mail in the vault, offline, newest first
+uv run mail-archive search 'from:ines "lunch on friday" -is:read'
+
+# One account, and more than the newest 50
+uv run mail-archive search --account work --limit 200 invoice has:attachment
+```
+
+Each message found prints on one line: when the server received it, in your time zone, its
+account and folder, where it lives, its sender and its subject.
+
+```text
+2026-09-24 10:48  work  INBOX  ▣  Ines Moreau  Lunch on Friday?
+```
+
+| Glyph | State | Meaning |
+|---|---|---|
+| ☁ | server only | On the server at its folder's last sync, with no copy in your vault |
+| ▣ | in your vault | In your vault, and on the server too |
+| ⊘ | only copy | In your vault, and the last complete sweep found it on no folder of the server, Trash included |
+| • | on backup drive | Beside any of them: the backup drive has a verified copy (a later version makes it) |
+
+"In your vault" can carry a note after the subject:
+
+- `[server copy in Trash]`: the server's only copies are in its Trash, which still counts as on
+  the server, until Trash is emptied.
+- `[server copy unknown]`: the header cache can't tell whether the server still has it. Unknown
+  never counts as gone, and search says why on stderr:
+  - before an account's first complete sweep, or after a sync of one folder found mail gone: run
+    `mail-archive sync`, and the next complete sweep tells;
+  - when the server may hold it under another UID that nothing ties to the copy, which a sync
+    can't tell. That happens after the server renumbers a folder (a UIDVALIDITY change) and
+    reports another size for a message, and to mail without a Message-ID once it leaves the UID
+    it was archived from: when the server renumbers its folder, or another client moves it. Such
+    mail stays unknown while the server holds a message without a Message-ID that could be it.
+    The next archive of a renumbered folder links what is still there by its bytes; a message
+    moved to another folder shows there as server only, and archiving that folder saves it
+    again.
+
+  Mail archived by an earlier build of mail-archive may have been read with another Message-ID:
+  before relying on these states, delete `cache.db`, sync again, and run
+  `mail-archive rebuild-index`.
+
+Every term must match. A term matches inside words, and ignores case and accents: `cafe` finds
+"Café", and `isket` finds "Brisket".
+
+| Term | Matches |
+|---|---|
+| `word`, `"a phrase"` | Anywhere: the subject, the sender's and recipients' names and addresses, and the body of archived mail |
+| `from:x`, `to:x`, `subject:x` | In that field; `to:` covers Cc too. The value can be a quoted phrase: `from:"Ines Moreau"` |
+| `has:attachment` | Mail with an attachment |
+| `is:unread`, `is:read`, `is:starred` | Its flags; for mail only in your vault, the flags in its file's name |
+| `state:server`, `state:vault`, `state:only`, `state:backup` | Where it lives (above). `-state:server` is everything in your vault |
+| `in:FOLDER` | A folder, by name in any case. `inbox`, `sent`, `drafts`, `trash`, `junk` or `spam`, `archive` and `all` also name the folder of that use, and on Gmail a label: `in:inbox`, `in:receipts` |
+| `after:YYYY-MM-DD`, `before:YYYY-MM-DD` | By the day the server received it, in your time zone; `after:` includes its day, `before:` doesn't |
+| `-term` | Leaves out what the term matches |
+
+- **Quote the query in the shell** when it holds spaces or quotes, as above. Otherwise the shell's
+  words are joined with spaces, so `mail-archive search from:ines -is:read` works too.
+- **Short terms.** A term of one or two characters is too short for the index: it matches
+  subjects, names and addresses, but not bodies.
+- **Bodies.** The plain-text parts of archived mail are searched; HTML parts come with the reader,
+  in a later version. A message's parts are read 100 levels deep, and a message nested too
+  deeply to read at all is searched by its headers. Before it searches, search indexes any
+  archived mail not indexed yet, as after the header cache was deleted; if that fails, it says
+  why, and searches anyway.
+- **Speed.** On an Apple Silicon Mac, most searches over 50,000 messages take a few
+  milliseconds: a search reads mail newest first and stops once it has a page, or starts from
+  the matches of a rare word. A rare term of two letters, or a common word with a filter that
+  matches little, such as a folder that holds few messages, reads every message instead, and
+  can take far longer: 45 to 90 ms over 50,000 messages, nearly half of them only in your vault.
+- **Mistakes are errors.** A word with a colon after letters, such as `re:lunch`, is an
+  operator, so one that doesn't exist is an error; put it in quotes to search for the text. An
+  error says what is wrong and where, and exits with 2.
+- **A vault on a drive that isn't connected or mounted** can't say what it holds, so search
+  refuses rather than show archived mail as server only, as when a mount point that
+  `/etc/fstab` lists is there, empty, while its drive isn't mounted.
+- On a terminal, search also prints the legend and when each account's last complete sweep was,
+  to stderr. It exits with 0 whether or not anything matched.
 
 Check and repair the vault:
 
@@ -469,12 +560,13 @@ Logs go to the `logs/` folder of the app data directory:
 
 | Path | What it holds |
 |---|---|
-| `cache.db` | Each account's folders and the headers of their messages: senders, subjects, dates, flags and Gmail labels; only the size and Message-ID of a message whose headers can't be read. SQLite, in WAL mode |
+| `cache.db` | Each account's folders and the headers of their messages: senders, subjects, dates, flags and Gmail labels; only the size and Message-ID of a message whose headers can't be read. The search index over them and over the text of archived mail, with the headers of each archived file. The index takes about four times the text it holds: for generated mail, about 70 MiB for the bodies of 30,000 archived messages and 20 MiB for the headers of 50,000; long real mail takes more. SQLite, in WAL mode |
 | `locks/<account>.lock` | One empty file per account, which a running sync locks so that no second sync of that account starts |
 | `locks/vault-<id>.lock` | One empty file per vault, which `archive`, `doctor` and `rebuild-index` lock while they run |
 
 The cache is disposable. Deleting `cache.db` loses nothing but time: the next sync fetches every
-header again. It never holds message bodies, and it isn't the vault.
+header again, and the next archive or search indexes the vault's mail again. It never holds
+message bodies, only the search index of their words, and it isn't the vault.
 
 ### The vault
 
@@ -530,10 +622,12 @@ can be on an external drive. Unlike the header cache, it is not disposable.
   and `rebuild-index` know it only by that name, so don't rename it, even in letter case: archive
   writes nothing into one renamed, and says to rename it back.
 - **`vault.db`** records where each file came from (account, folder, UIDVALIDITY, UID, and on
-  Gmail the message's id and labels), its checksum and when it was archived; the ids of accounts
-  removed while their mail is here (see Account ids never change, below); and the journal of
-  every archive, written before it starts, so an interrupted one can be finished. It uses a
-  rollback journal rather than WAL, so it stays safe on an external or network drive.
+  Gmail the message's id and labels), its checksum and when it was archived, and when a complete
+  sweep found its message gone from the server (`server_gone_at`); the ids of accounts removed
+  while their mail is here (see Account ids never change, below); and the journal of every
+  archive, written before it starts, so an interrupted one can be finished. It uses a rollback
+  journal rather than WAL, so it stays safe on an external or network drive. A column for the
+  backup drive's verified copy, `backed_up_at`, waits for the backup mirror of a later version.
 - **External drives.** The vault is made only in a directory that is new or empty, and only when
   the directory above it exists. So if the vault is on a drive that isn't connected, archive says
   so instead of quietly making a new vault on your internal disk. What macOS or Linux puts in a
@@ -733,7 +827,7 @@ mail-archive/
 │   ├── __init__.py      version
 │   ├── __main__.py      python -m mail_archive
 │   ├── backends.py      what a run works on: config, data dir, passwords, sessions; --demo swaps them
-│   ├── cli.py           command-line entry point and the account commands
+│   ├── cli.py           command-line entry point and its commands
 │   ├── config.py        config.toml: where things live, accounts, presets, comment-keeping edits
 │   ├── credentials.py   passwords: the keychain, or a password_cmd
 │   ├── core/            the library under the TUI and CLI; never imports Textual
@@ -748,6 +842,8 @@ mail-archive/
 │   │   ├── logs.py      log files and address hashing
 │   │   ├── migrations/  the databases' schemas, as numbered SQL files: cache/ and vault/
 │   │   ├── models.py    what IMAP sessions return: folders, header rows, messages
+│   │   ├── search.py    the query language, the search index and index_body(), and search
+│   │   ├── state.py     where each message lives: server only, in your vault, only copy, backup
 │   │   ├── sync.py      sync: the header cache, complete sweeps and the per-account lock
 │   │   ├── text.py      safe_text() and safe_line(), which make mail and server text safe to print
 │   │   └── vault.py     the vault: file and folder names, safe writes, doctor, rebuild-index

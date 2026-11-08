@@ -13,7 +13,8 @@ The app keeps two SQLite files (docs/decisions.md, D8):
 **Connections.** A connection belongs to the thread that opened it, which sqlite3 enforces.
 :class:`Database` hands each thread its own, opened on first use. Every connection gets a busy
 timeout, so a writer waits its turn instead of failing, and runs in autocommit mode: writes
-happen only inside :func:`transaction`, which takes the write lock up front.
+happen only inside :func:`transaction`, which takes the write lock up front. Reads that must
+agree with each other, statement after statement, go inside :func:`read_transaction`.
 
 **Migrations.** Each schema is a series of numbered SQL files in this package, at
 ``mail_archive/core/migrations/<schema>/NNNN_description.sql``. Each file has a ``-- Up``
@@ -200,6 +201,36 @@ def transaction(connection: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
             with contextlib.suppress(sqlite3.Error):
                 connection.execute("ROLLBACK")
         raise
+
+
+@contextmanager
+def read_transaction(connection: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """Run a block's reads on one snapshot of every database the connection has attached.
+
+    Without it, each statement reads the databases as they are when it starts, so a commit by
+    another connection between two statements makes them disagree. It begins with a plain
+    ``BEGIN``, which takes no lock until the first read; the snapshot of each database starts
+    at its first read and lasts to the end of the block. A rollback-journal database, such as
+    an attached ``vault.db``, is share-locked for that time, so its writers wait until the
+    block ends: keep it short. Inside a transaction the caller has open, the block runs in
+    that one.
+
+    Args:
+        connection: A connection in autocommit mode, from :func:`connect`.
+
+    Yields:
+        The connection.
+    """
+    if connection.in_transaction:
+        yield connection
+        return
+    connection.execute("BEGIN")
+    try:
+        yield connection
+    finally:
+        if connection.in_transaction:
+            with contextlib.suppress(sqlite3.Error):
+                connection.execute("ROLLBACK")  # It only read.
 
 
 def migrate(

@@ -51,7 +51,7 @@ CREATE TABLE messages (
     -- as for a message whose headers sync couldn't read (#56), until the header cache has them.
     labels TEXT,
     archived_at INTEGER NOT NULL,
-    server_gone_at INTEGER,     -- when a complete sweep last found no server copy (#6)
+    server_gone_at INTEGER,     -- when a complete sweep first found no server copy (#6)
     -- When rebuild-index first found the file gone; NULL while it is there. Such a row is kept,
     -- since what it records can't be re-derived, but it is no copy: archiving fetches the
     -- message again, and the copy written takes the row back.

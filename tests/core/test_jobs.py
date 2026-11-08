@@ -1074,7 +1074,10 @@ def test_a_missing_file_whose_message_has_other_bytes_now_keeps_its_record(
     assert "nothing is written" in result.problems[0][2]
     assert "restore its file from a backup" in result.problems[0][2]
     assert not lost.exists()
-    assert rows(vault_db, "SELECT * FROM messages WHERE id = ?", before[0])[0][:-1] == before[:-1]
+    columns = [column for _, column, *_ in vault_db.execute("PRAGMA table_info(messages)")]
+    missing = columns.index("missing_since")  # Set since: every other column is as it was.
+    (after,) = rows(vault_db, "SELECT * FROM messages WHERE id = ?", before[0])
+    assert after[:missing] + after[missing + 1 :] == before[:missing] + before[missing + 1 :]
     assert rows(
         vault_db, "SELECT missing_since IS NOT NULL FROM messages WHERE id = ?", before[0]
     ) == [(1,)]
