@@ -111,15 +111,16 @@ the system's temporary directory (`$TMPDIR`, named `mail-archive-demo-…`), and
 the run ends, so one run never sees what another did. That holds on Ctrl-C, and on SIGTERM and
 SIGHUP (which closing the terminal window sends) too: such a run removes its directory, then
 exits with 143 or 129, or with 120 when its terminal window was closed, since Python can't
-write its last output to a terminal that is gone. A run killed outright, as by `kill -9`, or by the same signal a second
-time, can't, so its directory records the run's process id, and the next `--demo` run removes
-it once that process is gone. The run
-says `DEMO` first, on stderr. Nothing in it reads or changes your own config file, app data,
-vault or keychain:
-the demo has a config file, an app data directory and a vault of its own, keeps any password
-you give `account add` in memory, and its accounts are on in-memory servers, so it never
-connects to anything. If its config file goes missing, as a cleaner of the temporary directory
-could make happen, the run stops with an error rather than fall back on the default vault.
+write its last output to a terminal that is gone. A second SIGHUP, which zsh, macOS's default
+shell, sends on its own as the window closes, is ignored, so the removal still finishes. A run
+killed outright, as by `kill -9`, or by a second SIGTERM, can't remove its directory, so the
+directory records the run's process id, and the next `--demo` run removes it once that process
+is gone. The run says `DEMO` first, on stderr. Nothing in it reads or changes your own config
+file, app data, vault or keychain: the demo has a config file, an app data directory and a
+vault of its own, keeps any password you give `account add` in memory, and its accounts are on
+in-memory servers, so it never connects to anything. If its config file goes missing, as a
+cleaner of the temporary directory could make happen, the run stops with an error rather than
+fall back on the default vault.
 
 - **Two accounts.** `personal`, Gmail-style, with labels, and `work`, on a plain IMAP server
   with nested folders. They share the demo's messages, half each. The mail is made up: every
