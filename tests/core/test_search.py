@@ -896,8 +896,8 @@ def test_short_terms_never_match_the_lists_syntax(tmp_path: Path) -> None:
 
 
 def test_search_finds_the_same_without_its_indexes_by_date(box: Mailbox) -> None:
-    """A cache or vault.db that this pull request's first build made has its schema versions
-    without the indexes search reads in date order: searching is slower, never wrong."""
+    """A database without the indexes search reads in date order, as a cache.db that this pull
+    request's first build made is at its schema version: searching is slower, never wrong."""
     queries = ("cafe", "-zzzzqq", "state:vault", "is:unread", "lu")
     expected = {query: subjects(box, query) for query in queries}
     with transaction(box.cache):
