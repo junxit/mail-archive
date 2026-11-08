@@ -1,4 +1,5 @@
-"""Benchmark: search over 50,000 generated messages stays under 50 ms at p95 (D15, #6).
+"""Benchmark: search over 50,000 generated messages stays under 50 ms at p95 (D15, #6), and
+each query of the mix under 50 ms at its median.
 
 CI's bench job runs it (``uv run pytest -m bench``), over two corpora that
 :mod:`tests.bench.search_corpus` builds from the demo generator (#27): the usual one, and a
@@ -61,7 +62,7 @@ QUERIES = (
 RUNS = 20
 COLD_RUNS = 6
 
-#: D15's target, for p95.
+#: D15's target, for p95; and for each query's median.
 TARGET = 0.050
 
 
@@ -96,28 +97,32 @@ def p95(runs: list[float]) -> float:
     return ordered[round(len(ordered) * 0.95) - 1]
 
 
-def report(name: str, how: str, timings: dict[str, list[float]]) -> float:
-    """Print each query's timings and the p95 of them all.
+def check(name: str, how: str, timings: dict[str, list[float]]) -> None:
+    """Print each query's timings and the p95 of them all, and hold both to the target.
 
-    Returns:
-        The p95 of every run.
+    The mix's p95 is D15's measure. Each query's median is held to the target too: one query's
+    runs are fewer than the twentieth of the mix's runs that p95 leaves out, so on its own the
+    mix's p95 would pass however long the slowest query took.
     """
     every = [run for runs in timings.values() for run in runs]
+    medians = {query: statistics.median(runs) for query, runs in timings.items()}
     print(f"\n  {name}, {how}:")
     for query, runs in timings.items():
         print(
-            f"    {query:<26} median {statistics.median(runs) * 1000:5.1f} ms, "
+            f"    {query:<26} median {medians[query] * 1000:5.1f} ms, "
             f"slowest {max(runs) * 1000:5.1f} ms"
         )
     print(f"    p95 of {len(every)} runs: {p95(every) * 1000:.1f} ms")
-    return p95(every)
+    assert p95(every) < TARGET
+    assert [query for query, median in medians.items() if median >= TARGET] == []
 
 
 def test_search_over_50k_messages_is_under_50_ms_at_p95(
     corpus: tuple[sqlite3.Connection, sqlite3.Connection, Vault, str],
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Each query of the mix runs 20 times after a warm-up; p95 of every run is under 50 ms."""
+    """Each query of the mix runs 20 times after a warm-up; p95 of every run is under 50 ms, and
+    so is each query's median."""
     cache, _, _, name = corpus
     timings: dict[str, list[float]] = {}
     for query in QUERIES:
@@ -128,7 +133,7 @@ def test_search_over_50k_messages_is_under_50_ms_at_p95(
             search(cache, query)
             runs.append(time.perf_counter() - start)
     with capsys.disabled():
-        assert report(name, "warm", timings) < TARGET
+        check(name, "warm", timings)
 
 
 def test_the_first_search_after_a_commit_is_under_50_ms_at_p95(
@@ -136,7 +141,8 @@ def test_the_first_search_after_a_commit_is_under_50_ms_at_p95(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Before each run, another connection commits to the cache and to vault.db, as a sync and
-    an archive do, so each run reads what it needs again; p95 is still under 50 ms."""
+    an archive do, so each run reads what it needs again; p95 is still under 50 ms, and so is
+    each query's median."""
     cache, other, vault, name = corpus
     vault_db = vault.open_db()
     timings: dict[str, list[float]] = {}
@@ -154,7 +160,7 @@ def test_the_first_search_after_a_commit_is_under_50_ms_at_p95(
     finally:
         vault_db.close()
     with capsys.disabled():
-        assert report(name, "cold", timings) < TARGET
+        check(name, "cold", timings)
 
 
 def test_the_corpus_has_mail_in_each_state(
