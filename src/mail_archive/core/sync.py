@@ -8,7 +8,8 @@ folder it sweeps:
    holds, the folder is unchanged and the sync of it stops there, so a quiet mailbox costs one
    ``STATUS`` per folder.
 2. ``EXAMINE``, read-only. Rows under any other UIDVALIDITY are marked superseded: their UIDs
-   are void, and the folder's messages are fetched again. Its UIDNEXT, MESSAGES and
+   are void, and the folder's messages are fetched again, each row marked ``renumbered``, since
+   a server may report another size for what it renumbers (#78). Its UIDNEXT, MESSAGES and
    HIGHESTMODSEQ are forgotten with them, so a fetch that fails is redone in full, flags
    included. And if UIDVALIDITY changed between ``STATUS`` and ``EXAMINE``, the folder keeps
    neither of ``STATUS``'s UIDNEXT and HIGHESTMODSEQ, which count in the old numbering. Vault
@@ -531,18 +532,20 @@ class _Snapshot:
 
 
 # Writes a header row or a minimal row. A row the cache already has under the same UID, which
-# is no longer present, is overwritten, and present again.
+# is no longer present, is overwritten, and present again; it keeps the sha256 of its bytes, if
+# known, since a message's bytes never change under its UID, and stays marked renumbered if it
+# was (migrations/cache/0005_link_by_bytes.sql).
 _INSERT = """
 INSERT INTO server_messages (
     account, folder_id, uidvalidity, uid, identity, message_id, gm_msgid, gm_thrid, labels,
     flags, internal_date, size, subject, from_name, from_address, to_names, to_addresses,
     cc_names, cc_addresses, date, has_attachment, in_reply_to, refs, list_unsubscribe,
-    precedence, auto_submitted, unreadable_headers
+    precedence, auto_submitted, unreadable_headers, renumbered
 ) VALUES (
     :account, :folder_id, :uidvalidity, :uid, :identity, :message_id, :gm_msgid, :gm_thrid,
     :labels, :flags, :internal_date, :size, :subject, :from_name, :from_address, :to_names,
     :to_addresses, :cc_names, :cc_addresses, :date, :has_attachment, :in_reply_to, :refs,
-    :list_unsubscribe, :precedence, :auto_submitted, :unreadable_headers
+    :list_unsubscribe, :precedence, :auto_submitted, :unreadable_headers, :renumbered
 )
 ON CONFLICT (folder_id, uidvalidity, uid) DO UPDATE SET
     identity = excluded.identity,
@@ -568,6 +571,7 @@ ON CONFLICT (folder_id, uidvalidity, uid) DO UPDATE SET
     precedence = excluded.precedence,
     auto_submitted = excluded.auto_submitted,
     unreadable_headers = excluded.unreadable_headers,
+    renumbered = max(renumbered, excluded.renumbered),
     present = 1,
     superseded = 0
 """
@@ -1197,14 +1201,17 @@ class _AccountSync:
 
         A message whose header row can't be read, or can't be stored, gets a minimal row
         instead, from the minimal fetch, written with its batch. Each row is checked before the
-        batch is written, so one that can't be stored costs only its own message.
+        batch is written, so one that can't be stored costs only its own message. When the
+        folder's UIDVALIDITY changed, each row is marked ``renumbered``: a server may report
+        another size for what it renumbers, so state can't match such a row without a
+        Message-ID to a vault copy until its bytes do (#78).
 
         Args:
             folder_id: The folder's id in the cache.
             name: Its name.
             uidvalidity: The UIDVALIDITY the UIDs belong to.
             new: The UIDs to fetch, ascending.
-            result: Where to count them.
+            result: Where to count them; its ``reset`` says whether the folder was renumbered.
 
         Returns:
             The UIDs asked for that got no row that could be stored, not even a minimal one.
@@ -1227,6 +1234,8 @@ class _AccountSync:
             unread = sorted(set(batch) - {value["uid"] for value in values})
             if unread:
                 values += self._minimal_rows(folder_id, name, uidvalidity, unread)
+            for value in values:
+                value["renumbered"] = int(result.reset)
             with transaction(self.cache):
                 self.cache.executemany(_INSERT, values)
             stored = {value["uid"] for value in values}
