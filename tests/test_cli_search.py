@@ -21,6 +21,7 @@ from mail_archive.core.imap import ImapSession
 from mail_archive.core.sync import LOCK_DIR
 from mail_archive.core.vault import DB_FILE, MAILDIR, MARKER, Vault, message_file_name, vault_lock
 from mail_archive.demo.fake_server import FakeImapServer
+from tests.conftest import write_fstab
 from tests.messages import INVOICE, PLAIN, crlf, note
 from tests.test_config import write_config
 
@@ -314,6 +315,44 @@ def test_search_refuses_a_vault_on_a_drive_that_isnt_connected(
 
     assert main(["search", "lunch"]) == 1
     assert "where drives are mounted" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("kind", ["folder", "top"])
+def test_search_refuses_a_vault_whose_fstab_drive_isnt_mounted(
+    server: FakeImapServer,
+    tmp_path: Path,
+    fstab: Path,
+    mounted: set[Path],
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+) -> None:
+    """On Linux a drive's mount point stays behind, empty, while the drive isn't mounted, as if
+    no vault had been made there, whether the vault is below it or is it: search refuses,
+    naming the mount point, rather than show archived mail as server only (#75). With the drive
+    mounted again, it searches."""
+    mount_point = tmp_path / "mnt" / "my backup"
+    mount_point.mkdir(parents=True)
+    write_fstab(fstab, Path("/"), mount_point)
+    root = mount_point / "MailArchive" if kind == "folder" else mount_point
+    write_config(f'vault = "{root}"\n' + WORK)
+    mounted.add(mount_point)
+    assert main(["archive", "--account", "work"]) == 0
+    drive = tmp_path / "drive"
+    mount_point.rename(drive)  # Unmounted: the drive goes, and its mount point stays, empty.
+    mount_point.mkdir()
+    mounted.discard(mount_point)
+    capsys.readouterr()
+
+    assert main(["search", "lunch"]) == 1
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert f"{fstab} mounts its drive at {mount_point}, and nothing is mounted there" in out.err
+
+    mount_point.rmdir()
+    drive.rename(mount_point)
+    mounted.add(mount_point)
+    assert main(["search", "lunch"]) == 0
+    assert capsys.readouterr().out.splitlines()[0].endswith("▣  Ines Moreau  Lunch on Friday?")
 
 
 def test_on_a_terminal_search_explains_the_glyphs(

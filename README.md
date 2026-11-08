@@ -384,8 +384,9 @@ Every term must match. A term matches inside words, and ignores case and accents
 - **Mistakes are errors.** A word with a colon after letters, such as `re:lunch`, is an
   operator, so one that doesn't exist is an error; put it in quotes to search for the text. An
   error says what is wrong and where, and exits with 2.
-- **A vault on a drive that isn't connected** can't say what it holds, so search refuses rather
-  than show archived mail as server only.
+- **A vault on a drive that isn't connected or mounted** can't say what it holds, so search
+  refuses rather than show archived mail as server only, as when a mount point that
+  `/etc/fstab` lists is there, empty, while its drive isn't mounted.
 - On a terminal, search also prints the legend and when each account's last complete sweep was,
   to stderr. It exits with 0 whether or not anything matched.
 

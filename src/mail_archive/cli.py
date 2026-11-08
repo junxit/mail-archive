@@ -1131,8 +1131,10 @@ def _search(args: argparse.Namespace, backends: Backends) -> int:
         query = parse_query(" ".join(args.query))
     except QueryError as error:
         raise _UsageError(f"can't read the query: {safe_line(str(error))}") from None
-    # A vault on a drive that isn't connected can't say what it holds: searching without it
-    # would show archived mail as only on the server.
+    # A vault on a drive that isn't connected or mounted can't say what it holds: searching
+    # without it would show archived mail as only on the server. Strict, archived_accounts()
+    # refuses through vault._unreachable(), which reads /etc/fstab, so a mount point left
+    # behind, empty, while its drive isn't mounted is refused too (#75).
     archived_accounts(config.vault, strict=True)
     vault = open_vault(config.vault) if (config.vault / MARKER).is_file() else None
     with contextlib.closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
