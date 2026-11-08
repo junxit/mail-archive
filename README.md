@@ -110,18 +110,20 @@ uv run mail-archive --demo --demo-size 20000 --demo-seed 7 sync
 the system's temporary directory (`$TMPDIR`, named `mail-archive-demo-…`), and deletes it when
 the run ends, so one run never sees what another did. That holds on Ctrl-C, and on SIGTERM and
 SIGHUP (which closing the terminal window sends) too: such a run removes its directory, then
-ends by that signal, as it would without the demo, so a shell reports 143 or 129. A second
-SIGHUP, which zsh, macOS's default shell, sends on its own as the window closes, is ignored, so
-the removal still finishes. Until Phase 1's TUI takes these signals itself, a TUI whose window
-closes can, rarely, stop before it removes its directory; that process stays, idle, until you
-end it. A run killed outright, as by `kill -9`, or by a second SIGTERM, can't remove its
-directory, so the directory records the run's process id, and the next `--demo` run removes it
-once that process is gone. The run says `DEMO` first, on stderr. Nothing in it reads or changes
-your own config file, app data, vault or keychain: the demo has a config file, an app data
-directory and a vault of its own, keeps any password you give `account add` in memory, and its
-accounts are on in-memory servers, so it never connects to anything. If its config file goes
-missing, as a cleaner of the temporary directory could make happen, the run stops with an error
-rather than fall back on the default vault.
+ends by that signal, as it would without the demo, so a shell reports 143 or 129; a command
+whose output goes to a file or a pipe loses whatever it printed but hadn't flushed, which for
+a sync is all of it, as any command those signals end does. A second SIGHUP, which zsh, macOS's
+default shell, sends on its own as the window closes, is ignored, so the removal still
+finishes. Until Phase 1's TUI takes these signals itself, a TUI whose window closes can,
+rarely, stop before it removes its directory; that process stays, idle, until you end it. A run
+killed outright, as by `kill -9`, or by a second SIGTERM, can't remove its directory, so the
+directory records the run's process id, and the next `--demo` run removes it once that process
+is gone. The run says `DEMO` first, on stderr. Nothing in it reads or changes your own config
+file, app data, vault or keychain: the demo has a config file, an app data directory and a
+vault of its own, keeps any password you give `account add` in memory, and its accounts are on
+in-memory servers, so it never connects to anything. If its config file goes missing, as a
+cleaner of the temporary directory could make happen, the run stops with an error rather than
+fall back on the default vault.
 
 - **Two accounts.** `personal`, Gmail-style, with labels, and `work`, on a plain IMAP server
   with nested folders. They share the demo's messages, half each. The mail is made up: every
