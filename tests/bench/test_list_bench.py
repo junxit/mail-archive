@@ -1,0 +1,245 @@
+"""Benchmarks for the message list (#7): a page of a 100,000-message folder renders in under
+16 ms (D15), memory doesn't grow with the folder however far the list scrolls, and with a warm
+cache the main screen is painted in under a second (D15).
+
+CI's bench job runs them (``uv run pytest -m bench``), over the corpus that
+:mod:`tests.bench.list_corpus` builds: one folder of 100,000 generated messages.
+
+A page renders as the list shows one it lacks: it is read, by keyset after the page before,
+through :func:`mail_archive.core.listing.page`, with its rows' states, and each of its rows'
+two lines is drawn as the list draws it. Each timing is of one page, warm.
+"""
+
+import asyncio
+import sqlite3
+import statistics
+import time
+import tracemalloc
+from collections.abc import Iterator
+from contextlib import closing
+from datetime import UTC
+
+import pytest
+
+from mail_archive.config import load_config
+from mail_archive.core import listing
+from mail_archive.core.db import CACHE, CACHE_FILE, connect
+from mail_archive.core.listing import Scope
+from mail_archive.core.state import Place, attach_vault
+from mail_archive.core.vault import open_vault
+from mail_archive.tui.app import MailArchiveApp
+from mail_archive.tui.widgets.message_list import MAX_PAGES, PAGE_ROWS, MessageList
+from tests.bench.list_corpus import SIZE, Corpus, build_corpus
+from tests.tui.helpers import NOW, settle
+from tests.tui.helpers import SIZE as SCREEN
+
+pytestmark = pytest.mark.bench
+
+#: D15's target for a page of a 100,000-row folder.
+PAGE_TARGET = 0.016
+
+#: D15's target for startup with a warm cache.
+STARTUP_TARGET = 1.0
+
+#: How much memory may grow while the list scrolls from a tenth of the way down to the end:
+#: a few pages' worth, whatever the folder holds.
+GROWTH_LIMIT = 2 * 1024 * 1024
+
+
+@pytest.fixture(scope="module")
+def corpus(tmp_path_factory: pytest.TempPathFactory) -> Corpus:
+    """Build the corpus once for the module.
+
+    Returns:
+        The corpus.
+    """
+    root = tmp_path_factory.mktemp("list-bench")
+    started = time.perf_counter()
+    built = build_corpus(root)
+    print(f"\nbuilt the {SIZE:,}-message folder in {time.perf_counter() - started:.0f} s")
+    return built
+
+
+@pytest.fixture(scope="module")
+def cache(corpus: Corpus) -> Iterator[sqlite3.Connection]:
+    """The corpus's cache, with its vault attached.
+
+    Yields:
+        The connection.
+    """
+    with closing(connect(corpus.backends.data_dir / CACHE_FILE, CACHE)) as connection:
+        with attach_vault(connection, open_vault(corpus.backends.default_vault)):
+            yield connection
+
+
+def app_on(corpus: Corpus) -> MailArchiveApp:
+    """The app on the corpus, with the tests' clock."""
+    backends = corpus.backends
+    config = load_config(backends.config_path, default_vault=backends.default_vault, required=True)
+    return MailArchiveApp(backends, config, now=lambda: NOW, tz=UTC)
+
+
+def p95(runs: list[float]) -> float:
+    """The 95th percentile of some timings."""
+    ordered = sorted(runs)
+    return ordered[round(len(ordered) * 0.95) - 1]
+
+
+def report(name: str, runs: list[float]) -> None:
+    """Print some timings' median, p95 and slowest."""
+    print(
+        f"    {name:<34} {len(runs):5} pages: median {statistics.median(runs) * 1000:5.2f} ms, "
+        f"p95 {p95(runs) * 1000:5.2f} ms, slowest {max(runs) * 1000:6.2f} ms"
+    )
+
+
+async def test_a_page_of_a_100000_message_folder_renders_in_under_16_ms(
+    corpus: Corpus, cache: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """In each scope, every page down the folder, and back up from its end, is read and drawn
+    in under 16 ms at p95 and at the median; jumps, which read past every row before them,
+    are reported."""
+    app = app_on(corpus)
+    async with app.run_test(size=SCREEN) as pilot:
+        await settle(pilot, seconds=60)
+        messages = app.query_one(MessageList)
+        source = app.folder.source if app.folder is not None else None
+        assert source is not None and messages.rows == SIZE
+        width = messages.scrollable_content_region.width
+        base = messages.rich_style
+
+        def render(rows: list[listing.Row], first: int) -> None:
+            for index, row in enumerate(rows, first):
+                for part in (0, 1):
+                    messages._draw(row, index, part, width, base)
+
+        timings: dict[str, list[float]] = {}
+        for scope in Scope:
+            down = timings[f"{scope} scope, down by keyset"] = []
+            edge = None
+            index = 0
+            while True:
+                start = time.perf_counter()
+                rows = listing.page(cache, source, scope, after=edge, limit=PAGE_ROWS)
+                render(rows, index)
+                down.append(time.perf_counter() - start)
+                if len(rows) < PAGE_ROWS:
+                    break
+                edge, index = rows[-1].edge, index + len(rows)
+            up = timings[f"{scope} scope, up by keyset"] = []
+            rows = listing.last_page(cache, source, scope, limit=PAGE_ROWS)
+            for _ in range(300):
+                start = time.perf_counter()
+                rows = listing.page(cache, source, scope, before=rows[0].edge, limit=PAGE_ROWS)
+                render(rows, 0)
+                up.append(time.perf_counter() - start)
+                if len(rows) < PAGE_ROWS:
+                    break
+        size = listing.size(cache, source, Scope.ALL)
+        jumps = timings["all scope, jumps by offset"] = []
+        for offset in range(0, SIZE, SIZE // 20):
+            start = time.perf_counter()
+            rows = listing.page(cache, source, Scope.ALL, offset=offset, size=size)
+            render(rows, offset)
+            jumps.append(time.perf_counter() - start)
+    with capsys.disabled():
+        print(f"\n  a page of {PAGE_ROWS} rows of the {SIZE:,}-message folder, read and drawn:")
+        for name, runs in timings.items():
+            report(name, runs)
+    for name, runs in timings.items():
+        if "jumps" in name:
+            continue
+        assert p95(runs) < PAGE_TARGET, name
+        assert statistics.median(runs) < PAGE_TARGET, name
+
+
+async def test_memory_stays_flat_however_far_the_list_scrolls(
+    corpus: Corpus, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Scrolled from a tenth of the way down to the end, a page at a time and then in jumps,
+    the list keeps at most a few pages of rows, and memory grows by less than a few pages'
+    worth: it doesn't grow with the folder."""
+    app = app_on(corpus)
+    async with app.run_test(size=SCREEN) as pilot:
+        await settle(pilot, seconds=60)
+        messages = app.query_one(MessageList)
+        assert messages.rows == SIZE
+        tracemalloc.start()
+        try:
+            most = 0
+
+            async def visit(index: int) -> None:
+                nonlocal most
+                messages.move_to(index)
+                await settle(pilot, seconds=30)
+                assert messages.current is not None
+                most = max(most, messages.cached_rows)
+
+            for index in range(0, SIZE // 10, PAGE_ROWS):  # A tenth, a page at a time.
+                await visit(index)
+            tenth, _ = tracemalloc.get_traced_memory()
+            for index in range(SIZE // 10, SIZE, SIZE // 50):  # The rest, in jumps.
+                await visit(index)
+            for index in range(SIZE - 20 * PAGE_ROWS, SIZE, PAGE_ROWS):  # The end, by pages.
+                await visit(index)
+            await visit(SIZE - 1)
+            end, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+    with capsys.disabled():
+        print(
+            f"\n  scrolling the {SIZE:,}-message folder: {tenth / 1024:,.0f} KiB traced a tenth "
+            f"of the way down, {end / 1024:,.0f} KiB at the end (peak {peak / 1024:,.0f} KiB); "
+            f"at most {most:,} rows cached"
+        )
+    assert most <= MAX_PAGES * PAGE_ROWS
+    assert end - tenth < GROWTH_LIMIT
+
+
+async def test_with_a_warm_cache_the_main_screen_is_painted_in_under_a_second(
+    corpus: Corpus, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """From the app's start to its main screen painted: the sidebar filled, the folder's
+    first page drawn, the reader showing its first message, and the header's counts. The
+    first run warms the cache; the next five are timed."""
+    timings: dict[str, list[float]] = {"first page": [], "everything, counts included": []}
+    for run in range(6):
+        started = time.perf_counter()
+        app = app_on(corpus)
+        async with app.run_test(size=SCREEN) as pilot:
+            messages = app.query_one(MessageList)
+            while messages.current is None:
+                await asyncio.sleep(0.001)
+            await pilot.pause()
+            first = time.perf_counter() - started
+            await settle(pilot, seconds=60)
+            everything = time.perf_counter() - started
+        if run:
+            timings["first page"].append(first)
+            timings["everything, counts included"].append(everything)
+    with capsys.disabled():
+        print(f"\n  startup on the {SIZE:,}-message folder, warm:")
+        for name, runs in timings.items():
+            print(
+                f"    {name:<28} median {statistics.median(runs) * 1000:6.0f} ms, "
+                f"slowest {max(runs) * 1000:6.0f} ms"
+            )
+    for name, runs in timings.items():
+        assert max(runs) < STARTUP_TARGET, name
+
+
+def test_the_corpus_is_one_folder_with_every_state(cache: sqlite3.Connection) -> None:
+    """The timings cover what the list reads: 100,000 rows in one folder, server only, in the
+    vault, and only copy."""
+    (folders,) = cache.execute("SELECT count(*) FROM folders WHERE listed = 1").fetchone()
+    assert folders == 1
+    (gone,) = cache.execute(
+        "SELECT count(*) FROM vault.messages WHERE server_gone_at IS NOT NULL"
+    ).fetchone()
+    assert gone > 4_000
+    (source,) = [
+        folder.source for folder in listing.account_folders(cache, "work") if folder.source
+    ]
+    places = {row.state.place for row in listing.page(cache, source, Scope.ALL, limit=500)}
+    places |= {row.state.place for row in listing.last_page(cache, source, Scope.ALL, limit=500)}
+    assert places == set(Place)
