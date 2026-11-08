@@ -412,10 +412,12 @@ your vault 790/812") take two queries per account, never one per message.
   another client moves it, shows twice: its vault copy unknown, and its server copy server
   only. The next archive of a renumbered folder matches the two by their bytes, and #78 will
   match them after sync. A message moved to another folder stays so while it is there, and
-  archiving that folder gives it a second file. One case can still show mail that is on the
-  server as only copy, on a server that reports another size for what it renumbered: another
-  client moves the mail into a folder, and the server renumbers that folder before a sync sees
-  the move, for a copy without a Message-ID or one whose identity holds its size, as off
+  archiving that folder gives it a second file. Two cases can still show mail that is on the
+  server as only copy, both on a server that reports another size for what it renumbered,
+  which no one has observed. One is mail that another client moves into a folder that the
+  server renumbers before a sync sees the move. The other is any mail in a renumbered folder
+  once cache.db is new, deleted or on another machine: a new cache holds no superseded rows to
+  doubt it by. In both, the copy has no Message-ID, or an identity that holds its size, as off
   Gmail. The ground-truth test checks every only copy, and every copy newly recorded gone,
   against the fake server's own contents after another client's random moves, and again on a
   server that reports another size for what it renumbered.
