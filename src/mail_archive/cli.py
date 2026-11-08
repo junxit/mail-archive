@@ -80,6 +80,7 @@ from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError, is_corrupt, r
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.imap import ImapError, ImapSession
 from mail_archive.core.jobs import ArchiveProgress, ArchiveResult, run_archive, start_archive
+from mail_archive.core.links import Linked, LinkProgress, link_by_bytes, mark_renumbered
 from mail_archive.core.logs import configure_logging
 from mail_archive.core.search import (
     Hit,
@@ -892,8 +893,10 @@ def _sync_account(
 ) -> Literal["ok", "partial", "failed"]:
     """Sync one account and print what happened.
 
-    After a complete sweep, still holding the account's lock, it records in ``vault.db`` which
-    of the account's archived messages the server no longer has (decisions D9, invariant 3).
+    After a complete sweep, still holding the account's lock and its session, it links the
+    archived mail that only its bytes could place to the server's rows that hold them (#78),
+    then records in ``vault.db`` which of the account's archived messages the server no longer
+    has (decisions D9, invariant 3).
 
     Returns:
         ``ok`` if everything asked for synced, ``failed`` if nothing did, else ``partial``.
@@ -904,8 +907,10 @@ def _sync_account(
         with account_lock(backends.data_dir / LOCK_DIR, account.id):
             with backends.open_session(account) as session:
                 result = sync_account(session, cache, account.id, folder=folder, progress=progress)
-            if result.swept:
-                gone_note = _record_gone(backends, vault_root, cache, account.id)
+                if result.swept:
+                    gone_note = _after_sweep(
+                        backends, vault_root, cache, account.id, session, progress
+                    )
     except SyncAlreadyRunning as error:
         print(f"mail-archive: error: {error}", file=sys.stderr)
         return "failed"
@@ -943,35 +948,81 @@ def _sync_account(
     return "ok"
 
 
-def _record_gone(
-    backends: Backends, vault_root: Path, cache: sqlite3.Connection, account: str
+def _after_sweep(
+    backends: Backends,
+    vault_root: Path,
+    cache: sqlite3.Connection,
+    account: str,
+    session: ImapSession,
+    progress: _Progress | None,
 ) -> str | None:
-    """Record, after a complete sweep, which of an account's archived messages the server lacks.
+    """After a complete sweep, link archived mail by its bytes, then record which of an
+    account's archived messages the server lacks.
 
-    Nothing is recorded when there's no vault yet, or another command is using it; the state
-    shown is worked out afresh either way, and the next complete sweep records it.
+    The link (:func:`~mail_archive.core.links.link_by_bytes`) fetches, through the sync's
+    read-only session, the server's messages that only their bytes could tell from archived
+    mail it can't otherwise place, and journals each that holds a copy's bytes. A link the
+    server or the connection cuts short leaves the rest unknown, never gone, for the next sweep,
+    so recording goes ahead. Nothing is linked or recorded when there's no vault yet, or another
+    command is using it, though the rows of folders the vault says were renumbered are marked
+    first, which only the cache holds (:func:`~mail_archive.core.links.mark_renumbered`); the
+    state shown is worked out afresh either way, and the next complete sweep does both.
 
     Returns:
         Lines saying what changed, or None when nothing did.
     """
     if not (vault_root / MARKER).is_file():
         return None
+    linked: Linked | None = None
     try:
         vault = open_vault(vault_root)
+        with attach_vault(cache, vault):
+            # Before the vault's lock, which another command may hold: it writes only the
+            # cache, and keeps mail that only the vault can tell was renumbered unknown.
+            mark_renumbered(cache, account)
         with vault_lock(backends.data_dir / LOCK_DIR, vault), _vault_db(vault) as vault_db:
             with attach_vault(cache, vault):
+                try:
+                    linked = link_by_bytes(session, cache, vault_db, account, progress=progress)
+                except ImapError as error:
+                    print(
+                        f"mail-archive: warning: {account}: couldn't match archived mail to the "
+                        f"server's by its bytes: {safe_line(str(error))}; the next sync tries "
+                        "again",
+                        file=sys.stderr,
+                    )
+                finally:
+                    if progress is not None:
+                        progress.clear()
                 gone = record_server_gone(cache, vault_db, account)
     except VaultBusy:
-        logger.info("the vault is in use, so %s's mail gone from the server waits", account)
+        logger.info(
+            "the vault is in use, so matching %s's archived mail to the server's, and recording "
+            "what has left it, wait for the next sync",
+            account,
+        )
         return None
     except (VaultError, DatabaseError, sqlite3.Error) as error:
         print(
-            f"mail-archive: warning: {account}: couldn't record which archived messages the "
-            f"server no longer has: {safe_line(str(error))}",
+            f"mail-archive: warning: {account}: couldn't match archived mail to the server's, or "
+            f"record which archived messages the server no longer has: {safe_line(str(error))}",
             file=sys.stderr,
         )
         return None
     lines = []
+    if linked is not None:
+        for folder, why in linked.skipped:
+            print(
+                f"mail-archive: warning: {account}: couldn't fetch mail of {safe_line(folder)} "
+                f"to match archived mail by its bytes: {safe_line(why)}",
+                file=sys.stderr,
+            )
+        if linked.copies:
+            lines.append(
+                f"  Found {_count(linked.copies, 'archived message')} on the server by "
+                f"{'its' if linked.copies == 1 else 'their'} bytes, under another UID or in "
+                "another folder."
+            )
     if gone.gone:
         verb = "is" if gone.gone == 1 else "are"
         lines.append(
@@ -1010,9 +1061,14 @@ class _Progress:
         self._stream = stream
         self._width = 0
 
-    def __call__(self, event: SyncEvent | ArchiveProgress | Checked | IndexProgress) -> None:
+    def __call__(
+        self, event: SyncEvent | ArchiveProgress | Checked | IndexProgress | LinkProgress
+    ) -> None:
         if isinstance(event, IndexProgress):
             self._show(f"  indexing for search: {event.done:,} of {event.total:,} messages")
+        elif isinstance(event, LinkProgress):
+            done, total = event.done, event.total
+            self._show(f"  matching archived mail by its bytes: {done:,} of {total:,} messages")
         elif isinstance(event, FolderStarted):
             self._show(f"  {safe_line(event.folder)} ({event.number:,} of {event.count:,})")
         elif isinstance(event, HeadersFetched):
@@ -1263,10 +1319,9 @@ _WHY_UNKNOWN = {
     ),
     "complete": (
         "the server may still hold these under other UIDs, as after it renumbered their folder "
-        "or another client moved mail that has no Message-ID, so their server copy shows as "
-        "unknown, never as gone. A sync won't tell: archiving a renumbered folder again links "
-        "the ones still there, by their bytes, and mail moved to another folder shows there as "
-        "server only, and archiving that folder saves it again"
+        "or another client moved them, so their server copy shows as unknown, never as gone. "
+        "Each full sync matches such mail to the server's by its bytes where it can, and "
+        "couldn't for these"
     ),
 }
 

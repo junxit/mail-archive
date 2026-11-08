@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from mail_archive.core.db import CACHE, connect
+from mail_archive.core.db import CACHE, connect, transaction
 from mail_archive.core.identity import message_identity
 from mail_archive.core.imap import ImapCommandError, ImapSession, parse_header_fields
 from mail_archive.core.models import (
@@ -1996,6 +1996,65 @@ def test_a_reset_refetches_a_minimal_row_without_duplicates(
         (new, 3, 0),
     ]
     assert len(query(cache, "SELECT * FROM server_messages")) == 3
+
+
+def test_rows_fetched_after_a_reset_are_marked_renumbered(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A sync that finds a folder renumbered marks each row it fetches there, a minimal row
+    included, and so does the sync that finishes a reset left half done. The daily retry, which
+    reads the minimal row's header row in place, keeps the mark. Mail that arrives after that,
+    and every other folder, stays unmarked (#78)."""
+    server = plain_server()
+    for number in range(3):
+        server.add_message("Archive", note(number), internal_date=WHEN)
+    server.add_message("INBOX", INVOICE, internal_date=WHEN)
+    assert run(server, cache, clock).swept
+    server.reset_uidvalidity("Archive")
+    server.fail("fetch_headers", folder="Archive", nth=2, error=ImapCommandError)
+    assert not run(server, cache, clock, batch_size=2).swept
+
+    unreadable = run(
+        server, cache, clock, batch_size=2, doctor=lambda s: Doctored(s, drop_rows={3})
+    )
+    assert unreadable.swept
+    rows = messages(cache, "Archive")
+    assert [(row["uid"], row["unreadable_headers"], row["renumbered"]) for row in rows] == [
+        (1, 0, 1),
+        (2, 0, 1),
+        (3, 1, 1),
+    ]
+    server.add_message("Archive", note(3), internal_date=WHEN)
+    assert run(server, cache, clock).swept  # Examines Archive, so the retry reads UID 3 again.
+
+    rows = messages(cache, "Archive")
+    assert [(row["uid"], row["unreadable_headers"], row["renumbered"]) for row in rows] == [
+        (1, 0, 1),
+        (2, 0, 1),
+        (3, 0, 1),
+        (4, 0, 0),
+    ]
+    assert [row["renumbered"] for row in messages(cache, "INBOX")] == [0]
+
+
+def test_a_row_fetched_again_keeps_what_is_known_of_its_bytes(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A folder missing from a LIST, then back, is fetched afresh over its rows, which keep the
+    sha256 a link by bytes stored and their renumbered mark: a UID always holds the same bytes."""
+    server = plain_server()
+    server.add_message("Archive", INVOICE, internal_date=WHEN)
+    assert run(server, cache, clock).swept
+    server.reset_uidvalidity("Archive")
+    assert run(server, cache, clock).swept
+    with transaction(cache):
+        cache.execute("UPDATE server_messages SET sha256 = ? WHERE present = 1", ("ab" * 32,))
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, hide={"Archive"})).swept
+
+    assert run(server, cache, clock).swept
+
+    (row,) = messages(cache, "Archive")
+    assert (row["sha256"], row["renumbered"]) == ("ab" * 32, 1)
 
 
 def test_a_row_fetched_again_unreadable_becomes_a_minimal_row(

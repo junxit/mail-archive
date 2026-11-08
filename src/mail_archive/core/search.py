@@ -1244,8 +1244,9 @@ def _fts(term_field: Field, text: str) -> str:
     return phrase if column is None else f"{column} : {phrase}"
 
 
-#: Of a server row "s": its body's row "b", when it has one. It reads the folder's name itself
-#: rather than through "f", so that a term holding it can be tested before any folder is read.
+#: Of a server row "s": its own body's row "b", by its key, when it has one. It reads the
+#: folder's name itself rather than through "f", so that a term holding it can be tested before
+#: any folder is read.
 _SERVER_BODY = """b.account = s.account AND (
     (s.identity IS NOT NULL AND b.identity = s.identity)
     OR (s.identity IS NULL AND b.uidvalidity = s.uidvalidity AND b.uid = s.uid
@@ -1255,13 +1256,38 @@ _SERVER_BODY = """b.account = s.account AND (
 #: A vault row "v"'s folder "vf".
 _VAULT_FOLDER = f"CROSS JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id"
 
-#: A vault row's body "b", if indexed, by its key (BodyKey.of).
-_VAULT_BODY = """LEFT JOIN bodies b ON b.account = v.account AND (
+#: That a body "b" is a vault row "v"'s, in its folder "vf", by the row's key (BodyKey.of).
+_VAULT_BODY_KEY = """b.account = v.account AND (
     (v.identity IS NOT NULL AND b.identity = v.identity)
     OR (v.identity IS NULL AND vf.name IS NOT NULL AND v.uid IS NOT NULL
         AND b.folder = vf.name AND b.uidvalidity = v.uidvalidity AND b.uid = v.uid)
     OR (v.identity IS NULL AND (vf.name IS NULL OR v.uid IS NULL) AND b.sha256 = v.sha256)
 )"""
+
+#: A vault row's body "b", if indexed.
+_VAULT_BODY = f"LEFT JOIN bodies b ON {_VAULT_BODY_KEY}"
+
+#: Of a server row "s": the bodies "b" of the vault copies "v" that the archive journal links its
+#: place to from another, each by its copy's key (BodyKey.of). A link by bytes (#78), or an
+#: archive that finds the bytes in the vault, ties a row to a copy archived from elsewhere, as
+#: after another client moved it or the server renumbered its folder; the copy then shows only
+#: as that row, but its body is under the copy's key, not the row's. The FROM and WHERE clauses
+#: of a statement, for its caller to add to.
+_LINKED_BODY = f"""FROM {VAULT_SCHEMA}.job_items i
+    CROSS JOIN {VAULT_SCHEMA}.messages v ON v.id = i.message
+    CROSS JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id
+    CROSS JOIN bodies b ON {_VAULT_BODY_KEY}
+WHERE i.folder = (SELECT name FROM folders WHERE id = s.folder_id)
+    AND i.uidvalidity = s.uidvalidity AND i.uid = s.uid AND i.state = 'done'
+    AND v.account = s.account
+    AND NOT (i.folder IS vf.name AND i.uidvalidity IS v.uidvalidity AND i.uid IS v.uid)"""  # noqa: S608 - built from constants
+
+#: Of a server row "s": the id of its body, or NULL while none is indexed. That is its own
+#: (_SERVER_BODY) when it has one, else one the journal links it to (_LINKED_BODY): only a row
+#: without a body of its own reads the journal, so mail archived where it is costs no more.
+_SERVER_BODY_ID = (
+    f"coalesce((SELECT b.id FROM bodies b WHERE {_SERVER_BODY}), (SELECT b.id {_LINKED_BODY}))"  # noqa: S608 - constants
+)
 
 #: The header cache's row "o" of a vault row where it was archived from, if the cache has one,
 #: in its folder "g".
@@ -1659,7 +1685,7 @@ class _Plan:
         """Write a statement of the server side; see :meth:`statement`."""
         dates = [bound.format("s.") for bound in bounds]
         if how == "lead":
-            prefix = f"WITH {_LEAD_BODIES}, {_LEAD_SERVER}"
+            prefix = f"WITH {_LEAD_BODIES}, {_LEAD_COPIES}, {_LEAD_SERVER}"
             rows = "s0 CROSS JOIN server_messages s ON s.id = s0.id"
         else:
             # SQLite reads the present rows through their index by date, which gives the order,
@@ -1791,7 +1817,7 @@ class _Plan:
                 self.bodies = True
                 return (
                     "coalesce(s.has_attachment, "  # noqa: S608 - a constant
-                    f"(SELECT b.has_attachment FROM bodies b WHERE {_SERVER_BODY})) = 1",
+                    f"(SELECT b.has_attachment FROM bodies b WHERE b.id = {_SERVER_BODY_ID})) = 1",
                     "coalesce(b.has_attachment, o.has_attachment) = 1",
                 )
             case FolderTerm(name=name):
@@ -1809,9 +1835,11 @@ class _Plan:
     def _indexed(self, fts: str) -> tuple[str, str]:
         """Match text terms through the trigram indexes, by testing each row a side reads.
 
-        A server row matches when its headers do, or its message's body does, by identity or
-        by where it was fetched from. A vault row matches by its own body, or, until its file is
-        indexed, by the header cache's row of it where it was archived from.
+        A server row matches when its headers do, or its message's body does: its own, by
+        identity or by where it was fetched from, or, while it has none, that of any vault copy
+        the archive journal links it to (:data:`_SERVER_BODY_ID`). A vault row matches by its
+        own body, or, until its file is indexed, by the header cache's row of it where it was
+        archived from.
 
         Args:
             fts: An FTS5 expression of quoted strings (:func:`_fts`), ANDed when several.
@@ -1822,12 +1850,11 @@ class _Plan:
         n = len(self.lookups)
         self.lookups.append(fts)
         self.bodies = True
-        body = (
-            f"EXISTS (SELECT 1 FROM bodies b WHERE {_SERVER_BODY} "  # noqa: S608 - constants
-            f"AND b.id IN temp.search_b{n})"
-        )
+        # Whether its own body matches, or NULL when it has none.
+        own = f"(SELECT b.id IN temp.search_b{n} FROM bodies b WHERE {_SERVER_BODY})"  # noqa: S608
+        linked = f"EXISTS (SELECT 1 {_LINKED_BODY} AND b.id IN temp.search_b{n})"
         return (
-            f"(s.id IN temp.search_h{n} OR {body})",
+            f"(s.id IN temp.search_h{n} OR coalesce({own}, {linked}))",
             f"(ifnull(b.id IN temp.search_b{n}, 0) OR ifnull(o.id IN temp.search_h{n}, 0))",
         )
 
@@ -1876,7 +1903,8 @@ class _Plan:
         server_columns, body_columns = _SERVER_COLUMNS[term_field], _BODY_COLUMNS[term_field]
         server = (
             f"({any_of('s', server_columns)} OR (s.unreadable_headers = 1 AND EXISTS ("  # noqa: S608
-            f"SELECT 1 FROM bodies b WHERE {_SERVER_BODY} AND ({any_of('b', body_columns)}))))"
+            f"SELECT 1 FROM bodies b WHERE b.id = {_SERVER_BODY_ID} "
+            f"AND ({any_of('b', body_columns)}))))"
         )
         vault = f"({any_of('b', body_columns)} OR {any_of('o', server_columns)})"
         return server, vault
@@ -1965,9 +1993,31 @@ _LEAD_BODIES = """d0 AS MATERIALIZED (
     FROM temp.search_b0 CROSS JOIN bodies b ON b.id = search_b0.id
 )"""
 
+#: The vault rows whose body matches, by their keys (BodyKey.of), each with where it was
+#: archived from.
+_LEAD_COPIES = f"""w0 AS (
+    SELECT v.id, v.account, vf.name, v.uidvalidity, v.uid FROM d0
+        CROSS JOIN {VAULT_SCHEMA}.messages v ON v.account = d0.account AND v.identity = d0.identity
+        CROSS JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id
+    WHERE d0.identity IS NOT NULL
+    UNION ALL
+    SELECT v.id, v.account, vf.name, v.uidvalidity, v.uid FROM d0
+        CROSS JOIN {VAULT_SCHEMA}.folders vf ON vf.account = d0.account AND vf.name = d0.folder
+        CROSS JOIN {VAULT_SCHEMA}.messages v ON v.folder_id = vf.id
+            AND v.uidvalidity = d0.uidvalidity AND v.uid = d0.uid
+    WHERE d0.folder IS NOT NULL AND v.identity IS NULL
+    UNION ALL
+    SELECT v.id, v.account, vf.name, v.uidvalidity, v.uid FROM d0
+        CROSS JOIN {VAULT_SCHEMA}.folders vf ON vf.account = d0.account
+        CROSS JOIN {VAULT_SCHEMA}.messages v ON v.folder_id = vf.id AND v.sha256 = d0.sha256
+    WHERE d0.sha256 IS NOT NULL AND v.identity IS NULL AND (vf.name IS NULL OR v.uid IS NULL)
+)"""  # noqa: S608 - built from constants
+
 #: The header cache's present rows that match, by their headers, or their message's body; the
-#: latter through the index of present rows, so that mail gone from the server isn't read.
-_LEAD_SERVER = """s0 AS MATERIALIZED (
+#: latter through the index of present rows, so that mail gone from the server isn't read. A row
+#: without a body of its own matches by the body of a copy the archive journal links it to,
+#: found from the copy (_SERVER_BODY_ID).
+_LEAD_SERVER = f"""s0 AS MATERIALIZED (
     SELECT id FROM temp.search_h0
     UNION
     SELECT s.id FROM d0 CROSS JOIN server_messages s
@@ -1979,7 +2029,15 @@ _LEAD_SERVER = """s0 AS MATERIALIZED (
         CROSS JOIN server_messages s ON s.folder_id = f.id
             AND s.uidvalidity = d0.uidvalidity AND s.uid = d0.uid AND s.present = 1
     WHERE d0.folder IS NOT NULL AND s.identity IS NULL
-)"""
+    UNION
+    SELECT s.id FROM w0
+        CROSS JOIN {VAULT_SCHEMA}.job_items i ON i.message = w0.id AND i.state = 'done'
+        CROSS JOIN folders f ON f.account = w0.account AND f.name = i.folder
+        CROSS JOIN server_messages s ON s.folder_id = f.id
+            AND s.uidvalidity = i.uidvalidity AND s.uid = i.uid AND s.present = 1
+    WHERE NOT (i.folder IS w0.name AND i.uidvalidity IS w0.uidvalidity AND i.uid IS w0.uid)
+        AND NOT EXISTS (SELECT 1 FROM bodies b WHERE {_SERVER_BODY})
+)"""  # noqa: S608 - built from constants
 
 #: The vault rows whose body matches, by its key (BodyKey.of), or whose header row where they
 #: were archived from, no longer present, does: none dated before the statement's floor. Each
@@ -2067,7 +2125,7 @@ def _hits(cache: sqlite3.Connection, kinds: Sequence[int], ids: Sequence[int]) -
                 coalesce(s.from_name, b.from_name), coalesce(s.from_address, b.from_address),
                 coalesce(s.subject, b.subject)
             FROM server_messages s JOIN folders f ON f.id = s.folder_id
-                LEFT JOIN bodies b ON s.unreadable_headers = 1 AND {_SERVER_BODY}
+                LEFT JOIN bodies b ON s.unreadable_headers = 1 AND b.id = {_SERVER_BODY_ID}
             WHERE s.id IN (SELECT value FROM json_each(?))
             """,  # noqa: S608 - the fragments are constants
             (json.dumps(server_ids),),

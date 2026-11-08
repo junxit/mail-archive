@@ -17,7 +17,8 @@ import pytest
 
 from mail_archive.core.db import CACHE, connect, transaction
 from mail_archive.core.imap import ImapCommandError
-from mail_archive.core.jobs import run_archive, start_archive
+from mail_archive.core.jobs import ARCHIVE, run_archive, start_archive
+from mail_archive.core.links import LINK, Linked, link_by_bytes
 from mail_archive.core.models import HeaderRow
 from mail_archive.core.search import index_vault, search
 from mail_archive.core.state import (
@@ -310,6 +311,23 @@ class Mailbox:
         if plan.job is not None:
             with self.server.connect() as session:
                 run_archive(session, self.vault, self.vault_db, plan)
+
+    def link(self) -> Linked:
+        """Link archived mail by its bytes, in a session of its own (#78)."""
+        with self.server.connect() as session, attach_vault(self.cache, self.vault):
+            return link_by_bytes(session, self.cache, self.vault_db, ACCOUNT)
+
+    def sweep(self) -> Linked:
+        """Sync the account, which must complete a sweep, and link archived mail by its bytes in
+        the same session, as the CLI's sync does.
+
+        Returns:
+            What the link did.
+        """
+        with self.server.connect() as session:
+            assert sync_account(session, self.cache, ACCOUNT).swept
+            with attach_vault(self.cache, self.vault):
+                return link_by_bytes(session, self.cache, self.vault_db, ACCOUNT)
 
     def hits(self, query: str) -> list[tuple[str, str, str, str]]:
         """Search, as the CLI does: archived mail is indexed first.
@@ -611,6 +629,119 @@ def test_mail_moved_to_a_folder_renumbered_under_new_sizes_is_not_only_copy(
     assert mailbox.record_gone() == ServerGone()
 
 
+@pytest.mark.parametrize("message_id", [False, True], ids=["no-id", "id"])
+def test_mail_moved_to_a_folder_renumbered_before_a_sync_saw_it_shows_in_your_vault(
+    mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch, message_id: bool
+) -> None:
+    """Another client moves a message to an empty Archive, and the server renumbers Archive under
+    new sizes before any sync sees the move, so no row of the message, superseded or present,
+    has the copy's size or identity. Its new row could still be the copy: with its Message-ID,
+    of any size; without one, as a row sync fetched after a renumbering. So the copy is unknown,
+    never only copy, and not recorded gone, until a link proves it by its bytes: then it shows
+    once, in your vault (#78)."""
+    raw = letter("alpha", message_id=message_id)
+    uid = mailbox.add("INBOX", raw)
+    mailbox.sync()
+    mailbox.archive()
+    mailbox.server.expunge("INBOX", [uid])
+    mailbox.add("Archive", raw)  # Another client's MOVE...
+    mailbox.server.reset_uidvalidity("Archive")  # ...and a renumbering before a sync sees it.
+    report_other_sizes(monkeypatch)
+    assert mailbox.sync().swept
+
+    assert sorted(mailbox.hits("alpha")) == [
+        ("server", "Archive", "☁", ""),
+        ("vault", "INBOX", "▣", "server copy unknown"),
+    ]
+    assert mailbox.record_gone() == ServerGone()
+
+    assert mailbox.link().copies == 1
+    assert mailbox.hits("alpha") == [("server", "Archive", "▣", "")]
+    assert mailbox.record_gone() == ServerGone()
+
+
+def test_mail_with_a_message_id_renumbered_under_new_sizes_into_a_new_cache_is_unknown(
+    mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The server renumbers INBOX under new sizes, and cache.db is new, so no superseded row
+    tells of it, and the copy's identity, which holds its old size, matches nothing. A present
+    message with its Message-ID, of another size, could be it: unknown, not only copy, until a
+    link proves it by its bytes (#78)."""
+    mailbox.add("INBOX", letter("alpha"))
+    mailbox.sync()
+    mailbox.archive()
+    mailbox.server.reset_uidvalidity("INBOX")
+    report_other_sizes(monkeypatch)
+    mailbox.cache.close()
+    mailbox.cache = connect(tmp_path / "fresh.db", CACHE)
+    assert mailbox.sync().swept
+
+    assert sorted(mailbox.hits("alpha")) == [SERVER, ("vault", "INBOX", "▣", "server copy unknown")]
+    assert mailbox.record_gone() == ServerGone()
+
+    assert mailbox.link().copies == 1
+    assert mailbox.hits("alpha") == [VAULT]
+
+
+@pytest.mark.parametrize("message_id", [False, True], ids=["no-id", "id"])
+def test_mail_moved_to_a_folder_renumbered_under_new_sizes_into_a_new_cache_is_linked(
+    mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, message_id: bool
+) -> None:
+    """A sweep sees another client move a message to Archive; then cache.db is deleted, and the
+    server renumbers Archive under new sizes. The new cache has no row from before, but the
+    vault's copy of Archive's own mail came from under its old UIDVALIDITY: so the link after
+    the next sweep fetches Archive's mail, finds the moved message by its bytes, and links it,
+    and nothing is recorded gone (#78)."""
+    raw = letter("alpha", message_id=message_id)
+    uid = mailbox.add("INBOX", raw)
+    mailbox.add("Archive", letter("bravo"))
+    mailbox.sync()
+    mailbox.archive()
+    mailbox.server.expunge("INBOX", [uid])
+    mailbox.add("Archive", raw)  # Another client's MOVE, which a sweep sees.
+    assert mailbox.sync().swept
+    mailbox.cache.close()
+    mailbox.cache = connect(tmp_path / "fresh.db", CACHE)
+    mailbox.server.reset_uidvalidity("Archive")
+    report_other_sizes(monkeypatch)
+
+    linked = mailbox.sweep()
+
+    assert linked.copies == 2  # alpha, and Archive's own bravo, under its new size.
+    assert mailbox.hits("alpha") == [("server", "Archive", "▣", "")]
+    assert mailbox.hits("bravo") == [("server", "Archive", "▣", "")]
+    assert mailbox.record_gone() == ServerGone()
+
+
+def test_only_the_bytes_settle_whether_a_message_like_the_copy_is_it(mailbox: Mailbox) -> None:
+    """A message without a Message-ID of the copy's size keeps it unknown until its bytes are
+    known. Once they are, as link_by_bytes() stores them, other bytes no longer keep it so, and
+    the copy's own keep it unknown until a link records them (#78)."""
+    raw = letter("alpha", message_id=False)
+    lookalike = raw.replace(b"alpha", b"bravo")  # Another message, of the same size.
+    uid = mailbox.add("INBOX", raw)
+    mailbox.sync()
+    mailbox.archive()
+    mailbox.server.expunge("INBOX", [uid])
+    mailbox.add("Archive", lookalike)
+    assert mailbox.sync().swept
+    unknown = [("vault", "INBOX", "▣", "server copy unknown")]
+    assert mailbox.hits("alpha") == unknown
+
+    def known_bytes(data: bytes) -> None:
+        with transaction(mailbox.cache):
+            mailbox.cache.execute(
+                "UPDATE server_messages SET sha256 = ? WHERE present = 1",
+                (hashlib.sha256(data).hexdigest(),),
+            )
+
+    known_bytes(lookalike)
+    assert mailbox.hits("alpha") == [("vault", "INBOX", "⊘", "")]
+    known_bytes(raw)  # As if Archive's message held the copy's bytes.
+    assert mailbox.hits("alpha") == unknown
+    assert mailbox.record_gone() == ServerGone()
+
+
 @pytest.mark.parametrize("target", ["Trash", "Archive"])
 def test_mail_without_a_message_id_moved_by_another_client_is_not_only_copy(
     mailbox: Mailbox, target: str
@@ -817,6 +948,241 @@ def test_a_copy_without_a_uid_is_matched_by_its_message_id(mailbox: Mailbox) -> 
     assert states() == {alpha: IN_VAULT, bravo: ONLY_COPY, charlie: UNKNOWN}
 
 
+# --- Linking by bytes (#78) ---------------------------------------------------------------------
+
+
+def journal(box: Mailbox) -> list[tuple[str, str, int]]:
+    """Read each job's kind and state, and how many done items it holds, oldest first."""
+    return box.vault_db.execute(
+        "SELECT j.kind, j.state, count(i.id) FROM jobs j "
+        "LEFT JOIN job_items i ON i.job_id = j.id AND i.state = 'done' GROUP BY j.id ORDER BY j.id"
+    ).fetchall()
+
+
+def vault_files(box: Mailbox) -> dict[str, bytes]:
+    """Read every file under the vault's Maildir, by its path there."""
+    root = box.vault.root / MAILDIR
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+
+
+def custody(box: Mailbox) -> list[list[tuple[object, ...]]]:
+    """Read every row of vault.db but the journal's: its folders, messages and retired accounts."""
+    return [
+        box.vault_db.execute(statement).fetchall()
+        for statement in (
+            "SELECT * FROM folders ORDER BY id",
+            "SELECT * FROM messages ORDER BY id",
+            "SELECT * FROM retired_accounts ORDER BY account",
+        )
+    ]
+
+
+def server_mail(box: Mailbox) -> dict[tuple[str, int], tuple[frozenset[str], bytes]]:
+    """Read every message the fake server holds: its flags and bytes, by folder and UID."""
+    with box.server.connect() as session:
+        mail = {}
+        for folder in FOLDERS:
+            session.examine(folder)
+            for raw in session.fetch_messages(session.search_all_uids()):
+                mail[(folder, raw.uid)] = (frozenset(raw.flags), raw.data)
+    return mail
+
+
+@pytest.mark.parametrize("resized", [False, True], ids=["same-sizes", "new-sizes"])
+def test_after_a_renumbering_mail_without_a_message_id_shows_once_with_no_archive(
+    mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch, resized: bool
+) -> None:
+    """The server renumbers INBOX, reporting the sizes it did or new ones. The next complete
+    sweep links the archived message without a Message-ID to its new UID by its bytes, with no
+    archive run: it shows once, in your vault, and nothing is recorded gone. A message of the
+    same size that was never archived is fetched to tell, and isn't linked."""
+    mailbox.add("INBOX", letter("alpha", message_id=False))
+    mailbox.sync()
+    mailbox.archive()
+    mailbox.add("INBOX", letter("bravo", message_id=False))  # Never archived.
+    mailbox.server.reset_uidvalidity("INBOX")
+    if resized:
+        report_other_sizes(monkeypatch)
+    files = vault_files(mailbox)
+
+    linked = mailbox.sweep()
+
+    assert (linked.copies, linked.links, linked.fetched) == (1, 1, 2)
+    assert mailbox.hits("alpha") == [VAULT]
+    assert mailbox.hits("bravo") == [SERVER]
+    assert mailbox.record_gone() == ServerGone()
+    assert journal(mailbox) == [(ARCHIVE, "done", 1), (LINK, "done", 1)]
+    assert vault_files(mailbox) == files
+
+
+@pytest.mark.parametrize(
+    ("target", "detail"), [("Archive", ""), ("Trash", "server copy in Trash")], ids=str
+)
+def test_mail_without_a_message_id_moved_by_another_client_shows_once_with_no_archive(
+    mailbox: Mailbox, target: str, detail: str
+) -> None:
+    """Another client moves an archived message without a Message-ID to another folder, or to
+    Trash. The next complete sweep links the copy to the message there by its bytes, so it shows
+    once, in your vault, with "server copy in Trash" in Trash. Archiving the folder it moved to
+    then finds it in the vault, and writes no second file."""
+    raw = letter("alpha", message_id=False)
+    uid = mailbox.add("INBOX", raw)
+    mailbox.sync()
+    mailbox.archive()
+    mailbox.server.expunge("INBOX", [uid])  # Another client's MOVE: a new UID in the target.
+    mailbox.add(target, raw)
+    files = vault_files(mailbox)
+
+    assert mailbox.sweep().copies == 1
+
+    moved = [("server", target, "▣", detail)]
+    assert mailbox.hits("alpha") == moved
+    assert mailbox.counts()["INBOX"].unconfirmed == 0
+    assert mailbox.record_gone() == ServerGone()
+    mailbox.archive(folder=target)
+    assert vault_files(mailbox) == files
+    assert mailbox.hits("alpha") == moved
+    assert [kind for kind, _, _ in journal(mailbox)] == [ARCHIVE, LINK]
+
+
+@pytest.mark.parametrize("renumbered", [False, True], ids=["deleted", "renumbered"])
+def test_a_message_that_only_shares_the_size_is_never_linked(
+    mailbox: Mailbox, renumbered: bool
+) -> None:
+    """The archived message without a Message-ID is gone, and two others of its size are left,
+    one in its folder and one in another, before or after the server renumbers its folder. Their
+    bytes are fetched, once, and are other messages', so neither is linked, and nothing like the
+    copy is left on the server: it is only copy, and recorded so."""
+    raw = letter("alpha", message_id=False)
+    uid = mailbox.add("INBOX", raw)
+    mailbox.sync()
+    mailbox.archive()
+    mailbox.server.expunge("INBOX", [uid])
+    mailbox.add("INBOX", raw.replace(b"alpha", b"bravo"))
+    mailbox.add("Archive", raw.replace(b"alpha", b"delta"))
+    if renumbered:
+        mailbox.server.reset_uidvalidity("INBOX")
+
+    linked = mailbox.sweep()
+
+    assert (linked.copies, linked.links, linked.fetched) == (0, 0, 2)
+    assert mailbox.hits("alpha") == [("vault", "INBOX", "⊘", "")]
+    assert mailbox.hits("bravo") == [SERVER]
+    assert mailbox.hits("delta") == [("server", "Archive", "☁", "")]
+    assert journal(mailbox) == [(ARCHIVE, "done", 1)]
+    assert mailbox.record_gone() == ServerGone(gone=1)
+
+
+def test_a_link_changes_nothing_on_the_server_and_only_the_journal_in_the_vault(
+    mailbox: Mailbox,
+) -> None:
+    """A link of a renumbered message and of one moved to Trash sends only read-only commands,
+    and fetches with BODY.PEEK[], so no flag changes, \\Seen included. In the vault, only the
+    journal changes: every file, and every other row of vault.db, stays as it was."""
+    mailbox.add("INBOX", letter("alpha", message_id=False))
+    uid = mailbox.add("Archive", letter("charlie", message_id=False))
+    mailbox.sync()
+    mailbox.archive()
+    mailbox.server.reset_uidvalidity("INBOX")
+    mailbox.server.expunge("Archive", [uid])
+    mailbox.add("Trash", letter("charlie", message_id=False))
+    assert mailbox.sync().swept
+    mail, files, rows = server_mail(mailbox), vault_files(mailbox), custody(mailbox)
+    jobs = mailbox.vault_db.execute("SELECT max(id) FROM jobs").fetchone()[0]
+    mailbox.server.calls.clear()
+
+    assert mailbox.link().copies == 2
+
+    methods = {call.method for call in mailbox.server.calls}
+    assert methods <= {"examine", "fetch_messages", "logout"}, methods
+    assert server_mail(mailbox) == mail
+    assert vault_files(mailbox) == files
+    assert custody(mailbox) == rows
+    added = mailbox.vault_db.execute(
+        "SELECT j.kind, j.state, i.state, i.message IS NOT NULL FROM jobs j "
+        "JOIN job_items i ON i.job_id = j.id WHERE j.id > ?",
+        (jobs,),
+    ).fetchall()
+    assert added == [(LINK, "done", "done", 1)] * 2
+
+
+def test_a_sweep_with_nothing_to_link_costs_one_status_per_folder(mailbox: Mailbox) -> None:
+    """A message of a gone copy's size, without a Message-ID either, is fetched once, to learn
+    that its bytes are another's. After that, a quiet sweep and its link send LIST, one STATUS
+    per folder and LOGOUT, and nothing else: no candidate is fetched again (D15)."""
+    raw = letter("alpha", message_id=False)
+    mailbox.add("INBOX", letter("bravo"))
+    uid = mailbox.add("INBOX", raw)
+    mailbox.sync()
+    mailbox.archive()
+    mailbox.server.expunge("INBOX", [uid])
+    mailbox.add("Archive", raw.replace(b"alpha", b"delta"))  # Of the gone copy's size.
+    mailbox.server.calls.clear()
+
+    assert mailbox.sweep().fetched == 1
+    assert [call.uids for call in mailbox.server.calls.matching("fetch_messages")] == [(1,)]
+
+    for _ in range(2):
+        mailbox.server.calls.clear()
+        assert mailbox.sweep() == Linked(ACCOUNT)
+        commands = [call.command for call in mailbox.server.calls if call.command is not None]
+        assert commands == ["LIST", *["STATUS"] * len(FOLDERS), "LOGOUT"]
+
+
+def test_a_link_skips_a_folder_the_server_wont_open_and_tries_again(mailbox: Mailbox) -> None:
+    """A folder the server won't open is left for the next sweep, whose link fetches it: the
+    copy stays unknown meanwhile, never only copy, and isn't recorded gone."""
+    raw = letter("alpha", message_id=False)
+    uid = mailbox.add("INBOX", raw)
+    mailbox.sync()
+    mailbox.archive()
+    mailbox.server.expunge("INBOX", [uid])
+    mailbox.add("Archive", raw)
+    assert mailbox.sync().swept
+    mailbox.server.fail("examine", folder="Archive", error=ImapCommandError)
+
+    linked = mailbox.link()
+
+    assert (linked.copies, linked.fetched) == (0, 0)
+    assert [folder for folder, _ in linked.skipped] == ["Archive"]
+    assert ("vault", "INBOX", "▣", "server copy unknown") in mailbox.hits("alpha")
+    assert mailbox.record_gone() == ServerGone()
+    assert mailbox.link().copies == 1
+    assert mailbox.hits("alpha") == [("server", "Archive", "▣", "")]
+
+
+def test_a_message_the_server_refuses_ends_no_later_batch_of_its_folder(mailbox: Mailbox) -> None:
+    """In a folder's first batch, the server refuses one message and sends the other; the next
+    batch's messages left the folder after the sync, so it sends nothing of them, and refuses
+    nothing. That ends neither the folder nor its link: the batch after holds the copy's bytes,
+    and is linked, and the folder is left in part for the next sweep, for the refusal."""
+    raw = letter("alpha", message_id=False)
+    uid = mailbox.add("INBOX", raw)
+    mailbox.sync()
+    mailbox.archive()
+    mailbox.server.expunge("INBOX", [uid])
+    for token in ("bravo", "delta", "gamma", "kappa"):  # Of the copy's size, without an id.
+        mailbox.add("Archive", raw.replace(b"alpha", token.encode()))
+    mailbox.add("Archive", raw)
+    assert mailbox.sync().swept
+    mailbox.server.expunge("Archive", [3, 4])  # Gone since the sync.
+    for nth in (1, 2):  # The first batch, then its first message alone.
+        mailbox.server.fail("fetch_messages", folder="Archive", nth=nth, error=ImapCommandError)
+
+    with mailbox.server.connect() as session, attach_vault(mailbox.cache, mailbox.vault):
+        linked = link_by_bytes(session, mailbox.cache, mailbox.vault_db, ACCOUNT, batch_size=2)
+
+    assert (linked.copies, linked.fetched) == (1, 2)
+    assert [(folder, why.partition(":")[0]) for folder, why in linked.skipped] == [
+        ("Archive", "the server refused to send some of them")
+    ]
+    assert mailbox.hits("alpha") == [("server", "Archive", "▣", "")]
+
+
 # --- Ground truth: only copy against what the server holds --------------------------------------
 
 #: The folders of the mailbox the ground-truth test moves mail between.
@@ -968,6 +1334,66 @@ def test_only_copy_agrees_with_the_server_when_a_reset_changes_sizes(
         report_other_sizes(monkeypatch)
         assert box.sync().swept
         only_copies_hold_up(box, recorded_gone(box))
+    finally:
+        box.close()
+
+
+def report_new_sizes_for(monkeypatch: pytest.MonkeyPatch, subjects: set[str]) -> None:
+    """From now on, have the fake server report another RFC822.SIZE in the header rows of the
+    messages with these subjects only, as a server that renumbered their folder might."""
+    fetch_headers = FakeImapSession.fetch_headers
+
+    def resized(session: FakeImapSession, uids: Iterable[int]) -> list[HeaderRow]:
+        return [
+            dataclasses.replace(row, size=row.size + 7) if row.envelope.subject in subjects else row
+            for row in fetch_headers(session, uids)
+        ]
+
+    monkeypatch.setattr(FakeImapSession, "fetch_headers", resized)
+
+
+@pytest.mark.parametrize("seed", range(6))
+@pytest.mark.parametrize("when", ["seen", "unseen", "new-cache"])
+def test_linked_mail_agrees_with_what_the_server_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str, seed: int
+) -> None:
+    """Ground truth for #78: another client moves, trashes and deletes mail at random, half of it
+    without a Message-ID; then the server renumbers one folder, and reports new sizes for what
+    it renumbered: after a sweep saw the moves, before any did, or with cache.db new, for a
+    folder some of whose own mail is in the vault, which tells of the renumbering. After the
+    next sweep and its link, every archived message the server holds shows once, in your vault,
+    and no copy it holds is only copy, or recorded gone."""
+    rng = random.Random(seed)  # noqa: S311 - test data, not secrets
+    box = Mailbox(tmp_path)
+    try:
+        messages = {}
+        for number in range(14):
+            token = f"k{seed:02d}x{number:02d}" + "z" * (number % 3)
+            messages[token] = letter(token, message_id=number % 2 == 0)
+            home = FOLDERS[number] if number < 2 else rng.choice(FOLDERS[:2])  # Both have mail.
+            box.add(home, messages[token])
+        box.sync()
+        box.archive()
+        shuffled_by_another_client(box, list(messages.values()), rng)
+        if when != "unseen":
+            box.sweep()
+            only_copies_hold_up(box, recorded_gone(box))
+        folder = rng.choice(FOLDERS if when != "new-cache" else FOLDERS[:2])
+        places = {token: where_it_is(box, raw) for token, raw in messages.items()}
+        renumbered = {f"About {token}" for token, at in places.items() if at and at[0] == folder}
+        box.server.reset_uidvalidity(folder)
+        report_new_sizes_for(monkeypatch, renumbered)
+        if when == "new-cache":
+            box.cache.close()
+            box.cache = connect(tmp_path / "new.db", CACHE)
+
+        box.sweep()
+
+        only_copies_hold_up(box, recorded_gone(box))
+        for token, at in places.items():
+            if at is not None:
+                detail = "server copy in Trash" if at[0] == "Trash" else ""
+                assert box.hits(token) == [("server", at[0], "▣", detail)], (token, folder)
     finally:
         box.close()
 

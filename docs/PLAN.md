@@ -202,6 +202,7 @@ mail-archive/
 │   │   ├── vault.py            file and folder names, atomic write, verify, doctor, rebuild-index
 │   │   ├── state.py            per-message state derivation
 │   │   ├── listing.py          the message list's pages, by keyset, per scope; sidebar folders
+│   │   ├── links.py            linking archived mail to the server's rows by its bytes, after a sweep
 │   │   ├── jobs.py             the job journal; journaled archive, delete, archive and delete
 │   │   ├── db.py               connections and the migration runner for vault.db and cache.db
 │   │   ├── migrations/         vault/ and cache/: numbered SQL files with Up and Down sections
@@ -393,39 +394,66 @@ your vault 790/812") take two queries per account, never one per message.
 - **Matching a vault copy to the server's.** By identity (§5.5); by provenance (folder,
   UIDVALIDITY, UID), which never mistakes one message for another; by the archive journal: an
   archive that finds a message's bytes already in the vault, as after a UIDVALIDITY change, links
-  the UID it found the message under to that copy; and, for a copy without an identity, as one
-  `rebuild-index` restored before its size was filled in, by Message-ID and the file's length,
-  which stands in for the RFC822.SIZE it lacks. Each way works both ways round, so a message
-  shows once. A row whose file `rebuild-index` found missing is no copy.
+  the UID it found the message under to that copy, and so does the link by bytes after each
+  complete sweep (below); and, for a copy without an identity, as one `rebuild-index` restored
+  before its size was filled in, by Message-ID and the file's length, which stands in for the
+  RFC822.SIZE it lacks. Each way works both ways round, so a message shows once. A row whose
+  file `rebuild-index` found missing is no copy.
 - **Unknown is shown as such:** ▣ with "server copy unknown", never ⊘:
   - while the account doesn't read as completely swept;
   - for a copy with an identity, while a superseded row of the message stands: the server may
     hold it under a new UID that its identity doesn't match, as when it reports another size
     after the reset. This doubt yields to `server_gone_at`: an earlier complete sweep that found
     the message on no folder can't be undone by a renumbering;
-  - for a copy without an identity, while the server holds a message that could be it, which
-    only the bytes could tell apart: one with its Message-ID, of another size; or, for one
-    without a Message-ID, one without one, of its size, or of any size when its size isn't
+  - off Gmail, where an identity holds a size, for a copy nothing matches, while the server
+    holds a message that only the bytes could tell from it, whose bytes aren't known yet: one
+    with its Message-ID, of any size, since a server may report another size for what it
+    renumbered; or, for one without a Message-ID, one without one, of its size, or of any size
+    if it came out of a renumbering (below), or of any size at all when the copy's size isn't
     known, or its folder is unconfirmed or has been renumbered since, or it has no UID (as an
     import won't), or a message without a Message-ID of its size was in a folder that has been
-    renumbered since, as after another client moved it there: a server may report another size
-    for what it renumbered. Such a copy can't be traced once it leaves the UID it was archived
-    from: another client may have moved it, or the server renumbered its folder. Nothing
-    resolves this doubt but the bytes, `server_gone_at` included.
+    renumbered since, as after another client moved it there; and while a message whose bytes
+    are the copy's has no link to it yet. Such a copy can't be traced once it leaves the UID it
+    was archived from: another client may have moved it, or the server renumbered its folder.
+    Nothing resolves this doubt but the bytes, `server_gone_at` included.
+- **Linking by bytes (#78).** After each complete sweep, before `record_server_gone()`,
+  `link_by_bytes()` in `core/links.py` settles those doubts as the archive's `_same_bytes()`
+  does within one folder. It fetches, once, through the sync's read-only session and with
+  `BODY.PEEK[]`, each present message that keeps a copy unknown: with the copy's Message-ID, in
+  any folder; for a copy without one, a message without one of its size, in any folder, or of
+  any size that came out of a renumbering, or in the copy's own folder once that has been
+  renumbered. Each message whose sha256 is a copy's is journaled in `vault.db` as a done item
+  of a `link` job, which links its folder, UIDVALIDITY and UID to the copy: no file is written,
+  and nothing else in `vault.db` changes. The message then shows once, in your vault, and an
+  archive of its folder finds it already there, so writes no second file. The header cache
+  keeps every fetched message's sha256 (`server_messages.sha256`, cache migration 0005), so no
+  message is fetched twice, and one whose bytes are another's keeps no copy unknown. A row
+  "came out of a renumbering" when sync fetched it after finding its folder's UIDVALIDITY
+  changed, or, for a new cache.db, which can't see a renumbering in its own rows, when the
+  vault's copies of its folder were archived under another UIDVALIDITY than the folder has now
+  and none of its rows is marked yet: `mark_renumbered()` marks those first
+  (`server_messages.renumbered`), before the sync takes the vault's lock, since it writes only
+  the cache. With nothing in doubt the link sends nothing, so a quiet sync still costs one
+  `STATUS` per folder (D15). The rest of the doubt, as messages of any size in other folders
+  after the copy's own folder was renumbered, isn't fetched, and stays unknown, never absent.
 
   So mail without a Message-ID that is still on the server, after its folder is renumbered or
-  another client moves it, shows twice: its vault copy unknown, and its server copy server
-  only. The next archive of a renumbered folder matches the two by their bytes, and #78 will
-  match them after sync. A message moved to another folder stays so while it is there, and
-  archiving that folder gives it a second file. Two cases can still show mail that is on the
-  server as only copy, both on a server that reports another size for what it renumbered,
-  which no one has observed. One is mail that another client moves into a folder that the
-  server renumbers before a sync sees the move. The other is any mail in a renumbered folder
-  once cache.db is new, deleted or on another machine: a new cache holds no superseded rows to
-  doubt it by. In both, the copy has no Message-ID, or an identity that holds its size, as off
-  Gmail. The ground-truth test checks every only copy, and every copy newly recorded gone,
-  against the fake server's own contents after another client's random moves, and again on a
-  server that reports another size for what it renumbered.
+  another client moves it, shows once, in your vault, after the next complete sweep, and so
+  does mail on a server that reports another size for what it renumbered. Mail with a
+  Message-ID that another client moves keeps its identity, so archiving its new folder still
+  gives it a file there too (#4's per-folder layout). Two narrower cases remain, both on a
+  server that reports another size for what it renumbered, which no one has observed: mail
+  without a Message-ID that another client moved into a folder of which the vault holds no
+  mail of its own, which the server then renumbered, once cache.db is new, shows as only copy,
+  since nothing tells of that renumbering; and with a new cache.db, such mail moved into a
+  folder of which the vault does hold mail shows as only copy from the end of the first sweep
+  until sync, right after it, marks that folder's rows, which it does before it takes the
+  vault's lock, so even while another command holds the vault; it is never recorded gone,
+  since recording comes after the link. The ground-truth tests check every only copy, and
+  every copy newly recorded gone, against the fake server's own contents after another
+  client's random moves, again on a server that reports another size for what it renumbered,
+  and, with the link, that every archived message the server holds shows once, in your vault:
+  when a sweep saw the moves before the renumbering, when none did, and with a new cache.db.
 - **Recorded with the mail.** After each complete sweep, `record_server_gone()` sets `vault.db`'s
   `server_gone_at` to the sweep's time on each vault copy whose message it found on no folder,
   and clears it on one found again; a copy whose server copy is unknown, or whose file is
@@ -440,8 +468,11 @@ indexes are contentless FTS5 tables in `cache.db`, with the trigram tokenizer an
 in step by triggers on `server_messages`, so sync indexes headers as it writes them; and
 `body_index`, over what each message's own bytes say, keyed by identity, else by where it was
 fetched from, filled through `index_body()`: by `index_vault()` from archived files' text/plain
-parts, and by #8 from HTML. A message is read 100 levels of parts deep, part by part without
-recursion, and one too deep for Python's parser gives its headers alone.
+parts, and by #8 from HTML. A server row reads its own body, or, while it has none, that of a
+vault copy the archive journal links its UID to (§5.4), as after another client moves archived
+mail without a Message-ID: that copy shows only as the row now, so its words find the row. A
+message is read 100 levels of parts deep, part by part without recursion, and one too deep for
+Python's parser gives its headers alone.
 
 - **Words.** The words a query needs are looked up together, once a search, into temp tables:
   a message matches when its cached headers hold them all, or its own bytes do, which hold its
@@ -486,15 +517,17 @@ each folder in an account:
    what the cache holds rather than with an earlier `STATUS`, so a server whose search
    contradicts its own count is never taken at its word.
 2. **`EXAMINE` (read-only).** If UIDVALIDITY changed, the folder's old rows are marked superseded,
-   and every message is fetched again under the new one. In the same transaction the folder's
-   UIDNEXT, MESSAGES and HIGHESTMODSEQ are forgotten. So if the fetch fails, a later `STATUS`
-   that matches the old values, as one can after a glitch, can't pass the folder as unchanged,
-   and its flags are fetched in full rather than `CHANGEDSINCE` a mod-sequence that the new
-   UIDVALIDITY may have restarted. If UIDVALIDITY changed between `STATUS` and `EXAMINE`, the
-   folder keeps neither of `STATUS`'s UIDNEXT and HIGHESTMODSEQ, which count in the old
-   numbering, so the next sync starts it afresh. Once the fetch completes, the superseded copies
-   of messages found again are dropped, and vault copies are rematched by identity. Vault files
-   are never renamed or deleted because of a UIDVALIDITY change.
+   and every message is fetched again under the new one, each row marked `renumbered`, since a
+   server may report another size for what it renumbered (§5.4). In the same transaction the
+   folder's UIDNEXT, MESSAGES and HIGHESTMODSEQ are forgotten. So if the fetch fails, a later
+   `STATUS` that matches the old values, as one can after a glitch, can't pass the folder as
+   unchanged, and its flags are fetched in full rather than `CHANGEDSINCE` a mod-sequence that
+   the new UIDVALIDITY may have restarted. If UIDVALIDITY changed between `STATUS` and
+   `EXAMINE`, the folder keeps neither of `STATUS`'s UIDNEXT and HIGHESTMODSEQ, which count in
+   the old numbering, so the next sync starts it afresh. Once the fetch completes, the
+   superseded copies of messages found again are dropped, and vault copies are rematched by
+   identity, then by their bytes after the sweep (§5.4). Vault files are never renamed or
+   deleted because of a UIDVALIDITY change.
 3. **New mail.** When UIDNEXT or MESSAGES moved, `UID SEARCH ALL`, then `UID FETCH <new UIDs>
    (FLAGS INTERNALDATE RFC822.SIZE ENVELOPE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (REFERENCES
    LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED MESSAGE-ID)])` in batches of 500, each batch

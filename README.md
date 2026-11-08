@@ -255,10 +255,18 @@ from there.
   no message shows as "only copy" until a sweep completes again, since that mail may have moved
   to a folder the sync didn't reach. A folder that drops out of the server's folder list counts
   as gone only once the list has been read again and agrees.
+- **Archived mail under another UID.** After a complete sweep, sync matches archived mail it
+  can't otherwise place to the server's messages by their bytes: mail without a Message-ID once
+  the server renumbers its folder (a UIDVALIDITY change) or another client moves it, and any mail
+  on a server that reports new sizes when it renumbers a folder. It fetches each message that
+  could be such a copy once, with `BODY.PEEK[]`, so nothing is marked read, records each match
+  in the vault's journal, writing no file, and says how many it found. Such mail then shows once,
+  in your vault, and archiving its folder doesn't save it again. With nothing to match, it sends
+  nothing more.
 - **Archived mail gone from the server.** After a complete sweep, sync records in the vault's
   `vault.db` which archived messages it found on no folder, and says how many are now only in your
   vault; one found on the server again, as after a restore, is recorded as back. While another
-  command is using the vault, the next complete sweep records it instead.
+  command is using the vault, the next complete sweep does this, and the matching above, instead.
 - **Headers that can't be read.** Now and then a server describes a message in a way
   mail-archive can't read, or with something it can't store, such as a number too large. Such a
   message still counts as on the server: sync fetches just its size and its header, reads its
@@ -378,14 +386,14 @@ account and folder, where it lives, its sender and its subject.
   never counts as gone, and search says why on stderr:
   - before an account's first complete sweep, or after a sync of one folder found mail gone: run
     `mail-archive sync`, and the next complete sweep tells;
-  - when the server may hold it under another UID that nothing ties to the copy, which a sync
-    can't tell. That happens after the server renumbers a folder (a UIDVALIDITY change) and
-    reports another size for a message, and to mail without a Message-ID once it leaves the UID
-    it was archived from: when the server renumbers its folder, or another client moves it. Such
-    mail stays unknown while the server holds a message without a Message-ID that could be it.
-    The next archive of a renumbered folder links what is still there by its bytes; a message
-    moved to another folder shows there as server only, and archiving that folder saves it
-    again.
+  - when the server may hold it under another UID that nothing ties to the copy. That happens
+    after the server renumbers a folder (a UIDVALIDITY change) and reports another size for a
+    message, and to mail without a Message-ID once it leaves the UID it was archived from: when
+    the server renumbers its folder, or another client moves it. Each full sync fetches the
+    messages that could be such a copy, once, and links the one that holds its bytes, so it
+    shows once, in your vault. It stays unknown while the server holds a message like it that
+    sync doesn't fetch, as one of any size in another folder after its own folder was
+    renumbered, or one the server wouldn't send.
 
   Mail archived by an earlier build of mail-archive may have been read with another Message-ID:
   before relying on these states, delete `cache.db`, sync again, and run
@@ -601,7 +609,7 @@ Logs go to the `logs/` folder of the app data directory:
 
 | Path | What it holds |
 |---|---|
-| `cache.db` | Each account's folders and the headers of their messages: senders, subjects, dates, flags and Gmail labels; only the size and Message-ID of a message whose headers can't be read. The search index over them and over the text of archived mail, with the headers of each archived file. The index takes about four times the text it holds: for generated mail, about 70 MiB for the bodies of 30,000 archived messages and 20 MiB for the headers of 50,000; long real mail takes more. SQLite, in WAL mode |
+| `cache.db` | Each account's folders and the headers of their messages: senders, subjects, dates, flags and Gmail labels; only the size and Message-ID of a message whose headers can't be read. The sha256 of each message sync fetched to match archived mail by its bytes, so it never fetches one twice. The search index over them and over the text of archived mail, with the headers of each archived file. The index takes about four times the text it holds: for generated mail, about 70 MiB for the bodies of 30,000 archived messages and 20 MiB for the headers of 50,000; long real mail takes more. SQLite, in WAL mode |
 | `locks/<account>.lock` | One empty file per account, which a running sync locks so that no second sync of that account starts |
 | `locks/vault-<id>.lock` | One empty file per vault, which `archive`, `doctor` and `rebuild-index` lock while they run |
 
@@ -888,6 +896,7 @@ mail-archive/
 │   │   ├── imap_adapter.py  the read-only session for real servers, over IMAPClient and TLS
 │   │   ├── imap_guard.py    the wire guard: refuses any command that could change a server
 │   │   ├── jobs.py      the job journal, and the archive job
+│   │   ├── links.py     after a sweep, links archived mail to the server's by its bytes
 │   │   ├── listing.py   the TUI's message list: a folder's mail a page at a time, by scope
 │   │   ├── locks.py     lock files that keep two runs of the same work apart
 │   │   ├── logs.py      log files and address hashing

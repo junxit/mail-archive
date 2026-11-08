@@ -522,6 +522,35 @@ def test_the_header_retry_migration_adds_a_stamp_and_keeps_every_folder(
     assert_consistent(blank)
 
 
+def test_the_link_migration_adds_what_is_known_of_bytes_and_keeps_every_row(
+    blank: sqlite3.Connection,
+) -> None:
+    """0005 gives every row no sha256 and no renumbered mark, and its Down section takes both
+    away again; every row keeps the rest both ways, a minimal row included (#78)."""
+    migrations = load_migrations(CACHE)
+    migrate(blank, migrations, 4)
+    blank.execute("INSERT INTO accounts (id, last_complete_sweep) VALUES ('work', 1)")
+    blank.execute(FOLDER, (1, "INBOX", 7))
+    blank.execute(HEADER_ROW, (10, 1, 1))
+    blank.execute(MINIMAL_ROW, (11, 1, 2))
+    rows = blank.execute("SELECT * FROM server_messages ORDER BY id").fetchall()
+
+    migrate(blank, migrations, 5)
+
+    assert blank.execute("SELECT * FROM server_messages ORDER BY id").fetchall() == [
+        (*row, None, 0) for row in rows
+    ]
+    assert_consistent(blank)
+    blank.execute(
+        "UPDATE server_messages SET sha256 = ?, renumbered = 1 WHERE id = 10", ("ab" * 32,)
+    )
+
+    migrate(blank, migrations, 4)
+
+    assert blank.execute("SELECT * FROM server_messages ORDER BY id").fetchall() == rows
+    assert_consistent(blank)
+
+
 def test_opening_again_changes_nothing(tmp_path: Path) -> None:
     """A migrated database is left alone, with no write lock taken."""
     connect(tmp_path / "cache.db", CACHE).close()
