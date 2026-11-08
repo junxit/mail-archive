@@ -25,7 +25,9 @@ the same function, so the rule lives in one place.
 ``X-GM-MSGID`` on Gmail, else the normalized Message-ID plus RFC822.SIZE. By provenance, too:
 the vault row's folder, UIDVALIDITY and UID, which never mistakes one message for another. By
 the archive journal: a job that found a message's bytes already in the vault, as after a
-UIDVALIDITY change, links the UID it found them under to that copy. And a vault copy whose
+UIDVALIDITY change, links the UID it found them under to that copy, and so does
+:func:`~mail_archive.core.links.link_by_bytes` after a sweep, for a copy nothing else matches
+(#78). And a vault copy whose
 identity isn't known, as one rebuild-index restored before its size was filled in, by its
 Message-ID and the file's length, which stands in for the RFC822.SIZE it lacks. A row whose
 file rebuild-index found missing is no copy.
@@ -40,15 +42,19 @@ still be there:
   when an earlier complete sweep found the message on no folder, which
   :func:`record_server_gone` records, a later renumbering can't have brought it back, so it
   stays only copy. The sweep that clears ``server_gone_at`` is one that finds it again.
-- a copy without an identity can't be traced once it leaves the UID it was archived from:
-  another client may have moved it to another folder, or the server renumbered its folder. So
-  it is unknown while the server has a message that could be it: one with its Message-ID, of
-  another size; or, for a copy without a Message-ID, one without one, of its size, or of any
-  size when its size isn't known, or its folder has been renumbered since, has no UID, or no
-  server folder has confirmed it, or when a folder that held a message without a Message-ID of
-  its size has been renumbered since, as after another client moved it there. Only the bytes
-  could tell such messages apart, so nothing else resolves that doubt, ``server_gone_at``
-  included.
+- a copy off Gmail, where an identity holds a size, can't be traced once it leaves the UID it
+  was archived from, unless its identity finds it: another client may have moved it to another
+  folder, or the server renumbered its folder, and a server may report another size for what
+  it renumbered. So it is unknown while the server has a message that could be it: one with its
+  bytes; one with its Message-ID, of any size; or, for a copy without a Message-ID, one without
+  one, of its size, or of any size if sync fetched it after a renumbering, or of any size at
+  all when the copy's size isn't known, or its folder has been renumbered since, has no UID, or
+  no server folder has confirmed it, or when a folder that held a message without a Message-ID
+  of its size has been renumbered since, as after another client moved it there. Only the bytes
+  can tell such messages apart, so nothing else resolves that doubt, ``server_gone_at``
+  included: :func:`~mail_archive.core.links.link_by_bytes` fetches them after a sweep, journals
+  each that holds the copy's bytes, and keeps the sha256 of the rest, which then no longer
+  count (#78).
 
 **Staleness.** States are as of the last sync: a folder's present rows as of its own last sync,
 and "only copy" as of the account's last complete sweep (:class:`Sweep`).
@@ -159,9 +165,10 @@ class Evidence:
             UIDVALIDITY changed, which it hasn't found again: the server may have it under a new
             UID that its identity doesn't match. An earlier sweep's record of it gone resolves
             this.
-        untraceable: It has no identity, and the server has a present message that could be
-            it, which only the bytes could tell apart: one with its Message-ID, or, without one,
-            one like it. Nothing resolves this.
+        untraceable: Off Gmail, nothing matches it, and the server has a present message that
+            could be it, which only the bytes could tell apart and haven't yet: one with its
+            bytes, one with its Message-ID, or, without one, one like it. Only the bytes
+            resolve this (#78).
         swept: The account's last complete sweep stands: no sync has marked mail gone since.
         recorded_gone: ``vault.db`` records that an earlier complete sweep found the message on
             no folder (``server_gone_at``), which no sweep has found it on since.
@@ -251,8 +258,8 @@ def evidence_from_copies(
         swept: Whether the account's last complete sweep stands.
         identified: Whether it has an identity. A superseded row counts as a doubt only for a
             message that has one; without one, the doubt is ``untraceable``.
-        untraceable: Whether it has no identity, and the server has a present message that
-            could be it.
+        untraceable: Whether, off Gmail, the server has a present message that could be it,
+            which only the bytes could tell apart.
         recorded_gone: Whether ``vault.db`` records an earlier complete sweep finding it on no
             folder.
 
@@ -431,25 +438,39 @@ VAULT_SUPERSEDED = """(
     )
 )"""
 
-#: The vault row's message has no identity, and the server has a present message that could be
-#: it, which the cache can't tell from it: one with its Message-ID, of another size; or, for
-#: one without a Message-ID, one without one, of its size, as the server reported it or as the
-#: file holds it, or of any size when its size isn't known, or the folder it came from is
-#: unconfirmed or has another UIDVALIDITY now, or it has no UID, or a message without a
-#: Message-ID of its size was in a folder that has been renumbered since: its own row, or one
-#: another client moved it to. A server may report another size for what it renumbered.
-#: Unknown, never absent, whatever an earlier sweep recorded.
+#: Off Gmail, where an identity holds a size, the vault row's message isn't matched, and the
+#: server has a present message that could be it, which only the bytes could tell apart. A
+#: server may report another size for what it renumbered, so that is: one whose bytes are its
+#: own, which no link records yet; one with its Message-ID, of any size; or, for one without a
+#: Message-ID, one without one: of its size, as the server reported it or as the file holds it;
+#: of any size if sync fetched it after a renumbering, wherever another client had moved the
+#: copy's message before; or of any size at all when the copy's size isn't known, or the folder
+#: it came from is unconfirmed or has another UIDVALIDITY now, or it has no UID, or a message
+#: without a Message-ID of its size was in a folder that has been renumbered since: its own
+#: row, or one another client moved it to. A message whose bytes link_by_bytes() has fetched,
+#: and found to be another's, isn't one of these (#78). Unknown, never absent, whatever an
+#: earlier sweep recorded.
 VAULT_UNTRACEABLE = """(
-    v.identity IS NULL AND (
-        (v.message_id IS NOT NULL AND EXISTS (
+    v.gm_msgid IS NULL AND (
+        EXISTS (
+            SELECT 1 FROM server_messages o
+            WHERE o.account = v.account AND o.sha256 = v.sha256 AND o.present = 1
+        )
+        OR (v.message_id IS NOT NULL AND EXISTS (
             SELECT 1 FROM server_messages o
             WHERE o.account = v.account AND o.message_id = v.message_id AND o.present = 1
+                AND o.sha256 IS NULL
         ))
         OR (v.message_id IS NULL AND (
             EXISTS (
                 SELECT 1 FROM server_messages o
                 WHERE o.account = v.account AND o.message_id IS NULL AND o.present = 1
-                    AND o.size IN (v.rfc822_size, v.size)
+                    AND o.sha256 IS NULL AND o.size IN (v.rfc822_size, v.size)
+            )
+            OR EXISTS (
+                SELECT 1 FROM server_messages o
+                WHERE o.account = v.account AND o.renumbered = 1 AND o.message_id IS NULL
+                    AND o.present = 1 AND o.sha256 IS NULL
             )
             OR (
                 (
@@ -468,6 +489,7 @@ VAULT_UNTRACEABLE = """(
                 AND EXISTS (
                     SELECT 1 FROM server_messages o
                     WHERE o.account = v.account AND o.message_id IS NULL AND o.present = 1
+                        AND o.sha256 IS NULL
                 )
             )
         ))
@@ -776,8 +798,8 @@ def record_server_gone(
     too. It sets ``server_gone_at`` to the time of that sweep on each vault row of the account
     whose message the sweep found in no folder, Trash included, unless it is set already, and
     clears it on each row whose message the server has again. A message whose server copy is
-    unknown, as one superseded by a UIDVALIDITY change, or one without an identity while the
-    server has a message that could be it, changes neither way; so does a row whose file
+    unknown, as one superseded by a UIDVALIDITY change, or one while the server has a message
+    that only the bytes could tell from it, changes neither way; so does a row whose file
     rebuild-index found missing, which is no copy. While the account doesn't read as completely
     swept, nothing changes at all.
 

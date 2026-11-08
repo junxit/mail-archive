@@ -611,6 +611,80 @@ def test_mail_moved_to_a_folder_renumbered_under_new_sizes_is_not_only_copy(
     assert mailbox.record_gone() == ServerGone()
 
 
+@pytest.mark.parametrize("message_id", [False, True], ids=["no-id", "id"])
+def test_mail_moved_to_a_folder_renumbered_before_a_sync_saw_it_is_not_only_copy(
+    mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch, message_id: bool
+) -> None:
+    """Another client moves a message to an empty Archive, and the server renumbers Archive under
+    new sizes before any sync sees the move, so no row of the message, superseded or present,
+    has the copy's size or identity. Its new row could still be the copy: with its Message-ID,
+    of any size; without one, as a row sync fetched after a renumbering. Unknown, then, until
+    its bytes tell, and not recorded gone (#78)."""
+    raw = letter("alpha", message_id=message_id)
+    uid = mailbox.add("INBOX", raw)
+    mailbox.sync()
+    mailbox.archive()
+    mailbox.server.expunge("INBOX", [uid])
+    mailbox.add("Archive", raw)  # Another client's MOVE...
+    mailbox.server.reset_uidvalidity("Archive")  # ...and a renumbering before a sync sees it.
+    report_other_sizes(monkeypatch)
+    assert mailbox.sync().swept
+
+    assert sorted(mailbox.hits("alpha")) == [
+        ("server", "Archive", "☁", ""),
+        ("vault", "INBOX", "▣", "server copy unknown"),
+    ]
+    assert mailbox.record_gone() == ServerGone()
+
+
+def test_mail_with_a_message_id_renumbered_under_new_sizes_into_a_new_cache_is_unknown(
+    mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The server renumbers INBOX under new sizes, and cache.db is new, so no superseded row
+    tells of it, and the copy's identity, which holds its old size, matches nothing. A present
+    message with its Message-ID, of another size, could be it: unknown, not only copy (#78)."""
+    mailbox.add("INBOX", letter("alpha"))
+    mailbox.sync()
+    mailbox.archive()
+    mailbox.server.reset_uidvalidity("INBOX")
+    report_other_sizes(monkeypatch)
+    mailbox.cache.close()
+    mailbox.cache = connect(tmp_path / "fresh.db", CACHE)
+    assert mailbox.sync().swept
+
+    assert sorted(mailbox.hits("alpha")) == [SERVER, ("vault", "INBOX", "▣", "server copy unknown")]
+    assert mailbox.record_gone() == ServerGone()
+
+
+def test_only_the_bytes_settle_whether_a_message_like_the_copy_is_it(mailbox: Mailbox) -> None:
+    """A message without a Message-ID of the copy's size keeps it unknown until its bytes are
+    known. Once they are, as link_by_bytes() stores them, other bytes no longer keep it so, and
+    the copy's own keep it unknown until a link records them (#78)."""
+    raw = letter("alpha", message_id=False)
+    lookalike = raw.replace(b"alpha", b"bravo")  # Another message, of the same size.
+    uid = mailbox.add("INBOX", raw)
+    mailbox.sync()
+    mailbox.archive()
+    mailbox.server.expunge("INBOX", [uid])
+    mailbox.add("Archive", lookalike)
+    assert mailbox.sync().swept
+    unknown = [("vault", "INBOX", "▣", "server copy unknown")]
+    assert mailbox.hits("alpha") == unknown
+
+    def known_bytes(data: bytes) -> None:
+        with transaction(mailbox.cache):
+            mailbox.cache.execute(
+                "UPDATE server_messages SET sha256 = ? WHERE present = 1",
+                (hashlib.sha256(data).hexdigest(),),
+            )
+
+    known_bytes(lookalike)
+    assert mailbox.hits("alpha") == [("vault", "INBOX", "⊘", "")]
+    known_bytes(raw)  # As if Archive's message held the copy's bytes.
+    assert mailbox.hits("alpha") == unknown
+    assert mailbox.record_gone() == ServerGone()
+
+
 @pytest.mark.parametrize("target", ["Trash", "Archive"])
 def test_mail_without_a_message_id_moved_by_another_client_is_not_only_copy(
     mailbox: Mailbox, target: str
