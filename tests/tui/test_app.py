@@ -5,6 +5,7 @@ import dataclasses
 import os
 import re
 import signal
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -382,6 +383,29 @@ async def test_mail_text_reaches_the_screen_inert(demo_mailbox: DemoMailbox) -> 
             await pilot.press("j")
             await settle(pilot)
         assert found, "no subject with control characters in the demo's INBOX"
+
+
+async def test_an_error_reaches_the_screen_inert(
+    demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A folder that can't be read says why in the list, on one line, without the control
+    characters its error carries (D20)."""
+    error = "no such folder" + chr(0x1B) + "]0;owned" + chr(0x07) + chr(0x202E) + "\nforged"
+
+    def fail(*args: object, **options: object) -> None:
+        raise sqlite3.OperationalError(error)
+
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        monkeypatch.setattr("mail_archive.core.listing.size", fail)
+        await pilot.press("z")
+        await settle(pilot)
+        lines = screen_text(app)
+        assert any("Can't read this folder: no such folder]0;" in line for line in lines)
+        assert not any(CONTROLS.search(line) for line in lines)
+        note = app.query_one(MessageList).note
+        assert note is not None and "\n" not in note and note.endswith(" forged")
 
 
 async def test_memory_holds_a_few_pages_however_far_the_list_scrolls(

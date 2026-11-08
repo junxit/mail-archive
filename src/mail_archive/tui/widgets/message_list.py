@@ -35,7 +35,7 @@ from mail_archive.core import listing
 from mail_archive.core.listing import Row, Scope, Source
 from mail_archive.core.state import Place
 from mail_archive.tui.data import MailData
-from mail_archive.tui.text import DATE_WIDTH, fit, list_date, sender, subject
+from mail_archive.tui.text import DATE_WIDTH, fit, list_date, one_line, sender, subject
 from mail_archive.tui.theme import UNICODE, Glyphs
 
 #: Lines each row takes.
@@ -241,7 +241,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         """Say in the list why it can't show rows."""
         self._known = True
         self._count = listing.Size()
-        self.note = f"Can't read this folder: {error}"
+        self.note = one_line(f"Can't read this folder: {error}")
         self._resize()
         self.refresh()
         self.post_message(self.Highlighted(None))
@@ -327,7 +327,8 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         except Exception as error:  # Shown in the list, never as a traceback.
             if generation == self._generation:
                 self._loading.discard(number)
-                self.app.notify(f"Can't read this folder: {error}", severity="error", markup=False)
+                why = one_line(f"Can't read this folder: {error}")
+                self.app.notify(why, severity="error", markup=False)
             return
         finally:
             if generation == self._generation:
