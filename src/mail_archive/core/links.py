@@ -21,7 +21,9 @@ does within one folder. For each such copy it takes the present rows that could 
 
 A new cache.db sees no renumbering, since it has no rows from before one, so first the rows of
 each folder the vault's copies say was renumbered are marked as sync marks the rows it fetches
-after one (:func:`_mark_renumbered`).
+after one (:func:`mark_renumbered`). That writes only the cache, so a caller runs it before it
+takes the vault's lock, which another command may hold: the mark keeps such mail unknown, never
+only copy, until a link can run.
 
 Each row whose bytes the cache doesn't know is fetched once, with ``BODY.PEEK[]`` through the
 read-only session, and its sha256 compared with the copies'. A row that holds a copy's bytes is
@@ -201,7 +203,7 @@ def link_by_bytes(
     """
     if batch_size < 1 or batch_bytes < 1:
         raise ValueError("a batch holds at least one message and one byte")
-    _mark_renumbered(cache, account)
+    mark_renumbered(cache, account)
     # One snapshot of both databases, ended before either is written: the attachment's read
     # lock would keep vault.db's own connection from committing.
     with read_transaction(cache):
@@ -213,7 +215,7 @@ def link_by_bytes(
     return run.result
 
 
-def _mark_renumbered(cache: sqlite3.Connection, account: str) -> int:
+def mark_renumbered(cache: sqlite3.Connection, account: str) -> int:
     """Mark the rows of each folder renumbered since mail was archived from it, as sync marks
     those it fetches after a renumbering it sees.
 
@@ -222,8 +224,10 @@ def _mark_renumbered(cache: sqlite3.Connection, account: str) -> int:
     archived under. So when copies came from a folder under another UIDVALIDITY than it has
     now, and none of its rows is marked yet, its present rows are marked: any of them without
     a Message-ID could be a copy whose message another client had moved there before the
-    renumbering, under a size the server reported anew. Mail that arrives later isn't marked,
-    since the folder has marked rows by then.
+    renumbering, under a size the server reported anew, so state keeps such a copy unknown
+    until a link compares their bytes. Mail that arrives later isn't marked, since the folder
+    has marked rows by then. :func:`link_by_bytes` runs it first; it writes only the cache,
+    so a caller can run it without the vault's lock, as before taking it.
 
     Args:
         cache: The header cache, with ``vault.db`` attached, and no transaction open.

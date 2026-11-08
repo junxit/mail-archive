@@ -80,7 +80,7 @@ from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError, is_corrupt, r
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.imap import ImapError, ImapSession
 from mail_archive.core.jobs import ArchiveProgress, ArchiveResult, run_archive, start_archive
-from mail_archive.core.links import Linked, LinkProgress, link_by_bytes
+from mail_archive.core.links import Linked, LinkProgress, link_by_bytes, mark_renumbered
 from mail_archive.core.logs import configure_logging
 from mail_archive.core.search import (
     Hit,
@@ -964,8 +964,9 @@ def _after_sweep(
     mail it can't otherwise place, and journals each that holds a copy's bytes. A link the
     server or the connection cuts short leaves the rest unknown, never gone, for the next sweep,
     so recording goes ahead. Nothing is linked or recorded when there's no vault yet, or another
-    command is using it; the state shown is worked out afresh either way, and the next complete
-    sweep does both.
+    command is using it, though the rows of folders the vault says were renumbered are marked
+    first, which only the cache holds (:func:`~mail_archive.core.links.mark_renumbered`); the
+    state shown is worked out afresh either way, and the next complete sweep does both.
 
     Returns:
         Lines saying what changed, or None when nothing did.
@@ -975,6 +976,10 @@ def _after_sweep(
     linked: Linked | None = None
     try:
         vault = open_vault(vault_root)
+        with attach_vault(cache, vault):
+            # Before the vault's lock, which another command may hold: it writes only the
+            # cache, and keeps mail that only the vault can tell was renumbered unknown.
+            mark_renumbered(cache, account)
         with vault_lock(backends.data_dir / LOCK_DIR, vault), _vault_db(vault) as vault_db:
             with attach_vault(cache, vault):
                 try:

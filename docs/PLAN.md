@@ -431,8 +431,9 @@ your vault 790/812") take two queries per account, never one per message.
   "came out of a renumbering" when sync fetched it after finding its folder's UIDVALIDITY
   changed, or, for a new cache.db, which can't see a renumbering in its own rows, when the
   vault's copies of its folder were archived under another UIDVALIDITY than the folder has now
-  and none of its rows is marked yet: `link_by_bytes()` marks those first
-  (`server_messages.renumbered`). With nothing in doubt it sends nothing, so a quiet sync still
+  and none of its rows is marked yet: `mark_renumbered()` marks those first
+  (`server_messages.renumbered`), before the sync takes the vault's lock, since it writes only
+  the cache. With nothing in doubt the link sends nothing, so a quiet sync still
   costs one `STATUS` per folder (D15). The rest of the doubt, as messages of any size in other
   folders after the copy's own folder was renumbered, isn't fetched, and stays unknown, never
   absent.
@@ -447,7 +448,8 @@ your vault 790/812") take two queries per account, never one per message.
   mail of its own, which the server then renumbered, once cache.db is new, shows as only copy,
   since nothing tells of that renumbering; and with a new cache.db, such mail moved into a
   folder of which the vault does hold mail shows as only copy from the end of the first sweep
-  until the link right after it marks that folder's rows, though it isn't recorded gone,
+  until sync, right after it, marks that folder's rows, which it does before it takes the
+  vault's lock, so even while another command holds the vault; it is never recorded gone,
   since recording comes after the link. The ground-truth tests check every
   only copy, and every copy newly recorded gone, against the fake server's own contents after
   another client's random moves, again on a server that reports another size for what it
