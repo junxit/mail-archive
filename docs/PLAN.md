@@ -433,10 +433,9 @@ your vault 790/812") take two queries per account, never one per message.
   vault's copies of its folder were archived under another UIDVALIDITY than the folder has now
   and none of its rows is marked yet: `mark_renumbered()` marks those first
   (`server_messages.renumbered`), before the sync takes the vault's lock, since it writes only
-  the cache. With nothing in doubt the link sends nothing, so a quiet sync still
-  costs one `STATUS` per folder (D15). The rest of the doubt, as messages of any size in other
-  folders after the copy's own folder was renumbered, isn't fetched, and stays unknown, never
-  absent.
+  the cache. With nothing in doubt the link sends nothing, so a quiet sync still costs one
+  `STATUS` per folder (D15). The rest of the doubt, as messages of any size in other folders
+  after the copy's own folder was renumbered, isn't fetched, and stays unknown, never absent.
 
   So mail without a Message-ID that is still on the server, after its folder is renumbered or
   another client moves it, shows once, in your vault, after the next complete sweep, and so
@@ -450,12 +449,11 @@ your vault 790/812") take two queries per account, never one per message.
   folder of which the vault does hold mail shows as only copy from the end of the first sweep
   until sync, right after it, marks that folder's rows, which it does before it takes the
   vault's lock, so even while another command holds the vault; it is never recorded gone,
-  since recording comes after the link. The ground-truth tests check every
-  only copy, and every copy newly recorded gone, against the fake server's own contents after
-  another client's random moves, again on a server that reports another size for what it
-  renumbered, and, with the link, that every archived message the server holds shows once, in
-  your vault: when a sweep saw the moves before the renumbering, when none did, and with a new
-  cache.db.
+  since recording comes after the link. The ground-truth tests check every only copy, and
+  every copy newly recorded gone, against the fake server's own contents after another
+  client's random moves, again on a server that reports another size for what it renumbered,
+  and, with the link, that every archived message the server holds shows once, in your vault:
+  when a sweep saw the moves before the renumbering, when none did, and with a new cache.db.
 - **Recorded with the mail.** After each complete sweep, `record_server_gone()` sets `vault.db`'s
   `server_gone_at` to the sweep's time on each vault copy whose message it found on no folder,
   and clears it on one found again; a copy whose server copy is unknown, or whose file is
