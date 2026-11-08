@@ -26,8 +26,9 @@ the commands do:
    to :data:`ARCHIVED` messages, picked across its folders and years, never from Trash, Junk or
    Drafts.
 4. The oldest third of those are deleted from its server for good (on Gmail, from Trash too),
-   and it is synced again, in a complete sweep. That mail is then only in the vault, which
-   shows as only copy (⊘) once per-message state lands (#6).
+   and it is synced again, in a complete sweep, after which ``vault.db`` records that mail as
+   gone from the server, as ``mail-archive sync`` does. It is then only in the vault, and shows
+   as only copy (⊘).
 5. Its newest messages, up to :data:`NEW`, arrive after that sync, so the next one finds new
    mail.
 
@@ -80,6 +81,7 @@ from mail_archive.core.files import write_atomically
 from mail_archive.core.imap import ImapConnectionError, ImapSession
 from mail_archive.core.jobs import ArchiveProgress, run_archive, start_archive
 from mail_archive.core.models import SPECIAL_USE
+from mail_archive.core.state import attach_vault, record_server_gone
 from mail_archive.core.sync import (
     GMAIL_FOLDER_LIMITS,
     LOCK_DIR,
@@ -332,6 +334,8 @@ class DemoMailbox:
                         f"the demo's sync of {account.id} didn't complete a sweep, which only "
                         f"copy needs: {swept.incomplete}"
                     )
+                with attach_vault(cache, vault):  # As the sync command does after a sweep.
+                    record_server_gone(cache, vault_db, account.id)
                 _deliver(server, plan.messages, plan.new)
         for server in self.servers.values():
             server.calls.clear()

@@ -70,7 +70,7 @@ import json
 import sqlite3
 import tempfile
 from collections.abc import Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -526,8 +526,9 @@ def attach_vault(cache: sqlite3.Connection, vault: Vault | None) -> Iterator[sql
         VaultError: If ``vault.db`` was made by an earlier build of mail-archive.
         sqlite3.Error: If ``vault.db`` can't be opened, migrated or attached.
     """
-    with tempfile.TemporaryDirectory(prefix="mail-archive-") as scratch:
-        if vault is None:
+    with ExitStack() as stack:
+        if vault is None:  # Only the stand-in needs a directory.
+            scratch = stack.enter_context(tempfile.TemporaryDirectory(prefix="mail-archive-"))
             path = Path(scratch) / DB_FILE
             connect(path, VAULT).close()
         else:
