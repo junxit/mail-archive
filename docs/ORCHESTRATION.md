@@ -70,20 +70,19 @@ state from these:
    - the diff stays inside the ticket's Scope, and changes to `docs/decisions.md` have the
      owner's approval;
    - new dependencies are pinned exactly, `uv.lock` is updated, and no license is GPL or AGPL;
-   - `changelog.txt`, and the README where needed, are updated.
+   - its `changelog.d/<n>.txt`, and the README where needed, are updated, and the
+     description has the shape [CONTRIBUTING.md](../CONTRIBUTING.md) gives.
 
-   Tickets that touch the safety invariants (#4, #9, #14, #20, #28 and #33) also get an
-   independent review first, using either:
-   - the code-review skill, run on the pull request;
-   - a fresh subagent given only the diff and the ticket.
-
-   Fix what the review finds, or report it.
+   Then review it at its tier, as [Reviews](#reviews) says, and fix or record what the
+   review finds.
 7. **Gate 2: hand it to the owner.** In the session, show:
    - the pull request link;
    - a short summary, at most five lines;
    - how it was verified;
    - the owner checks;
-   - any review findings.
+   - its Known limits, and any follow-up tickets they need (the merge doesn't wait for
+     the owner's answer on those);
+   - its Calls I made ([Questions for the owner](#questions-for-the-owner)).
 
    The owner then has three choices, on GitHub or in the session:
    - merge it on GitHub (squash is the only merge the repository allows), or approve the merge
@@ -182,6 +181,13 @@ Orchestration rules for this ticket:
   3. Read CLAUDE.md. It isn't loaded automatically in a worktree.
   4. uv sync --locked --extra dev, then uv run pytest
 - Commits follow CONTRIBUTING.md: "<type>: <summary>", with no Co-Authored-By trailers.
+- Changelog: add changelog.d/<n>.txt, one line per change:
+  "- Added|Changed|Fixed|Removed: <one sentence, about 150 characters at most> (#<n>)".
+  Don't add to changelog.txt, even where the prompt says to.
+- The pull request's description describes the current state, under these headings: what
+  changed and why; Closes #<n>; how it was verified; acceptance criteria; deviations;
+  Known limits; Calls I made; worth a close look. Later rounds edit them in place, with
+  no "Round N" or review-fix sections. Keep it under 8,000 characters.
 - You can't ask the owner directly. If you need a decision, or a dependency looks unfinished,
   stop and put the question in your final report. The orchestrator relays it.
 - When you're done: push the branch, open the pull request with
@@ -203,11 +209,99 @@ Orchestration rules for this ticket:
   Worth a close look: where the owner should focus the review
 ```
 
+## Reviews
+
+Review effort follows risk, and review rounds stop. These rules come from the owner
+(2026-11-08). They leave D9 and both gates as they are.
+
+**Tiers.** Give each ticket's tier at gate 1; the owner can move it.
+
+| Tier | Applies to | Review |
+|---|---|---|
+| Full | Tickets that write to, move or delete from a server; remove or rewrite vault files; send mail; store or use passwords or tokens; or save attachments or open links. Open ones: #8 (attachments and links), #9, #14, #15, #16, #18, #19, #20, #26, #30 (add-account), #31 and #33 | Adversarial, split by area when the pull request is large. Probes, fault injection and oracles are fine |
+| Light | Everything else that changes behavior: state and search, the TUI, conversations and views, live updates, auto-detection, import and export, demo and test tooling | One reviewer, one pass: the acceptance criteria, and D9 and D20 where they apply. Probes only to confirm a suspected finding |
+| None | Docs, chores, CI, test-only changes, and small fixes outside the full tier's areas (about 200 changed lines, not counting tests) that the orchestrator checks itself | None. Dependabot pull requests still wait for the owner's approval |
+
+**Severity.**
+- **High:** could lose or corrupt mail; delete from a server or the vault without a verified
+  copy; send mail, write a file or open a link the user didn't confirm; expose a password or
+  token; or break a D9 invariant. It counts only on a supported setup (D17), with server
+  behavior that is documented or has been observed. In a full-tier ticket, any plausible way to
+  delete mail without a verified copy is High, observed or not.
+- **Medium:** a wrong result in normal use on a supported setup (a wrong state, a failed sync or
+  archive, a crash, a misleading message on a common path), an unmet acceptance criterion, or a
+  regression.
+- **Low:** real but uncommon: unusual setups or layouts, server behavior nobody has observed,
+  gaps that fail safe, wording on rare error paths.
+- **Nit:** wording, naming, comments, test tidiness.
+
+**Merge bar.** No open High or Medium.
+- Each Low becomes one line in the pull request's Known limits. It becomes a follow-up ticket
+  only when it needs real work; list those at gate 2, and the merge doesn't wait for the
+  owner's answer.
+- Drop Nits, except docs-only ones fixed during a round that's already running.
+
+**Rounds.** A round is one fix pass and its re-check, and a pull request gets two at most.
+- If a High is still open after two rounds, keep going, and tell the owner.
+- If only Mediums are left, bring them to gate 2: another round, a follow-up ticket, or accept.
+- A re-check reads only the fix commits. For each finding it says CLOSED, PARTLY or OPEN, with
+  evidence, and whether the fixes broke anything or bring a High or Medium in the lines they
+  change. No fresh hunt: outside the fix commits, it reports only a High.
+- A fix round that changes only docs, comments or test names gets no re-check; the
+  orchestrator verifies it.
+
+**Reviewer brief.** Reviewers are read-only and get a fresh worktree:
+
+```text
+You are an independent, read-only reviewer for junxit/mail-archive. Tier: <full|light>.
+<Review|Re-check> pull request #<pr> (ticket #<n>) at <sha>. <For a re-check: the fix commits
+<a>..<b>, and the findings they answer, verbatim.>
+- Setup: git fetch origin, then git switch --detach <sha>. Read CLAUDE.md, the ticket
+  (gh issue view <n>) and the pull request (gh pr view <pr>). uv sync --locked --extra dev.
+- Severity: <High, Medium, Low and Nit, as in ORCHESTRATION.md's Reviews section>. The merge
+  bar is no open High or Medium.
+- <Full: probes, fault injection and oracles are fine. Your area: <area>.>
+  <Light: check the acceptance criteria, and D9 and D20 where they apply. Probe only to
+  confirm a suspected finding.>
+  <Re-check: read only the fix commits. For each finding, CLOSED, PARTLY or OPEN, with
+  evidence; say whether the fixes broke anything or bring a High or Medium in the lines they
+  change. Outside them, report only a High. No Nits.>
+- Never commit, push or comment on GitHub. Probes go under /private/tmp/review-<pr>/. Never
+  touch the owner's real config, vault, keychain or /etc/fstab: point HOME, XDG_* and TMPDIR
+  at scratch directories, and vault._FSTAB at a stand-in.
+- Report in under about 5,000 characters: a verdict; findings by severity, each with where,
+  the scenario and the evidence, and each Low in one line; and whether anything blocks merge.
+```
+
+## Questions for the owner
+
+A question is blocking, so the work and the merge wait for the owner, when:
+- it changes `docs/decisions.md`, or what a ticket must deliver (its Scope, or the substance of
+  an acceptance criterion);
+- it touches D9 or credentials on a supported setup with observed behavior, and the options
+  differ in safety;
+- it can't be undone by a later pull request (deleting, sending, publishing, or changing GitHub
+  or machine settings);
+- it rests on a fact only the owner knows, unless one option is safe either way;
+- or the orchestrator has no recommendation.
+
+Anything else is non-blocking if it has a recommended option that is reversible and keeps D9.
+- Take that option, and add one line to the pull request's "Calls I made" section: the
+  question, the choice, and how to undo it. Tell the owner in the session, and keep going.
+- It doesn't hold a merge, nor a standing merge rule's window. If the owner disagrees before
+  the merge, the change goes in that pull request; after it, in a follow-up.
+- Acting on non-blocking questions is a standing approval: ask for it at each session start,
+  with the others.
+
+Ask blocking questions with AskUserQuestion while the owner is at the keyboard, and in text
+when they may be away. Keep everything else moving meanwhile.
+
 ## Keeping branches current
 
-After each merge, the other open branches fall behind `main`. GitHub then shows them as
-conflicting, because each pull request adds lines to the top of `changelog.txt`, and GitHub
-ignores that file's `merge=union` rule in `.gitattributes`.
+After each merge, the other open branches fall behind `main`. Each pull request writes its own
+`changelog.d/` file, so they rarely conflict, but bring each one up to date before gate 2, so
+CI runs on what will land. A branch that still edits `changelog.txt` can show as conflicting,
+since GitHub ignores that file's `merge=union` rule in `.gitattributes`.
 
 The owner prefers rebasing onto `main` whenever possible. Auto mode blocks force-pushes, so on
 2026-10-31 the owner added two permission rules to the untracked `.claude/settings.local.json`:
@@ -222,8 +316,9 @@ and with no `cd` or `-C` in front.
   SendMessage, to do this in its worktree:
   1. `git fetch origin`. Then, for a `feature/` branch, `git rebase origin/main`. For any other
      branch, go straight to step 4.
-  2. `changelog.txt` merges by itself through `merge=union`. Check that it reads sensibly.
-     Resolve any other conflict by keeping both sides' intent, and change nothing else.
+  2. If `changelog.txt` is involved, it merges by itself through `merge=union`; check that
+     it reads sensibly. Resolve any other conflict by keeping both sides' intent, and
+     change nothing else.
   3. Run lint and the tests, then `git push --force-with-lease origin <branch>`.
   4. If that push is refused, or the branch isn't a `feature/` one, merge instead. Start a new
      local branch from `origin/<branch>`, run
@@ -276,8 +371,9 @@ Done:       Phase 1 0/12 · Phase 2 0/7 · Phase 3 0/5 · Phase 4 0/3 · Phase 5
   the owner's permission settings. Take it to the owner, with a safer alternative if there is
   one.
 - **New work turns up.** With the owner's approval, file a ticket in the right milestone with a
-  handoff prompt in the same format. Then update [ROADMAP.md](ROADMAP.md) in a pull request (see
-  its section "When the plan changes").
+  handoff prompt in the same format. Add it to [ROADMAP.md](ROADMAP.md) in the open pull
+  request that found it; otherwise collect the session's new tickets and add them all in one
+  docs pull request (ROADMAP's "When the plan changes").
 - **A decision has to change.** Ask the owner. The pull request to `docs/decisions.md` merges
   before any code relies on the change.
 - **Benchmarks are slow locally.** Several agents share the machine, so local benchmark times

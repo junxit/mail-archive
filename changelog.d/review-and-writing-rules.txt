@@ -1,0 +1,1 @@
+- Changed: reviews follow risk and stop after two rounds, non-blocking questions no longer hold merges, and each PR writes its own changelog.d/ line (review-and-writing-rules)

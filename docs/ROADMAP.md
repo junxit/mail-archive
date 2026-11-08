@@ -306,7 +306,8 @@ merged. A phase is done only when its manual checks (below) pass.
      "(owner check)" stay unticked, with their steps in the pull request;
    - `ruff check`, `ruff format --check` and `pytest -W error` pass. Criteria that name Dovecot
      are verified by CI's integration job, and benchmarks run in CI's bench job;
-   - `changelog.txt` and README are updated;
+   - each change has its line in `changelog.d/<n>.txt`, and README is updated. Where a
+     ticket's handoff prompt says `changelog.txt`, CONTRIBUTING.md's changelog rule wins;
    - a pull request is open with `Closes #<n>`, and CI is green.
 5. **Merge.** The owner reviews and merges, or approves the merge in an orchestrating session
    ([ORCHESTRATION.md](ORCHESTRATION.md)). Pull requests are squash-merged. A milestone closes when all its tickets are merged and
@@ -332,7 +333,9 @@ Agents can't reach real mail accounts, so these checks fall to the owner. Some a
 ## When the plan changes
 
 - **New work found mid-ticket:** open a new issue in the right milestone. Give it a handoff prompt
-  in the same format (copy an existing one), and add it to the tables and graph above.
+  in the same format (copy an existing one). Add it to the tables and graph above in the open
+  pull request that found it; otherwise collect the session's new tickets and add them all in
+  one docs pull request, never one per ticket.
 - **Splitting a ticket:** close it with links to the tickets that replace it, and update this file.
 - **A decision has to change:** first, a pull request that edits [decisions.md](decisions.md) and
   is approved by the owner. Only then can code rely on the new decision.
