@@ -402,16 +402,23 @@ your vault 790/812") take two queries per account, never one per message.
     only the bytes could tell apart: one with its Message-ID, of another size; or, for one
     without a Message-ID, one without one, of its size, or of any size when its size isn't
     known, or its folder is unconfirmed or has been renumbered since, or it has no UID (as an
-    import won't). Such a copy can't be traced once it leaves the UID it was archived from:
-    another client may have moved it, or the server renumbered its folder. Nothing resolves this
-    doubt but the bytes, `server_gone_at` included.
+    import won't), or a message without a Message-ID of its size was in a folder that has been
+    renumbered since, as after another client moved it there: a server may report another size
+    for what it renumbered. Such a copy can't be traced once it leaves the UID it was archived
+    from: another client may have moved it, or the server renumbered its folder. Nothing
+    resolves this doubt but the bytes, `server_gone_at` included.
 
   So mail without a Message-ID that is still on the server, after its folder is renumbered or
   another client moves it, shows twice: its vault copy unknown, and its server copy server
   only. The next archive of a renumbered folder matches the two by their bytes, and #78 will
   match them after sync. A message moved to another folder stays so while it is there, and
-  archiving that folder gives it a second file. The ground-truth test checks every only copy
-  against the fake server's own contents, after another client's random moves.
+  archiving that folder gives it a second file. One case can still show mail that is on the
+  server as only copy, on a server that reports another size for what it renumbered: another
+  client moves the mail into a folder, and the server renumbers that folder before a sync sees
+  the move, for a copy without a Message-ID or one whose identity holds its size, as off
+  Gmail. The ground-truth test checks every only copy, and every copy newly recorded gone,
+  against the fake server's own contents after another client's random moves, and again on a
+  server that reports another size for what it renumbered.
 - **Recorded with the mail.** After each complete sweep, `record_server_gone()` sets `vault.db`'s
   `server_gone_at` to the sweep's time on each vault copy whose message it found on no folder,
   and clears it on one found again; a copy whose server copy is unknown, or whose file is
@@ -444,9 +451,13 @@ recursion, and one too deep for Python's parser gives its headers alone.
   less at the pace it found them.
 - **Rows without an INTERNALDATE** are read on their own, and tested for the words as any row
   is. A server row whose headers sync couldn't read has no date, so it comes after every dated
-  row. A vault copy without one, as archived from such a row, or as a vault.db rebuilt from
-  scratch holds until an archive fills it in, is dated by its cache row, else by its Date
-  header (D18), so any of them can come first.
+  row. A vault copy without one is dated by its cache row, else by its Date header (D18), so
+  any of them can come first, and a search reads them all unless it starts from a rare word's
+  matches. Such copies are archived from rows sync couldn't read, or made by rebuilding a lost
+  vault.db: `rebuild-index` on an existing vault.db keeps each row's INTERNALDATE, and the next
+  archive fills a rebuilt row's in from its cache row. A row whose mail has left the server has
+  no cache row once cache.db is new too, deleted or on another machine, so it stays without an
+  INTERNALDATE for good.
 - **What it costs.** Most searches over 50,000 messages take a few milliseconds on an Apple
   Silicon Mac. Some that match little read every row instead, and take far longer: a rare term
   of two letters, which the trigram index can't find, or a common word with a filter that
