@@ -533,6 +533,10 @@ can be on an external drive. Unlike the header cache, it is not disposable.
     directory only root may enter, giving this user access to it puts it right; any other
     error, such as an I/O error, has to be fixed first.
   - A mount point that `/etc/fstab` doesn't list, such as one you mount by hand, isn't checked.
+    Below a bind's source, that means a drive can be mounted and still hidden: one mounted
+    there by hand, by udisks or by a systemd mount unit is left out by a plain `bind` mounted
+    after it, so archive would make a new vault on the disk below, and `account remove` could
+    take out an account without retiring its id. Make such a bind `rbind` in `/etc/fstab`.
   - A vault that is already there opens whatever `/etc/fstab` says, even under a mount point
     with nothing mounted on it, and archive keeps using it. Such a vault is on the disk that
     holds the mount point: an earlier build of mail-archive, which didn't read `/etc/fstab`, may

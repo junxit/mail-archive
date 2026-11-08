@@ -327,15 +327,16 @@ mail-archive/
   there, it can't be told whether the bind is mounted, so that counts as nothing mounted too,
   and the refusal names the source and the error: at once when this user may not look it up
   (`EACCES`, `EPERM`), and otherwise after the same path below it, since an automount drive
-  there that won't mount gives such an error, and is the one to mount. Binds of binds are
-  followed up to eight deep, each set aside, so a loop ends. `account remove` makes the same
-  check before it decides whether the vault holds an account's mail, and refuses while the
-  drive isn't mounted, naming the mount point; `doctor` and `rebuild-index`, which make no
-  vault, name it too when they find none. A vault already there opens either way, and archive
-  keeps using it, though one an earlier build made under a mount point with nothing mounted is
-  on the disk below. The check against the vault that loading the config makes (D7) goes into
-  the vault's directory once first, and reads nothing more when that fails, as nothing below
-  it could be found either, so it waits for an unplugged automount drive once.
+  that holds the source gives such an error while it won't mount, and is the one to mount.
+  Binds of binds are followed up to eight deep, each set aside, so a loop ends.
+  `account remove` makes the same check before it decides whether the vault holds an
+  account's mail, and refuses while the drive isn't mounted, naming the mount point; `doctor`
+  and `rebuild-index`, which make no vault, name it too when they find none. A vault already
+  there opens either way, and archive keeps using it, though one an earlier build made under
+  a mount point with nothing mounted is on the disk below. The check against the vault that
+  loading the config makes (D7) goes into the vault's directory once first, and reads nothing
+  more when that fails, as nothing below it could be found either, so it waits for an
+  unplugged automount drive once.
 - **`cache.db` is disposable.** A re-sync and re-index rebuild it, the same way gmail-archiver's
   index works.
 - **File names follow MailVault's style:** a Maildir info suffix, then `.eml`
