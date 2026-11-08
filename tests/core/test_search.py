@@ -47,9 +47,11 @@ from mail_archive.core.search import (
     stale_bodies,
 )
 from mail_archive.core.state import attach_vault
+from mail_archive.core.sync import sync_account
 from mail_archive.core.vault import MAILDIR
 from mail_archive.demo.generator import BROKEN_CASES, AccountShape, generate
 from tests.archiving import generated_server
+from tests.core.test_jobs import Unreadable
 from tests.core.test_state import ACCOUNT, Mailbox
 from tests.messages import INVOICE, NEWSLETTER, crlf
 
@@ -917,26 +919,39 @@ def test_a_query_sqlite_cant_take_is_refused() -> None:
 
 # --- Every way to read a side finds the same ------------------------------------------------------
 
-#: Each way a side can be read, forced: by (_RARE, _WINDOW, _LEAD_COST).
+#: Each way a side can be read, forced: by (_RARE, _WINDOW, _LEAD_COST). A window of 100 rows
+#: holds a page of some queries' matches, and fewer dated rows than either side has.
 WAYS = {
     "lead": (10**9, 500, 1),
     "walk": (0, 10**9, 1),
     "window, then walk": (0, 3, 10**9),
     "window, then lead": (0, 3, 0),
+    "a window that holds a page": (0, 100, 1),
 }
+
+#: The UIDs whose header rows sync can't read, in every folder, so that they get minimal rows.
+UNREADABLE = frozenset({2, 9, 16, 23, 30})
 
 
 @pytest.mark.parametrize("shape", list(AccountShape), ids=str)
 def test_every_way_to_read_a_side_finds_the_same(
     tmp_path: Path, shape: AccountShape, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Starting from the words' matches, reading in date order, and a window of each followed
-    by the other: the same hits in the same order, page by page, over generated mail with only
-    copies, unknowns and mail never archived."""
+    """Starting from the words' matches, reading in date order, a window of each followed by the
+    other, and a window that holds a page: the same hits in the same order, page by page, over
+    generated mail with only copies, unknowns and mail never archived. Each side has rows
+    without an INTERNALDATE: minimal rows, on the server and archived from it, and vault rows
+    dated by their cache rows, as a vault.db rebuilt from scratch has them until an archive
+    fills them in."""
     box = Mailbox(tmp_path)
+
+    def sync() -> bool:
+        with box.server.connect() as session:  # The retries can't read them either.
+            return sync_account(Unreadable(session, UNREADABLE), box.cache, ACCOUNT).swept
+
     try:
         box.server, _ = generated_server(shape, seed=13, size=160)
-        box.sync()
+        assert sync()
         box.archive()
         rows = box.cache.execute(
             "SELECT f.name, s.uid FROM server_messages s JOIN folders f ON f.id = s.folder_id "
@@ -953,14 +968,16 @@ def test_every_way_to_read_a_side_finds_the_same(
             box.server.expunge(name, [uid])  # On Gmail, to Trash.
         for name, uid in rows[1::9]:
             box.add(name, crlf(f"Subject: later {uid}\nMessage-ID: <later{uid}@x>\n\nlater\n"))
-        assert box.sync().swept
+        assert sync()
         trash = box.server.special_folder("\\Trash")
         with box.server.connect() as session:
             session.examine(trash)
             emptied = session.search_all_uids()[::2]
         box.server.expunge(trash, emptied)  # Deleted for good.
-        assert box.sync().swept
+        assert sync()
         box.record_gone()
+        with transaction(box.vault_db):  # As rebuilt from scratch: dated by their cache rows.
+            box.vault_db.execute("UPDATE messages SET internal_date = NULL WHERE id % 5 = 0")
         queries = [
             *common,
             f"{common[0]} {common[1]}",
@@ -971,6 +988,9 @@ def test_every_way_to_read_a_side_finds_the_same(
             "state:vault",
             "-is:read",
             "re",
+            f"{common[0]} state:only",
+            f"{common[1]} state:only",
+            f"{common[0][:3]} state:only",
         ]
 
         def pages(query: str) -> list[list[tuple[str, int]]]:
@@ -978,18 +998,73 @@ def test_every_way_to_read_a_side_finds_the_same(
             found.append(search(box.cache, query, limit=10_000).hits)
             return [[(hit.kind, hit.id) for hit in hits] for hits in found]
 
+        made: Counter[tuple[str, str, str]] = Counter()  # Statements: by side, how and bound.
+        statement = search_module._Plan.statement
+
+        def counted(plan: object, side: str, how: str, wanted: int, **options: object) -> object:
+            bound = next((name for name in ("until", "after") if options.get(name)), "")
+            made[side, how, bound] += 1
+            return statement(plan, side, how, wanted, **options)
+
+        monkeypatch.setattr(search_module._Plan, "statement", counted)
         with attach_vault(box.cache, box.vault):
             index_vault(box.cache, box.vault)
-            found = {}
+            found, reads = {}, {}
             for way, (rare, window, lead_cost) in WAYS.items():
                 monkeypatch.setattr(search_module, "_RARE", rare)
                 monkeypatch.setattr(search_module, "_WINDOW", window)
                 monkeypatch.setattr(search_module, "_LEAD_COST", lead_cost)
+                made.clear()
                 found[way] = {query: pages(query) for query in queries}
+                reads[way] = made.copy()
         reference = found.pop("lead")
         for way, results in found.items():
             assert results == reference, way
         found_nothing = [query for query in queries if not reference[query][-1]]
         assert set(found_nothing) <= {queries[3], queries[5], queries[6]}  # Words together.
+        for side in ("server", "vault"):  # Each way is taken: a window then reads on, or not.
+            assert reads["window, then walk"][side, "walk", "after"] > 0
+            assert reads["window, then lead"][side, "lead", "after"] > 0
+            held = reads["a window that holds a page"]
+            past = held[side, "walk", "after"] + held[side, "lead", "after"]
+            assert held[side, "walk", "until"] > past
+        undated = {
+            ("server", row_id)
+            for (row_id,) in box.cache.execute(
+                "SELECT id FROM server_messages WHERE present = 1 AND internal_date IS NULL"
+            )
+        } | {
+            ("vault", row_id)
+            for (row_id,) in box.vault_db.execute(
+                "SELECT id FROM messages WHERE internal_date IS NULL"
+            )
+        }
+        shown = {hit for query in queries for hit in reference[query][-1]}
+        assert {kind for kind, _ in undated & shown} == {"server", "vault"}
+    finally:
+        box.close()
+
+
+def test_a_row_without_a_date_never_ends_a_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A server row whose headers sync couldn't read has no INTERNALDATE, and comes after every
+    dated row, so a window counts dated rows only: with fewer than it holds, as here 7 of 12 for
+    a window of 8, the side is read whole, rather than up to a row with no place in its order."""
+    box = Mailbox(tmp_path)
+    try:
+        for n in range(12):
+            box.server.add_message(
+                "INBOX",
+                crlf(f"Subject: about number {n}\nMessage-ID: <n{n}@x>\n\nOn number {n}.\n"),
+                internal_date=DAY + timedelta(days=n),
+            )
+        with box.server.connect() as session:
+            sync_account(Unreadable(session, frozenset({2, 4, 6, 8, 10})), box.cache, ACCOUNT)
+        box.archive()  # So their bodies match.
+        monkeypatch.setattr(search_module, "_RARE", 0)
+        monkeypatch.setattr(search_module, "_WINDOW", 8)
+        dated, undated = (11, 10, 8, 6, 4, 2, 0), (1, 3, 5, 7, 9)  # Each is UID n + 1.
+        assert subjects(box, "about", limit=20) == [f"about number {n}" for n in dated + undated]
     finally:
         box.close()

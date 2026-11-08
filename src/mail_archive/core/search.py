@@ -1295,8 +1295,8 @@ _NOTHING = "SELECT NULL, NULL WHERE 0"
 #: Which side of a search a statement reads: the header cache's rows, or the vault's.
 type Side = Literal["server", "vault"]
 
-#: How a statement reads a side: newest first through an index by date, from the words'
-#: matches, or (the vault's) the rows without an INTERNALDATE.
+#: How a statement reads a side: its rows with an INTERNALDATE newest first, through an index
+#: by date; from the words' matches; or its rows without an INTERNALDATE.
 type How = Literal["walk", "lead", "undated"]
 
 #: A row's place in a side's order: its date, and its id.
@@ -1304,6 +1304,8 @@ type Edge = tuple[int, int]
 
 #: The rows after an edge in a side's order, with ``{0}`` the rows' alias and a dot, or
 #: nothing: as a range of the index by date, with the rows of the edge's own date after it.
+#: Neither this nor :data:`_UNTIL` holds a row without an INTERNALDATE, which is read on its
+#: own (:func:`_side`).
 _AFTER = "{0}internal_date <= :after_date AND ({0}internal_date < :after_date OR {0}id > :after_id)"
 
 #: The rows up to an edge, the edge's own included, in the same way.
@@ -1451,11 +1453,13 @@ def _side(
 ) -> list[tuple[int | None, int]]:
     """Find the first matching rows of one side of a search, newest first.
 
-    A query with no words to look up reads the side newest first, as far as a page needs. One
-    whose words are rare starts from their matches. Otherwise it reads the side's newest
-    :data:`_WINDOW` rows at most; if those hold no page, it reads on in date order when that
-    should cost less, at the pace it found matches so far, than testing every match of the
-    words, and else tests the matches older than what it read.
+    A query whose words are rare starts from their matches, every one. Otherwise the side's
+    rows with an INTERNALDATE are read in date order, and those without one on their own
+    (``undated``). Of the dated rows, a query with no words to look up reads as many as a page
+    needs. One with words reads the side's newest :data:`_WINDOW` rows at most; if those hold
+    no page, it reads on in date order when that should cost less, at the pace it found matches
+    so far, than testing every match of the words, and else tests the matches older than what
+    it read.
 
     Args:
         cache: The header cache, with ``vault.db`` attached.
@@ -1467,33 +1471,40 @@ def _side(
         matches: How many matches the words have in both indexes, or 0 without words.
 
     Returns:
-        Each row's date and id, at most ``wanted`` of them, and newest first but for the rows
-        without a date, which come after.
+        Each row's date and id, newest first but for the rows without an INTERNALDATE, which
+        come after. The server side gives at most ``wanted``. The vault side can give more: a
+        vault row without an INTERNALDATE is dated by its cache row or its Date header
+        (:data:`_VAULT_DATE`), so any of them can come before the dated rows it read.
     """
 
     def read(how: How, count: int, **options: Edge | None) -> list[tuple[int | None, int]]:
         sql, params = plan.statement(side, how, count, floor=floor, **options)
         return cache.execute(sql, params).fetchall()
 
-    def undated() -> list[tuple[int | None, int]]:
-        return read("undated", wanted) if side == "vault" else []
+    def dated() -> list[tuple[int | None, int]]:
+        if plan.leads is None:
+            return read("walk", wanted)
+        edge = cache.execute(*plan.edge(side, _WINDOW, floor)).fetchone()
+        if edge is None:  # No more dated rows than the window holds.
+            return read("walk", wanted)
+        edge = (edge[0], edge[1])
+        window = read("walk", wanted, until=edge)
+        if len(window) >= wanted:
+            return window
+        rest = wanted - len(window)
+        pace = _WINDOW / max(len(window), 1)  # Rows read for each one found.
+        if rest * pace <= matches * _LEAD_COST:
+            return window + read("walk", rest, after=edge)
+        return window + read("lead", rest, after=edge)
 
-    if plan.leads is None:
-        return read("walk", wanted) + undated()
-    if matches < _RARE:
+    if plan.leads is not None and matches < _RARE:
         return read("lead", wanted)
-    edge = cache.execute(*plan.edge(side, _WINDOW, floor)).fetchone()
-    if edge is None:  # No more rows than the window holds.
-        return read("walk", wanted) + undated()
-    edge = (edge[0], edge[1])
-    window = read("walk", wanted, until=edge)
-    if len(window) >= wanted:
-        return window
-    rest = wanted - len(window)
-    pace = _WINDOW / max(len(window), 1)  # Rows read for each one found.
-    if rest * pace <= matches * _LEAD_COST:
-        return window + read("walk", rest, after=edge) + undated()
-    return window + read("lead", rest, after=edge)
+    rows = dated()
+    if side == "vault":
+        return rows + read("undated", wanted)
+    # A server row without an INTERNALDATE, whose headers sync couldn't read, has no date at
+    # all: it comes after every dated row, so only what those left of a page can be one.
+    return rows + read("undated", wanted - len(rows)) if len(rows) < wanted else rows
 
 
 class _Plan:
@@ -1624,7 +1635,7 @@ class _Plan:
             raise ValueError("a query without words to look up has no matches to start from")
         params: dict[str, object] = {**self.params, "wanted": wanted}
         terms = list(conditions)
-        if how == "walk" and self.member is not None:
+        if how != "lead" and self.member is not None:  # A lead starts from the matches instead.
             terms.insert(0, self.member[0 if side == "server" else 1])
         bounds: list[str] = []
         if until is not None:
@@ -1642,17 +1653,20 @@ class _Plan:
         self, how: How, terms: list[str], bounds: list[str], params: dict[str, object]
     ) -> tuple[str, dict[str, object]]:
         """Write a statement of the server side; see :meth:`statement`."""
+        dates = [bound.format("s.") for bound in bounds]
         if how == "lead":
             prefix = f"WITH {_LEAD_BODIES}, {_LEAD_SERVER}"
             rows = "s0 CROSS JOIN server_messages s ON s.id = s0.id"
         else:
             # SQLite reads the present rows through their index by date, which gives the order,
-            # so the statement stops at a page. It isn't forced: without the index, as in a
-            # cache an earlier build made, the statement reads every row instead, and is slow.
+            # so the statement stops at a page: the dated rows, or those without a date. It
+            # isn't forced: without the index, as in a cache an earlier build made, the
+            # statement reads every row instead, and is slow.
             prefix = ""
             rows = "server_messages s"
+            dates.insert(0, f"s.internal_date IS {'NOT ' if how == 'walk' else ''}NULL")
         folders = "CROSS JOIN folders f ON f.id = s.folder_id" if self.folders else ""
-        conditions = " AND ".join(["1", *(bound.format("s.") for bound in bounds), *terms])
+        conditions = " AND ".join(["1", *dates, *terms])
         statement = f"""
             {prefix}
             SELECT s.internal_date, s.id
@@ -1683,12 +1697,12 @@ class _Plan:
             when = _VAULT_DATE
             joins = _VAULT_JOINS
             if how == "lead":
+                # Every match, by its date; within bounds, which compare INTERNALDATEs, only the
+                # dated ones, since an undated read gives the rest.
                 prefix = f"WITH {_LEAD_BODIES}, {_LEAD_VAULT}"
                 rows = f"v0 CROSS JOIN {VAULT_SCHEMA}.messages v ON v.id = v0.id"
                 body = "LEFT JOIN bodies b ON b.id = v0.body"  # Found with the row (_LEAD_VAULT).
                 joins = f"{_VAULT_FOLDER}\n{body}\n{_VAULT_CACHE_ROW}"
-                # A row without an INTERNALDATE comes after every dated one.
-                dates = [f"(v.internal_date IS NULL OR ({' AND '.join(dates or ['1'])}))"]
             else:
                 rows = f"{VAULT_SCHEMA}.messages AS v"  # Through messages_undated.
                 dates = ["v.internal_date IS NULL"]
@@ -1716,11 +1730,13 @@ class _Plan:
 
         Returns:
             The statement, giving that row's date and id, or no row when the side holds no
-            more than the window; and its parameters. The index by date alone answers it.
+            more dated rows than the window; and its parameters. The index by date alone
+            answers it. The rows without an INTERNALDATE are no part of a window.
         """
         if side == "server":
             sql = (
-                "SELECT internal_date, id FROM server_messages WHERE present = 1 "
+                "SELECT internal_date, id FROM server_messages "
+                "WHERE present = 1 AND internal_date IS NOT NULL "
                 "ORDER BY internal_date DESC, id LIMIT 1 OFFSET :skip"
             )
             return sql, {"skip": budget - 1}
