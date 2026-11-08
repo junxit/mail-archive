@@ -311,10 +311,16 @@ def test_search_refuses_a_vault_on_a_drive_that_isnt_connected(
     """It can't tell what the vault holds, so it won't show archived mail as server only."""
     monkeypatch.setattr(vault_module, "_DRIVE_ROOTS", (tmp_path / "Volumes",))
     (tmp_path / "Volumes").mkdir()
-    write_config(f'vault = "{tmp_path / "Volumes" / "Backup"}"\n' + WORK)
+    root = tmp_path / "Volumes" / "Backup"
+    write_config(f'vault = "{root}"\n' + WORK)
 
     assert main(["search", "lunch"]) == 1
-    assert "where drives are mounted" in capsys.readouterr().err
+    assert capsys.readouterr().err == (
+        f"mail-archive: error: search can't read the vault at {root}: it isn't there, and "
+        f"{tmp_path / 'Volumes'} is where drives are mounted; if the vault is on an external "
+        "drive, connect it, then search again; if that vault is gone for good, point the vault "
+        "key elsewhere\n"
+    )
 
 
 @pytest.mark.parametrize("kind", ["folder", "top"])
@@ -328,8 +334,9 @@ def test_search_refuses_a_vault_whose_fstab_drive_isnt_mounted(
 ) -> None:
     """On Linux a drive's mount point stays behind, empty, while the drive isn't mounted, as if
     no vault had been made there, whether the vault is below it or is it: search refuses,
-    naming the mount point, rather than show archived mail as server only (#75). With the drive
-    mounted again, it searches."""
+    naming the mount point, rather than show archived mail as server only (#75), and says only
+    what helps a search, not the config check's advice about accounts. With the drive mounted
+    again, it searches."""
     mount_point = tmp_path / "mnt" / "my backup"
     mount_point.mkdir(parents=True)
     write_fstab(fstab, Path("/"), mount_point)
@@ -346,13 +353,34 @@ def test_search_refuses_a_vault_whose_fstab_drive_isnt_mounted(
     assert main(["search", "lunch"]) == 1
     out = capsys.readouterr()
     assert out.out == ""
-    assert f"{fstab} mounts its drive at {mount_point}, and nothing is mounted there" in out.err
+    assert out.err == (
+        f"mail-archive: error: search can't read the vault at {root}: {fstab} mounts its drive "
+        f"at {mount_point}, and nothing is mounted there; mount the drive, then search again; "
+        "if that vault is gone for good, point the vault key elsewhere\n"
+    )
 
     mount_point.rmdir()
     drive.rename(mount_point)
     mounted.add(mount_point)
     assert main(["search", "lunch"]) == 0
     assert capsys.readouterr().out.splitlines()[0].endswith("▣  Ines Moreau  Lunch on Friday?")
+
+
+def test_search_keeps_the_reason_when_fstab_cant_be_read(
+    server: FakeImapServer, fstab: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """/etc/fstab may list the vault's drive, so a search doesn't go on without it: it says why,
+    as #75 does, to make it readable, and to search again."""
+    fstab.mkdir(parents=True)  # Reading it fails, as for a file that can't be read.
+    capsys.readouterr()
+
+    assert main(["search", "lunch"]) == 1
+    assert capsys.readouterr().err == (
+        f"mail-archive: error: search can't read the vault at {configured_vault()}: {fstab}, "
+        "which says where drives are mounted, can't be read (Is a directory), so it can't be "
+        "told whether the vault's drive is mounted; make it readable, then search again; if "
+        "that vault is gone for good, point the vault key elsewhere\n"
+    )
 
 
 def test_on_a_terminal_search_explains_the_glyphs(

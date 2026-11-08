@@ -120,6 +120,7 @@ from mail_archive.core.vault import (
     Vault,
     VaultBusy,
     VaultError,
+    _unreachable,
     archived_accounts,
     doctor,
     open_vault,
@@ -1132,10 +1133,17 @@ def _search(args: argparse.Namespace, backends: Backends) -> int:
     except QueryError as error:
         raise _UsageError(f"can't read the query: {safe_line(str(error))}") from None
     # A vault on a drive that isn't connected or mounted can't say what it holds: searching
-    # without it would show archived mail as only on the server. Strict, archived_accounts()
-    # refuses through vault._unreachable(), which reads /etc/fstab, so a mount point left
-    # behind, empty, while its drive isn't mounted is refused too (#75).
-    archived_accounts(config.vault, strict=True)
+    # without it would show archived mail as only on the server. _unreachable() reads
+    # /etc/fstab too, so a mount point left behind, empty, while its drive isn't mounted is
+    # refused as well (#75). Its reason ends in what to do; the config check's advice about
+    # the accounts doesn't help a search, so search says its own.
+    why = _unreachable(config.vault)
+    if why is not None:
+        raise VaultError(
+            f"search can't read the vault at {config.vault}: {why}, then search again; if that "
+            "vault is gone for good, point the vault key elsewhere"
+        )
+    archived_accounts(config.vault, strict=True)  # As for a vault with mail but no records.
     vault = open_vault(config.vault) if (config.vault / MARKER).is_file() else None
     with contextlib.closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
         with attach_vault(cache, vault):
