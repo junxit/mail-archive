@@ -101,6 +101,12 @@ CREATE INDEX server_messages_present_by_message_id ON server_messages (account, 
 CREATE INDEX server_messages_present_without_message_id ON server_messages (account, size)
     WHERE present = 1 AND message_id IS NULL;
 
+-- The superseded rows without a Message-ID, by size. A server may report another size for what
+-- it renumbered, so a vault copy without a Message-ID of the size of one of these could be any
+-- present message without one, wherever another client moved it before the renumbering.
+CREATE INDEX server_messages_superseded_without_message_id ON server_messages (account, size)
+    WHERE superseded = 1 AND message_id IS NULL;
+
 -- The present rows newest first, which search reads in that order until a page is full.
 CREATE INDEX server_messages_present_by_date ON server_messages (internal_date DESC)
     WHERE present = 1;
@@ -175,6 +181,7 @@ DROP INDEX bodies_by_place;
 DROP INDEX bodies_by_identity;
 DROP TABLE bodies;
 DROP INDEX server_messages_present_by_date;
+DROP INDEX server_messages_superseded_without_message_id;
 DROP INDEX server_messages_present_without_message_id;
 DROP INDEX server_messages_present_by_message_id;
 DROP INDEX server_messages_present_by_identity;

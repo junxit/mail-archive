@@ -45,8 +45,10 @@ still be there:
   it is unknown while the server has a message that could be it: one with its Message-ID, of
   another size; or, for a copy without a Message-ID, one without one, of its size, or of any
   size when its size isn't known, or its folder has been renumbered since, has no UID, or no
-  server folder has confirmed it. Only the bytes could tell such messages apart, so nothing
-  else resolves that doubt, ``server_gone_at`` included.
+  server folder has confirmed it, or when a folder that held a message without a Message-ID of
+  its size has been renumbered since, as after another client moved it there. Only the bytes
+  could tell such messages apart, so nothing else resolves that doubt, ``server_gone_at``
+  included.
 
 **Staleness.** States are as of the last sync: a folder's present rows as of its own last sync,
 and "only copy" as of the account's last complete sweep (:class:`Sweep`).
@@ -433,8 +435,10 @@ VAULT_SUPERSEDED = """(
 #: it, which the cache can't tell from it: one with its Message-ID, of another size; or, for
 #: one without a Message-ID, one without one, of its size, as the server reported it or as the
 #: file holds it, or of any size when its size isn't known, or the folder it came from is
-#: unconfirmed or has been renumbered since, or it has no UID. Unknown, never absent, whatever an
-#: earlier sweep recorded.
+#: unconfirmed or has another UIDVALIDITY now, or it has no UID, or a message without a
+#: Message-ID of its size was in a folder that has been renumbered since: its own row, or one
+#: another client moved it to. A server may report another size for what it renumbered.
+#: Unknown, never absent, whatever an earlier sweep recorded.
 VAULT_UNTRACEABLE = """(
     v.identity IS NULL AND (
         (v.message_id IS NOT NULL AND EXISTS (
@@ -456,10 +460,9 @@ VAULT_UNTRACEABLE = """(
                             AND g.uidvalidity IS NOT v.uidvalidity
                     )
                     OR EXISTS (
-                        SELECT 1 FROM folders g JOIN server_messages o
-                            ON o.folder_id = g.id AND o.uidvalidity = v.uidvalidity
-                                AND o.uid = v.uid
-                        WHERE g.account = vf.account AND g.name = vf.name AND o.superseded = 1
+                        SELECT 1 FROM server_messages o
+                        WHERE o.account = v.account AND o.message_id IS NULL
+                            AND o.superseded = 1 AND o.size IN (v.rfc822_size, v.size)
                     )
                 )
                 AND EXISTS (

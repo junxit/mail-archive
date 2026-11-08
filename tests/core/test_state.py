@@ -547,6 +547,70 @@ def test_mail_without_a_message_id_in_a_renumbered_folder_is_unknown(mailbox: Ma
     assert mailbox.hits("alpha") == [VAULT]
 
 
+def report_other_sizes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """From now on, have the fake server report another RFC822.SIZE in each header row it sends,
+    as a server that rebuilt a folder might for what it renumbered (PLAN §5.4). A sync fetches
+    the header rows of a renumbered folder again, and of no message that hasn't changed."""
+    fetch_headers = FakeImapSession.fetch_headers
+
+    def resized(session: FakeImapSession, uids: Iterable[int]) -> list[HeaderRow]:
+        return [dataclasses.replace(row, size=row.size + 7) for row in fetch_headers(session, uids)]
+
+    monkeypatch.setattr(FakeImapSession, "fetch_headers", resized)
+
+
+@pytest.mark.parametrize("fresh", [False, True], ids=["cache", "fresh-cache"])
+def test_mail_without_a_message_id_renumbered_under_new_sizes_is_unknown(
+    mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fresh: bool
+) -> None:
+    """The server renumbers the folder a copy without a Message-ID came from, and reports another
+    size for what it renumbered, so nothing of the copy's size is left: unknown, never only
+    copy, as for any renumbering. A cache synced afresh, with no row from before, tells it by
+    the folder's UIDVALIDITY alone."""
+    mailbox.add("INBOX", letter("alpha", message_id=False))
+    mailbox.sync()
+    mailbox.archive()
+    mailbox.server.reset_uidvalidity("INBOX")
+    report_other_sizes(monkeypatch)
+    if fresh:  # As after cache.db was deleted.
+        mailbox.cache.close()
+        mailbox.cache = connect(tmp_path / "fresh.db", CACHE)
+    assert mailbox.sync().swept
+
+    assert sorted(mailbox.hits("alpha")) == [SERVER, ("vault", "INBOX", "▣", "server copy unknown")]
+    assert mailbox.record_gone() == ServerGone()
+
+
+@pytest.mark.parametrize("message_id", [False, True], ids=["no-id", "id"])
+def test_mail_moved_to_a_folder_renumbered_under_new_sizes_is_not_only_copy(
+    mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch, message_id: bool
+) -> None:
+    """Another client moves a message to Archive, and a sweep sees it there. The server then
+    renumbers Archive, and reports another size for what it renumbered. The copy, archived from
+    INBOX, stays unknown, and nothing is recorded gone: with an identity, by the superseded row;
+    without a Message-ID, since a message of its size was in a folder renumbered since, so any
+    message without one could be it now."""
+    raw = letter("alpha", message_id=message_id)
+    uid = mailbox.add("INBOX", raw)
+    mailbox.sync()
+    mailbox.archive()
+    mailbox.server.expunge("INBOX", [uid])
+    mailbox.add("Archive", raw)  # Another client's MOVE.
+    assert mailbox.sync().swept
+    assert mailbox.record_gone() == ServerGone()
+
+    mailbox.server.reset_uidvalidity("Archive")
+    report_other_sizes(monkeypatch)
+    assert mailbox.sync().swept
+
+    assert where_it_is(mailbox, raw) is not None
+    assert sorted(mailbox.hits("alpha")) == [
+        ("server", "Archive", "☁", ""),
+        ("vault", "INBOX", "▣", "server copy unknown"),
+    ]
+    assert mailbox.record_gone() == ServerGone()
+
+
 @pytest.mark.parametrize("target", ["Trash", "Archive"])
 def test_mail_without_a_message_id_moved_by_another_client_is_not_only_copy(
     mailbox: Mailbox, target: str
@@ -701,12 +765,7 @@ def test_a_copy_found_again_under_another_size_shows_once(
     mailbox.sync()
     mailbox.archive()
     mailbox.server.reset_uidvalidity("INBOX")
-    fetch_headers = FakeImapSession.fetch_headers
-
-    def resized(session: FakeImapSession, uids: Iterable[int]) -> list[HeaderRow]:
-        return [dataclasses.replace(row, size=row.size + 7) for row in fetch_headers(session, uids)]
-
-    monkeypatch.setattr(FakeImapSession, "fetch_headers", resized)
+    report_other_sizes(monkeypatch)
     assert mailbox.sync().swept
     assert sorted(mailbox.hits("alpha")) == [SERVER, ("vault", "INBOX", "▣", "server copy unknown")]
 
@@ -803,8 +862,32 @@ def shuffled_by_another_client(box: Mailbox, messages: list[bytes], rng: random.
             box.add(rng.choice(("INBOX", "Archive")), raw)
 
 
-def only_copies_hold_up(box: Mailbox) -> int:
-    """Check every vault copy shown as only copy against the fake server's own contents.
+def recorded_gone(box: Mailbox) -> set[int]:
+    """Record which vault copies the server no longer has, as the CLI's sync does.
+
+    Returns:
+        The vault rows it recorded gone that weren't before.
+    """
+
+    def gone() -> set[int]:
+        return {
+            row_id
+            for row_id, at in box.vault_db.execute("SELECT id, server_gone_at FROM messages")
+            if at is not None
+        }
+
+    before = gone()
+    box.record_gone()
+    return gone() - before
+
+
+def only_copies_hold_up(box: Mailbox, recorded: Iterable[int] = ()) -> int:
+    """Check every vault copy shown as only copy, and each just recorded gone, against the fake
+    server's own contents.
+
+    Args:
+        box: The mailbox.
+        recorded: The vault rows the last record_server_gone() recorded gone (recorded_gone()).
 
     Returns:
         How many only copies there are.
@@ -817,7 +900,9 @@ def only_copies_hold_up(box: Mailbox) -> int:
         states = vault_row_states(box.cache, [row_id for row_id, _ in rows])
         listed = {hit.id for hit in search(box.cache, "state:only", limit=1000).hits}
     only = {row_id for row_id, _ in rows if states[row_id].place is Place.ONLY_COPY}
-    assert {row_id for row_id, digest in rows if row_id in only and digest in truth} == set()
+    on_server = {row_id for row_id, digest in rows if digest in truth}
+    assert only & on_server == set()
+    assert set(recorded) & on_server == set()
     assert listed == only
     return len(only)
 
@@ -848,12 +933,41 @@ def test_only_copy_agrees_with_what_the_server_holds(tmp_path: Path, seed: int) 
             if round_number == 1:
                 box.server.reset_uidvalidity(rng.choice(FOLDERS))
             assert box.sync().swept
-            box.record_gone()
-            found += only_copies_hold_up(box)
+            found += only_copies_hold_up(box, recorded_gone(box))
             if rng.random() < 0.5:
                 box.archive()
                 found += only_copies_hold_up(box)
         assert found
+    finally:
+        box.close()
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_only_copy_agrees_with_the_server_when_a_reset_changes_sizes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seed: int
+) -> None:
+    """Ground truth again, on a server that reports another size for what it renumbered: another
+    client moves, trashes and deletes mail at random, and a sweep sees it, twice; then the server
+    renumbers one folder. No message it holds shows as only copy, or is recorded gone."""
+    rng = random.Random(seed)  # noqa: S311 - test data, not secrets
+    box = Mailbox(tmp_path)
+    try:
+        messages = [
+            letter(f"r{seed:02d}x{number:02d}" + "z" * (number % 3), message_id=number % 2 == 0)
+            for number in range(14)
+        ]
+        for raw in messages:
+            box.add(rng.choice(("INBOX", "Archive")), raw)
+        box.sync()
+        box.archive()
+        for _ in range(2):
+            shuffled_by_another_client(box, messages, rng)
+            assert box.sync().swept
+            only_copies_hold_up(box, recorded_gone(box))
+        box.server.reset_uidvalidity(rng.choice(FOLDERS))
+        report_other_sizes(monkeypatch)
+        assert box.sync().swept
+        only_copies_hold_up(box, recorded_gone(box))
     finally:
         box.close()
 
