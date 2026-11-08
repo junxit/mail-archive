@@ -669,7 +669,9 @@ def test_the_check_goes_into_a_vault_it_cant_reach_once(
         raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(directory))
 
     monkeypatch.setattr(vault_module, "_enter", unplugged)
-    assert [account.id for account in load_config().accounts] == ["office"]
+    assert [
+        account.id for account in load_config(config_path(), default_vault=default_vault()).accounts
+    ] == ["office"]
     assert entered == [root]
     entered.clear()
     assert main(["sync"]) == 0
@@ -677,7 +679,7 @@ def test_the_check_goes_into_a_vault_it_cant_reach_once(
 
     monkeypatch.setattr(vault_module, "_enter", lambda directory: None)  # Plugged in again.
     with pytest.raises(ConfigError, match="holds mail archived from account 'work'"):
-        load_config()
+        load_config(config_path(), default_vault=default_vault())
 
 
 def test_a_missing_config_file_with_a_vault_that_holds_mail_fails_too(
