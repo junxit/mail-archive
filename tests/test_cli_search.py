@@ -3,6 +3,7 @@
 Every string from mail goes through safe_line() before it reaches the terminal (D20).
 """
 
+import argparse
 import hashlib
 import sqlite3
 from contextlib import closing
@@ -412,12 +413,10 @@ def test_a_date_no_calendar_holds_prints_as_dashes() -> None:
 
 
 def test_options_before_search_keep_their_values() -> None:
-    """Options before the command that take a value, as --demo-size N will (#5), are passed
-    over with it, so that the command is found, and its negated terms are kept as terms."""
+    """The options before the command that take a value, --demo-size N and --demo-seed S (#5),
+    are passed over with it, so that the command is found, and its negated terms are kept as
+    terms."""
     parser = cli.build_parser()
-    parser.add_argument("--demo", action="store_true")
-    parser.add_argument("--demo-size", type=int)
-    parser.add_argument("--demo-seed", type=int)
     arranged = cli._query_after_dashes(
         ["--demo", "--demo-size", "20000", "--demo-seed=7", "search", "-is:read", "x"], parser
     )
@@ -429,15 +428,18 @@ def test_options_before_search_keep_their_values() -> None:
         "--demo-si", "5", "search", "--", "-has:attachment",
     ]  # fmt: skip
     args = parser.parse_args(arranged)
-    assert (args.demo_size, args.demo_seed, args.query) == (20000, 7, ["-is:read", "x"])
+    assert (args.demo, args.demo_size, args.demo_seed) == (True, 20000, 7)
+    assert (args.command, args.query) == ("search", ["-is:read", "x"])
 
 
 def test_an_option_named_in_full_is_never_another_s_prefix() -> None:
-    """A flag whose name begins the only option that takes a value, as --demo begins
-    --demo-size, is that flag, as argparse reads it: the word after it is the command."""
-    parser = cli.build_parser()
+    """A flag whose name begins the only option that takes a value is that flag, as argparse
+    reads it: the word after it is the command. #77's --demo begins two, --demo-size and
+    --demo-seed, so a parser of the test's own, with --demo-size alone, shows it."""
+    parser = argparse.ArgumentParser()
     parser.add_argument("--demo", action="store_true")
     parser.add_argument("--demo-size", type=int)
+    parser.add_subparsers(dest="command").add_parser("search").add_argument("query", nargs="*")
     arranged = cli._query_after_dashes(["--demo", "search", "-is:read"], parser)
     assert arranged == ["--demo", "search", "--", "-is:read"]
     args = parser.parse_args(arranged)
