@@ -5,9 +5,8 @@ Exit codes: 0 on success, 1 on an error, 2 on a usage error, and 130 when interr
 ``sync`` and ``archive`` (docs/PLAN.md §8), 2 means they finished but something failed; for
 ``doctor``, that it found a problem; and for ``rebuild-index``, that it left a file out, a
 record's file is missing or changed, or the vault holds mail of an id the config neither lists
-nor has retired. A ``--demo`` run that SIGTERM or SIGHUP stops exits with 143 or 129, once its
-demo is removed, or with 120 when its terminal window was closed, as Python can't flush its last
-output to a terminal that is gone.
+nor has retired. A ``--demo`` run that SIGTERM or SIGHUP stops ends by that signal once its demo
+is removed, as it would without the demo, so a shell reports 143 or 129.
 
 Every string from a server, folder names, vault paths and error messages included, is printed
 through ``safe_line()``, which keeps it to one line (docs/decisions.md, D20).
@@ -43,6 +42,7 @@ import getpass
 import logging
 import re
 import shutil
+import signal
 import sqlite3
 import sys
 from collections.abc import Callable, Iterator, Sequence
@@ -400,9 +400,10 @@ def _backends(args: argparse.Namespace) -> Iterator[Backends]:
 
     It is the user's own config file, app data dir, vault, keychain and servers, or with
     ``--demo`` the demo mailbox's: made for this run in a new temporary directory, which is
-    removed when the run ends, on Ctrl-C, SIGTERM or SIGHUP too (docs/decisions.md, D12). This
-    is the only place the two differ. A demo run checks the command's usage against the demo's
-    config file before it builds the rest, which takes seconds.
+    removed when the run ends, on Ctrl-C, SIGTERM or SIGHUP too (docs/decisions.md, D12). After
+    SIGTERM or SIGHUP, once the directory is gone, the run ends by that signal. This is the only
+    place the two differ. A demo run checks the command's usage against the demo's config file
+    before it builds the rest, which takes seconds.
 
     Yields:
         The run's backends.
@@ -426,27 +427,38 @@ def _backends(args: argparse.Namespace) -> Iterator[Backends]:
         return
     # Imported here, so that a run that isn't a demo doesn't pay for loading the demo mailbox,
     # with its generator and fake server.
-    from mail_archive.demo.mailbox import temporary_demo
+    from mail_archive.demo.mailbox import CLEANUP_SIGNALS, temporary_demo
 
     size = DEFAULT_SIZE if args.demo_size is None else args.demo_size
     seed = DEFAULT_SEED if args.demo_seed is None else args.demo_seed
     print(_demo_notice(size, seed), file=sys.stderr)
-    with temporary_demo(size=size, seed=seed) as demo:
-        log = configure_logging(demo.backends.data_dir, verbose=args.verbose)
-        try:
-            demo.write_config()
-            _check_usage(args, demo.backends)
-            progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
+    try:
+        with temporary_demo(size=size, seed=seed) as demo:
+            log = configure_logging(demo.backends.data_dir, verbose=args.verbose)
             try:
-                demo.build(progress=progress)
+                demo.write_config()
+                _check_usage(args, demo.backends)
+                progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
+                try:
+                    demo.build(progress=progress)
+                finally:
+                    if progress is not None:
+                        progress.clear()
+                yield demo.backends
             finally:
-                if progress is not None:
-                    progress.clear()
-            yield demo.backends
-        finally:
-            # The log is in the demo's directory, which goes next: nothing may write to it after.
-            logging.getLogger().removeHandler(log)
-            log.close()
+                # The log is in the demo's directory, which goes next: nothing may log to it after.
+                logging.getLogger().removeHandler(log)
+                log.close()
+    except SystemExit as error:
+        # A SIGTERM or SIGHUP, which temporary_demo() raised as this so that its directory would
+        # be removed, as it now is. The run ends by the signal itself, as it would without the
+        # demo, rather than through Python's shutdown, which waits for every thread: after a
+        # terminal closes, the TUI's input thread can be left reading it, spinning forever.
+        signum = getattr(error, "signum", None)
+        if signum in CLEANUP_SIGNALS:
+            signal.signal(signum, signal.SIG_DFL)
+            signal.raise_signal(signum)
+        raise
 
 
 def _demo_notice(size: int, seed: int) -> str:

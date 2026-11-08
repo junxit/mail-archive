@@ -626,8 +626,8 @@ def _exit_on_signal(signum: int, frame: FrameType | None) -> NoReturn:
     What the same signal does if it comes again changes first. A second SIGTERM ends the run at
     once, as it would without the demo, so it stays the way to make a run quit; the next demo
     run's sweep removes what that leaves (:func:`remove_stale_demos`). A second SIGHUP is
-    ignored: zsh, macOS's default shell, sends its foreground job a SIGHUP of its own about 55
-    microseconds after the kernel's as their terminal closes, which mustn't stop the removal.
+    ignored: zsh, macOS's default shell, sends its foreground job a SIGHUP of its own within a
+    few milliseconds of the kernel's as their terminal closes, which mustn't stop the removal.
 
     Args:
         signum: The signal's number.

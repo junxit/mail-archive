@@ -393,19 +393,23 @@ def default_signals() -> None:
         signal.signal(signum, signal.SIG_DFL)
 
 
-#: How long after the kernel's SIGHUP zsh, macOS's default shell, sends its foreground job its
-#: own, as their terminal closes: about 55 microseconds (re-check of #77, measured).
-ZSH_SECOND_HANGUP_NS = 55_000
+#: How long after the kernel's SIGHUP to send a second, as zsh, macOS's default shell, sends its
+#: foreground job its own within a few milliseconds of the kernel's as their terminal closes
+#: (0.05 to 3.9 ms, measured in the re-checks of #77). One sent much sooner tends to arrive
+#: before Python has handled the first, and the two count as one.
+ZSH_SECOND_HANGUP_NS = 1_000_000
 
 
 def send_signal(process: subprocess.Popen[Any], signum: int, *, times: int = 1) -> None:
-    """Send a process a signal, again about :data:`ZSH_SECOND_HANGUP_NS` later for each repeat,
-    as zsh repeats the kernel's SIGHUP."""
+    """Send a process a signal, then again every :data:`ZSH_SECOND_HANGUP_NS`, as zsh repeats
+    the kernel's SIGHUP, until it has been sent ``times`` times or the process has ended."""
     process.send_signal(signum)
     for _ in range(times - 1):
         again = time.perf_counter_ns() + ZSH_SECOND_HANGUP_NS
-        while time.perf_counter_ns() < again:  # Spin: a sleep can't be that short.
+        while time.perf_counter_ns() < again:  # Spin, as a sleep can overshoot.
             pass
+        if process.poll() is not None:
+            return
         process.send_signal(signum)
 
 
@@ -451,19 +455,23 @@ def signal_a_demo_run(
     ("signum", "times", "status"),
     [
         (signal.SIGINT, 1, 130),
-        (signal.SIGTERM, 1, 143),
-        (signal.SIGHUP, 1, 129),
-        (signal.SIGHUP, 2, 129),
+        (signal.SIGTERM, 1, -signal.SIGTERM),
+        (signal.SIGHUP, 1, -signal.SIGHUP),
+        (signal.SIGHUP, 2, -signal.SIGHUP),
+        (signal.SIGHUP, 1000, -signal.SIGHUP),
     ],
-    ids=["SIGINT", "SIGTERM", "SIGHUP", "SIGHUP-twice-as-zsh-sends-it"],
+    ids=["SIGINT", "SIGTERM", "SIGHUP", "SIGHUP-twice-as-zsh-sends-it", "SIGHUP-until-it-ends"],
 )
 def test_a_signal_in_a_real_run_removes_the_demo(
     tmp_path: Path, signum: int, times: int, status: int
 ) -> None:
-    """A real Ctrl-C, SIGTERM or SIGHUP, while the demo's first sync runs, ends the run with
-    128 plus the signal's number, as a shell reports one, and leaves nothing behind. So does
-    SIGHUP twice, about 55 microseconds apart, as zsh sends it when its terminal closes: the
-    second is ignored (re-check of #77)."""
+    """A real Ctrl-C, SIGTERM or SIGHUP, while the demo's first sync runs, leaves nothing
+    behind. Ctrl-C exits with 130; SIGTERM and SIGHUP, once the directory is gone, end the run
+    by the signal itself, which a shell reports as 143 or 129. So do SIGHUP twice, 1 ms apart,
+    as zsh sends it within a few milliseconds when its terminal closes, and SIGHUP every
+    millisecond until the run ends: while the demo exists, each repeat is ignored. A repeat
+    that ended the run mid-cleanup would fail the last case every time, and the twice case only
+    when its repeat lands in the cleanup, about half the time (re-checks of #77)."""
     tmp = tmp_path / "tmp"
     tmp.mkdir()
     process, err = signal_a_demo_run(tmp, signum, times=times)
@@ -515,10 +523,10 @@ def read_some(fd: int) -> bytes:
 
 @pytest.mark.parametrize("times", [1, 2], ids=["once", "twice-as-zsh-sends-it"])
 def test_sighup_to_the_tui_removes_the_demo(tmp_path: Path, times: int) -> None:
-    """Closing the terminal window sends the TUI SIGHUP: the run ends with 129, and the demo's
-    directory is gone. The real TUI, on a pseudo-terminal. Under zsh, macOS's default shell,
-    the job gets SIGHUP twice, about 55 microseconds apart: the second is ignored, so the
-    directory goes all the same (re-check of #77).
+    """Closing the terminal window sends the TUI SIGHUP: once the demo's directory is gone, the
+    run ends by the signal itself, which a shell reports as 129. The real TUI, on a
+    pseudo-terminal. Under zsh, macOS's default shell, the job gets SIGHUP twice, within a few
+    milliseconds: the second is ignored, so the directory goes all the same (re-checks of #77).
 
     The signal interrupts whichever of Textual's tasks is running, so asyncio may report that
     task's exception as the process ends; #7 routes the signal to ``app.exit()`` instead. That
@@ -557,7 +565,7 @@ def test_sighup_to_the_tui_removes_the_demo(tmp_path: Path, times: int) -> None:
             process.kill()
             process.wait()
         os.close(controller)
-    assert process.returncode == 128 + signal.SIGHUP
+    assert process.returncode == -signal.SIGHUP
     assert b"Logging error" not in shown
     assert list(tmp.iterdir()) == []
 
