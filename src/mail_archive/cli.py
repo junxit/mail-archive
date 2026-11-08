@@ -5,14 +5,23 @@ Exit codes: 0 on success, 1 on an error, 2 on a usage error, and 130 when interr
 ``sync`` and ``archive`` (docs/PLAN.md §8), 2 means they finished but something failed; for
 ``doctor``, that it found a problem; and for ``rebuild-index``, that it left a file out, a
 record's file is missing or changed, or the vault holds mail of an id the config neither lists
-nor has retired.
+nor has retired. A ``--demo`` run that SIGTERM or SIGHUP stops ends by that signal once its demo
+is removed, as it would without the demo, so a shell reports 143 or 129.
 
 Every string from a server, folder names, vault paths and error messages included, is printed
 through ``safe_line()``, which keeps it to one line (docs/decisions.md, D20).
 
+**What a run works on.** :func:`main` picks it once, as a :class:`~mail_archive.backends.Backends`,
+and every command and the TUI reach the config file, the app data dir, the vault, passwords and
+servers only through that: the user's own, or with ``--demo`` the demo mailbox's, made for the
+run in a temporary directory that is removed when it ends (docs/decisions.md, D12).
+
 Typical usage example:
 
     mail-archive                     # open the TUI
+    mail-archive --demo              # open the TUI on the demo mailbox
+    mail-archive --demo sync         # or run any command on it
+    mail-archive --demo --demo-size 20000 --demo-seed 7 archive --account personal
     mail-archive --version
     mail-archive account add         # in a terminal, asks for each field
     mail-archive account add --preset gmail --id personal --email me@gmail.com
@@ -30,8 +39,10 @@ import argparse
 import contextlib
 import functools
 import getpass
+import logging
 import re
 import shutil
+import signal
 import sqlite3
 import sys
 from collections.abc import Callable, Iterator, Sequence
@@ -40,6 +51,7 @@ from pathlib import Path
 from typing import Literal, TextIO
 
 from mail_archive import __version__
+from mail_archive.backends import Backends
 from mail_archive.config import (
     DEFAULT_PORTS,
     PRESETS,
@@ -52,6 +64,7 @@ from mail_archive.config import (
     check_account_field,
     config_path,
     data_dir,
+    default_vault,
     load_config,
     make_account,
     remove_account,
@@ -90,11 +103,14 @@ from mail_archive.core.vault import (
     retired_accounts,
     vault_lock,
 )
-from mail_archive.credentials import (
-    CredentialError,
-    delete_password,
-    get_password,
-    store_password,
+from mail_archive.credentials import CredentialError, Keychain, get_password
+from mail_archive.demo import (
+    DEFAULT_SEED,
+    DEFAULT_SIZE,
+    MAX_SIZE,
+    MIN_SIZE,
+    DemoBuildError,
+    check_size,
 )
 
 
@@ -121,6 +137,33 @@ def build_parser() -> argparse.ArgumentParser:
         "--verbose",
         action="store_true",
         help="log at DEBUG level, with email addresses shown instead of hashed",
+    )
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        help=(
+            "run the command, or the TUI, on a demo mailbox: made-up mail in two accounts on "
+            "in-memory servers, with a vault of its own, all deleted when the run ends. Your own "
+            "config, data, vault and keychain are never touched"
+        ),
+    )
+    parser.add_argument(
+        "--demo-size",
+        metavar="N",
+        type=_demo_size,
+        help=(
+            f"how many messages the demo mailbox holds, from {MIN_SIZE:,} to {MAX_SIZE:,} "
+            f"(default: {DEFAULT_SIZE:,})"
+        ),
+    )
+    parser.add_argument(
+        "--demo-seed",
+        metavar="S",
+        type=int,
+        help=(
+            "which demo mailbox: the same seed always gives the same mail "
+            f"(default: {DEFAULT_SEED})"
+        ),
     )
     commands = parser.add_subparsers(dest="command", metavar="COMMAND", title="commands")
 
@@ -180,7 +223,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     remove.add_argument("id", help="the account's id")
-    remove.set_defaults(handler=_account_remove)
+    remove.set_defaults(handler=_account_remove, check=_named_account)
 
     test = actions.add_parser(
         "test",
@@ -191,7 +234,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     test.add_argument("id", nargs="?", help="the account's id (default: every account)")
-    test.set_defaults(handler=_account_test)
+    test.set_defaults(handler=_account_test, check=_named_account)
 
     sync = commands.add_parser(
         "sync",
@@ -212,7 +255,7 @@ def build_parser() -> argparse.ArgumentParser:
             "account, so it can't show a message as only in your vault"
         ),
     )
-    sync.set_defaults(handler=_sync)
+    sync.set_defaults(handler=_sync, check=_sync_accounts)
 
     archive = commands.add_parser(
         "archive",
@@ -245,7 +288,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=_day,
         help="only mail the server received before this day, written YYYY-MM-DD",
     )
-    archive.set_defaults(handler=_archive)
+    archive.set_defaults(handler=_archive, check=_archive_account)
 
     check = commands.add_parser(
         "doctor",
@@ -296,6 +339,20 @@ def _day(text: str) -> datetime:
     return datetime.combine(day, time()).astimezone()
 
 
+def _demo_size(text: str) -> int:
+    """Read ``--demo-size``: a whole number of messages that the demo mailbox can hold.
+
+    Raises:
+        argparse.ArgumentTypeError: If it isn't one.
+    """
+    try:
+        return check_size(int(text))
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} isn't a whole number from {MIN_SIZE:,} to {MAX_SIZE:,}"
+        ) from None
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line: a command, or the TUI when there is none.
 
@@ -305,21 +362,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     Returns:
         The process exit code.
     """
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not args.demo and (args.demo_size is not None or args.demo_seed is not None):
+        parser.error("--demo-size and --demo-seed need --demo")
     try:
-        configure_logging(data_dir(), verbose=args.verbose)
-        if args.command is None:
-            return _open_tui()
-        return args.handler(args, config_path())
+        with _backends(args) as backends:
+            if args.command is None:
+                return _open_tui(backends)
+            return args.handler(args, backends)
     except _UsageError as error:
         print(f"mail-archive: error: {error}", file=sys.stderr)
         return 2
     except (VaultError, VaultBusy) as error:
         print(f"mail-archive: error: {safe_line(str(error))}", file=sys.stderr)
         return 1
-    except (ConfigError, CredentialError, OSError) as error:
+    except (ConfigError, CredentialError, OSError, DemoBuildError) as error:
         # Through safe_line() as well (D20): a message can quote what vault.db records, such as
-        # a retired account's server, and a path can hold a folder's name.
+        # a retired account's server, a path can hold a folder's name, and a demo that can't be
+        # built says what its sync or archive reported.
         print(f"mail-archive: error: {safe_line(str(error))}", file=sys.stderr)
         return 1
     except (DatabaseError, sqlite3.Error) as error:
@@ -333,31 +394,118 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 130
 
 
-def _open_tui() -> int:
+@contextlib.contextmanager
+def _backends(args: argparse.Namespace) -> Iterator[Backends]:
+    """Set up what the run works on, logging included.
+
+    It is the user's own config file, app data dir, vault, keychain and servers, or with
+    ``--demo`` the demo mailbox's: made for this run in a new temporary directory, which is
+    removed when the run ends, on Ctrl-C, SIGTERM or SIGHUP too (docs/decisions.md, D12). After
+    SIGTERM or SIGHUP, once the directory is gone, the run ends by that signal. This is the only
+    place the two differ. A demo run checks the command's usage against the demo's config file
+    before it builds the rest, which takes seconds.
+
+    Yields:
+        The run's backends.
+
+    Raises:
+        ConfigError: If the command names an account the demo doesn't have.
+        _UsageError: If the command's options can't go together.
+    """
+    if not args.demo:
+        backends = Backends(
+            config_path=config_path(),
+            default_vault=default_vault(),
+            config_required=False,
+            data_dir=data_dir(),
+            open_session=open_session,
+            describe_server=describe_server,
+            passwords=Keychain(),
+        )
+        configure_logging(backends.data_dir, verbose=args.verbose)
+        yield backends
+        return
+    # Imported here, so that a run that isn't a demo doesn't pay for loading the demo mailbox,
+    # with its generator and fake server.
+    from mail_archive.demo.mailbox import CLEANUP_SIGNALS, temporary_demo
+
+    size = DEFAULT_SIZE if args.demo_size is None else args.demo_size
+    seed = DEFAULT_SEED if args.demo_seed is None else args.demo_seed
+    print(_demo_notice(size, seed), file=sys.stderr)
+    try:
+        with temporary_demo(size=size, seed=seed) as demo:
+            log = configure_logging(demo.backends.data_dir, verbose=args.verbose)
+            try:
+                demo.write_config()
+                _check_usage(args, demo.backends)
+                progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
+                try:
+                    demo.build(progress=progress)
+                finally:
+                    if progress is not None:
+                        progress.clear()
+                yield demo.backends
+            finally:
+                # The log is in the demo's directory, which goes next: nothing may log to it after.
+                logging.getLogger().removeHandler(log)
+                log.close()
+    except SystemExit as error:
+        # A SIGTERM or SIGHUP, which temporary_demo() raised as this so that its directory would
+        # be removed, as it now is. The run ends by the signal itself, as it would without the
+        # demo, rather than through Python's shutdown, which waits for every thread: after a
+        # terminal closes, the TUI's input thread can be left reading it, spinning forever.
+        signum = getattr(error, "signum", None)
+        if signum in CLEANUP_SIGNALS:
+            signal.signal(signum, signal.SIG_DFL)
+            signal.raise_signal(signum)
+        raise
+
+
+def _demo_notice(size: int, seed: int) -> str:
+    """Say that the run is on the demo mailbox, and what that is."""
+    return (
+        f"mail-archive: DEMO: {size:,} made-up messages (seed {seed}) in two accounts, personal "
+        "and work, on in-memory servers, with a vault of their own. Nothing reads or changes "
+        "your own config, mail, vault or keychain, and the demo is deleted when this run ends."
+    )
+
+
+def _open_tui(backends: Backends) -> int:
     # Imported here so that the commands don't pay for loading Textual.
     from mail_archive.tui.app import MailArchiveApp
 
-    MailArchiveApp().run()
+    MailArchiveApp(backends).run()
     return 0
 
 
-def _load(path: Path, *, check_vault: bool = True) -> Config:
-    """Load the config, printing its warnings.
+def _load(backends: Backends, *, check_vault: bool = True) -> Config:
+    """Load the run's config, printing its warnings.
 
     The account commands load it without checking it against the vault, so that a config that
     leaves out an account the vault holds can be put right with them.
     """
-    config = load_config(path, check_vault=check_vault)
+    config = _config(backends, check_vault=check_vault)
     for warning in config.warnings:
         print(f"mail-archive: warning: {warning}", file=sys.stderr)
     return config
 
 
-def _account_list(args: argparse.Namespace, path: Path) -> int:
-    config = _load(path, check_vault=False)
+def _config(backends: Backends, *, check_vault: bool = True) -> Config:
+    """Read the run's config file, with the run's default vault, as the run needs it (D12)."""
+    return load_config(
+        backends.config_path,
+        default_vault=backends.default_vault,
+        required=backends.config_required,
+        check_vault=check_vault,
+    )
+
+
+def _account_list(args: argparse.Namespace, backends: Backends) -> int:
+    config = _load(backends, check_vault=False)
     if not config.accounts:
         print("No accounts yet. Add one with: mail-archive account add")
         return 0
+    stored = backends.passwords.where.removeprefix("the ")  # keychain, or demo's memory
     rows = [("ID", "NAME", "EMAIL", "SERVER", "TLS", "PASSWORD")]
     rows += [
         (
@@ -366,7 +514,7 @@ def _account_list(args: argparse.Namespace, path: Path) -> int:
             account.email,
             f"{account.host}:{account.port}",
             account.tls,
-            "keychain" if account.password_cmd is None else "password_cmd",
+            stored if account.password_cmd is None else "password_cmd",
         )
         for account in config.accounts
     ]
@@ -378,16 +526,24 @@ def _account_list(args: argparse.Namespace, path: Path) -> int:
     return 0
 
 
-def _account_remove(args: argparse.Namespace, path: Path) -> int:
-    config = _load(path, check_vault=False)
+def _account_remove(args: argparse.Namespace, backends: Backends) -> int:
+    path = backends.config_path
+    config = _load(backends, check_vault=False)
     # Retires its id if the vault holds its mail (D7).
-    account, retired = remove_account(args.id, path)
+    account, retired = remove_account(
+        args.id,
+        path,
+        lock_dir=backends.data_dir / LOCK_DIR,
+        default_vault=backends.default_vault,
+        required=backends.config_required,
+    )
     print(f"Removed account {account.id!r} from {path}.")
     if account.password_cmd is None:
-        if delete_password(account.id):
-            print("Deleted its password from the keychain.")
+        where = backends.passwords.where
+        if backends.passwords.delete(account.id):
+            print(f"Deleted its password from {where}.")
         else:
-            print("The keychain had no password for it.")
+            print(f"{where[:1].upper()}{where[1:]} had no password for it.")
     if retired is not None and retired.matches(account.host, account.username):
         print(
             f"Its mail stays in the vault at {config.vault}, and the id {account.id!r} is "
@@ -407,9 +563,11 @@ def _account_remove(args: argparse.Namespace, path: Path) -> int:
 
 
 def open_session(account: Account) -> ImapSession:
-    """Log in to an account's IMAP server, read-only.
+    """Log in to an account's IMAP server, read-only: the session factory of a run that isn't
+    a demo (:attr:`~mail_archive.backends.Backends.open_session`).
 
-    The password is fetched for the login and not kept. The TUI opens sessions the same way.
+    The password is fetched for the login and not kept. The TUI opens sessions the same way,
+    through the run's backends.
 
     Args:
         account: The account.
@@ -433,6 +591,20 @@ def open_session(account: Account) -> ImapSession:
     )
 
 
+def describe_server(account: Account) -> str:
+    """Say what :func:`open_session` logs in to for an account: its server, port and TLS, as
+    ``imap.example.com:993 with TLS`` (:attr:`~mail_archive.backends.Backends.describe_server`).
+
+    Args:
+        account: The account.
+
+    Returns:
+        The description.
+    """
+    how = "TLS" if account.tls == "implicit" else "STARTTLS"
+    return f"{account.host}:{account.port} with {how}"
+
+
 def _chosen(config: Config, account_id: str | None, path: Path) -> list[Account]:
     """Pick the accounts a command works on: the one named, or every one.
 
@@ -447,38 +619,76 @@ def _chosen(config: Config, account_id: str | None, path: Path) -> list[Account]
     raise ConfigError(path, "accounts", f"there's no account with the id {account_id!r}")
 
 
-def _account_test(args: argparse.Namespace, path: Path) -> int:
-    accounts = _chosen(_load(path, check_vault=False), args.id, path)
+def _check_usage(args: argparse.Namespace, backends: Backends) -> None:
+    """Refuse a command whose arguments the config file alone shows can't work.
+
+    A demo run checks this before it builds its demo, which takes seconds, so that a mistyped
+    command says so at once. A command's check is one that the command makes again as it
+    starts, with the same error, so a run says the same with ``--demo`` or without.
+
+    Raises:
+        ConfigError: If the command names an account the config file doesn't list, or the
+            file can't be read.
+        _UsageError: If its options can't go together.
+    """
+    check = getattr(args, "check", None)
+    if check is not None:
+        check(args, _config(backends, check_vault=False))
+
+
+def _named_account(args: argparse.Namespace, config: Config) -> list[Account]:
+    """Find the account ``account test`` or ``account remove`` names, if it names one.
+
+    Raises:
+        ConfigError: If no account has the id.
+    """
+    return _chosen(config, args.id, config.path)
+
+
+def _account_test(args: argparse.Namespace, backends: Backends) -> int:
+    accounts = _named_account(args, _load(backends, check_vault=False))
     if not accounts:
         print("No accounts yet. Add one with: mail-archive account add", file=sys.stderr)
         return 1
     passed = True
     for account in accounts:
         try:
-            with open_session(account) as session:
+            with backends.open_session(account) as session:
                 capabilities = sorted(session.capabilities())
                 folders = session.list_folders()
         except (ImapError, CredentialError) as error:
             print(f"mail-archive: error: {account.id}: {safe_line(str(error))}", file=sys.stderr)
             passed = False
             continue
-        how = "TLS" if account.tls == "implicit" else "STARTTLS"
-        print(f"{account.id}: logged in to {account.host}:{account.port} with {how}.")
+        print(f"{account.id}: logged in to {backends.describe_server(account)}.")
         print(f"  Capabilities: {safe_line(' '.join(capabilities))}")
         print(f"  Folders: {len(folders):,}")
     return 0 if passed else 1
 
 
-def _sync(args: argparse.Namespace, path: Path) -> int:
-    accounts = _chosen(_load(path), args.account, path)
+def _sync_accounts(args: argparse.Namespace, config: Config) -> list[Account]:
+    """Pick the accounts ``sync`` works on, and check its options against them.
+
+    Raises:
+        ConfigError: If no account has the id ``--account`` gives.
+        _UsageError: If ``--folder`` doesn't say which account the folder is in.
+    """
+    accounts = _chosen(config, args.account, config.path)
+    if args.folder is not None and len(accounts) > 1:
+        raise _UsageError("--folder needs --account, to say which account the folder is in")
+    return accounts
+
+
+def _sync(args: argparse.Namespace, backends: Backends) -> int:
+    accounts = _sync_accounts(args, _load(backends))
     if not accounts:
         print("No accounts yet. Add one with: mail-archive account add", file=sys.stderr)
         return 1
-    if args.folder is not None and len(accounts) > 1:
-        raise _UsageError("--folder needs --account, to say which account the folder is in")
     progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
-    with contextlib.closing(connect_database(data_dir() / CACHE_FILE, CACHE)) as cache:
-        outcomes = [_sync_account(account, cache, args.folder, progress) for account in accounts]
+    with contextlib.closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        outcomes = [
+            _sync_account(account, cache, args.folder, progress, backends) for account in accounts
+        ]
     if all(outcome == "ok" for outcome in outcomes):
         return 0
     if all(outcome == "failed" for outcome in outcomes):
@@ -491,6 +701,7 @@ def _sync_account(
     cache: sqlite3.Connection,
     folder: str | None,
     progress: _Progress | None,
+    backends: Backends,
 ) -> Literal["ok", "partial", "failed"]:
     """Sync one account and print what happened.
 
@@ -499,8 +710,8 @@ def _sync_account(
     """
     print(f"Syncing {account.id} ({account.host})")
     try:
-        with account_lock(data_dir() / LOCK_DIR, account.id):
-            with open_session(account) as session:
+        with account_lock(backends.data_dir / LOCK_DIR, account.id):
+            with backends.open_session(account) as session:
                 result = sync_account(session, cache, account.id, folder=folder, progress=progress)
     except SyncAlreadyRunning as error:
         print(f"mail-archive: error: {error}", file=sys.stderr)
@@ -594,21 +805,32 @@ class _Progress:
 _MAX_PROBLEMS = 20
 
 
-def _archive(args: argparse.Namespace, path: Path) -> int:
-    config = _load(path)
-    (account,) = _chosen(config, args.account, path)
+def _archive_account(args: argparse.Namespace, config: Config) -> Account:
+    """Pick the account ``archive`` works on, and check its days.
+
+    Raises:
+        ConfigError: If no account has the id ``--account`` gives.
+        _UsageError: If ``--after`` isn't a day before ``--before``.
+    """
+    (account,) = _chosen(config, args.account, config.path)
     if args.after is not None and args.before is not None and args.after >= args.before:
         raise _UsageError("--after must be a day before --before")
-    with contextlib.closing(connect_database(data_dir() / CACHE_FILE, CACHE)) as cache:
+    return account
+
+
+def _archive(args: argparse.Namespace, backends: Backends) -> int:
+    config = _load(backends)
+    account = _archive_account(args, config)
+    with contextlib.closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
         problem = _unarchivable(cache, account.id, args.folder)
         if problem is not None:
             print(f"mail-archive: error: {account.id}: {problem}", file=sys.stderr)
             return 1
         vault = open_vault(config.vault, create=True)
-        with vault_lock(data_dir() / LOCK_DIR, vault), _vault_db(vault) as vault_db:
+        with vault_lock(backends.data_dir / LOCK_DIR, vault), _vault_db(vault) as vault_db:
             # account remove holds this lock too: if one came between the load and the lock,
             # the account is gone from the file, and its mail mustn't reach the vault unretired.
-            if account not in load_config(path, check_vault=False).accounts:
+            if account not in _config(backends, check_vault=False).accounts:
                 print(
                     f"mail-archive: error: {account.id}: the account was removed from, or changed "
                     "in, the config file while this archive started; nothing was archived",
@@ -639,7 +861,7 @@ def _archive(args: argparse.Namespace, path: Path) -> int:
                 print(f"  Carrying on with archive job {plan.job.id}, which a run didn't finish.")
             progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
             try:
-                with open_session(account) as session:
+                with backends.open_session(account) as session:
                     result = run_archive(session, vault, vault_db, plan, progress=progress)
             except (ImapError, CredentialError) as error:
                 print(
@@ -802,10 +1024,10 @@ def _report_archive(account: str, result: ArchiveResult) -> int:
     return 2 if result.problems else 0
 
 
-def _doctor(args: argparse.Namespace, path: Path) -> int:
-    vault = open_vault(_load(path).vault)
+def _doctor(args: argparse.Namespace, backends: Backends) -> int:
+    vault = open_vault(_load(backends).vault)
     progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
-    with vault_lock(data_dir() / LOCK_DIR, vault), _vault_db(vault) as vault_db:
+    with vault_lock(backends.data_dir / LOCK_DIR, vault), _vault_db(vault) as vault_db:
         try:
             report = doctor(vault, vault_db, progress=progress)
         finally:
@@ -842,12 +1064,12 @@ def _doctor(args: argparse.Namespace, path: Path) -> int:
     return 2
 
 
-def _rebuild_index(args: argparse.Namespace, path: Path) -> int:
+def _rebuild_index(args: argparse.Namespace, backends: Backends) -> int:
     # Not checked against the vault: a vault.db that can't be read is what rebuild-index is for.
-    config = _load(path, check_vault=False)
+    config = _load(backends, check_vault=False)
     vault = open_vault(config.vault, rebuilding=True)
     progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
-    with vault_lock(data_dir() / LOCK_DIR, vault), _vault_db(vault) as vault_db:
+    with vault_lock(backends.data_dir / LOCK_DIR, vault), _vault_db(vault) as vault_db:
         try:
             report = rebuild_index(vault, vault_db, progress=progress)
         finally:
@@ -922,8 +1144,9 @@ def _size(count: int) -> str:
     return f"{value / 1000:,.1f} TB"
 
 
-def _account_add(args: argparse.Namespace, path: Path) -> int:
-    config = _load(path, check_vault=False)
+def _account_add(args: argparse.Namespace, backends: Backends) -> int:
+    path, passwords = backends.config_path, backends.passwords
+    config = _load(backends, check_vault=False)
     taken = {account.id for account in config.accounts}
     interactive = sys.stdin.isatty()
     if interactive:
@@ -977,7 +1200,7 @@ def _account_add(args: argparse.Namespace, path: Path) -> int:
     password_cmd = args.password_cmd
     if password_cmd is None and interactive:
         password_cmd = _ask(
-            "Password command (leave empty to keep the password in the keychain)", ""
+            f"Password command (leave empty to keep the password in {passwords.where})", ""
         )
     fields = {
         "id": account_id,
@@ -1011,18 +1234,20 @@ def _account_add(args: argparse.Namespace, path: Path) -> int:
         if not password:
             print("mail-archive: error: no password given, so nothing was saved", file=sys.stderr)
             return 1
-        store_password(account.id, password)
+        passwords.store(account.id, password)
         del password
     try:
-        resumed = add_account(account, path)
+        resumed = add_account(
+            account, path, default_vault=backends.default_vault, required=backends.config_required
+        )
     except BaseException:
         if account.password_cmd is None:
             with contextlib.suppress(CredentialError):
-                delete_password(account.id)
+                passwords.delete(account.id)
         raise
     print(f"Added account {account.id!r} ({account.email}) to {path}.")
     if account.password_cmd is None:
-        print("Its password is in the keychain.")
+        print(f"Its password is in {passwords.where}.")
     else:
         print("Its password comes from its password_cmd.")
     if resumed is not None:

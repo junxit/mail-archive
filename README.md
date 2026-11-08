@@ -14,8 +14,9 @@ and reimplemented from scratch for the terminal in Python and [Textual](https://
 `mail-archive account`, keep a local cache of every message's headers in step with the server
 with `mail-archive sync`, save the mail to your vault as `.eml` files with
 `mail-archive archive`, and check or rebuild the vault with `mail-archive doctor` and
-`mail-archive rebuild-index`. `mail-archive` opens an empty three-pane shell. Phases 1–5 are
-planned as [GitHub milestones](https://github.com/junxit/mail-archive/milestones).
+`mail-archive rebuild-index`. `mail-archive` opens an empty three-pane shell. Add `--demo` to
+try any of it on a made-up mailbox, with no account. Phases 1–5 are planned as
+[GitHub milestones](https://github.com/junxit/mail-archive/milestones).
 
 ---
 
@@ -89,6 +90,57 @@ uv tool install --from . mail-archive
 ---
 
 ## How to Run
+
+The quickest way to try the app is the demo mailbox, which needs no account:
+
+```bash
+# Open the TUI on the demo mailbox (an empty three-pane shell until Phase 1). Press q to quit.
+uv run mail-archive --demo
+
+# Or run any command on it
+uv run mail-archive --demo sync
+uv run mail-archive --demo archive --account personal
+
+# A bigger or another demo: from 46 to 100,000 messages (5,000 by default), and any seed (1 by
+# default). The same seed always gives the same mail
+uv run mail-archive --demo --demo-size 20000 --demo-seed 7 sync
+```
+
+`--demo` goes before the command. Each run makes the demo mailbox afresh, in a new directory in
+the system's temporary directory (`$TMPDIR`, named `mail-archive-demo-…`), and deletes it when
+the run ends, so one run never sees what another did. That holds on Ctrl-C, and on SIGTERM and
+SIGHUP (which closing the terminal window sends) too: such a run removes its directory, then
+ends by that signal, as it would without the demo, so a shell reports 143 or 129; a command
+whose output goes to a file or a pipe loses whatever it printed but hadn't flushed, which for
+a sync is all of it, as any command those signals end does. A second SIGHUP, which zsh, macOS's
+default shell, sends on its own as the window closes, is ignored, so the removal still
+finishes. Until Phase 1's TUI takes these signals itself, a TUI whose window closes can,
+rarely, stop before it removes its directory; that process stays, idle, until you end it. A run
+killed outright, as by `kill -9`, or by a second SIGTERM, can't remove its directory, so the
+directory records the run's process id, and the next `--demo` run removes it once that process
+is gone. The run says `DEMO` first, on stderr. Nothing in it reads or changes your own config
+file, app data, vault or keychain: the demo has a config file, an app data directory and a
+vault of its own, keeps any password you give `account add` in memory, and its accounts are on
+in-memory servers, so it never connects to anything. If its config file goes missing, as a
+cleaner of the temporary directory could make happen, the run stops with an error rather than
+fall back on the default vault.
+
+- **Two accounts.** `personal`, Gmail-style, with labels, and `work`, on a plain IMAP server
+  with nested folders. They share the demo's messages, half each. The mail is made up: every
+  person, organization and address is invented, on reserved domains.
+- **Where it starts.** Each account has been synced, and up to 100 of its messages archived,
+  through the same `sync` and `archive` as your own. A third of those were deleted from the
+  server since, so they are only in the vault. The newest messages, up to 20 in each account,
+  arrived after that sync, so `sync` finds them. There are unread and starred messages, threads,
+  attachments, and some deliberately awkward mail: odd encodings, broken charsets, tricky links
+  and control characters.
+- **Archiving takes a while.** Each file is flushed to the disk as it is written, as in your own
+  vault, so `--demo archive --account personal` takes about half a minute at the default size.
+- **Bigger demos need more memory.** The demo's servers hold all of their mail in memory, so a
+  run takes about 300 MB at the default size, and about 1 GB at `--demo-size 100000`, which
+  also takes about half a minute to start.
+
+Your own mail:
 
 ```bash
 # Open the TUI (an empty three-pane shell until Phase 1). Press q to quit.
@@ -616,8 +668,10 @@ uv run ruff format --check .
 
 The suite needs no network, no credentials and no Docker. Tests and benchmarks generate the mail
 they need with `mail_archive.demo.generator`, which builds realistic, deterministic mailboxes in
-two shapes, Gmail-style and plain IMAP, with the edge cases listed in its docstring. The TLS
-tests run a scripted IMAP server on 127.0.0.1 with certificates that `openssl` makes for the run.
+two shapes, Gmail-style and plain IMAP, with the edge cases listed in its docstring.
+`mail_archive.demo.mailbox` builds the whole demo mailbox that `--demo` runs on, synced and
+partly archived, in a directory a test chooses. The TLS tests run a scripted IMAP server on
+127.0.0.1 with certificates that `openssl` makes for the run.
 
 Lint and the suite also fail on a bidirectional control character (U+202A–U+202E, U+2066–U+2069),
 which can make code and text display differently from what they do (CVE-2021-42574, "Trojan
@@ -678,6 +732,7 @@ mail-archive/
 ├── src/mail_archive/
 │   ├── __init__.py      version
 │   ├── __main__.py      python -m mail_archive
+│   ├── backends.py      what a run works on: config, data dir, passwords, sessions; --demo swaps them
 │   ├── cli.py           command-line entry point and the account commands
 │   ├── config.py        config.toml: where things live, accounts, presets, comment-keeping edits
 │   ├── credentials.py   passwords: the keychain, or a password_cmd
@@ -698,7 +753,8 @@ mail-archive/
 │   │   └── vault.py     the vault: file and folder names, safe writes, doctor, rebuild-index
 │   ├── demo/
 │   │   ├── fake_server.py  an in-memory IMAP server, for tests and --demo
-│   │   └── generator.py    synthetic mail for the tests, benchmarks and demo mailbox
+│   │   ├── generator.py    synthetic mail for the tests, benchmarks and demo mailbox
+│   │   └── mailbox.py      the demo mailbox: two accounts on fake servers, with a vault of their own
 │   └── tui/app.py       the Textual app
 ├── tests/               pytest suite: core/, demo/, the IMAP contract suite in contract/, the benchmarks in bench/, and the Dovecot harness in integration/
 ├── docs/                design and decisions
@@ -740,7 +796,8 @@ uv tool uninstall mail-archive
 ```
 
 Outside this folder, the app keeps three things, plus a keychain item for each account whose
-password it saved:
+password it saved. A `--demo` run keeps nothing: it deletes its own directory when it ends, and
+the next one removes any that a run killed outright left.
 
 | What | Where | Holds |
 |---|---|---|

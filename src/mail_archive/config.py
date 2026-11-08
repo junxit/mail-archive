@@ -24,9 +24,16 @@ directory as ``Local/Imported/``.
 Unknown keys are errors, so a misspelled setting is reported instead of silently ignored. A new
 setting must be added to the validation here.
 
+The functions that read or change the file, and the vault's lock, take the run's paths, from
+:class:`mail_archive.backends.Backends`, with no default, so that a ``--demo`` run can't reach
+the real ones by leaving an argument out: the file, the lock's directory, and the vault to use
+when the file names none or doesn't exist. :func:`config_path`, :func:`data_dir` and
+:func:`default_vault` are where the real ones are, for the run that isn't a demo. A demo run's
+file must exist and name its vault (``required``), and one that doesn't is refused.
+
 Typical usage example:
 
-    config = load_config()
+    config = load_config(backends.config_path, default_vault=backends.default_vault)
     for account in config.accounts:
         print(account.id, account.host, account.port)
 """
@@ -54,7 +61,6 @@ from tomlkit.toml_document import TOMLDocument
 
 from mail_archive.core.db import DatabaseError
 from mail_archive.core.files import write_atomically
-from mail_archive.core.sync import LOCK_DIR
 from mail_archive.core.text import safe_line
 from mail_archive.core.vault import (
     DB_FILE,
@@ -92,12 +98,18 @@ _EMAIL = re.compile(r"[^@\s]+@[^@\s]+")
 _HOST = re.compile(r"[^\s/]+")
 _COLOR = re.compile(r"#[0-9a-fA-F]{6}")
 
+#: A new config file, before its first account: :func:`_new_file` fills in the vault.
 _NEW_FILE = """\
 # mail-archive settings. Passwords never go in this file: each account's password is in
 # the keychain, or comes from its password_cmd.
 
-vault = "~/MailArchive"
+vault = {vault}
 """
+
+#: Why a run that needs its config file (``required``) refuses one that doesn't exist, or one
+#: that names no vault.
+_NEEDED = "doesn't exist, and this run needs it"
+_VAULT_NEEDED = "missing, and this run needs the file to name the vault"
 
 logger = logging.getLogger(__name__)
 
@@ -476,11 +488,21 @@ def make_account(fields: Mapping[str, object]) -> Account:
     )
 
 
-def load_config(path: Path | None = None, *, check_vault: bool = True) -> Config:
+def load_config(
+    path: Path, *, default_vault: Path, required: bool = False, check_vault: bool = True
+) -> Config:
     """Read and check the config file. A missing file gives the defaults and no accounts.
 
     Args:
-        path: The file to read; the default is :func:`config_path`.
+        path: The file to read: the run's (:attr:`mail_archive.backends.Backends.config_path`),
+            which is :func:`config_path` unless the run is a demo. It has no default, so that
+            no caller reads the real file by leaving it out.
+        default_vault: The vault when the file names none, or doesn't exist: the run's
+            (:attr:`mail_archive.backends.Backends.default_vault`), which is the function
+            :func:`default_vault` unless the run is a demo. It has no default either, so that no
+            caller falls back on the real vault by leaving it out.
+        required: Refuse a file that doesn't exist or names no vault, rather than read it as
+            the defaults, as a demo run does (``Backends.config_required``).
         check_vault: Also check that the file lists every account whose mail the vault holds,
             as :func:`check_vault_accounts` does.
 
@@ -488,15 +510,19 @@ def load_config(path: Path | None = None, *, check_vault: bool = True) -> Config
         The settings. Its ``warnings`` say if other users can read or change the file.
 
     Raises:
-        ConfigError: If the file can't be read or isn't valid, or leaves out an account whose
-            mail the vault holds. The message names the file, the key and the problem.
+        ConfigError: If the file can't be read or isn't valid, leaves out an account whose
+            mail the vault holds, or, when ``required``, doesn't exist or names no vault. The
+            message names the file, the key and the problem.
     """
-    path = path or config_path()
     text = _read(path)
     if text is None:
-        config = Config(path=path, vault=default_vault())
+        if required:
+            raise ConfigError(path, None, _NEEDED)
+        config = Config(path=path, vault=default_vault)
     else:
-        config = _from_data(_parse(text, path), path)
+        config = _from_data(
+            _parse(text, path), path, default_vault=default_vault, required=required
+        )
         warnings = _permission_warnings(path)
         for warning in warnings:
             logger.warning("%s", warning)
@@ -629,7 +655,9 @@ def _user_case_note(recorded: str, given: str) -> str:
     return ""
 
 
-def add_account(account: Account, path: Path | None = None) -> RetiredAccount | None:
+def add_account(
+    account: Account, path: Path, *, default_vault: Path, required: bool = False
+) -> RetiredAccount | None:
     """Add an account after the others, creating the config file if there isn't one.
 
     An account added under a retired id carries on with that id's mail in the vault, and the id
@@ -638,18 +666,25 @@ def add_account(account: Account, path: Path | None = None) -> RetiredAccount | 
 
     Args:
         account: The account to add.
-        path: The config file; the default is :func:`config_path`.
+        path: The run's config file (:attr:`mail_archive.backends.Backends.config_path`). It
+            has no default, so that no caller edits the real file by leaving it out.
+        default_vault: The vault when the file names none, or doesn't exist, which a new file
+            then names: the run's, as for :func:`load_config`, with no default either.
+        required: Refuse a file that doesn't exist or names no vault, as :func:`load_config`
+            does.
 
     Returns:
         The retirement it ended, if the id was retired; else None.
 
     Raises:
         ConfigError: If the file isn't valid, already has an account with this id, or can't be
-            written; if the id is retired for another user or server; or if ``vault.db`` can't
-            be read. The file is left as it was.
+            written; if the id is retired for another user or server; if ``vault.db`` can't be
+            read; or, when ``required``, if the file doesn't exist or names no vault. The file
+            is left as it was.
     """
-    path = path or config_path()
-    document, before, config, existed = _open_for_edit(path)
+    document, before, config, existed = _open_for_edit(
+        path, default_vault=default_vault, required=required
+    )
     if any(existing.id == account.id for existing in config.accounts):
         raise ConfigError(
             path, "accounts", f"there's already an account with the id {account.id!r}"
@@ -669,7 +704,8 @@ def add_account(account: Account, path: Path | None = None) -> RetiredAccount | 
         name: value for name, value in dataclasses.asdict(account).items() if value is not None
     }
     _append_account(document, fields)
-    _save(document, path, {**before, "accounts": [*before.get("accounts", []), fields]}, existed)
+    expected = {**before, "accounts": [*before.get("accounts", []), fields]}
+    _save(document, path, expected, existed, default_vault=default_vault)
     logger.info("added account %s (%s) to %s", account.id, account.email, path)
     if retired is not None:
         # After the file is saved, so that the id is never both unlisted and not retired. If
@@ -683,7 +719,7 @@ def add_account(account: Account, path: Path | None = None) -> RetiredAccount | 
 
 
 def remove_account(
-    account_id: str, path: Path | None = None
+    account_id: str, path: Path, *, lock_dir: Path, default_vault: Path, required: bool = False
 ) -> tuple[Account, RetiredAccount | None]:
     """Remove an account from the config file, leaving the keychain alone.
 
@@ -698,7 +734,14 @@ def remove_account(
 
     Args:
         account_id: The id of the account to remove.
-        path: The config file; the default is :func:`config_path`.
+        path: The run's config file (:attr:`mail_archive.backends.Backends.config_path`).
+        lock_dir: The directory of the vault's lock file: the ``locks/`` of the run's app data
+            dir (:attr:`mail_archive.backends.Backends.data_dir`). Neither has a default, so that
+            no caller reaches the real ones by leaving one out.
+        default_vault: The vault when the file names none: the run's, as for
+            :func:`load_config`, with no default either.
+        required: Refuse a file that doesn't exist or names no vault, as :func:`load_config`
+            does.
 
     Returns:
         The account that was removed, and its id's retirement if the vault holds mail under
@@ -708,17 +751,18 @@ def remove_account(
         ConfigError: If the file isn't valid, has no account with this id, or can't be
             written; if it can't be told whether the vault holds the account's mail, as when
             the vault's drive isn't connected or mounted, ``/etc/fstab`` can't be read, or
-            ``vault.db`` is lost; or if another command is using the vault. The file is left as
-            it was.
+            ``vault.db`` is lost; if another command is using the vault; or, when ``required``,
+            if the file doesn't exist or names no vault. The file is left as it was.
     """
-    path = path or config_path()
-    document, before, config, existed = _open_for_edit(path)
+    document, before, config, existed = _open_for_edit(
+        path, default_vault=default_vault, required=required
+    )
     index = next((n for n, account in enumerate(config.accounts) if account.id == account_id), None)
     if index is None:
         raise ConfigError(path, "accounts", f"there's no account with the id {account_id!r}")
     removed = config.accounts[index]
     try:
-        with hold_vault_lock(config.vault, data_dir() / LOCK_DIR):
+        with hold_vault_lock(config.vault, lock_dir):
             # Retired before the file is saved, so the id is never both unlisted and not retired.
             retired = None
             if account_id in archived_accounts(config.vault, strict=True):
@@ -739,7 +783,7 @@ def remove_account(
                 ]
             else:
                 del expected["accounts"]
-            _save(document, path, expected, existed)
+            _save(document, path, expected, existed, default_vault=default_vault)
     except (VaultError, VaultBusy) as error:
         raise ConfigError(path, "vault", f"can't remove account {account_id!r}: {error}") from None
     except (sqlite3.Error, DatabaseError) as error:
@@ -771,21 +815,25 @@ def _parse(text: str, path: Path) -> dict[str, object]:
         raise ConfigError(path, None, f"isn't valid TOML: {error}") from None
 
 
-def _from_data(data: Mapping[str, object], path: Path) -> Config:
+def _from_data(
+    data: Mapping[str, object], path: Path, *, default_vault: Path, required: bool
+) -> Config:
     for key in data:
         if key not in _SETTINGS:
             raise ConfigError(path, key, f"unknown key; the file can have {', '.join(_SETTINGS)}")
     return Config(
         path=path,
-        vault=_vault(data.get("vault"), path),
+        vault=_vault(data.get("vault"), path, default_vault=default_vault, required=required),
         accounts=_accounts(data.get("accounts", []), path),
         keys=_keys(data.get("keys", {}), path),
     )
 
 
-def _vault(value: object, path: Path) -> Path:
+def _vault(value: object, path: Path, *, default_vault: Path, required: bool) -> Path:
     if value is None:
-        return default_vault()
+        if required:
+            raise ConfigError(path, "vault", _VAULT_NEEDED)
+        return default_vault
     try:
         text = _string(value)
     except _Invalid as error:
@@ -844,17 +892,22 @@ def _permission_warnings(path: Path) -> tuple[str, ...]:
     )
 
 
-def _open_for_edit(path: Path) -> tuple[TOMLDocument, dict[str, object], Config, bool]:
+def _open_for_edit(
+    path: Path, *, default_vault: Path, required: bool
+) -> tuple[TOMLDocument, dict[str, object], Config, bool]:
     """Read the file for an edit: its document, data and settings, and whether it exists.
 
-    An invalid file is never edited. A missing one starts from a short template.
+    An invalid file is never edited. A missing one starts from a short template, which names
+    ``default_vault``, unless the file is ``required``.
     """
     text = _read(path)
     existed = text is not None
     if text is None:
-        text = _NEW_FILE
+        if required:
+            raise ConfigError(path, None, _NEEDED)
+        text = _new_file(default_vault)
     data = _parse(text, path)
-    config = _from_data(data, path)
+    config = _from_data(data, path, default_vault=default_vault, required=required)
     try:
         document = tomlkit.parse(text)
     except tomlkit.exceptions.TOMLKitError as error:
@@ -862,8 +915,21 @@ def _open_for_edit(path: Path) -> tuple[TOMLDocument, dict[str, object], Config,
     return document, data, config, existed
 
 
+def _new_file(vault: Path) -> str:
+    """Give the text of a new config file, naming its vault: under ``~`` when it is in the home
+    directory, as ``~/MailArchive``."""
+    home = Path.home()
+    named = f"~/{vault.relative_to(home).as_posix()}" if vault.is_relative_to(home) else str(vault)
+    return _NEW_FILE.format(vault=tomlkit.string(named).as_string())
+
+
 def _save(
-    document: TOMLDocument, path: Path, expected: Mapping[str, object], existed: bool
+    document: TOMLDocument,
+    path: Path,
+    expected: Mapping[str, object],
+    existed: bool,
+    *,
+    default_vault: Path,
 ) -> None:
     """Write an edited document, but only if reading it back gives exactly the expected data."""
     text = tomlkit.dumps(document)
@@ -877,7 +943,9 @@ def _save(
             None,
             "couldn't be edited without changing other settings, so it was left as it was",
         )
-    _from_data(written, path)  # An Account built by hand may not be valid.
+    # An Account built by hand may not be valid. Whether the file must name the vault was
+    # checked as it was opened, and the edit leaves the vault as it was.
+    _from_data(written, path, default_vault=default_vault, required=False)
     if existed:
         mode = stat.S_IMODE(path.stat().st_mode)
     else:

@@ -87,6 +87,46 @@ def delete_password(user: str) -> bool:
     return True
 
 
+class Keychain:
+    """The OS keychain, as the store the account commands keep passwords in
+    (:class:`~mail_archive.backends.PasswordStore`).
+
+    Attributes:
+        where: ``"the keychain"``, for messages.
+    """
+
+    where = "the keychain"
+
+    def store(self, user: str, password: str) -> None:
+        """Save a password in the keychain, as :func:`store_password` does.
+
+        Args:
+            user: The account id.
+            password: The password.
+
+        Raises:
+            CredentialError: If the keychain can't be used.
+        """
+        try:
+            store_password(user, password)
+        finally:
+            del password  # Keep it out of tracebacks that show local variables.
+
+    def delete(self, user: str) -> bool:
+        """Delete a password from the keychain, as :func:`delete_password` does.
+
+        Args:
+            user: The account id.
+
+        Returns:
+            True if a password was deleted, False if the keychain had none.
+
+        Raises:
+            CredentialError: If the keychain can't be used.
+        """
+        return delete_password(user)
+
+
 def get_password(account: Account, *, timeout: float = PASSWORD_CMD_TIMEOUT) -> str:
     """Return an account's password, from its ``password_cmd`` or else from the keychain.
 

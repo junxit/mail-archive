@@ -24,10 +24,10 @@ separate class (docs/decisions.md, D9, invariant 7).
 :class:`ImapCommandError` when the server refuses a command. Opening a session on a real server
 can also raise :class:`ImapLoginError`.
 
-The helpers at the end (:func:`decode_text`, :func:`unfold`, :func:`parse_date`,
-:func:`parse_header_fields`, :func:`message_id_fields` and :func:`first_message_id`) turn header
-values as servers send them into model values. Every implementation uses them, so they all
-decode the same way.
+The helpers at the end (:func:`decode_text`, :func:`decode_bytes`, :func:`unfold`,
+:func:`parse_date`, :func:`parse_header_fields`, :func:`message_id_fields` and
+:func:`first_message_id`) turn header values as servers send them into model values. Every
+implementation uses them, so they all decode the same way.
 """
 
 import codecs
@@ -373,21 +373,23 @@ _ENCODED_RUN = re.compile(rf"{_ENCODED_WORD}(?:\s*{_ENCODED_WORD})*")
 _UNSAFE_CODECS = frozenset({"raw-unicode-escape", "unicode-escape", "idna", "undefined"})
 
 
-def _decode_word(chunk: bytes | str, charset: str | None) -> str:
-    """Decode one chunk from :func:`email.header.decode_header`.
+def decode_bytes(data: bytes, charset: str) -> str:
+    """Decode bytes in the charset that mail names for them, as :func:`decode_text` decodes an
+    encoded word, so that decoding never fails.
+
+    Undecodable bytes become U+FFFD. A charset that is unknown, isn't a text encoding, or would
+    decode escape sequences such as ``\\u202e`` into the characters they stand for, is read as
+    UTF-8 instead. An unpaired surrogate, which a charset such as UTF-7 can decode to, becomes
+    U+FFFD too. The result is untrusted text (docs/decisions.md, D20).
 
     Args:
-        chunk: The chunk's bytes, or text when the value had no encoded words.
-        charset: The chunk's charset, or None for the white space between encoded words.
+        data: The bytes.
+        charset: The charset the mail names, such as ``iso-8859-1``. It may name a language
+            after a ``*``, as RFC 2231 allows: ``utf-8*en``.
 
     Returns:
-        The chunk's text. Undecodable bytes become U+FFFD. A charset that is unknown, isn't a
-        text encoding, or would decode escape sequences is read as UTF-8 instead.
+        The text.
     """
-    if isinstance(chunk, str):
-        return chunk
-    if charset is None:
-        return chunk.decode("latin-1")
     # RFC 2231 lets an encoded word name a language after the charset: utf-8*en.
     name = charset.partition("*")[0]
     try:
@@ -399,10 +401,28 @@ def _decode_word(chunk: bytes | str, charset: str | None) -> str:
     if codec in _UNSAFE_CODECS:
         codec = "utf-8"
     try:
-        return chunk.decode(codec, "replace")
+        text = data.decode(codec, "replace")
     except LookupError, UnicodeError:
         # Not a text encoding, or one that can't replace what it can't read.
-        return chunk.decode("utf-8", "replace")
+        text = data.decode("utf-8", "replace")
+    return replace_surrogates(text)
+
+
+def _decode_word(chunk: bytes | str, charset: str | None) -> str:
+    """Decode one chunk from :func:`email.header.decode_header`.
+
+    Args:
+        chunk: The chunk's bytes, or text when the value had no encoded words.
+        charset: The chunk's charset, or None for the white space between encoded words.
+
+    Returns:
+        The chunk's text, decoded by :func:`decode_bytes`.
+    """
+    if isinstance(chunk, str):
+        return chunk
+    if charset is None:
+        return chunk.decode("latin-1")
+    return decode_bytes(chunk, charset)
 
 
 def _decode_run(match: re.Match[str]) -> str:

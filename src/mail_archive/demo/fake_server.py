@@ -61,6 +61,7 @@ from mail_archive.core.imap import (
     ImapCommandError,
     ImapConnectionError,
     ImapError,
+    decode_bytes,
     decode_text,
     first_message_id,
     iter_header_fields,
@@ -1866,6 +1867,12 @@ def _body_part(part: Message) -> BodyPart:
 def _params(part: Message, header: str) -> dict[str, str]:
     """Read a header's parameters, joining RFC 2231 continuations as servers do.
 
+    A value in a charset, such as ``name*=utf-8''r%C3%A9sum%C3%A9.txt``, is decoded as
+    :func:`~mail_archive.core.imap.decode_text` decodes an encoded word, so that a charset that
+    can't decode, such as ``undefined`` or ``idna``, or one that would decode escape sequences,
+    such as ``unicode-escape``, never makes a fetch fail or forge a character: the value is
+    read as UTF-8 instead.
+
     Args:
         part: The parsed part.
         header: ``"content-type"`` or ``"content-disposition"``.
@@ -1874,4 +1881,23 @@ def _params(part: Message, header: str) -> dict[str, str]:
         The parameters, by name.
     """
     found = part.get_params(header=header) or []
-    return {name: collapse_rfc2231_value(value) for name, value in found[1:]}
+    return {name: _param_value(value) for name, value in found[1:]}
+
+
+def _param_value(value: str | tuple[str | None, str | None, str]) -> str:
+    """Turn one parameter's value, as :meth:`email.message.Message.get_params` gives it, into
+    text.
+
+    Args:
+        value: The value, or for RFC 2231 its charset, language and text.
+
+    Returns:
+        The text.
+    """
+    if not isinstance(value, tuple):
+        return collapse_rfc2231_value(value)
+    charset, _language, text = value
+    # The text back into the bytes it was percent-encoded from, as collapse_rfc2231_value()
+    # does, with its fallback of us-ascii when the email package couldn't read the charset.
+    data = bytes(text, "raw-unicode-escape")
+    return decode_bytes(data, "us-ascii" if charset is None else charset)

@@ -12,6 +12,7 @@ from mail_archive.core.imap import (
     ImapCommandError,
     ImapConnectionError,
     ImapError,
+    decode_bytes,
     decode_text,
     first_message_id,
     iter_header_fields,
@@ -102,6 +103,35 @@ def test_decode_text_keeps_text_between_encoded_words() -> None:
 def test_decode_text_never_fails_or_decodes_escapes(value: str, expected: str) -> None:
     """Hostile header text can't raise, and can't turn into control characters."""
     assert decode_text(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("data", "charset", "expected"),
+    [
+        (b"r\xe9sum\xe9", "iso-8859-1", "résumé"),
+        (b"caf\xc3\xa9", "utf-8*en", "café"),
+        (b"\xff\xfea\x00", "utf-16", "a"),
+        # Unknown, not a text encoding, or special to Python: read as UTF-8.
+        (b"caf\xc3\xa9", "x-unknown", "café"),
+        (b"caf\xc3\xa9", "", "café"),
+        (b"abc", "rot13", "abc"),
+        (b"abc", "zlib", "abc"),
+        (b"abc", "undefined", "abc"),
+        (b"abc", "idna", "abc"),
+        (b"\\u202e", "unicode-escape", "\\u202e"),
+        (b"\\u202e", "raw_unicode_escape", "\\u202e"),
+        (b"hi", "utf-8\x00", "hi"),
+        (b"hi", "utf-8" + chr(0xE9), "hi"),
+        # Undecodable bytes and unpaired surrogates become U+FFFD.
+        (b"caf\xff", "utf-8", "caf" + chr(0xFFFD)),
+        (b"+2AA-", "utf-7", chr(0xFFFD)),
+    ],
+)
+def test_decode_bytes_never_fails_or_decodes_escapes(
+    data: bytes, charset: str, expected: str
+) -> None:
+    """Bytes in any charset that mail can name decode as an encoded word in it would."""
+    assert decode_bytes(data, charset) == expected
 
 
 def test_decode_text_replaces_unpaired_surrogates() -> None:
