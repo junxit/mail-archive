@@ -420,6 +420,11 @@ def _demo_size(text: str) -> int:
 #: search's own options, and whether each takes a value.
 _SEARCH_OPTIONS = {"-h": False, "--help": False, "--account": True, "--limit": True}
 
+#: The most messages a search shows, whatever --limit says: more than any mailbox holds, so the
+#: same as every match, and far below SQLite's largest integer, which a search's page and the
+#: one more it reads, to tell whether more match, must fit in.
+_MOST_HITS = 10**12
+
 
 def _command_at(arguments: Sequence[str], parser: argparse.ArgumentParser) -> int | None:
     """Find where the command is among the arguments: the first that isn't an option, nor the
@@ -433,10 +438,9 @@ def _command_at(arguments: Sequence[str], parser: argparse.ArgumentParser) -> in
         The command's place, or None when there's none.
     """
     takes_value = {
-        option
+        option: action.nargs != 0
         for action in parser._actions  # noqa: SLF001 - argparse lists its options nowhere else
         for option in action.option_strings
-        if action.nargs != 0
     }
     place = 0
     while place < len(arguments):
@@ -444,13 +448,11 @@ def _command_at(arguments: Sequence[str], parser: argparse.ArgumentParser) -> in
         if word == "--" or word[:1] != "-":
             return None if word == "--" else place
         name = word.split("=", 1)[0]
-        # A unique prefix of a long option stands for it, as argparse allows.
-        named = [option for option in takes_value if option == name] or (
-            [option for option in takes_value if option.startswith(name)]
-            if name.startswith("--")
-            else []
-        )
-        place += 2 if len(named) == 1 and "=" not in word else 1
+        # An option's own name, else a unique prefix of a long option, as argparse allows.
+        named = [name] if name in takes_value else []
+        if not named and name.startswith("--"):
+            named = [option for option in takes_value if option.startswith(name)]
+        place += 2 if len(named) == 1 and takes_value[named[0]] and "=" not in word else 1
     return None
 
 
@@ -1120,6 +1122,7 @@ def _search(args: argparse.Namespace, backends: Backends) -> int:
         _chosen(config, args.account, config.path)
     if args.limit < 1:
         raise _UsageError("--limit must be at least 1")
+    limit = min(args.limit, _MOST_HITS)
     if not args.query:
         raise _UsageError("search needs a query, such as: mail-archive search 'from:ines lunch'")
     try:
@@ -1134,9 +1137,9 @@ def _search(args: argparse.Namespace, backends: Backends) -> int:
         with attach_vault(cache, vault):
             if vault is not None:
                 _index_before_searching(cache, vault)
-            results = search(cache, query, account=args.account, limit=args.limit)
+            results = search(cache, query, account=args.account, limit=limit)
             known = sweeps(cache)
-    _print_hits(results, known, args.limit)
+    _print_hits(results, known, limit)
     return 0
 
 

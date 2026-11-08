@@ -149,6 +149,21 @@ def test_limit_shows_the_newest_and_says_more_match(
     assert main(["search", "--limit", "0", "x"]) == 2
 
 
+def test_a_limit_past_any_mailbox_shows_every_match(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A --limit too big for SQLite's integers, even SQLite's largest, which leaves no room for
+    the one more a search reads, is the same as every match."""
+    capsys.readouterr()
+    assert main(["search", "example"]) == 0
+    every = capsys.readouterr().out
+    for limit in (2**63 - 1, 10**30):
+        assert main(["search", "--limit", str(limit), "example"]) == 0
+        out = capsys.readouterr()
+        assert out.out == every
+        assert "more match" not in out.err
+
+
 def test_an_unknown_account_is_an_error(
     server: FakeImapServer, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -382,6 +397,18 @@ def test_options_before_search_keep_their_values() -> None:
     ]  # fmt: skip
     args = parser.parse_args(arranged)
     assert (args.demo_size, args.demo_seed, args.query) == (20000, 7, ["-is:read", "x"])
+
+
+def test_an_option_named_in_full_is_never_another_s_prefix() -> None:
+    """A flag whose name begins the only option that takes a value, as --demo begins
+    --demo-size, is that flag, as argparse reads it: the word after it is the command."""
+    parser = cli.build_parser()
+    parser.add_argument("--demo", action="store_true")
+    parser.add_argument("--demo-size", type=int)
+    arranged = cli._query_after_dashes(["--demo", "search", "-is:read"], parser)
+    assert arranged == ["--demo", "search", "--", "-is:read"]
+    args = parser.parse_args(arranged)
+    assert (args.demo, args.demo_size, args.query) == (True, None, ["-is:read"])
 
 
 def test_archive_reports_before_it_indexes_and_indexing_never_fails_it(
