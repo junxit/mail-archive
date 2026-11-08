@@ -6,12 +6,14 @@ import os
 import re
 import signal
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 from textual.command import CommandPalette
 from textual.widgets import Header
 
+from mail_archive.core.db import CACHE, CACHE_FILE, connect, transaction
 from mail_archive.core.listing import SERVER, VAULT, Scope
 from mail_archive.core.state import Place
 from mail_archive.demo.mailbox import DemoMailbox
@@ -26,7 +28,7 @@ from mail_archive.tui.widgets.reader import ReaderPane
 from mail_archive.tui.widgets.sidebar import ScopeSwitch, Sidebar
 from mail_archive.tui.widgets.status_bar import StatusBar
 from tests.conftest import copy_demo
-from tests.tui.helpers import SIZE, add_keys, app_on, screen_text, settle
+from tests.tui.helpers import NOW, SIZE, add_keys, app_on, screen_text, settle
 
 #: Control characters a subject or name could carry, none of which may reach the terminal:
 #: C0 but tab and newline, DEL, C1, and the bidirectional controls U+202A to U+202E and U+2066
@@ -383,6 +385,30 @@ async def test_mail_text_reaches_the_screen_inert(demo_mailbox: DemoMailbox) -> 
             await pilot.press("j")
             await settle(pilot)
         assert found, "no subject with control characters in the demo's INBOX"
+
+
+async def test_the_header_says_how_old_stale_states_are(
+    demo_mailbox: DemoMailbox, tmp_path: Path
+) -> None:
+    """A folder whose last sync failed shows "as of" its last good one; fresh states say
+    nothing of their age (docs/PLAN.md §5.4)."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        assert not any(" as of " in line for line in screen_text(app))
+    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    synced = int(NOW.timestamp()) - 3 * 3600
+    with closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        with transaction(cache):
+            cache.execute(
+                "UPDATE folders SET stale = 1, last_complete_sweep = ? WHERE swept = 1", (synced,)
+            )
+    app = app_on(demo)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        header = app.query_one(ListHeader).header
+        assert header is not None and header.stale
+        assert any("as of 9:00 AM" in line for line in screen_text(app))
 
 
 async def test_an_error_reaches_the_screen_inert(
