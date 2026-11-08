@@ -7,7 +7,8 @@ Exit codes: 0 on success, 1 on an error, 2 on a usage error, and 130 when interr
 record's file is missing or changed, or the vault holds mail of an id the config neither lists
 nor has retired. ``search`` exits 0 whether or not anything matches, and 2 when the query can't
 be read. A ``--demo`` run that SIGTERM or SIGHUP stops ends by that signal once its demo is
-removed, as it would without the demo, so a shell reports 143 or 129.
+removed, as it would without the demo, so a shell reports 143 or 129; so does the TUI, demo or
+not, once it has restored the terminal.
 
 Every string from a server or from mail, folder names, vault paths, subjects, senders and error
 messages included, is printed through ``safe_line()``, which keeps it to one line
@@ -542,9 +543,10 @@ def _backends(args: argparse.Namespace) -> Iterator[Backends]:
     It is the user's own config file, app data dir, vault, keychain and servers, or with
     ``--demo`` the demo mailbox's: made for this run in a new temporary directory, which is
     removed when the run ends, on Ctrl-C, SIGTERM or SIGHUP too (docs/decisions.md, D12). After
-    SIGTERM or SIGHUP, once the directory is gone, the run ends by that signal. This is the only
-    place the two differ. A demo run checks the command's usage against the demo's config file
-    before it builds the rest, which takes seconds.
+    SIGTERM or SIGHUP, once the directory is gone, the run ends by that signal; so does a run,
+    demo or not, whose TUI stopped for one. This is the only place the two differ. A demo run
+    checks the command's usage against the demo's config file before it builds the rest, which
+    takes seconds.
 
     Yields:
         The run's backends.
@@ -564,11 +566,15 @@ def _backends(args: argparse.Namespace) -> Iterator[Backends]:
             passwords=Keychain(),
         )
         configure_logging(backends.data_dir, verbose=args.verbose)
-        yield backends
+        try:
+            yield backends
+        except SystemExit as error:  # The TUI stopped for a signal: end by it, as the demo does.
+            _end_by_signal(error)
+            raise
         return
     # Imported here, so that a run that isn't a demo doesn't pay for loading the demo mailbox,
     # with its generator and fake server.
-    from mail_archive.demo.mailbox import CLEANUP_SIGNALS, temporary_demo
+    from mail_archive.demo.mailbox import temporary_demo
 
     size = DEFAULT_SIZE if args.demo_size is None else args.demo_size
     seed = DEFAULT_SEED if args.demo_seed is None else args.demo_seed
@@ -592,13 +598,9 @@ def _backends(args: argparse.Namespace) -> Iterator[Backends]:
                 log.close()
     except SystemExit as error:
         # A SIGTERM or SIGHUP, which temporary_demo() raised as this so that its directory would
-        # be removed, as it now is. The run ends by the signal itself, as it would without the
-        # demo, rather than through Python's shutdown, which waits for every thread: after a
-        # terminal closes, the TUI's input thread can be left reading it, spinning forever.
-        signum = getattr(error, "signum", None)
-        if signum in CLEANUP_SIGNALS:
-            signal.signal(signum, signal.SIG_DFL)
-            signal.raise_signal(signum)
+        # be removed, as it now is, or which stopped the TUI. The run ends by the signal itself,
+        # as it would without the demo (_end_by_signal()).
+        _end_by_signal(error)
         raise
 
 
@@ -611,11 +613,52 @@ def _demo_notice(size: int, seed: int) -> str:
     )
 
 
+class _Signalled(SystemExit):
+    """The TUI stopped for SIGTERM or SIGHUP: the run ends by that signal, once
+    :func:`_backends` has cleaned up, as a demo's directory needs.
+
+    Attributes:
+        signum: The signal's number.
+    """
+
+    def __init__(self, signum: int) -> None:
+        """Make the exit for a signal.
+
+        Args:
+            signum: The signal's number.
+        """
+        super().__init__(128 + signum)
+        self.signum = signum
+
+
+#: The signals that end a run by their own default once it has cleaned up: those that close
+#: a terminal or ask a process to stop, which the TUI and the demo take for themselves.
+_ENDING_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
+
+
+def _end_by_signal(error: SystemExit) -> None:
+    """End the run by the signal an exit stands for, if it stands for one of ours.
+
+    Rather than through Python's shutdown, which waits for every thread: after a terminal
+    closes, the TUI's input thread can be left reading it, spinning forever (#5).
+
+    Args:
+        error: The exit.
+    """
+    signum = getattr(error, "signum", None)
+    if signum in _ENDING_SIGNALS:
+        signal.signal(signum, signal.SIG_DFL)
+        signal.raise_signal(signum)
+
+
 def _open_tui(backends: Backends) -> int:
     # Imported here so that the commands don't pay for loading Textual.
     from mail_archive.tui.app import MailArchiveApp
 
-    MailArchiveApp(backends).run()
+    app = MailArchiveApp(backends, _config(backends))
+    app.run()
+    if app.signalled is not None:  # Textual has restored the terminal by now.
+        raise _Signalled(app.signalled)
     return 0
 
 

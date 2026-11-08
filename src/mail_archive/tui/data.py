@@ -1,0 +1,232 @@
+"""The TUI's reads of the header cache and the vault, on a thread of their own (D6).
+
+The UI thread never touches the disk. :class:`MailData` owns one connection to ``cache.db``,
+with ``vault.db`` attached (:func:`~mail_archive.core.state.attach_vault`), which only its
+thread uses: :meth:`MailData.serve` runs in a Textual thread worker, opens both databases, then
+runs each function the UI hands it with :meth:`MailData.call`, one at a time, and hands back
+the result. A function is a core one, such as :func:`mail_archive.core.listing.page`, that takes
+the connection first.
+
+``vault.db`` is in rollback-journal mode, so a writer's commit, such as an archive job's
+(#29), can make a reader wait; on this thread that delays a page, never a key press.
+
+Typical usage example:
+
+    data = MailData(backends.data_dir, config.vault)
+    app.run_worker(data.serve, thread=True, exit_on_error=False)
+    rows = await data.call(listing.page, source, Scope.ALL)
+"""
+
+import asyncio
+import concurrent.futures
+import contextlib
+import queue
+import sqlite3
+import threading
+from collections.abc import Callable
+from contextlib import ExitStack
+from pathlib import Path
+from typing import Any
+
+from textual.worker import NoActiveWorker, get_current_worker
+
+from mail_archive.core.db import CACHE, CACHE_FILE
+from mail_archive.core.db import connect as connect_database
+from mail_archive.core.state import attach_vault
+from mail_archive.core.vault import MARKER, VaultError, _unreachable, archived_accounts, open_vault
+
+#: How often the thread looks up from an empty queue, to see whether it was cancelled.
+_POLL_SECONDS = 0.25
+
+
+class DataUnavailable(Exception):
+    """The mail can't be read: the vault is unreachable, or a database can't be opened."""
+
+
+class _Request:
+    """One function for the thread to run.
+
+    Attributes:
+        function: What to run, given the connection first.
+        args: Its other arguments.
+        future: Where its result goes.
+        wanted: Asked just before it runs: False skips it, as when the UI has moved on.
+    """
+
+    __slots__ = ("args", "function", "future", "wanted")
+
+    def __init__(
+        self,
+        function: Callable[..., Any],
+        args: tuple[Any, ...],
+        wanted: Callable[[], bool] | None,
+    ) -> None:
+        self.function = function
+        self.args = args
+        self.future: concurrent.futures.Future[Any] = concurrent.futures.Future()
+        self.wanted = wanted
+
+
+class MailData:
+    """The header cache and the vault, read on one thread.
+
+    Attributes:
+        data_dir: The app data dir, which holds ``cache.db``.
+        vault_root: The vault's directory, from the config file.
+    """
+
+    def __init__(self, data_dir: Path, vault_root: Path) -> None:
+        """Describe what to read. Nothing is opened until :meth:`serve` runs.
+
+        Args:
+            data_dir: The app data dir.
+            vault_root: The vault's directory.
+        """
+        self.data_dir = data_dir
+        self.vault_root = vault_root
+        self._queue: queue.Queue[_Request | None] = queue.Queue()
+        self._ready: concurrent.futures.Future[None] = concurrent.futures.Future()
+        self._stopped = threading.Event()
+        self._busy = threading.Event()
+        self._connection: sqlite3.Connection | None = None
+
+    def serve(self) -> None:
+        """Open both databases, then run what :meth:`call` hands over until :meth:`stop`.
+
+        This is the thread worker's body. Whatever goes wrong opening the mail goes to
+        :meth:`ready`'s waiter, as :class:`DataUnavailable`; whatever a function raises goes
+        to its caller. It also ends once its worker is cancelled, as Textual cancels every
+        worker when the app stops, however it stops, so that nothing waits on this thread.
+        """
+        try:
+            worker = get_current_worker()
+        except NoActiveWorker:  # Run on a thread of its own, as by a test.
+            worker = None
+        with ExitStack() as stack:
+            try:
+                cache = self._open(stack)
+            except Exception as error:  # Every reason the mail can't be read reaches the UI.
+                self._ready.set_exception(DataUnavailable(_why(error)))
+                self._fail_waiting()
+                return
+            self._ready.set_result(None)
+            while not self._stopped.is_set() and not (worker is not None and worker.is_cancelled):
+                try:
+                    request = self._queue.get(timeout=_POLL_SECONDS)
+                except queue.Empty:
+                    continue
+                if request is None:
+                    break
+                self._run(cache, request)
+        self._fail_waiting()
+
+    def _open(self, stack: ExitStack) -> sqlite3.Connection:
+        """Open the cache and attach the vault, as ``mail-archive search`` does.
+
+        Returns:
+            The cache's connection, with ``vault.db`` attached.
+
+        Raises:
+            VaultError: If the vault can't be reached, or holds mail it has no records of.
+        """
+        why = _unreachable(self.vault_root)
+        if why is not None:
+            raise VaultError(f"can't read the vault at {self.vault_root}: {why}")
+        archived_accounts(self.vault_root, strict=True)  # As for a vault with mail but no records.
+        vault = open_vault(self.vault_root) if (self.vault_root / MARKER).is_file() else None
+        self.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        cache = stack.enter_context(
+            contextlib.closing(connect_database(self.data_dir / CACHE_FILE, CACHE))
+        )
+        stack.enter_context(attach_vault(cache, vault))
+        self._connection = cache
+        stack.callback(self._forget_connection)
+        return cache
+
+    def _forget_connection(self) -> None:
+        """Stop :meth:`stop` interrupting a connection that is closing."""
+        self._connection = None
+
+    def _run(self, cache: sqlite3.Connection, request: _Request) -> None:
+        """Run one request, unless its caller no longer wants it."""
+        if request.wanted is not None and not request.wanted():
+            request.future.cancel()
+            return
+        if not request.future.set_running_or_notify_cancel():
+            return
+        self._busy.set()
+        try:
+            result = request.function(cache, *request.args)
+        except BaseException as error:  # The caller gets whatever it raised.
+            request.future.set_exception(error)
+        else:
+            request.future.set_result(result)
+        finally:
+            self._busy.clear()
+
+    def _fail_waiting(self) -> None:
+        """Cancel whatever is still queued, once nothing more will run."""
+        while True:
+            try:
+                request = self._queue.get_nowait()
+            except queue.Empty:
+                return
+            if request is not None:
+                request.future.cancel()
+
+    async def ready(self) -> None:
+        """Wait until the mail is open.
+
+        Raises:
+            DataUnavailable: If it can't be opened, saying why.
+        """
+        await asyncio.wrap_future(self._ready)
+
+    async def call[T](
+        self,
+        function: Callable[..., T],
+        *args: Any,
+        wanted: Callable[[], bool] | None = None,
+    ) -> T:
+        """Run a function on the thread, with the connection first, and wait for its result.
+
+        Args:
+            function: What to run, such as :func:`mail_archive.core.listing.page`.
+            *args: Its other arguments.
+            wanted: Asked on the thread just before it runs: False skips it, and the call
+                raises ``asyncio.CancelledError``.
+
+        Returns:
+            What it returned.
+
+        Raises:
+            DataUnavailable: If the mail couldn't be opened.
+            asyncio.CancelledError: If it was skipped, or the thread stopped first.
+            Exception: Whatever the function raised.
+        """
+        await self.ready()
+        if self._stopped.is_set():
+            raise asyncio.CancelledError
+        request = _Request(function, args, wanted)
+        self._queue.put(request)
+        return await asyncio.wrap_future(request.future)
+
+    @property
+    def idle(self) -> bool:
+        """Whether nothing is running or waiting to run, as tests wait for."""
+        return self._queue.empty() and not self._busy.is_set()
+
+    def stop(self) -> None:
+        """Have the thread finish what it is running, interrupting a long query, and close."""
+        self._stopped.set()
+        self._queue.put(None)
+        connection = self._connection
+        if connection is not None:
+            connection.interrupt()
+
+
+def _why(error: Exception) -> str:
+    """Say why the mail couldn't be opened, on one line."""
+    if isinstance(error, sqlite3.Error):
+        return f"the header cache or vault.db can't be read: {error}"
+    return str(error) or type(error).__name__

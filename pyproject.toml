@@ -40,9 +40,17 @@ dependencies = [
 dev = [
     "pytest==9.2.0",
     "pytest-asyncio==1.4.1.post1",
+    "pytest-textual-snapshot==1.1.0",
     "rich==15.0.0",
     "ruff==0.17.3",
 ]
+
+[tool.uv]
+# pytest-textual-snapshot 1.1.0, its latest release, pins syrupy 4.8.0, which declares
+# pytest<9 but runs under 9.2.0 (#7's snapshot tests, with -W error). The override keeps
+# pytest at the dev pin above for every package; change both together, and drop the override
+# once a release of the plugin allows pytest 9.
+override-dependencies = ["pytest==9.2.0"]
 
 [project.scripts]
 mail-archive = "mail_archive.cli:main"

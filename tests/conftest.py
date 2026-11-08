@@ -7,9 +7,11 @@ or depend on the machine's own ``/etc/fstab``.
 import itertools
 import logging
 import os
+import shutil
 from collections.abc import Iterable, Iterator, MutableMapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import keyring
 import pytest
@@ -17,6 +19,9 @@ from keyring.backend import KeyringBackend
 from keyring.errors import PasswordDeleteError
 
 from mail_archive.core import vault
+
+if TYPE_CHECKING:
+    from mail_archive.demo.mailbox import DemoMailbox
 
 
 class MemoryKeyring(KeyringBackend):
@@ -290,3 +295,51 @@ def escaped(path: Path) -> str:
         f"\\{ord(character):03o}" if character in " \t\n\\" else character
         for character in str(path)
     )
+
+
+#: The shared demo mailbox's size and seed: big enough that its folders hold mail of every state
+#: and fill a 40-line screen, small enough to build in a couple of seconds.
+DEMO_SIZE = 400
+DEMO_SEED = 11
+
+
+@pytest.fixture(scope="session")
+def demo_mailbox(tmp_path_factory: pytest.TempPathFactory) -> Iterator[DemoMailbox]:
+    """A demo mailbox built once for the session, for the tests that only read it: the list's
+    queries and the TUI (#7).
+
+    The home and XDG directories point elsewhere while it is built, as for every test. Tests
+    that change it work on a copy (:func:`copy_demo`).
+
+    Yields:
+        The demo, built: synced, partly archived, and with only-copy mail.
+    """
+    from mail_archive.demo.mailbox import DemoMailbox  # Only the tests that ask load the demo.
+
+    root = tmp_path_factory.mktemp("demo-mailbox")
+    with pytest.MonkeyPatch.context() as patch:
+        for name in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+            patch.setenv(name, str(root / "elsewhere" / name))
+        built = DemoMailbox(root / "demo", size=DEMO_SIZE, seed=DEMO_SEED)
+        built.build()
+    yield built
+
+
+def copy_demo(demo: DemoMailbox, root: Path) -> DemoMailbox:
+    """Copy a built demo mailbox into a directory, for a test that changes it.
+
+    Its config file names its vault by path, so the copy's is rewritten to name the copy's own.
+
+    Args:
+        demo: The demo.
+        root: Where the copy goes; it must not exist.
+
+    Returns:
+        The copy, which has no servers: tests of it only read its files.
+    """
+    from mail_archive.demo.mailbox import CONFIG_FILE, VAULT_DIR, DemoMailbox
+
+    shutil.copytree(demo.root, root, symlinks=True)
+    config = root / CONFIG_FILE
+    config.write_text(config.read_text().replace(str(demo.root / VAULT_DIR), str(root / VAULT_DIR)))
+    return DemoMailbox(root, size=demo.size, seed=demo.seed)

@@ -1,0 +1,1107 @@
+"""The message list: a folder's mail a page at a time, newest first, and the sidebar's folders.
+
+The TUI's list is virtual (docs/PLAN.md §6.1): it never loads a whole folder. It asks for the
+page it is about to show, and these functions read just that page from the header cache, with
+``vault.db`` attached (:func:`~mail_archive.core.state.attach_vault`), so memory stays flat
+however large the folder is. Nothing here imports Textual; the TUI calls it on a thread of its
+own (D6).
+
+**What a folder lists** (:class:`Source`). A folder's rows come from two sides:
+
+- the server side: its present rows in the header cache, the mail the last sync found there;
+- the vault side: the vault copies archived from it, by ``vault.db``'s folder rows.
+
+On Gmail, INBOX, Sent, Drafts, Important, Starred and the user's labels are views of All Mail
+(D2): their server side is All Mail's rows that carry the label (Starred: the ``\\Flagged``
+flag), and their vault side the copies archived from All Mail with that label.
+
+**The scope switch** (:class:`Scope`) picks which rows show:
+
+- ``all``: every server row, and each vault copy the server has no present copy of, which is
+  only copy (⊘) or, while the cache can't tell, in your vault with its server copy unknown;
+- ``server``: the server rows, server only (☁) or in your vault (▣);
+- ``vault``: the folder's vault copies, in your vault (▣) or only copy (⊘).
+
+So ``all`` shows each message once, as ``state.search()`` does; ``vault`` shows the vault's own
+rows for the folder, the files under its directory, which is how a message archived from this
+folder and since moved on the server shows here and not in its new folder.
+
+**Order.** Newest first by INTERNALDATE (D18), then server rows before vault rows, then the
+newest row first. Rows without an INTERNALDATE, such as a message whose headers sync couldn't
+read, come after every dated row. :class:`Edge` is a row's place in that order.
+
+**Pages.** :func:`page` reads the rows after an edge, the rows before one, or the rows at an
+offset. The first two are keyset queries: each side walks an index by date from the edge and
+stops once it has a page, so a page costs about the same anywhere in a folder of any size. The
+vault side reads no row older than the server side's last, once that side has a page. An
+offset is for a jump, as when the scroll bar is dragged: it reads every row before it, so the
+list uses it only when no neighbouring page is at hand.
+
+**States** come from :mod:`mail_archive.core.state`'s set-based queries, so the list and search
+agree. **Text** in a row (senders, subjects, folder names) is untrusted (D20): the TUI renders it
+through ``safe_line()``, as Rich ``Text``.
+
+Typical usage example:
+
+    with attach_vault(cache, vault):
+        folders = account_folders(cache, "work")
+        inbox = next(folder.source for folder in folders if folder.name == "INBOX")
+        rows = page(cache, inbox, Scope.ALL, limit=50)
+        more = page(cache, inbox, Scope.ALL, after=rows[-1].edge, limit=50)
+"""
+
+import heapq
+import json
+import re
+import sqlite3
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import NamedTuple
+
+from mail_archive.core.db import read_transaction
+from mail_archive.core.state import (
+    SERVER_BACKED_UP,
+    SERVER_IN_VAULT,
+    VAULT_ON_SERVER,
+    VAULT_ONLY_COPY,
+    VAULT_SCHEMA,
+    FolderCounts,
+    MessageState,
+    Sweep,
+    server_row_states,
+    sweeps,
+    vault_row_states,
+)
+
+#: The rows a page holds by default.
+PAGE = 50
+
+#: Each side of the list, in the order rows of the same date show: server rows first.
+SERVER = 0
+VAULT = 1
+
+#: The flags, as the header cache's JSON lists spell them.
+_SEEN = json.dumps("\\Seen")
+_FLAGGED = json.dumps("\\Flagged")
+
+#: The Maildir letter a vault file's name carries for each flag a view can filter on (D2).
+_LETTERS = {"\\Flagged": "F", "\\Seen": "S"}
+
+#: What a Gmail view of All Mail lists, by its folder's SPECIAL-USE attribute: the label its
+#: mail carries, or for Starred the flag. INBOX is a view of the ``\\Inbox`` label, and any
+#: other folder of the label of its name.
+_GMAIL_VIEWS: dict[str, tuple[str | None, str | None]] = {
+    "\\Sent": ("\\Sent", None),
+    "\\Drafts": ("\\Draft", None),
+    "\\Important": ("\\Important", None),
+    "\\Flagged": (None, "\\Flagged"),
+}
+
+
+class Scope(StrEnum):
+    """Which of a folder's rows the list shows: the sidebar's All / Server / Vault switch."""
+
+    ALL = "all"
+    SERVER = "server"
+    VAULT = "vault"
+
+
+@dataclass(frozen=True, slots=True)
+class Source:
+    """Where a folder's rows come from.
+
+    Attributes:
+        account: The account id.
+        name: The folder's name, as the server lists it, or as the vault knows it for a folder
+            the server no longer lists. Untrusted text (D20).
+        server_folder: The header cache's folder whose present rows are the server side; None
+            when the server lists no such folder.
+        vault_folders: ``vault.db``'s folder rows whose copies are the vault side.
+        label: On Gmail, only rows that carry this X-GM-LABELS label.
+        flag: On Gmail's Starred, only rows with this flag.
+    """
+
+    account: str
+    name: str
+    server_folder: int | None
+    vault_folders: tuple[int, ...] = ()
+    label: str | None = None
+    flag: str | None = None
+
+
+@dataclass(frozen=True, slots=True, order=True)
+class Edge:
+    """A row's place in the list's order.
+
+    Attributes:
+        date: Its INTERNALDATE, in Unix seconds, or None: undated rows come last.
+        kind: :data:`SERVER` or :data:`VAULT`.
+        id: Its row: in ``server_messages``, or in ``vault.db``'s ``messages``.
+    """
+
+    date: int | None
+    kind: int
+    id: int
+
+    @property
+    def key(self) -> tuple[bool, int, int, int]:
+        """What the list sorts by, ascending: dated before undated, newest, server, newest row."""
+        return (self.date is None, -(self.date or 0), self.kind, -self.id)
+
+
+@dataclass(frozen=True, slots=True)
+class Row:
+    """One message in the list.
+
+    Attributes:
+        kind: :data:`SERVER` for a header cache row, :data:`VAULT` for a vault copy.
+        id: Its row.
+        internal_date: Its INTERNALDATE, which orders it, or None.
+        date: What the list shows as its date: its INTERNALDATE; for a vault copy without one,
+            its cache row's, else its Date header's. None when nothing says.
+        from_name: Its sender's name, or None. Untrusted text (D20).
+        from_address: Its sender's address, or None. Untrusted text.
+        subject: Its subject, or None. Untrusted text.
+        unread: Whether it lacks ``\\Seen``. A row whose flags aren't known reads as read.
+        starred: Whether it has ``\\Flagged``.
+        attachment: Whether it has an attachment, as far as what was read of it says.
+        state: Where it lives.
+    """
+
+    kind: int
+    id: int
+    internal_date: int | None
+    date: int | None
+    from_name: str | None
+    from_address: str | None
+    subject: str | None
+    unread: bool
+    starred: bool
+    attachment: bool
+    state: MessageState
+
+    @property
+    def edge(self) -> Edge:
+        """Its place in the list's order."""
+        return Edge(self.internal_date, self.kind, self.id)
+
+
+@dataclass(frozen=True, slots=True)
+class Size:
+    """How many rows a folder lists in a scope.
+
+    Attributes:
+        rows: All of them.
+        dated: Those with an INTERNALDATE, which come first.
+    """
+
+    rows: int = 0
+    dated: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class Header:
+    """What the list's header says about a folder.
+
+    Attributes:
+        counts: Where its mail lives, as :func:`~mail_archive.core.state.folder_counts` counts
+            it. For a Gmail view, as of All Mail's last sync.
+        sweep: Its account's last complete sweep, or None before the first.
+    """
+
+    counts: FolderCounts
+    sweep: Sweep | None
+
+    @property
+    def stale(self) -> bool:
+        """Whether its states may be out of date: its last sync failed, is still going or never
+        finished, or its account doesn't read as completely swept, so "only copy" can't be
+        told."""
+        return self.counts.stale or self.sweep is None or not self.sweep.complete
+
+
+@dataclass(frozen=True, slots=True)
+class Folder:
+    """One folder in the sidebar.
+
+    Attributes:
+        account: The account id.
+        name: Its name, as the server lists it, or as the vault knows it. Untrusted text.
+        path: The levels of its name, outermost first, which nest it in the sidebar's tree.
+            Untrusted text.
+        special_use: Its SPECIAL-USE attribute, such as ``\\Sent``, or None.
+        source: Where its rows come from; None for a level that holds no mail of its own, such
+            as Gmail's ``[Gmail]``.
+        unread: How many of its messages on the server are unread.
+    """
+
+    account: str
+    name: str
+    path: tuple[str, ...]
+    special_use: str | None
+    source: Source | None
+    unread: int = 0
+
+    @property
+    def is_inbox(self) -> bool:
+        """Whether it is the account's INBOX, which IMAP names in any case."""
+        return self.name.upper() == "INBOX"
+
+
+@dataclass(frozen=True, slots=True)
+class Details:
+    """The headers the reader shows for a row (D18: the Date header, the sender's claim).
+
+    Every text field is untrusted (D20).
+
+    Attributes:
+        from_name: The sender's name, or None.
+        from_address: The sender's address, or None.
+        to: The To recipients, each a name (or None) and an address (or None).
+        cc: The Cc recipients, likewise.
+        recipients: For a vault copy whose cache row is gone, every To and Cc name and address
+            as one string, which is all its indexed body keeps; else None.
+        date: The Date header, in Unix seconds, or None.
+        subject: The subject, or None.
+    """
+
+    from_name: str | None = None
+    from_address: str | None = None
+    to: tuple[tuple[str | None, str | None], ...] = ()
+    cc: tuple[tuple[str | None, str | None], ...] = ()
+    recipients: str | None = None
+    date: int | None = None
+    subject: str | None = None
+
+
+# --- What each side reads ----------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _Side:
+    """One side of a folder's rows, for a scope: what its statements read.
+
+    Attributes:
+        kind: :data:`SERVER` or :data:`VAULT`.
+        rows: The FROM clause, which names the side's row ``s`` or ``v``.
+        where: The condition every row meets.
+        params: The condition's named parameters.
+    """
+
+    kind: int
+    rows: str
+    where: str
+    params: dict[str, object]
+
+    @property
+    def alias(self) -> str:
+        """The side's row alias."""
+        return "s" if self.kind == SERVER else "v"
+
+
+def _labeled(column: str) -> str:
+    """Build the test that a JSON list of labels holds ``:label``, never failing on bad JSON."""
+    return (
+        f"EXISTS (SELECT 1 FROM json_each(iif(json_valid({column}), {column}, '[]')) "  # noqa: S608
+        "WHERE value = :label)"
+    )
+
+
+def _server_side(source: Source) -> _Side | None:
+    """The server side of a folder: its present rows, with a view's label or flag.
+
+    Returns:
+        The side, or None when the server lists no such folder.
+    """
+    if source.server_folder is None:
+        return None
+    where = ["s.folder_id = :server_folder", "s.present = 1"]
+    params: dict[str, object] = {"server_folder": source.server_folder}
+    if source.label is not None:
+        where.append(_labeled("s.labels"))
+        params["label"] = source.label
+    if source.flag is not None:
+        where.append("instr(s.flags, :flag) > 0")
+        params["flag"] = json.dumps(source.flag)
+    return _Side(
+        SERVER,
+        "server_messages s JOIN folders f ON f.id = s.folder_id",
+        " AND ".join(where),
+        params,
+    )
+
+
+def _vault_side(source: Source, *, only_off_server: bool) -> _Side | None:
+    """The vault side of a folder: the copies archived from it whose files are there.
+
+    Args:
+        source: The folder.
+        only_off_server: Keep only the copies the server has no present copy of.
+
+    Returns:
+        The side, or None when the vault has no copies from the folder.
+    """
+    if not source.vault_folders:
+        return None
+    if len(source.vault_folders) == 1:
+        where = ["v.folder_id = :vault_folder"]
+        params: dict[str, object] = {"vault_folder": source.vault_folders[0]}
+    else:  # Rare: a folder rebuild-index found again, beside the one archiving made.
+        where = ["v.folder_id IN (SELECT value FROM json_each(:vault_folders))"]
+        params = {"vault_folders": json.dumps(list(source.vault_folders))}
+    where.append("v.missing_since IS NULL")
+    if source.label is not None:
+        where.append(_labeled("v.labels"))
+        params["label"] = source.label
+    if source.flag is not None:
+        letter = _LETTERS.get(source.flag)
+        if letter is None:
+            return None  # No vault file's name carries such a flag.
+        where.append("v.file_name GLOB :glob")
+        params["glob"] = f"*[:;]2,*{letter}*"
+    if only_off_server:
+        where.append(f"NOT {VAULT_ON_SERVER}")
+    return _Side(
+        VAULT,
+        f"{VAULT_SCHEMA}.messages v JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id",
+        " AND ".join(where),
+        params,
+    )
+
+
+def _sides(source: Source, scope: Scope) -> list[_Side]:
+    """The sides a scope reads.
+
+    Returns:
+        The sides, server first.
+    """
+    sides: list[_Side | None] = []
+    if scope is not Scope.VAULT:
+        sides.append(_server_side(source))
+    if scope is not Scope.SERVER:
+        sides.append(_vault_side(source, only_off_server=scope is Scope.ALL))
+    return [side for side in sides if side is not None]
+
+
+# --- Keyset pages -------------------------------------------------------------------------------
+
+
+def _tie(kind: int, edge_kind: int, alias: str, *, after: bool) -> str:
+    """Build the test for a row of a side dated as the edge is: whether it comes after (or
+    before) the edge in the list's order.
+
+    Returns:
+        A boolean SQL expression over the row and ``:edge_id``.
+    """
+    if kind != edge_kind:
+        return "1" if (kind > edge_kind) == after else "0"
+    return f"{alias}.id < :edge_id" if after else f"{alias}.id > :edge_id"
+
+
+def _read(
+    cache: sqlite3.Connection, side: _Side, condition: str, order: str, limit: int, **params: object
+) -> list[Edge]:
+    """Read some of a side's rows' places in the list.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached.
+        side: The side.
+        condition: What the rows must meet besides the side's own condition.
+        order: The ORDER BY clause, by the side's index.
+        limit: The most rows.
+        **params: The condition's parameters.
+
+    Returns:
+        The rows' places, in the order asked for.
+    """
+    a = side.alias
+    statement = (
+        f"SELECT {a}.internal_date, {a}.id FROM {side.rows} "  # noqa: S608 - built from constants
+        f"WHERE {side.where} AND {condition} ORDER BY {order} LIMIT :limit"
+    )
+    rows = cache.execute(statement, {**side.params, **params, "limit": limit})
+    return [Edge(date, side.kind, row_id) for date, row_id in rows]
+
+
+def _after(
+    cache: sqlite3.Connection,
+    side: _Side,
+    edge: Edge | None,
+    limit: int,
+    floor: int | None = None,
+) -> list[Edge]:
+    """Read a side's first rows after an edge, in the list's order.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached.
+        side: The side.
+        edge: The edge, or None for the side's first rows.
+        limit: The most rows.
+        floor: Read no dated row older than this, as another side has a page by then.
+
+    Returns:
+        The rows' places, in order.
+    """
+    a = side.alias
+    dated: list[Edge] = []
+    if edge is None or edge.date is not None:
+        conditions = [f"{a}.internal_date IS NOT NULL"]
+        params: dict[str, object] = {}
+        if edge is not None:
+            tie = _tie(side.kind, edge.kind, a, after=True)
+            conditions.append(
+                f"{a}.internal_date <= :edge_date AND ({a}.internal_date < :edge_date OR {tie})"
+            )
+            params.update(edge_date=edge.date, edge_id=edge.id)
+        if floor is not None:
+            conditions.append(f"{a}.internal_date >= :floor")
+            params["floor"] = floor
+        order = f"{a}.internal_date DESC, {a}.id DESC"
+        dated = _read(cache, side, " AND ".join(conditions), order, limit, **params)
+        if len(dated) == limit or floor is not None:
+            return dated
+    if edge is None or edge.date is not None:
+        condition, params = f"{a}.internal_date IS NULL", {}
+    elif side.kind != edge.kind:
+        if side.kind < edge.kind:
+            return []  # This side's undated rows all come before the edge.
+        condition, params = f"{a}.internal_date IS NULL", {}
+    else:
+        condition = f"{a}.internal_date IS NULL AND {a}.id < :edge_id"
+        params = {"edge_id": edge.id}
+    undated = _read(cache, side, condition, f"{a}.id DESC", limit - len(dated), **params)
+    return dated + undated
+
+
+def _before(
+    cache: sqlite3.Connection,
+    side: _Side,
+    edge: Edge | None,
+    limit: int,
+    ceiling: int | None = None,
+) -> list[Edge]:
+    """Read a side's last rows before an edge, nearest first: the list's order, reversed.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached.
+        side: The side.
+        edge: The edge, or None for the side's last rows.
+        limit: The most rows.
+        ceiling: Read no dated row newer than this, as another side has a page by then.
+
+    Returns:
+        The rows' places, nearest the edge first.
+    """
+    a = side.alias
+    undated: list[Edge] = []
+    if edge is None or edge.date is None:
+        if edge is None or side.kind < edge.kind:
+            condition, params = f"{a}.internal_date IS NULL", {}
+        elif side.kind > edge.kind:
+            condition, params = "0", {}
+        else:
+            condition = f"{a}.internal_date IS NULL AND {a}.id > :edge_id"
+            params = {"edge_id": edge.id}
+        if condition != "0":
+            undated = _read(cache, side, condition, f"{a}.id ASC", limit, **params)
+        if len(undated) == limit:
+            return undated
+    conditions = [f"{a}.internal_date IS NOT NULL"]
+    params = {}
+    if edge is not None and edge.date is not None:
+        tie = _tie(side.kind, edge.kind, a, after=False)
+        conditions.append(
+            f"{a}.internal_date >= :edge_date AND ({a}.internal_date > :edge_date OR {tie})"
+        )
+        params.update(edge_date=edge.date, edge_id=edge.id)
+    if ceiling is not None:
+        conditions.append(f"{a}.internal_date <= :ceiling")
+        params["ceiling"] = ceiling
+    order = f"{a}.internal_date ASC, {a}.id ASC"
+    dated = _read(cache, side, " AND ".join(conditions), order, limit - len(undated), **params)
+    return undated + dated
+
+
+def _merge_after(
+    cache: sqlite3.Connection, sides: Sequence[_Side], edge: Edge | None, limit: int
+) -> list[Edge]:
+    """Read the first rows after an edge, across the sides, in the list's order.
+
+    The first side reads its page first; a later side then reads no dated row older than the
+    first side's last, when the first side filled its page, since none could be on this page.
+    """
+    found: list[Edge] = []
+    floor: int | None = None
+    for number, side in enumerate(sides):
+        edges = _after(cache, side, edge, limit, floor if number else None)
+        found.extend(edges)
+        if number == 0 and len(edges) == limit and edges[-1].date is not None:
+            floor = edges[-1].date
+    return heapq.nsmallest(limit, found, key=lambda each: each.key)
+
+
+def _merge_before(
+    cache: sqlite3.Connection, sides: Sequence[_Side], edge: Edge | None, limit: int
+) -> list[Edge]:
+    """Read the last rows before an edge, across the sides, in the list's order."""
+    found: list[Edge] = []
+    ceiling: int | None = None
+    for number, side in enumerate(sides):
+        edges = _before(cache, side, edge, limit, ceiling if number else None)
+        found.extend(edges)
+        if number == 0 and len(edges) == limit and edges[-1].date is not None:
+            ceiling = edges[-1].date
+    nearest = heapq.nlargest(limit, found, key=lambda each: each.key)
+    return nearest[::-1]
+
+
+def _at(
+    cache: sqlite3.Connection, sides: Sequence[_Side], size: Size, offset: int, limit: int
+) -> list[Edge]:
+    """Read the rows at an offset, in the list's order, by reading past every row before it.
+
+    Returns:
+        The rows' places, in order.
+    """
+    if not sides:
+        return []
+    if offset < size.dated:
+        parts = [
+            f"SELECT {side.kind} AS kind, {side.alias}.id AS id, "  # noqa: S608 - constants
+            f"{side.alias}.internal_date AS date FROM {side.rows} "
+            f"WHERE {side.where} AND {side.alias}.internal_date IS NOT NULL"
+            for side in sides
+        ]
+        order = "date DESC, kind ASC, id DESC"
+        skip = offset
+    else:
+        parts = [
+            f"SELECT {side.kind} AS kind, {side.alias}.id AS id, NULL AS date "  # noqa: S608
+            f"FROM {side.rows} WHERE {side.where} AND {side.alias}.internal_date IS NULL"
+            for side in sides
+        ]
+        order = "kind ASC, id DESC"
+        skip = offset - size.dated
+    params: dict[str, object] = {}
+    for side in sides:
+        params.update(side.params)
+    statement = (
+        " UNION ALL ".join(parts) + f" ORDER BY {order} LIMIT :limit OFFSET :offset"  # noqa: S608
+    )
+    rows = cache.execute(statement, {**params, "limit": limit, "offset": skip}).fetchall()
+    found = [Edge(date, kind, row_id) for kind, row_id, date in rows]
+    if found and len(found) < limit and offset < size.dated:
+        found += _merge_after(cache, sides, found[-1], limit - len(found))  # The undated rows.
+    return found
+
+
+def page(
+    cache: sqlite3.Connection,
+    source: Source,
+    scope: Scope,
+    *,
+    after: Edge | None = None,
+    before: Edge | None = None,
+    offset: int | None = None,
+    size: Size | None = None,
+    limit: int = PAGE,
+) -> list[Row]:
+    """Read a page of a folder's rows, in the list's order, with their states.
+
+    Give at most one of ``after``, ``before`` and ``offset``; with none, the first page. Every
+    statement reads one snapshot of both databases.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached
+            (:func:`~mail_archive.core.state.attach_vault`).
+        source: The folder.
+        scope: Which of its rows.
+        after: Read the rows after this edge.
+        before: Read the rows before this edge: the page that ends just before it.
+        offset: Read the rows from this offset, counting from 0, by reading past those before.
+        size: The folder's size in the scope, from :func:`size`, which an offset needs; read
+            again when not given.
+        limit: The most rows.
+
+    Returns:
+        The rows, in order: fewer than ``limit`` at an end of the folder.
+
+    Raises:
+        ValueError: If more than one of ``after``, ``before`` and ``offset`` is given, or
+            ``limit`` is below 1 or ``offset`` below 0.
+    """
+    if sum(option is not None for option in (after, before, offset)) > 1:
+        raise ValueError("a page starts after an edge, ends before one, or is at an offset")
+    if limit < 1 or (offset is not None and offset < 0):
+        raise ValueError(f"no page with limit {limit} and offset {offset}")
+    sides = _sides(source, scope)
+    with read_transaction(cache):
+        if before is not None:
+            edges = _merge_before(cache, sides, before, limit)
+        elif offset is not None:
+            known = size if size is not None else _size(cache, sides)
+            edges = _at(cache, sides, known, offset, limit)
+        else:
+            edges = _merge_after(cache, sides, after, limit)
+        return _rows(cache, edges)
+
+
+def last_page(
+    cache: sqlite3.Connection, source: Source, scope: Scope, *, limit: int = PAGE
+) -> list[Row]:
+    """Read the last rows of a folder, in the list's order: the oldest, then the undated.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached.
+        source: The folder.
+        scope: Which of its rows.
+        limit: The most rows.
+
+    Returns:
+        The rows, in order.
+    """
+    sides = _sides(source, scope)
+    with read_transaction(cache):
+        return _rows(cache, _merge_before(cache, sides, None, limit))
+
+
+def size(cache: sqlite3.Connection, source: Source, scope: Scope) -> Size:
+    """Count a folder's rows in a scope, the list's length.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached.
+        source: The folder.
+        scope: Which of its rows.
+
+    Returns:
+        How many rows it lists, and how many of them are dated.
+    """
+    with read_transaction(cache):
+        return _size(cache, _sides(source, scope))
+
+
+def _size(cache: sqlite3.Connection, sides: Sequence[_Side]) -> Size:
+    """Count the rows of some sides."""
+    rows = dated = 0
+    for side in sides:
+        a = side.alias
+        statement = (
+            f"SELECT count(*), count({a}.internal_date) FROM {side.rows} "  # noqa: S608
+            f"WHERE {side.where}"
+        )
+        each, each_dated = cache.execute(statement, side.params).fetchone()
+        rows += each
+        dated += each_dated
+    return Size(rows, dated)
+
+
+# --- The rows themselves ------------------------------------------------------------------------
+
+#: A server row's indexed body "b", for a row whose headers sync couldn't read, which is all its
+#: headers can come from.
+_SERVER_BODY = """b.account = s.account AND (
+    (s.identity IS NOT NULL AND b.identity = s.identity)
+    OR (s.identity IS NULL AND b.uidvalidity = s.uidvalidity AND b.uid = s.uid
+        AND b.folder = (SELECT name FROM folders WHERE id = s.folder_id))
+)"""
+
+#: A vault row's indexed body "b", if any, by its key; and its cache row "o" where it was
+#: archived from, if the cache still has one, in that row's folder "g".
+_VAULT_JOINS = f"""JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id
+LEFT JOIN bodies b ON b.account = v.account AND (
+    (v.identity IS NOT NULL AND b.identity = v.identity)
+    OR (v.identity IS NULL AND vf.name IS NOT NULL AND v.uid IS NOT NULL
+        AND b.folder = vf.name AND b.uidvalidity = v.uidvalidity AND b.uid = v.uid)
+    OR (v.identity IS NULL AND (vf.name IS NULL OR v.uid IS NULL) AND b.sha256 = v.sha256)
+)
+LEFT JOIN folders g ON g.account = vf.account AND g.name = vf.name
+LEFT JOIN server_messages o
+    ON o.folder_id = g.id AND o.uidvalidity = v.uidvalidity AND o.uid = v.uid"""
+
+
+class _Fields(NamedTuple):
+    """What a row shows, besides its state: :class:`Row`'s fields of the same names."""
+
+    date: int | None
+    from_name: str | None
+    from_address: str | None
+    subject: str | None
+    unread: bool
+    starred: bool
+    attachment: bool
+
+
+def _flags(flags: str | None) -> tuple[bool, bool]:
+    """Read a header cache row's flags.
+
+    Returns:
+        Whether it is unread, and whether it is starred. Unknown flags read as neither.
+    """
+    if flags is None:
+        return False, False
+    try:
+        listed = json.loads(flags)
+    except ValueError:
+        return False, False
+    if not isinstance(listed, list):
+        return False, False
+    return "\\Seen" not in listed, "\\Flagged" in listed
+
+
+#: A vault file name's Maildir letters, after ``:2,`` or ``;2,`` (D2).
+_FILE_LETTERS = re.compile(r"[:;]2,([A-Za-z]*)\.eml\Z")
+
+
+def _file_flags(file_name: str) -> tuple[bool, bool]:
+    """Read a vault file's flags from its name's Maildir letters (D2).
+
+    Returns:
+        Whether it is unread, and whether it is starred.
+    """
+    found = _FILE_LETTERS.search(file_name)
+    if found is None:
+        return False, False
+    letters = found.group(1)
+    return "S" not in letters, "F" in letters
+
+
+def _rows(cache: sqlite3.Connection, edges: Sequence[Edge]) -> list[Row]:
+    """Read the rows at some places, in that order, with their states.
+
+    Returns:
+        The rows. One that went between the statements is left out; within one snapshot, none.
+    """
+    server_ids = [edge.id for edge in edges if edge.kind == SERVER]
+    vault_ids = [edge.id for edge in edges if edge.kind == VAULT]
+    found: dict[tuple[int, int], _Fields] = {}
+    if server_ids:
+        statement = f"""
+            SELECT s.id, s.internal_date, coalesce(s.from_name, b.from_name),
+                coalesce(s.from_address, b.from_address), coalesce(s.subject, b.subject),
+                s.flags, coalesce(s.has_attachment, b.has_attachment, 0)
+            FROM server_messages s
+                LEFT JOIN bodies b ON s.unreadable_headers = 1 AND {_SERVER_BODY}
+            WHERE s.id IN (SELECT value FROM json_each(?))
+            """  # noqa: S608 - built from constants
+        for row_id, date, name, address, subject, flags, attachment in cache.execute(
+            statement, (json.dumps(server_ids),)
+        ):
+            unread, starred = _flags(flags)
+            fields = _Fields(date, name, address, subject, unread, starred, bool(attachment))
+            found[SERVER, row_id] = fields
+    if vault_ids:
+        statement = f"""
+            SELECT v.id, coalesce(v.internal_date, o.internal_date, b.date),
+                coalesce(b.from_name, o.from_name), coalesce(b.from_address, o.from_address),
+                coalesce(b.subject, o.subject), v.file_name,
+                coalesce(b.has_attachment, o.has_attachment, 0)
+            FROM {VAULT_SCHEMA}.messages v {_VAULT_JOINS}
+            WHERE v.id IN (SELECT value FROM json_each(?))
+            """  # noqa: S608 - built from constants
+        for row_id, date, name, address, subject, file_name, attachment in cache.execute(
+            statement, (json.dumps(vault_ids),)
+        ):
+            unread, starred = _file_flags(file_name)
+            fields = _Fields(date, name, address, subject, unread, starred, bool(attachment))
+            found[VAULT, row_id] = fields
+    states = {(SERVER, key): state for key, state in server_row_states(cache, server_ids).items()}
+    states |= {(VAULT, key): state for key, state in vault_row_states(cache, vault_ids).items()}
+    rows = []
+    for edge in edges:
+        key = (edge.kind, edge.id)
+        fields = found.get(key)
+        state = states.get(key)
+        if fields is None or state is None:
+            continue
+        rows.append(Row(edge.kind, edge.id, edge.date, *fields, state=state))
+    return rows
+
+
+def details(cache: sqlite3.Connection, kind: int, row_id: int) -> Details | None:
+    """Read the headers the reader shows for a row.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached.
+        kind: :data:`SERVER` or :data:`VAULT`.
+        row_id: The row.
+
+    Returns:
+        Its headers, or None when the row is gone.
+    """
+    if kind == SERVER:
+        statement = f"""
+            SELECT coalesce(s.from_name, b.from_name), coalesce(s.from_address, b.from_address),
+                s.to_names, s.to_addresses, s.cc_names, s.cc_addresses,
+                CASE WHEN s.unreadable_headers = 1 THEN b.recipients END,
+                coalesce(s.date, b.date), coalesce(s.subject, b.subject)
+            FROM server_messages s LEFT JOIN bodies b ON s.unreadable_headers = 1 AND {_SERVER_BODY}
+            WHERE s.id = ?
+            """  # noqa: S608 - built from constants
+    else:
+        statement = f"""
+            SELECT coalesce(b.from_name, o.from_name), coalesce(b.from_address, o.from_address),
+                o.to_names, o.to_addresses, o.cc_names, o.cc_addresses,
+                CASE WHEN o.id IS NULL OR o.unreadable_headers = 1 THEN b.recipients END,
+                coalesce(b.date, o.date), coalesce(b.subject, o.subject)
+            FROM {VAULT_SCHEMA}.messages v {_VAULT_JOINS}
+            WHERE v.id = ?
+            """  # noqa: S608 - built from constants
+    row = cache.execute(statement, (row_id,)).fetchone()
+    if row is None:
+        return None
+    name, address, to_names, to_addresses, cc_names, cc_addresses, recipients, date, subject = row
+    return Details(
+        from_name=name,
+        from_address=address,
+        to=_people(to_names, to_addresses),
+        cc=_people(cc_names, cc_addresses),
+        recipients=recipients,
+        date=date,
+        subject=subject,
+    )
+
+
+def _people(names: str | None, addresses: str | None) -> tuple[tuple[str | None, str | None], ...]:
+    """Pair a header cache row's JSON lists of names and addresses, which are kept in step."""
+    try:
+        named = json.loads(names) if names else []
+        addressed = json.loads(addresses) if addresses else []
+    except ValueError:
+        return ()
+    if not isinstance(named, list) or not isinstance(addressed, list):
+        return ()
+    width = max(len(named), len(addressed))
+    named += [None] * (width - len(named))
+    addressed += [None] * (width - len(addressed))
+    return tuple(
+        (name if isinstance(name, str) else None, address if isinstance(address, str) else None)
+        for name, address in zip(named, addressed, strict=True)
+    )
+
+
+# --- The header's counts ------------------------------------------------------------------------
+
+
+def header(cache: sqlite3.Connection, source: Source) -> Header:
+    """Count where a folder's mail lives, for the list's header: "in your vault 790/812".
+
+    The counts are :func:`~mail_archive.core.state.folder_counts`'s, for one folder or Gmail
+    view, read in one snapshot: its messages on the server, how many have a vault copy and how
+    many a copy on the backup drive, and its vault copies the server has none of, only copy or
+    unknown.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached.
+        source: The folder.
+
+    Returns:
+        The counts, and the account's last sweep.
+    """
+    messages = in_vault = backed_up = only_copy = unconfirmed = 0
+    as_of: int | None = None
+    stale = False
+    with read_transaction(cache):
+        server = _server_side(source)
+        if server is not None:
+            statement = f"""
+                SELECT count(*), coalesce(sum({SERVER_IN_VAULT}), 0),
+                    coalesce(sum({SERVER_BACKED_UP}), 0)
+                FROM {server.rows} WHERE {server.where}
+                """  # noqa: S608 - built from constants
+            messages, in_vault, backed_up = cache.execute(statement, server.params).fetchone()
+            folder = cache.execute(
+                "SELECT last_complete_sweep, stale FROM folders WHERE id = ?",
+                (source.server_folder,),
+            ).fetchone()
+            if folder is not None:  # A folder that never synced without an error is stale too.
+                as_of, stale = folder[0], bool(folder[1]) or folder[0] is None
+        vault = _vault_side(source, only_off_server=True)
+        if vault is not None:
+            statement = f"""
+                SELECT coalesce(sum({VAULT_ONLY_COPY}), 0), count(*)
+                FROM {vault.rows} WHERE {vault.where}
+                """  # noqa: S608 - built from constants
+            only_copy, off_server = cache.execute(statement, vault.params).fetchone()
+            unconfirmed = off_server - only_copy
+        sweep = sweeps(cache).get(source.account)
+    counts = FolderCounts(
+        source.account,
+        source.name,
+        messages,
+        in_vault,
+        backed_up,
+        only_copy,
+        unconfirmed,
+        as_of,
+        stale,
+    )
+    return Header(counts, sweep)
+
+
+# --- The sidebar --------------------------------------------------------------------------------
+
+
+def account_folders(cache: sqlite3.Connection, account: str) -> list[Folder]:
+    """List an account's folders for the sidebar, with their unread counts.
+
+    They are the folders the last sync listed, and the folders the vault has copies from that
+    the server no longer lists. On Gmail, the folders that sync doesn't sweep are views of All
+    Mail (D2): INBOX of the ``\\Inbox`` label, Sent, Drafts and Important of theirs, Starred of
+    the ``\\Flagged`` flag, and each other folder of the label of its name.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached.
+        account: The account id.
+
+    Returns:
+        The folders, INBOX first, then by name.
+    """
+    with read_transaction(cache):
+        listed = cache.execute(
+            "SELECT id, name, delimiter, special_use, selectable, swept FROM folders "
+            "WHERE account = ? AND listed = 1",
+            (account,),
+        ).fetchall()
+        copies = _vault_folders(cache, account)
+        all_mail = next(
+            (row for row in listed if row[3] == "\\All" and row[5]),
+            None,
+        )
+        gmail = all_mail is not None and any(row[4] and not row[5] for row in listed)
+        folders: list[Folder] = []
+        named: set[str] = set()
+        for folder_id, name, delimiter, special_use, selectable, swept in listed:
+            named.add(name)
+            path = tuple(name.split(delimiter)) if delimiter else (name,)
+            if not selectable:
+                source = None
+            elif gmail and not swept and all_mail is not None:
+                label, flag = _view(name, special_use)
+                source = Source(
+                    account,
+                    name,
+                    all_mail[0],
+                    copies.get(all_mail[1], ((), ()))[0],
+                    label,
+                    flag,
+                )
+            else:
+                source = Source(account, name, folder_id, copies.get(name, ((), ()))[0])
+            folders.append(Folder(account, name, path, special_use, source))
+        for name, (ids, segments) in copies.items():
+            if name not in named:  # Gone from the server, or never listed: the vault's alone.
+                folders.append(
+                    Folder(account, name, segments, None, Source(account, name, None, ids))
+                )
+        unread = _unread(cache, account, folders)
+    folders = [
+        Folder(f.account, f.name, f.path, f.special_use, f.source, unread.get(f.source, 0))
+        for f in folders
+    ]
+    return sorted(folders, key=_folder_order)
+
+
+def _view(name: str, special_use: str | None) -> tuple[str | None, str | None]:
+    """Say what a Gmail folder that sync doesn't sweep is a view of.
+
+    Returns:
+        The label its mail carries, or for Starred the flag.
+    """
+    if name.upper() == "INBOX":
+        return "\\Inbox", None
+    if special_use in _GMAIL_VIEWS:
+        return _GMAIL_VIEWS[special_use]
+    return name, None
+
+
+def _vault_folders(
+    cache: sqlite3.Connection, account: str
+) -> dict[str, tuple[tuple[int, ...], tuple[str, ...]]]:
+    """Find the vault's folders of an account that hold copies whose files are there.
+
+    Returns:
+        Each folder's ``vault.db`` rows and levels, by its name: as the server lists it, or for
+        a folder rebuild-index recorded that no server folder has confirmed, its levels joined
+        with "/".
+    """
+    found: dict[str, tuple[tuple[int, ...], tuple[str, ...]]] = {}
+    for folder_id, name, segments in cache.execute(
+        f"""
+        SELECT vf.id, vf.name, vf.segments FROM {VAULT_SCHEMA}.folders vf
+        WHERE vf.account = ? AND EXISTS (
+            SELECT 1 FROM {VAULT_SCHEMA}.messages v
+            WHERE v.folder_id = vf.id AND v.missing_since IS NULL
+        )
+        ORDER BY vf.id
+        """,  # noqa: S608 - built from constants
+        (account,),
+    ):
+        try:
+            levels = tuple(str(level) for level in json.loads(segments))
+        except ValueError, TypeError:
+            levels = ()
+        key = name if name is not None else "/".join(levels)
+        ids, _ = found.get(key, ((), levels))
+        found[key] = ((*ids, folder_id), levels or (key,))
+    return found
+
+
+def _unread(
+    cache: sqlite3.Connection, account: str, folders: Iterable[Folder]
+) -> dict[Source, int]:
+    """Count each folder's unread messages on the server, in a few set-based queries.
+
+    Returns:
+        Each folder's count, by its source; none for a folder with none.
+    """
+    by_folder = dict(
+        cache.execute(
+            "SELECT folder_id, count(*) FROM server_messages "
+            "WHERE account = ? AND present = 1 AND instr(flags, ?) = 0 GROUP BY folder_id",
+            (account, _SEEN),
+        ).fetchall()
+    )
+    sources = [f.source for f in folders if f.source is not None]
+    views = {s.server_folder for s in sources if s.label is not None or s.flag is not None}
+    by_label: dict[tuple[int, str], int] = {}
+    starred: dict[int, int] = {}
+    for folder_id in views:
+        for label, count in cache.execute(
+            "SELECT j.value, count(*) FROM server_messages s, "
+            "json_each(iif(json_valid(s.labels), s.labels, '[]')) j "
+            "WHERE s.folder_id = ? AND s.present = 1 AND instr(s.flags, ?) = 0 GROUP BY j.value",
+            (folder_id, _SEEN),
+        ):
+            by_label[folder_id, label] = count
+        (starred[folder_id],) = cache.execute(
+            "SELECT count(*) FROM server_messages WHERE folder_id = ? AND present = 1 "
+            "AND instr(flags, ?) = 0 AND instr(flags, ?) > 0",
+            (folder_id, _SEEN, _FLAGGED),
+        ).fetchone()
+    counts: dict[Source, int] = {}
+    for source in sources:
+        if source.server_folder is None:
+            continue
+        if source.label is not None:
+            count = by_label.get((source.server_folder, source.label), 0)
+        elif source.flag is not None:
+            count = starred.get(source.server_folder, 0)
+        else:
+            count = by_folder.get(source.server_folder, 0)
+        if count:
+            counts[source] = count
+    return counts
+
+
+def _folder_order(folder: Folder) -> list[tuple[bool, bool, str, str]]:
+    """Sort level by level: INBOX first, then by name in any case, bracketed names last."""
+    return [
+        (
+            not (depth == 0 and level.upper() == "INBOX"),
+            level.startswith("["),
+            level.casefold(),
+            level,
+        )
+        for depth, level in enumerate(folder.path)
+    ]
