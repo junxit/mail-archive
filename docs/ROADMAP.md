@@ -74,13 +74,13 @@ Read your mail, keep your mail, with nothing able to change a server. Exit crite
 
 ### Phase 2: Everyday client (P1)
 
-Another try at unreadable headers, a check that a new vault's drive is mounted, matching renumbered mail without a Message-ID, the vault bin, server writes, conversations, Explorer, unified inbox and views, live updates and auto-detection. Exit criteria: [PLAN §7](PLAN.md#7-roadmap). Rows are in build order.
+Another try at unreadable headers, a check that a new vault's drive is mounted, matching renumbered or moved mail by its bytes, the vault bin, server writes, conversations, Explorer, unified inbox and views, live updates and auto-detection. Exit criteria: [PLAN §7](PLAN.md#7-roadmap). Rows are in build order.
 
 | # | Ticket | Builds on | Unblocks |
 |---|---|---|---|
 | [#65](https://github.com/junxit/mail-archive/issues/65) | Sync: fetch a minimal row's headers again | [#56](https://github.com/junxit/mail-archive/issues/56) | nothing yet |
 | [#66](https://github.com/junxit/mail-archive/issues/66) | Vault: refuse to make a vault under an unmounted drive | [#4](https://github.com/junxit/mail-archive/issues/4) | nothing yet |
-| [#78](https://github.com/junxit/mail-archive/issues/78) | State: match archived mail without a Message-ID after its folder is renumbered | [#6](https://github.com/junxit/mail-archive/issues/6) | nothing yet |
+| [#78](https://github.com/junxit/mail-archive/issues/78) | State: match archived mail without a Message-ID after a renumbering or a move | [#6](https://github.com/junxit/mail-archive/issues/6) | nothing yet |
 | [#33](https://github.com/junxit/mail-archive/issues/33) | Vault bin: remove from vault, restore and purge | [#8](https://github.com/junxit/mail-archive/issues/8) | [#9](https://github.com/junxit/mail-archive/issues/9), [#20](https://github.com/junxit/mail-archive/issues/20) |
 | [#9](https://github.com/junxit/mail-archive/issues/9) | Server writes: flags, move, delete, append and undo | [#8](https://github.com/junxit/mail-archive/issues/8), [#29](https://github.com/junxit/mail-archive/issues/29), [#33](https://github.com/junxit/mail-archive/issues/33) | [#14](https://github.com/junxit/mail-archive/issues/14), [#18](https://github.com/junxit/mail-archive/issues/18) |
 | [#10](https://github.com/junxit/mail-archive/issues/10) | Conversations: JWZ threading and thread view | [#8](https://github.com/junxit/mail-archive/issues/8) | [#11](https://github.com/junxit/mail-archive/issues/11), [#12](https://github.com/junxit/mail-archive/issues/12), [#19](https://github.com/junxit/mail-archive/issues/19), [#22](https://github.com/junxit/mail-archive/issues/22) |
@@ -156,7 +156,7 @@ flowchart LR
     subgraph Phase2["Phase 2: Everyday client"]
         T65["65. Retry minimal rows"]
         T66["66. Unmounted drive check"]
-        T78["78. Renumbered mail without a Message-ID"]
+        T78["78. Link renumbered or moved mail by its bytes"]
         T33["33. Vault bin"]
         T9["9. Server writes"]
         T10["10. Conversations"]
@@ -282,9 +282,10 @@ merged, before Phase 1 is done.
 #66, which refuses to make a vault under an unmounted drive, builds only on #4, so it can start
 once #4 is merged, before Phase 1 is done.
 
-#78, which matches archived mail without a Message-ID to its server copy after the server
-renumbers its folder, builds only on #6, so it can start once #6 is merged, before Phase 1 is
-done.
+#78, which matches archived mail to its server copy by its bytes after each sweep, for mail
+without a Message-ID once the server renumbers its folder or another client moves it, and for
+any mail on a server that reports new sizes when it renumbers a folder, builds only on #6, so it
+can start once #6 is merged, before Phase 1 is done.
 
 **Phases are milestones, not gates.** A ticket can start as soon as everything it builds on is
 merged. A phase is done only when its manual checks (below) pass.
