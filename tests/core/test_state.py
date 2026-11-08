@@ -1155,6 +1155,34 @@ def test_a_link_skips_a_folder_the_server_wont_open_and_tries_again(mailbox: Mai
     assert mailbox.hits("alpha") == [("server", "Archive", "▣", "")]
 
 
+def test_a_message_the_server_refuses_ends_no_later_batch_of_its_folder(mailbox: Mailbox) -> None:
+    """In a folder's first batch, the server refuses one message and sends the other; the next
+    batch's messages left the folder after the sync, so it sends nothing of them, and refuses
+    nothing. That ends neither the folder nor its link: the batch after holds the copy's bytes,
+    and is linked, and the folder is left in part for the next sweep, for the refusal."""
+    raw = letter("alpha", message_id=False)
+    uid = mailbox.add("INBOX", raw)
+    mailbox.sync()
+    mailbox.archive()
+    mailbox.server.expunge("INBOX", [uid])
+    for token in ("bravo", "delta", "gamma", "kappa"):  # Of the copy's size, without an id.
+        mailbox.add("Archive", raw.replace(b"alpha", token.encode()))
+    mailbox.add("Archive", raw)
+    assert mailbox.sync().swept
+    mailbox.server.expunge("Archive", [3, 4])  # Gone since the sync.
+    for nth in (1, 2):  # The first batch, then its first message alone.
+        mailbox.server.fail("fetch_messages", folder="Archive", nth=nth, error=ImapCommandError)
+
+    with mailbox.server.connect() as session, attach_vault(mailbox.cache, mailbox.vault):
+        linked = link_by_bytes(session, mailbox.cache, mailbox.vault_db, ACCOUNT, batch_size=2)
+
+    assert (linked.copies, linked.fetched) == (1, 2)
+    assert [(folder, why.partition(":")[0]) for folder, why in linked.skipped] == [
+        ("Archive", "the server refused to send some of them")
+    ]
+    assert mailbox.hits("alpha") == [("server", "Archive", "▣", "")]
+
+
 # --- Ground truth: only copy against what the server holds --------------------------------------
 
 #: The folders of the mailbox the ground-truth test moves mail between.

@@ -499,7 +499,8 @@ class _LinkRun:
         fetcher = _Fetcher(self.session)
         left = len(rows)
         for batch in _batches(sorted(rows, key=lambda row: row.uid), batch_size, batch_bytes):
-            fetched = fetcher.fetch([row.uid for row in batch])
+            uids = [row.uid for row in batch]
+            fetched = fetcher.fetch(uids)
             links: list[tuple[_Row, list[int]]] = []
             hashes: dict[int, str] = {}
             again: list[_Row] = []
@@ -531,13 +532,14 @@ class _LinkRun:
             self._record(links, hashes)
             self._advance(folder, len(batch))
             left -= len(batch)
-            if not fetched and fetcher.refused is not None:
+            if not fetched and fetcher.refused.issuperset(uids):
                 # It refused each of the batch's messages alone: the folder's trouble, not
-                # theirs, so the rest of it waits for the next sweep.
+                # theirs, so the rest of it waits for the next sweep. A batch it sent nothing of
+                # for another reason, as when they all left the folder since the sync, doesn't.
                 self._advance(folder, left)
-                return f"the server refused to send them: {fetcher.refused}"
-        if fetcher.refused is not None:
-            return f"the server refused to send some of them: {fetcher.refused}"
+                return f"the server refused to send them: {fetcher.why}"
+        if fetcher.refused:
+            return f"the server refused to send some of them: {fetcher.why}"
         return None
 
     def _advance(self, folder: str, count: int) -> None:
@@ -641,8 +643,10 @@ class _Fetcher:
             session: The session, with the folder open.
         """
         self.session = session
-        #: The server's last refusal of a single message, or None.
-        self.refused: str | None = None
+        #: The UIDs the server refused to send, each alone.
+        self.refused: set[int] = set()
+        #: Its last refusal, or None.
+        self.why: str | None = None
 
     def fetch(self, uids: list[int]) -> dict[int, RawMessage]:
         """Fetch messages, with ``BODY.PEEK[]``.
@@ -662,7 +666,8 @@ class _Fetcher:
             replies = self.session.fetch_messages(uids)
         except ImapCommandError as error:
             if len(uids) == 1:
-                self.refused = str(error)
+                self.refused.add(uids[0])
+                self.why = str(error)
                 return {}
             middle = len(uids) // 2
             return self.fetch(uids[:middle]) | self.fetch(uids[middle:])
