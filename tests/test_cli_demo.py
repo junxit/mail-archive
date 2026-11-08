@@ -31,6 +31,7 @@ from mail_archive.core.db import CACHE_FILE
 from mail_archive.demo import mailbox
 from mail_archive.demo.mailbox import (
     ACCOUNTS,
+    CLEANUP_SIGNALS,
     DATA_DIR,
     DEFAULT_SEED,
     MAX_SIZE,
@@ -39,6 +40,7 @@ from mail_archive.demo.mailbox import (
     TEMPORARY_PREFIX,
     account_sizes,
 )
+from mail_archive.tui import app as tui_app
 from mail_archive.tui.app import MailArchiveApp
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -350,6 +352,37 @@ def test_demo_without_a_command_opens_the_tui_on_the_demo_mailbox(
     assert list(system_tmp.iterdir()) == []
 
 
+@pytest.mark.parametrize("signum", [signal.SIGHUP, signal.SIGTERM], ids=["SIGHUP", "SIGTERM"])
+@pytest.mark.parametrize("demo", [True, False], ids=["demo", "own-mail"])
+def test_a_tui_a_signal_stopped_ends_the_run_by_that_signal(
+    system_tmp: Path, monkeypatch: pytest.MonkeyPatch, signum: int, demo: bool
+) -> None:
+    """Once the TUI has exited for SIGTERM or SIGHUP, which it takes itself (#7), the run ends
+    by that signal, after the demo's directory is gone, demo or not. The signal is recorded
+    here instead, since it would end pytest."""
+    raised: list[int] = []
+    monkeypatch.setattr("mail_archive.cli.signal.raise_signal", raised.append)
+    before = signal.getsignal(signum)
+
+    def run(app: MailArchiveApp) -> None:
+        app.signalled = signum
+
+    monkeypatch.setattr(MailArchiveApp, "run", run)
+    try:
+        with pytest.raises(SystemExit) as exit_info:
+            main(TINY if demo else [])
+    finally:
+        signal.signal(signum, before)  # The run put the signal's default back, to end by it.
+    assert exit_info.value.code == 128 + signum
+    assert raised == [signum]
+    assert list(system_tmp.iterdir()) == []
+
+
+def test_the_tui_and_the_demo_end_by_the_same_signals() -> None:
+    """The signals the command line ends by are the demo's cleanup signals and the TUI's."""
+    assert set(cli._ENDING_SIGNALS) == set(CLEANUP_SIGNALS) == set(tui_app.SIGNALS)
+
+
 def test_each_run_gets_a_demo_of_its_own(system_tmp: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The directory is made fresh for every run, and what one run did is gone in the next."""
     roots: list[Path] = []
@@ -523,16 +556,21 @@ def read_some(fd: int) -> bytes:
         return b""
 
 
-@pytest.mark.parametrize("times", [1, 2], ids=["once", "twice-as-zsh-sends-it"])
-def test_sighup_to_the_tui_removes_the_demo(tmp_path: Path, times: int) -> None:
+@pytest.mark.parametrize(
+    ("signum", "times"),
+    [(signal.SIGHUP, 1), (signal.SIGHUP, 2), (signal.SIGTERM, 1)],
+    ids=["once", "twice-as-zsh-sends-it", "sigterm"],
+)
+def test_sighup_to_the_tui_removes_the_demo(tmp_path: Path, signum: int, times: int) -> None:
     """Closing the terminal window sends the TUI SIGHUP: once the demo's directory is gone, the
     run ends by the signal itself, which a shell reports as 129. The real TUI, on a
     pseudo-terminal. Under zsh, macOS's default shell, the job gets SIGHUP twice, within a few
     milliseconds: the second is ignored, so the directory goes all the same (re-checks of #77).
+    SIGTERM does the same, and the shell reports 143.
 
-    The signal interrupts whichever of Textual's tasks is running, so asyncio may report that
-    task's exception as the process ends; #7 routes the signal to ``app.exit()`` instead. That
-    report must not fail to reach the demo's log, which is gone by then.
+    The TUI takes both signals and exits, so Textual restores the terminal, and nothing
+    interrupts its tasks: no traceback is printed, and nothing reaches the demo's log once it
+    is gone (#7).
     """
     tmp = tmp_path / "tmp"
     tmp.mkdir()
@@ -552,23 +590,26 @@ def test_sighup_to_the_tui_removes_the_demo(tmp_path: Path, times: int) -> None:
     shown = bytearray()
     try:
         deadline = time.monotonic() + 60
-        while b"Select an email to read." not in shown:  # The shell's reader pane: it's up.
+        while b"on backup drive" not in shown:  # The status bar's legend: it's up.
             assert process.poll() is None, shown.decode(errors="replace")
             assert time.monotonic() < deadline, "the TUI never came up"
             shown += read_some(controller)
         assert list(tmp.glob(f"{TEMPORARY_PREFIX}*/{DATA_DIR}/{CACHE_FILE}"))
-        send_signal(process, signal.SIGHUP, times=times)
+        send_signal(process, signum, times=times)
         deadline = time.monotonic() + 30
         while process.poll() is None:  # Read on, so that its output never blocks it.
-            assert time.monotonic() < deadline, "the TUI didn't end on SIGHUP"
+            assert time.monotonic() < deadline, "the TUI didn't end on the signal"
             shown += read_some(controller)
+        shown += read_some(controller)
     finally:
         if process.poll() is None:
             process.kill()
             process.wait()
         os.close(controller)
-    assert process.returncode == -signal.SIGHUP
+    assert process.returncode == -signum
     assert b"Logging error" not in shown
+    assert b"Traceback" not in shown
+    assert b"\x1b[?1049l" in shown  # Textual left the alternate screen: the terminal is back.
     assert list(tmp.iterdir()) == []
 
 

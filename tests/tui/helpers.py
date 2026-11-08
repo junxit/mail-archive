@@ -1,0 +1,78 @@
+"""What the TUI's tests share: the app on a demo mailbox, with a fixed clock, and ways to wait
+for it and read its screen."""
+
+from datetime import UTC, datetime
+from pathlib import Path
+
+from textual.pilot import Pilot
+
+from mail_archive.backends import Backends
+from mail_archive.config import Config, load_config
+from mail_archive.demo.mailbox import DemoMailbox
+from mail_archive.tui.app import MailArchiveApp
+
+#: The tests' clock: the day after the demo's newest mail, so dates read "Yesterday" and so on
+#: the same way on every run.
+NOW = datetime(2026, 10, 1, 12, 0, tzinfo=UTC)
+
+#: The size the tests draw the app at, as the snapshot does (docs/PLAN.md §6.4).
+SIZE = (120, 40)
+
+
+def config_of(backends: Backends) -> Config:
+    """Read a run's config as the command line does."""
+    return load_config(
+        backends.config_path,
+        default_vault=backends.default_vault,
+        required=backends.config_required,
+    )
+
+
+def app_on(demo: DemoMailbox, *, backends: Backends | None = None) -> MailArchiveApp:
+    """Make the app on a demo mailbox, as ``mail-archive --demo`` does, with a fixed clock and
+    UTC dates.
+
+    Args:
+        demo: The demo.
+        backends: Other backends to use, such as the demo's without ``demo`` set.
+
+    Returns:
+        The app, not yet running.
+    """
+    chosen = backends if backends is not None else demo.backends
+    return MailArchiveApp(chosen, config_of(chosen), now=lambda: NOW, tz=UTC)
+
+
+def add_keys(demo: DemoMailbox, lines: str) -> None:
+    """Add a ``[keys]`` table to a demo's config file.
+
+    Args:
+        demo: The demo, a copy that the test may change.
+        lines: The table's lines, such as ``'next_message = "n"'``.
+    """
+    path: Path = demo.backends.config_path
+    path.write_text(path.read_text() + f"\n[keys]\n{lines}\n")
+
+
+async def settle(pilot: Pilot[None], *, seconds: float = 10.0) -> None:
+    """Wait until the app has read and drawn all it was asked to.
+
+    Raises:
+        AssertionError: If it hasn't within ``seconds``.
+    """
+    app = pilot.app
+    assert isinstance(app, MailArchiveApp)
+    steps = int(seconds / 0.01)
+    for _ in range(steps):
+        await pilot.pause(0.01)
+        if app.settled:
+            await pilot.pause()
+            if app.settled:
+                return
+    raise AssertionError("the app never settled")
+
+
+def screen_text(app: MailArchiveApp) -> list[str]:
+    """Read what the screen shows, line by line, without styles."""
+    strips = app.screen._compositor.render_strips()
+    return ["".join(segment.text for segment in strip) for strip in strips]

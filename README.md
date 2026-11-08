@@ -15,8 +15,10 @@ and reimplemented from scratch for the terminal in Python and [Textual](https://
 with `mail-archive sync`, save the mail to your vault as `.eml` files with
 `mail-archive archive`, search all of it offline, and see where each message lives, with
 `mail-archive search`, and check or rebuild the vault with `mail-archive doctor` and
-`mail-archive rebuild-index`. `mail-archive` opens an empty three-pane shell. Add `--demo` to
-try any of it on a made-up mailbox, with no account. Phases 1–5 are planned as
+`mail-archive rebuild-index`. `mail-archive` opens the TUI: your accounts and folders, a
+message list that shows where each message lives, and the chosen message's headers; reading
+bodies, and archiving, searching and syncing from the TUI, come next in Phase 1. Add `--demo`
+to try any of it on a made-up mailbox, with no account. Phases 1–5 are planned as
 [GitHub milestones](https://github.com/junxit/mail-archive/milestones).
 
 ---
@@ -95,7 +97,7 @@ uv tool install --from . mail-archive
 The quickest way to try the app is the demo mailbox, which needs no account:
 
 ```bash
-# Open the TUI on the demo mailbox (an empty three-pane shell until Phase 1). Press q to quit.
+# Open the TUI on the demo mailbox. Press ? for the keys, and q to quit
 uv run mail-archive --demo
 
 # Or run any command on it
@@ -115,8 +117,8 @@ ends by that signal, as it would without the demo, so a shell reports 143 or 129
 whose output goes to a file or a pipe loses whatever it printed but hadn't flushed, which for
 a sync is all of it, as any command those signals end does. A second SIGHUP, which zsh, macOS's
 default shell, sends on its own as the window closes, is ignored, so the removal still
-finishes. Until Phase 1's TUI takes these signals itself, a TUI whose window closes can,
-rarely, stop before it removes its directory; that process stays, idle, until you end it. A run
+finishes. The TUI takes both signals itself: it puts the terminal back first, then the run
+removes its directory and ends by the signal, as the TUI on your own mail does too. A run
 killed outright, as by `kill -9`, or by a second SIGTERM, can't remove its directory, so the
 directory records the run's process id, and the next `--demo` run removes it once that process
 is gone. The run says `DEMO` first, on stderr. Nothing in it reads or changes your own config
@@ -144,7 +146,7 @@ fall back on the default vault.
 Your own mail:
 
 ```bash
-# Open the TUI (an empty three-pane shell until Phase 1). Press q to quit.
+# Open the TUI on what the last sync and archive saw (see The TUI, below). Press q to quit
 uv run mail-archive
 
 # Print the version
@@ -153,6 +155,42 @@ uv run mail-archive --version
 # The same, run as a module
 uv run python -m mail_archive
 ```
+
+The TUI:
+
+- **Three panes.** On the left, each account with its color and its INBOX's unread count, its
+  folders with theirs, and under them the scope switch. In the middle, the open folder's mail,
+  newest first, two lines a message: where it lives (the glyphs under Search, below), the backup
+  dot, the sender, a star, the date, then the subject and `@` for an attachment. Above it, the
+  folder's counts: "57 emails · in your vault 10/57", with a bar, its only copies, and, when its
+  states may be out of date, how old they are ("as of 9:14 AM"). On the right, the message's
+  state and its headers; the body comes with the reader, next. A demo run says `DEMO` at the top.
+- **What it shows** is what the last `mail-archive sync` and `archive` saved: the TUI doesn't
+  connect to a server yet. On Gmail, INBOX, Sent, Drafts, Important, Starred and your labels list
+  All Mail's mail by its labels, as Gmail does.
+- **The scope switch** (`z`) picks which of a folder's messages show: **All**, each once;
+  **Server**, what the server has; **Vault**, what your vault has from that folder, the only
+  copies included.
+- **Fast at any size.** The list reads only the rows it shows, a page at a time, so a folder of
+  100,000 messages scrolls as fast as one of 100, and memory doesn't grow with it.
+
+| Keys | Does | Name in `[keys]` |
+|---|---|---|
+| `j`, `↓` / `k`, `↑` | Next / previous message; in the sidebar, the next or previous folder, which opens | `next_message`, `previous_message` |
+| `pgdn`, `pgup`, `home`, `end` | A page down or up; the first or last message | `page_down`, `page_up`, `first_message`, `last_message` |
+| `x`, `space` | Select or deselect the message, in the list | `select` |
+| `esc` | Clear the selection | `clear` |
+| `g i`, `g s`, `g d` | Go to the account's Inbox, Sent or Drafts: `g`, then the second key within a second; the status bar shows the `g` meanwhile | `go_to_inbox`, `go_to_sent`, `go_to_drafts` |
+| `z` | Scope: All, Server, Vault | `scope` |
+| `tab`, `shift+tab`, `h`, `l` | The next or previous pane; the pane to the left or right | `next_pane`, `previous_pane`, `left_pane`, `right_pane` |
+| `?` | The keys in effect, your changes included | `help` |
+| `ctrl+p` | Every action, by name | `command_palette` |
+| `q` | Quit | `quit` |
+
+In the sidebar, `enter` opens a folder and `space` folds it. Archiving (`e`), search (`/`), sync
+(`ctrl+r`) and settings (`,`) come next in Phase 1. To change a key, see `keys` under The config
+file, below. The TUI ends on SIGTERM and SIGHUP too, closing the window included, once it has
+put the terminal back.
 
 Accounts:
 
@@ -478,8 +516,9 @@ host = "mail.work.example"
 tls = "starttls"
 password_cmd = "security find-generic-password -s work-imap -w"
 
-[keys]
-archive = "e"            # saved now; the TUI starts using [keys] in Phase 1 (#7)
+[keys]                   # the names are in the table under The TUI, above
+next_message = "n, down" # replaces j and the down arrow
+go_to_sent = "g t"       # a chord: g, then t within a second
 ```
 
 | Key | Meaning | Default |
@@ -494,9 +533,11 @@ archive = "e"            # saved now; the TUI starts using [keys] in Phase 1 (#7
 | `accounts[].tls` | `implicit` (TLS from the start) or `starttls`. Unencrypted IMAP isn't offered | `implicit` |
 | `accounts[].username` | The IMAP login, with no control characters or line breaks | the email address |
 | `accounts[].password_cmd` | A command that prints the password (see Passwords) | none: the keychain |
-| `keys.<action>` | A key for a TUI action, such as `archive = "e"` | the built-in keys |
+| `keys.<action>` | The keys for a TUI action, which replace its own: one key, such as `"n"`, `"?"`, `"ctrl+r"`, `"escape"` or `"f5"`, or a chord of two with a space between, such as `"g t"`, with commas between several. A key you give is taken from any other action that had it, and a key that starts a chord can't also stand alone | the built-in keys |
 
-An unknown key is an error, so a misspelled setting is reported rather than ignored.
+An unknown key is an error, so a misspelled setting is reported rather than ignored. Under
+`[keys]`, the TUI says at the start, in a notice, which actions it doesn't know, such as
+`archive` before Phase 1 adds it, and which keys it can't read; it leaves those out.
 
 ### Provider presets
 
@@ -767,6 +808,15 @@ two shapes, Gmail-style and plain IMAP, with the edge cases listed in its docstr
 partly archived, in a directory a test chooses. The TLS tests run a scripted IMAP server on
 127.0.0.1 with certificates that `openssl` makes for the run.
 
+The TUI's tests, in `tests/tui/`, drive the app with Textual's Pilot on a demo mailbox with a
+fixed seed and a fixed clock. Its snapshot tests compare each screen with an SVG in
+`tests/tui/__snapshots__/`; a failure writes `snapshot_report.html`, which shows both. After a
+change to the screen that you mean, write them again and review the SVGs' diff:
+
+```bash
+uv run pytest tests/tui/test_snapshots.py --snapshot-update
+```
+
 Lint and the suite also fail on a bidirectional control character (U+202A–U+202E, U+2066–U+2069),
 which can make code and text display differently from what they do (CVE-2021-42574, "Trojan
 Source"). ruff's PLE2502 checks Python files, and `tests/test_no_bidi_controls.py` reads every
@@ -838,6 +888,7 @@ mail-archive/
 │   │   ├── imap_adapter.py  the read-only session for real servers, over IMAPClient and TLS
 │   │   ├── imap_guard.py    the wire guard: refuses any command that could change a server
 │   │   ├── jobs.py      the job journal, and the archive job
+│   │   ├── listing.py   the TUI's message list: a folder's mail a page at a time, by scope
 │   │   ├── locks.py     lock files that keep two runs of the same work apart
 │   │   ├── logs.py      log files and address hashing
 │   │   ├── migrations/  the databases' schemas, as numbered SQL files: cache/ and vault/
@@ -851,8 +902,16 @@ mail-archive/
 │   │   ├── fake_server.py  an in-memory IMAP server, for tests and --demo
 │   │   ├── generator.py    synthetic mail for the tests, benchmarks and demo mailbox
 │   │   └── mailbox.py      the demo mailbox: two accounts on fake servers, with a vault of their own
-│   └── tui/app.py       the Textual app
-├── tests/               pytest suite: core/, demo/, the IMAP contract suite in contract/, the benchmarks in bench/, and the Dovecot harness in integration/
+│   └── tui/             the Textual app
+│       ├── app.py       the app: its panes, every key's action, chords, and SIGTERM and SIGHUP
+│       ├── keys.py      the key table: each action's keys, with [keys] from the config file
+│       ├── commands.py  the command palette's actions
+│       ├── data.py      the cache and vault, read on a thread of their own
+│       ├── text.py      how senders, subjects and dates are shown
+│       ├── theme.py     the dark theme, its state colors, and the glyphs
+│       ├── widgets/     the sidebar, the message list and its header, the reader, the status bar
+│       └── screens/     the keys screen (?)
+├── tests/               pytest suite: core/, demo/, tui/, the IMAP contract suite in contract/, the benchmarks in bench/, and the Dovecot harness in integration/
 ├── docs/                design and decisions
 ├── .github/             CI workflow and Dependabot configuration
 ├── pyproject.toml       metadata and exact dependency pins

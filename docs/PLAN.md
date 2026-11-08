@@ -201,6 +201,7 @@ mail-archive/
 │   │   ├── locks.py            lock files: sync's per account, and the vault's
 │   │   ├── vault.py            file and folder names, atomic write, verify, doctor, rebuild-index
 │   │   ├── state.py            per-message state derivation
+│   │   ├── listing.py          the message list's pages, by keyset, per scope; sidebar folders
 │   │   ├── jobs.py             the job journal; journaled archive, delete, archive and delete
 │   │   ├── db.py               connections and the migration runner for vault.db and cache.db
 │   │   ├── migrations/         vault/ and cache/: numbered SQL files with Up and Down sections
@@ -213,10 +214,14 @@ mail-archive/
 │   ├── demo/                   in-memory fake IMAP server, mail generator and the demo mailbox,
 │   │                           which --demo makes in a temporary directory (D12; tests too)
 │   └── tui/
-│       ├── app.py              App, key chords, command palette provider
+│       ├── app.py              App, key chords, SIGTERM and SIGHUP
+│       ├── keys.py             the key table: every action, its keys, [keys] overrides
+│       ├── commands.py         the command palette's provider: every action
+│       ├── data.py             reads of cache.db and vault.db, on a thread worker of their own
+│       ├── text.py             one-line fields, dates, fitting text to cells
 │       ├── theme.py            dark and light themes, state colors, glyph sets
-│       ├── widgets/            sidebar, message_list (virtual), reader, status_bar
-│       └── screens/            add_account, bulk, explorer, help, compose, chat, insights
+│       ├── widgets/            sidebar, message_list (virtual), list_header, reader, status_bar
+│       └── screens/            help; later add_account, bulk, explorer, compose, chat, insights
 └── tests/  core/  demo/  contract/  integration/  tui/  bench/
 ```
 
@@ -782,6 +787,24 @@ message from a label folder only removes the label, so the mail stays in All Mai
   message, `Esc` goes back), and the sidebar collapses to a toggle (`\`).
 - **The message list is virtual.** It renders only visible rows through Textual's Line API, fed by
   keyset-paged SQLite queries, so memory stays flat at 100,000 rows.
+  - `core/listing.py` reads a folder newest first by INTERNALDATE (D18), server rows before vault
+    rows of the same date, undated rows last. A page after or before one the list has is a keyset
+    query: each side walks an index by date and stops at a page, and the vault side reads no row
+    older than the server side's last. The vault side's index is vault migration 0004. Only a
+    jump, as when the scroll bar is dragged, reads by offset.
+  - The list keeps at most 8 pages of 50 rows, and asks for the rest as they come into view. The
+    reads run on the TUI's data thread (`tui/data.py`), one connection to `cache.db` with
+    `vault.db` attached, so the UI thread never waits on the disk (§5.7).
+- **The scope switch** (`z`, under the folders) picks a folder's rows: **All**, every message once,
+  the server's rows and the vault copies the server has no present copy of; **Server**, what the
+  server has, server only or in your vault; **Vault**, the folder's own vault copies, in your vault
+  or only copy, by where they were archived from.
+- **Gmail's folders** that sync doesn't sweep are views of All Mail (D2): INBOX of the `\Inbox`
+  label, Sent, Drafts and Important of theirs, Starred of `\Flagged`, and each label folder of its
+  label, on the server side and in the vault copies' recorded labels.
+- **The list's header** says "as of" when states may be stale: the folder's last sync failed, is
+  running or never finished, or its account doesn't read as completely swept. Until #29 syncs
+  from the TUI, it shows what the last `mail-archive sync` saw.
 - **Links are numbered** `[1]`, `[2]`, and so on. Opening one always shows the full URL and asks
   for confirmation. Phase 5 adds the warning when the link's text and target disagree.
 - **Progress appears in the status bar, never as a modal.** Toasts use Textual's `notify`.
@@ -817,6 +840,11 @@ list, `space` selects.
 
 Textual has no multi-key sequences, so `app.py` gets a small chord handler: after `g`, the next key
 is accepted within 1 second.
+
+`tui/keys.py` is the one table of actions, each with its `[keys]` name, its default keys and where
+they work; the app binds every key from it, the `?` screen and the command palette list it, and
+an override replaces the action's defaults and takes its keys from any other action's defaults.
+README.md lists the names.
 
 ### 6.3 Explorer, bulk operations, chat view
 

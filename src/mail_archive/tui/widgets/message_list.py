@@ -1,0 +1,528 @@
+"""The message list: a virtual list of a folder's mail, drawn a line at a time (docs/PLAN.md §6.1).
+
+It is a Line API widget (``ScrollView``): Textual asks it for each visible line, and it draws the
+row from a small cache of pages, never from the whole folder. A page it lacks is read on the
+data thread (:class:`~mail_archive.tui.data.MailData`): the next page after a page it has, or
+the one before, by keyset (:func:`mail_archive.core.listing.page`); the folder's last page from
+its end; and only for a jump, as when the scroll bar is dragged, by offset. Until a page
+arrives its rows show as placeholders. At most :data:`MAX_PAGES` pages are kept, so memory
+doesn't grow with the folder.
+
+Each row takes two lines: the cursor or selection mark, the state glyph, the backup dot, the
+sender, the star and the date; then the subject and the attachment mark. Senders and subjects
+are drawn through :func:`~mail_archive.tui.text.one_line`, as plain segments, never markup
+(D20).
+
+Keys come from the app's key table (:mod:`mail_archive.tui.keys`), which calls :meth:`move`,
+:meth:`page`, :meth:`toggle_selection` and :meth:`deselect_all`; this widget binds none of
+its own, so overrides apply to it as to everything else.
+"""
+
+from collections import OrderedDict
+from collections.abc import Callable, Sequence
+from datetime import datetime, tzinfo
+from typing import Any
+
+from rich.segment import Segment
+from rich.style import Style
+from textual.events import Click
+from textual.geometry import Region, Size
+from textual.message import Message
+from textual.scroll_view import ScrollView
+from textual.strip import Strip
+
+from mail_archive.core import listing
+from mail_archive.core.listing import Row, Scope, Source
+from mail_archive.core.state import Place
+from mail_archive.tui.data import MailData
+from mail_archive.tui.text import DATE_WIDTH, fit, list_date, sender, subject
+from mail_archive.tui.theme import UNICODE, Glyphs
+
+#: Lines each row takes.
+ROW_HEIGHT = 2
+
+#: Rows a page holds, and the most pages kept at once.
+PAGE_ROWS = listing.PAGE
+MAX_PAGES = 8
+
+#: The component class that colors each state's glyph.
+_PLACE_CLASSES = {
+    Place.SERVER_ONLY: "message-list--server",
+    Place.IN_VAULT: "message-list--vault",
+    Place.ONLY_COPY: "message-list--only",
+}
+
+#: What an empty list says, by scope.
+_EMPTY = {
+    Scope.ALL: "No mail in this folder.",
+    Scope.SERVER: "Nothing on the server in this folder.",
+    Scope.VAULT: "Nothing from this folder in your vault.",
+}
+
+
+class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
+    """The list of a folder's messages.
+
+    Attributes:
+        source: The folder shown, or None.
+        scope: Which of its rows.
+        cursor: The row the cursor is on, counting from 0.
+        selected: The selected rows, each ``(kind, id)``.
+        note: What the list says while it has no rows, such as why it can't show any.
+    """
+
+    DEFAULT_CSS = """
+    MessageList { overflow-x: hidden; scrollbar-size-vertical: 1; background: transparent; }
+    MessageList > .message-list--cursor { background: $accent 22%; }
+    MessageList:focus > .message-list--cursor { background: $accent 45%; }
+    MessageList > .message-list--selected { background: $secondary 25%; }
+    MessageList > .message-list--mark { color: $accent; text-style: bold; }
+    MessageList > .message-list--server { color: $state-server; }
+    MessageList > .message-list--vault { color: $state-vault; }
+    MessageList > .message-list--only { color: $state-only; }
+    MessageList > .message-list--backup { color: $state-backup; }
+    MessageList > .message-list--unread { text-style: bold; }
+    MessageList > .message-list--star { color: $warning; }
+    MessageList > .message-list--muted { color: $text-muted; }
+    MessageList > .message-list--placeholder { color: $text-disabled; }
+    """
+
+    COMPONENT_CLASSES = {
+        "message-list--cursor",
+        "message-list--selected",
+        "message-list--mark",
+        "message-list--server",
+        "message-list--vault",
+        "message-list--only",
+        "message-list--backup",
+        "message-list--unread",
+        "message-list--star",
+        "message-list--muted",
+        "message-list--placeholder",
+    }
+
+    class Highlighted(Message):
+        """The cursor is on a row, or on none.
+
+        Attributes:
+            row: The row, or None when the list is empty.
+        """
+
+        def __init__(self, row: Row | None) -> None:
+            """Make the message.
+
+            Args:
+                row: The row, or None.
+            """
+            super().__init__()
+            self.row = row
+
+    class SelectionChanged(Message):
+        """Rows were selected or deselected.
+
+        Attributes:
+            count: How many are selected now.
+        """
+
+        def __init__(self, count: int) -> None:
+            """Make the message.
+
+            Args:
+                count: How many rows are selected.
+            """
+            super().__init__()
+            self.count = count
+
+    def __init__(
+        self,
+        data: MailData,
+        *,
+        now: Callable[[], datetime],
+        tz: tzinfo | None = None,
+        glyphs: Glyphs = UNICODE,
+        **options: Any,
+    ) -> None:
+        """Make an empty list.
+
+        Args:
+            data: Where pages are read.
+            now: The clock, for dates such as "Yesterday".
+            tz: The zone dates are shown in; None for the local one.
+            glyphs: The glyph set.
+            **options: Textual's widget options, such as ``id``.
+        """
+        super().__init__(**options)
+        self._data = data
+        self._now = now
+        self._tz = tz
+        self.glyphs = glyphs
+        self.source: Source | None = None
+        self.scope = Scope.ALL
+        self._count = listing.Size()
+        self._known = False
+        self.cursor = 0
+        self.selected: set[tuple[int, int]] = set()
+        self.note: str | None = None
+        self._pages: OrderedDict[int, list[Row]] = OrderedDict()
+        self._loading: set[int] = set()
+        self._generation = 0
+        self._highlighted: tuple[int, int] | None = None
+
+    # --- What it lists ----------------------------------------------------------------------
+
+    @property
+    def rows(self) -> int:
+        """How many rows the list holds, as far as it knows."""
+        return self._count.rows
+
+    @property
+    def busy(self) -> bool:
+        """Whether a page, or the folder's size, is still being read."""
+        return bool(self._loading) or (self.source is not None and not self._known)
+
+    @property
+    def cached_rows(self) -> int:
+        """How many rows the page cache holds now: never more than :data:`MAX_PAGES` pages."""
+        return sum(len(rows) for rows in self._pages.values())
+
+    def show(self, source: Source | None, scope: Scope, *, note: str | None = None) -> None:
+        """List a folder in a scope, from its first row, or show a note in place of rows.
+
+        Args:
+            source: The folder, or None for no folder.
+            scope: Which of its rows.
+            note: What to say while there are no rows, as when the mail can't be read.
+        """
+        self._generation += 1
+        self.workers.cancel_group(self, "list")
+        self.source, self.scope = source, scope
+        self._count = listing.Size()
+        self._known = source is None
+        self._pages.clear()
+        self._loading.clear()
+        self.cursor = 0
+        self.selected.clear()
+        self._highlighted = None
+        self.note = note if source is None else "Loading…"
+        self._resize()
+        self.scroll_to(0, 0, animate=False)
+        self.refresh()
+        self.post_message(self.SelectionChanged(0))
+        if source is None:
+            self.post_message(self.Highlighted(None))
+            return
+        generation = self._generation
+        self.run_worker(
+            self._read_size(source, scope, generation), group="list", exit_on_error=False
+        )
+
+    async def _read_size(self, source: Source, scope: Scope, generation: int) -> None:
+        """Count the folder's rows, then let the visible pages load."""
+        try:
+            size = await self._data.call(
+                listing.size, source, scope, wanted=lambda: generation == self._generation
+            )
+        except Exception as error:  # Shown in the list, never as a traceback.
+            if generation == self._generation:
+                self._fail(error)
+            return
+        if generation != self._generation:
+            return
+        self._count = size
+        self._known = True
+        self.note = _EMPTY[scope] if size.rows == 0 else None
+        self._resize()
+        self.refresh()
+        if size.rows == 0:
+            self.post_message(self.Highlighted(None))
+        self._want_visible()
+
+    def _fail(self, error: Exception) -> None:
+        """Say in the list why it can't show rows."""
+        self._known = True
+        self._count = listing.Size()
+        self.note = f"Can't read this folder: {error}"
+        self._resize()
+        self.refresh()
+        self.post_message(self.Highlighted(None))
+
+    def _resize(self) -> None:
+        """Make the scrollable height the rows' lines."""
+        self.virtual_size = Size(
+            self.scrollable_content_region.width, self._count.rows * ROW_HEIGHT
+        )
+
+    def on_resize(self) -> None:
+        """Keep the width the view's, and the cursor in sight."""
+        self._resize()
+        self._want_visible()
+
+    # --- Pages ----------------------------------------------------------------------------
+
+    def row_at(self, index: int) -> Row | None:
+        """The row at an index, if its page is loaded."""
+        rows = self._pages.get(index // PAGE_ROWS)
+        if rows is None:
+            return None
+        offset = index % PAGE_ROWS
+        return rows[offset] if offset < len(rows) else None
+
+    def _visible_pages(self) -> range:
+        """The pages the view shows, with one more each way."""
+        top = int(self.scroll_offset.y) // ROW_HEIGHT
+        bottom = top + max(1, self.size.height // ROW_HEIGHT) + 1
+        last = max(0, (self._count.rows - 1) // PAGE_ROWS)
+        return range(max(0, top // PAGE_ROWS - 1), min(last, bottom // PAGE_ROWS + 1) + 1)
+
+    def _want_visible(self) -> None:
+        """Ask for each page the view needs that isn't loaded or loading."""
+        if not self._known or self._count.rows == 0:
+            return
+        for number in self._visible_pages():
+            self._want(number)
+
+    def _want(self, number: int) -> None:
+        """Ask for a page, unless it is loaded or loading."""
+        if number in self._pages:
+            self._pages.move_to_end(number)
+            return
+        if number in self._loading or self.source is None:
+            return
+        self._loading.add(number)
+        generation = self._generation
+        self.run_worker(
+            self._read_page(self.source, self.scope, number, generation),
+            group="list",
+            exit_on_error=False,
+        )
+
+    def _how(self, number: int) -> dict[str, Any]:
+        """Pick how to read a page: by keyset from a neighbor, from an end, or by offset."""
+        before = self._pages.get(number - 1)
+        if before is not None and len(before) == PAGE_ROWS:
+            return {"after": before[-1].edge}
+        after = self._pages.get(number + 1)
+        if after:
+            return {"before": after[0].edge}
+        if number == 0:
+            return {}
+        last = (self._count.rows - 1) // PAGE_ROWS
+        if number == last:
+            return {"last": self._count.rows - number * PAGE_ROWS}
+        return {"offset": number * PAGE_ROWS, "size": self._count}
+
+    async def _read_page(self, source: Source, scope: Scope, number: int, generation: int) -> None:
+        """Read a page on the data thread, keep it, and draw it."""
+        how = self._how(number)
+        last = how.pop("last", None)
+
+        def wanted() -> bool:
+            return generation == self._generation and number in self._visible_pages()
+
+        try:
+            if last is not None:
+                rows = await self._data.call(_last_page, source, scope, last, wanted=wanted)
+            else:
+                rows = await self._data.call(_page, source, scope, how, wanted=wanted)
+        except Exception as error:  # Shown in the list, never as a traceback.
+            if generation == self._generation:
+                self._loading.discard(number)
+                self.app.notify(f"Can't read this folder: {error}", severity="error", markup=False)
+            return
+        finally:
+            if generation == self._generation:
+                self._loading.discard(number)
+        if generation != self._generation:
+            return
+        self._keep(number, rows)
+
+    def _keep(self, number: int, rows: Sequence[Row]) -> None:
+        """Keep a page that arrived, dropping the least recently used beyond the limit."""
+        self._pages[number] = list(rows)
+        self._pages.move_to_end(number)
+        visible = set(self._visible_pages())
+        while len(self._pages) > MAX_PAGES:
+            oldest = next(iter(self._pages))
+            if oldest in visible and len(visible) >= MAX_PAGES:
+                break
+            if oldest in visible:
+                self._pages.move_to_end(oldest)
+                continue
+            del self._pages[oldest]
+        if len(rows) < PAGE_ROWS and number * PAGE_ROWS + len(rows) < self._count.rows:
+            # The folder ends sooner than it was counted, as after another process synced.
+            last = number * PAGE_ROWS + len(rows)
+            self._count = listing.Size(last, min(self._count.dated, last))
+            self.cursor = min(self.cursor, max(0, last - 1))
+            self._resize()
+        self.refresh()
+        self._announce()
+
+    # --- Drawing ---------------------------------------------------------------------------
+
+    def render_line(self, y: int) -> Strip:
+        """Draw one line of the view.
+
+        Args:
+            y: The line, counting from the top of the view.
+
+        Returns:
+            The line.
+        """
+        width = self.scrollable_content_region.width
+        base = self.rich_style
+        line = int(self.scroll_offset.y) + y
+        index, part = divmod(line, ROW_HEIGHT)
+        if self._count.rows == 0 or index >= self._count.rows:
+            if line == 0 and self.note:
+                text = fit(f" {self.note}", width)
+                return Strip([Segment(text, base + self._style("muted"))], width)
+            return Strip.blank(width, base)
+        row = self.row_at(index)
+        if row is None:
+            self._want(index // PAGE_ROWS)
+            dots = "·" * min(24, max(0, width - 5)) if part == 0 else ""
+            text = fit(f"    {dots}", width)
+            return Strip([Segment(text, base + self._style("placeholder"))], width)
+        return self._draw(row, index, part, width, base)
+
+    def _style(self, name: str) -> Style:
+        """A component class's style, by its name after ``message-list--``."""
+        return self.get_component_rich_style(f"message-list--{name}", partial=True)
+
+    def _draw(self, row: Row, index: int, part: int, width: int, base: Style) -> Strip:
+        """Draw one of a row's two lines."""
+        key = (row.kind, row.id)
+        if index == self.cursor:
+            base = base + self._style("cursor")
+        elif key in self.selected:
+            base = base + self._style("selected")
+        glyphs = self.glyphs
+        unread = self._style("unread") if row.unread else Style()
+        muted = base + self._style("muted")
+        if part == 0:
+            if index == self.cursor:
+                mark = glyphs.cursor
+            else:
+                mark = glyphs.selected if key in self.selected else " "
+            star = f" {glyphs.star}" if row.starred else ""
+            date = list_date(row.date, self._now(), self._tz)
+            room = width - 4 - len(star) - 1 - DATE_WIDTH - 1
+            segments = [
+                Segment(mark, base + self._style("mark")),
+                Segment(glyphs.places[row.state.place], base + self._style(_place(row))),
+                Segment(glyphs.backup if row.state.backup else " ", base + self._style("backup")),
+                Segment(" ", base),
+                Segment(fit(sender(row.from_name, row.from_address), room), base + unread),
+                Segment(star, base + self._style("star")),
+                Segment(" " + date.rjust(DATE_WIDTH) + " ", muted),
+            ]
+        else:
+            room = width - 4 - 3
+            mark = f" {glyphs.attachment} " if row.attachment else "   "
+            segments = [
+                Segment("    ", base),
+                Segment(
+                    fit(subject(row.subject), room), (muted if not row.unread else base) + unread
+                ),
+                Segment(mark, muted),
+            ]
+        return Strip(segments).crop_extend(0, width, base)
+
+    # --- Moving and selecting ---------------------------------------------------------------
+
+    def move(self, delta: int) -> None:
+        """Move the cursor some rows down, or up for a negative number.
+
+        Args:
+            delta: How many rows.
+        """
+        self.move_to(self.cursor + delta)
+
+    def move_to(self, index: int) -> None:
+        """Move the cursor to a row, keeping it in sight.
+
+        Args:
+            index: The row, counting from 0; clamped to the list.
+        """
+        if self._count.rows == 0:
+            return
+        self.cursor = max(0, min(index, self._count.rows - 1))
+        top = self.cursor * ROW_HEIGHT
+        self.scroll_to_region(
+            Region(0, top, max(1, self.scrollable_content_region.width), ROW_HEIGHT), animate=False
+        )
+        self.refresh()
+        self._want(self.cursor // PAGE_ROWS)
+        self._want_visible()
+        self._announce()
+
+    def page(self, pages: int) -> None:
+        """Move the cursor a screenful down, or up for a negative number."""
+        self.move(pages * max(1, self.size.height // ROW_HEIGHT))
+
+    def toggle_selection(self) -> None:
+        """Select the cursor's row, or deselect it."""
+        row = self.row_at(self.cursor)
+        if row is None:
+            return
+        key = (row.kind, row.id)
+        if key in self.selected:
+            self.selected.discard(key)
+        else:
+            self.selected.add(key)
+        self.refresh()
+        self.post_message(self.SelectionChanged(len(self.selected)))
+
+    def deselect_all(self) -> bool:
+        """Deselect every row.
+
+        Returns:
+            Whether any was selected.
+        """
+        if not self.selected:
+            return False
+        self.selected.clear()
+        self.refresh()
+        self.post_message(self.SelectionChanged(0))
+        return True
+
+    @property
+    def current(self) -> Row | None:
+        """The cursor's row, if its page is loaded."""
+        return self.row_at(self.cursor) if self._count.rows else None
+
+    def _announce(self) -> None:
+        """Say which row the cursor is on, once it is loaded and has changed."""
+        row = self.current
+        if row is None:
+            return
+        key = (row.kind, row.id)
+        if key != self._highlighted:
+            self._highlighted = key
+            self.post_message(self.Highlighted(row))
+
+    def watch_scroll_y(self, old: float, new: float) -> None:
+        """Ask for the pages the view scrolls to."""
+        super().watch_scroll_y(old, new)
+        self._want_visible()
+
+    def on_click(self, event: Click) -> None:
+        """Put the cursor on the row clicked."""
+        self.focus()
+        self.move_to((int(self.scroll_offset.y) + event.y) // ROW_HEIGHT)
+
+
+def _place(row: Row) -> str:
+    """The component class, after ``message-list--``, of a row's state glyph."""
+    return _PLACE_CLASSES[row.state.place].removeprefix("message-list--")
+
+
+def _page(cache: Any, source: Source, scope: Scope, how: dict[str, Any]) -> list[Row]:
+    """Read a page on the data thread: :func:`mail_archive.core.listing.page`."""
+    return listing.page(cache, source, scope, limit=PAGE_ROWS, **how)
+
+
+def _last_page(cache: Any, source: Source, scope: Scope, count: int) -> list[Row]:
+    """Read the folder's last page on the data thread: :func:`listing.last_page`."""
+    return listing.last_page(cache, source, scope, limit=max(1, count))
