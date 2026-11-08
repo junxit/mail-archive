@@ -461,9 +461,9 @@ recursion, and one too deep for Python's parser gives its headers alone.
 - **What it costs.** Most searches over 50,000 messages take a few milliseconds on an Apple
   Silicon Mac. Some that match little read every row instead, and take far longer: a rare term
   of two letters, which the trigram index can't find, or a common word with a filter that
-  matches little, such as a small folder's name, takes 60 to 90 ms over the bench's
-  vault-heavy corpus, nearly half of whose mail is only in the vault. The bench's mix leaves
-  them out.
+  matches little, such as a small folder's name, takes 45 to 90 ms over the bench's
+  vault-heavy corpus, nearly half of whose mail is only in the vault. The bench holds them to
+  a bound of their own, outside its mix and D15's 50 ms.
 - **One snapshot.** A search's statements run in one read transaction, so a sync or an archive
   that commits meanwhile changes nothing it shows, and the next search sees all of it.
 

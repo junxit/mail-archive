@@ -380,7 +380,7 @@ Every term must match. A term matches inside words, and ignores case and accents
   milliseconds: a search reads mail newest first and stops once it has a page, or starts from
   the matches of a rare word. A rare term of two letters, or a common word with a filter that
   matches little, such as a folder that holds few messages, reads every message instead, and
-  can take far longer: 60 to 90 ms over 50,000 messages, nearly half of them only in your vault.
+  can take far longer: 45 to 90 ms over 50,000 messages, nearly half of them only in your vault.
 - **Mistakes are errors.** A word with a colon after letters, such as `re:lunch`, is an
   operator, so one that doesn't exist is an error; put it in quotes to search for the text. An
   error says what is wrong and where, and exits with 2.
