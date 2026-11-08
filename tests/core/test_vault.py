@@ -1675,15 +1675,15 @@ def test_a_bind_whose_source_cant_be_looked_up_for_another_reason_is_refused_say
     assert list(mount_point.iterdir()) == []
 
 
-def test_a_drive_below_a_binds_source_is_named_before_an_error_looking_the_source_up(
+def test_a_drive_that_holds_a_binds_source_is_named_before_an_error_looking_it_up(
     tmp_path: Path, fstab: Path, mounted: set[Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """With the bind's source on an x-systemd.automount drive that won't mount, looking the
     source up fails, with ENODEV as systemd has it, rather than finding nothing there. So the
     vault's path below the source is checked first, as for a bind that isn't mounted, and the
     drive's mount point is named, as the one to mount, rather than the error (round 6 of #75).
-    An error that says this user may not look the source up is named at once, since nothing
-    below it could be looked at either: the drive isn't gone into."""
+    An error that says this user may not look the source up is named at once, since a look at
+    the drive that holds it could fail the same way: the drive isn't gone into."""
     drive = tmp_path / "mnt" / "backup"
     drive.mkdir(parents=True)
     source = drive / "mail"
@@ -1837,6 +1837,46 @@ def test_a_plain_bind_mounted_after_a_drive_below_its_source_doesnt_show_it(
     bound.mount(mount_point, data, recursive=True)  # Mounted again, as an rbind, after the drive.
     assert vault_module._unmounted(root) is None
     assert (open_vault(root, create=True).root / MARKER).is_file()
+
+
+@pytest.mark.parametrize("code", [errno.ENOENT, errno.EIO], ids=["ENOENT", "EIO"])
+def test_a_binds_view_of_a_mount_point_that_cant_be_looked_up_doesnt_show_it(
+    tmp_path: Path,
+    fstab: Path,
+    mounted: set[Path],
+    bound: Binds,
+    monkeypatch: pytest.MonkeyPatch,
+    code: int,
+) -> None:
+    """A bind's view of a drive below its source that can't be looked up, as when it isn't
+    there, or for an I/O error, shows nothing there, so it can't show the drive. No vault is
+    made there, in the words of a bind that doesn't show the drive, though the bind was
+    mounted before the drive, and so would show it (round 7 of #75)."""
+    data = tmp_path / "srv" / "data"
+    drive = data / "backup"
+    drive.mkdir(parents=True)
+    mount_point = Path.home() / "data"
+    view = mount_point / "backup"  # The drive's mount point, as the bind shows it.
+    view.mkdir(parents=True)
+    write_fstab(fstab, Path("/"), drive)
+    write_bind(fstab, data, mount_point)
+    bound[mount_point] = data  # The bind, and then the drive, which it shows,
+    mounted.add(drive)
+    root = view / "MailArchive"
+    assert vault_module._unmounted(root) is None
+    shows = vault_module._samefile
+
+    def samefile(first: str, second: Path) -> bool:
+        if Path(first) == view:  # but its view of the drive can't be looked up.
+            raise OSError(code, os.strerror(code), first)
+        return shows(first, second)
+
+    monkeypatch.setattr(vault_module, "_samefile", samefile)
+    plain = vault_module._MountPoint(str(mount_point), str(data))
+    assert vault_module._unmounted(root) == vault_module._Unmounted(str(drive), unshown_by=plain)
+    with pytest.raises(VaultError, match="doesn't show that drive, so the vault would be made"):
+        open_vault(root, create=True)
+    assert list(view.iterdir()) == []
 
 
 def test_a_bind_below_a_binds_source_counts_only_where_that_bind_shows_it(

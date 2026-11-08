@@ -1060,10 +1060,11 @@ def _unmounted_among(
     rather than the bind, since mounting the drive comes first; with nothing wrong there, the
     bind is named. A bind whose source can't be looked up counts as nothing mounted too, since
     it can't be told, and is named with the error (round 5 of #75; round 6 for errors other
-    than EACCES and EPERM). When this user may not look the source up, that is at once, since
-    nothing below it could be looked at either; after any other error, that path is looked for
-    first, as for a bind that isn't mounted, since an automount point below that won't mount
-    gives such an error, and its drive is the one to mount. The bind itself is set aside, as is
+    than EACCES and EPERM). When this user may not look the source up, that is at once, since a
+    look at what holds the source could fail the same way, and read as a drive not mounted.
+    After any other error, that path is looked for first, as for a bind that isn't mounted,
+    since an automount point at the source or above it gives such an error while its drive
+    won't mount, and that drive is the one to mount. The bind itself is set aside, as is
     each bind followed before it: a bind of a directory onto itself is then decided by what
     holds that directory, and a loop of binds ends. A chain of binds deeper than
     :data:`_BIND_DEPTH` counts as nothing mounted, as does a bind whose source isn't an
@@ -1101,9 +1102,9 @@ def _unmounted_among(
         return bind
     try:
         mounted = _bound(resolved, entry.source)
-    except PermissionError as error:  # Nothing below the source could be looked at either.
+    except PermissionError as error:  # A look at what holds the source could fail too.
         return _Unmounted(entry.path, entry.source, error.errno)
-    except OSError as error:  # It can't be told, but a drive below that isn't mounted comes first.
+    except OSError as error:  # Can't be told; the path below the source is checked first.
         mounted, bind = False, _Unmounted(entry.path, entry.source, error.errno)
     others = [other for other in listed if other is not entry]
     through = Path(entry.source) / target.relative_to(resolved)
