@@ -484,7 +484,8 @@ def remove_stale_demos(directory: Path) -> list[Path]:
         directory: The directory that holds them: the system's temporary directory.
 
     Returns:
-        The directories removed.
+        The directories removed. One that keeps something the sweep couldn't remove keeps its
+        owner file too, for a later sweep, and isn't among them (:func:`_remove_directory`).
     """
     removed: list[Path] = []
     try:
@@ -505,8 +506,8 @@ def remove_stale_demos(directory: Path) -> list[Path]:
         owner = _owner(path)
         if owner is None or _running(owner):
             continue
-        _remove_directory(path)
-        removed.append(path)
+        if _remove_directory(path):
+            removed.append(path)
     return removed
 
 
@@ -676,36 +677,52 @@ def _remove(root: Path) -> None:
         raise
 
 
-def _remove_directory(root: Path) -> None:
+def _remove_directory(root: Path) -> bool:
     """Remove a demo's directory and everything in it, its :data:`OWNER_FILE` last.
 
-    So a removal cut short, as by SIGKILL, still leaves a directory that the next demo run's
-    sweep recognizes, and removes (:func:`remove_stale_demos`). As with ``shutil.rmtree``,
-    which removes what is in it, a symbolic link is removed, never followed, and the directory
-    itself isn't one.
+    The owner file goes only once everything else has. So a removal cut short, as by SIGKILL,
+    or one that leaves something it can't remove, as in a directory made read-only, still
+    leaves a directory that the next demo run's sweep recognizes, and tries again
+    (:func:`remove_stale_demos`). As with ``shutil.rmtree``, which removes what is in it, a
+    symbolic link is removed, never followed, and the directory itself isn't one.
 
     Args:
         root: The directory.
+
+    Returns:
+        Whether it removed the directory: False if anything in it stays, or it wasn't there.
     """
     try:
         directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError:
-        return  # Gone already, or not a directory of its own.
+        return False  # Gone already, or not a directory of its own.
     try:
         with os.scandir(directory) as entries:
-            found = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
-        for name, is_directory in sorted(found, key=lambda one: one[0] == OWNER_FILE):
+            found = [
+                (entry.name, entry.is_dir(follow_symlinks=False))
+                for entry in entries
+                if entry.name != OWNER_FILE
+            ]
+        for name, is_directory in found:
             if is_directory:
                 shutil.rmtree(name, dir_fd=directory, ignore_errors=True)
             else:
                 with suppress(OSError):
                     os.unlink(name, dir_fd=directory)
+        with os.scandir(directory) as entries:
+            if any(entry.name != OWNER_FILE for entry in entries):
+                return False  # Something couldn't go, so the owner file stays with it.
+        with suppress(FileNotFoundError):
+            os.unlink(OWNER_FILE, dir_fd=directory)
     except OSError:
-        pass  # As rmtree(ignore_errors=True) would: what can't go stays.
+        return False  # As rmtree(ignore_errors=True) would: what can't go stays.
     finally:
         os.close(directory)
-    with suppress(OSError):
+    try:
         os.rmdir(root)
+    except OSError:
+        return False
+    return True
 
 
 @dataclass(frozen=True, slots=True)

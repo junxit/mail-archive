@@ -794,6 +794,29 @@ def test_a_removal_cut_short_leaves_the_owner_file_for_the_next_sweep(
     assert list(system_tmp.iterdir()) == []
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can remove files from a read-only directory")
+def test_a_directory_that_keeps_something_keeps_its_owner_file(system_tmp: Path) -> None:
+    """What the sweep can't remove, as in a directory made read-only, keeps the owner file with
+    it, and the directory isn't counted as removed, so it is never left without one; a later
+    sweep removes it, once it can (delta re-check of #77, from its probe)."""
+    root = system_tmp / f"{TEMPORARY_PREFIX}read-only"
+    stuck = root / "vault" / "personal"
+    stuck.mkdir(parents=True)
+    (stuck / "message.eml").write_text("x", encoding="ascii")
+    (root / "config.toml").write_text("x", encoding="ascii")
+    (root / OWNER_FILE).write_text(f"{dead_pid()}\n", encoding="ascii")
+    stuck.chmod(0o500)
+    try:
+        assert mailbox.remove_stale_demos(system_tmp) == []
+        assert (root / OWNER_FILE).is_file()
+        assert (stuck / "message.eml").is_file()
+        assert not (root / "config.toml").exists()  # What it could remove, it did.
+    finally:
+        stuck.chmod(0o700)
+    assert mailbox.remove_stale_demos(system_tmp) == [root]
+    assert list(system_tmp.iterdir()) == []
+
+
 def test_the_handlers_are_in_place_before_the_sweep(
     system_tmp: Path, default_signals: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
