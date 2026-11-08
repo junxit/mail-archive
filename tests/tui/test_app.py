@@ -457,22 +457,28 @@ async def test_sigterm_and_sighup_ask_the_app_to_exit(
     patched out here, since it would end pytest). The handlers come back afterwards."""
     raised: list[int] = []
     monkeypatch.setattr("mail_archive.tui.app.signal.raise_signal", raised.append)
-    before = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGHUP)}
-    app = app_on(demo_mailbox)
-    async with app.run_test(size=SIZE) as pilot:
-        await settle(pilot)
-        app._take_signals()
-        os.kill(os.getpid(), signal.SIGHUP)
-        await pilot.pause(0.1)
-        os.kill(os.getpid(), signal.SIGHUP)
-        await pilot.pause(0.1)
-        assert app.signalled == signal.SIGHUP
-        assert raised == []
-        app._on_signal(signal.SIGTERM)
-        assert raised == [signal.SIGTERM]
-        signal.signal(signal.SIGTERM, before[signal.SIGTERM])  # As _on_signal set it to SIG_DFL.
-        app._give_back_signals()
-    assert {signum: signal.getsignal(signum) for signum in before} == before
+    signals = (signal.SIGTERM, signal.SIGHUP)
+    before = {signum: signal.getsignal(signum) for signum in signals}
+    for signum in signals:  # As a terminal leaves them: a CI job may ignore SIGHUP.
+        signal.signal(signum, signal.SIG_DFL)
+    try:
+        app = app_on(demo_mailbox)
+        async with app.run_test(size=SIZE) as pilot:
+            await settle(pilot)
+            app._take_signals()
+            os.kill(os.getpid(), signal.SIGHUP)
+            await pilot.pause(0.1)
+            os.kill(os.getpid(), signal.SIGHUP)
+            await pilot.pause(0.1)
+            assert app.signalled == signal.SIGHUP
+            assert raised == []
+            app._on_signal(signal.SIGTERM)
+            assert raised == [signal.SIGTERM]
+            app._give_back_signals()
+        assert all(signal.getsignal(signum) is signal.SIG_DFL for signum in signals)
+    finally:
+        for signum, handler in before.items():
+            signal.signal(signum, handler)
 
 
 def test_the_app_keeps_its_backends_and_config(demo_mailbox: DemoMailbox) -> None:
