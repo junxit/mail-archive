@@ -71,7 +71,7 @@ Status lives on the GitHub milestones, not in these docs.
 
 ```bash
 uv sync --locked --extra dev          # set up exactly what uv.lock pins
-uv run mail-archive                   # the TUI (--demo once #5 lands)
+uv run mail-archive --demo            # the TUI on the demo mailbox; without --demo, your own mail
 uv run pytest -W error                # the fast suite: no network, no Docker, no benchmarks
 uv run pytest -m bench                # benchmarks; CI runs them in their own job
 uv run pytest -m integration          # Dovecot in Docker; runs in CI, Docker isn't on the owner's Mac
