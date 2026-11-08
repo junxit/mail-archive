@@ -63,7 +63,7 @@ from mail_archive.core.vault import (
 )
 from mail_archive.demo.fake_server import FakeImapServer
 from tests.archiving import ACCOUNT, archive, bases, sync, vault_files
-from tests.conftest import write_bind, write_fstab
+from tests.conftest import Binds, write_bind, write_fstab
 from tests.messages import INVOICE, NEWSLETTER, PLAIN, note
 
 SHA = "0123456789abcdef" * 4
@@ -1049,7 +1049,9 @@ def test_fstab_is_read_as_mount_reads_it(fstab: Path) -> None:
 def test_an_fstab_entry_is_a_bind_mount_when_its_options_say_bind_or_rbind(fstab: Path) -> None:
     """Among its options, split at commas once their octal escapes are decoded, as mount(8)
     reads them; an option that only holds the word, or an entry with no options, isn't one. A
-    bind mount's source is its first field, decoded the same way; another entry has none."""
+    bind mount's source is its first field, decoded the same way; another entry has none. It is
+    an rbind when its options say rbind, which mounts what is mounted below the source too
+    (round 6 of #75)."""
     fstab.parent.mkdir()
     fstab.write_bytes(
         b"/srv/a /mnt/bind none bind 0 0\n"
@@ -1059,15 +1061,20 @@ def test_an_fstab_entry_is_a_bind_mount_when_its_options_say_bind_or_rbind(fstab
         b"LABEL=E /mnt/unbindable ext4 make-unbindable,x-bind 0 2\n"
         b"LABEL=F /mnt/bare ext4\n"
         b"/srv/g /mnt/upper none BIND 0 0\n"
+        b"/srv/h /mnt/both none bind,rbind 0 0\n"
+        b"/srv/i /mnt/escaped-r none ro\\054rbind 0 0\n"
     )
-    assert [(entry.path, entry.source) for entry in vault_module._fstab_mount_points(fstab)] == [
-        ("/mnt/bind", "/srv/a"),
-        ("/mnt/rbind", "/srv/b"),
-        ("/mnt/escaped", "/srv/my c"),
-        ("/mnt/drive", None),
-        ("/mnt/unbindable", None),
-        ("/mnt/bare", None),
-        ("/mnt/upper", None),  # mount(8) takes options in their letter case.
+    entries = vault_module._fstab_mount_points(fstab)
+    assert [(entry.path, entry.source, entry.recursive) for entry in entries] == [
+        ("/mnt/bind", "/srv/a", False),
+        ("/mnt/rbind", "/srv/b", True),
+        ("/mnt/escaped", "/srv/my c", False),
+        ("/mnt/drive", None, False),
+        ("/mnt/unbindable", None, False),
+        ("/mnt/bare", None, False),
+        ("/mnt/upper", None, False),  # mount(8) takes options in their letter case.
+        ("/mnt/both", "/srv/h", True),
+        ("/mnt/escaped-r", "/srv/i", True),
     ]
 
 
@@ -1438,7 +1445,7 @@ def test_a_bind_mount_counts_while_its_mount_point_is_its_source(
     tmp_path: Path,
     fstab: Path,
     mounted: set[Path],
-    bound: dict[Path, Path],
+    bound: Binds,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A bind mount from the same disk has its parent's device, so ismount() takes it for a
@@ -1493,7 +1500,7 @@ def test_a_bind_mount_counts_while_its_mount_point_is_its_source(
 
 
 def test_a_bind_mount_from_a_drive_that_isnt_plugged_in_has_nothing_mounted(
-    tmp_path: Path, fstab: Path, mounted: set[Path], bound: dict[Path, Path]
+    tmp_path: Path, fstab: Path, mounted: set[Path], bound: Binds
 ) -> None:
     """With its source on a drive that isn't plugged in, a bind isn't mounted, and its mount
     point is an empty directory on the internal disk, which a systemd unit's ReadWritePaths= or
@@ -1626,7 +1633,7 @@ def test_a_bind_whose_source_this_user_may_not_look_up_is_refused_saying_so(
 
 
 def test_a_bind_mount_counts_only_while_its_sources_drive_is_mounted(
-    tmp_path: Path, fstab: Path, mounted: set[Path], bound: dict[Path, Path]
+    tmp_path: Path, fstab: Path, mounted: set[Path], bound: Binds
 ) -> None:
     """A mounted bind shows its source, so the source is checked as the vault's directory is
     (round 4 of #75). Bound by hand (mount --bind, or mount -a) from a directory left on the
@@ -1661,7 +1668,7 @@ def test_a_drive_mounted_below_a_bind_mounts_source_decides(
     tmp_path: Path,
     fstab: Path,
     mounted: set[Path],
-    bound: dict[Path, Path],
+    bound: Binds,
     option: str,
     where: str,
 ) -> None:
@@ -1671,7 +1678,8 @@ def test_a_drive_mounted_below_a_bind_mounts_source_decides(
     wasn't mounted, the vault was made on the internal disk (round 5 of #75). The vault's own
     path below the source decides: no vault is made at the drive's top or in a folder on it,
     and account remove refuses, both naming the drive's mount point; once the drive is mounted,
-    the vault is made."""
+    the vault is made. The bind is mounted first, so it shows the drive mounted after it, an
+    rbind or a plain bind alike (round 6 of #75)."""
     data = tmp_path / "srv" / "data"
     drive = data / "backup"
     drive.mkdir(parents=True)  # Left behind, empty, while the drive isn't mounted.
@@ -1679,7 +1687,7 @@ def test_a_drive_mounted_below_a_bind_mounts_source_decides(
     (mount_point / "backup").mkdir(parents=True)  # The same directory, as the bind shows it.
     write_fstab(fstab, Path("/"), drive)
     write_bind(fstab, data, mount_point, options=f"{option},nofail")
-    bound[mount_point] = data
+    bound.mount(mount_point, data, recursive=option == "rbind")
     root = mount_point / "backup" if where == "top" else mount_point / "backup" / "MailArchive"
 
     assert vault_module._unmounted(root) == vault_module._Unmounted(str(drive))
@@ -1695,11 +1703,116 @@ def test_a_drive_mounted_below_a_bind_mounts_source_decides(
     assert (open_vault(root, create=True).root / MARKER).is_file()
 
 
+@pytest.mark.parametrize("where", ["top", "folder"])
+def test_a_plain_bind_mounted_after_a_drive_below_its_source_doesnt_show_it(
+    tmp_path: Path, fstab: Path, mounted: set[Path], bound: Binds, where: str
+) -> None:
+    """A plain bind mounted after a drive below its source leaves the drive out: ~/data shows
+    /srv/data, but ~/data/backup is the directory the drive is mounted over, on the disk below,
+    though the drive is mounted at /srv/data/backup. Only that mount point was checked, so the
+    vault was made on the internal disk (round 6 of #75). The bind's view of it must be the
+    drive: no vault is made, and doctor and account remove refuse, each naming the drive's
+    mount point and the bind, and saying to make the bind an rbind and mount it again. Done, the
+    rbind shows the drive mounted before it, and the vault is made on the drive."""
+    data = tmp_path / "srv" / "data"
+    drive = data / "backup"
+    drive.mkdir(parents=True)
+    mount_point = Path.home() / "data"
+    view = mount_point / "backup"  # The drive's mount point, as the bind shows it.
+    view.mkdir(parents=True)
+    write_fstab(fstab, Path("/"), drive)
+    write_bind(fstab, data, mount_point)
+    mounted.add(drive)  # The drive is mounted first,
+    bound[mount_point] = data  # and then the plain bind, which leaves it out.
+    root = view if where == "top" else view / "MailArchive"
+    plain = vault_module._MountPoint(str(mount_point), str(data))
+    assert vault_module._unmounted(root) == vault_module._Unmounted(str(drive), unshown_by=plain)
+
+    why = (
+        f"{fstab} mounts its drive at {drive}, but the bind at {mount_point} doesn't show that "
+        "drive"
+    )
+    remedy = f"make the bind at {mount_point} rbind in {fstab} and mount it again"
+    with pytest.raises(VaultError) as made:
+        open_vault(root, create=True)
+    assert str(made.value) == (
+        f"can't make the vault at {root}: {why}, so the vault would be made on the disk below it "
+        f"instead; {remedy}, then try again"
+    )
+    with pytest.raises(VaultError) as found:
+        open_vault(root)
+    assert str(found.value) == f"can't find the vault at {root}: {why}; {remedy}, then try again"
+    with pytest.raises(VaultError) as asked:
+        archived_accounts(root, strict=True)
+    assert f"holds: {why}; {remedy}, and if that vault is gone" in str(asked.value)
+    assert list(view.iterdir()) == []
+
+    write_fstab(fstab, Path("/"), drive)
+    write_bind(fstab, data, mount_point, options="rbind,nofail")
+    bound.mount(mount_point, data, recursive=True)  # Mounted again, as an rbind, after the drive.
+    assert vault_module._unmounted(root) is None
+    assert (open_vault(root, create=True).root / MARKER).is_file()
+
+
+def test_a_bind_below_a_binds_source_counts_only_where_that_bind_shows_it(
+    tmp_path: Path, fstab: Path, bound: Binds
+) -> None:
+    """~/data shows /srv/data, where /srv/mail is bound at /srv/data/mail, so a vault in
+    ~/data/mail is in /srv/mail. A plain bind at ~/data mounted after the one at /srv/data/mail
+    leaves that one out, as it does a drive, and shows the directory it is mounted over, so no
+    vault is made there, the refusal naming both binds (round 6 of #75). With the inner bind
+    mounted after it, it shows that one, and the vault is made."""
+    data = tmp_path / "srv" / "data"
+    inner = data / "mail"
+    inner.mkdir(parents=True)
+    mail = tmp_path / "srv" / "mail"
+    mail.mkdir()
+    mount_point = Path.home() / "data"
+    (mount_point / "mail").mkdir(parents=True)  # The inner bind's mount point, as ~/data shows it.
+    write_fstab(fstab)
+    write_bind(fstab, data, mount_point)
+    write_bind(fstab, mail, inner)
+    bound[inner] = mail
+    bound[mount_point] = data  # Mounted after the inner bind, which it leaves out.
+    root = mount_point / "mail" / "MailArchive"
+    outer = vault_module._MountPoint(str(mount_point), str(data))
+    unshown = vault_module._Unmounted(str(inner), str(mail), unshown_by=outer)
+    assert vault_module._unmounted(root) == unshown
+    with pytest.raises(VaultError) as made:
+        open_vault(root, create=True)
+    assert str(made.value) == (
+        f"can't make the vault at {root}: {fstab} binds {mail} at {inner}, but the bind at "
+        f"{mount_point} doesn't show that bind, so the vault would be made on the disk below it "
+        f"instead; make the bind at {mount_point} rbind in {fstab} and mount it again, then try "
+        "again"
+    )
+    assert not root.exists()
+
+    bound[inner] = mail  # Mounted again, after the one at ~/data, which then shows it.
+    assert vault_module._unmounted(root) is None
+    assert (open_vault(root, create=True).root / MARKER).is_file()
+
+
+def test_a_refusal_for_a_bind_that_leaves_a_mount_point_out_suits_the_binds_kind(
+    fstab: Path,
+) -> None:
+    """A plain bind mounted again still leaves out what is mounted below its source, so for one,
+    the refusal says to make it an rbind in fstab and mount it again. An rbind takes that along
+    when it is mounted, and leaves it out only when it was mounted first without shared
+    propagation, so for one, it says to mount it again (round 6 of #75)."""
+    plain = vault_module._MountPoint("/home/jade/data", "/srv/data")
+    rbind = vault_module._MountPoint("/home/jade/data", "/srv/data", recursive=True)
+    unshown = vault_module._Unmounted("/srv/data/backup", unshown_by=plain)
+    assert unshown.remedy == f"make the bind at /home/jade/data rbind in {fstab} and mount it again"
+    unshown = vault_module._Unmounted("/srv/data/backup", unshown_by=rbind)
+    assert unshown.remedy == "mount the bind at /home/jade/data again"
+
+
 def test_a_loop_of_bind_mounts_ends(
     tmp_path: Path,
     fstab: Path,
     mounted: set[Path],
-    bound: dict[Path, Path],
+    bound: Binds,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Each bind followed is set aside, so two binds that are each other's source end after
@@ -1728,7 +1841,7 @@ def test_a_loop_of_bind_mounts_ends(
 
 @pytest.mark.parametrize("binds", [vault_module._BIND_DEPTH, vault_module._BIND_DEPTH + 1])
 def test_a_chain_of_bind_mounts_is_followed_only_so_far(
-    tmp_path: Path, fstab: Path, bound: dict[Path, Path], binds: int
+    tmp_path: Path, fstab: Path, bound: Binds, binds: int
 ) -> None:
     """A bind's source may be another bind's mount point, and so on. Up to _BIND_DEPTH binds
     are followed, farther than any real chain goes; past that, nothing counts as mounted, so no

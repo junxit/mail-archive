@@ -381,7 +381,9 @@ def _refuse_unmounted(root: Path) -> None:
     Raises:
         VaultError: If ``/etc/fstab`` mounts the vault's drive at a mount point where nothing
             is mounted, naming it, or binds a directory there that isn't mounted there, naming
-            both (:class:`_Unmounted`); or if ``/etc/fstab`` is there but can't be read.
+            both, or if a bind the vault's path goes through doesn't show the drive mounted
+            below its source, naming the bind too (:class:`_Unmounted`); or if ``/etc/fstab``
+            is there but can't be read.
     """
     try:
         unmounted = _unmounted(root)
@@ -861,10 +863,13 @@ class _MountPoint:
         path: Where it is, as fstab spells it once decoded.
         source: For a bind mount, whose entry's options say ``bind`` or ``rbind``, the
             directory mounted there: the entry's first field, decoded. None for any other entry.
+        recursive: Whether its options say ``rbind``, which mounts what is mounted below the
+            source along with it, where a plain ``bind`` mounts the source's directory alone.
     """
 
     path: str
     source: str | None
+    recursive: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -877,39 +882,35 @@ class _Unmounted:
             None for a drive's.
         denied: Why this user may not look the bind's source up, as the system words it, when
             that is why it can't be told whether the bind is mounted; None otherwise.
-        unshown_by: The mount point of a bind, as fstab spells it, that the vault's path goes
-            through, and that doesn't show what is mounted here, below its source, though it is
-            mounted, as a plain bind mounted after it doesn't; None otherwise.
+        unshown_by: The entry of a mounted bind that the vault's path goes through, below
+            whose source this is mounted, when the bind doesn't show it, as a plain bind mounted
+            after it doesn't (:func:`_unshown`); None otherwise.
     """
 
     mount_point: str
     source: str | None = None
     denied: str | None = None
-    unshown_by: str | None = None
+    unshown_by: _MountPoint | None = None
 
     @property
     def reason(self) -> str:
         """Say what isn't mounted, for a message."""
+        what = (
+            f"{_FSTAB} mounts its drive at {self.mount_point}"
+            if self.source is None
+            else f"{_FSTAB} binds {self.source} at {self.mount_point}"
+        )
         if self.unshown_by is not None:
-            what = (
-                f"mounts its drive at {self.mount_point}"
-                if self.source is None
-                else f"binds {self.source} at {self.mount_point}"
-            )
-            return (
-                f"{_FSTAB} {what}, but the bind at {self.unshown_by} doesn't show it, as a plain "
-                "bind mounted after it doesn't"
-            )
+            shown = "drive" if self.source is None else "bind"
+            return f"{what}, but the bind at {self.unshown_by.path} doesn't show that {shown}"
         if self.source is None:
-            return f"{_FSTAB} mounts its drive at {self.mount_point}, and nothing is mounted there"
+            return f"{what}, and nothing is mounted there"
         if self.denied is not None:
             return (
-                f"{_FSTAB} binds {self.source} at {self.mount_point}, but {self.source} can't "
-                f"be looked up ({self.denied}), so it can't be told whether that bind is mounted"
+                f"{what}, but {self.source} can't be looked up ({self.denied}), so it can't be "
+                "told whether that bind is mounted"
             )
-        return (
-            f"{_FSTAB} binds {self.source} at {self.mount_point}, and that bind isn't mounted there"
-        )
+        return f"{what}, and that bind isn't mounted there"
 
     @property
     def outcome(self) -> str:
@@ -926,7 +927,11 @@ class _Unmounted:
     def remedy(self) -> str:
         """Say what to do about it."""
         if self.unshown_by is not None:
-            return f"mount the bind at {self.unshown_by} again, or make it rbind in {_FSTAB}"
+            # A plain bind mounted again still leaves out what is mounted below its source; an
+            # rbind mounted again takes it along.
+            if self.unshown_by.recursive:
+                return f"mount the bind at {self.unshown_by.path} again"
+            return f"make the bind at {self.unshown_by.path} rbind in {_FSTAB} and mount it again"
         if self.source is None:
             return "mount the drive"
         return "mount it" if self.denied is None else "give this user access to it"
@@ -962,7 +967,8 @@ def _fstab_mount_points(path: Path) -> list[_MountPoint]:
 
     Returns:
         The mount points, in the file's order, each spelled as the file spells it once decoded,
-        with its source if its entry is a bind mount; none when there's no such file.
+        with its source if its entry is a bind mount, and whether that is an ``rbind``; none
+        when there's no such file.
 
     Raises:
         VaultError: If the file is there but can't be read, saying so and what to do. It may
@@ -990,7 +996,7 @@ def _fstab_mount_points(path: Path) -> list[_MountPoint]:
             options = _unescape(fields[3]).split(b",") if len(fields) > 3 else []
             bind = not _BIND.isdisjoint(options)
             source = os.fsdecode(_unescape(fields[0])) if bind else None
-            mount_points.append(_MountPoint(mount_point, source))
+            mount_points.append(_MountPoint(mount_point, source, b"rbind" in options))
     return mount_points
 
 
@@ -1006,16 +1012,19 @@ def _unmounted(directory: Path) -> _Unmounted | None:
     below the source is then checked the same way, since it may be on a directory left on the
     disk below a drive's mount point with nothing mounted: the source's own, as when a bind is
     mounted by hand while the drive isn't, or one mounted further down the directory's path.
-    That path is checked first for a bind that isn't mounted, too, so that a drive that isn't
-    mounted below it is what is named, as the one to mount (:func:`_unmounted_among`).
+    One further down must also be shown by the bind, at the same path below its mount point,
+    which a plain bind mounted after it doesn't do (:func:`_unshown`). That path is checked
+    first for a bind that isn't mounted, too, so that a drive that isn't mounted below it is
+    what is named, as the one to mount (:func:`_unmounted_among`).
 
     Args:
         directory: The vault's directory, from the config file, whether or not it exists.
 
     Returns:
         What isn't mounted: a drive at its mount point, the one that holds the directory, or,
-        through a bind, the one that holds its path below the source; or a bind that isn't
-        mounted, at its mount point. Else None, as when no mount point but ``/`` holds the
+        through a bind, the one that holds its path below the source; a bind that isn't
+        mounted, at its mount point; or a mount point below a bind's source that the bind
+        doesn't show, with the bind. Else None, as when no mount point but ``/`` holds the
         directory, or there's no ``/etc/fstab``.
 
     Raises:
@@ -1032,31 +1041,30 @@ def _unmounted_among(
     listed: list[_MountPoint],
     directory: Path,
     depth: int,
-    via: tuple[Path, Path, str] | None = None,
+    via: tuple[Path, Path, _MountPoint] | None = None,
 ) -> _Unmounted | None:
     """Find what isn't mounted where a directory is, among some of fstab's entries.
 
     As :func:`_unmounted` says. Through a mounted bind, the directory is the same path below the
     bind's source, so that path is looked for among the other entries, and the deepest that
     holds it decides: the source's own drive, or one mounted further down, along the
-    directory's path (round 5 of #75). One further down must also be what the bind shows, at the
-    same path below its mount point, since a plain bind mounted after it shows the directory it
-    covers instead, on the disk below (:func:`_unshown`, round 6). For a bind that isn't
-    mounted, that path is looked for too, and a drive that isn't mounted there is named rather
-    than the bind, since mounting the drive comes first; with nothing wrong there, the bind is
-    named. A bind whose source this
-    user may not look up counts as nothing mounted too, since it can't be told, and is named
-    with the error (round 5 of #75). The bind itself is set aside, as is each bind followed
-    before it: a bind of a directory onto itself is then decided by what holds that directory,
-    and a loop of binds ends. A chain of binds deeper than :data:`_BIND_DEPTH` counts as
-    nothing mounted, as does a bind whose source isn't an absolute path, which isn't followed.
+    directory's path (round 5 of #75). One further down must also be what the bind shows, at
+    the same path below its mount point (:func:`_unshown`, round 6 of #75). For a bind that
+    isn't mounted, that path is looked for too, and a drive that isn't mounted there is named
+    rather than the bind, since mounting the drive comes first; with nothing wrong there, the
+    bind is named. A bind whose source this user may not look up counts as nothing mounted too,
+    since it can't be told, and is named with the error (round 5 of #75). The bind itself is
+    set aside, as is each bind followed before it: a bind of a directory onto itself is then
+    decided by what holds that directory, and a loop of binds ends. A chain of binds deeper
+    than :data:`_BIND_DEPTH` counts as nothing mounted, as does a bind whose source isn't an
+    absolute path, which isn't followed.
 
     Args:
         listed: The entries that may hold the directory.
         directory: The directory, whether or not it exists.
         depth: How many binds were followed to get here.
         via: The mounted bind followed to get here, if any: its mount point and its source,
-            each with its symbolic links followed, and its mount point as fstab spells it.
+            each with its symbolic links followed, and its entry.
 
     Returns:
         What isn't mounted there; else None.
@@ -1093,43 +1101,46 @@ def _unmounted_among(
     if unshown is not None:
         return unshown
     source = Path(os.path.realpath(entry.source))
-    return _unmounted_among(others, through, depth + 1, (resolved, source, entry.path))
+    return _unmounted_among(others, through, depth + 1, (resolved, source, entry))
 
 
 def _unshown(
-    via: tuple[Path, Path, str] | None, mount_point: Path, entry: _MountPoint
+    via: tuple[Path, Path, _MountPoint] | None, mount_point: Path, entry: _MountPoint
 ) -> _Unmounted | None:
-    """Say so when a bind followed to get here doesn't show what is mounted below its source.
+    """Say so when the bind followed to get here doesn't show what is mounted below its source.
 
-    A bind shows its source at its mount point, and what is mounted below the source shows at
-    the same path below the mount point too, as long as the bind carries it: ``rbind`` does,
-    and so does a plain bind mounted before it, by shared propagation, systemd's default; a
-    plain bind mounted after it doesn't, and shows the directory it covers instead, on the disk
-    below. So that view of the mount point must be the same directory as the mount point itself
-    (:data:`_samefile`). The source's own drive needs no such look: it is what the bind's
-    source is on, which :func:`_bound` compared.
+    A mounted bind shows its source at its mount point, and what is mounted below the source
+    shows at the same path below the mount point only while the bind carries it. ``rbind``
+    carries what was mounted before it, and a bind of either kind what is mounted after it, by
+    shared propagation, systemd's default; a plain bind mounted after a drive below its source
+    shows the directory that drive is mounted over instead, on the disk below (round 6 of #75).
+    So the bind's view of the mount point must be the same directory as the mount point itself
+    (:data:`_samefile`), and a view that can't be looked up shows nothing there. The source's
+    own drive, at the source or above it, needs no such look: the bind's source is on it, and
+    :func:`_bound` compared that.
 
     Args:
-        via: The mounted bind followed to get here, as :func:`_unmounted_among` takes it, if any.
+        via: The mounted bind followed to get here, as :func:`_unmounted_among` takes it, if
+            any.
         mount_point: The mount point found, with something mounted on it, its symbolic links
             followed.
         entry: Its entry.
 
     Returns:
-        What isn't shown, naming the bind; None when the bind shows it, or there's no bind.
+        What isn't shown, with the bind; None when the bind shows it, or there's no bind.
     """
     if via is None:
         return None
-    bind_point, bind_source, spelled = via
+    bind_point, bind_source, bind = via
     if mount_point == bind_source or not mount_point.is_relative_to(bind_source):
-        return None
+        return None  # The source's own drive.
     view = bind_point / mount_point.relative_to(bind_source)
     try:
         if _samefile(str(view), mount_point):
             return None
     except OSError:
-        pass  # The view can't be looked up: it can't show the mount point either.
-    return _Unmounted(entry.path, entry.source, unshown_by=spelled)
+        pass  # The view can't be looked up, so it can't show the mount point either.
+    return _Unmounted(entry.path, entry.source, unshown_by=bind)
 
 
 def _mounted(mount_point: Path) -> bool:

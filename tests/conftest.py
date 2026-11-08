@@ -4,9 +4,11 @@ Nothing in the suite may touch the real keychain, ``~/.config``, the app data di
 or depend on the machine's own ``/etc/fstab``.
 """
 
+import itertools
 import logging
 import os
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, MutableMapping
+from dataclasses import dataclass
 from pathlib import Path
 
 import keyring
@@ -93,42 +95,153 @@ def fstab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return path
 
 
+# Tells which of two fake mounts, a drive's or a bind's, was mounted first.
+_CLOCK = itertools.count()
+
+
+class Mounts(set[Path]):
+    """The directories the ``mounted`` fixture has a drive mounted on, each with when it was."""
+
+    def __init__(self) -> None:
+        """Start with nothing mounted."""
+        super().__init__()
+        self.since: dict[Path, int] = {}
+
+    def add(self, path: Path) -> None:
+        """Mount a drive at a directory now, unless one is mounted there already."""
+        if path not in self:
+            self.since[path] = next(_CLOCK)
+        super().add(path)
+
+    def update(self, *paths: Iterable[Path]) -> None:
+        """Mount a drive at each of some directories now, as :meth:`add` does."""
+        for each in paths:
+            for path in each:
+                self.add(path)
+
+
+@dataclass(frozen=True)
+class _Bind:
+    """A bind mount the ``bound`` fixture has mounted."""
+
+    source: Path
+    recursive: bool
+    since: int
+
+
+class Binds(MutableMapping[Path, Path]):
+    """The bind mounts the ``bound`` fixture has mounted: each mount point, with its source.
+
+    Setting one mounts a plain bind there now, as ``mount --bind`` does; :meth:`mount` mounts
+    an rbind too. Deleting one, or clearing them, unmounts it.
+    """
+
+    def __init__(self, drives: Mounts) -> None:
+        """Start with no bind mounted.
+
+        Args:
+            drives: The drives that are mounted, from the ``mounted`` fixture.
+        """
+        self._drives = drives
+        self._binds: dict[Path, _Bind] = {}
+
+    def __getitem__(self, mount_point: Path) -> Path:
+        """Give the source of the bind mounted at a directory."""
+        return self._binds[mount_point].source
+
+    def __setitem__(self, mount_point: Path, source: Path) -> None:
+        """Mount a plain bind of a directory at another now."""
+        self.mount(mount_point, source)
+
+    def __delitem__(self, mount_point: Path) -> None:
+        """Unmount the bind at a directory."""
+        del self._binds[mount_point]
+
+    def __iter__(self) -> Iterator[Path]:
+        """Go through the binds' mount points."""
+        return iter(self._binds)
+
+    def __len__(self) -> int:
+        """Count the binds."""
+        return len(self._binds)
+
+    def mount(self, mount_point: Path, source: Path, *, recursive: bool = False) -> None:
+        """Mount a bind of a directory at another now, in place of any bind there.
+
+        Args:
+            mount_point: Where.
+            source: The directory it shows there.
+            recursive: Mount an rbind, as ``mount --rbind`` does, rather than a plain bind.
+        """
+        self._binds[mount_point] = _Bind(source, recursive, next(_CLOCK))
+
+    def samefile(self, first: str, second: Path) -> bool:
+        """Say whether two paths are one directory, as ``os.path.samefile()`` would.
+
+        A bind shows its source at its mount point, so the two are one directory, and so is
+        each path below the source with the same path below the mount point, as long as the
+        bind shows whatever is mounted between them (:meth:`_shows`). Any other two are
+        compared for real.
+        """
+        one, other = Path(first), Path(second)
+        for mount_point, bind in self._binds.items():
+            for view, path in ((one, other), (other, one)):
+                below = path.relative_to(bind.source) if path.is_relative_to(bind.source) else None
+                if below is not None and view == mount_point / below:
+                    return self._shows(bind, path)
+        return os.path.samefile(one, other)
+
+    def _shows(self, bind: _Bind, path: Path) -> bool:
+        """Say whether a bind shows each drive or bind mounted along a path below its source.
+
+        As Linux does with shared propagation, systemd's default: an rbind shows each, from
+        before it or after; a plain bind shows only those mounted after it, and in place of one
+        mounted before it, shows the directory that is mounted over, on the disk below.
+        """
+        drives = [(point, self._drives.since[point]) for point in self._drives]
+        binds = [(point, other.since) for point, other in self._binds.items() if other is not bind]
+        return all(
+            bind.recursive or since > bind.since
+            for point, since in drives + binds
+            if point != bind.source and point.is_relative_to(bind.source)
+            if path.is_relative_to(point)
+        )
+
+
 @pytest.fixture
-def mounted(monkeypatch: pytest.MonkeyPatch) -> set[Path]:
+def mounted(monkeypatch: pytest.MonkeyPatch) -> Mounts:
     """Fake which directories have a drive mounted on them, as ``os.path.ismount()`` sees it.
 
     The vault still goes into each such directory, as it does to mount an automount point's
     drive, so each must be one.
 
     Returns:
-        The directories that count as mounted: none at first. Tests add and remove them.
+        The directories that count as mounted: none at first. Tests add and remove them, and
+        each is mounted when it is added, for the ``bound`` fixture.
     """
-    mounts: set[Path] = set()
+    mounts = Mounts()
     monkeypatch.setattr(vault, "_ismount", lambda path: Path(path) in mounts)
     return mounts
 
 
 @pytest.fixture
-def bound(monkeypatch: pytest.MonkeyPatch) -> dict[Path, Path]:
-    """Fake which bind mounts are mounted, as ``os.path.samefile()`` sees them.
+def bound(mounted: Mounts, monkeypatch: pytest.MonkeyPatch) -> Binds:
+    """Fake which bind mounts are mounted, and what each shows, as ``os.path.samefile()`` sees it.
 
     No test can mount anything. While a bind mount is mounted, its mount point is the same
-    directory as its source, which is all the vault asks of one, so for each mount point here
-    this says so of its source, and of no other path. It compares any other two for real.
+    directory as its source, which is what the vault asks of one, and each path below the
+    mount point is the same directory as the path below the source, if the bind shows what is
+    mounted along it, which the vault asks of a mount point below the source (round 6 of #75).
+    An rbind shows every drive and bind mounted there; a plain bind only what was mounted
+    after it, as with systemd's shared propagation (:meth:`Binds.samefile`). The paths are
+    compared as the tests give them, which have no symbolic links in them.
 
     Returns:
-        Each mounted bind's mount point, with its source: none at first. Tests add and remove
-        them.
+        The mounted binds: none at first. Tests mount and unmount them.
     """
     assert vault._samefile is os.path.samefile  # What the app asks.
-    binds: dict[Path, Path] = {}
-
-    def samefile(source: str, mount_point: Path) -> bool:
-        if Path(mount_point) in binds:
-            return Path(source) == binds[Path(mount_point)]
-        return os.path.samefile(source, mount_point)
-
-    monkeypatch.setattr(vault, "_samefile", samefile)
+    binds = Binds(mounted)
+    monkeypatch.setattr(vault, "_samefile", binds.samefile)
     return binds
 
 
