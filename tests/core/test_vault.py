@@ -1453,7 +1453,10 @@ def test_a_bind_mount_counts_while_its_mount_point_is_its_source(
     by device and inode. So the vault is made there, and account remove reads it, rather than
     refuse for good (the review of #75), with no mount table to read. Its source missing, or
     another directory than the mount point, or one that can't be looked up, whatever the error,
-    means nothing is mounted there (the re-check of #75), and so does a relative source."""
+    means nothing is mounted there (the re-check of #75), and so does a relative source. Any
+    error but the source's not being there means it can't be told, which the refusal says,
+    with the error: one that says this user may not look it up (round 5 of #75), and any other,
+    such as EIO or ELOOP, which read as the bind not mounted (round 6 of #75)."""
     source = tmp_path / "srv" / "my mail"  # Written \040 in fstab.
     mount_point = Path.home() / "Mail Archive"
     mount_point.mkdir()
@@ -1480,12 +1483,13 @@ def test_a_bind_mount_counts_while_its_mount_point_is_its_source(
 
         return stat
 
-    # This user may not look it up, as in a directory only root may enter: that is said.
-    for code in (errno.EACCES, errno.EPERM):
+    # This user may not look it up, as in a directory only root may enter, or it can't be
+    # looked up for another reason: either way, that is said, with the error.
+    for code in (errno.EACCES, errno.EPERM, errno.EIO, errno.ELOOP, errno.ENAMETOOLONG):
         monkeypatch.setattr(vault_module.os, "stat", failing(code))
-        denied = vault_module._Unmounted(str(mount_point), str(source), os.strerror(code))
-        assert vault_module._unmounted(mount_point / "MailArchive") == denied
-    for code in (errno.EIO, errno.ELOOP):  # Any other error: the bind isn't mounted there.
+        untold = vault_module._Unmounted(str(mount_point), str(source), code)
+        assert vault_module._unmounted(mount_point / "MailArchive") == untold
+    for code in (errno.ENOENT, errno.ENOTDIR):  # Not there: the bind isn't mounted there.
         monkeypatch.setattr(vault_module.os, "stat", failing(code))
         assert vault_module._unmounted(mount_point / "MailArchive") == unbound
     monkeypatch.setattr(vault_module.os, "stat", real_stat)
@@ -1630,6 +1634,87 @@ def test_a_bind_whose_source_this_user_may_not_look_up_is_refused_saying_so(
         archived_accounts(mount_point, strict=True)
     assert f"holds: {why}; give this user access to it, and if that vault" in str(asked.value)
     assert list(mount_point.iterdir()) == []
+
+
+@pytest.mark.parametrize("code", [errno.EIO, errno.ELOOP], ids=["EIO", "ELOOP"])
+def test_a_bind_whose_source_cant_be_looked_up_for_another_reason_is_refused_saying_so(
+    tmp_path: Path, fstab: Path, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    """Any other error looking the bind's source up, such as EIO or ELOOP, read as the bind not
+    mounted, and the refusal said to mount it, though it may be mounted and work. It can't be
+    told, so it still counts as nothing mounted: the vault isn't made there, and doctor and
+    account remove refuse, each naming the source and the error, as for a source this user may
+    not look up, and saying to fix that (round 6 of #75)."""
+    source = tmp_path / "srv" / "mail"
+    source.mkdir(parents=True)
+    mount_point = Path.home() / "MailArchive"
+    mount_point.mkdir()
+    write_bind(fstab, source, mount_point)
+
+    def failing(first: str, second: Path) -> bool:
+        raise OSError(code, os.strerror(code), first)
+
+    monkeypatch.setattr(vault_module, "_samefile", failing)
+    why = (
+        f"{fstab} binds {source} at {mount_point}, but {source} can't be looked up "
+        f"({os.strerror(code)}), so it can't be told whether that bind is mounted"
+    )
+    with pytest.raises(VaultError) as made:
+        open_vault(mount_point, create=True)
+    assert str(made.value) == (
+        f"can't make the vault at {mount_point}: {why}; fix that, then try again"
+    )
+    with pytest.raises(VaultError) as found:
+        open_vault(mount_point / "Mail")
+    assert str(found.value) == (
+        f"can't find the vault at {mount_point / 'Mail'}: {why}; fix that, then try again"
+    )
+    with pytest.raises(VaultError) as asked:
+        archived_accounts(mount_point, strict=True)
+    assert f"holds: {why}; fix that, and if that vault" in str(asked.value)
+    assert list(mount_point.iterdir()) == []
+
+
+def test_a_drive_below_a_binds_source_is_named_before_an_error_looking_the_source_up(
+    tmp_path: Path, fstab: Path, mounted: set[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the bind's source on an x-systemd.automount drive that won't mount, looking the
+    source up fails, with ENODEV as systemd has it, rather than finding nothing there. So the
+    vault's path below the source is checked first, as for a bind that isn't mounted, and the
+    drive's mount point is named, as the one to mount, rather than the error (round 6 of #75).
+    An error that says this user may not look the source up is named at once, since nothing
+    below it could be looked at either: the drive isn't gone into."""
+    drive = tmp_path / "mnt" / "backup"
+    drive.mkdir(parents=True)
+    source = drive / "mail"
+    mount_point = Path.home() / "MailArchive"
+    mount_point.mkdir()
+    write_fstab(fstab, drive, options="noauto,nofail,x-systemd.automount")
+    write_bind(fstab, source, mount_point)
+    mounted.add(drive)  # autofs, standing in for the drive.
+    entered: list[Path] = []
+
+    def enter(directory: Path) -> None:
+        entered.append(directory)
+        if directory.is_relative_to(drive):
+            raise OSError(errno.ENODEV, os.strerror(errno.ENODEV))  # The drive won't mount.
+
+    def failing(code: int) -> Callable[[str, Path], bool]:
+        def samefile(first: str, second: Path) -> bool:
+            raise OSError(code, os.strerror(code), first)
+
+        return samefile
+
+    monkeypatch.setattr(vault_module, "_enter", enter)
+    monkeypatch.setattr(vault_module, "_samefile", failing(errno.ENODEV))
+    assert vault_module._unmounted(mount_point / "Mail") == vault_module._Unmounted(str(drive))
+    assert entered == [mount_point, drive]
+
+    entered.clear()
+    monkeypatch.setattr(vault_module, "_samefile", failing(errno.EACCES))
+    denied = vault_module._Unmounted(str(mount_point), str(source), errno.EACCES)
+    assert vault_module._unmounted(mount_point / "Mail") == denied
+    assert entered == [mount_point]
 
 
 def test_a_bind_mount_counts_only_while_its_sources_drive_is_mounted(

@@ -380,10 +380,10 @@ def _refuse_unmounted(root: Path) -> None:
 
     Raises:
         VaultError: If ``/etc/fstab`` mounts the vault's drive at a mount point where nothing
-            is mounted, naming it, or binds a directory there that isn't mounted there, naming
-            both, or if a bind the vault's path goes through doesn't show the drive mounted
-            below its source, naming the bind too (:class:`_Unmounted`); or if ``/etc/fstab``
-            is there but can't be read.
+            is mounted, naming it, or binds a directory there that isn't mounted there, or
+            whose source can't be looked up, naming both, or if a bind the vault's path goes
+            through doesn't show the drive mounted below its source, naming the bind too
+            (:class:`_Unmounted`); or if ``/etc/fstab`` is there but can't be read.
     """
     try:
         unmounted = _unmounted(root)
@@ -880,8 +880,9 @@ class _Unmounted:
         mount_point: Where, as fstab spells it once decoded.
         source: For a bind mount's entry, the directory it mounts there, as fstab spells it;
             None for a drive's.
-        denied: Why this user may not look the bind's source up, as the system words it, when
-            that is why it can't be told whether the bind is mounted; None otherwise.
+        error: The number of the error that looking the bind's source up gave, such as EACCES
+            or EIO, when that is why it can't be told whether the bind is mounted; None
+            otherwise.
         unshown_by: The entry of a mounted bind that the vault's path goes through, below
             whose source this is mounted, when the bind doesn't show it, as a plain bind mounted
             after it doesn't (:func:`_unshown`); None otherwise.
@@ -889,7 +890,7 @@ class _Unmounted:
 
     mount_point: str
     source: str | None = None
-    denied: str | None = None
+    error: int | None = None
     unshown_by: _MountPoint | None = None
 
     @property
@@ -905,10 +906,10 @@ class _Unmounted:
             return f"{what}, but the bind at {self.unshown_by.path} doesn't show that {shown}"
         if self.source is None:
             return f"{what}, and nothing is mounted there"
-        if self.denied is not None:
+        if self.error is not None:
             return (
-                f"{what}, but {self.source} can't be looked up ({self.denied}), so it can't be "
-                "told whether that bind is mounted"
+                f"{what}, but {self.source} can't be looked up ({os.strerror(self.error)}), so it "
+                "can't be told whether that bind is mounted"
             )
         return f"{what}, and that bind isn't mounted there"
 
@@ -919,7 +920,7 @@ class _Unmounted:
             return ", so the vault would be made on the disk below it instead"
         if self.source is None:
             return ", so the vault would be made on the disk that holds that directory instead"
-        if self.denied is not None:
+        if self.error is not None:
             return ""
         return f", so the vault wouldn't be made in {self.source}"
 
@@ -934,7 +935,11 @@ class _Unmounted:
             return f"make the bind at {self.unshown_by.path} rbind in {_FSTAB} and mount it again"
         if self.source is None:
             return "mount the drive"
-        return "mount it" if self.denied is None else "give this user access to it"
+        if self.error is None:
+            return "mount it"
+        if self.error in {errno.EACCES, errno.EPERM}:
+            return "give this user access to it"
+        return "fix that"
 
 
 def _unescape(field: bytes) -> bytes:
@@ -1023,9 +1028,10 @@ def _unmounted(directory: Path) -> _Unmounted | None:
     Returns:
         What isn't mounted: a drive at its mount point, the one that holds the directory, or,
         through a bind, the one that holds its path below the source; a bind that isn't
-        mounted, at its mount point; or a mount point below a bind's source that the bind
-        doesn't show, with the bind. Else None, as when no mount point but ``/`` holds the
-        directory, or there's no ``/etc/fstab``.
+        mounted, at its mount point, or one whose source can't be looked up, with the error; or
+        a mount point below a bind's source that the bind doesn't show, with the bind. Else
+        None, as when no mount point but ``/`` holds the directory, or there's no
+        ``/etc/fstab``.
 
     Raises:
         VaultError: If ``/etc/fstab`` is there but can't be read, saying so and what to do; the
@@ -1052,11 +1058,15 @@ def _unmounted_among(
     the same path below its mount point (:func:`_unshown`, round 6 of #75). For a bind that
     isn't mounted, that path is looked for too, and a drive that isn't mounted there is named
     rather than the bind, since mounting the drive comes first; with nothing wrong there, the
-    bind is named. A bind whose source this user may not look up counts as nothing mounted too,
-    since it can't be told, and is named with the error (round 5 of #75). The bind itself is
-    set aside, as is each bind followed before it: a bind of a directory onto itself is then
-    decided by what holds that directory, and a loop of binds ends. A chain of binds deeper
-    than :data:`_BIND_DEPTH` counts as nothing mounted, as does a bind whose source isn't an
+    bind is named. A bind whose source can't be looked up counts as nothing mounted too, since
+    it can't be told, and is named with the error (round 5 of #75; round 6 for errors other
+    than EACCES and EPERM). When this user may not look the source up, that is at once, since
+    nothing below it could be looked at either; after any other error, that path is looked for
+    first, as for a bind that isn't mounted, since an automount point below that won't mount
+    gives such an error, and its drive is the one to mount. The bind itself is set aside, as is
+    each bind followed before it: a bind of a directory onto itself is then decided by what
+    holds that directory, and a loop of binds ends. A chain of binds deeper than
+    :data:`_BIND_DEPTH` counts as nothing mounted, as does a bind whose source isn't an
     absolute path, which isn't followed.
 
     Args:
@@ -1091,8 +1101,10 @@ def _unmounted_among(
         return bind
     try:
         mounted = _bound(resolved, entry.source)
-    except PermissionError as error:  # It can't be told: say so, rather than to mount it.
-        return _Unmounted(entry.path, entry.source, error.strerror or str(error))
+    except PermissionError as error:  # Nothing below the source could be looked at either.
+        return _Unmounted(entry.path, entry.source, error.errno)
+    except OSError as error:  # It can't be told, but a drive below that isn't mounted comes first.
+        mounted, bind = False, _Unmounted(entry.path, entry.source, error.errno)
     others = [other for other in listed if other is not entry]
     through = Path(entry.source) / target.relative_to(resolved)
     if not mounted:
@@ -1178,9 +1190,10 @@ def _bound(mount_point: Path, source: str) -> bool:
     while it is the same directory as the bind's source, by device and inode
     (:data:`_samefile`): a mounted bind shows its source there, from the same disk or another,
     so anything else mounted there isn't the bind, and an empty mount point that systemd binds
-    onto itself is still itself. It doesn't count while the source can't be found, as on a
-    drive that isn't plugged in. One this user may not look up, as in a directory only root may
-    enter, is another matter: then it can't be told at all, which the caller says.
+    onto itself is still itself. It doesn't count while the source isn't there, as on a drive
+    that isn't plugged in. Any other error looking the source up is another matter, whether
+    this user may not, as in a directory only root may enter, or it is EIO, ELOOP or the like:
+    then it can't be told at all, which the caller says (round 6 of #75 for the others).
 
     Args:
         mount_point: The mount point, with its symbolic links followed.
@@ -1191,7 +1204,8 @@ def _bound(mount_point: Path, source: str) -> bool:
         True if the bind is mounted there, and can be gone into.
 
     Raises:
-        PermissionError: If this user may not look the source up (EACCES or EPERM).
+        OSError: If the source can't be looked up, other than because it isn't there (ENOENT,
+            ENOTDIR): a PermissionError if this user may not (EACCES or EPERM).
     """
     try:
         _enter(mount_point)
@@ -1199,10 +1213,8 @@ def _bound(mount_point: Path, source: str) -> bool:
         return False  # Going in failed, as for an automount point that won't mount.
     try:
         return _samefile(source, mount_point)
-    except PermissionError:
-        raise
-    except OSError:
-        return False  # The source can't be found, or is no directory.
+    except FileNotFoundError, NotADirectoryError:
+        return False  # The source isn't there, as on a drive that isn't plugged in.
 
 
 def _unreachable(root: Path) -> str | None:

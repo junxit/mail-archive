@@ -2,6 +2,7 @@
 
 import errno
 import io
+import os
 import sqlite3
 import subprocess
 import sys
@@ -2021,20 +2022,28 @@ def test_a_plain_bind_mounted_after_a_drive_below_its_source_stops_archive_and_r
     assert memory_keyring.passwords == {}
 
 
-def test_a_bind_whose_source_this_user_may_not_look_up_stops_archive_and_remove(
+@pytest.mark.parametrize(
+    ("code", "remedy"),
+    [(errno.EACCES, "give this user access to it"), (errno.EIO, "fix that")],
+    ids=["EACCES", "EIO"],
+)
+def test_a_failed_look_up_of_a_binds_source_stops_archive_and_remove(
     servers: dict[str, FakeImapServer],
     tmp_path: Path,
     fstab: Path,
     memory_keyring: MemoryKeyring,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    code: int,
+    remedy: str,
 ) -> None:
     """/srv/private, which only root may enter, holds the bind's source, so this user reaches
     the vault through the bind but can't look the source up, and it can't be told whether the
     bind is mounted. Both still refuse, but they said "nothing is mounted there; mount the
     drive", which can't help; they name the source and the error, and say to give this user
-    access to it (round 5 of #75). Nothing is made, and the config and keychain stay as they
-    were."""
+    access to it (round 5 of #75). Any other error looking the source up, such as EIO, is said
+    too, rather than that the bind isn't mounted (round 6 of #75). Nothing is made, and the
+    config and keychain stay as they were."""
     source = tmp_path / "srv" / "private" / "jade-mail"
     source.mkdir(parents=True)
     mount_point = Path.home() / "MailArchive"
@@ -2042,16 +2051,16 @@ def test_a_bind_whose_source_this_user_may_not_look_up_stops_archive_and_remove(
     write_bind(fstab, source, mount_point)
     write_config(f'vault = "{mount_point}"\n' + WORK)
 
-    def denied(first: str, second: Path) -> bool:
-        raise PermissionError(errno.EACCES, "Permission denied", first)
+    def failing(first: str, second: Path) -> bool:
+        raise OSError(code, os.strerror(code), first)  # A PermissionError for EACCES.
 
-    monkeypatch.setattr(vault_module, "_samefile", denied)
+    monkeypatch.setattr(vault_module, "_samefile", failing)
     _synced(servers)
     store_password("work", "secret")
     config_text = config_path().read_text()
     why = (
-        f"{fstab} binds {source} at {mount_point}, but {source} can't be looked up (Permission "
-        "denied), so it can't be told whether that bind is mounted; give this user access to it"
+        f"{fstab} binds {source} at {mount_point}, but {source} can't be looked up "
+        f"({os.strerror(code)}), so it can't be told whether that bind is mounted; {remedy}"
     )
     capsys.readouterr()
 
