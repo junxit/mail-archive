@@ -1,0 +1,4 @@
+- Added: `core/listing.py`, a folder's mail a page at a time, newest first, by keyset queries over the cache and vault.db, with each row's state (#7)
+- Added: the All, Server and Vault scopes: every message once; what the server has; or the folder's vault copies, in your vault or only copy (#7)
+- Added: Gmail's INBOX, Sent, Drafts, Important, Starred and labels list All Mail's mail by label or flag, as sync keeps it (D2) (#7)
+- Added: vault migration 0004, an index of each folder's vault copies by date, which the list's pages walk (#7)
