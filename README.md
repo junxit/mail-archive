@@ -518,11 +518,20 @@ can be on an external drive. Unlike the header cache, it is not disposable.
     a bind mounted by hand from a directory left on the internal disk, under a drive's mount
     point with nothing mounted, counts as nothing mounted too, and so does a bind whose source
     holds a drive's mount point, with the vault on that drive, while the drive isn't mounted;
-    the refusal names the drive's mount point. A bind of a bind is followed up to eight deep.
-    A bind whose source this user may not look up, as one in a directory only root may enter,
-    counts as nothing mounted too, since it can't be told whether the bind is mounted, even
-    when it is and the vault works through it: the refusal names the source and the error, and
-    giving this user access to the source puts it right.
+    the refusal names the drive's mount point. A drive mounted there must also show through the
+    bind. A plain `bind` mounted after the drive leaves it out, and shows the directory the
+    drive is mounted over instead, on the disk below: that counts as nothing mounted too, and
+    the refusal names the drive's mount point and the bind, and says to make the bind `rbind`
+    in `/etc/fstab` and mount it again. An `rbind` takes along what is mounted below its source
+    when it is mounted, and with systemd's shared propagation, a bind of either kind shows what
+    is mounted there after it, so unmounting the drive and mounting it again, once the bind is
+    mounted, puts a plain bind right too. A bind of a bind is followed up to eight deep, and
+    checked the same way.
+    A bind whose source can't be looked up counts as nothing mounted too, since it can't be
+    told whether the bind is mounted, even when it is and the vault works through it: the
+    refusal names the source and the error. When this user may not look the source up, as in a
+    directory only root may enter, giving this user access to it puts it right; any other
+    error, such as an I/O error, has to be fixed first.
   - A mount point that `/etc/fstab` doesn't list, such as one you mount by hand, isn't checked.
   - A vault that is already there opens whatever `/etc/fstab` says, even under a mount point
     with nothing mounted on it, and archive keeps using it. Such a vault is on the disk that
