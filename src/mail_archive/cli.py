@@ -861,7 +861,7 @@ def _sync_account(
             with backends.open_session(account) as session:
                 result = sync_account(session, cache, account.id, folder=folder, progress=progress)
             if result.swept:
-                gone_note = _record_gone(vault_root, cache, account.id)
+                gone_note = _record_gone(backends, vault_root, cache, account.id)
     except SyncAlreadyRunning as error:
         print(f"mail-archive: error: {error}", file=sys.stderr)
         return "failed"
@@ -899,7 +899,9 @@ def _sync_account(
     return "ok"
 
 
-def _record_gone(vault_root: Path, cache: sqlite3.Connection, account: str) -> str | None:
+def _record_gone(
+    backends: Backends, vault_root: Path, cache: sqlite3.Connection, account: str
+) -> str | None:
     """Record, after a complete sweep, which of an account's archived messages the server lacks.
 
     Nothing is recorded when there's no vault yet, or another command is using it; the state
@@ -912,7 +914,7 @@ def _record_gone(vault_root: Path, cache: sqlite3.Connection, account: str) -> s
         return None
     try:
         vault = open_vault(vault_root)
-        with vault_lock(data_dir() / LOCK_DIR, vault), _vault_db(vault) as vault_db:
+        with vault_lock(backends.data_dir / LOCK_DIR, vault), _vault_db(vault) as vault_db:
             with attach_vault(cache, vault):
                 gone = record_server_gone(cache, vault_db, account)
     except VaultBusy:
@@ -1133,7 +1135,7 @@ def _search(args: argparse.Namespace, backends: Backends) -> int:
     # would show archived mail as only on the server.
     archived_accounts(config.vault, strict=True)
     vault = open_vault(config.vault) if (config.vault / MARKER).is_file() else None
-    with contextlib.closing(connect_database(data_dir() / CACHE_FILE, CACHE)) as cache:
+    with contextlib.closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
         with attach_vault(cache, vault):
             if vault is not None:
                 _index_before_searching(cache, vault)
