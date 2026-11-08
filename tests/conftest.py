@@ -8,7 +8,9 @@ import itertools
 import logging
 import os
 import shutil
+import sqlite3
 from collections.abc import Iterable, Iterator, MutableMapping
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -328,6 +330,11 @@ def demo_mailbox(tmp_path_factory: pytest.TempPathFactory) -> Iterator[DemoMailb
 def copy_demo(demo: DemoMailbox, root: Path) -> DemoMailbox:
     """Copy a built demo mailbox into a directory, for a test that changes it.
 
+    Each database is copied through SQLite's backup API, which reads one consistent snapshot,
+    WAL included, whatever connections are open; the files SQLite keeps beside it (``-wal``,
+    ``-shm`` and ``-journal``) are left out. Other tests' connections to the shared demo make
+    and delete the WAL and its index as they open and close, even in the middle of a copy.
+
     Its config file names its vault by path, so the copy's is rewritten to name the copy's own.
 
     Args:
@@ -339,7 +346,19 @@ def copy_demo(demo: DemoMailbox, root: Path) -> DemoMailbox:
     """
     from mail_archive.demo.mailbox import CONFIG_FILE, VAULT_DIR, DemoMailbox
 
-    shutil.copytree(demo.root, root, symlinks=True)
+    shutil.copytree(
+        demo.root,
+        root,
+        symlinks=True,
+        ignore=shutil.ignore_patterns("*.db", "*.db-wal", "*.db-shm", "*.db-journal"),
+    )
+    for database in demo.root.rglob("*.db"):
+        copy = root / database.relative_to(demo.root)
+        with (
+            closing(sqlite3.connect(database, autocommit=True)) as source,
+            closing(sqlite3.connect(copy, autocommit=True)) as target,
+        ):
+            source.backup(target)
     config = root / CONFIG_FILE
     config.write_text(config.read_text().replace(str(demo.root / VAULT_DIR), str(root / VAULT_DIR)))
     return DemoMailbox(root, size=demo.size, seed=demo.seed)

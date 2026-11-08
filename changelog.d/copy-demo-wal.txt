@@ -1,0 +1,1 @@
+- Fixed: the tests' `copy_demo()` copies each database with SQLite's backup API and leaves out its -wal and -shm, which other connections can delete mid-copy (#7)
