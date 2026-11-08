@@ -457,10 +457,13 @@ def temporary_demo(*, size: int = DEFAULT_SIZE, seed: int = DEFAULT_SEED) -> Ite
         # later would; what it cuts short keeps its owner file for the next sweep.
         remove_stale_demos(temporary)
         # Signals wait while the directory is made and its owner file written, so that none
-        # can leave a directory that no sweep would recognize; then they land in the try.
-        held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, *CLEANUP_SIGNALS})
+        # can leave a directory that no sweep would recognize; then they land in the try. They
+        # are held inside it, as a handler can raise before that call returns, and the finally
+        # must still let them through.
+        held = signal.pthread_sigmask(signal.SIG_BLOCK, set())  # Only reads the mask.
         root: Path | None = None
         try:
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, *CLEANUP_SIGNALS})
             root = Path(tempfile.mkdtemp(prefix=TEMPORARY_PREFIX, dir=temporary))
             (root / OWNER_FILE).write_text(f"{os.getpid()}\n", encoding="ascii")
             signal.pthread_sigmask(signal.SIG_SETMASK, held)

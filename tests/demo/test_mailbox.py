@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import closing
 from pathlib import Path
 
@@ -652,6 +652,38 @@ def test_a_signal_as_the_directory_is_made_leaves_nothing(
     monkeypatch.setattr(tempfile, "mkdtemp", made_then_signalled)
     with pytest.raises(error), temporary_demo(size=MIN_SIZE):
         pytest.fail("the block ran")
+    assert list(system_tmp.iterdir()) == []
+
+
+def test_a_signal_handled_as_the_signals_are_held_leaves_none_held(
+    system_tmp: Path, default_signals: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A signal that comes just before Ctrl-C, SIGTERM and SIGHUP are held is handled as that
+    call returns, and the call raises the handler's exit instead. They must still be let
+    through, or in-process callers, the test suite among them, would ignore Ctrl-C from then on
+    (delta re-check of #77, from its simulation)."""
+    real_sigmask = signal.pthread_sigmask
+    held = real_sigmask(signal.SIG_BLOCK, set())
+    handled: list[int] = []
+
+    def then_handled(how: int, mask: Iterable[int]) -> set[signal.Signals]:
+        previous = real_sigmask(how, mask)
+        if how == signal.SIG_BLOCK and mask and not handled:
+            handled.append(signal.SIGTERM)
+            handler = signal.getsignal(signal.SIGTERM)
+            assert callable(handler)
+            handler(signal.SIGTERM, None)  # As Python runs it, had SIGTERM come just before.
+        return previous
+
+    monkeypatch.setattr(mailbox.signal, "pthread_sigmask", then_handled)
+    try:
+        with pytest.raises(SystemExit) as exit_info, temporary_demo(size=MIN_SIZE):
+            pytest.fail("the block ran")
+        assert exit_info.value.code == 128 + signal.SIGTERM
+        assert real_sigmask(signal.SIG_BLOCK, set()) == held
+    finally:
+        real_sigmask(signal.SIG_SETMASK, held)
+    assert handled == [signal.SIGTERM]
     assert list(system_tmp.iterdir()) == []
 
 
