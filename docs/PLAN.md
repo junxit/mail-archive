@@ -435,12 +435,24 @@ recursion, and one too deep for Python's parser gives its headers alone.
   back to `LIKE` over headers, matching a JSON list's values, never its syntax.
 - **Two sides, newest first.** The server side reads present header rows, the vault side the
   vault rows the server has no present copy of. Each gives its first rows of a page, and search
-  merges them. A side reads its rows through an index by date and stops at a page, so a filter,
-  a negation or a common word costs as many rows as the page needs; and the vault side reads no
-  row older than the server side's last, once that side has a page. While the words a query
-  needs have fewer than 2,000 matches, a side starts from them instead; with more, it reads its
-  newest 500 rows first, then reads on, or starts from the matches older than those, whichever
-  should cost less at the pace it found them.
+  merges them. A side reads its rows with an INTERNALDATE through an index by date and stops at
+  a page, so a filter, a negation or a common word that matches much of the mail costs about as
+  many rows as the page needs; and the vault side reads no row older than the server side's
+  last, once that side has a page. While the words a query needs have fewer than 2,000
+  matches, a side starts from them instead; with more, it reads its newest 500 dated rows
+  first, then reads on, or starts from the matches older than those, whichever should cost
+  less at the pace it found them.
+- **Rows without an INTERNALDATE** are read on their own, and tested for the words as any row
+  is. A server row whose headers sync couldn't read has no date, so it comes after every dated
+  row. A vault copy without one, as archived from such a row, or as a vault.db rebuilt from
+  scratch holds until an archive fills it in, is dated by its cache row, else by its Date
+  header (D18), so any of them can come first.
+- **What it costs.** Most searches over 50,000 messages take a few milliseconds on an Apple
+  Silicon Mac. Some that match little read every row instead, and take far longer: a rare term
+  of two letters, which the trigram index can't find, or a common word with a filter that
+  matches little, such as a small folder's name, takes 60 to 90 ms over the bench's
+  vault-heavy corpus, nearly half of whose mail is only in the vault. The bench's mix leaves
+  them out.
 - **One snapshot.** A search's statements run in one read transaction, so a sync or an archive
   that commits meanwhile changes nothing it shows, and the next search sees all of it.
 

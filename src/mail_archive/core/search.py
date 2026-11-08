@@ -33,7 +33,9 @@ too, with each term quoted as an FTS5 string, so nothing typed is ever read as F
 
 **What a search finds.** Each message the server has, once per folder holding it, and each vault
 copy the server has none of, such as only-copy mail, from its file's own headers. Each hit
-carries its state (:mod:`mail_archive.core.state`), and they come newest first by INTERNALDATE.
+carries its state (:mod:`mail_archive.core.state`), and they come newest first by INTERNALDATE:
+a vault copy without one by its cache row's, else by its Date header (D18), and a message with
+no date at all, such as one whose headers sync couldn't read, last.
 
 Typical usage example:
 
@@ -1522,9 +1524,11 @@ class _Plan:
       server decodes otherwise than its bytes say, such as one in a charset no decoder knows,
       whose words are found only where they are all on one side. A side either starts from
       those matches (``lead``), so a rare word never reads every row to find a few, or reads its
-      rows newest first through an index by date (``walk``), testing each row against what the
-      lookups found, so a common word, a filter or a negation reads as many rows as a page
-      needs. A negated word is always such a test, since it leaves out a message that holds it
+      rows newest first through an index by date (``walk``), and those without a date on their
+      own (``undated``), testing each row against what the lookups found, so a common word, a
+      filter or a negation reads about as many rows as a page needs when the query matches much
+      of the mail. When it matches little, a search reads every row, or every match of the
+      words. A negated word is always such a test, since it leaves out a message that holds it
       in either.
     - **Each lookup is done once a search**, into the temp tables ``search_h<n>``, the header
       cache's rows that match, and ``search_b<n>``, the bodies that match (:meth:`look_up`).

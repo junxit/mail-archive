@@ -376,9 +376,11 @@ Every term must match. A term matches inside words, and ignores case and accents
   deeply to read at all is searched by its headers. Before it searches, search indexes any
   archived mail not indexed yet, as after the header cache was deleted; if that fails, it says
   why, and searches anyway.
-- **Speed.** On an Apple Silicon Mac, a search over 50,000 messages takes a few milliseconds,
-  rarely over 25, whatever the share of mail only in your vault: it reads mail newest first and
-  stops once it has a page, or starts from the matches of a rare word.
+- **Speed.** On an Apple Silicon Mac, most searches over 50,000 messages take a few
+  milliseconds: a search reads mail newest first and stops once it has a page, or starts from
+  the matches of a rare word. A rare term of two letters, or a common word with a filter that
+  matches little, such as a folder that holds few messages, reads every message instead, and
+  can take far longer: 60 to 90 ms over 50,000 messages, nearly half of them only in your vault.
 - **Mistakes are errors.** A word with a colon after letters, such as `re:lunch`, is an
   operator, so one that doesn't exist is an error; put it in quotes to search for the text. An
   error says what is wrong and where, and exits with 2.
