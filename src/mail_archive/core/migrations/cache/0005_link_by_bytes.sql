@@ -7,10 +7,11 @@
 -- holds for as long as the row does, and no message is fetched for it twice. A row whose bytes
 -- are known no longer keeps a vault copy's server copy unknown unless they are that copy's.
 --
--- renumbered is 1 for a row that sync fetched after it found the folder's UIDVALIDITY changed. A
--- server may report another size for what it renumbers, so such a row without a Message-ID could
--- be any vault copy without one, wherever another client had moved it before the renumbering,
--- until its bytes say otherwise.
+-- renumbered is 1 for a row that sync fetched after it found the folder's UIDVALIDITY changed, or
+-- that link_by_bytes() found in a folder the vault's copies say was renumbered, as a new cache.db
+-- can't tell from its own rows. A server may report another size for what it renumbers, so such
+-- a row without a Message-ID could be any vault copy without one, wherever another client had
+-- moved it before the renumbering, until its bytes say otherwise.
 
 -- Up
 

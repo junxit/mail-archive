@@ -47,14 +47,14 @@ still be there:
   folder, or the server renumbered its folder, and a server may report another size for what
   it renumbered. So it is unknown while the server has a message that could be it: one with its
   bytes; one with its Message-ID, of any size; or, for a copy without a Message-ID, one without
-  one, of its size, or of any size if sync fetched it after a renumbering, or of any size at
-  all when the copy's size isn't known, or its folder has been renumbered since, has no UID, or
-  no server folder has confirmed it, or when a folder that held a message without a Message-ID
-  of its size has been renumbered since, as after another client moved it there. Only the bytes
-  can tell such messages apart, so nothing else resolves that doubt, ``server_gone_at``
-  included: :func:`~mail_archive.core.links.link_by_bytes` fetches them after a sweep, journals
-  each that holds the copy's bytes, and keeps the sha256 of the rest, which then no longer
-  count (#78).
+  one, of its size, or of any size if it came out of a renumbering (``renumbered``), or of any
+  size at all when the copy's size isn't known, or its folder has been renumbered since, has no
+  UID, or no server folder has confirmed it, or when a folder that held a message without a
+  Message-ID of its size has been renumbered since, as after another client moved it there.
+  Only the bytes can tell such messages apart, so nothing else resolves that doubt,
+  ``server_gone_at`` included: :func:`~mail_archive.core.links.link_by_bytes` fetches them
+  after a sweep, journals each that holds the copy's bytes, and keeps the sha256 of the rest,
+  which then no longer count (#78).
 
 **Staleness.** States are as of the last sync: a folder's present rows as of its own last sync,
 and "only copy" as of the account's last complete sweep (:class:`Sweep`).
@@ -443,8 +443,9 @@ VAULT_SUPERSEDED = """(
 #: server may report another size for what it renumbered, so that is: one whose bytes are its
 #: own, which no link records yet; one with its Message-ID, of any size; or, for one without a
 #: Message-ID, one without one: of its size, as the server reported it or as the file holds it;
-#: of any size if sync fetched it after a renumbering, wherever another client had moved the
-#: copy's message before; or of any size at all when the copy's size isn't known, or the folder
+#: of any size if it is marked renumbered, as sync marks the rows it fetches after a
+#: renumbering, wherever another client had moved the copy's message before; or of any size at
+#: all when the copy's size isn't known, or the folder
 #: it came from is unconfirmed or has another UIDVALIDITY now, or it has no UID, or a message
 #: without a Message-ID of its size was in a folder that has been renumbered since: its own
 #: row, or one another client moved it to. A message whose bytes link_by_bytes() has fetched,
