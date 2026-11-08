@@ -22,6 +22,7 @@ import pytest
 
 from mail_archive.core import search as search_module
 from mail_archive.core.db import CACHE, connect, transaction
+from mail_archive.core.links import link_by_bytes
 from mail_archive.core.search import (
     MAX_BODY_TEXT,
     MAX_PART_DEPTH,
@@ -52,7 +53,7 @@ from mail_archive.core.vault import MAILDIR
 from mail_archive.demo.generator import BROKEN_CASES, AccountShape, generate
 from tests.archiving import generated_server
 from tests.core.test_jobs import Unreadable
-from tests.core.test_state import ACCOUNT, Mailbox
+from tests.core.test_state import ACCOUNT, Mailbox, report_other_sizes
 from tests.messages import INVOICE, NEWSLETTER, crlf
 
 # --- The query language -------------------------------------------------------------------------
@@ -1066,5 +1067,127 @@ def test_a_row_without_a_date_never_ends_a_window(
         monkeypatch.setattr(search_module, "_WINDOW", 8)
         dated, undated = (11, 10, 8, 6, 4, 2, 0), (1, 3, 5, 7, 9)  # Each is UID n + 1.
         assert subjects(box, "about", limit=20) == [f"about number {n}" for n in dated + undated]
+    finally:
+        box.close()
+
+
+# --- Mail linked to another place is found by its body (#78) ------------------------------------
+
+#: A message without a Message-ID, one of whose words, "periwinkle", is in its body alone.
+PAINT = crlf(
+    "Date: Thu, 24 Sep 2026 10:48:00 +0200\n"
+    "From: Ines Moreau <ines@example.com>\n"
+    "To: Tobias Klein <tobias@example.org>\n"
+    "Subject: Paint for the shed\n"
+    "MIME-Version: 1.0\n"
+    "Content-Type: text/plain; charset=utf-8\n"
+    "\n"
+    "The color is periwinkle.\n"
+)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "moved",
+        "moved to Trash",
+        "renumbered",
+        "renumbered under new sizes",
+        "renumbered under new sizes, with a Message-ID",
+        "renumbered, then archived",
+    ],
+)
+def test_linked_mail_is_found_by_a_word_only_its_body_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """An archived message leaves the place it was archived from: another client moves it, or the
+    server renumbers its folder, reporting the sizes it did or new ones. A sweep links its new
+    place to the vault copy by its bytes, or an archive of the folder finds them in the vault, so
+    the message shows as its server row there, in your vault, and its vault copy doesn't show.
+    That row reaches the copy's body through the link: a word only the body holds finds the
+    message once, by every way of reading a side, and a search that leaves the word out
+    doesn't find it."""
+    box = Mailbox(tmp_path)
+    try:
+        raw = PAINT
+        if "Message-ID" in change:
+            raw = PAINT.replace(b"MIME-Version", b"Message-ID: <paint@example.com>\r\nMIME-Version")
+        uid = box.add("INBOX", raw)
+        box.sync()
+        box.archive()
+        folder = "INBOX"
+        if change.startswith("moved"):
+            folder = "Trash" if "Trash" in change else "Archive"
+            box.server.expunge("INBOX", [uid])  # Another client's MOVE: a new UID in the folder.
+            box.add(folder, raw)
+        else:
+            box.server.reset_uidvalidity("INBOX")
+            if "new sizes" in change:
+                report_other_sizes(monkeypatch)
+        if change.endswith("archived"):
+            assert box.sync().swept
+            box.archive()  # Finds the bytes already in the vault, and journals them.
+        else:
+            assert box.sweep().copies == 1
+        detail = "server copy in Trash" if folder == "Trash" else ""
+        for way, (rare, window, lead_cost) in WAYS.items():
+            monkeypatch.setattr(search_module, "_RARE", rare)
+            monkeypatch.setattr(search_module, "_WINDOW", window)
+            monkeypatch.setattr(search_module, "_LEAD_COST", lead_cost)
+            assert box.hits("periwinkle") == [("server", folder, "▣", detail)], way
+            assert box.hits("shed periwinkle") == [("server", folder, "▣", detail)], way
+            assert box.hits("-periwinkle") == [], way
+    finally:
+        box.close()
+
+
+#: PAINT with a swatch attached.
+SWATCH = crlf(
+    "Date: Thu, 24 Sep 2026 10:48:00 +0200\n"
+    "From: Ines Moreau <ines@example.com>\n"
+    "To: Tobias Klein <tobias@example.org>\n"
+    "Subject: Paint for the shed\n"
+    "MIME-Version: 1.0\n"
+    'Content-Type: multipart/mixed; boundary="swatch"\n'
+    "\n"
+    "--swatch\n"
+    "Content-Type: text/plain; charset=utf-8\n"
+    "\n"
+    "The color is periwinkle.\n"
+    "--swatch\n"
+    "Content-Type: image/png\n"
+    'Content-Disposition: attachment; filename="swatch.png"\n'
+    "Content-Transfer-Encoding: base64\n"
+    "\n"
+    "iVBORw0KGgo=\n"
+    "--swatch--\n"
+)
+
+
+def test_linked_mail_whose_headers_sync_couldnt_read_shows_its_copys(tmp_path: Path) -> None:
+    """Another client moves an archived message without a Message-ID, and sync can't read its
+    headers where it is now, so its row holds no more than where it is and its size. Once a sweep
+    links it, its copy's body stands in for them, as the row's own would: the hit shows its
+    sender and subject, a term too short for the index finds it there, and so does
+    has:attachment (#78)."""
+    box = Mailbox(tmp_path)
+    try:
+        uid = box.add("INBOX", SWATCH)
+        box.sync()
+        box.archive()
+        box.server.expunge("INBOX", [uid])
+        moved = box.add("Archive", SWATCH)
+        with box.server.connect() as session:
+            assert sync_account(Unreadable(session, frozenset({moved})), box.cache, ACCOUNT).swept
+            with attach_vault(box.cache, box.vault):
+                assert link_by_bytes(session, box.cache, box.vault_db, ACCOUNT).copies == 1
+
+        found = [("server", "Archive", "▣", "")]
+        assert box.hits("periwinkle") == found
+        assert box.hits("sh") == found  # In its subject: "shed".
+        assert box.hits("has:attachment") == found
+        with attach_vault(box.cache, box.vault):
+            (hit,) = search(box.cache, "periwinkle").hits
+        assert (hit.from_name, hit.subject) == ("Ines Moreau", "Paint for the shed")
     finally:
         box.close()

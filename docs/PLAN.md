@@ -468,8 +468,11 @@ indexes are contentless FTS5 tables in `cache.db`, with the trigram tokenizer an
 in step by triggers on `server_messages`, so sync indexes headers as it writes them; and
 `body_index`, over what each message's own bytes say, keyed by identity, else by where it was
 fetched from, filled through `index_body()`: by `index_vault()` from archived files' text/plain
-parts, and by #8 from HTML. A message is read 100 levels of parts deep, part by part without
-recursion, and one too deep for Python's parser gives its headers alone.
+parts, and by #8 from HTML. A server row reads its own body, or, while it has none, that of a
+vault copy the archive journal links its UID to (§5.4), as after another client moves archived
+mail without a Message-ID: that copy shows only as the row now, so its words find the row. A
+message is read 100 levels of parts deep, part by part without recursion, and one too deep for
+Python's parser gives its headers alone.
 
 - **Words.** The words a query needs are looked up together, once a search, into temp tables:
   a message matches when its cached headers hold them all, or its own bytes do, which hold its
