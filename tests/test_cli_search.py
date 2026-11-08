@@ -13,7 +13,7 @@ import pytest
 
 from mail_archive import cli
 from mail_archive.cli import main
-from mail_archive.config import Account, data_dir, load_config
+from mail_archive.config import Account, config_path, data_dir, default_vault, load_config
 from mail_archive.core import vault as vault_module
 from mail_archive.core.db import CACHE, CACHE_FILE, connect, transaction
 from mail_archive.core.imap import ImapSession
@@ -34,6 +34,11 @@ id = "work"
 email = "jade@work.example"
 host = "mail.work.example"
 """
+
+
+def configured_vault() -> Path:
+    """The vault the test's config file names, or the default one."""
+    return load_config(config_path(), default_vault=default_vault(), check_vault=False).vault
 
 
 @pytest.fixture
@@ -256,7 +261,7 @@ def test_sync_records_archived_mail_gone_from_the_server(
         "  1 archived message is no longer on the server, so it is only in your vault now."
         in out.splitlines()
     )
-    vault_db = load_config(check_vault=False).vault / DB_FILE
+    vault_db = configured_vault() / DB_FILE
     with closing(sqlite3.connect(vault_db)) as connection:
         gone = connection.execute(
             "SELECT message_id FROM messages WHERE server_gone_at IS NOT NULL"
@@ -295,7 +300,7 @@ def test_without_a_vault_search_shows_server_mail_only(
     capsys.readouterr()
     assert main(["search", "lunch"]) == 0
     assert "  ☁  " in capsys.readouterr().out
-    assert not (load_config(check_vault=False).vault / MARKER).exists()
+    assert not (configured_vault() / MARKER).exists()
 
 
 def test_search_refuses_a_vault_on_a_drive_that_isnt_connected(
@@ -481,7 +486,7 @@ def test_a_message_too_deep_to_parse_never_stops_the_commands(
     """As the reviewers placed one in the vault: archive and search carry on, and it is found by
     its headers."""
     assert main(["archive", "--account", "work"]) == 0
-    vault_root = load_config(check_vault=False).vault
+    vault_root = configured_vault()
     inner = b"Subject: core\r\nContent-Type: text/plain\r\n\r\ncore text\r\n"
     for _ in range(1200):
         inner = b"Subject: wrap\r\nContent-Type: message/rfc822\r\n\r\n" + inner
