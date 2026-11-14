@@ -898,6 +898,9 @@ class MailArchiveApp(App[None]):
     async def _refresh(self) -> None:
         """Do what :meth:`refresh_mail` says."""
         try:
+            # First, as a poll would: a vault a job made is attached, and what is read now
+            # isn't read again on the next poll.
+            await self.data.call(self.data.changed)
             entries = [
                 AccountFolders(account, await self.data.call(listing.account_folders, account.id))
                 for account in self.config.accounts

@@ -9,6 +9,7 @@ import errno
 import gc
 import os
 import re
+import shutil
 import sqlite3
 import sys
 import threading
@@ -19,6 +20,7 @@ from pathlib import Path
 
 import pytest
 from textual import events
+from textual.pilot import Pilot
 
 from mail_archive.config import Account
 from mail_archive.core import vault as vault_module
@@ -116,8 +118,11 @@ class Gate:
         assert self.opened.wait(60), "the test never opened the gate"
 
 
-async def until(pilot: object, condition: Callable[[], bool], what: str, seconds: float = 60.0):
-    """Wait, letting the app run, until a condition holds.
+async def until(
+    pilot: Pilot[None], condition: Callable[[], bool], what: str, seconds: float = 60.0
+) -> None:
+    """Wait, letting the app run, until a condition holds. Unlike Pilot's waits, it doesn't
+    wait for the process to be idle, which it isn't while a job's thread works.
 
     Raises:
         AssertionError: If it doesn't within ``seconds``.
@@ -155,17 +160,17 @@ async def key(app: MailArchiveApp, name: str, done: Callable[[], bool], within: 
     return time.perf_counter() - started
 
 
-async def to_folder(pilot: object, app: MailArchiveApp, account: str, name: str) -> None:
+async def to_folder(pilot: Pilot[None], app: MailArchiveApp, account: str, name: str) -> None:
     """Move the sidebar's cursor to a folder, which opens it; the sidebar keeps the focus."""
-    await pilot.press("h")  # type: ignore[attr-defined]
+    await pilot.press("h")
     for step in ("j", "k"):
         for _ in range(60):
             folder = app.folder
             if folder is not None and (folder.account, folder.name) == (account, name):
                 assert isinstance(app.focused, Sidebar)
                 return
-            await pilot.press(step)  # type: ignore[attr-defined]
-            await settle(pilot)  # type: ignore[arg-type]
+            await pilot.press(step)
+            await settle(pilot)
     raise AssertionError(f"no folder {name} of {account} in the sidebar")
 
 
@@ -316,6 +321,28 @@ async def test_e_archives_the_cursors_message_or_the_selection(small: DemoMailbo
         )
 
 
+async def test_the_first_archive_makes_the_vault_and_the_list_shows_it(
+    small: DemoMailbox,
+) -> None:
+    """Before the first archive there's no vault, only the empty stand-in; the archive makes
+    the vault, which the TUI then reads in its place, so the message shows in your vault."""
+    shutil.rmtree(small.vault_root)
+    app = app_on(small)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        messages = app.query_one(MessageList)
+        row = messages.current
+        assert row is not None and row.state.place is Place.SERVER_ONLY
+        await pilot.press("e")
+        await until(pilot, lambda: "archive" not in app.jobs, "the first archive")
+        await settle(pilot)
+        assert notes(app)[-1].startswith("Archived 1 message from Personal")
+        current = messages.current
+        assert current is not None and current.id == row.id
+        assert current.state.place is Place.IN_VAULT
+        assert (small.vault_root / vault_module.MARKER).is_file()
+
+
 async def test_e_in_the_sidebar_archives_a_gmail_view_by_its_rows(small: DemoMailbox) -> None:
     """On Gmail, INBOX is a view of All Mail (D2): e in the sidebar archives its mail, by its
     rows, and then the view has nothing left on the server only."""
@@ -412,10 +439,9 @@ def test_what_starting_an_archive_raises_is_said(
     config = config_of(demo.backends)
     account = config.accounts[0]
     recorder = Recorder()
+    reporter = Reporter(recorder, Job("archive", "Archiving"))  # type: ignore[arg-type]
     request = ArchiveRequest(account, "Personal", "Personal", ids=(1,))
-    archiving.archive(
-        Reporter(recorder, Job("archive", "Archiving")), demo.backends, config, [request]
-    )  # type: ignore[arg-type]
+    archiving.archive(reporter, demo.backends, config, [request])
     assert recorder.notes == [(said, "error")]
 
 
@@ -445,9 +471,8 @@ def test_a_sync_without_a_password_says_why(demo_mailbox: DemoMailbox, tmp_path:
     backends = dataclasses.replace(demo.backends, open_session=open_session)
     config = config_of(backends)
     recorder = Recorder()
-    syncing.sync(
-        Reporter(recorder, Job("sync", "Syncing")), backends, config.vault, config.accounts
-    )  # type: ignore[arg-type]
+    reporter = Reporter(recorder, Job("sync", "Syncing"))  # type: ignore[arg-type]
+    syncing.sync(reporter, backends, config.vault, config.accounts)
     notes_said = recorder.notes
     assert notes_said[0] == (
         "Couldn't sync Personal: no password for personal in the keychain",
