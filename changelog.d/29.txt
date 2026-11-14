@@ -1,0 +1,2 @@
+- Fixed: a date Python can't show, such as one after year 9999 from a Date header, reads as `--` in the TUI rather than crashing the list (#29)
+- Fixed: `mail-archive` exits 1, not 0, when an error stops the TUI (#29)

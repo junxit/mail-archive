@@ -22,6 +22,10 @@ DATE_WIDTH = 12
 NO_SENDER = "(no sender)"
 NO_SUBJECT = "(no subject)"
 
+#: What a date that can't be shown reads as: one before year 1 or after 9999 in the zone it is
+#: shown in, as a Date header can claim, which ``rebuild-index`` takes for a copy's date.
+NO_DATE = "--"
+
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 _DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 
@@ -90,10 +94,17 @@ def _time(moment: datetime) -> str:
     return f"{hour}:{moment.minute:02d} {'AM' if moment.hour < 12 else 'PM'}"
 
 
-def _local(seconds: int, tz: tzinfo | None) -> datetime:
-    """Turn Unix seconds into a time in a zone, the local one for None."""
-    moment = datetime.fromtimestamp(seconds, tz)
-    return moment if tz is not None else moment.astimezone()
+def _local(seconds: int, tz: tzinfo | None) -> datetime | None:
+    """Turn Unix seconds into a time in a zone, the local one for None.
+
+    Returns:
+        The time; None when Python can't show it, as for a year after 9999 there.
+    """
+    try:
+        moment = datetime.fromtimestamp(seconds, tz)
+        return moment if tz is not None else moment.astimezone()
+    except ValueError, OverflowError, OSError:
+        return None
 
 
 def list_date(seconds: int | None, now: datetime, tz: tzinfo | None) -> str:
@@ -106,11 +117,14 @@ def list_date(seconds: int | None, now: datetime, tz: tzinfo | None) -> str:
         tz: The zone to show it in; None for the local one.
 
     Returns:
-        The date, at most :data:`DATE_WIDTH` cells; empty for None.
+        The date, at most :data:`DATE_WIDTH` cells; empty for None, and :data:`NO_DATE` for
+        one that can't be shown.
     """
     if seconds is None:
         return ""
     moment = _local(seconds, tz)
+    if moment is None:
+        return NO_DATE
     today = now.astimezone(moment.tzinfo).date()
     day = moment.date()
     if day == today:
@@ -128,11 +142,13 @@ def full_date(seconds: int | None, tz: tzinfo | None) -> str:
     """Show a date in full, for the reader, such as ``Thu, Sep 24, 2026, 11:12 AM``.
 
     Returns:
-        The date; empty for None.
+        The date; empty for None, and :data:`NO_DATE` for one that can't be shown.
     """
     if seconds is None:
         return ""
     moment = _local(seconds, tz)
+    if moment is None:
+        return NO_DATE
     weekday = _DAYS[moment.weekday()][:3]
     month = _MONTHS[moment.month - 1]
     return f"{weekday}, {month} {moment.day}, {moment.year}, {_time(moment)}"
@@ -148,6 +164,8 @@ def as_of(seconds: int | None, now: datetime, tz: tzinfo | None) -> str:
     if seconds is None:
         return "not synced yet"
     moment = _local(seconds, tz)
+    if moment is None:
+        return f"as of {NO_DATE}"
     if moment.date() == now.astimezone(moment.tzinfo).date():
         return f"as of {_time(moment)}"
     return f"as of {list_date(seconds, now, tz)}"

@@ -99,6 +99,17 @@ def test_no_command_opens_the_tui(monkeypatch: pytest.MonkeyPatch) -> None:
     assert (data_dir() / "logs").is_dir()
 
 
+def test_a_tui_an_error_stopped_exits_with_its_return_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A TUI that an unhandled error stopped, which Textual gives return code 1, fails the run
+    rather than exiting 0 (#86's known limit)."""
+
+    def crash(app: object) -> None:
+        app._return_code = 1  # type: ignore[attr-defined]  # As Textual's _handle_exception does.
+
+    monkeypatch.setattr("mail_archive.tui.app.MailArchiveApp.run", crash)
+    assert main([]) == 1
+
+
 def test_add_list_remove_with_a_preset(
     typed_password: list[str], memory_keyring: MemoryKeyring, capsys: pytest.CaptureFixture[str]
 ) -> None:

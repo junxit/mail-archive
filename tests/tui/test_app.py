@@ -435,6 +435,35 @@ async def test_an_error_reaches_the_screen_inert(
         assert note is not None and "\n" not in note and note.endswith(" forged")
 
 
+async def test_a_date_python_cant_show_is_drawn_as_dashes(
+    demo_mailbox: DemoMailbox, tmp_path: Path
+) -> None:
+    """A row dated after year 9999, as a far-future Date header can make a restored copy, is
+    drawn with dashes for its date, and the list and the reader carry on (#86's known limit)."""
+    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    app = app_on(demo)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        first = app.query_one(MessageList).current
+    assert first is not None and first.kind == SERVER
+    with closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        with transaction(cache):
+            cache.execute(
+                "UPDATE server_messages SET internal_date = ? WHERE id = ?", (10**12, first.id)
+            )
+    app = app_on(demo)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        messages = app.query_one(MessageList)
+        assert messages.current is not None and messages.current.id == first.id
+        top = screen_text(app)[messages.region.y]
+        assert re.search(r"▶. .* -- +│", top), top  # The date column, then the list's border.
+        await pilot.press("j", "k")
+        await settle(pilot)
+        assert app.query_one(ReaderPane).row == messages.current
+    assert app.return_code in (None, 0)
+
+
 async def test_memory_holds_a_few_pages_however_far_the_list_scrolls(
     demo_mailbox: DemoMailbox,
 ) -> None:
