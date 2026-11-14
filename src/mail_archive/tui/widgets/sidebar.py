@@ -150,13 +150,15 @@ class Sidebar(Tree[Folder | Account | None]):
             self.fill(accounts)
             return
         for entry in accounts:
-            self._account_nodes[entry.account.id].set_label(
-                _account_label(entry.account, entry.unread)
-            )
+            account = self._account_nodes[entry.account.id]
+            label = _account_label(entry.account, entry.unread)
+            if account.label.plain != label.plain:
+                account.set_label(label)
             for folder in entry.folders:
                 node = self._folder_nodes[folder.account, folder.name]
-                node.data = folder
-                node.set_label(_folder_label(folder))
+                if node.data != folder:  # Only what changed is drawn again.
+                    node.data = folder
+                    node.set_label(_folder_label(folder))
 
     def show_folder(self, folder: Folder) -> None:
         """Move the cursor onto a folder that is open already, once the tree has laid out its
