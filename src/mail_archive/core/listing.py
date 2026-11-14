@@ -41,6 +41,9 @@ list uses it only when no neighbouring page is at hand.
 agree. **Text** in a row (senders, subjects, folder names) is untrusted (D20): the TUI renders it
 through ``safe_line()``, as Rich ``Text``.
 
+**Search results** (:func:`found`) are a search's hits read as rows, which the TUI's list shows
+in place of a folder's (#29); :func:`rows` reads any rows by their places.
+
 Typical usage example:
 
     with attach_vault(cache, vault):
@@ -56,10 +59,12 @@ import re
 import sqlite3
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from datetime import tzinfo
 from enum import StrEnum
 from typing import NamedTuple
 
 from mail_archive.core.db import read_transaction
+from mail_archive.core.search import Query, search
 from mail_archive.core.state import (
     SERVER_BACKED_UP,
     SERVER_IN_VAULT,
@@ -816,6 +821,93 @@ def _rows(cache: sqlite3.Connection, edges: Sequence[Edge]) -> list[Row]:
             continue
         rows.append(Row(edge.kind, edge.id, edge.date, *fields, state=state))
     return rows
+
+
+def rows(cache: sqlite3.Connection, edges: Sequence[Edge]) -> list[Row]:
+    """Read the rows at some places, in that order, with their states, on one snapshot.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached.
+        edges: The places, such as a search's hits'.
+
+    Returns:
+        The rows; one that is gone is left out.
+    """
+    with read_transaction(cache):
+        return _rows(cache, edges)
+
+
+def server_ids(cache: sqlite3.Connection, source: Source) -> list[int]:
+    """Read the ids of a folder's server rows, as its list shows them: on a Gmail view, All
+    Mail's rows with its label or flag. An archive of a Gmail view selects them by id, since
+    Gmail's mail is archived from All Mail (D2).
+
+    Args:
+        cache: The header cache.
+        source: The folder.
+
+    Returns:
+        The ``server_messages`` ids, oldest row first; none when the server lists no such folder.
+    """
+    side = _server_side(source)
+    if side is None:
+        return []
+    statement = f"SELECT s.id FROM {side.rows} WHERE {side.where} ORDER BY s.id"  # noqa: S608
+    with read_transaction(cache):
+        return [row_id for (row_id,) in cache.execute(statement, side.params)]
+
+
+@dataclass(frozen=True, slots=True)
+class Found:
+    """What a search found, as the list shows it.
+
+    Attributes:
+        rows: The messages, newest first.
+        places: Each row's account and folder, by its kind and id: where a search's hit is,
+            which a folder's rows don't need. Folder names are untrusted text (D20).
+        more: Whether more messages match than these.
+    """
+
+    rows: list[Row]
+    places: dict[tuple[int, int], tuple[str, str]]
+    more: bool
+
+
+def found(
+    cache: sqlite3.Connection,
+    query: Query | str,
+    *,
+    account: str | None = None,
+    limit: int = PAGE,
+    tz: tzinfo | None = None,
+) -> Found:
+    """Run a search (:func:`~mail_archive.core.search.search`), and read its hits as the list's
+    rows, on one snapshot.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached.
+        query: The query, parsed or as typed.
+        account: Only this account's mail; None for every account's.
+        limit: The most rows.
+        tz: The time zone of ``before:`` and ``after:`` days; None for the local one.
+
+    Returns:
+        The rows, newest first, with where each is.
+
+    Raises:
+        QueryError: If the query can't be read.
+    """
+    with read_transaction(cache):
+        results = search(cache, query, account=account, limit=limit, tz=tz)
+        places = {
+            (SERVER if hit.kind == "server" else VAULT, hit.id): (hit.account, hit.folder)
+            for hit in results.hits
+        }
+        edges = [
+            Edge(hit.internal_date, SERVER if hit.kind == "server" else VAULT, hit.id)
+            for hit in results.hits
+        ]
+        return Found(_rows(cache, edges), places, results.more)
 
 
 def details(cache: sqlite3.Connection, kind: int, row_id: int) -> Details | None:
