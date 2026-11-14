@@ -28,10 +28,10 @@ classifiers = [
 # Exact pins: nothing changes version unless a pin here is edited on purpose. A dependency is
 # added by the change that first imports it (docs/decisions.md, D5).
 dependencies = [
-    "filelock==4.2.8",
+    "filelock==4.2.10",
     "imapclient==4.1.0",
     "keyring==25.7.0",
-    "platformdirs==4.14.4",
+    "platformdirs==4.14.5",
     "textual==8.2.8",
     "tomlkit==0.15.2",
 ]
@@ -42,7 +42,7 @@ dev = [
     "pytest-asyncio==1.4.1.post1",
     "pytest-textual-snapshot==1.1.0",
     "rich==15.0.0",
-    "ruff==0.17.3",
+    "ruff==0.17.4",
 ]
 
 [tool.uv]
