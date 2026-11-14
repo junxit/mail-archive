@@ -9,8 +9,9 @@ characters matches, inside a word too, ignoring case and accents, so "isket" fin
   ``server_messages`` keep it in step, so sync indexes headers as it writes them.
 - ``body_index``: what a message's own bytes say, its headers and body text, one row per row of
   ``bodies``. :func:`index_body` is the hook that fills it. :func:`index_vault` reads archived
-  mail's files into it; #8 adds the bodies it fetches, and the text of HTML parts, which it
-  marks with a later :class:`BodyText` so that bodies indexed earlier are indexed again.
+  mail's files into it, and the reader (#8) the mail it opens. Both read the text of HTML parts
+  too (:func:`mail_archive.core.mime.read_document`), marked with a later :class:`BodyText`,
+  so that bodies indexed earlier from text/plain parts alone are indexed again.
 
 **The query language** (docs/PLAN.md §4), parsed by :func:`parse_query`. Every term must match:
 
@@ -539,11 +540,13 @@ def _bare_end(text: str, position: int) -> int:
 class BodyText(IntEnum):
     """What the text indexed from a message's bytes covers, from least to most.
 
-    A body indexed with less is indexed again by whatever covers more. #8 adds ``HTML = 2``:
-    its HTML parts converted to text too.
+    A body indexed with less is indexed again by whatever covers more: an archive or a search
+    of the command line, or the reader opening the message, indexes what ``PLAIN`` indexed
+    again with ``HTML``.
     """
 
     PLAIN = 1  # its text/plain parts
+    HTML = 2  # its text/plain parts, and its HTML parts converted to text (mime.read_document)
 
 
 #: The most characters of body text indexed for one message. A trigram index grows with every
@@ -583,8 +586,8 @@ class Document:
     body: str = ""
 
 
-def read_document(raw: bytes) -> Document:
-    """Read what a message's bytes say, for the index: its headers, and its text/plain parts.
+def read_document(raw: bytes, *, html: Callable[[str], str] | None = None) -> Document:
+    """Read what a message's bytes say, for the index: its headers, and its text parts.
 
     It never fails on a malformed message: a header that can't be read is left out, and a part
     whose charset isn't known is decoded as UTF-8 with replacement characters. Parts of an
@@ -593,6 +596,9 @@ def read_document(raw: bytes) -> Document:
 
     Args:
         raw: The message's bytes, as the server sent them.
+        html: Turns an HTML part's text into plain text. Given one, as
+            :func:`mail_archive.core.mime.read_document` does, the text/html parts are read
+            too, which :attr:`BodyText.HTML` covers; else only the text/plain parts are.
 
     Returns:
         What it says.
@@ -616,10 +622,15 @@ def read_document(raw: bytes) -> Document:
     for part in parts:
         if length >= MAX_BODY_TEXT:
             break
-        if part.get_content_type() == "text/plain" and not _is_attachment(part):
+        content_type = part.get_content_type()
+        if content_type == "text/plain" and not _is_attachment(part):
             text = _part_text(part)
-            texts.append(text)
-            length += len(text)
+        elif html is not None and content_type == "text/html" and not _is_attachment(part):
+            text = html(_part_text(part))
+        else:
+            continue
+        texts.append(text)
+        length += len(text)
     return Document(
         subject=_header(message, "subject"),
         from_name=None if sender is None else sender[0],
@@ -865,9 +876,9 @@ def index_body(
 ) -> bool:
     """Index what a message's own bytes say: the hook for archived and fetched mail.
 
-    The archive's indexer (:func:`index_vault`) calls it with each vault file's text/plain
-    parts. #8 calls it with the text of HTML parts too, under a later ``source``, for mail it
-    fetches or archives, and indexes again the bodies that :func:`stale_bodies` lists.
+    The archive's indexer (:func:`index_vault`) calls it with each vault file's text, and the
+    reader (:func:`mail_archive.core.opening.index_opened`) with each message it opens, both
+    with the text of HTML parts too, under :attr:`BodyText.HTML`.
 
     Whatever text it is given, the body is cut to :data:`MAX_BODY_TEXT` characters, and each
     surrogate on its own in any field, which SQLite can't store, becomes U+FFFD. A body indexed
@@ -980,7 +991,7 @@ def _store_body(
 
 
 def stale_bodies(cache: sqlite3.Connection, source: BodyText) -> list[tuple[str, BodyKey]]:
-    """List the bodies indexed from less than a source covers, to be indexed again (#8).
+    """List the bodies indexed from less than a source covers, to be indexed again.
 
     Args:
         cache: The header cache.
@@ -1070,8 +1081,9 @@ def index_vault(
             (:func:`~mail_archive.core.state.attach_vault`).
         vault: The vault, whose files are read.
         account: Only this account's mail; None for every account's.
-        source: What the reader's text covers. #8 passes a later one, with a reader that adds
-            the text of HTML parts, to index again what an earlier source indexed.
+        source: What the reader's text covers. The command line passes
+            :attr:`BodyText.HTML`, with :func:`mail_archive.core.mime.read_document`, which
+            adds the text of HTML parts, so that what ``PLAIN`` indexed is indexed again.
         reader: Reads a file's bytes into what is indexed.
         progress: Called with an :class:`IndexProgress` after each batch.
         batch_size: How many files one transaction indexes.

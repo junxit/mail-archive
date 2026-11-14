@@ -82,7 +82,9 @@ from mail_archive.core.imap import ImapError, ImapSession
 from mail_archive.core.jobs import ArchiveProgress, ArchiveResult, run_archive, start_archive
 from mail_archive.core.links import Linked, LinkProgress, link_by_bytes, mark_renumbered
 from mail_archive.core.logs import configure_logging
+from mail_archive.core.mime import read_document
 from mail_archive.core.search import (
+    BodyText,
     Hit,
     IndexProgress,
     QueryError,
@@ -1178,15 +1180,24 @@ def _archive(args: argparse.Namespace, backends: Backends) -> int:
 
 
 def _index_archived(cache: sqlite3.Connection, vault: Vault, account: str) -> None:
-    """Index for search the account's archived mail that isn't indexed yet, warning of failures.
+    """Index for search the account's archived mail that isn't indexed yet, its HTML parts'
+    text included, warning of failures.
 
-    Best-effort: a failure costs only the search of that mail, since the archive itself is
-    done, and the next archive or search indexes what is left.
+    Mail indexed before from its text/plain parts alone is indexed again. Best-effort: a
+    failure costs only the search of that mail, since the archive itself is done, and the next
+    archive or search indexes what is left.
     """
     progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
     try:
         with attach_vault(cache, vault):
-            result = index_vault(cache, vault, account=account, progress=progress)
+            result = index_vault(
+                cache,
+                vault,
+                account=account,
+                source=BodyText.HTML,
+                reader=read_document,
+                progress=progress,
+            )
     except Exception as error:  # Whatever it is, the archive stands.
         _warn_unindexed(error, account)
         return
@@ -1265,13 +1276,16 @@ def _search(args: argparse.Namespace, backends: Backends) -> int:
 
 
 def _index_before_searching(cache: sqlite3.Connection, vault: Vault) -> None:
-    """Index the archived mail no archive has indexed, as after cache.db was deleted.
+    """Index the archived mail no archive has indexed, as after cache.db was deleted, and again
+    what was indexed from its text/plain parts alone, so that its HTML parts are found too.
 
     Best-effort: whatever goes wrong, the search runs, and only that mail's bodies are missed.
     """
     progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
     try:
-        indexed = index_vault(cache, vault, progress=progress)
+        indexed = index_vault(
+            cache, vault, source=BodyText.HTML, reader=read_document, progress=progress
+        )
     except Exception as error:  # A search shows what it can.
         _warn_unindexed(error)
         return

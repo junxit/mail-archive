@@ -30,6 +30,7 @@ classifiers = [
 dependencies = [
     "filelock==4.2.10",
     "imapclient==4.1.0",
+    "inscriptis==2.7.6",
     "keyring==25.7.0",
     "platformdirs==4.14.5",
     "textual==8.2.8",
