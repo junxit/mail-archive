@@ -91,7 +91,13 @@ RESERVED_ACCOUNT_IDS = frozenset({"imported"})
 COLORS = ("#e5739a", "#46b8a6", "#e89a4f", "#5fa8e8", "#b08ee8", "#a3be5a")
 """Account colors, handed out in turn: pink, teal, orange, sky, lilac and olive."""
 
-_SETTINGS = ("vault", "accounts", "keys")
+_SETTINGS = ("vault", "accounts", "keys", "prefer_html", "body_cache_mb")
+
+#: How much the On Demand cache keeps by default, in megabytes (docs/PLAN.md §5.3).
+DEFAULT_BODY_CACHE_MB = 500
+
+#: The most it may keep: a terabyte, far past any disk it should fill.
+MAX_BODY_CACHE_MB = 1000 * 1000
 _REQUIRED_FIELDS = ("id", "email", "host")
 _ACCOUNT_ID = re.compile(r"[a-z0-9][a-z0-9-]*")
 _EMAIL = re.compile(r"[^@\s]+@[^@\s]+")
@@ -178,6 +184,10 @@ class Config:
         vault: The vault directory.
         accounts: The accounts, in file order.
         keys: Key overrides from ``[keys]``, action name to key (D11). The TUI applies them.
+        prefer_html: Whether the reader shows a message's HTML part, converted to text, rather
+            than its plain text, when it has both.
+        body_cache_mb: How much mail fetched to be read the On Demand cache (``bodies/``)
+            keeps, in megabytes (10^6 bytes); 0 keeps none.
         warnings: Problems worth telling the user about that don't stop the app.
     """
 
@@ -185,7 +195,14 @@ class Config:
     vault: Path
     accounts: tuple[Account, ...] = ()
     keys: dict[str, str] = field(default_factory=dict)
+    prefer_html: bool = False
+    body_cache_mb: int = DEFAULT_BODY_CACHE_MB
     warnings: tuple[str, ...] = ()
+
+    @property
+    def body_cache_bytes(self) -> int:
+        """The On Demand cache's limit, in bytes."""
+        return self.body_cache_mb * 1000 * 1000
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -826,7 +843,25 @@ def _from_data(
         vault=_vault(data.get("vault"), path, default_vault=default_vault, required=required),
         accounts=_accounts(data.get("accounts", []), path),
         keys=_keys(data.get("keys", {}), path),
+        prefer_html=_prefer_html(data.get("prefer_html", False), path),
+        body_cache_mb=_body_cache_mb(data.get("body_cache_mb", DEFAULT_BODY_CACHE_MB), path),
     )
+
+
+def _prefer_html(value: object, path: Path) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigError(path, "prefer_html", f"must be true or false, not {_kind(value)}")
+    return value
+
+
+def _body_cache_mb(value: object, path: Path) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(path, "body_cache_mb", f"must be a whole number, not {_kind(value)}")
+    if not 0 <= value <= MAX_BODY_CACHE_MB:
+        raise ConfigError(
+            path, "body_cache_mb", f"must be from 0 to {MAX_BODY_CACHE_MB:,}, not {value:,}"
+        )
+    return value
 
 
 def _vault(value: object, path: Path, *, default_vault: Path, required: bool) -> Path:

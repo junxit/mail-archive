@@ -142,6 +142,8 @@ def test_missing_file_gives_defaults() -> None:
     assert config.vault == Path.home() / "MailArchive"
     assert config.accounts == ()
     assert config.keys == {}
+    assert config.prefer_html is False
+    assert (config.body_cache_mb, config.body_cache_bytes) == (500, 500_000_000)
     assert config.warnings == ()
 
 
@@ -202,6 +204,8 @@ def test_full_config_loads() -> None:
     write_config(
         """\
 vault = "~/Mail Vault"
+prefer_html = true
+body_cache_mb = 0
 
 [[accounts]]
 id = "work-2"
@@ -235,6 +239,8 @@ quit = "ctrl+q"
         ),
     )
     assert config.keys == {"archive": "e", "quit": "ctrl+q"}
+    assert config.prefer_html is True
+    assert config.body_cache_mb == 0
 
 
 def test_account_defaults() -> None:
@@ -307,6 +313,11 @@ ACCOUNT = '[[accounts]]\nid = "a"\nemail = "a@example.com"\nhost = "imap.example
         (ACCOUNT + ACCOUNT, "accounts[1].id", "'a' is already the id of accounts[0]"),
         ('keys = "e"', "keys", "must be a table, not a string"),
         ("[keys]\narchive = 1", "keys.archive", 'must be a key in quotes, such as "e"'),
+        ('prefer_html = "yes"', "prefer_html", "must be true or false, not a string"),
+        ("body_cache_mb = -1", "body_cache_mb", "must be from 0 to 1,000,000, not -1"),
+        ("body_cache_mb = 2000000", "body_cache_mb", "must be from 0 to 1,000,000, not 2,000,000"),
+        ("body_cache_mb = true", "body_cache_mb", "must be a whole number, not true or false"),
+        ('body_cache_mb = "500"', "body_cache_mb", "must be a whole number, not a string"),
     ],
 )
 def test_invalid_config_names_file_key_and_problem(text: str, key: str, problem: str) -> None:

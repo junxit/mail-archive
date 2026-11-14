@@ -1,3 +1,7 @@
 - Added: `core/mime.py` reads a message for the reader: plain text, or HTML through inscriptis, with numbered links, folds and attachments (#8)
 - Added: inscriptis 2.7.6 (Apache-2.0), a new dependency, with lxml 6.1.3 (BSD-3-Clause) and requests 2.34.2, which it never loads for us (#8)
 - Changed: `archive` and `search` index HTML parts' text too, and index again what was indexed from text/plain parts alone (#8)
+- Added: `core/opening.py` opens a message from its vault copy, offline too, else the On Demand cache, else the server, apart from sync (D6) (#8)
+- Added: the On Demand cache, `bodies/` in the app data dir: fetched mail, least recently used evicted first past 500 MB; never a vault copy (#8)
+- Added: `prefer_html` and `body_cache_mb` in config.toml: show the HTML part rather than the plain text, and how much `bodies/` keeps (#8)
+- Added: opening a message indexes it for search, HTML parts included; it fetches with BODY.PEEK, so it never marks mail read (D21) (#8)
