@@ -461,6 +461,56 @@ def test_a_vault_db_at_version_2_without_0002s_indexes_gets_them(
         assert schema(blank) == schema(new)
 
 
+def test_the_bytes_migration_indexes_an_existing_vault_db_and_keeps_every_row(
+    blank: sqlite3.Connection,
+) -> None:
+    """0005 applies to a vault.db at version 4 with mail and a journal in it: it adds the index
+    of each account's sha256 that the archive finds bytes in any folder by (#90), and keeps
+    every row. Its Down section takes the index away again, and keeps every row too."""
+    migrations = load_migrations(VAULT)
+    migrate(blank, migrations, 4)
+    blank.execute(
+        "INSERT INTO folders (id, account, segments, name, path, path_key) "
+        """VALUES (1, 'work', '["INBOX"]', 'INBOX', 'INBOX', 'inbox')"""
+    )
+    blank.execute(
+        "INSERT INTO messages (id, account, folder_id, uidvalidity, uid, size, sha256, "
+        "file_name, archived_at) VALUES (1, 'work', 1, 7, 1, 10, ?, '7-1:2,S.eml', 1)",
+        ("ab" * 32,),
+    )
+    blank.execute(
+        "INSERT INTO jobs (id, kind, account, params, created_at, updated_at) "
+        "VALUES (1, 'archive', 'work', '{}', 1, 1)"
+    )
+    blank.execute(
+        "INSERT INTO job_items (job_id, folder, uidvalidity, uid, size) "
+        "VALUES (1, 'Archive', 9, 4, 10)"
+    )
+    blank.execute("UPDATE job_items SET state = 'done', message = 1")
+    tables = ("folders", "messages", "jobs", "job_items")
+
+    def contents() -> list[list[tuple]]:
+        return [blank.execute(f"SELECT * FROM {table}").fetchall() for table in tables]  # noqa: S608
+
+    def indexes() -> set[str]:
+        return {name for kind, name, _ in schema(blank) if kind == "index"}
+
+    before = contents()
+    assert "messages_by_account_sha256" not in indexes()
+
+    migrate(blank, migrations, 5)
+
+    assert "messages_by_account_sha256" in indexes()
+    assert contents() == before
+    assert_consistent(blank)
+
+    migrate(blank, migrations, 4)
+
+    assert "messages_by_account_sha256" not in indexes()
+    assert contents() == before
+    assert_consistent(blank)
+
+
 def test_the_vault_uses_a_rollback_journal_and_full_syncs(tmp_path: Path) -> None:
     """vault.db is safe on an external drive, and a commit reaches the disk itself (D8)."""
     vault = connect(tmp_path / "vault.db", VAULT)

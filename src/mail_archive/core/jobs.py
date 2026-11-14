@@ -33,6 +33,9 @@ done too.
    verified (:class:`~mail_archive.core.vault.FolderWriter`); and one transaction that records
    them and ends their items. A message the fetch leaves out is looked for with ``UID SEARCH``:
    one still in the folder fails, to be tried again later, and one gone has left the server.
+   A message whose bytes a file of the account holds already, in any folder, gets no file of
+   its own (#90): its item is done with that file's row, which links it, as when another
+   client has moved or copied archived mail to another folder.
 
 **After a crash.** A crash can leave a batch's files in ``cur/`` without their rows. A run never
 writes such a message again: one that has since left the server, or been renumbered by a
@@ -54,11 +57,14 @@ It reads the server only through the read-only session, so it can't change it (D
 steps to ``verified``, then through its delete steps to ``deleted`` and ``done``. An item that
 archiving finds already in the vault, or records from a file a crash left, is done without its
 file being compared with the server's bytes, so the delete steps must verify that file in the
-same job before deleting anything (D9, invariant 1). Only a file written by the run is read back
-from the disk itself, right after its write; a file found in ``cur/`` is hashed as it is read,
-which may come from the system's cache, so #14 can't count that read as a check of the disk. And
-a message the server leaves out of the delete job's fetch can't be verified in that job, so it
-isn't deleted in that job, though its row looks the same as a verified one's.
+same job before deleting anything (D9, invariant 1). For one linked by its bytes, that is the
+file its item's ``message`` row names, which may be in another folder's directory, under
+another message's name: its fetched bytes matched only the sha256 that row records. Only a
+file written by the run is read back from the disk itself, right after its write; a file found
+in ``cur/`` is hashed as it is read, which may come from the system's cache, so #14 can't count
+that read as a check of the disk. And a message the server leaves out of the delete job's fetch
+can't be verified in that job, so it isn't deleted in that job, though its row looks the same
+as a verified one's.
 
 **For #29** (the TUI): :func:`start_archive` takes the ids of the header cache's rows, for a
 message or a selection, and :func:`run_archive` reports :class:`ArchiveProgress` and stops
@@ -413,9 +419,10 @@ class _Archived:
     """What the vault holds of an account, to tell which messages are in it already.
 
     A message is in the vault when a file there came from it (the same folder, UIDVALIDITY and
-    UID), when a past job found its bytes there already, or, on Gmail, when a file has its
-    X-GM-MSGID. A row whose file rebuild-index found missing doesn't count, and nothing here
-    compares Message-IDs: two different messages can share one.
+    UID), when a past job found its bytes there already, in a file of any folder of the
+    account, or, on Gmail, when a file has its X-GM-MSGID. A row whose file rebuild-index found
+    missing doesn't count, and nothing here compares Message-IDs: two different messages can
+    share one.
     """
 
     def __init__(
@@ -1350,6 +1357,10 @@ class _Outcome:
         written: Its file, for one archived now, or found in ``cur/`` without a row.
         message_id: That file's Message-ID, normalized.
         rfc822_size: The RFC822.SIZE the server reports for it.
+        linked: Whether ``message`` is a copy that only its bytes tie it to, another
+            message's file, whose row this one never fills in.
+        twin: For one whose bytes a file written earlier in the same batch holds, that
+            file's item, whose row it is linked to once recorded.
     """
 
     state: ItemState
@@ -1358,6 +1369,8 @@ class _Outcome:
     written: Written | None = None
     message_id: str | None = None
     rfc822_size: int | None = None
+    linked: bool = False
+    twin: int | None = None
 
 
 @dataclass(slots=True)
@@ -1424,6 +1437,22 @@ _CONFLICT = (
     "its file is missing from the vault, and vault.db records other bytes for it than these, "
     "so its record is kept as it is and nothing is written; restore its file from a backup to "
     "put it right (mail-archive doctor lists it as missing)"
+)
+
+#: Finds a vault file of the account, in any folder, holding a fetched message's bytes (#90),
+#: through ``messages_by_account_sha256`` (vault migration 0005). Its parameters: the account,
+#: the sha256, then the message's X-GM-MSGID twice, since on Gmail a row with another one is
+#: another message's copy (D2).
+_HELD = (
+    "SELECT id FROM messages WHERE account = ? AND sha256 = ? AND missing_since IS NULL "
+    "AND (? IS NULL OR gm_msgid IS NULL OR gm_msgid = ?) ORDER BY id LIMIT 1"
+)
+
+#: Why a message failed whose bytes are those of another message in its batch, once that
+#: one's file couldn't be recorded.
+_TWIN_FAILED = (
+    "another message of the batch holds the same bytes, and its file couldn't be recorded; a "
+    "later archive job tries it again"
 )
 
 
@@ -1497,6 +1526,43 @@ def _conflict(
     return None if row is None else _CONFLICT
 
 
+def _missing_row(
+    vault_db: sqlite3.Connection,
+    account: str,
+    folder_id: int,
+    uidvalidity: int | None,
+    uid: int | None,
+    gm_msgid: int | None,
+    digest: str,
+) -> int | None:
+    """Find the row whose file went missing that a file of these bytes takes back.
+
+    It is the same message's, with the same bytes: in this folder, under the same UIDVALIDITY
+    and UID, or under another UIDVALIDITY, as after a reset; or on Gmail, with the same
+    X-GM-MSGID. Another message with the same bytes, in the same folder under the same
+    UIDVALIDITY, never takes it.
+
+    Args:
+        vault_db: ``vault.db``.
+        account: The account id.
+        folder_id: The folder's row.
+        uidvalidity: The UIDVALIDITY in the file's name.
+        uid: The UID in the file's name.
+        gm_msgid: The message's X-GM-MSGID on Gmail, else None.
+        digest: The sha256 of the file's bytes.
+
+    Returns:
+        The row's id, or None.
+    """
+    row = vault_db.execute(
+        "SELECT id FROM messages WHERE missing_since IS NOT NULL AND sha256 = ? AND ("
+        "(folder_id = ? AND (uidvalidity IS NOT ? OR uid = ?)) OR (account = ? AND gm_msgid = ?)) "
+        "ORDER BY (folder_id = ? AND uidvalidity IS ? AND uid IS ?) DESC, id LIMIT 1",
+        (digest, folder_id, uidvalidity, uid, account, gm_msgid, folder_id, uidvalidity, uid),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
 def _store(
     vault_db: sqlite3.Connection,
     account: str,
@@ -1513,10 +1579,8 @@ def _store(
     The row's UIDVALIDITY and UID are the file's, from its name: a file an interrupted run
     wrote before a UIDVALIDITY change keeps the numbers it was fetched under. A row that
     rebuild-index found missing, with the same bytes, takes the file back, keeping all it
-    records, when it is the same message's: in this folder, under the same UIDVALIDITY and
-    UID, or under another UIDVALIDITY, as after a reset (the rule that finds a copy by its
-    bytes); or on Gmail, with the same X-GM-MSGID. Another message with the same bytes, in
-    the same folder under the same UIDVALIDITY, gets a row of its own.
+    records, when it is the same message's (:func:`_missing_row`). Another message with the
+    same bytes, in the same folder under the same UIDVALIDITY, gets a row of its own.
 
     Args:
         vault_db: ``vault.db``, in a transaction.
@@ -1537,25 +1601,11 @@ def _store(
         if parsed is None or parsed.uid is None
         else (parsed.uidvalidity, parsed.uid)
     )
-    missing = vault_db.execute(
-        "SELECT id FROM messages WHERE missing_since IS NOT NULL AND sha256 = ? AND ("
-        "(folder_id = ? AND (uidvalidity IS NOT ? OR uid = ?)) OR (account = ? AND gm_msgid = ?)) "
-        "ORDER BY (folder_id = ? AND uidvalidity IS ? AND uid IS ?) DESC, id LIMIT 1",
-        (
-            written.sha256,
-            folder_id,
-            uidvalidity,
-            uid,
-            account,
-            item.gm_msgid,
-            folder_id,
-            uidvalidity,
-            uid,
-        ),
-    ).fetchone()
+    message = _missing_row(
+        vault_db, account, folder_id, uidvalidity, uid, item.gm_msgid, written.sha256
+    )
     try:
-        if missing is not None:
-            message = missing[0]
+        if message is not None:
             vault_db.execute(
                 "UPDATE messages SET folder_id = ?, uidvalidity = ?, uid = ?, file_name = ?, "
                 "missing_since = NULL WHERE id = ?",
@@ -1853,6 +1903,7 @@ class _ArchiveRun:
         fetched = self._fetch(here.folder, [item.uid for item in wanted])
         absent = [item.uid for item in wanted if item.uid not in fetched]
         still_there = self._still_there(here, absent) if absent else {}
+        taken: dict[str, Item] = {}  # The batch's files, by sha256: the item each is for.
         for item in wanted:
             raw = fetched.get(item.uid)
             if raw is None:
@@ -1868,11 +1919,11 @@ class _ArchiveRun:
             elif isinstance(raw, str):
                 outcomes[item.id] = _Outcome(ItemState.FAILED, raw)
             else:
-                outcomes[item.id] = self._write(here, item, raw)
+                outcomes[item.id] = self._write(here, item, raw, taken)
         here.writer.sync()  # Before any row relies on a name in cur/.
         return outcomes
 
-    def _write(self, here: _Place, item: Item, raw: RawMessage) -> _Outcome:
+    def _write(self, here: _Place, item: Item, raw: RawMessage, taken: dict[str, Item]) -> _Outcome:
         """Put a fetched message in the vault, unless a file there holds it already.
 
         A file written now is read back from the disk and checked at once, before the next
@@ -1884,9 +1935,12 @@ class _ArchiveRun:
             here: The folder.
             item: Its item.
             raw: What the server sent.
+            taken: The files the batch has written or found so far, by sha256, with the item
+                each is for; this message's is added.
 
         Returns:
-            Its outcome: done, with its file or the row of the copy the vault has; or failed.
+            Its outcome: done, with its file, the row of the copy the vault has, or the item
+            whose file the batch wrote with its bytes; or failed.
 
         Raises:
             VaultGone: If the vault's directory is gone.
@@ -1908,9 +1962,13 @@ class _ArchiveRun:
                 safe_line(here.folder),
                 found.name,
             )
+            taken.setdefault(digest, item)
             return _Outcome(
                 ItemState.DONE, written=found, message_id=message_id, rfc822_size=raw.size
             )
+        held = self._held(here, item, digest, taken)
+        if held is not None:
+            return held
         name = message_file_name(item.uidvalidity, item.uid, raw.flags)
         try:
             file = here.writer.write(name, raw.data, digest)
@@ -1929,6 +1987,7 @@ class _ArchiveRun:
             except OSError as error:
                 self._stop_if_vault_wide(error)
                 return _Outcome(ItemState.FAILED, f"its file can't be read back: {_why(error)}")
+        taken.setdefault(digest, item)
         return _Outcome(ItemState.DONE, written=file, message_id=message_id, rfc822_size=raw.size)
 
     def _from_file(self, here: _Place, item: Item) -> _Outcome | None:
@@ -2088,6 +2147,59 @@ class _ArchiveRun:
             (place.id, digest, uidvalidity),
         ).fetchone()
         return None if row is None else row[0]
+
+    def _held(
+        self, here: _Place, item: Item, digest: str, taken: dict[str, Item]
+    ) -> _Outcome | None:
+        """Find a file of the account that holds a fetched message's bytes, to link it to.
+
+        Bytes already anywhere in the account's vault count as archived (#90): in another
+        folder, as after another client moved or copied the message, or under another UID of
+        this one. Proof is the sha256 of the bytes, never a Message-ID or a size. That file is
+        neither written again nor renamed: the item is done with its row, which links the
+        message's folder, UIDVALIDITY and UID to it, as :class:`_Archived` and state read the
+        journal. Another account's files never count, nor does a row whose file rebuild-index
+        found missing; and on Gmail, a row with another X-GM-MSGID is another message's copy,
+        with labels of its own (D2). A file the batch wrote for an earlier message counts too,
+        once its row is recorded.
+
+        The message's own copy comes first: a file a crash left under its name is recorded as
+        it is, and a row of its own whose file went missing takes back the file written now.
+
+        Args:
+            here: The folder.
+            item: Its item.
+            digest: The fetched bytes' sha256.
+            taken: The files the batch has written or found so far, by sha256, with the item
+                each is for.
+
+        Returns:
+            Its outcome, done and linked to that file; or None, for a file of its own.
+        """
+        if here.writer.existing(f"{item.uidvalidity}-{item.uid}") is not None:
+            return None
+        row = self.db.execute(
+            _HELD, (self.job.account, digest, item.gm_msgid, item.gm_msgid)
+        ).fetchone()
+        twin = taken.get(digest)
+        if twin is not None and None not in (twin.gm_msgid, item.gm_msgid):
+            twin = twin if twin.gm_msgid == item.gm_msgid else None  # Else another's (D2).
+        if row is not None:
+            found = _Outcome(ItemState.DONE, message=row[0], linked=True)
+        elif twin is not None:
+            found = _Outcome(ItemState.DONE, twin=twin.id)
+        else:
+            return None
+        own = _missing_row(
+            self.db,
+            self.job.account,
+            here.vault_folder.id,
+            item.uidvalidity,
+            item.uid,
+            item.gm_msgid,
+            digest,
+        )
+        return found if own is None else None
 
     def _fetch(self, folder: str, uids: list[int]) -> dict[int, RawMessage | str]:
         """Fetch messages, and fetch again any whose RFC822.SIZE disagrees with its bytes.
@@ -2287,13 +2399,21 @@ class _ArchiveRun:
         """
         now = int(self.clock().timestamp())
         tally: list[tuple[Item, _Outcome]] = []
+        recorded: dict[int, _Outcome] = {}
         try:
             with transaction(self.db):
                 for item in batch:
                     outcome = outcomes[item.id]
-                    if outcome.state is ItemState.DONE and outcome.written is not None:
+                    if outcome.twin is not None:  # Its twin comes first in the batch.
+                        first = recorded[outcome.twin]
+                        outcome = (
+                            _Outcome(ItemState.FAILED, _TWIN_FAILED)
+                            if first.message is None
+                            else _Outcome(ItemState.DONE, message=first.message, linked=True)
+                        )
+                    elif outcome.state is ItemState.DONE and outcome.written is not None:
                         outcome = self._store(here.vault_folder, item, outcome, now)
-                    elif outcome.message is not None:
+                    elif outcome.message is not None and not outcome.linked:
                         _fill_in(
                             self.db,
                             outcome.message,
@@ -2306,6 +2426,7 @@ class _ArchiveRun:
                         "UPDATE job_items SET state = ?, message = ?, error = ? WHERE id = ?",
                         (outcome.state, outcome.message, outcome.reason, item.id),
                     )
+                    recorded[item.id] = outcome
                     tally.append((item, outcome))
                 self.db.execute("UPDATE jobs SET updated_at = ? WHERE id = ?", (now, self.job.id))
         except sqlite3.Error as error:

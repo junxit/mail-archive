@@ -2440,3 +2440,197 @@ def test_a_message_whose_headers_cant_be_read_is_archived_without_a_date(
         assert rows(rebuilt, f"SELECT {columns} FROM messages ORDER BY uid") == before  # noqa: S608
         assert start_archive(vault, rebuilt, cache, ACCOUNT).filled == 0
         assert doctor(vault, rebuilt).problems == 0
+
+
+# --- Bytes the vault holds already, in any folder (#90) ---------------------------------------
+
+
+def without_message_id(raw: bytes) -> bytes:
+    """Take a message's Message-ID field out, as some mail has none.
+
+    Args:
+        raw: The message, whose Message-ID field takes one line.
+
+    Returns:
+        Its bytes without that line.
+    """
+    lines = raw.split(b"\r\n")
+    return b"\r\n".join(line for line in lines if not line.startswith(b"Message-ID:"))
+
+
+def last_items(vault_db: sqlite3.Connection) -> list[tuple]:
+    """Read the items of the newest job: each one's folder, UID, state and vault row."""
+    return rows(
+        vault_db,
+        "SELECT folder, uid, state, message FROM job_items "
+        "WHERE job_id = (SELECT max(id) FROM jobs) ORDER BY id",
+    )
+
+
+@pytest.mark.parametrize("message_id", [True, False], ids=["message-id", "no-message-id"])
+@pytest.mark.parametrize("where", ["another-folder", "another-uid", "same-batch"])
+def test_bytes_a_vault_file_holds_in_any_folder_are_linked_with_no_second_file(
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    where: str,
+    message_id: bool,
+) -> None:
+    """A message whose bytes a file of the account holds, with or without a Message-ID, gets no
+    file of its own: the file is in another folder, as for a copy another client made, under
+    another UID of its own folder, or written for another message of the same batch. Its item
+    is done with that file's row, which stays as it was, and nothing is left to archive."""
+    raw = note(1) if message_id else without_message_id(note(1))
+    server = plain_server()
+    server.add_message("INBOX", raw, internal_date=WHEN)
+    if where != "same-batch":
+        sync(server, cache)
+        archive(server, cache, vault, vault_db)
+    folder = "Archive" if where == "another-folder" else "INBOX"
+    uid = server.add_message(folder, raw, internal_date=WHEN + timedelta(days=1))
+    sync(server, cache)
+    files = vault_files(vault)
+    before = rows(vault_db, "SELECT * FROM messages")
+
+    result = archive(server, cache, vault, vault_db)
+
+    assert result is not None and result.failed == 0
+    assert (result.archived, result.already) == ((1, 1) if where == "same-batch" else (0, 1))
+    ((copy, kept),) = rows(vault_db, "SELECT id, file_name FROM messages")
+    assert [path.rpartition("/")[2] for path in vault_files(vault)] == [kept]
+    if where != "same-batch":
+        assert vault_files(vault) == files
+        assert rows(vault_db, "SELECT * FROM messages") == before
+    assert last_items(vault_db)[-1] == (folder, uid, "done", copy)
+    assert start_archive(vault, vault_db, cache, ACCOUNT).job is None
+    assert doctor(vault, vault_db).problems == 0
+
+
+def test_a_message_that_shares_only_a_message_id_or_a_size_gets_a_file_of_its_own(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """Proof is the bytes, never a Message-ID or a size: a message with an archived one's
+    Message-ID, its size, or both, but other bytes, is archived to a file of its own."""
+    raw = note(1)
+    server = plain_server()
+    server.add_message("INBOX", raw, internal_date=WHEN)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    same_id = raw.replace(b"This is note 1.", b"This is note one.")
+    same_size = note(2)
+    both = raw.replace(b"This is note 1.", b"This is note I.")
+    assert len(same_size) == len(both) == len(raw) != len(same_id)
+    for other in (same_id, same_size, both):
+        server.add_message("Archive", other, internal_date=WHEN)
+    sync(server, cache)
+
+    result = archive(server, cache, vault, vault_db)
+
+    assert result is not None and (result.archived, result.already) == (3, 0)
+    assert sorted(vault_files(vault).values()) == sorted([raw, same_id, same_size, both])
+
+
+def test_another_accounts_files_never_count(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """The same bytes in another account's vault files are that account's: this one's message
+    is archived to a file of its own, under its own account."""
+    home, work = plain_server(), plain_server()
+    for server in (home, work):
+        server.add_message("INBOX", PLAIN, internal_date=WHEN)
+    sync(home, cache, "home")
+    archive(home, cache, vault, vault_db, "home")
+    sync(work, cache)
+
+    result = archive(work, cache, vault, vault_db)
+
+    assert result is not None and (result.archived, result.already) == (1, 0)
+    assert [path.partition("/")[0] for path in vault_files(vault)] == ["home", ACCOUNT]
+    assert rows(vault_db, "SELECT account FROM messages ORDER BY id") == [("home",), (ACCOUNT,)]
+
+
+def test_a_file_rebuild_index_found_missing_never_counts(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A row whose file is gone is no copy: a message with its bytes in another folder gets a
+    file of its own. The lost one's message, archived again, then takes its own row back with a
+    new file, rather than a link to the other folder's, so doctor finds nothing missing."""
+    server = plain_server()
+    server.add_message("INBOX", PLAIN, internal_date=WHEN)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    (lost,) = (vault.maildir / ACCOUNT / "INBOX" / "cur").iterdir()
+    lost.unlink()
+    assert len(rebuild_index(vault, vault_db).missing) == 1
+    server.add_message("Archive", PLAIN, internal_date=WHEN)
+    sync(server, cache)
+
+    result = archive(server, cache, vault, vault_db, select={"folder": "Archive"})
+
+    assert result is not None and (result.archived, result.already) == (1, 0)
+    assert [path.partition("/cur/")[0] for path in vault_files(vault)] == [f"{ACCOUNT}/Archive"]
+    again = archive(server, cache, vault, vault_db)
+    assert again is not None and (again.archived, again.already) == (1, 0)
+    assert lost.read_bytes() == PLAIN
+    assert rows(vault_db, "SELECT count(*), sum(missing_since IS NULL) FROM messages") == [(2, 2)]
+    assert doctor(vault, vault_db).problems == 0
+
+
+@pytest.mark.parametrize("runs", [1, 2], ids=["one-batch", "two-runs"])
+def test_on_gmail_a_file_of_another_x_gm_msgid_never_counts(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection, runs: int
+) -> None:
+    """On Gmail a copy is keyed by its X-GM-MSGID, with its labels (D2): two messages with the
+    same bytes but X-GM-MSGIDs of their own each get a file and a row, in one batch or two."""
+    server = FakeImapServer(gmail=True)
+    server.add_message("INBOX", PLAIN, gm_msgid=101, internal_date=WHEN)
+    if runs == 2:
+        sync(server, cache)
+        archive(server, cache, vault, vault_db)
+    server.add_message("INBOX", PLAIN, labels={"Receipts"}, gm_msgid=102, internal_date=WHEN)
+    sync(server, cache)
+
+    archive(server, cache, vault, vault_db)
+
+    assert rows(vault_db, "SELECT gm_msgid FROM messages ORDER BY gm_msgid") == [(101,), (102,)]
+    assert list(vault_files(vault).values()) == [PLAIN, PLAIN]
+
+
+def test_a_message_whose_twin_in_the_batch_isnt_recorded_fails_and_is_tried_again(
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two messages of a batch hold the same bytes, so the second is linked to the file written
+    for the first. When vault.db won't record that file, both fail, and the next archive records
+    the file and links the second to it, with no second file."""
+    server = plain_server()
+    for _ in range(2):
+        server.add_message("INBOX", PLAIN, internal_date=WHEN)
+    sync(server, cache)
+    with monkeypatch.context() as patch:
+        patch.setattr(jobs_module, "_store", lambda *_, **__: (None, "refused"))
+        result = archive(server, cache, vault, vault_db)
+    assert result is not None and (result.archived, result.failed) == (0, 2)
+    assert [why for _, _, why in result.problems] == ["refused", jobs_module._TWIN_FAILED]
+
+    again = archive(server, cache, vault, vault_db)
+
+    assert again is not None and (again.archived, again.already, again.failed) == (1, 1, 0)
+    ((copy,),) = rows(vault_db, "SELECT id FROM messages")
+    assert last_items(vault_db) == [("INBOX", 1, "done", copy), ("INBOX", 2, "done", copy)]
+    assert len(vault_files(vault)) == 1
+
+
+def test_the_lookup_of_bytes_in_any_folder_uses_its_index(vault_db: sqlite3.Connection) -> None:
+    """The archive looks a fetched message's bytes up through messages_by_account_sha256, from
+    vault migration 0005, reading only the rows with them, already in order."""
+    plan = " ".join(
+        row[-1]
+        for row in vault_db.execute(
+            f"EXPLAIN QUERY PLAN {jobs_module._HELD}", (ACCOUNT, "ab" * 32, 101, 101)
+        )
+    )
+    assert "USING INDEX messages_by_account_sha256 (account=? AND sha256=?)" in plan, plan
+    assert "TEMP B-TREE" not in plan, plan

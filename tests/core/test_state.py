@@ -1183,6 +1183,88 @@ def test_a_message_the_server_refuses_ends_no_later_batch_of_its_folder(mailbox:
     assert mailbox.hits("alpha") == [("server", "Archive", "▣", "")]
 
 
+# --- Archiving bytes the vault holds in another folder (#90) -------------------------------------
+
+
+@pytest.mark.parametrize("message_id", [True, False], ids=["message-id", "no-message-id"])
+@pytest.mark.parametrize(
+    ("target", "detail"), [("Archive", ""), ("Trash", "server copy in Trash")], ids=str
+)
+def test_archiving_the_folder_another_client_moved_mail_to_links_it_with_no_second_file(
+    mailbox: Mailbox, target: str, detail: str, message_id: bool
+) -> None:
+    """Another client moves an archived message to another folder, or to Trash, and no link by
+    bytes runs. Archiving the folder it moved to writes no file: it journals a done item that
+    links the message's new UID to its vault copy, so it shows once, in your vault, and nothing
+    is left to archive. Mail with a Message-ID keeps its identity, so it showed so before."""
+    raw = letter("alpha", message_id=message_id)
+    uid = mailbox.add("INBOX", raw)
+    mailbox.sync()
+    mailbox.archive()
+    mailbox.server.expunge("INBOX", [uid])  # Another client's MOVE: a new UID in the target.
+    moved = mailbox.add(target, raw)
+    assert mailbox.sync().swept
+    files = vault_files(mailbox)
+    ((copy,),) = mailbox.vault_db.execute("SELECT id FROM messages").fetchall()
+    shown = [("server", target, "▣", detail)]
+    if message_id:
+        assert mailbox.hits("alpha") == shown
+
+    mailbox.archive(folder=target)
+
+    assert vault_files(mailbox) == files
+    items = mailbox.vault_db.execute(
+        "SELECT folder, uidvalidity, uid, state, message FROM job_items "
+        "WHERE job_id = (SELECT max(id) FROM jobs)"
+    ).fetchall()
+    ((uidvalidity,),) = mailbox.cache.execute(
+        "SELECT uidvalidity FROM folders WHERE name = ?", (target,)
+    ).fetchall()
+    assert items == [(target, uidvalidity, moved, "done", copy)]
+    assert mailbox.hits("alpha") == shown
+    assert journal(mailbox) == [(ARCHIVE, "done", 1), (ARCHIVE, "done", 1)]
+    plan = start_archive(mailbox.vault, mailbox.vault_db, mailbox.cache, ACCOUNT, folder=target)
+    assert (plan.job, plan.matched) == (None, 1)
+
+
+def test_an_archive_that_links_by_bytes_changes_nothing_on_the_server_nor_any_file(
+    mailbox: Mailbox,
+) -> None:
+    """Archiving a message another client moved, with a Message-ID, and one it copied, without
+    one, sends only read-only commands and fetches with BODY.PEEK[], so no flag changes, \\Seen
+    included. No vault file is written, renamed or removed, and no vault row changes: only the
+    journal does, with a done item for each that links it to its copy (#90)."""
+    alpha, bravo = letter("alpha"), letter("bravo", message_id=False)
+    uid = mailbox.add("INBOX", alpha)
+    mailbox.add("INBOX", bravo)
+    mailbox.sync()
+    mailbox.archive()
+    mailbox.server.expunge("INBOX", [uid])
+    mailbox.add("Archive", alpha)  # Moved.
+    mailbox.add("Archive", bravo)  # Copied: still in INBOX too.
+    assert mailbox.sync().swept
+    mail, files = server_mail(mailbox), vault_files(mailbox)
+    messages = mailbox.vault_db.execute("SELECT * FROM messages ORDER BY id").fetchall()
+    jobs = mailbox.vault_db.execute("SELECT max(id) FROM jobs").fetchone()[0]
+    mailbox.server.calls.clear()
+
+    mailbox.archive(folder="Archive")
+
+    methods = {call.method for call in mailbox.server.calls}
+    assert methods <= {"examine", "fetch_messages", "logout"}, methods
+    assert server_mail(mailbox) == mail
+    assert vault_files(mailbox) == files
+    assert mailbox.vault_db.execute("SELECT * FROM messages ORDER BY id").fetchall() == messages
+    added = mailbox.vault_db.execute(
+        "SELECT j.kind, j.state, i.state, i.message FROM jobs j "
+        "JOIN job_items i ON i.job_id = j.id WHERE j.id > ? ORDER BY i.uid",
+        (jobs,),
+    ).fetchall()
+    assert added == [(ARCHIVE, "done", "done", row) for row, *_ in messages]
+    assert mailbox.hits("alpha") == [("server", "Archive", "▣", "")]
+    assert sorted(mailbox.hits("bravo")) == [("server", "Archive", "▣", ""), VAULT]
+
+
 # --- Ground truth: only copy against what the server holds --------------------------------------
 
 #: The folders of the mailbox the ground-truth test moves mail between.
