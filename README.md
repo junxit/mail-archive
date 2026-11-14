@@ -16,9 +16,10 @@ with `mail-archive sync`, save the mail to your vault as `.eml` files with
 `mail-archive archive`, search all of it offline, and see where each message lives, with
 `mail-archive search`, and check or rebuild the vault with `mail-archive doctor` and
 `mail-archive rebuild-index`. `mail-archive` opens the TUI: your accounts and folders, a
-message list that shows where each message lives, and the chosen message's headers, and from
-it you can archive, search and sync; reading bodies comes next in Phase 1. Add `--demo` to try
-any of it on a made-up mailbox, with no account. Phases 1–5 are planned as
+message list that shows where each message lives, and a reader that opens archived mail
+offline, straight from the vault, and other mail from the server on demand, with its links,
+attachments and source; from it you can archive, search and sync. Add `--demo` to try any of
+it on a made-up mailbox, with no account. Phases 1–5 are planned as
 [GitHub milestones](https://github.com/junxit/mail-archive/milestones).
 
 ---
@@ -163,11 +164,38 @@ The TUI:
   newest first, two lines a message: where it lives (the glyphs under Search, below), the backup
   dot, the sender, a star, the date, then the subject and `@` for an attachment. Above it, the
   folder's counts: "57 emails · in your vault 10/57", with a bar, its only copies, and, when its
-  states may be out of date, how old they are ("as of 9:14 AM"). On the right, the message's
-  state and its headers; the body comes with the reader, next. A demo run says `DEMO` at the top.
+  states may be out of date, how old they are ("as of 9:14 AM"). On the right, the reader (below).
+  A demo run says `DEMO` at the top.
 - **What it shows** is what the last sync and archive saved, the TUI's or `mail-archive`'s. On
   Gmail, INBOX, Sent, Drafts, Important, Starred and your labels list All Mail's mail by its
   labels, as Gmail does.
+- **The reader** shows the message under the cursor: where it lives, with a hint such as
+  `e archive` while it's only on the server, and where the copy shown came from; its From, To,
+  Cc, Date (the sender's own, in your time zone) and Subject; then its text, its numbered links
+  and its attachments.
+  - **Where it comes from.** Archived mail opens straight from its vault file, offline too.
+    Other mail is fetched from the server when you open it, over a connection of its own that a
+    sync never holds up, and kept in the On Demand cache (`bodies/`, below), which is never a
+    vault copy: such mail stays server only. With no connection, mail that isn't archived or
+    cached says it isn't available offline. Opening mail never marks it read on the server.
+  - **The text** is the plain-text part, or the HTML part converted to text when there is no
+    plain text or `prefer_html` is set. Nothing remote is ever loaded, so no image or tracking
+    pixel calls home, and scripts never run. Quoted text, with its "On … wrote:" line, and the
+    signature after `-- ` are folded: `enter` or `space`, in the reader, shows or hides them,
+    and a click opens one.
+  - **Links** are numbered `[1]`, `[2]` after their text, and listed under the text. `1`–`9`
+    opens one, and `L` lists them all; either way the full address is shown first, and it
+    opens in your browser only when you press `enter`. The address shown is where the link
+    really goes, in plain ASCII, with a foreign or look-alike host name in its `xn--` form. Only
+    `http` and `https` links open; others, such as `javascript:` or `file:`, are shown and say
+    so.
+  - **Attachments** are listed with their name, type and size, inline (with an inline image's
+    `cid:`) or attached. `o` saves one to the path you choose, `~/Downloads/<name>` by default;
+    it never replaces a file, suggests `name (2).pdf` when the name is taken, and never uses a
+    name from the mail that names a path, such as `../../x`.
+  - **`V`** shows the message's raw source, with every control character taken out.
+  - Every string from the mail is shown as plain text: escape sequences and control characters
+    can't recolor or move anything in your terminal.
 - **The scope switch** (`z`) picks which of a folder's messages show: **All**, each once;
   **Server**, what the server has; **Vault**, what your vault has from that folder, the only
   copies included.
@@ -197,6 +225,10 @@ The TUI:
 | `j`, `↓` / `k`, `↑` | Next / previous message; in the sidebar, the next or previous folder, which opens | `next_message`, `previous_message` |
 | `pgdn`, `pgup`, `home`, `end` | A page down or up; the first or last message | `page_down`, `page_up`, `first_message`, `last_message` |
 | `x`, `space` | Select or deselect the message, in the list | `select` |
+| `enter`, `space` | Show or hide quoted text and the signature, in the reader | `toggle_folds` |
+| `1`–`9`, `L` | Open a link, once its full address is shown; list them all. In the reader or the list | `open_link`, `list_links` |
+| `o` | Save an attachment, in the reader or the list | `save_attachment` |
+| `V` | Show the raw source, in the reader or the list | `view_source` |
 | `esc` | Clear the selection; with none, close the search | `clear` |
 | `e` | Archive the message or the selection; in the sidebar, the folder or account | `archive` |
 | `/` | Search all your mail | `search` |
@@ -211,8 +243,10 @@ The TUI:
 
 In the sidebar, `enter` opens a folder and `space` folds it. In the search box, every letter
 types, `j` and `q` included. Settings (`,`) come next in Phase 1. To change a key, see `keys`
-under The config file, below. The TUI ends on SIGTERM and SIGHUP too, closing the window
-included, once it has put the terminal back; an archive or sync stops at its next step first.
+under The config file, below; `open_link`'s keys open link 1, 2 and so on, in their order, so
+`open_link = "f1, f2"` makes `f1` open the first link. The TUI ends on SIGTERM and SIGHUP too,
+closing the window included, once it has put the terminal back; an archive or sync stops at
+its next step first.
 
 Accounts:
 
@@ -444,11 +478,12 @@ Every term must match. A term matches inside words, and ignores case and accents
   words are joined with spaces, so `mail-archive search from:ines -is:read` works too.
 - **Short terms.** A term of one or two characters is too short for the index: it matches
   subjects, names and addresses, but not bodies.
-- **Bodies.** The plain-text parts of archived mail are searched; HTML parts come with the reader,
-  in a later version. A message's parts are read 100 levels deep, and a message nested too
-  deeply to read at all is searched by its headers. Before it searches, search indexes any
-  archived mail not indexed yet, as after the header cache was deleted; if that fails, it says
-  why, and searches anyway.
+- **Bodies.** The text of archived mail is searched, its HTML parts converted to text included,
+  and so is the text of any message the TUI's reader has opened. A message's parts are read
+  100 levels deep, and a message nested too deeply to read at all is searched by its headers.
+  Before it searches, search indexes any archived mail not indexed yet, as after the header
+  cache was deleted, and again any indexed by an earlier version from its plain-text parts
+  alone; if that fails, it says why, and searches anyway.
 - **Speed.** On an Apple Silicon Mac, most searches over 50,000 messages take a few
   milliseconds: a search reads mail newest first and stops once it has a page, or starts from
   the matches of a rare word. A rare term of two letters, or a common word with a filter that
@@ -533,6 +568,8 @@ An example:
 ```toml
 # Where archived mail goes.
 vault = "~/MailArchive"
+prefer_html = false      # the reader shows the plain text when a message has both
+body_cache_mb = 500      # how much fetched mail the On Demand cache keeps
 
 [[accounts]]
 id = "personal"          # permanent: it names this account's folders in the vault
@@ -559,6 +596,8 @@ go_to_sent = "g t"       # a chord: g, then t within a second
 | Key | Meaning | Default |
 |---|---|---|
 | `vault` | The vault directory: an absolute path, or one that starts with `~`. It must be new or empty the first time you archive, and the directory above it must exist (see The vault, below) | `~/MailArchive` |
+| `prefer_html` | `true` to have the reader show a message's HTML part, converted to text, rather than its plain text, when it has both | `false` |
+| `body_cache_mb` | How much mail fetched for the reader the On Demand cache (`bodies/`, under The header cache) keeps, in megabytes, from 0 to 1,000,000; the least recently read goes first | `500` |
 | `accounts[].id` | Up to 64 lowercase letters, digits and hyphens, starting with a letter or digit, and unique. It names the account's folders in the vault, so it can't change once mail is archived: see Account ids never change, below. `imported` is reserved | required |
 | `accounts[].name` | The name the app shows | the id |
 | `accounts[].email` | The account's address | required |
@@ -637,12 +676,14 @@ Logs go to the `logs/` folder of the app data directory:
 | Path | What it holds |
 |---|---|
 | `cache.db` | Each account's folders and the headers of their messages: senders, subjects, dates, flags and Gmail labels; only the size and Message-ID of a message whose headers can't be read. The sha256 of each message sync fetched to match archived mail by its bytes, so it never fetches one twice. The search index over them and over the text of archived mail, with the headers of each archived file. The index takes about four times the text it holds: for generated mail, about 70 MiB for the bodies of 30,000 archived messages and 20 MiB for the headers of 50,000; long real mail takes more. SQLite, in WAL mode |
+| `bodies/` | The On Demand cache: each message the reader fetched from a server, one file each, named by a hash, readable by you alone. The least recently read go first once it holds `body_cache_mb` (500 MB by default). It is never a vault copy: mail only here is server only |
 | `locks/<account>.lock` | One empty file per account, which a running sync locks so that no second sync of that account starts |
 | `locks/vault-<id>.lock` | One empty file per vault, which `archive`, `doctor` and `rebuild-index` lock while they run |
 
 The cache is disposable. Deleting `cache.db` loses nothing but time: the next sync fetches every
 header again, and the next archive or search indexes the vault's mail again. It never holds
-message bodies, only the search index of their words, and it isn't the vault.
+message bodies, only the search index of their words, and it isn't the vault. Deleting
+`bodies/` loses nothing either: the reader fetches that mail again when it is opened.
 
 ### The vault
 
@@ -917,6 +958,7 @@ mail-archive/
 │   ├── config.py        config.toml: where things live, accounts, presets, comment-keeping edits
 │   ├── credentials.py   passwords: the keychain, or a password_cmd
 │   ├── core/            the library under the TUI and CLI; never imports Textual
+│   │   ├── body_cache.py  the On Demand cache, bodies/: fetched mail, least recently used out first
 │   │   ├── db.py        SQLite connections, transactions and the migration runner
 │   │   ├── files.py     replacing a file in one step
 │   │   ├── identity.py  message identity, and Message-ID and address normalization
@@ -929,7 +971,9 @@ mail-archive/
 │   │   ├── locks.py     lock files that keep two runs of the same work apart
 │   │   ├── logs.py      log files and address hashing
 │   │   ├── migrations/  the databases' schemas, as numbered SQL files: cache/ and vault/
+│   │   ├── mime.py      reading a message: its text, HTML to text, links, folds, attachments
 │   │   ├── models.py    what IMAP sessions return: folders, header rows, messages
+│   │   ├── opening.py   opening a message: its vault file, the On Demand cache, or the server
 │   │   ├── search.py    the query language, the search index and index_body(), and search
 │   │   ├── state.py     where each message lives: server only, in your vault, only copy, backup
 │   │   ├── sync.py      sync: the header cache, complete sweeps and the per-account lock
@@ -952,8 +996,8 @@ mail-archive/
 │       ├── text.py      how senders, subjects and dates are shown
 │       ├── theme.py     the dark theme, its state colors, and the glyphs
 │       ├── widgets/     the sidebar, the search box, the message list and its header, the
-│       │                reader, the status bar
-│       └── screens/     the keys screen (?)
+│       │                reader and a message's body with its folds, the status bar
+│       └── screens/     the keys screen (?); a message's links, its source, and saving an attachment
 ├── tests/               pytest suite: core/, demo/, tui/, the IMAP contract suite in contract/, the benchmarks in bench/, and the Dovecot harness in integration/
 ├── docs/                design and decisions
 ├── .github/             CI workflow and Dependabot configuration
@@ -1001,7 +1045,7 @@ the next one removes any that a run killed outright left.
 |---|---|---|
 | The vault | The `vault` key in the config file; `~/MailArchive` by default | Your archived mail, as `.eml` files, and `vault.db` |
 | The config file | `$XDG_CONFIG_HOME/mail-archive/`, else `~/.config/mail-archive/` | Accounts and settings |
-| The app data directory | `~/Library/Application Support/mail-archive/` on macOS; `$XDG_DATA_HOME/mail-archive/`, else `~/.local/share/mail-archive/`, on Linux | The header cache, the locks, the logs and the log salt |
+| The app data directory | `~/Library/Application Support/mail-archive/` on macOS; `$XDG_DATA_HOME/mail-archive/`, else `~/.local/share/mail-archive/`, on Linux | The header cache, the On Demand cache (`bodies/`), the locks, the logs and the log salt |
 
 First, for each account in `mail-archive account list`, run `mail-archive account remove <id>`,
 which deletes its keychain password and its config entry. Mail archived from an account stays in
@@ -1024,7 +1068,7 @@ Then:
 # The config file: accounts and settings
 rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/mail-archive"
 
-# The app data directory: the header cache, the locks, the logs and the log salt
+# The app data directory: the header cache, the On Demand cache, the locks, the logs and the log salt
 rm -rf "$HOME/Library/Application Support/mail-archive"     # macOS
 rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/mail-archive"  # Linux, or anywhere XDG_DATA_HOME is set
 ```
