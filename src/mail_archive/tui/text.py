@@ -71,6 +71,23 @@ def subject(text: str | None) -> str:
     return one_line(text).strip() or NO_SUBJECT
 
 
+def count(number: int, noun: str) -> str:
+    """Say how many of something there are, such as ``1 message`` or ``2,000 messages``."""
+    return f"{number:,} {noun}" if number == 1 else f"{number:,} {noun}s"
+
+
+def size(number: int) -> str:
+    """Say how big something is, in decimal units, as the command line and macOS's Finder do."""
+    if number < 1000:
+        return "1 byte" if number == 1 else f"{number:,} bytes"
+    value = float(number)
+    for unit in ("KB", "MB", "GB"):
+        value /= 1000
+        if value < 999.95:
+            return f"{value:,.1f} {unit}"
+    return f"{value / 1000:,.1f} TB"
+
+
 def fit(text: str, width: int) -> str:
     """Fit text to a width in terminal cells: cut with an ellipsis, or padded with spaces.
 

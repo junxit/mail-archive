@@ -326,12 +326,12 @@ async def test_overrides_that_cant_apply_are_told(
     """An action that doesn't exist, or a key that can't be read, is said in a notification;
     the defaults stand."""
     demo = copy_demo(demo_mailbox, tmp_path / "demo")
-    add_keys(demo, 'archive = "e"\nquit = "ctrl+nonsense"')
+    add_keys(demo, 'compose = "c"\nquit = "ctrl+nonsense"')
     app = app_on(demo)
     async with app.run_test(size=SIZE, notifications=True) as pilot:
         await settle(pilot)
         said = [notification.message for notification in app._notifications]
-        assert any("keys.archive: no such action" in message for message in said)
+        assert any("keys.compose: no such action" in message for message in said)
         assert any("keys.quit: can't read" in message for message in said)
         await pilot.press("q")
     assert app.return_code == 0

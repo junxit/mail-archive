@@ -8,10 +8,12 @@ theme.
 """
 
 from collections.abc import Callable
+from pathlib import Path
 
 from textual.pilot import Pilot
 
 from mail_archive.demo.mailbox import DemoMailbox
+from tests.conftest import copy_demo
 from tests.tui.helpers import SIZE, app_on, settle
 
 
@@ -36,6 +38,21 @@ def test_the_main_screen_with_a_selection_and_another_scope(
 
     run_before = select_in_the_vault_scope
     assert snap_compare(app_on(demo_mailbox), terminal_size=SIZE, run_before=run_before)
+
+
+def test_a_search_in_the_list(
+    demo_mailbox: DemoMailbox, tmp_path: Path, snap_compare: Callable[..., bool]
+) -> None:
+    """``/`` and a query: its hits in the list, the query above them, the reader on the first
+    (#29). On a copy, since the first search indexes the archived mail."""
+
+    async def search(pilot: Pilot[None]) -> None:
+        await settle(pilot)
+        await pilot.press("slash", *"is:starred", "enter")
+        await settle(pilot)
+
+    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    assert snap_compare(app_on(demo), terminal_size=SIZE, run_before=search)
 
 
 def test_the_keys_screen(demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool]) -> None:

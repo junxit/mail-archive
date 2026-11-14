@@ -1,6 +1,6 @@
 """The status bar: the state legend, a pending chord's first key, the selection, and the key
-hints (docs/PLAN.md §6.1). Progress shows here, never as a modal: #29 shows a job's progress
-through :meth:`StatusBar.set_progress`."""
+hints (docs/PLAN.md §6.1). Progress shows here, never as a modal: the app shows the running
+jobs' progress, with the key that stops them, through :meth:`StatusBar.set_progress` (#29)."""
 
 from typing import Any
 

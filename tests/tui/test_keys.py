@@ -107,10 +107,10 @@ def test_clashing_overrides_leave_the_key_to_the_first() -> None:
 def test_overrides_that_cant_apply_are_warned_about_and_left_out() -> None:
     """An action that isn't known, as from a later release, and keys that can't be read, are
     warned about; the defaults stand."""
-    table = KeyTable.from_config({"archive": "e", "quit": "ctrl+nonsense"})
+    table = KeyTable.from_config({"compose": "c", "quit": "ctrl+nonsense"})
     assert table.keys_for("quit") == BY_NAME["quit"].keys
     assert table.warnings == (
-        "keys.archive: no such action; `?` lists them",
+        "keys.compose: no such action; `?` lists them",
         'keys.quit: can\'t read \'ctrl+nonsense\'; give keys such as "x", "ctrl+r" or '
         '"g i", with commas between them',
     )

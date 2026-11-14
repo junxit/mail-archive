@@ -16,9 +16,9 @@ with `mail-archive sync`, save the mail to your vault as `.eml` files with
 `mail-archive archive`, search all of it offline, and see where each message lives, with
 `mail-archive search`, and check or rebuild the vault with `mail-archive doctor` and
 `mail-archive rebuild-index`. `mail-archive` opens the TUI: your accounts and folders, a
-message list that shows where each message lives, and the chosen message's headers; reading
-bodies, and archiving, searching and syncing from the TUI, come next in Phase 1. Add `--demo`
-to try any of it on a made-up mailbox, with no account. Phases 1–5 are planned as
+message list that shows where each message lives, and the chosen message's headers, and from
+it you can archive, search and sync; reading bodies comes next in Phase 1. Add `--demo` to try
+any of it on a made-up mailbox, with no account. Phases 1–5 are planned as
 [GitHub milestones](https://github.com/junxit/mail-archive/milestones).
 
 ---
@@ -146,7 +146,7 @@ fall back on the default vault.
 Your own mail:
 
 ```bash
-# Open the TUI on what the last sync and archive saw (see The TUI, below). Press q to quit
+# Open the TUI (see The TUI, below). Press ctrl+r to sync, and q to quit
 uv run mail-archive
 
 # Print the version
@@ -165,12 +165,29 @@ The TUI:
   folder's counts: "57 emails · in your vault 10/57", with a bar, its only copies, and, when its
   states may be out of date, how old they are ("as of 9:14 AM"). On the right, the message's
   state and its headers; the body comes with the reader, next. A demo run says `DEMO` at the top.
-- **What it shows** is what the last `mail-archive sync` and `archive` saved: the TUI doesn't
-  connect to a server yet. On Gmail, INBOX, Sent, Drafts, Important, Starred and your labels list
-  All Mail's mail by its labels, as Gmail does.
+- **What it shows** is what the last sync and archive saved, the TUI's or `mail-archive`'s. On
+  Gmail, INBOX, Sent, Drafts, Important, Starred and your labels list All Mail's mail by its
+  labels, as Gmail does.
 - **The scope switch** (`z`) picks which of a folder's messages show: **All**, each once;
   **Server**, what the server has; **Vault**, what your vault has from that folder, the only
   copies included.
+- **Archive** (`e`) saves mail to your vault, as `mail-archive archive` does: in the list, the
+  selected messages, or the one under the cursor; in the reader, its message; in the sidebar,
+  the folder under the cursor, or on an account, all its mail. On Gmail, INBOX and labels are
+  archived from All Mail, once per message; mail in Trash or Spam can't be. The status bar
+  shows how far it has got, and `ctrl+x` stops it after the batch in hand: what it archived
+  stays, and `e` again archives the rest. Nothing on the server changes.
+- **Search** (`/`) opens a box above the list; `enter` runs the query, with the syntax of
+  `mail-archive search` (below), over every account, and the newest 400 messages that match
+  fill the list. `esc` gives the folder back. The first search indexes the archived mail that
+  isn't indexed yet, so that its bodies can be found.
+- **Sync** (`ctrl+r`) brings every account up to date, as `mail-archive sync` does. While
+  another `mail-archive` syncs an account, the TUI says so and leaves that account to it.
+- **Up to date.** Every two seconds the TUI looks for changes another process made, such as a
+  `mail-archive sync` in another terminal, and shows them, the cursor staying on its message.
+- **Never waits.** Syncing, archiving, searching and reading the disk run beside the screen,
+  so keys answer at once while they work; what went wrong shows in a notification that says
+  why.
 - **Fast at any size.** The list reads only the rows it shows, a page at a time, so a folder of
   100,000 messages scrolls as fast as one of 100, and memory doesn't grow with it.
 
@@ -179,7 +196,11 @@ The TUI:
 | `j`, `↓` / `k`, `↑` | Next / previous message; in the sidebar, the next or previous folder, which opens | `next_message`, `previous_message` |
 | `pgdn`, `pgup`, `home`, `end` | A page down or up; the first or last message | `page_down`, `page_up`, `first_message`, `last_message` |
 | `x`, `space` | Select or deselect the message, in the list | `select` |
-| `esc` | Clear the selection | `clear` |
+| `esc` | Clear the selection; with none, close the search | `clear` |
+| `e` | Archive the message or the selection; in the sidebar, the folder or account | `archive` |
+| `/` | Search all your mail | `search` |
+| `ctrl+r` | Sync every account now | `sync` |
+| `ctrl+x` | Stop the archive or sync that is running | `cancel` |
 | `g i`, `g s`, `g d` | Go to the account's Inbox, Sent or Drafts: `g`, then the second key within a second; the status bar shows the `g` meanwhile | `go_to_inbox`, `go_to_sent`, `go_to_drafts` |
 | `z` | Scope: All, Server, Vault | `scope` |
 | `tab`, `shift+tab`, `h`, `l` | The next or previous pane; the pane to the left or right | `next_pane`, `previous_pane`, `left_pane`, `right_pane` |
@@ -187,10 +208,10 @@ The TUI:
 | `ctrl+p` | Every action, by name | `command_palette` |
 | `q` | Quit | `quit` |
 
-In the sidebar, `enter` opens a folder and `space` folds it. Archiving (`e`), search (`/`), sync
-(`ctrl+r`) and settings (`,`) come next in Phase 1. To change a key, see `keys` under The config
-file, below. The TUI ends on SIGTERM and SIGHUP too, closing the window included, once it has
-put the terminal back.
+In the sidebar, `enter` opens a folder and `space` folds it. In the search box, every letter
+types, `j` and `q` included. Settings (`,`) come next in Phase 1. To change a key, see `keys`
+under The config file, below. The TUI ends on SIGTERM and SIGHUP too, closing the window
+included, once it has put the terminal back; an archive or sync stops at its next step first.
 
 Accounts:
 
@@ -550,7 +571,7 @@ go_to_sent = "g t"       # a chord: g, then t within a second
 
 An unknown key is an error, so a misspelled setting is reported rather than ignored. Under
 `[keys]`, the TUI says at the start, in a notice, which actions it doesn't know, such as
-`archive` before Phase 1 adds it, and which keys it can't read; it leaves those out.
+`settings` before Phase 1 adds it, and which keys it can't read; it leaves those out.
 
 ### Provider presets
 
@@ -903,7 +924,7 @@ mail-archive/
 │   │   ├── imap_guard.py    the wire guard: refuses any command that could change a server
 │   │   ├── jobs.py      the job journal, and the archive job
 │   │   ├── links.py     after a sweep, links archived mail to the server's by its bytes
-│   │   ├── listing.py   the TUI's message list: a folder's mail a page at a time, by scope
+│   │   ├── listing.py   the TUI's message list: a folder's mail a page at a time, by scope, or a search's
 │   │   ├── locks.py     lock files that keep two runs of the same work apart
 │   │   ├── logs.py      log files and address hashing
 │   │   ├── migrations/  the databases' schemas, as numbered SQL files: cache/ and vault/
@@ -921,10 +942,16 @@ mail-archive/
 │       ├── app.py       the app: its panes, every key's action, chords, and SIGTERM and SIGHUP
 │       ├── keys.py      the key table: each action's keys, with [keys] from the config file
 │       ├── commands.py  the command palette's actions
-│       ├── data.py      the cache and vault, read on a thread of their own
+│       ├── data.py      the cache and vault, read on a thread of their own, and the check for
+│       │                what other processes wrote
+│       ├── work.py      jobs: work on the network or the disk, on threads of their own, with
+│       │                their progress, notifications and cancel
+│       ├── archiving.py archiving with e, and indexing for search, as jobs
+│       ├── syncing.py   syncing with ctrl+r, as a job
 │       ├── text.py      how senders, subjects and dates are shown
 │       ├── theme.py     the dark theme, its state colors, and the glyphs
-│       ├── widgets/     the sidebar, the message list and its header, the reader, the status bar
+│       ├── widgets/     the sidebar, the search box, the message list and its header, the
+│       │                reader, the status bar
 │       └── screens/     the keys screen (?)
 ├── tests/               pytest suite: core/, demo/, tui/, the IMAP contract suite in contract/, the benchmarks in bench/, and the Dovecot harness in integration/
 ├── docs/                design and decisions

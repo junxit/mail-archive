@@ -60,8 +60,8 @@ class Action:
     priority: bool = False
 
 
-#: Every action, in the order the help screen lists them (docs/PLAN.md §6.2, Phase 1). Archive,
-#: search, sync and settings arrive with #29 and #30; the reader's keys with #8.
+#: Every action, in the order the help screen lists them (docs/PLAN.md §6.2, Phase 1). Settings
+#: arrive with #30; the reader's keys with #8.
 ACTIONS: tuple[Action, ...] = (
     Action("next_message", (("j",), ("down",)), "Next message or folder", "List, sidebar"),
     Action("previous_message", (("k",), ("up",)), "Previous message or folder", "List, sidebar"),
@@ -70,7 +70,11 @@ ACTIONS: tuple[Action, ...] = (
     Action("first_message", (("home",),), "First message", "List"),
     Action("last_message", (("end",),), "Last message", "List"),
     Action("select", (("x",), ("space",)), "Select or deselect", "List"),
-    Action("clear", (("escape",),), "Clear the selection"),
+    Action("clear", (("escape",),), "Clear the selection, or close the search"),
+    Action("archive", (("e",),), "Archive the message, selection or folder"),
+    Action("search", (("slash",),), "Search all your mail"),
+    Action("sync", (("ctrl+r",),), "Sync every account now"),
+    Action("cancel", (("ctrl+x",),), "Stop the archive or sync that is running"),
     Action("go_to_inbox", (("g", "i"),), "Go to Inbox"),
     Action("go_to_sent", (("g", "s"),), "Go to Sent"),
     Action("go_to_drafts", (("g", "d"),), "Go to Drafts"),

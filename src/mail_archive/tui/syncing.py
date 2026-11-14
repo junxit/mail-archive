@@ -1,0 +1,230 @@
+"""Syncing from the TUI: ``ctrl+r`` sweeps every account into the header cache, on a thread
+worker (D6), as ``mail-archive sync`` does (:func:`mail_archive.cli._sync_account`).
+
+Each account is swept while holding its sync lock, so the TUI's sync and another process's
+never run at once for one account: when another holds it, the TUI says so and leaves that
+account to it, whose writes reach the screen through the app's poll of ``data_version``.
+
+After a complete sweep, still holding the lock and the session, it does what the sync command
+does (:func:`mail_archive.cli._after_sweep`), in the same order: it marks the rows of folders
+the vault says were renumbered (:func:`~mail_archive.core.links.mark_renumbered`), links
+archived mail to the server's by its bytes (:func:`~mail_archive.core.links.link_by_bytes`),
+then records which archived messages the server no longer has
+(:func:`~mail_archive.core.state.record_server_gone`), which only a complete sweep may do
+(D9, invariant 3).
+
+Sync reads the server only through the read-only session (D9, invariant 7).
+"""
+
+import logging
+import sqlite3
+from collections.abc import Callable, Sequence
+from contextlib import closing
+from pathlib import Path
+
+from mail_archive.backends import Backends
+from mail_archive.config import Account
+from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError
+from mail_archive.core.db import connect as connect_database
+from mail_archive.core.imap import ImapError, ImapSession
+from mail_archive.core.links import Linked, LinkProgress, link_by_bytes, mark_renumbered
+from mail_archive.core.state import ServerGone, attach_vault, record_server_gone
+from mail_archive.core.sync import (
+    LOCK_DIR,
+    AccountResult,
+    FolderStarted,
+    HeadersFetched,
+    HeadersFetchedAgain,
+    SyncAlreadyRunning,
+    SyncEvent,
+    account_lock,
+    sync_account,
+)
+from mail_archive.core.vault import MARKER, VaultBusy, VaultError, open_vault, vault_lock
+from mail_archive.credentials import CredentialError
+from mail_archive.tui.text import count, one_line
+from mail_archive.tui.work import Reporter
+
+logger = logging.getLogger(__name__)
+
+
+class _Stopped(Exception):
+    """Raised from sync's progress callback to stop it, as it allows: the cache stays
+    consistent."""
+
+
+def sync(
+    reporter: Reporter, backends: Backends, vault_root: Path, accounts: Sequence[Account]
+) -> None:
+    """Sweep each account, one after another: a job's body.
+
+    Every error it can expect becomes a notification that gives the reason; one account's
+    doesn't stop the others.
+
+    Args:
+        reporter: The job's reporter.
+        backends: What the run works on.
+        vault_root: The vault's directory, from the config.
+        accounts: The accounts, in the config file's order.
+    """
+    lock_dir = backends.data_dir / LOCK_DIR
+    with closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        for account in accounts:
+            if reporter.stopping:
+                return
+            name = one_line(account.name) or account.id
+            found: list[str] = []
+            try:
+                with account_lock(lock_dir, account.id):
+                    with backends.open_session(account) as session:
+                        result = sync_account(
+                            session, cache, account.id, progress=_shower(reporter, name)
+                        )
+                        if result.swept:
+                            found = _after_sweep(
+                                reporter, backends, vault_root, cache, name, account.id, session
+                            )
+            except _Stopped:
+                reporter.note(f"Sync of {name} stopped; what it found is kept.", "warning")
+                return
+            except SyncAlreadyRunning:
+                reporter.note(
+                    f"A sync of {name} is running already, in another mail-archive; what it "
+                    "finds shows here as it goes.",
+                    "warning",
+                )
+                continue
+            except (ImapError, CredentialError) as error:
+                reporter.note(f"Couldn't sync {name}: {error}", "error")
+                continue
+            _report(reporter, name, result, found)
+
+
+def _shower(reporter: Reporter, name: str) -> Callable[[SyncEvent], None]:
+    """Make sync's progress callback: the status bar shows the folder, and a stop raises."""
+
+    def show(event: SyncEvent) -> None:
+        if reporter.stopping:
+            raise _Stopped
+        if isinstance(event, FolderStarted):
+            where = f"{event.folder} ({event.number:,} of {event.count:,})"
+        elif isinstance(event, HeadersFetched):
+            where = f"{event.folder}, {event.fetched:,} of {event.total:,} new"
+        elif isinstance(event, HeadersFetchedAgain):
+            where = f"{event.folder}, {event.fetched:,} of {event.total:,} headers again"
+        else:
+            return
+        reporter.progress(f"Syncing {name}: {where}")
+
+    return show
+
+
+def _report(reporter: Reporter, name: str, result: AccountResult, found: list[str]) -> None:
+    """Say what a sync of an account found, and every failure, as the sync command does.
+
+    Args:
+        reporter: The job's reporter.
+        name: The account's name, safe to draw.
+        result: What the sync did.
+        found: What linking and recording after its sweep changed.
+    """
+    synced = [one for one in result.folders if one.error is None]
+    totals = (
+        (sum(one.new for one in synced), "new"),
+        (sum(one.changed for one in synced), "changed"),
+        (sum(one.removed for one in synced), "removed"),
+    )
+    said = [f"{number:,} {what}" for number, what in totals if number] or ["nothing changed"]
+    for one in result.failed:
+        reporter.note(f"Couldn't sync {name}'s {one.folder}: {one.error}", "error")
+    if result.error is not None:
+        reporter.note(f"Sync of {name} stopped: {result.error}; the next sync carries on.", "error")
+        return
+    reporter.note(f"Synced {name}: {'; '.join([', '.join(said), *found])}.")
+    if not result.swept and result.incomplete is not None:
+        reporter.note(f"{name}: {result.incomplete}", "warning")
+
+
+def _after_sweep(
+    reporter: Reporter,
+    backends: Backends,
+    vault_root: Path,
+    cache: sqlite3.Connection,
+    name: str,
+    account: str,
+    session: ImapSession,
+) -> list[str]:
+    """After a complete sweep, link archived mail by its bytes, then record which of the
+    account's archived messages the server lacks, as :func:`mail_archive.cli._after_sweep`
+    does: with no vault yet, nothing; while another command holds the vault, only the marks of
+    renumbered folders, which only the cache holds, and the next sweep does the rest.
+
+    Returns:
+        What changed, for the account's summary; its warnings are notes of their own.
+    """
+    if not (vault_root / MARKER).is_file():
+        return []
+    linked: Linked | None = None
+    gone: ServerGone | None = None
+
+    def show(event: LinkProgress) -> None:
+        done, total = event.done, event.total
+        reporter.progress(
+            f"Syncing {name}: matching archived mail by its bytes, {done:,}/{total:,}"
+        )
+
+    try:
+        vault = open_vault(vault_root)
+        with attach_vault(cache, vault):
+            # Before the vault's lock, which another command may hold: it writes only the
+            # cache, and keeps mail that only the vault can tell was renumbered unknown.
+            mark_renumbered(cache, account)
+        with vault_lock(backends.data_dir / LOCK_DIR, vault), closing(vault.open_db()) as vault_db:
+            with attach_vault(cache, vault):
+                try:
+                    linked = link_by_bytes(session, cache, vault_db, account, progress=show)
+                except ImapError as error:
+                    reporter.note(
+                        f"{name}: couldn't match archived mail to the server's by its bytes: "
+                        f"{error}; the next sync tries again",
+                        "warning",
+                    )
+                gone = record_server_gone(cache, vault_db, account)
+    except VaultBusy:
+        logger.info(
+            "the vault is in use, so matching %s's archived mail to the server's, and recording "
+            "what has left it, wait for the next sync",
+            account,
+        )
+        return []
+    except (VaultError, DatabaseError, sqlite3.Error) as error:
+        reporter.note(
+            f"{name}: couldn't match archived mail to the server's, or record which archived "
+            f"messages the server no longer has: {error}",
+            "warning",
+        )
+        return []
+    said = []
+    if linked is not None:
+        for folder, why in linked.skipped:
+            reporter.note(
+                f"{name}: couldn't fetch mail of {folder} to match archived mail by its bytes: "
+                f"{why}",
+                "warning",
+            )
+        if linked.copies:
+            said.append(
+                f"found {count(linked.copies, 'archived message')} on the server by "
+                f"{'its' if linked.copies == 1 else 'their'} bytes, under another UID or in "
+                "another folder"
+            )
+    if gone is not None and gone.gone:
+        verb = "is" if gone.gone == 1 else "are"
+        said.append(
+            f"{count(gone.gone, 'archived message')} {verb} no longer on the server, so "
+            f"{'it is' if gone.gone == 1 else 'they are'} only in your vault now"
+        )
+    if gone is not None and gone.back:
+        verb = "is" if gone.back == 1 else "are"
+        said.append(f"{count(gone.back, 'archived message')} {verb} on the server again")
+    return said

@@ -1,0 +1,325 @@
+"""Archiving from the TUI: ``e`` saves a message, a selection, a folder or an account to the
+vault, through #4's job runner, on a thread worker (D6).
+
+It does what ``mail-archive archive`` does (:func:`mail_archive.cli._archive`), with its
+progress in the status bar and what it did in notifications:
+
+1. Under the vault's lock, and only while the config file still lists the account, it journals
+   the messages to archive (:func:`~mail_archive.core.jobs.start_archive`): those on the server
+   at the last sync, not in the vault yet. A Gmail view, such as INBOX or a label, is archived
+   by its rows' ids, since Gmail's mail is archived from All Mail (D2).
+2. It archives them through the read-only session
+   (:func:`~mail_archive.core.jobs.run_archive`), which stops between batches once the job is
+   asked to stop. A stopped job is cancelled; what it archived stays archived, and the next
+   ``e`` on the same mail journals the rest in a new job, so nothing is archived twice.
+3. Outside the lock, it indexes what it archived for search.
+
+Nothing here can change a server: the session is read-only (D9, invariant 7).
+"""
+
+import logging
+import sqlite3
+from collections.abc import Collection, Sequence
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+
+from mail_archive.backends import Backends
+from mail_archive.config import Account, Config, ConfigError, load_config
+from mail_archive.core import listing
+from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError
+from mail_archive.core.db import connect as connect_database
+from mail_archive.core.imap import ImapError
+from mail_archive.core.jobs import (
+    BATCH_SIZE,
+    ArchivePlan,
+    ArchiveProgress,
+    ArchiveResult,
+    JobState,
+    run_archive,
+    start_archive,
+)
+from mail_archive.core.listing import Source
+from mail_archive.core.search import IndexProgress, index_vault
+from mail_archive.core.state import attach_vault
+from mail_archive.core.sync import LOCK_DIR
+from mail_archive.core.vault import MARKER, Vault, VaultBusy, VaultError, open_vault, vault_lock
+from mail_archive.credentials import CredentialError
+from mail_archive.tui.text import count, size
+from mail_archive.tui.work import Reporter, Severity
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class ArchiveRequest:
+    """What one press of ``e`` archives in one account.
+
+    Give at most one of ``folder``, ``view`` and ``ids``; with none, the whole account.
+
+    Attributes:
+        account: The account.
+        label: Where the mail is, for notifications, safe to draw, such as
+            ``[Gmail]/All Mail · Personal``, or the account's name.
+        short: Where the mail is, for the status bar, which has less room, safe to draw, such
+            as ``All Mail``.
+        folder: Only this folder, as sync lists it.
+        view: Only this Gmail view's mail, such as INBOX's or a label's, by its rows.
+        ids: Only these rows of the header cache's ``server_messages``: a message or a selection.
+    """
+
+    account: Account
+    label: str
+    short: str
+    folder: str | None = None
+    view: Source | None = None
+    ids: tuple[int, ...] | None = None
+
+
+def archive(
+    reporter: Reporter,
+    backends: Backends,
+    config: Config,
+    requests: Sequence[ArchiveRequest],
+    *,
+    batch_size: int = BATCH_SIZE,
+) -> None:
+    """Archive what each request asks for, one after another: a job's body.
+
+    Every error it can expect becomes a notification that gives the reason.
+
+    Args:
+        reporter: The job's reporter.
+        backends: What the run works on.
+        config: The run's config.
+        requests: What to archive.
+        batch_size: The most messages one fetch asks for.
+    """
+    try:
+        _archive(reporter, backends, config, requests, batch_size)
+    except VaultBusy:
+        reporter.note(
+            "Can't archive yet: another mail-archive command is using the vault; try again once "
+            "it has finished",
+            "warning",
+        )
+    except (VaultError, ConfigError) as error:  # VaultGone too: a drive pulled meanwhile.
+        reporter.note(f"Can't archive: {error}", "error")
+    except (ImapError, CredentialError) as error:
+        reporter.note(f"Archive stopped: {error}; archive again to carry on", "error")
+    except OSError as error:
+        why = error.strerror or str(error)
+        reporter.note(f"Archive stopped: the vault can't be written: {why}", "error")
+    except (DatabaseError, sqlite3.Error) as error:
+        reporter.note(f"Archive stopped: a database can't be used: {error}", "error")
+
+
+def _archive(
+    reporter: Reporter,
+    backends: Backends,
+    config: Config,
+    requests: Sequence[ArchiveRequest],
+    batch_size: int,
+) -> None:
+    """Do what :func:`archive` says, raising what it can expect."""
+    with closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        vault = open_vault(config.vault, create=True)
+        archived: set[str] = set()
+        with vault_lock(backends.data_dir / LOCK_DIR, vault), closing(vault.open_db()) as vault_db:
+            # Another command may have removed the account since the TUI read the config; its
+            # mail mustn't reach the vault unretired, so the config is read again, as the
+            # archive command does, under the lock that account remove holds too.
+            listed = load_config(
+                backends.config_path,
+                default_vault=backends.default_vault,
+                required=backends.config_required,
+                check_vault=False,
+            ).accounts
+            for request in requests:
+                if reporter.stopping:
+                    break
+                if request.account not in listed:
+                    reporter.note(
+                        f"Nothing archived from {request.label}: the account was removed from, "
+                        "or changed in, the config file",
+                        "error",
+                    )
+                    continue
+                plan = _plan(cache, vault, vault_db, request)
+                if plan.job is None:
+                    reporter.note(_nothing(cache, request, plan))
+                    continue
+                result = _run(reporter, backends, vault, vault_db, request, plan, batch_size)
+                archived.add(request.account.id)
+                reporter.note(*_said(request, plan, result))
+        for account in sorted(archived):
+            _index(reporter, cache, vault, account)
+
+
+def _plan(
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    request: ArchiveRequest,
+) -> ArchivePlan:
+    """Journal a request's messages in an archive job."""
+    ids: Collection[int] | None = request.ids
+    if request.view is not None:
+        ids = listing.server_ids(cache, request.view)
+    return start_archive(vault, vault_db, cache, request.account.id, folder=request.folder, ids=ids)
+
+
+def _run(
+    reporter: Reporter,
+    backends: Backends,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    request: ArchiveRequest,
+    plan: ArchivePlan,
+    batch_size: int,
+) -> ArchiveResult:
+    """Archive a plan's messages, showing how far it has got."""
+    reporter.progress(_progress(request.short, 0, plan.pending))
+
+    def show(event: ArchiveProgress) -> None:
+        reporter.progress(_progress(request.short, event.done, event.total))
+
+    with backends.open_session(request.account) as session:
+        return run_archive(
+            session,
+            vault,
+            vault_db,
+            plan,
+            progress=show,
+            cancel=reporter.job.event,
+            batch_size=batch_size,
+        )
+
+
+def _progress(label: str, done: int, total: int) -> str:
+    """Say how far an archive has got, such as ``Archiving INBOX · Personal 53% (128/240)``."""
+    percent = done * 100 // total if total else 100
+    return f"Archiving {label} {percent}% ({done:,}/{total:,})"
+
+
+def _nothing(cache: sqlite3.Connection, request: ArchiveRequest, plan: ArchivePlan) -> str:
+    """Say why a request found nothing to archive."""
+    if plan.matched:
+        held = count(plan.matched, "message")
+        return f"Nothing to archive from {request.label}: your vault holds its {held} already."
+    if request.folder is not None and _gmail_but_not_all_mail(cache, request):
+        return (
+            f"Nothing to archive from {request.label}: on Gmail, mail is archived from All "
+            "Mail, once per message, and mail in Trash or Spam isn't in it."
+        )
+    return (
+        f"Nothing to archive from {request.label}: the last sync found no mail there that the "
+        "vault doesn't hold."
+    )
+
+
+def _gmail_but_not_all_mail(cache: sqlite3.Connection, request: ArchiveRequest) -> bool:
+    """Say whether a request names a Gmail folder other than All Mail, such as Trash."""
+    account = request.account.id
+    gmail = cache.execute(
+        "SELECT 1 FROM server_messages WHERE account = ? AND gm_msgid IS NOT NULL LIMIT 1",
+        (account,),
+    ).fetchone()
+    if gmail is None:
+        return False
+    row = cache.execute(
+        "SELECT special_use FROM folders WHERE account = ? AND name = ?",
+        (account, request.folder),
+    ).fetchone()
+    return row is None or row[0] != "\\All"
+
+
+def _said(
+    request: ArchiveRequest, plan: ArchivePlan, result: ArchiveResult
+) -> tuple[str, Severity]:
+    """Say what an archive did, and how sure the notification is.
+
+    Returns:
+        The words, and the notification's severity.
+    """
+    words = f"{count(result.archived, 'message')} from {request.label}, {size(result.bytes)}"
+    extras = []
+    if result.already:
+        extras.append(f"{result.already:,} in your vault already")
+    if result.skipped:
+        extras.append(f"{result.skipped:,} skipped")
+    if result.failed:
+        extras.append(f"{result.failed:,} couldn't be saved")
+    if result.problems:
+        folder, uid, reason = result.problems[0]
+        rest = "; the log has the rest" if len(result.problems) > 1 else ""
+        extras.append(f"{folder}, UID {uid}: {reason}{rest}")
+    tail = "".join(f"; {extra}" for extra in extras)
+    if result.error is not None:
+        done = result.archived + result.already + result.skipped + result.failed
+        return (
+            f"Archive stopped after {done:,} of {plan.pending:,}: {result.error}. Archived "
+            f"{words}{tail}; archive again to carry on.",
+            "error",
+        )
+    if result.state is JobState.CANCELLED:
+        return (
+            f"Archive cancelled: archived {words}{tail}. The rest is still on the server only; "
+            "archive again to carry on.",
+            "warning",
+        )
+    return f"Archived {words}{tail}.", "warning" if result.problems else "information"
+
+
+def index(reporter: Reporter, backends: Backends, vault_root: Path) -> None:
+    """Index the archived mail that isn't indexed yet, for search: a job's body, which the
+    TUI's first search starts, as ``mail-archive search`` indexes before it searches. It does
+    nothing while there is no vault.
+
+    Args:
+        reporter: The job's reporter.
+        backends: What the run works on.
+        vault_root: The vault's directory, from the config.
+    """
+    if not (vault_root / MARKER).is_file():
+        return
+    try:
+        with closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
+            _index(reporter, cache, open_vault(vault_root), None)
+    except (VaultError, DatabaseError, sqlite3.Error, OSError) as error:
+        reporter.note(f"Couldn't index the archived mail for search: {error}", "warning")
+
+
+def _index(
+    reporter: Reporter, cache: sqlite3.Connection, vault: Vault, account: str | None
+) -> None:
+    """Index archived mail for search, best-effort, as the archive command does: a failure
+    costs only the search of that mail, and the next archive or search tries again.
+
+    Args:
+        reporter: The job's reporter.
+        cache: The header cache.
+        vault: The vault.
+        account: Only this account's mail; None for every account's.
+    """
+
+    def show(event: IndexProgress) -> None:
+        reporter.progress(f"Indexing for search {event.done:,}/{event.total:,}")
+
+    try:
+        with attach_vault(cache, vault):
+            result = index_vault(cache, vault, account=account, progress=show)
+    except Exception as error:  # Whatever it is, the archive stands.
+        logger.warning("indexing archived mail for search failed: %s", type(error).__name__)
+        reporter.note(
+            f"Couldn't index the archived mail for search, so its bodies may not be found yet: "
+            f"{error}",
+            "warning",
+        )
+        return
+    if result.failed:
+        reporter.note(
+            f"Couldn't read {count(len(result.failed), 'file')} in the vault to index for "
+            "search; the log says which.",
+            "warning",
+        )

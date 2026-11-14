@@ -218,10 +218,14 @@ mail-archive/
 │       ├── app.py              App, key chords, SIGTERM and SIGHUP
 │       ├── keys.py             the key table: every action, its keys, [keys] overrides
 │       ├── commands.py         the command palette's provider: every action
-│       ├── data.py             reads of cache.db and vault.db, on a thread worker of their own
+│       ├── data.py             reads of cache.db and vault.db, on a thread worker of their own;
+│       │                       the data_version poll that spots other processes' writes
+│       ├── work.py             jobs: network and disk work on thread workers, their progress,
+│       │                       notes and cancel; archiving.py and syncing.py are two of them
 │       ├── text.py             one-line fields, dates, fitting text to cells
 │       ├── theme.py            dark and light themes, state colors, glyph sets
-│       ├── widgets/            sidebar, message_list (virtual), list_header, reader, status_bar
+│       ├── widgets/            sidebar, message_list (virtual), list_header, search_box,
+│       │                       reader, status_bar
 │       └── screens/            help; later add_account, bulk, explorer, compose, chat, insights
 └── tests/  core/  demo/  contract/  integration/  tui/  bench/
 ```
@@ -859,8 +863,20 @@ message from a label folder only removes the label, so the mail stays in All Mai
   label, Sent, Drafts and Important of theirs, Starred of `\Flagged`, and each label folder of its
   label, on the server side and in the vault copies' recorded labels.
 - **The list's header** says "as of" when states may be stale: the folder's last sync failed, is
-  running or never finished, or its account doesn't read as completely swept. Until #29 syncs
-  from the TUI, it shows what the last `mail-archive sync` saw.
+  running or never finished, or its account doesn't read as completely swept.
+- **Actions run as jobs** (`tui/work.py`): `e` archives and `ctrl+r` sweeps every account, each
+  on a thread worker, through the read-only session, with progress and the cancel key
+  (`ctrl+x`) in the status bar and notifications for what it did or why it couldn't. A
+  cancelled archive job stays cancelled; `e` again journals the rest in a new job. After a
+  complete sweep, the TUI's sync marks renumbered folders, links archived mail by its bytes,
+  then records what left the server, as the sync command does (§5.5). #9's writes and #13's
+  live updates are jobs too.
+- **Search** (`/`) opens a box above the list; the query runs on the data thread over every
+  account, and the newest 400 hits fill the list in place of the folder until `Esc`.
+- **Refresh.** Every 2 seconds the data thread compares both databases' `PRAGMA data_version`
+  with the last look; when another connection has committed, as another process's sync or one
+  of the TUI's own jobs, the sidebar's counts, the folder's header and the rows in view are
+  read again, the cursor staying on its message, and a search runs again.
 - **Links are numbered** `[1]`, `[2]`, and so on. Opening one always shows the full URL and asks
   for confirmation. Phase 5 adds the warning when the link's text and target disagree.
 - **Progress appears in the status bar, never as a modal.** Toasts use Textual's `notify`.
@@ -890,6 +906,7 @@ MailVault's defaults are kept wherever a terminal can deliver them. All keys can
 | List ↔ Explorer, scope All/Server/Vault | toggles | `v`, `z` | 1, 2 |
 | Open link N (or list them), save attachment, view source | click | `1`–`9` (`L` lists), `o`, `V` | 1 |
 | Switch pane, sync now, quit | click | `tab`/`h`/`l`, `ctrl+r`, `q` | 1 |
+| *TUI addition:* stop the archive or sync that runs | none | `ctrl+x` | 1 |
 
 Keys are scoped to the focused pane. In the reader, `space` and `Enter` toggle folds; in the
 list, `space` selects.

@@ -1,5 +1,6 @@
 """The list's header: a folder's counts, "in your vault 790/812" with its bar, and how old its
-states are when they may be stale, "as of 9:14 AM" (docs/PLAN.md §6.1 and §5.4)."""
+states are when they may be stale, "as of 9:14 AM" (docs/PLAN.md §6.1 and §5.4); or, during a
+search, what it found (#29)."""
 
 from collections.abc import Callable
 from datetime import datetime, tzinfo
@@ -42,6 +43,7 @@ class ListHeader(Widget):
         self._tz = tz
         self.glyphs = glyphs
         self.header: Header | None = None
+        self.note: Text | None = None
 
     def show(self, header: Header | None) -> None:
         """Show a folder's counts, or none while they are read.
@@ -50,15 +52,28 @@ class ListHeader(Widget):
             header: The counts.
         """
         self.header = header
+        self.note = None
+        self.refresh()
+
+    def show_note(self, note: Text) -> None:
+        """Show lines of their own in place of a folder's counts, such as what a search found.
+
+        Args:
+            note: Up to three lines, safe to draw.
+        """
+        self.header = None
+        self.note = note
         self.refresh()
 
     def render(self) -> Text:
         """Draw three lines: the counts; the bar; then the vault's copies the server has none
-        of, and how old the states are when they may be stale.
+        of, and how old the states are when they may be stale. Or the note in their place.
 
         Returns:
             The header.
         """
+        if self.note is not None:
+            return self.note
         if self.header is None:
             return Text("…", style="dim")
         counts = self.header.counts
