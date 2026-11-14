@@ -20,6 +20,7 @@ from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui import keys as keys_module
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.commands import ActionCommands
+from mail_archive.tui.data import DataUnavailable
 from mail_archive.tui.keys import ACTIONS, CHORD_TIMEOUT
 from mail_archive.tui.screens.help import HelpScreen
 from mail_archive.tui.widgets.list_header import ListHeader
@@ -27,7 +28,7 @@ from mail_archive.tui.widgets.message_list import MAX_PAGES, MessageList
 from mail_archive.tui.widgets.reader import ReaderPane
 from mail_archive.tui.widgets.sidebar import ScopeSwitch, Sidebar
 from mail_archive.tui.widgets.status_bar import StatusBar
-from tests.conftest import copy_demo
+from tests.conftest import copy_demo, write_fstab
 from tests.tui.helpers import NOW, SIZE, add_keys, app_on, screen_text, settle
 
 #: Control characters a subject or name could carry, none of which may reach the terminal:
@@ -497,6 +498,32 @@ async def test_mail_that_cant_be_read_is_said_never_shown_as_a_traceback(
         assert any("Can't read the mail" in line for line in screen_text(app))
         await pilot.press("q")
     assert app.return_code == 0
+
+
+async def test_the_tui_checks_the_vaults_drive_unless_the_backends_are_the_demos(
+    demo_mailbox: DemoMailbox, tmp_path: Path, fstab: Path, mounted: set[Path]
+) -> None:
+    """The TUI opens the vault as search does: with the check on, as for a vault of your own, a
+    vault where /etc/fstab mounts a drive, with nothing mounted there, can't be read, and the
+    list says so rather than show archived mail as server only (#66). The demo's own backends
+    skip the check, so the same files show (#89)."""
+    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    write_fstab(fstab, Path("/"), demo.vault_root)  # Nothing is mounted there.
+    checked = app_on(demo, backends=dataclasses.replace(demo.backends, check_mounts=True))
+    async with checked.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        assert any("Can't read the mail" in line for line in screen_text(checked))
+        with pytest.raises(DataUnavailable) as caught:
+            await checked.data.ready()
+    assert str(caught.value) == (
+        f"can't read the vault at {demo.vault_root}: {fstab} mounts its drive at "
+        f"{demo.vault_root}, and nothing is mounted there; mount the drive"
+    )
+
+    skipped = app_on(demo)
+    async with skipped.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        assert skipped.query_one(MessageList).rows > 0
 
 
 async def test_sigterm_and_sighup_ask_the_app_to_exit(

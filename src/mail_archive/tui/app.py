@@ -135,7 +135,7 @@ class MailArchiveApp(App[None]):
         self.backends = backends
         self.config = config
         self.keys = KeyTable.from_config(config.keys)
-        self.data = MailData(backends.data_dir, config.vault)
+        self.data = MailData(backends.data_dir, config.vault, check_mounts=backends.check_mounts)
         self.glyphs = UNICODE
         self.scope = Scope.ALL
         self.folder: Folder | None = None

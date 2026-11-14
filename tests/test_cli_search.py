@@ -6,6 +6,7 @@ Every string from mail goes through safe_line() before it reaches the terminal (
 import argparse
 import hashlib
 import sqlite3
+import tempfile
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -31,6 +32,7 @@ from mail_archive.core.vault import (
     vault_lock,
 )
 from mail_archive.demo.fake_server import FakeImapServer, FakeImapSession
+from mail_archive.demo.mailbox import TEMPORARY_PREFIX, VAULT_DIR
 from tests.conftest import write_fstab
 from tests.messages import INVOICE, PLAIN, crlf, note, with_message_ids
 from tests.test_config import write_config
@@ -460,6 +462,40 @@ def test_search_keeps_the_reason_when_fstab_cant_be_read(
         "told whether the vault's drive is mounted; make it readable, then search again; if "
         "that vault is gone for good, point the vault key elsewhere\n"
     )
+
+
+def test_a_vault_of_your_own_where_a_demo_keeps_its_own_is_still_checked(
+    server: FakeImapServer,
+    tmp_path: Path,
+    fstab: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Only the demo's backends let its vault skip the mount check, never a path or a name
+    (#89): a vault of your own where a demo run keeps its vault, in a directory named as the
+    demo's in the system's temporary directory, is still refused while /etc/fstab can't be
+    read, by archive as it would make it, and by search."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
+    root = Path(tempfile.gettempdir()) / f"{TEMPORARY_PREFIX}mine" / VAULT_DIR
+    root.parent.mkdir(parents=True)
+    write_config(f'vault = "{root}"\n' + WORK)
+    fstab.mkdir(parents=True)  # Reading it fails, as for a file that can't be read.
+    why = (
+        f"{fstab}, which says where drives are mounted, can't be read (Is a directory), so it "
+        "can't be told whether the vault's drive is mounted; make it readable"
+    )
+    capsys.readouterr()
+
+    assert main(["archive", "--account", "work"]) == 1
+    assert capsys.readouterr().err == (
+        f"mail-archive: error: can't make the vault at {root}: {why}, then try again\n"
+    )
+    assert main(["search", "lunch"]) == 1
+    assert capsys.readouterr().err == (
+        f"mail-archive: error: search can't read the vault at {root}: {why}, then search "
+        "again; if that vault is gone for good, point the vault key elsewhere\n"
+    )
+    assert not root.exists()
 
 
 def test_on_a_terminal_search_explains_the_glyphs(

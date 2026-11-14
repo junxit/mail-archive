@@ -27,7 +27,9 @@ from textual.pilot import Pilot
 
 from mail_archive import cli
 from mail_archive.cli import main
+from mail_archive.core import vault as vault_module
 from mail_archive.core.db import CACHE_FILE
+from mail_archive.core.vault import open_vault
 from mail_archive.demo import mailbox
 from mail_archive.demo.mailbox import (
     ACCOUNTS,
@@ -42,6 +44,8 @@ from mail_archive.demo.mailbox import (
 )
 from mail_archive.tui import app as tui_app
 from mail_archive.tui.app import MailArchiveApp
+from mail_archive.tui.widgets.message_list import MessageList
+from tests.tui.helpers import SIZE, screen_text, settle
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -329,6 +333,84 @@ def test_a_demo_refuses_a_config_file_it_lost(
     assert capsys.readouterr().err.splitlines()[-1].endswith(f"config.toml: {said}")
     assert not real_locations.exists()
     assert list(system_tmp.iterdir()) == []
+
+
+# The mount check, which the demo's own vault skips (#89).
+
+
+def tui_until_settled(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, list[str]]]:
+    """Have each run's TUI run for real, headless, until it has read and drawn the mail, then
+    quit on q.
+
+    Returns:
+        What each TUI showed once it had: how many rows its list held, and its screen's lines.
+    """
+    shown: list[tuple[int, list[str]]] = []
+    real_run = MailArchiveApp.run
+
+    def run(app: MailArchiveApp) -> None:
+        async def look_then_quit(pilot: Pilot[None]) -> None:
+            await settle(pilot)
+            shown.append((app.query_one(MessageList).rows, screen_text(app)))
+            await pilot.press("q")
+
+        real_run(app, headless=True, size=SIZE, auto_pilot=look_then_quit)
+
+    monkeypatch.setattr(MailArchiveApp, "run", run)
+    return shown
+
+
+def test_a_demo_run_goes_on_with_an_fstab_that_cant_be_read(
+    system_tmp: Path,
+    fstab: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An /etc/fstab that can't be read stops a vault of your own being made or searched (#66),
+    but the demo's vault is a throwaway one in its own temporary directory, so a demo run goes
+    on: it builds, its TUI shows the mail, and search finds archived mail. Each run's directory
+    is removed at its end, as before (#89)."""
+    fstab.mkdir(parents=True)  # Reading it fails, as for a file that can't be read.
+    shown = tui_until_settled(monkeypatch)
+
+    assert main(TINY) == 0
+    ((rows, screen),) = shown
+    assert rows > 0
+    assert not [line for line in screen if "Can't read the mail" in line]
+    assert list(system_tmp.iterdir()) == []
+    capsys.readouterr()
+
+    assert main([*TINY, "search", "state:vault"]) == 0
+    hits = capsys.readouterr().out.splitlines()
+    assert hits and all("  ▣  " in hit for hit in hits)
+    assert list(system_tmp.iterdir()) == []
+
+
+def test_a_demo_run_never_reads_fstab(
+    system_tmp: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Building the demo, its TUI and search leave /etc/fstab alone: the demo's backends say
+    its vault skips the mount check (#89). A vault of your own is still checked as it is made,
+    which shows that a read would be seen."""
+    read: list[Path] = []
+    real_read = vault_module._fstab_mount_points
+
+    def reading(path: Path) -> list[vault_module._MountPoint]:
+        read.append(path)
+        return real_read(path)
+
+    monkeypatch.setattr(vault_module, "_fstab_mount_points", reading)
+    shown = tui_until_settled(monkeypatch)
+
+    assert main(TINY) == 0
+    assert main([*TINY, "search", "state:vault"]) == 0
+    ((rows, _),) = shown
+    assert rows > 0
+    assert read == []
+    assert list(system_tmp.iterdir()) == []
+
+    open_vault(tmp_path / "own", create=True)
+    assert read == [vault_module._FSTAB]
 
 
 # The temporary directory.
