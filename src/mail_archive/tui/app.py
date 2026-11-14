@@ -67,6 +67,7 @@ from textual.screen import Screen
 from textual.timer import Timer
 from textual.widget import Widget
 from textual.widgets import Header, Input
+from textual.worker import WorkerFailed
 
 from mail_archive.backends import Backends
 from mail_archive.config import Account, Config
@@ -510,7 +511,10 @@ class MailArchiveApp(App[None]):
             group="reading",
             exit_on_error=False,
         )
-        result = await worker.wait()
+        try:
+            result = await worker.wait()
+        except WorkerFailed as failed:  # A bug: said in the reader, never as a traceback.
+            result = Problem(f"it couldn't be read ({type(failed.error).__name__})")
         reader.show_body(row, result)
         if isinstance(result, Loaded) and not where.indexed and wanted():
             try:

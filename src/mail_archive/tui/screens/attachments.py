@@ -1,6 +1,8 @@
 """Saving an attachment (``o``): choose which, then where, ``~/Downloads`` by default.
 
-Nothing is written until the user confirms a path with ``Enter``. The file is new, never one
+Nothing is written until the user confirms a path with ``Enter``, which the dialog ignores for
+its first moments (:data:`~mail_archive.tui.screens.CONFIRM_DELAY`), so a key typed ahead
+never saves to a path unseen. The file is new, never one
 written over (:func:`~mail_archive.core.mime.save_attachment`), and the name the mail gives is
 used only when it is a plain file name, so a name such as ``../../x`` can't reach another
 directory. The path typed must be a full one, ``~/`` included, without ``..`` in it. Writing
@@ -10,6 +12,7 @@ Every string from mail is drawn through :func:`~mail_archive.tui.text.one_line` 
 ``Text`` (D20); the Input shows its value as plain text.
 """
 
+import time
 from collections.abc import Mapping, Sequence
 from functools import partial
 from pathlib import Path
@@ -29,6 +32,7 @@ from mail_archive.core.mime import (
     free_path,
     save_attachment,
 )
+from mail_archive.tui import screens
 from mail_archive.tui.text import one_line
 
 #: Where attachments go unless the user says otherwise.
@@ -148,6 +152,7 @@ class SaveAttachment(ModalScreen[Path | None]):
         self.suggested = dict(suggested)
         self.chosen: Attachment | None = self.attachments[0] if len(attachments) == 1 else None
         self.saved: Path | None = None
+        self._armed_at: float | None = None
 
     def compose(self) -> Any:
         """Lay out the attachments to choose from, the path, and the keys.
@@ -172,7 +177,9 @@ class SaveAttachment(ModalScreen[Path | None]):
             yield Static(Text("enter save · esc cancel · never over a file", style="dim"))
 
     def on_mount(self) -> None:
-        """Focus the list of attachments, on the first, or the path when there is one."""
+        """Focus the list of attachments, on the first, or the path when there is one, and
+        start the moment in which Enter is ignored."""
+        self._armed_at = time.monotonic() + screens.CONFIRM_DELAY
         if self.chosen is None:
             which = self.query_one(OptionList)
             which.highlighted = 0
@@ -189,6 +196,7 @@ class SaveAttachment(ModalScreen[Path | None]):
         """Take the chosen attachment, and go on to the path."""
         event.stop()
         self.chosen = self.attachments[event.option_index]
+        self._armed_at = time.monotonic() + screens.CONFIRM_DELAY  # Its path, read first.
         path = self.query_one(Input)
         path.value = shown_path(self.suggested[self.chosen.number])
         path.focus()
@@ -196,6 +204,9 @@ class SaveAttachment(ModalScreen[Path | None]):
     async def on_input_submitted(self, event: Input.Submitted) -> None:
         """Save the chosen attachment to the path given, on a thread worker."""
         event.stop()
+        if self._armed_at is None or time.monotonic() < self._armed_at:
+            self.app.bell()  # Typed ahead, before the path could be read.
+            return
         if self.chosen is None:
             self._error("Choose an attachment first.")
             return

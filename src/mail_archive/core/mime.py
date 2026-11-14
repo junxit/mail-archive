@@ -61,7 +61,7 @@ from enum import StrEnum
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import cast
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 from inscriptis import get_annotated_text, get_text
 from inscriptis.css_profiles import STRICT_CSS_PROFILE
@@ -112,8 +112,9 @@ _ATTRIBUTION_END = re.compile(r"\bwrote:\s*\Z", re.IGNORECASE)
 # end, and every tab and line break.
 _URL_EDGES = "".join(chr(code) for code in range(0x21))
 _URL_BREAKS = re.compile(r"[\t\n\r]")
-# What a URL's host may hold once in ASCII: RFC 3986's reg-name, or an IP literal in brackets.
-_HOST = re.compile(r"[A-Za-z0-9._~!$&'()*+,;=%-]+|\[[0-9A-Fa-f:.]+(?:%25[A-Za-z0-9._~-]+)?\]")
+# What a URL's host may hold once decoded and in ASCII: RFC 3986's reg-name without escapes, or
+# an IP literal in brackets.
+_HOST = re.compile(r"[A-Za-z0-9._~!$&'()*+,;=-]+|\[[0-9A-Fa-f:.]+(?:%25[A-Za-z0-9._~-]+)?\]")
 # What stays as it is in a URL's path, query and fragment: RFC 3986's reserved and unreserved
 # characters, but "#", and the % of an escape. Anything else is percent-encoded, so the URL that
 # opens is printable ASCII.
@@ -582,11 +583,14 @@ def link_target(url: str) -> str | None:
     if port and not port.isdigit():
         return None
     try:
+        if not host.startswith("[") and "%" in host:
+            # A browser reads %65 in a host as "e", so the host shown is the decoded one.
+            host = unquote(host, errors="strict")
         host = ".".join(
             label if label.isascii() else label.encode("idna").decode("ascii")
             for label in host.split(".")
         )
-    except UnicodeError:  # A label IDNA can't encode.
+    except UnicodeError:  # A label IDNA can't encode, or an escape that isn't UTF-8.
         return None
     if not _HOST.fullmatch(host):
         return None

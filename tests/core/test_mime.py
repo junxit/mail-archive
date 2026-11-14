@@ -371,6 +371,11 @@ def test_marked_lines_fold_as_quotes() -> None:
         ("https:///no-host", None),
         ("https://exa mple.com/", None),
         ("https://[::1/", None),
+        ("https://ex%61mple.com/a", "https://example.com/a"),  # The host a browser goes to.
+        ("https://ex%2561mple.com/", None),  # Decoded twice, it would name another host.
+        ("https://exa%2Fmple.com/", None),
+        ("https://%ff.example.com/", None),
+        ("https://example.com%2F@evil.example/", "https://example.com%2F@evil.example/"),
     ],
 )
 def test_a_link_opens_its_real_target_in_ascii(url: str, target: str | None) -> None:

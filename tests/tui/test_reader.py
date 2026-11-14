@@ -3,6 +3,7 @@ driven with Textual's Pilot against a copy of the demo mailbox each (tests/tui/c
 
 import re
 import sqlite3
+import time
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -409,3 +410,45 @@ def test_an_attachments_details_draw_inert() -> None:
     shown = describe_attachment(attachment).plain
     assert not CONTROLS.search(shown)
     assert "application/x]0;title" in shown
+
+
+async def test_enter_typed_ahead_never_opens_a_link_or_saves_a_file(
+    demo_mailbox: DemoMailbox, browser: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A confirmation ignores Enter for its first moments, so a key typed before its target or
+    path could be read says nothing; once the moment has passed, Enter works."""
+    monkeypatch.setattr(screens, "CONFIRM_DELAY", 60.0)  # Every Enter below comes too soon...
+    downloads = Path.home() / "Downloads"
+    downloads.mkdir()
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await go_to(
+            pilot,
+            app,
+            demo_mailbox,
+            lambda row: (row.subject or "").startswith("Action needed: confirm your billing"),
+        )
+        await pilot.press("1", "enter")
+        await settle(pilot)
+        confirmation = app.screen
+        assert isinstance(confirmation, ConfirmLink) and browser == []
+        confirmation._armed_at = time.monotonic() - 1  # ...until the moment has passed.
+        await pilot.press("enter")
+        await settle(pilot)
+        assert len(browser) == 1
+        await go_to(pilot, app, demo_mailbox, lambda row: row.attachment)
+        await pilot.press("o")
+        await settle(pilot)
+        if len(app.query_one(ReaderPane).attachments) > 1:
+            await pilot.press("enter")
+            await settle(pilot)
+        dialog = app.screen
+        assert isinstance(dialog, SaveAttachment)
+        await pilot.press("enter")
+        await settle(pilot)
+        assert app.screen is dialog and list(downloads.iterdir()) == []
+        dialog._armed_at = time.monotonic() - 1
+        await pilot.press("enter")
+        await settle(pilot)
+        assert app.screen is not dialog and len(list(downloads.iterdir())) == 1
