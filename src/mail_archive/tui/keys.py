@@ -61,7 +61,8 @@ class Action:
 
 
 #: Every action, in the order the help screen lists them (docs/PLAN.md §6.2, Phase 1). Settings
-#: arrive with #30; the reader's keys with #8.
+#: arrive with #30. ``open_link``'s keys open link 1, 2 and so on, in their order: overriding it
+#: with ``"f1, f2"`` makes f1 open the first link.
 ACTIONS: tuple[Action, ...] = (
     Action("next_message", (("j",), ("down",)), "Next message or folder", "List, sidebar"),
     Action("previous_message", (("k",), ("up",)), "Previous message or folder", "List, sidebar"),
@@ -70,6 +71,21 @@ ACTIONS: tuple[Action, ...] = (
     Action("first_message", (("home",),), "First message", "List"),
     Action("last_message", (("end",),), "Last message", "List"),
     Action("select", (("x",), ("space",)), "Select or deselect", "List"),
+    Action(
+        "toggle_folds",
+        (("enter",), ("space",)),
+        "Show or hide quoted text and signatures",
+        "Reader",
+    ),
+    Action(
+        "open_link",
+        tuple((str(number),) for number in range(1, 10)),
+        "Open link 1 to 9, once its target is shown",
+        "Reader, list",
+    ),
+    Action("list_links", (("L",),), "List the links", "Reader, list"),
+    Action("save_attachment", (("o",),), "Save an attachment", "Reader, list"),
+    Action("view_source", (("V",),), "Show the raw source", "Reader, list"),
     Action("clear", (("escape",),), "Clear the selection, or close the search"),
     Action("archive", (("e",),), "Archive the message, selection or folder"),
     Action("search", (("slash",),), "Search all your mail"),
@@ -250,8 +266,29 @@ class KeyTable:
         return self.keys.get(name, ())
 
     def shown(self, name: str) -> str:
-        """An action's keys as the help screen shows them, such as ``j, ↓``; empty for none."""
-        return ", ".join(display(spec) for spec in self.keys_for(name))
+        """An action's keys as the help screen shows them, such as ``j, ↓``, or ``1–9`` for a
+        run of digits; empty for none."""
+        specs = self.keys_for(name)
+        digits = [spec[0] for spec in specs if len(spec) == 1 and spec[0].isdigit()]
+        if len(specs) > 2 and len(digits) == len(specs):
+            numbers = [int(digit) for digit in digits]
+            if numbers == list(range(numbers[0], numbers[0] + len(numbers))):
+                return f"{digits[0]}–{digits[-1]}"
+        return ", ".join(display(spec) for spec in specs)
+
+    def link_number(self, key: str) -> int | None:
+        """Which link a key of ``open_link`` opens: the first of its keys opens link 1.
+
+        Args:
+            key: The key, as Textual names it.
+
+        Returns:
+            The link's number, or None when the key isn't one of ``open_link``'s.
+        """
+        for number, spec in enumerate(self.keys_for("open_link"), 1):
+            if spec == (key,):
+                return number
+        return None
 
     @property
     def chords(self) -> dict[str, dict[str, str]]:

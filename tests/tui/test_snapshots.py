@@ -55,6 +55,19 @@ def test_a_search_in_the_list(
     assert snap_compare(app_on(demo), terminal_size=SIZE, run_before=search)
 
 
+def test_a_links_confirmation(demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool]) -> None:
+    """``3`` on a message whose link text names another domain: its real target, first (#8)."""
+
+    async def confirm_a_link(pilot: Pilot[None]) -> None:
+        await settle(pilot)
+        await pilot.press("j", "j")
+        await settle(pilot)
+        await pilot.press("3")
+        await settle(pilot)
+
+    assert snap_compare(app_on(demo_mailbox), terminal_size=SIZE, run_before=confirm_a_link)
+
+
 def test_the_keys_screen(demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool]) -> None:
     """``?`` over the main screen."""
 

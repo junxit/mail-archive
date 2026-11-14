@@ -744,8 +744,8 @@ def fold(lines: Sequence[str], quoted: Sequence[bool] | None = None) -> tuple[Bl
     ``>``, or that ``quoted`` marks, as an HTML part's ``<blockquote>`` does. The "On … wrote:"
     line just before a quote joins it, and so does the line before that one when the client
     wrapped the attribution after its first words. A signature runs from a ``-- `` line, not in
-    a quote, to the next quote or the end. Blank lines at either end are dropped, and a run of
-    them becomes one.
+    a quote, to the next quote or the end. Blank lines at either end of a block are dropped, and
+    a run of them becomes one.
 
     Args:
         lines: The body's lines. Untrusted text.

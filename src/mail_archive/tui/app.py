@@ -37,15 +37,21 @@ reads again what the screen shows: the sidebar's counts, the folder's header, an
 view, the cursor staying on its message; or the search, run again. A job's end refreshes too.
 #13's live updates come in the same way.
 
+**Opening mail.** The reader shows the cursor's message: the app finds where it is on the data
+thread (:func:`~mail_archive.core.opening.locate`), then reads it on a thread worker, from its
+vault file, the On Demand cache, or the server through :attr:`MailArchiveApp.foreground`, a
+connection per account apart from sync's (D6), and indexes it for search on the data thread.
+
 **Seams for what follows.** #9's server writes and #13's live updates run as jobs, with
 :meth:`MailArchiveApp.start_job`, and refresh through the same path. #30 adds themes and glyph
 sets beside :data:`~mail_archive.tui.theme.DARK` and :data:`~mail_archive.tui.theme.UNICODE`,
-and screens beside the keys screen. #8 fills the reader below its headers, with keys of its
-own.
+and screens beside the keys screen.
 """
 
 import asyncio
+import logging
 import signal
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, tzinfo
@@ -65,9 +71,22 @@ from textual.widgets import Header, Input
 from mail_archive.backends import Backends
 from mail_archive.config import Account, Config
 from mail_archive.core import listing
+from mail_archive.core.body_cache import BODIES_DIR, BodyCache
+from mail_archive.core.imap import ImapSession
 from mail_archive.core.jobs import BATCH_SIZE
 from mail_archive.core.listing import SERVER, Folder, Found, Row, Scope
+from mail_archive.core.mime import render
+from mail_archive.core.opening import (
+    Foreground,
+    Skipped,
+    Unavailable,
+    Where,
+    index_opened,
+    locate,
+    open_message,
+)
 from mail_archive.core.search import Query, QueryError, parse_query
+from mail_archive.core.vault import MAILDIR
 from mail_archive.tui import archiving, syncing
 from mail_archive.tui.archiving import ArchiveRequest
 from mail_archive.tui.commands import ActionCommands
@@ -78,14 +97,19 @@ from mail_archive.tui.text import count, one_line
 from mail_archive.tui.theme import DARK, UNICODE, color, variable_defaults
 from mail_archive.tui.widgets.list_header import ListHeader
 from mail_archive.tui.widgets.message_list import MAX_PAGES, PAGE_ROWS, MessageList
-from mail_archive.tui.widgets.reader import ReaderPane
+from mail_archive.tui.widgets.reader import Loaded, Problem, ReaderPane
 from mail_archive.tui.widgets.search_box import SearchBox
 from mail_archive.tui.widgets.sidebar import AccountFolders, ScopeSwitch, Sidebar
 from mail_archive.tui.widgets.status_bar import StatusBar
 from mail_archive.tui.work import Job, JobEnded, JobNote, JobProgress, Reporter, run_body
 
+logger = logging.getLogger(__name__)
+
 #: The signals the app takes while it runs: SIGTERM, and SIGHUP, which closing a terminal sends.
 SIGNALS = (signal.SIGTERM, signal.SIGHUP)
+
+#: The reader's actions that work from the list too, on the message the reader shows (D11).
+_MESSAGE_ACTIONS = frozenset({"open_link", "list_links", "save_attachment", "view_source"})
 
 #: The panes, left to right, as ``h``, ``l`` and ``tab`` move between them.
 PANES = ("sidebar", "messages", "reader")
@@ -137,6 +161,8 @@ class MailArchiveApp(App[None]):
         config: The run's config, read before the app starts.
         keys: The keys in effect.
         data: The header cache and the vault, read on a thread of their own.
+        foreground: The foreground IMAP connections, which fetch the mail the reader opens.
+        bodies: The On Demand cache, ``bodies/`` in the app data dir, which keeps that mail.
         glyphs: The glyph set.
         scope: Which of a folder's rows the list shows.
         folder: The folder the list shows, or None; during a search, the one it gives back.
@@ -185,6 +211,8 @@ class MailArchiveApp(App[None]):
         self.config = config
         self.keys = KeyTable.from_config(config.keys)
         self.data = MailData(backends.data_dir, config.vault, check_mounts=backends.check_mounts)
+        self.foreground = Foreground(self._open_session)
+        self.bodies = BodyCache(backends.data_dir / BODIES_DIR, limit=config.body_cache_bytes)
         self.glyphs = UNICODE
         self.scope = Scope.ALL
         self.folder: Folder | None = None
@@ -215,7 +243,7 @@ class MailArchiveApp(App[None]):
         bindings = [
             Binding(
                 key,
-                name,
+                f"open_link({self.keys.link_number(key)})" if name == "open_link" else name,
                 BY_NAME[name].description,
                 show=False,
                 priority=BY_NAME[name].priority,
@@ -255,7 +283,7 @@ class MailArchiveApp(App[None]):
                 yield MessageList(
                     self.data, now=self._now, tz=self._tz, glyphs=self.glyphs, id="messages"
                 )
-            yield ReaderPane(tz=self._tz, glyphs=self.glyphs, id="reader")
+            yield ReaderPane(keys=self.keys, tz=self._tz, glyphs=self.glyphs, id="reader")
         yield StatusBar(glyphs=self.glyphs, id="status")
 
     def on_mount(self) -> None:
@@ -271,10 +299,25 @@ class MailArchiveApp(App[None]):
 
     def on_unmount(self) -> None:
         """Stop the jobs, at their next step, and the data thread, so that nothing keeps the
-        app waiting as it ends."""
+        app waiting as it ends; and log out of the foreground connections on a thread of their
+        own, which a slow server can't hold up."""
         for job in self.jobs.values():
             job.stop()
         self.data.stop()
+        threading.Thread(
+            target=self.foreground.close, name="foreground-logout", daemon=True
+        ).start()
+
+    def _open_session(self, account_id: str) -> ImapSession:
+        """Open a read-only session on an account's server, for the foreground connection.
+
+        Raises:
+            LookupError: If the config no longer lists the account.
+        """
+        account = self._account(account_id)
+        if account is None:
+            raise LookupError(f"the config doesn't list the account {account_id!r}")
+        return self.backends.open_session(account)
 
     def _hints(self) -> list[tuple[str, str]]:
         """The status bar's key hints, with the keys in effect."""
@@ -430,13 +473,76 @@ class MailArchiveApp(App[None]):
         self.set_scope(event.scope)
 
     def on_message_list_highlighted(self, event: MessageList.Highlighted) -> None:
-        """Show the cursor's message in the reader: its banner at once, its headers once read."""
+        """Show the cursor's message in the reader: its banner at once, its headers once read,
+        and its body once opened."""
         reader = self.query_one(ReaderPane)
         reader.show(event.row, None, self._folder_label(event.row))
         if event.row is not None:
             self.run_worker(
                 self._read_details(event.row), group="reader", exclusive=True, exit_on_error=False
             )
+            self.run_worker(
+                self._open_message(event.row), group="opening", exclusive=True, exit_on_error=False
+            )
+
+    async def _open_message(self, row: Row) -> None:
+        """Open a message for the reader: find it on the data thread, read it on a thread
+        worker, then index it for search on the data thread, unless it is indexed already."""
+        reader = self.query_one(ReaderPane)
+
+        def wanted() -> bool:
+            return reader.row is row
+
+        try:
+            where = await self.data.call(locate, row.kind, row.id, wanted=wanted)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # Shown in the reader, never as a traceback.
+            reader.show_body(row, Problem(f"it can't be found ({error})"))
+            return
+        if where is None:
+            reader.show_body(row, Problem("it's gone from the list since it was read"))
+            return
+        reader.opening(row, fetching=where.vault_file is None)
+        worker = self.run_worker(
+            partial(self._read_message, where, wanted),
+            thread=True,
+            group="reading",
+            exit_on_error=False,
+        )
+        result = await worker.wait()
+        reader.show_body(row, result)
+        if isinstance(result, Loaded) and not where.indexed and wanted():
+            try:
+                await self.data.call(index_opened, where, result.opened.raw)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # Search misses it until next time; the reader shows it.
+                logger.warning("an opened message couldn't be indexed: %s", type(error).__name__)
+
+    def _read_message(self, where: Where, wanted: Callable[[], bool]) -> Loaded | Problem | None:
+        """Read and lay out a message, on a thread worker: never on the UI thread (D6).
+
+        Returns:
+            The message, why it couldn't be opened, or None when the reader moved on first.
+        """
+        try:
+            opened = open_message(
+                where,
+                maildir=self.config.vault / MAILDIR,
+                bodies=self.bodies,
+                fetch=partial(self.foreground.fetch, wanted=wanted),
+            )
+        except Skipped:
+            return None
+        except Unavailable as error:
+            return Problem(str(error), offline=error.offline)
+        try:
+            rendered = render(opened.raw, prefer_html=self.config.prefer_html)
+        except Exception as error:  # A bug a message could trigger: it costs that one alone.
+            logger.warning("a message couldn't be laid out: %s", type(error).__name__)
+            return Problem(f"it couldn't be laid out ({type(error).__name__})")
+        return Loaded(opened, rendered)
 
     async def _read_details(self, row: Row) -> None:
         """Read a message's headers for the reader."""
@@ -460,13 +566,18 @@ class MailArchiveApp(App[None]):
     # --- Actions: every key of the key table ------------------------------------------------
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        """Keep each action to the panes it works in: selecting, to the list (D11).
+        """Keep each action to the panes it works in (D11): selecting to the list, folds to
+        the reader, and the reader's links, attachments and source to it and the list.
 
         Returns:
             Whether the action can run now.
         """
         if action == "select":
             return self.focused is self.query_one(MessageList)
+        if action == "toggle_folds":
+            return self.focused is self.query_one(ReaderPane)
+        if action in _MESSAGE_ACTIONS:
+            return PANES[self._pane()] in ("messages", "reader")
         return True
 
     def _step(self, delta: int) -> None:
@@ -593,6 +704,27 @@ class MailArchiveApp(App[None]):
     def action_help(self) -> None:
         """Show the keys in effect."""
         self.push_screen(HelpScreen(self.keys))
+
+    def action_toggle_folds(self) -> None:
+        """Open or close every fold of the message in the reader."""
+        self.query_one(ReaderPane).toggle_folds()
+
+    def action_open_link(self, number: int | None = None) -> None:
+        """Open a link of the message, once its target is shown and confirmed; with no number,
+        as from the command palette, list them."""
+        self.query_one(ReaderPane).open_link(number)
+
+    def action_list_links(self) -> None:
+        """List the message's links."""
+        self.query_one(ReaderPane).list_links()
+
+    def action_save_attachment(self) -> None:
+        """Save one of the message's attachments where the user says."""
+        self.query_one(ReaderPane).save_attachment()
+
+    def action_view_source(self) -> None:
+        """Show the message's raw source."""
+        self.query_one(ReaderPane).view_source()
 
     # --- Archive, sync and cancel: jobs on thread workers (D6) ------------------------------
 
