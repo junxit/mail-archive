@@ -345,7 +345,10 @@ mail-archive/
   a mount point with nothing mounted is on the disk below. The check against the vault that
   loading the config makes (D7) goes into the vault's directory once first, and reads nothing
   more when that fails, as nothing below it could be found either, so it waits for an
-  unplugged automount drive once.
+  unplugged automount drive once. The demo's own vault, a throwaway one in its temporary
+  directory (D12), skips the check: the demo's backends say so (`Backends.check_mounts`),
+  never its path or name, so the demo makes it, and search opens it, from the command line
+  and in the TUI, without reading `/etc/fstab`. Every other vault is checked as above.
 - **`cache.db` is disposable.** A re-sync and re-index rebuild it, the same way gmail-archiver's
   index works.
 - **File names follow MailVault's style:** a Maildir info suffix, then `.eml`

@@ -1,0 +1,3 @@
+- Fixed: a `--demo` run builds its mailbox, opens the TUI and searches without reading `/etc/fstab`, so one there but unreadable no longer stops it (#89)
+- Added: `Backends.check_mounts`, False only for the demo's backends, and a `check_mounts` keyword on `open_vault()`, `archived_accounts()` and `_unreachable()` (#89)
+- Changed: docs/PLAN.md §5.3 says the demo's own vault skips the mount check, as its backends say, and that every other vault keeps it (#89)
