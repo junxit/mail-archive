@@ -62,25 +62,31 @@ Read your mail, keep your mail, with nothing able to change a server. Exit crite
 | [#55](https://github.com/junxit/mail-archive/issues/55) | Login: honor LOGINDISABLED, keep password_cmd output intact and credentials out of tracebacks | [#46](https://github.com/junxit/mail-archive/issues/46) | [#71](https://github.com/junxit/mail-archive/issues/71) |
 | [#56](https://github.com/junxit/mail-archive/issues/56) | Sync: count a message whose headers can't be read | [#3](https://github.com/junxit/mail-archive/issues/3) | [#62](https://github.com/junxit/mail-archive/issues/62), [#65](https://github.com/junxit/mail-archive/issues/65), [#68](https://github.com/junxit/mail-archive/issues/68) |
 | [#57](https://github.com/junxit/mail-archive/issues/57) | One-line fields: replace line breaks in subjects, names and folder names | [#3](https://github.com/junxit/mail-archive/issues/3) | [#62](https://github.com/junxit/mail-archive/issues/62) |
-| [#5](https://github.com/junxit/mail-archive/issues/5) | Demo mailbox mode | [#4](https://github.com/junxit/mail-archive/issues/4), [#27](https://github.com/junxit/mail-archive/issues/27) | [#7](https://github.com/junxit/mail-archive/issues/7) |
-| [#6](https://github.com/junxit/mail-archive/issues/6) | Per-message state and search | [#4](https://github.com/junxit/mail-archive/issues/4), [#27](https://github.com/junxit/mail-archive/issues/27) | [#7](https://github.com/junxit/mail-archive/issues/7), [#78](https://github.com/junxit/mail-archive/issues/78) |
+| [#5](https://github.com/junxit/mail-archive/issues/5) | Demo mailbox mode | [#4](https://github.com/junxit/mail-archive/issues/4), [#27](https://github.com/junxit/mail-archive/issues/27) | [#7](https://github.com/junxit/mail-archive/issues/7), [#89](https://github.com/junxit/mail-archive/issues/89) |
+| [#6](https://github.com/junxit/mail-archive/issues/6) | Per-message state and search | [#4](https://github.com/junxit/mail-archive/issues/4), [#27](https://github.com/junxit/mail-archive/issues/27) | [#7](https://github.com/junxit/mail-archive/issues/7), [#78](https://github.com/junxit/mail-archive/issues/78), [#94](https://github.com/junxit/mail-archive/issues/94) |
 | [#62](https://github.com/junxit/mail-archive/issues/62) | Hardening: one-line log messages, unreadable replies in the session and bidi controls in generated mail | [#56](https://github.com/junxit/mail-archive/issues/56), [#57](https://github.com/junxit/mail-archive/issues/57) | [#71](https://github.com/junxit/mail-archive/issues/71) |
 | [#68](https://github.com/junxit/mail-archive/issues/68) | Sync: read a header row's Message-ID as the vault does | [#4](https://github.com/junxit/mail-archive/issues/4), [#56](https://github.com/junxit/mail-archive/issues/56) | nothing yet |
 | [#71](https://github.com/junxit/mail-archive/issues/71) | Login: a CAPABILITY reply imaplib can't read after LOGIN isn't a refused login | [#55](https://github.com/junxit/mail-archive/issues/55), [#62](https://github.com/junxit/mail-archive/issues/62) | nothing yet |
-| [#7](https://github.com/junxit/mail-archive/issues/7) | TUI: panes, message list and keys | [#5](https://github.com/junxit/mail-archive/issues/5), [#6](https://github.com/junxit/mail-archive/issues/6) | [#8](https://github.com/junxit/mail-archive/issues/8), [#29](https://github.com/junxit/mail-archive/issues/29), [#30](https://github.com/junxit/mail-archive/issues/30) |
+| [#7](https://github.com/junxit/mail-archive/issues/7) | TUI: panes, message list and keys | [#5](https://github.com/junxit/mail-archive/issues/5), [#6](https://github.com/junxit/mail-archive/issues/6) | [#8](https://github.com/junxit/mail-archive/issues/8), [#29](https://github.com/junxit/mail-archive/issues/29), [#30](https://github.com/junxit/mail-archive/issues/30), [#91](https://github.com/junxit/mail-archive/issues/91), [#92](https://github.com/junxit/mail-archive/issues/92), [#93](https://github.com/junxit/mail-archive/issues/93), [#94](https://github.com/junxit/mail-archive/issues/94) |
 | [#29](https://github.com/junxit/mail-archive/issues/29) | TUI actions: archive, search and sync | [#7](https://github.com/junxit/mail-archive/issues/7) | [#9](https://github.com/junxit/mail-archive/issues/9), [#13](https://github.com/junxit/mail-archive/issues/13) |
 | [#30](https://github.com/junxit/mail-archive/issues/30) | TUI: settings, add-account, light theme, glyph sets and narrow layout | [#7](https://github.com/junxit/mail-archive/issues/7) | [#34](https://github.com/junxit/mail-archive/issues/34) |
 | [#8](https://github.com/junxit/mail-archive/issues/8) | Reader: MIME rendering, links and attachments | [#7](https://github.com/junxit/mail-archive/issues/7) | [#9](https://github.com/junxit/mail-archive/issues/9), [#10](https://github.com/junxit/mail-archive/issues/10), [#21](https://github.com/junxit/mail-archive/issues/21), [#33](https://github.com/junxit/mail-archive/issues/33) |
 
 ### Phase 2: Everyday client (P1)
 
-Another try at unreadable headers, a check that a new vault's drive is mounted, matching renumbered or moved mail by its bytes, the vault bin, server writes, conversations, Explorer, unified inbox and views, live updates and auto-detection. Exit criteria: [PLAN §7](PLAN.md#7-roadmap). Rows are in build order.
+Another try at unreadable headers, a check that a new vault's drive is mounted, matching renumbered or moved mail by its bytes, follow-ups to the demo, the archive and the TUI, the vault bin, server writes, conversations, Explorer, unified inbox and views, live updates and auto-detection. Exit criteria: [PLAN §7](PLAN.md#7-roadmap). Rows are in build order.
 
 | # | Ticket | Builds on | Unblocks |
 |---|---|---|---|
 | [#65](https://github.com/junxit/mail-archive/issues/65) | Sync: fetch a minimal row's headers again | [#56](https://github.com/junxit/mail-archive/issues/56) | nothing yet |
-| [#66](https://github.com/junxit/mail-archive/issues/66) | Vault: refuse to make a vault under an unmounted drive | [#4](https://github.com/junxit/mail-archive/issues/4) | nothing yet |
-| [#78](https://github.com/junxit/mail-archive/issues/78) | State: match archived mail without a Message-ID after a renumbering or a move | [#6](https://github.com/junxit/mail-archive/issues/6) | nothing yet |
+| [#66](https://github.com/junxit/mail-archive/issues/66) | Vault: refuse to make a vault under an unmounted drive | [#4](https://github.com/junxit/mail-archive/issues/4) | [#89](https://github.com/junxit/mail-archive/issues/89) |
+| [#78](https://github.com/junxit/mail-archive/issues/78) | State: match archived mail without a Message-ID after a renumbering or a move | [#6](https://github.com/junxit/mail-archive/issues/6) | [#90](https://github.com/junxit/mail-archive/issues/90) |
+| [#89](https://github.com/junxit/mail-archive/issues/89) | Demo: skip the mount check for the demo's own vault | [#5](https://github.com/junxit/mail-archive/issues/5), [#66](https://github.com/junxit/mail-archive/issues/66) | nothing yet |
+| [#90](https://github.com/junxit/mail-archive/issues/90) | Archive: write no second file for mail already in the vault | [#78](https://github.com/junxit/mail-archive/issues/78) | nothing yet |
+| [#91](https://github.com/junxit/mail-archive/issues/91) | TUI: remember the scope switch | [#7](https://github.com/junxit/mail-archive/issues/7) | nothing yet |
+| [#92](https://github.com/junxit/mail-archive/issues/92) | TUI: list retired accounts' archived mail | [#7](https://github.com/junxit/mail-archive/issues/7) | nothing yet |
+| [#93](https://github.com/junxit/mail-archive/issues/93) | TUI: exit when the terminal goes away without a hangup | [#7](https://github.com/junxit/mail-archive/issues/7) | nothing yet |
+| [#94](https://github.com/junxit/mail-archive/issues/94) | TUI: show sender and subject for vault copies the cache doesn't know | [#6](https://github.com/junxit/mail-archive/issues/6), [#7](https://github.com/junxit/mail-archive/issues/7) | nothing yet |
 | [#33](https://github.com/junxit/mail-archive/issues/33) | Vault bin: remove from vault, restore and purge | [#8](https://github.com/junxit/mail-archive/issues/8) | [#9](https://github.com/junxit/mail-archive/issues/9), [#20](https://github.com/junxit/mail-archive/issues/20) |
 | [#9](https://github.com/junxit/mail-archive/issues/9) | Server writes: flags, move, delete, append and undo | [#8](https://github.com/junxit/mail-archive/issues/8), [#29](https://github.com/junxit/mail-archive/issues/29), [#33](https://github.com/junxit/mail-archive/issues/33) | [#14](https://github.com/junxit/mail-archive/issues/14), [#18](https://github.com/junxit/mail-archive/issues/18) |
 | [#10](https://github.com/junxit/mail-archive/issues/10) | Conversations: JWZ threading and thread view | [#8](https://github.com/junxit/mail-archive/issues/8) | [#11](https://github.com/junxit/mail-archive/issues/11), [#12](https://github.com/junxit/mail-archive/issues/12), [#19](https://github.com/junxit/mail-archive/issues/19), [#22](https://github.com/junxit/mail-archive/issues/22) |
@@ -157,6 +163,12 @@ flowchart LR
         T65["65. Retry minimal rows"]
         T66["66. Unmounted drive check"]
         T78["78. Link renumbered or moved mail by its bytes"]
+        T89["89. Demo skips the mount check"]
+        T90["90. No second file for mail in the vault"]
+        T91["91. Remember the scope"]
+        T92["92. Retired accounts in the sidebar"]
+        T93["93. Exit when the terminal goes away"]
+        T94["94. Index vault files at TUI start"]
         T33["33. Vault bin"]
         T9["9. Server writes"]
         T10["10. Conversations"]
@@ -197,6 +209,9 @@ flowchart LR
     T6 --> T78
     T4 --> T66
     T4 --> T68
+    T5 --> T89
+    T66 --> T89
+    T78 --> T90
     T5 --> T7
     T6 --> T7
     T7 --> T8
@@ -225,6 +240,11 @@ flowchart LR
     T2 --> T28
     T7 --> T29
     T7 --> T30
+    T7 --> T91
+    T7 --> T92
+    T7 --> T93
+    T6 --> T94
+    T7 --> T94
     T14 --> T31
     T12 --> T32
     T8 --> T33
@@ -286,6 +306,19 @@ once #4 is merged, before Phase 1 is done.
 without a Message-ID once the server renumbers its folder or another client moves it, and for
 any mail on a server that reports new sizes when it renumbers a folder, builds only on #6, so it
 can start once #6 is merged, before Phase 1 is done.
+
+#89, which lets the demo's own vault skip the mount check, builds on #5 and #66, so it can start
+once both are merged, before Phase 1 is done.
+
+#90, which writes no second file for mail whose bytes the account's vault already holds, builds
+only on #78, so it can start once #78 is merged, before Phase 1 is done. If its design changes
+D2's per-folder layout, building waits until the owner approves that change to decisions.md.
+
+#91, #92 and #93, which remember the scope switch, list retired accounts' archived mail, and exit
+when the terminal goes away without a hangup, build only on #7, so each can start once #7 is
+merged, before Phase 1 is done. #94, which indexes the vault files that aren't indexed yet when
+the TUI starts, so that every vault copy shows its sender and subject, builds on #6 and #7, so it
+can start once both are merged, before Phase 1 is done.
 
 **Phases are milestones, not gates.** A ticket can start as soon as everything it builds on is
 merged. A phase is done only when its manual checks (below) pass.

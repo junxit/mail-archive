@@ -1,0 +1,1 @@
+- Added: Phase 2's follow-ups to the roadmap: #89 demo mount check, #90 no second file, #91 scope, #92 retired accounts, #93 lost terminal, #94 senders (follow-ups-2026-11-14)
