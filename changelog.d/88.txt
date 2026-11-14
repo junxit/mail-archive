@@ -1,0 +1,1 @@
+- Changed: filelock 4.2.10, platformdirs 4.14.5 and ruff 0.17.4, proposed by Dependabot (#88)
