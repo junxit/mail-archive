@@ -4,10 +4,12 @@ sweeps that borrow it, and what happens when the connection drops or a lock is h
 Each test runs a watcher on a thread of its own, against the fake server, with short timings.
 """
 
+import json
 import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -22,7 +24,7 @@ from mail_archive.core.live import (
     Offline,
     Watching,
 )
-from mail_archive.core.sync import LOCK_DIR, SyncAlreadyRunning, account_lock
+from mail_archive.core.sync import LOCK_DIR, SyncAlreadyRunning, account_lock, sync_account
 from mail_archive.demo.fake_server import FakeImapServer
 from tests.messages import note
 
@@ -108,6 +110,25 @@ def subjects(data_dir: Path, folder: str = "INBOX") -> list[str]:
             (ACCOUNT, folder),
         ).fetchall()
     return [row[0] for row in rows]
+
+
+def flags(data_dir: Path, uid: int = 1) -> list[str]:
+    """The flags the cache holds for a message in INBOX."""
+    with closing(connect(data_dir / CACHE_FILE, CACHE)) as cache:
+        (value,) = cache.execute(
+            "SELECT m.flags FROM server_messages m JOIN folders f ON f.id = m.folder_id "
+            "WHERE f.account = ? AND f.name = 'INBOX' AND m.uid = ?",
+            (ACCOUNT, uid),
+        ).fetchone()
+    return json.loads(value)
+
+
+def sweep(watcher: AccountWatcher, data_dir: Path, *, then: Callable[[], object]) -> None:
+    """Sweep the account on the watcher's connection, as the TUI's periodic sync does, then run
+    ``then`` while the sweep still holds the connection."""
+    with closing(connect(data_dir / CACHE_FILE, CACHE)) as cache, watcher.lend() as session:
+        assert sync_account(session, cache, ACCOUNT).swept
+        then()
 
 
 @pytest.fixture
@@ -204,10 +225,9 @@ def test_it_yields_to_another_sync_and_tries_again(server: FakeImapServer, tmp_p
 
 def test_a_sweep_borrows_the_one_connection(server: FakeImapServer, tmp_path: Path) -> None:
     """lend() hands the sweep the watcher's own connection, with the account's lock held; the
-    watcher waits meanwhile, then syncs again and goes back to IDLE."""
+    watcher waits meanwhile, then goes back to IDLE."""
     with watching(server.connect, tmp_path) as (watcher, events):
         events.wait_for(Watching)
-        synced = len(events.wait_for(FolderSynced))
         with watcher.lend() as session:
             assert session.status("INBOX").messages == 1
             with pytest.raises(SyncAlreadyRunning):
@@ -216,9 +236,53 @@ def test_a_sweep_borrows_the_one_connection(server: FakeImapServer, tmp_path: Pa
             idles = server.calls.count("idle")
             time.sleep(0.2)
             assert server.calls.count("idle") == idles  # The watcher waits for it.
-        events.wait_for(FolderSynced, synced + 1)
         until(lambda: server.calls.count("idle") > idles, "the next IDLE")
     assert {call.session for call in server.calls} == {1}
+
+
+@pytest.mark.parametrize("without", [(), ("CONDSTORE",)], ids=["condstore", "no-condstore"])
+def test_after_a_quiet_sweep_the_watcher_sends_no_list_or_status(
+    tmp_path: Path, without: tuple[str, ...]
+) -> None:
+    """After a sweep that found nothing new, the watcher opens its folder again, sees it holds
+    what the sweep left in the cache, and goes back to IDLE without a sync of its own: a quiet
+    cycle costs one STATUS per folder, the sweep's (D15), with CONDSTORE or without."""
+    server = FakeImapServer(without=without)
+    server.add_message("INBOX", note(1))
+    with watching(server.connect, tmp_path) as (watcher, events):
+        events.wait_for(Watching)
+        synced = len(events.of(FolderSynced))
+        sweep(watcher, tmp_path, then=server.calls.clear)
+        until(lambda: server.calls.count("idle") == 1, "the next IDLE")
+        assert [call.command for call in server.calls] == ["EXAMINE", "IDLE"]
+        assert len(events.of(FolderSynced)) == synced
+
+
+def test_mail_that_comes_between_a_sweep_and_the_examine_is_synced(
+    server: FakeImapServer, tmp_path: Path
+) -> None:
+    """Mail delivered after the sweep's STATUS, just before the watcher opens its folder again,
+    is in the folder as opened, which IDLE never reports; the EXAMINE's counters aren't those
+    the sweep left in the cache, so the watcher syncs it."""
+    with watching(server.connect, tmp_path) as (watcher, events):
+        events.wait_for(Watching)
+        deliver = partial(server.add_message, "INBOX", note(2))
+        sweep(watcher, tmp_path, then=partial(server.before, "examine", deliver))
+        until(lambda: subjects(tmp_path) == ["Note 1", "Note 2"], "the mail from between")
+
+
+def test_a_flag_change_between_a_sweep_and_the_examine_is_synced(
+    server: FakeImapServer, tmp_path: Path
+) -> None:
+    """With CONDSTORE, a flag another client changes after the sweep's STATUS, just before the
+    watcher opens its folder again, raises the HIGHESTMODSEQ the EXAMINE reports, so the
+    watcher syncs the change, which IDLE never reports either."""
+    with watching(server.connect, tmp_path) as (watcher, events):
+        events.wait_for(Watching)
+        assert flags(tmp_path) == []
+        flag = partial(server.set_flags, "INBOX", 1, {"\\Flagged"})
+        sweep(watcher, tmp_path, then=partial(server.before, "examine", flag))
+        until(lambda: flags(tmp_path) == ["\\Flagged"], "the flag change")
 
 
 def test_a_sweep_is_refused_at_once_while_another_sync_holds_the_lock(

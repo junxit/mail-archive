@@ -13,6 +13,13 @@ A sweep borrows the same connection with :meth:`AccountWatcher.lend`: the watche
 then takes it back once the sweep is done. So sync and IDLE share one connection per account,
 and the foreground one stays free for opening mail.
 
+**After a sweep.** Mail that came after the sweep's ``STATUS`` of the folder is in the folder as
+the watcher opens it again, which ``IDLE`` never reports. So the watcher compares what that
+``EXAMINE`` reports, UIDVALIDITY, UIDNEXT, EXISTS and HIGHESTMODSEQ, with the folder's row in
+the cache, as the sweep left it, and syncs the folder only when they differ. A quiet sweep then
+costs the watcher only the ``EXAMINE`` that ``IDLE`` needs: no ``LIST``, and no ``STATUS`` beyond
+the sweep's one per folder (D15).
+
 **Timing.** An ``IDLE`` is re-issued every :data:`IDLE_SECONDS`, 29 minutes, as RFC 2177 asks,
 since a server may log out a client that has been idle for 30. A connection that drops, or can't
 be made, is tried again after a wait that doubles from :data:`FIRST_BACKOFF` up to
@@ -54,6 +61,7 @@ from pathlib import Path
 from mail_archive.core.db import CACHE, CACHE_FILE
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.imap import ImapCommandError, ImapConnectionError, ImapError, ImapSession
+from mail_archive.core.models import SelectInfo
 from mail_archive.core.sync import (
     LOCK_DIR,
     AccountResult,
@@ -304,13 +312,11 @@ class AccountWatcher:
         """
         backoff = 0.0
         due = True  # Sync the folder first: mail may have come while nothing watched it.
+        after_sweep = False  # Whether a sweep has had the connection since the last EXAMINE.
         folder: str | None = None
         while True:
             session, lent = self._take()
-            # After a sweep, sync again: mail that came after its last STATUS of the folder, and
-            # before the EXAMINE below, would be in the folder as opened, which IDLE never
-            # reports.
-            due = due or lent
+            after_sweep = after_sweep or lent
             try:
                 if session is None:
                     session = self._connect()
@@ -319,7 +325,13 @@ class AccountWatcher:
                     folder = _folder_to_watch(session)
                 if self._wanted():
                     continue
-                session.examine(folder)
+                opened = session.examine(folder)
+                if after_sweep:
+                    # Mail that came after the sweep's STATUS of the folder, and before this
+                    # EXAMINE, is in the folder as opened, which IDLE never reports; the
+                    # EXAMINE's counters show it, against what the sweep left in the cache.
+                    due = due or not _matches_cache(cache, self.account, folder, opened)
+                    after_sweep = False
                 if due and not self._wanted():
                     due = not self._sync(session, cache, folder)
                 if self._wanted():
@@ -463,6 +475,42 @@ def _folder_to_watch(session: ImapSession) -> str:
         "Gmail's All Mail isn't shown over IMAP; turn on 'Show in IMAP' for it in Gmail's "
         "settings, under Labels"
     )
+
+
+def _matches_cache(
+    cache: sqlite3.Connection, account: str, folder: str, opened: SelectInfo
+) -> bool:
+    """Whether a folder, as ``EXAMINE`` just opened it, holds what the cache has for it.
+
+    The folder's row holds what its last complete sync found (:mod:`mail_archive.core.sync`):
+    the UIDVALIDITY of its rows, UIDNEXT and HIGHESTMODSEQ from the ``STATUS`` that began it,
+    and how many of its messages are present. When the ``EXAMINE`` reports the same, no mail
+    has arrived or left since, nor, with CONDSTORE, have flags changed, as a sync's own
+    ``STATUS`` would find. A HIGHESTMODSEQ of 0, or none, means the folder keeps no mod-sequences,
+    or the server lacks CONDSTORE; then neither command can see a flag change. A HIGHESTMODSEQ
+    on one side only, as from a server whose ``EXAMINE`` leaves it out, is a difference.
+
+    Args:
+        cache: The watcher's connection to the cache.
+        account: The account id.
+        folder: The folder's name.
+        opened: What the ``EXAMINE`` reported.
+
+    Returns:
+        True if every counter matches; False if one differs, the ``EXAMINE`` left UIDNEXT out,
+        or the cache holds none for the folder, as before its first complete sync.
+    """
+    row = cache.execute(
+        "SELECT uidvalidity, uidnext, messages, highest_modseq FROM folders "
+        "WHERE account = ? AND name = ?",
+        (account, folder),
+    ).fetchone()
+    if row is None or opened.uidnext is None:
+        return False
+    uidvalidity, uidnext, messages, highest_modseq = row
+    # A NULL counter, as after a UIDVALIDITY change, never matches what EXAMINE reports.
+    examined = (opened.uidvalidity, opened.uidnext, opened.exists, opened.highest_modseq or None)
+    return examined == (uidvalidity, uidnext, messages, highest_modseq or None)
 
 
 def _close(session: ImapSession | None) -> None:

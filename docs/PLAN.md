@@ -634,17 +634,19 @@ each folder in an account:
    background connection (§5.7) with `IDLE` (RFC 2177), in INBOX, or in All Mail on Gmail, where
    INBOX is a view of it. When the server reports a change there (`EXISTS`, `EXPUNGE`,
    `VANISHED` or `FETCH`), even one it reported during an earlier command, the watcher syncs that
-   folder alone, holding the account's lock, and waits again; it syncs the folder as it starts,
-   after each reconnection, and after each sweep, too, since `IDLE` never reports what the folder
-   held when it was opened. An `IDLE` is re-issued every 29 minutes. A dropped connection is
-   tried again after 1 second, then a wait that doubles up to 5 minutes, and starts over once an
-   `IDLE` ends as it should; a refused login, or a server without `IDLE`, ends the watching, and
-   the periodic sync carries on. Every `sync_minutes` (5 by default), and once as it starts, the
-   TUI sweeps every account, as `ctrl+r` does, quietly, on the same connection. Both yield to
-   another sync's lock: the sweep leaves that account to it, and the watcher tries again 10
-   seconds later. A folder sync that finds mail gone leaves the account `dirty`, so "only copy"
-   is hidden until a complete sweep (D9, invariant 3); a sweep of that account follows 10
-   seconds later.
+   folder alone, holding the account's lock, and waits again; it syncs the folder as it starts
+   and after each reconnection, too, since `IDLE` never reports what the folder held when it was
+   opened. After a sweep, it syncs the folder only if the `EXAMINE` that opens it again reports a
+   UIDVALIDITY, UIDNEXT, EXISTS or HIGHESTMODSEQ other than the folder's row in the cache, so a
+   quiet sweep costs the watcher no `LIST` or `STATUS` (D15). An `IDLE` is re-issued every 29
+   minutes. A dropped connection is tried again after 1 second, then a wait that doubles up to 5
+   minutes, and starts over once an `IDLE` ends as it should; a refused login, or a server
+   without `IDLE`, ends the watching, and the periodic sync carries on. Every `sync_minutes` (5 by
+   default), and once as it starts, the TUI sweeps every account, as `ctrl+r` does, quietly, on
+   the same connection. Both yield to another sync's lock: the sweep leaves that account to it,
+   and the watcher tries again 10 seconds later. A folder sync that finds mail gone leaves the
+   account `dirty`, so "only copy" is hidden until a complete sweep (D9, invariant 3); a sweep of
+   that account follows 10 seconds later.
 
 **Complete account sweeps.** Only a complete sweep of the account can produce the "only copy"
 state ([D9](decisions.md#d9-safety-invariants), invariant 3). A sweep is complete when, in one
