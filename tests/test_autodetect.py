@@ -300,6 +300,7 @@ def test_a_stop_ends_before_the_next_look_up() -> None:
         document(port="0"),
         document(port="99999"),
         document(port="993a"),
+        document(port="9" * 4301),  # Too long for int(), which reads at most 4,300 digits.
         document(kind="pop3"),
         document(host="imap.example.com/admin"),
         document(host="imap example.com"),
@@ -310,11 +311,13 @@ def test_a_stop_ends_before_the_next_look_up() -> None:
         b"<html><body>Sign in to this network</body></html>",
         b"not a document",
         b'<?xml version="1.0"?><clientConfig xmlns="urn:other"/>',
+        b'<?xml version="1.0" encoding="no-such-codec"?><clientConfig/>',  # LookupError.
+        b'<?xml version="1.0" encoding="shift_jis"?><clientConfig/>',  # Multi-byte: ValueError.
     ],
 )
 def test_a_document_this_app_cant_use_falls_through(answer: bytes) -> None:
     """A server without TLS, with a port or a host name that isn't one, or a document that
-    isn't a config document, is passed over: the next look-up is asked."""
+    isn't a config document this app can read, is passed over: the next look-up is asked."""
     lookups = FakeLookups({ISPDB: answer, AUTOCONFIG: document("next.example.com")})
     found, _ = found_by(lookups)
     assert found is not None and found.host == "next.example.com"

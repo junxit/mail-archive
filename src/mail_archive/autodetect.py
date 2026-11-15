@@ -284,7 +284,9 @@ def _from_config(document: bytes, email: str, domain: str, source: str) -> Found
         # amplify the input, ElementTree fetches no external entity, and the input is at most
         # MAX_BYTES (tests/test_autodetect.py tries both attacks).
         root = ElementTree.fromstring(document)  # noqa: S314
-    except ElementTree.ParseError:
+    except ElementTree.ParseError, LookupError, ValueError:
+        # Also an XML declaration naming an encoding Python doesn't know (LookupError), or a
+        # multi-byte one, which expat can't read (ValueError).
         raise LookupFailed("not a config document") from None
     if root.tag != "clientConfig":
         return None
@@ -361,8 +363,11 @@ def _hostname(text: str) -> str | None:
 
 
 def _port(text: str) -> int | None:
-    """A port from a config document; None if it isn't one."""
-    return int(text) if text.isascii() and text.isdigit() and 1 <= int(text) <= 65535 else None
+    """A port from a config document, of at most five digits; None if it isn't one."""
+    if len(text) > 5 or not (text.isascii() and text.isdigit()):
+        return None  # Checked before int(), which refuses a number of over 4,300 digits.
+    port = int(text)
+    return port if 1 <= port <= 65535 else None
 
 
 def _login(template: str, email: str, domain: str) -> str | None:
