@@ -42,6 +42,9 @@ view, the cursor staying on its message; or the search, run again. A job's end r
 thread (:func:`~mail_archive.core.opening.locate`), then reads it on a thread worker, from its
 vault file, the On Demand cache, or the server through :attr:`MailArchiveApp.foreground`, a
 connection per account apart from sync's (D6), and indexes it for search on the data thread.
+A conversation's row (#10) opens the thread view: its messages are read on the data thread,
+then opened the same way, one after another, the current one first; ``right`` and ``left``
+show and hide them in the list, and ``j`` and ``k`` step through them in the reader.
 
 **Live updates (#13).** :mod:`~mail_archive.tui.live` watches each account's INBOX with IDLE,
 refreshing as new mail is synced, and syncs every account every ``sync_minutes``, with
@@ -332,13 +335,25 @@ class MailArchiveApp(App[None]):
             with Vertical(id="sidebar-pane"):
                 yield Sidebar(id="sidebar")
                 yield ScopeSwitch(id="scope")
+            newest_first = self.config.thread_order == "newest"
             with Vertical(id="list-pane"):
                 yield SearchBox(id="search")
                 yield ListHeader(now=self._now, tz=self._tz, glyphs=self.glyphs, id="list-header")
                 yield MessageList(
-                    self.data, now=self._now, tz=self._tz, glyphs=self.glyphs, id="messages"
+                    self.data,
+                    now=self._now,
+                    tz=self._tz,
+                    glyphs=self.glyphs,
+                    newest_first=newest_first,
+                    id="messages",
                 )
-            yield ReaderPane(keys=self.keys, tz=self._tz, glyphs=self.glyphs, id="reader")
+            yield ReaderPane(
+                keys=self.keys,
+                tz=self._tz,
+                glyphs=self.glyphs,
+                newest_first=newest_first,
+                id="reader",
+            )
         yield StatusBar(glyphs=self.glyphs, id="status")
 
     def on_mount(self) -> None:
@@ -568,6 +583,8 @@ class MailArchiveApp(App[None]):
         place = found.places.get((row.kind, row.id)) if found and row else None
         if place is not None:
             account_id, folder = place
+        elif row is not None and row.place is not None and self.folder is not None:
+            account_id, folder = self.folder.account, row.place  # A conversation's message.
         elif self.folder is not None:
             account_id, folder = self.folder.account, self.folder.name
         else:
@@ -598,8 +615,17 @@ class MailArchiveApp(App[None]):
 
     def on_message_list_highlighted(self, event: MessageList.Highlighted) -> None:
         """Show the cursor's message in the reader: its banner at once, its headers once read,
-        and its body once opened."""
+        and its body once opened; or, for a conversation's row, the thread view (#10)."""
         reader = self.query_one(ReaderPane)
+        if event.row is not None and event.row.messages > 1:
+            reader.show_conversation(event.row, self._folder_label(event.row))
+            self.run_worker(
+                self._open_conversation(event.row),
+                group="opening",
+                exclusive=True,
+                exit_on_error=False,
+            )
+            return
         reader.show(event.row, None, self._folder_label(event.row))
         if event.row is not None:
             self.run_worker(
@@ -646,6 +672,60 @@ class MailArchiveApp(App[None]):
                 raise
             except Exception as error:  # Search misses it until next time; the reader shows it.
                 logger.warning("an opened message couldn't be indexed: %s", type(error).__name__)
+
+    async def _open_conversation(self, row: Row) -> None:
+        """Open a conversation for the thread view: read its messages on the data thread, then
+        open each as one message is opened, the current one first, and index it for search."""
+        reader = self.query_one(ReaderPane)
+
+        def wanted() -> bool:
+            return reader.row is row
+
+        try:
+            members = await self.data.call(listing.conversation_rows, row.members, wanted=wanted)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # Shown in the reader, never as a traceback.
+            reader.show_body(row, Problem(f"its conversation can't be read ({error})"))
+            return
+        await reader.show_thread(row, members)
+        current = reader.current
+        first = [current] if current is not None else []
+        for member in [*first, *(each for each in reader.members if each is not current)]:
+            if not wanted():
+                return
+            if not reader.wants(row, member):
+                continue
+            try:
+                where = await self.data.call(locate, member.kind, member.id, wanted=wanted)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # Shown in its card, never as a traceback.
+                reader.show_message(row, member, Problem(f"it can't be found ({error})"))
+                continue
+            if where is None:
+                reader.show_message(row, member, Problem("it's gone since it was read"))
+                continue
+            worker = self.run_worker(
+                partial(self._read_message, where, wanted),
+                thread=True,
+                group="reading",
+                exit_on_error=False,
+            )
+            try:
+                result = await worker.wait()
+            except WorkerFailed as failed:  # A bug: said in its card, never as a traceback.
+                result = Problem(f"it couldn't be read ({type(failed.error).__name__})")
+            reader.show_message(row, member, result)
+            if isinstance(result, Loaded) and not where.indexed and wanted():
+                try:
+                    await self.data.call(index_opened, where, result.opened.raw)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:  # Search misses it until next time.
+                    logger.warning(
+                        "an opened message couldn't be indexed: %s", type(error).__name__
+                    )
 
     def _read_message(self, where: Where, wanted: Callable[[], bool]) -> Loaded | Problem | None:
         """Read and lay out a message, on a thread worker: never on the UI thread (D6).
@@ -704,7 +784,7 @@ class MailArchiveApp(App[None]):
         Returns:
             Whether the action can run now.
         """
-        if action in ("select", "open_message"):
+        if action in ("select", "open_message", "expand_thread", "collapse_thread"):
             return self.focused is self.query_one(MessageList)
         if action == "toggle_folds":
             return self.focused is self.query_one(ReaderPane)
@@ -713,14 +793,18 @@ class MailArchiveApp(App[None]):
         return True
 
     def _step(self, delta: int) -> None:
-        """Move to the next or previous item in the focused pane: a folder in the sidebar, else
-        a message."""
+        """Move to the next or previous item in the focused pane: a folder in the sidebar; in
+        the thread view, a message of the conversation, then the list's next row past its
+        last; else a message."""
         sidebar = self.query_one(Sidebar)
+        reader = self.query_one(ReaderPane)
         if self.focused is sidebar:
             if delta > 0:
                 sidebar.action_cursor_down()
             else:
                 sidebar.action_cursor_up()
+        elif self.focused is reader and reader.step(delta):
+            return
         else:
             self.query_one(MessageList).move(delta)
 
@@ -750,13 +834,23 @@ class MailArchiveApp(App[None]):
         messages.move_to(messages.rows - 1)
 
     def action_select(self) -> None:
-        """Select or deselect the cursor's message."""
+        """Select or deselect the cursor's message, or conversation."""
         self.query_one(MessageList).toggle_selection()
 
     def action_open_message(self) -> None:
         """Read the cursor's message: in the reader, which takes the list's place when narrow."""
         if self.query_one(MessageList).current is not None:
             self._go_to_pane("reader")
+
+    def action_expand_thread(self) -> None:
+        """Show the messages of the conversation the list's cursor is on (#10)."""
+        if not self.query_one(MessageList).expand_conversation():
+            self.bell()
+
+    def action_collapse_thread(self) -> None:
+        """Hide the expanded conversation's messages."""
+        if not self.query_one(MessageList).collapse_conversation():
+            self.bell()
 
     def action_clear(self) -> None:
         """Clear the selection; with none, close the search, which brings the folder back. In
@@ -972,8 +1066,8 @@ class MailArchiveApp(App[None]):
         chosen = self.focused is not self.query_one(ReaderPane) and bool(messages.selected)
         if chosen:
             keys = set(messages.selected)
-        else:
-            keys = {(row.kind, row.id)} if row is not None else set()
+        else:  # A conversation's row stands for every message of it (#10).
+            keys = set(row.keys) if row is not None else set()
         if not keys:
             return "Nothing to archive: no message is chosen."
         by_account: dict[str, list[int]] = {}

@@ -11,11 +11,14 @@ from pathlib import Path
 
 import pytest
 from textual.command import CommandPalette
-from textual.widgets import Header
+from textual.containers import VerticalScroll
+from textual.widgets import Header, Static
 
+from mail_archive.core import listing
 from mail_archive.core.db import CACHE, CACHE_FILE, connect, transaction
 from mail_archive.core.listing import SERVER, VAULT, Scope
-from mail_archive.core.state import Place
+from mail_archive.core.state import Place, attach_vault
+from mail_archive.core.vault import open_vault
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui import keys as keys_module
 from mail_archive.tui.app import MailArchiveApp
@@ -70,23 +73,35 @@ async def test_a_demo_run_shows_demo_in_the_header(demo_mailbox: DemoMailbox) ->
 async def test_the_first_inbox_opens_with_its_counts_and_first_message(
     demo_mailbox: DemoMailbox,
 ) -> None:
-    """At start, the first account's INBOX is open: the list shows its rows, the header its
-    counts, and the reader its newest message's banner and headers."""
+    """At start, the first account's INBOX is open: the list shows its rows, a conversation
+    once each (#10), the header its counts, and the reader its newest row: here a
+    conversation, its messages stacked."""
     app = app_on(demo_mailbox)
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot)
-        assert app.folder is not None
+        assert app.folder is not None and app.folder.source is not None
         assert (app.folder.account, app.folder.name) == ("personal", "INBOX")
         messages = app.query_one(MessageList)
         header = app.query_one(ListHeader).header
         assert header is not None
-        assert messages.rows == header.counts.messages + header.counts.only_copy
+        with closing(connect(demo_mailbox.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+            with attach_vault(cache, open_vault(demo_mailbox.vault_root)):
+                grouped = listing.size(cache, app.folder.source, Scope.ALL, conversations=True)
+                rows = listing.page(
+                    cache, app.folder.source, Scope.ALL, limit=1_000, conversations=True
+                )
+        assert messages.rows == grouped.rows < header.counts.messages + header.counts.only_copy
         reader = app.query_one(ReaderPane)
         assert reader.row is not None and reader.row == messages.current
+        assert reader.row.messages > 1 and reader.in_conversation
         text = "\n".join(screen_text(app))
         assert f"{header.counts.messages:,} emails · in your vault " in text
         assert "INBOX · Personal" in text
-        assert "From: " in text and "Subject: " in text
+        said = str(reader.query_one("#reader-headers", Static).content)
+        assert f"{reader.row.messages} messages in this conversation" in said
+        assert len(reader.members) == reader.row.messages
+        single = sum(row.messages for row in rows)
+        assert single >= header.counts.messages  # Each conversation holds its folder's rows.
 
 
 async def test_j_k_and_the_arrows_move_the_cursor_and_the_reader_follows(
@@ -116,16 +131,19 @@ async def test_j_k_and_the_arrows_move_the_cursor_and_the_reader_follows(
 
 
 async def test_x_and_space_select_and_escape_clears(demo_mailbox: DemoMailbox) -> None:
-    """x and space select or deselect the cursor's message, the status bar counts them, and
-    Esc clears the selection."""
+    """x and space select or deselect the cursor's message, or every message of the cursor's
+    conversation (#10); the status bar counts them, and Esc clears the selection."""
     app = app_on(demo_mailbox)
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot)
         messages = app.query_one(MessageList)
         await pilot.press("x", "j", "space", "j", "x", "k", "x")
         await settle(pilot)
-        assert len(messages.selected) == 2
-        assert "2 selected" in screen_text(app)[-1]
+        first, third = messages.row_at(0), messages.row_at(2)
+        assert first is not None and third is not None
+        wanted = {*first.keys, *third.keys}
+        assert messages.selected == wanted and len(wanted) > 2
+        assert f"{len(wanted)} selected" in screen_text(app)[-1]
         await pilot.press("escape")
         await settle(pilot)
         assert messages.selected == set()
@@ -272,7 +290,8 @@ async def test_j_and_k_in_the_sidebar_open_the_folders_they_land_on(
 
 
 async def test_question_mark_lists_the_keys_in_effect(demo_mailbox: DemoMailbox) -> None:
-    """? shows every action with its keys, and Esc closes it."""
+    """? shows every action with its keys, scrolling when they don't all fit, and Esc closes
+    it."""
     app = app_on(demo_mailbox)
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot)
@@ -280,6 +299,9 @@ async def test_question_mark_lists_the_keys_in_effect(demo_mailbox: DemoMailbox)
         await pilot.pause()
         assert isinstance(app.screen, HelpScreen)
         text = "\n".join(screen_text(app))
+        app.screen.query_one(VerticalScroll).scroll_end(animate=False)
+        await pilot.pause()
+        text += "\n" + "\n".join(screen_text(app))
         for action in ACTIONS:
             assert action.description in text, action.name
         assert re.search(r"j, ↓ +Next message", text)

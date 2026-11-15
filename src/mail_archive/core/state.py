@@ -358,7 +358,9 @@ SERVER_ON_SERVER = f"""(
 )"""  # noqa: S608 - built from constants
 
 
-def _vault_copy_on_server(*, outside_trash: bool) -> tuple[str, str, str, str]:
+def _vault_copy_on_server(
+    *, outside_trash: bool, v: str = "v", vf: str = "vf"
+) -> tuple[str, str, str, str]:
     """Build the tests for a present server copy of a vault row's message, one per way.
 
     It matches by identity, by provenance, by the archive journal, or, for a copy whose
@@ -367,6 +369,8 @@ def _vault_copy_on_server(*, outside_trash: bool) -> tuple[str, str, str, str]:
 
     Args:
         outside_trash: Whether only a copy outside the server's Trash counts.
+        v: The vault row's alias.
+        vf: Its folder's alias.
 
     Returns:
         A boolean SQL expression over ``v`` and ``vf`` for each way: by identity, by
@@ -375,32 +379,47 @@ def _vault_copy_on_server(*, outside_trash: bool) -> tuple[str, str, str, str]:
     # Matched by identity or Message-ID, a row's folder is read only to leave Trash out.
     folder = "JOIN folders g ON g.id = o.folder_id" if outside_trash else ""
     where = f"g.special_use IS NOT '{TRASH}'" if outside_trash else "1"
-    by_identity = f"""(v.identity IS NOT NULL AND EXISTS (
+    by_identity = f"""({v}.identity IS NOT NULL AND EXISTS (
         SELECT 1 FROM server_messages o {folder}
-        WHERE o.account = v.account AND o.identity = v.identity AND o.present = 1 AND {where}
+        WHERE o.account = {v}.account AND o.identity = {v}.identity AND o.present = 1 AND {where}
     ))"""  # noqa: S608 - built from constants
     by_provenance = f"""EXISTS (
         SELECT 1 FROM folders g JOIN server_messages o
-            ON o.folder_id = g.id AND o.uidvalidity = v.uidvalidity AND o.uid = v.uid
-        WHERE g.account = vf.account AND g.name = vf.name AND o.present = 1 AND {where}
+            ON o.folder_id = g.id AND o.uidvalidity = {v}.uidvalidity AND o.uid = {v}.uid
+        WHERE g.account = {vf}.account AND g.name = {vf}.name AND o.present = 1 AND {where}
     )"""  # noqa: S608 - built from constants
     # The archive's own item for the copy is its provenance, tested above: only the items that
     # link another UID to the copy are read further.
     by_journal = f"""EXISTS (
         SELECT 1 FROM {VAULT_SCHEMA}.job_items i
-            JOIN folders g ON g.account = v.account AND g.name = i.folder
+            JOIN folders g ON g.account = {v}.account AND g.name = i.folder
             JOIN server_messages o
                 ON o.folder_id = g.id AND o.uidvalidity = i.uidvalidity AND o.uid = i.uid
-        WHERE i.message = v.id AND i.state = 'done'
-            AND NOT (i.folder IS vf.name AND i.uidvalidity IS v.uidvalidity AND i.uid IS v.uid)
+        WHERE i.message = {v}.id AND i.state = 'done'
+            AND NOT (i.folder IS {vf}.name AND i.uidvalidity IS {v}.uidvalidity
+                AND i.uid IS {v}.uid)
             AND o.present = 1 AND {where}
     )"""  # noqa: S608 - built from constants
-    by_message_id = f"""(v.identity IS NULL AND v.message_id IS NOT NULL AND EXISTS (
+    by_message_id = f"""({v}.identity IS NULL AND {v}.message_id IS NOT NULL AND EXISTS (
         SELECT 1 FROM server_messages o {folder}
-        WHERE o.account = v.account AND o.message_id = v.message_id AND o.size = v.size
+        WHERE o.account = {v}.account AND o.message_id = {v}.message_id AND o.size = {v}.size
             AND o.present = 1 AND {where}
     ))"""  # noqa: S608 - built from constants
     return by_identity, by_provenance, by_journal, by_message_id
+
+
+def vault_copy_on_server(v: str, vf: str) -> str:
+    """Build :data:`VAULT_ON_SERVER` for a vault row of another alias, as a subquery that
+    compares two vault rows needs.
+
+    Args:
+        v: The vault row's alias.
+        vf: Its folder's alias.
+
+    Returns:
+        A boolean SQL expression over ``v`` and ``vf``.
+    """
+    return "(" + " OR ".join(_vault_copy_on_server(outside_trash=False, v=v, vf=vf)) + ")"
 
 
 (

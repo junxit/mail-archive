@@ -52,6 +52,18 @@ through ``safe_line()``, as Rich ``Text``.
 **Search results** (:func:`found`) are a search's hits read as rows, which the TUI's list shows
 in place of a folder's (#29); :func:`rows` reads any rows by their places.
 
+**Conversations (#10).** With ``conversations``, a folder lists each conversation once, at its
+newest row there in the scope, which carries the conversation's messages
+(:attr:`Row.members`) and who wrote them. A conversation is a thread of
+:mod:`mail_archive.core.conversations`, across the account's folders, Sent included: its
+messages are its present server rows, each message once, and its vault copies the server has no
+present copy of, as the All scope counts them, whatever the scope. In the All scope, a
+conversation with mail on the server in the folder shows at its newest such row; one whose mail
+there is only in the vault, at its newest vault copy. A row without a thread yet stands for a
+conversation of its own. :func:`conversation_rows` reads a conversation's messages as rows, with
+the folder each is in, for the thread view and the list's expanded conversation, so the count a
+row shows is the number of messages they show.
+
 Typical usage example:
 
     with attach_vault(cache, vault):
@@ -66,16 +78,18 @@ import json
 import re
 import sqlite3
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import tzinfo
 from enum import StrEnum
 from typing import NamedTuple
 
+from mail_archive.core.conversations import VAULT_THREAD
 from mail_archive.core.db import read_transaction
 from mail_archive.core.search import Query, search
 from mail_archive.core.state import (
     SERVER_BACKED_UP,
     SERVER_IN_VAULT,
+    VAULT_FOLDER_NAME,
     VAULT_ON_SERVER,
     VAULT_ONLY_COPY,
     VAULT_SCHEMA,
@@ -84,6 +98,7 @@ from mail_archive.core.state import (
     Sweep,
     server_row_states,
     sweeps,
+    vault_copy_on_server,
     vault_row_states,
 )
 from mail_archive.core.vault import RetiredAccount
@@ -184,6 +199,14 @@ class Row:
         starred: Whether it has ``\\Flagged``.
         attachment: Whether it has an attachment, as far as what was read of it says.
         state: Where it lives.
+        thread: Its conversation's thread id, in its account (#10), when the list shows
+            conversations; None for a row with no thread yet, and for a list that doesn't.
+        members: For a row that stands for its conversation, the conversation's messages,
+            oldest first; empty for a row that stands for one message.
+        senders: Who wrote them, each once, oldest first: a name (or None) and an address (or
+            None). Untrusted text (D20).
+        place: The folder a conversation's message is in, which may be another than the
+            list's, as :func:`conversation_rows` reads it; else None. Untrusted text.
     """
 
     kind: int
@@ -197,11 +220,30 @@ class Row:
     starred: bool
     attachment: bool
     state: MessageState
+    thread: int | None = None
+    members: tuple[Edge, ...] = ()
+    senders: tuple[tuple[str | None, str | None], ...] = ()
+    place: str | None = None
 
     @property
     def edge(self) -> Edge:
         """Its place in the list's order."""
         return Edge(self.internal_date, self.kind, self.id)
+
+    @property
+    def messages(self) -> int:
+        """How many messages it stands for: its conversation's, or 1."""
+        return len(self.members) or 1
+
+    @property
+    def keys(self) -> tuple[tuple[int, int], ...]:
+        """Each message it stands for, as ``(kind, id)``: for a conversation's row, every
+        message of the conversation, so that choosing it chooses all of them; else itself.
+        Each message is named once, as the conversation names it: a vault copy on the server,
+        by its server row."""
+        if self.messages > 1:
+            return tuple((edge.kind, edge.id) for edge in self.members)
+        return ((self.kind, self.id),)
 
 
 @dataclass(frozen=True, slots=True)
@@ -304,12 +346,18 @@ class _Side:
         rows: The FROM clause, which names the side's row ``s`` or ``v``.
         where: The condition every row meets.
         params: The condition's named parameters.
+        leader: What a row the list shows meets besides: with conversations, that it is its
+            conversation's newest on the side (#10); else always true.
+        key: With conversations, its conversation's key, the same for every row of it on the
+            side and another for each row without a thread; else None.
     """
 
     kind: int
     rows: str
     where: str
     params: dict[str, object]
+    leader: str = "1"
+    key: str | None = None
 
     @property
     def alias(self) -> str:
@@ -325,69 +373,188 @@ def _labeled(column: str) -> str:
     )
 
 
-def _server_side(source: Source) -> _Side | None:
+def _earlier(a: str, b: str) -> str:
+    """Build the test that row ``a`` comes before row ``b`` of the same side in the list's
+    order: newer, or as new and a later row; dated before undated.
+
+    Returns:
+        A boolean SQL expression.
+    """
+    return (
+        f"({a}.internal_date > {b}.internal_date"
+        f" OR ({a}.internal_date IS {b}.internal_date AND {a}.id > {b}.id)"
+        f" OR ({b}.internal_date IS NULL AND {a}.internal_date IS NOT NULL))"
+    )
+
+
+def _server_view(source: Source, alias: str) -> list[str]:
+    """The conditions a Gmail view's label or flag puts on a server row."""
+    where = []
+    if source.label is not None:
+        where.append(_labeled(f"{alias}.labels"))
+    if source.flag is not None:
+        where.append(f"instr({alias}.flags, :flag) > 0")
+    return where
+
+
+def _server_side(source: Source, *, conversations: bool = False) -> _Side | None:
     """The server side of a folder: its present rows, with a view's label or flag.
+
+    Args:
+        source: The folder.
+        conversations: Show each conversation once, at its newest row.
 
     Returns:
         The side, or None when the server lists no such folder, or the account is retired.
     """
     if source.server_folder is None or source.retired:
         return None
-    where = ["s.folder_id = :server_folder", "s.present = 1"]
+    where = ["s.folder_id = :server_folder", "s.present = 1", *_server_view(source, "s")]
     params: dict[str, object] = {"server_folder": source.server_folder}
     if source.label is not None:
-        where.append(_labeled("s.labels"))
         params["label"] = source.label
     if source.flag is not None:
-        where.append("instr(s.flags, :flag) > 0")
         params["flag"] = json.dumps(source.flag)
+    leader, key = "1", None
+    if conversations:
+        newer = " AND ".join(
+            [
+                "s2.folder_id = s.folder_id",
+                "s2.thread = s.thread",
+                "s2.present = 1",
+                *_server_view(source, "s2"),
+                _earlier("s2", "s"),
+            ]
+        )
+        leader = (
+            f"(s.thread IS NULL OR NOT EXISTS (SELECT 1 FROM server_messages s2 WHERE {newer}))"  # noqa: S608
+        )
+        key = "coalesce(s.thread, -s.id)"
     return _Side(
         SERVER,
         "server_messages s JOIN folders f ON f.id = s.folder_id",
         " AND ".join(where),
         params,
+        leader,
+        key,
     )
 
 
-def _vault_side(source: Source, *, only_off_server: bool) -> _Side | None:
+def _vault_view(source: Source, alias: str, *, indexed: bool = True) -> list[str] | None:
+    """The conditions a folder puts on a vault row: archived from it, with its file there, and
+    a view's label or flag.
+
+    Args:
+        source: The folder.
+        alias: The vault row's alias.
+        indexed: Let SQLite read the row through an index of its folder. Off, for a row found
+            another way, such as by its identity, the folder is only checked (SQLite's unary
+            ``+``), so that the folder's index isn't read in its place.
+
+    Returns:
+        The conditions; None when no vault file's name carries the view's flag.
+    """
+    folder = f"{alias}.folder_id" if indexed else f"+{alias}.folder_id"
+    if len(source.vault_folders) == 1:
+        where = [f"{folder} = :vault_folder"]
+    else:  # Rare: a folder rebuild-index found again, beside the one archiving made.
+        where = [f"{folder} IN (SELECT value FROM json_each(:vault_folders))"]  # noqa: S608
+    where.append(f"{alias}.missing_since IS NULL")
+    if source.label is not None:
+        where.append(_labeled(f"{alias}.labels"))
+    if source.flag is not None:
+        if _LETTERS.get(source.flag) is None:
+            return None
+        where.append(f"{alias}.file_name GLOB :glob")
+    return where
+
+
+def _vault_side(
+    source: Source, *, only_off_server: bool, conversations: bool = False
+) -> _Side | None:
     """The vault side of a folder: the copies archived from it whose files are there.
+
+    With conversations, a copy shows only as its conversation's newest copy on the side, and,
+    when only the copies off the server show, only while its conversation has no present row
+    on the folder's server side, where the conversation shows instead.
 
     Args:
         source: The folder.
         only_off_server: Keep only the copies the server has no present copy of.
+        conversations: Show each conversation once, at its newest row.
 
     Returns:
         The side, or None when the vault has no copies from the folder.
     """
     if not source.vault_folders:
         return None
+    where = _vault_view(source, "v")
+    if where is None:
+        return None  # No vault file's name carries such a flag.
+    params: dict[str, object] = {}
     if len(source.vault_folders) == 1:
-        where = ["v.folder_id = :vault_folder"]
-        params: dict[str, object] = {"vault_folder": source.vault_folders[0]}
-    else:  # Rare: a folder rebuild-index found again, beside the one archiving made.
-        where = ["v.folder_id IN (SELECT value FROM json_each(:vault_folders))"]
-        params = {"vault_folders": json.dumps(list(source.vault_folders))}
-    where.append("v.missing_since IS NULL")
+        params["vault_folder"] = source.vault_folders[0]
+    else:
+        params["vault_folders"] = json.dumps(list(source.vault_folders))
     if source.label is not None:
-        where.append(_labeled("v.labels"))
         params["label"] = source.label
     if source.flag is not None:
-        letter = _LETTERS.get(source.flag)
-        if letter is None:
-            return None  # No vault file's name carries such a flag.
-        where.append("v.file_name GLOB :glob")
-        params["glob"] = f"*[:;]2,*{letter}*"
+        params["glob"] = f"*[:;]2,*{_LETTERS[source.flag]}*"
     if only_off_server:
         where.append(f"NOT {VAULT_ON_SERVER}")
+    leader, key = "1", None
+    if conversations:
+        if only_off_server and source.server_folder is not None:
+            shown = " AND ".join(
+                [
+                    f"s2.thread = {VAULT_THREAD}",
+                    "s2.folder_id = :server_folder",
+                    "s2.present = 1",
+                    *_server_view(source, "s2"),
+                ]
+            )
+            where.append(f"NOT EXISTS (SELECT 1 FROM server_messages s2 WHERE {shown})")  # noqa: S608
+            params["server_folder"] = source.server_folder
+            if source.flag is not None:
+                params["flag"] = json.dumps(source.flag)
+        others = [
+            "v2.id <> v.id",
+            *(_vault_view(source, "v2", indexed=False) or []),
+            _earlier("v2", "v"),
+        ]
+        if only_off_server:
+            others.append(f"NOT {vault_copy_on_server('v2', 'vf2')}")
+        newer = " AND ".join(others)
+        # From the thread's rows to their copies, in that order (CROSS JOIN, which SQLite never
+        # reorders): reading the folder's copies first would read all of them for each row.
+        by_identity = f"""NOT EXISTS (
+            SELECT 1 FROM server_messages o2
+                CROSS JOIN {VAULT_SCHEMA}.messages v2
+                    ON v2.account = o2.account AND v2.identity = o2.identity
+                CROSS JOIN {VAULT_SCHEMA}.folders vf2 ON vf2.id = v2.folder_id
+            WHERE o2.thread = {VAULT_THREAD} AND {newer}
+        )"""  # noqa: S608 - built from constants
+        by_provenance = f"""NOT EXISTS (
+            SELECT 1 FROM server_messages o2 CROSS JOIN folders g2 ON g2.id = o2.folder_id
+                CROSS JOIN {VAULT_SCHEMA}.folders vf2
+                    ON vf2.account = g2.account AND vf2.name = g2.name
+                CROSS JOIN {VAULT_SCHEMA}.messages v2 ON v2.folder_id = vf2.id
+                    AND v2.uidvalidity = o2.uidvalidity AND v2.uid = o2.uid
+            WHERE o2.thread = {VAULT_THREAD} AND {newer}
+        )"""  # noqa: S608 - built from constants
+        leader = f"({VAULT_THREAD} IS NULL OR ({by_identity} AND {by_provenance}))"
+        key = f"coalesce({VAULT_THREAD}, -v.id)"
     return _Side(
         VAULT,
         f"{VAULT_SCHEMA}.messages v JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id",
         " AND ".join(where),
         params,
+        leader,
+        key,
     )
 
 
-def _sides(source: Source, scope: Scope) -> list[_Side]:
+def _sides(source: Source, scope: Scope, *, conversations: bool = False) -> list[_Side]:
     """The sides a scope reads.
 
     Returns:
@@ -395,11 +562,11 @@ def _sides(source: Source, scope: Scope) -> list[_Side]:
     """
     sides: list[_Side | None] = []
     if scope is not Scope.VAULT:
-        sides.append(_server_side(source))
+        sides.append(_server_side(source, conversations=conversations))
     if scope is not Scope.SERVER:
         # A retired account's server rows show nowhere, so All has every copy (D7).
         off_server = scope is Scope.ALL and not source.retired
-        sides.append(_vault_side(source, only_off_server=off_server))
+        sides.append(_vault_side(source, only_off_server=off_server, conversations=conversations))
     return [side for side in sides if side is not None]
 
 
@@ -437,7 +604,7 @@ def _read(
     a = side.alias
     statement = (
         f"SELECT {a}.internal_date, {a}.id FROM {side.rows} "  # noqa: S608 - built from constants
-        f"WHERE {side.where} AND {condition} ORDER BY {order} LIMIT :limit"
+        f"WHERE {side.where} AND {condition} AND {side.leader} ORDER BY {order} LIMIT :limit"
     )
     rows = cache.execute(statement, {**side.params, **params, "limit": limit})
     return [Edge(date, side.kind, row_id) for date, row_id in rows]
@@ -589,7 +756,7 @@ def _at(
         parts = [
             f"SELECT {side.kind} AS kind, {side.alias}.id AS id, "  # noqa: S608 - constants
             f"{side.alias}.internal_date AS date FROM {side.rows} "
-            f"WHERE {side.where} AND {side.alias}.internal_date IS NOT NULL"
+            f"WHERE {side.where} AND {side.alias}.internal_date IS NOT NULL AND {side.leader}"
             for side in sides
         ]
         order = "date DESC, kind ASC, id DESC"
@@ -597,7 +764,8 @@ def _at(
     else:
         parts = [
             f"SELECT {side.kind} AS kind, {side.alias}.id AS id, NULL AS date "  # noqa: S608
-            f"FROM {side.rows} WHERE {side.where} AND {side.alias}.internal_date IS NULL"
+            f"FROM {side.rows} WHERE {side.where} AND {side.alias}.internal_date IS NULL "
+            f"AND {side.leader}"
             for side in sides
         ]
         order = "kind ASC, id DESC"
@@ -625,6 +793,7 @@ def page(
     offset: int | None = None,
     size: Size | None = None,
     limit: int = PAGE,
+    conversations: bool = False,
 ) -> list[Row]:
     """Read a page of a folder's rows, in the list's order, with their states.
 
@@ -642,6 +811,8 @@ def page(
         size: The folder's size in the scope, from :func:`size`, which an offset needs; read
             again when not given.
         limit: The most rows.
+        conversations: List each conversation once, at its newest row, with its messages
+            (#10). ``size`` must then be counted the same way.
 
     Returns:
         The rows, in order: fewer than ``limit`` at an end of the folder.
@@ -654,7 +825,7 @@ def page(
         raise ValueError("a page starts after an edge, ends before one, or is at an offset")
     if limit < 1 or (offset is not None and offset < 0):
         raise ValueError(f"no page with limit {limit} and offset {offset}")
-    sides = _sides(source, scope)
+    sides = _sides(source, scope, conversations=conversations)
     with read_transaction(cache):
         if before is not None:
             edges = _merge_before(cache, sides, before, limit)
@@ -663,11 +834,17 @@ def page(
             edges = _at(cache, sides, known, offset, limit)
         else:
             edges = _merge_after(cache, sides, after, limit)
-        return _rows(cache, edges)
+        found = _rows(cache, edges)
+        return _with_conversations(cache, found, source) if conversations else found
 
 
 def last_page(
-    cache: sqlite3.Connection, source: Source, scope: Scope, *, limit: int = PAGE
+    cache: sqlite3.Connection,
+    source: Source,
+    scope: Scope,
+    *,
+    limit: int = PAGE,
+    conversations: bool = False,
 ) -> list[Row]:
     """Read the last rows of a folder, in the list's order: the oldest, then the undated.
 
@@ -676,39 +853,49 @@ def last_page(
         source: The folder.
         scope: Which of its rows.
         limit: The most rows.
+        conversations: List each conversation once, as :func:`page` does.
 
     Returns:
         The rows, in order.
     """
-    sides = _sides(source, scope)
+    sides = _sides(source, scope, conversations=conversations)
     with read_transaction(cache):
-        return _rows(cache, _merge_before(cache, sides, None, limit))
+        found = _rows(cache, _merge_before(cache, sides, None, limit))
+        return _with_conversations(cache, found, source) if conversations else found
 
 
-def size(cache: sqlite3.Connection, source: Source, scope: Scope) -> Size:
+def size(
+    cache: sqlite3.Connection, source: Source, scope: Scope, *, conversations: bool = False
+) -> Size:
     """Count a folder's rows in a scope, the list's length.
 
     Args:
         cache: The header cache, with ``vault.db`` attached.
         source: The folder.
         scope: Which of its rows.
+        conversations: Count each conversation once, as :func:`page` lists them.
 
     Returns:
         How many rows it lists, and how many of them are dated.
     """
     with read_transaction(cache):
-        return _size(cache, _sides(source, scope))
+        return _size(cache, _sides(source, scope, conversations=conversations))
 
 
 def _size(cache: sqlite3.Connection, sides: Sequence[_Side]) -> Size:
-    """Count the rows of some sides."""
+    """Count the rows of some sides: with conversations, their conversations, each of which
+    shows once, dated when any of its rows is, since a dated row comes before an undated one."""
     rows = dated = 0
     for side in sides:
         a = side.alias
-        statement = (
-            f"SELECT count(*), count({a}.internal_date) FROM {side.rows} "  # noqa: S608
-            f"WHERE {side.where}"
-        )
+        if side.key is None:
+            counted = f"count(*), count({a}.internal_date)"
+        else:
+            counted = (
+                f"count(DISTINCT {side.key}), "
+                f"count(DISTINCT CASE WHEN {a}.internal_date IS NOT NULL THEN {side.key} END)"
+            )
+        statement = f"SELECT {counted} FROM {side.rows} WHERE {side.where}"  # noqa: S608
         each, each_dated = cache.execute(statement, side.params).fetchone()
         rows += each
         dated += each_dated
@@ -849,6 +1036,183 @@ def rows(cache: sqlite3.Connection, edges: Sequence[Edge]) -> list[Row]:
     """
     with read_transaction(cache):
         return _rows(cache, edges)
+
+
+# --- Conversations (#10) ------------------------------------------------------------------------
+
+#: The present server rows of some threads (``:threads``, a JSON list), with each one's key: its
+#: identity, which every copy of its message shares, else its own; and whether it is in the
+#: folder ``:prefer``, whose copy of a message stands for it.
+_SERVER_MEMBERS = """
+SELECT s.thread, s.id, s.internal_date, coalesce(s.internal_date, s.date),
+    coalesce(s.identity, 's' || s.id), s.folder_id IS :prefer, s.from_name, s.from_address
+FROM server_messages s
+WHERE s.thread IN (SELECT value FROM json_each(:threads)) AND s.present = 1
+"""
+
+#: The vault copies of some threads' messages that the server has no present copy of, found
+#: through their rows no longer present, by identity or provenance, as their threads are
+#: (:data:`~mail_archive.core.conversations.VAULT_THREAD`); with each one's key, as above.
+_VAULT_MEMBERS = f"""
+SELECT o.thread, v.id, v.internal_date, coalesce(v.internal_date, o.internal_date, o.date),
+    coalesce(v.identity, 'v' || v.id), o.from_name, o.from_address
+FROM server_messages o
+    JOIN {VAULT_SCHEMA}.messages v ON v.account = o.account AND v.identity = o.identity
+    JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id
+WHERE o.thread IN (SELECT value FROM json_each(:threads)) AND o.present = 0
+    AND o.identity IS NOT NULL AND v.missing_since IS NULL AND NOT {VAULT_ON_SERVER}
+UNION
+SELECT o.thread, v.id, v.internal_date, coalesce(v.internal_date, o.internal_date, o.date),
+    coalesce(v.identity, 'v' || v.id), o.from_name, o.from_address
+FROM server_messages o JOIN folders g ON g.id = o.folder_id
+    JOIN {VAULT_SCHEMA}.folders vf ON vf.account = g.account AND vf.name = g.name
+    JOIN {VAULT_SCHEMA}.messages v
+        ON v.folder_id = vf.id AND v.uidvalidity = o.uidvalidity AND v.uid = o.uid
+WHERE o.thread IN (SELECT value FROM json_each(:threads)) AND o.present = 0
+    AND v.missing_since IS NULL AND NOT {VAULT_ON_SERVER}
+"""  # noqa: S608 - built from constants
+
+
+@dataclass(frozen=True, slots=True)
+class _Members:
+    """A conversation's messages, oldest first, and who wrote them, each once."""
+
+    edges: tuple[Edge, ...]
+    senders: tuple[tuple[str | None, str | None], ...]
+
+
+def _conversations(
+    cache: sqlite3.Connection, threads: Iterable[int], prefer: int | None
+) -> dict[int, _Members]:
+    """Read some conversations' messages: each thread's present server rows, a message once,
+    and its vault copies the server has no present copy of, as the All scope counts them.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached.
+        threads: The threads.
+        prefer: The folder whose copy of a message stands for it, as the list's own; None for
+            the first copy.
+
+    Returns:
+        Each thread's messages, by its id; none for a thread with none.
+    """
+    listed = sorted(set(threads))
+    if not listed:
+        return {}
+    params = {"threads": json.dumps(listed), "prefer": prefer}
+    # Each thread's messages by key: how its copy was chosen, its order, its place and sender.
+    found: dict[int, dict[str, tuple[tuple[bool, int], tuple[bool, int, int, int], Edge, tuple]]]
+    found = {}
+    for thread, row_id, internal, shown, key, preferred, name, address in cache.execute(
+        _SERVER_MEMBERS, params
+    ):
+        chosen = found.setdefault(thread, {})
+        rank = (not preferred, row_id)
+        held = chosen.get(key)
+        if held is None or rank < held[0]:
+            order = (shown is None, shown or 0, SERVER, row_id)
+            chosen[key] = (rank, order, Edge(internal, SERVER, row_id), (name, address))
+    copies = sorted(cache.execute(_VAULT_MEMBERS, params), key=lambda each: each[1])
+    for thread, row_id, internal, shown, key, name, address in copies:
+        chosen = found.setdefault(thread, {})
+        if key not in chosen:
+            order = (shown is None, shown or 0, VAULT, row_id)
+            chosen[key] = ((False, row_id), order, Edge(internal, VAULT, row_id), (name, address))
+    result: dict[int, _Members] = {}
+    for thread, chosen in found.items():
+        ordered = sorted(chosen.values(), key=lambda each: each[1])
+        senders: list[tuple[str | None, str | None]] = []
+        seen: set[str] = set()
+        for *_, (name, address) in ordered:
+            mark = address or (" ".join(name.split()).casefold() if name else None)
+            if mark and mark not in seen:
+                seen.add(mark)
+                senders.append((name, address))
+        result[thread] = _Members(tuple(each[2] for each in ordered), tuple(senders))
+    return result
+
+
+def _with_conversations(cache: sqlite3.Connection, found: list[Row], source: Source) -> list[Row]:
+    """Give each row its conversation: its thread, the thread's messages and their senders."""
+    threads: dict[tuple[int, int], int] = {}
+    server_ids = [row.id for row in found if row.kind == SERVER]
+    vault_ids = [row.id for row in found if row.kind == VAULT]
+    if server_ids:
+        for row_id, thread in cache.execute(
+            "SELECT id, thread FROM server_messages "
+            "WHERE id IN (SELECT value FROM json_each(?)) AND thread IS NOT NULL",
+            (json.dumps(server_ids),),
+        ):
+            threads[SERVER, row_id] = thread
+    if vault_ids:
+        statement = f"""
+            SELECT v.id, {VAULT_THREAD}
+            FROM {VAULT_SCHEMA}.messages v JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id
+            WHERE v.id IN (SELECT value FROM json_each(?))
+            """  # noqa: S608 - built from constants
+        for row_id, thread in cache.execute(statement, (json.dumps(vault_ids),)):
+            if thread is not None:
+                threads[VAULT, row_id] = thread
+    members = _conversations(cache, threads.values(), source.server_folder)
+    shown = []
+    for row in found:
+        thread = threads.get((row.kind, row.id))
+        held = members.get(thread) if thread is not None else None
+        if held is None:
+            shown.append(row)
+        else:
+            shown.append(replace(row, thread=thread, members=held.edges, senders=held.senders))
+    return shown
+
+
+def conversation_rows(cache: sqlite3.Connection, members: Sequence[Edge]) -> list[Row]:
+    """Read a conversation's messages as rows, in that order, each with the folder it is in, on
+    one snapshot: what the thread view and the list's expanded conversation show.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached.
+        members: The messages, such as a row's :attr:`Row.members`.
+
+    Returns:
+        The rows; one that is gone is left out.
+    """
+    with read_transaction(cache):
+        found = _rows(cache, members)
+        server_ids = [row.id for row in found if row.kind == SERVER]
+        vault_ids = [row.id for row in found if row.kind == VAULT]
+        places: dict[tuple[int, int], str] = {}
+        if server_ids:
+            for row_id, name in cache.execute(
+                "SELECT s.id, f.name FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+                "WHERE s.id IN (SELECT value FROM json_each(?))",
+                (json.dumps(server_ids),),
+            ):
+                places[SERVER, row_id] = name
+        if vault_ids:
+            statement = f"""
+                SELECT v.id, {VAULT_FOLDER_NAME} FROM {VAULT_SCHEMA}.messages v
+                    JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id
+                WHERE v.id IN (SELECT value FROM json_each(?))
+                """  # noqa: S608 - built from constants
+            for row_id, name in cache.execute(statement, (json.dumps(vault_ids),)):
+                places[VAULT, row_id] = name
+    return [replace(row, place=places.get((row.kind, row.id))) for row in found]
+
+
+def conversation(cache: sqlite3.Connection, thread: int, *, folder: int | None = None) -> list[Row]:
+    """Read a conversation's messages as rows, oldest first, as a row of it would list them.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached.
+        thread: Its thread id.
+        folder: The folder whose copy of a message stands for it; None for the first copy.
+
+    Returns:
+        The rows, each with the folder it is in; none for a thread with no messages.
+    """
+    with read_transaction(cache):
+        members = _conversations(cache, (thread,), folder).get(thread)
+        return conversation_rows(cache, members.edges) if members is not None else []
 
 
 def server_ids(cache: sqlite3.Connection, source: Source) -> list[int]:

@@ -89,9 +89,10 @@ Another try at unreadable headers, a check that a new vault's drive is mounted, 
 | [#94](https://github.com/junxit/mail-archive/issues/94) | TUI: show sender and subject for vault copies the cache doesn't know | [#6](https://github.com/junxit/mail-archive/issues/6), [#7](https://github.com/junxit/mail-archive/issues/7) | nothing yet |
 | [#33](https://github.com/junxit/mail-archive/issues/33) | Vault bin: remove from vault, restore and purge | [#8](https://github.com/junxit/mail-archive/issues/8) | [#9](https://github.com/junxit/mail-archive/issues/9), [#20](https://github.com/junxit/mail-archive/issues/20) |
 | [#9](https://github.com/junxit/mail-archive/issues/9) | Server writes: flags, move, delete, append and undo | [#8](https://github.com/junxit/mail-archive/issues/8), [#29](https://github.com/junxit/mail-archive/issues/29), [#33](https://github.com/junxit/mail-archive/issues/33) | [#14](https://github.com/junxit/mail-archive/issues/14), [#18](https://github.com/junxit/mail-archive/issues/18) |
-| [#10](https://github.com/junxit/mail-archive/issues/10) | Conversations: JWZ threading and thread view | [#8](https://github.com/junxit/mail-archive/issues/8) | [#11](https://github.com/junxit/mail-archive/issues/11), [#12](https://github.com/junxit/mail-archive/issues/12), [#19](https://github.com/junxit/mail-archive/issues/19), [#22](https://github.com/junxit/mail-archive/issues/22) |
+| [#10](https://github.com/junxit/mail-archive/issues/10) | Conversations: JWZ threading and thread view | [#8](https://github.com/junxit/mail-archive/issues/8) | [#11](https://github.com/junxit/mail-archive/issues/11), [#12](https://github.com/junxit/mail-archive/issues/12), [#19](https://github.com/junxit/mail-archive/issues/19), [#22](https://github.com/junxit/mail-archive/issues/22), [#103](https://github.com/junxit/mail-archive/issues/103), [#104](https://github.com/junxit/mail-archive/issues/104) |
 | [#11](https://github.com/junxit/mail-archive/issues/11) | Explorer: browse by date, sender and conversation | [#10](https://github.com/junxit/mail-archive/issues/10) | nothing yet |
 | [#12](https://github.com/junxit/mail-archive/issues/12) | Unified inbox, account colors and saved views | [#10](https://github.com/junxit/mail-archive/issues/10) | [#17](https://github.com/junxit/mail-archive/issues/17), [#23](https://github.com/junxit/mail-archive/issues/23), [#32](https://github.com/junxit/mail-archive/issues/32) |
+| [#103](https://github.com/junxit/mail-archive/issues/103) | Conversations: thread vault copies the header cache has no row for | [#10](https://github.com/junxit/mail-archive/issues/10) | nothing yet |
 | [#13](https://github.com/junxit/mail-archive/issues/13) | Live updates: IDLE and periodic sync | [#29](https://github.com/junxit/mail-archive/issues/29) | [#25](https://github.com/junxit/mail-archive/issues/25) |
 | [#34](https://github.com/junxit/mail-archive/issues/34) | Server auto-detection | [#30](https://github.com/junxit/mail-archive/issues/30) | nothing yet |
 
@@ -125,6 +126,7 @@ Pick in any order once each ticket's dependencies are merged. Rows are in build 
 |---|---|---|---|
 | [#21](https://github.com/junxit/mail-archive/issues/21) | Link safety, sender checks and tracker badges | [#8](https://github.com/junxit/mail-archive/issues/8) | nothing yet |
 | [#22](https://github.com/junxit/mail-archive/issues/22) | Chat view | [#10](https://github.com/junxit/mail-archive/issues/10) | nothing yet |
+| [#104](https://github.com/junxit/mail-archive/issues/104) | Conversations: a setting for JWZ's subject fallback | [#10](https://github.com/junxit/mail-archive/issues/10) | nothing yet |
 | [#23](https://github.com/junxit/mail-archive/issues/23) | Insights | [#12](https://github.com/junxit/mail-archive/issues/12) | nothing yet |
 | [#24](https://github.com/junxit/mail-archive/issues/24) | Contacts | [#19](https://github.com/junxit/mail-archive/issues/19) | nothing yet |
 | [#32](https://github.com/junxit/mail-archive/issues/32) | Tags and Auto Tags | [#12](https://github.com/junxit/mail-archive/issues/12) | nothing yet |
@@ -176,6 +178,7 @@ flowchart LR
         T12["12. Unified inbox and views"]
         T13["13. Live updates"]
         T34["34. Server auto-detection"]
+        T103["103. Vault copies in their threads"]
     end
     subgraph Phase3["Phase 3: Clear the server safely"]
         T14["14. Archive and delete engine"]
@@ -197,6 +200,7 @@ flowchart LR
         T32["32. Tags and Auto Tags"]
         T25["25. Background service"]
         T26["26. OAuth2"]
+        T104["104. Subject fallback setting"]
     end
     T1 --> T3
     T2 --> T3
@@ -221,6 +225,8 @@ flowchart LR
     T8 --> T10
     T10 --> T11
     T10 --> T12
+    T10 --> T103
+    T10 --> T104
     T29 --> T13
     T9 --> T14
     T14 --> T15
@@ -290,10 +296,10 @@ login, builds on #55 and #62, so it can start once #62 is merged.
 |---|---|
 | Server writes and safe deletion | #33 → #9 (also needs #29) → #14 → #15 → #16; #14 → #31 |
 | Compose | #9 → #18 → #19 (also needs #10) → #20 (also needs #33) |
-| Conversations and views | #10 → #11 and #12; #12 → #17, #23 and #32 |
+| Conversations and views | #10 → #11, #12 and #103; #12 → #17, #23 and #32 |
 | Live updates | #13 (after #29) → #25 |
 | Account setup | #34, after #30 |
-| Extras that need only Phase 1 or #10 | #21 after #8, #22 after #10 |
+| Extras that need only Phase 1 or #10 | #21 after #8, #22 and #104 after #10 |
 | The rest of Phase 5 | #24 after #19, #26 after #18 |
 
 #65, which fetches a minimal row's headers again, builds only on #56, so it can start once #56 is

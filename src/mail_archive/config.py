@@ -111,7 +111,13 @@ _SETTINGS = (
     "prefer_html",
     "body_cache_mb",
     "sync_minutes",
+    "thread_order",
 )
+
+type ThreadOrder = Literal["oldest", "newest"]
+
+THREAD_ORDERS: tuple[ThreadOrder, ...] = ("oldest", "newest")
+"""How a conversation's messages run in the thread view (#10): oldest first, or newest first."""
 
 #: How much the On Demand cache keeps by default, in megabytes (docs/PLAN.md §5.3).
 DEFAULT_BODY_CACHE_MB = 500
@@ -218,6 +224,8 @@ class Config:
             keeps, in megabytes (10^6 bytes); 0 keeps none.
         sync_minutes: How often the open TUI syncs every account, in minutes; new INBOX mail
             comes sooner, through IDLE (#13).
+        thread_order: How a conversation's messages run in the thread view and the list's
+            expanded conversation: ``oldest`` first, or ``newest`` first.
         warnings: Problems worth telling the user about that don't stop the app.
     """
 
@@ -230,6 +238,7 @@ class Config:
     prefer_html: bool = False
     body_cache_mb: int = DEFAULT_BODY_CACHE_MB
     sync_minutes: int = DEFAULT_SYNC_MINUTES
+    thread_order: ThreadOrder = "oldest"
     warnings: tuple[str, ...] = ()
 
     @property
@@ -935,6 +944,7 @@ def _from_data(
         prefer_html=_prefer_html(data.get("prefer_html", False), path),
         body_cache_mb=_body_cache_mb(data.get("body_cache_mb", DEFAULT_BODY_CACHE_MB), path),
         sync_minutes=_sync_minutes(data.get("sync_minutes", DEFAULT_SYNC_MINUTES), path),
+        thread_order=_thread_order(data.get("thread_order", "oldest"), path),
     )
 
 
@@ -952,6 +962,14 @@ def _prefer_html(value: object, path: Path) -> bool:
     if not isinstance(value, bool):
         raise ConfigError(path, "prefer_html", f"must be true or false, not {_kind(value)}")
     return value
+
+
+def _thread_order(value: object, path: Path) -> ThreadOrder:
+    for order in THREAD_ORDERS:
+        if value == order:
+            return order
+    shown = repr(value) if isinstance(value, str) else _kind(value)
+    raise ConfigError(path, "thread_order", f'must be "oldest" or "newest", not {shown}')
 
 
 def _body_cache_mb(value: object, path: Path) -> int:

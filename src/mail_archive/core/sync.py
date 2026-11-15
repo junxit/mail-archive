@@ -82,6 +82,13 @@ show Trash or Spam over IMAP, mail there can't be counted, and no sweep is compl
 while All Mail, Trash or Spam holds exactly one of :data:`GMAIL_FOLDER_LIMITS`, the counts that
 Gmail's "Folder size limits" setting can cut a folder to, hiding its older mail.
 
+**Conversations (#10).** After each folder, and once more as the run ends, the rows it wrote
+are threaded into conversations (:func:`mail_archive.core.conversations.update`), which
+recomputes only the threads they touch. A row whose headers are written again, as the daily
+retry or a message back in a folder writes them, is threaded again. Threading never fails a
+sync: should it fail, the rows wait for the next one, and the list shows each as a conversation
+of its own meanwhile.
+
 **Interruptions.** Every write is a transaction, so Ctrl-C, or an exception raised by the
 progress callback to cancel, leaves the cache consistent. What was fetched stays; the folder
 in hand stays stale and is finished by the next sync.
@@ -110,6 +117,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from mail_archive.core import conversations
 from mail_archive.core.db import transaction
 from mail_archive.core.identity import message_identity, normalize_address, normalize_message_id
 from mail_archive.core.imap import ImapCommandError, ImapConnectionError, ImapError, ImapSession
@@ -534,7 +542,8 @@ class _Snapshot:
 # Writes a header row or a minimal row. A row the cache already has under the same UID, which
 # is no longer present, is overwritten, and present again; it keeps the sha256 of its bytes, if
 # known, since a message's bytes never change under its UID, and stays marked renumbered if it
-# was (migrations/cache/0005_link_by_bytes.sql).
+# was (migrations/cache/0005_link_by_bytes.sql). It is threaded again, as a minimal row may have
+# become a header row, with References (0007).
 _INSERT = """
 INSERT INTO server_messages (
     account, folder_id, uidvalidity, uid, identity, message_id, gm_msgid, gm_thrid, labels,
@@ -573,7 +582,8 @@ ON CONFLICT (folder_id, uidvalidity, uid) DO UPDATE SET
     unreadable_headers = excluded.unreadable_headers,
     renumbered = max(renumbered, excluded.renumbered),
     present = 1,
-    superseded = 0
+    superseded = 0,
+    thread = NULL
 """
 
 # The columns that only a header row fills. A minimal row leaves them NULL: it holds where the
@@ -612,6 +622,7 @@ WHERE folder_id = :folder_id AND uidvalidity = :uidvalidity AND uid = :uid AND p
 # what a header row fetched afresh would be. Only a present minimal row changes, and only when the
 # header row gives the message the same identity, so a retry can't add a message, bring back one
 # no longer present, or give one another identity than its other rows and its vault copy have.
+# The row is threaded again, now that its References can be read (0007).
 _READ_AGAIN = """
 UPDATE server_messages SET
     message_id = :message_id,
@@ -635,7 +646,8 @@ UPDATE server_messages SET
     list_unsubscribe = :list_unsubscribe,
     precedence = :precedence,
     auto_submitted = :auto_submitted,
-    unreadable_headers = 0
+    unreadable_headers = 0,
+    thread = NULL
 WHERE folder_id = :folder_id AND uidvalidity = :uidvalidity AND uid = :uid AND present = 1
     AND unreadable_headers = 1 AND identity IS :identity
 """
@@ -714,6 +726,7 @@ class _AccountSync:
             result.error = str(error)
             result.incomplete = result.incomplete or "the sync stopped early"
             logger.warning("sync of %s stopped: %s", self.account, safe_line(result.error))
+        self._thread()
         return result
 
     def _sweep(self, listed: list[FolderInfo], result: AccountResult) -> None:
@@ -998,6 +1011,7 @@ class _AccountSync:
                 result.removed,
                 ", after a UIDVALIDITY change" if result.reset else "",
             )
+        self._thread()
         # A copy: the account's result for the folder absorbs later rounds, and a listener in
         # another thread must not see this event change.
         self._emit(FolderFinished(self.account, replace(result)))
@@ -1575,6 +1589,22 @@ class _AccountSync:
         "only copy".
         """
         self.cache.execute("UPDATE accounts SET dirty = 1 WHERE id = ?", (self.account,))
+
+    def _thread(self) -> None:
+        """Thread the rows written so far into conversations, recomputing only the threads they
+        touch (:func:`~mail_archive.core.conversations.update`).
+
+        A failure here never fails the sync: the rows keep no thread, and the next sync threads
+        them. It is logged by its kind alone, since what it says could quote a message.
+        """
+        try:
+            conversations.update(self.cache, self.account)
+        except Exception as error:
+            logger.warning(
+                "couldn't thread %s's new mail into conversations (%s); the next sync tries again",
+                self.account,
+                type(error).__name__,
+            )
 
     def _mark_stale(self, folder_id: int) -> None:
         """Mark a folder stale: its rows may not match the server until a sync completes.

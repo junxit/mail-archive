@@ -2188,7 +2188,7 @@ def test_a_minimal_row_whose_headers_now_read_becomes_a_header_row(
     finally:
         clean.close()
     assert fresh["uid"] == 2
-    ignored = {"id", "folder_id"}
+    ignored = {"id", "folder_id", "thread"}  # Each cache numbers its own rows and threads.
     assert {key: after[key] for key in after.keys() if key not in ignored} == {
         key: fresh[key] for key in fresh.keys() if key not in ignored
     }

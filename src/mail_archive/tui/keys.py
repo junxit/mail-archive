@@ -72,6 +72,8 @@ ACTIONS: tuple[Action, ...] = (
     Action("last_message", (("end",),), "Last message", "List"),
     Action("select", (("x",), ("space",)), "Select or deselect", "List"),
     Action("open_message", (("enter",),), "Read the message", "List"),
+    Action("expand_thread", (("right",),), "Show a conversation's messages", "List"),
+    Action("collapse_thread", (("left",),), "Hide a conversation's messages", "List"),
     Action(
         "toggle_folds",
         (("enter",), ("space",)),

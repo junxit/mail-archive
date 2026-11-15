@@ -7,10 +7,13 @@ CI's bench job runs them (``uv run pytest -m bench``), over the corpus that
 
 A page renders as the list shows one it lacks: it is read, by keyset after the page before,
 through :func:`mail_archive.core.listing.page`, with its rows' states, and each of its rows'
-two lines is drawn as the list draws it. Each timing is of one page, warm.
+two lines is drawn as the list draws it. Each timing is of one page, warm. The list shows each
+conversation once (#10), so its pages are read that way, each row with its conversation's
+messages, and so are the ungrouped pages that Explorer and saved views will read.
 """
 
 import asyncio
+import gc
 import sqlite3
 import statistics
 import time
@@ -89,7 +92,7 @@ def p95(runs: list[float]) -> float:
 def report(name: str, runs: list[float]) -> None:
     """Print some timings' median, p95 and slowest."""
     print(
-        f"    {name:<34} {len(runs):5} pages: median {statistics.median(runs) * 1000:5.2f} ms, "
+        f"    {name:<46} {len(runs):5} pages: median {statistics.median(runs) * 1000:5.2f} ms, "
         f"p95 {p95(runs) * 1000:5.2f} ms, slowest {max(runs) * 1000:6.2f} ms"
     )
 
@@ -98,14 +101,16 @@ async def test_a_page_of_a_100000_message_folder_renders_in_under_16_ms(
     corpus: Corpus, cache: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """In each scope, every page down the folder, and back up from its end, is read and drawn
-    in under 16 ms at p95 and at the median; jumps, which read past every row before them,
-    are reported."""
+    in under 16 ms at p95 and at the median, as the list reads it, each conversation once, and
+    each row on its own; jumps, which read past every row before them, are reported."""
     app = app_on(corpus)
     async with app.run_test(size=SCREEN) as pilot:
         await settle(pilot, seconds=60)
         messages = app.query_one(MessageList)
         source = app.folder.source if app.folder is not None else None
-        assert source is not None and messages.rows == SIZE
+        assert source is not None
+        grouped = listing.size(cache, source, Scope.ALL, conversations=True)
+        assert messages.rows == grouped.rows < SIZE  # A conversation once, in a row.
         width = messages.scrollable_content_region.width
         base = messages.rich_style
 
@@ -116,31 +121,50 @@ async def test_a_page_of_a_100000_message_folder_renders_in_under_16_ms(
 
         timings: dict[str, list[float]] = {}
         for scope in Scope:
-            down = timings[f"{scope} scope, down by keyset"] = []
-            edge = None
-            index = 0
-            while True:
-                start = time.perf_counter()
-                rows = listing.page(cache, source, scope, after=edge, limit=PAGE_ROWS)
-                render(rows, index)
-                down.append(time.perf_counter() - start)
-                if len(rows) < PAGE_ROWS:
-                    break
-                edge, index = rows[-1].edge, index + len(rows)
-            up = timings[f"{scope} scope, up by keyset"] = []
-            rows = listing.last_page(cache, source, scope, limit=PAGE_ROWS)
-            for _ in range(300):
-                start = time.perf_counter()
-                rows = listing.page(cache, source, scope, before=rows[0].edge, limit=PAGE_ROWS)
-                render(rows, 0)
-                up.append(time.perf_counter() - start)
-                if len(rows) < PAGE_ROWS:
-                    break
-        size = listing.size(cache, source, Scope.ALL)
-        jumps = timings["all scope, jumps by offset"] = []
-        for offset in range(0, SIZE, SIZE // 20):
+            for conversations in (True, False):
+                how = "conversations" if conversations else "rows"
+                down = timings[f"{scope} scope, {how}, down by keyset"] = []
+                edge = None
+                index = 0
+                while True:
+                    start = time.perf_counter()
+                    rows = listing.page(
+                        cache,
+                        source,
+                        scope,
+                        after=edge,
+                        limit=PAGE_ROWS,
+                        conversations=conversations,
+                    )
+                    render(rows, index)
+                    down.append(time.perf_counter() - start)
+                    if len(rows) < PAGE_ROWS:
+                        break
+                    edge, index = rows[-1].edge, index + len(rows)
+                up = timings[f"{scope} scope, {how}, up by keyset"] = []
+                rows = listing.last_page(
+                    cache, source, scope, limit=PAGE_ROWS, conversations=conversations
+                )
+                for _ in range(300):
+                    start = time.perf_counter()
+                    rows = listing.page(
+                        cache,
+                        source,
+                        scope,
+                        before=rows[0].edge,
+                        limit=PAGE_ROWS,
+                        conversations=conversations,
+                    )
+                    render(rows, 0)
+                    up.append(time.perf_counter() - start)
+                    if len(rows) < PAGE_ROWS:
+                        break
+        jumps = timings["all scope, conversations, jumps by offset"] = []
+        for offset in range(0, grouped.rows, max(1, grouped.rows // 20)):
             start = time.perf_counter()
-            rows = listing.page(cache, source, Scope.ALL, offset=offset, size=size)
+            rows = listing.page(
+                cache, source, Scope.ALL, offset=offset, size=grouped, conversations=True
+            )
             render(rows, offset)
             jumps.append(time.perf_counter() - start)
     with capsys.disabled():
@@ -164,7 +188,8 @@ async def test_memory_stays_flat_however_far_the_list_scrolls(
     async with app.run_test(size=SCREEN) as pilot:
         await settle(pilot, seconds=60)
         messages = app.query_one(MessageList)
-        assert messages.rows == SIZE
+        total = messages.rows  # Its conversations, each once (#10).
+        assert total > SIZE // 10
         tracemalloc.start()
         try:
             most = 0
@@ -176,14 +201,18 @@ async def test_memory_stays_flat_however_far_the_list_scrolls(
                 assert messages.current is not None
                 most = max(most, messages.cached_rows)
 
-            for index in range(0, SIZE // 10, PAGE_ROWS):  # A tenth, a page at a time.
+            for index in range(0, total // 10, PAGE_ROWS):  # A tenth, a page at a time.
                 await visit(index)
+            # What is kept, not what waits for the collector: the thread view (#10) makes
+            # and drops a card of widgets for each message, whose cycles it frees later.
+            gc.collect()
             tenth, _ = tracemalloc.get_traced_memory()
-            for index in range(SIZE // 10, SIZE, SIZE // 50):  # The rest, in jumps.
+            for index in range(total // 10, total, total // 50):  # The rest, in jumps.
                 await visit(index)
-            for index in range(SIZE - 20 * PAGE_ROWS, SIZE, PAGE_ROWS):  # The end, by pages.
+            for index in range(total - 20 * PAGE_ROWS, total, PAGE_ROWS):  # The end, by pages.
                 await visit(index)
-            await visit(SIZE - 1)
+            await visit(total - 1)
+            gc.collect()
             end, peak = tracemalloc.get_traced_memory()
         finally:
             tracemalloc.stop()

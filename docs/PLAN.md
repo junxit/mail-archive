@@ -208,7 +208,7 @@ mail-archive/
 │   │   ├── db.py               connections and the migration runner for vault.db and cache.db
 │   │   ├── migrations/         vault/ and cache/: numbered SQL files with Up and Down sections
 │   │   ├── search.py           query parser to FTS5 and SQL
-│   │   ├── conversations.py    JWZ threading
+│   │   ├── conversations.py    JWZ threading; each message's thread in cache.db, kept by sync
 │   │   ├── mime.py             parsing, HTML to text, links, folds, attachments
 │   │   ├── opening.py          opening a message: its vault file, else bodies/, else the server
 │   │   │                       through a foreground session per account; indexing what opened
@@ -231,7 +231,7 @@ mail-archive/
 │       ├── theme.py            dark and light themes, state colors, glyph sets
 │       ├── widgets/            sidebar, message_list (virtual), list_header, search_box,
 │       │                       reader, body (its folds, which the thread and chat views
-│       │                       share), status_bar
+│       │                       share), thread (the thread view), status_bar
 │       └── screens/            help, links, source, attachments, settings, add_account; later
 │                               bulk, explorer, compose, chat, insights
 └── tests/  core/  demo/  contract/  integration/  tui/  bench/
@@ -249,8 +249,8 @@ mail-archive/
 └── .bin/                             anything removed from the vault, kept for N days
 
 <data dir>/mail-archive/              ~/Library/Application Support on macOS, the XDG data dir on Linux
-├── cache.db                          header cache, folder sync state, FTS5 indexes, the TUI's state
-│                                     on this machine (ui_state, D19); safe to drop
+├── cache.db                          header cache, folder sync state, FTS5 indexes, threads, the
+│                                     TUI's state on this machine (ui_state, D19); safe to drop
 ├── bodies/                           On Demand cache: the reader's fetched mail, 500 MB by default,
 │                                     least recently used evicted first; never counted as a vault copy
 ├── locks/                            <account>.lock, so two syncs of one account never run at once;
@@ -633,7 +633,10 @@ each folder in an account:
    last complete sweep. A folder that fails stays stale, and the next sync does it again. So does
    one holding a message that not even the minimal fetch can read, or whose minimal row can't
    be stored either: that message is unknown, and unknown never counts as absent.
-8. **Live updates.** While the TUI is open, `core/live.py` watches each account on its
+8. **Conversations (#10).** After each folder, and once more as the run ends, the rows it wrote
+   are threaded (below). Threading never fails a sync: should it fail, the rows wait for the
+   next sync, and each shows as a conversation of its own meanwhile.
+9. **Live updates.** While the TUI is open, `core/live.py` watches each account on its
    background connection (§5.7) with `IDLE` (RFC 2177), in INBOX, or in All Mail on Gmail, where
    INBOX is a view of it. When the server reports a change there (`EXISTS`, `EXPUNGE`,
    `VANISHED` or `FETCH`), even one it reported during an earlier command, the watcher syncs that
@@ -650,6 +653,31 @@ each folder in an account:
    and the watcher tries again 10 seconds later. A folder sync that finds mail gone leaves the
    account `dirty`, so "only copy" is hidden until a complete sweep (D9, invariant 3); a sweep of
    that account follows 10 seconds later.
+
+**Conversations (#10).** `core/conversations.py` threads mail with the JWZ algorithm, written
+from its published description (jwz.org/doc/threading.html, which RFC 5256 restates), over each
+message's Message-ID, its References, and the first ID in its In-Reply-To: a message whose
+Message-ID another already holds gets a place of its own, by its own References, as RFC 5256
+says; a stand-in holds two or more replies whose parent never arrived; messages are taken oldest
+first, so mail that arrives before its parent threads as if it had come after. The subject
+fallback, which joins roots by subject, is there but off. On Gmail, a message's X-GM-THRID is
+its conversation, and JWZ isn't used. Threads span all of an account's folders, Sent included,
+and are kept in `cache.db` (migration 0007): `threads`, an id per conversation, its X-GM-THRID on
+Gmail, and the earliest date among its messages; `server_messages.thread`, on every row, present
+or not, so a vault copy is in its message's thread through the rows that are its server copies,
+by identity or provenance, as state matches them (§5.4); and `thread_mentions`, every Message-ID
+each thread's messages carry or refer to. A sync threads only what it wrote: a copy of a message
+already threaded, as after a move, takes its thread; the rest are threaded with the messages of
+every thread that names an ID they name, and of every thread that names an ID those name, until
+no other thread does, which gives what threading the whole account would, at a cost of the
+threads touched. A thread keeps its id across syncs: a message that joins it takes its id; when
+JWZ joins two threads, the joined one keeps the id of the one whose root is older; and a thread
+JWZ splits keeps it for the part with its oldest message. A row whose headers are written
+again, as the daily retry writes them, is threaded again, and gets its thread back. Explorer
+(#11), saved views (#12), compose (#19) and the chat view (#22) key on the thread id with its
+account (`ThreadKey`). Mail only in the vault is threaded only while the header cache has its
+rows: with a new `cache.db`, a message that left the server before it was made shows as a
+conversation of its own.
 
 **Complete account sweeps.** Only a complete sweep of the account can produce the "only copy"
 state ([D9](decisions.md#d9-safety-invariants), invariant 3). A sweep is complete when, in one
@@ -888,6 +916,15 @@ message from a label folder only removes the label, so the mail stays in All Mai
   - The list keeps at most 8 pages of 50 rows, and asks for the rest as they come into view. The
     reads run on the TUI's data thread (`tui/data.py`), one connection to `cache.db` with
     `vault.db` attached, so the UI thread never waits on the disk (§5.7).
+  - **Conversations (#10).** A folder lists each conversation once, at its newest row there in
+    the scope: a row with a newer one of its thread in the folder is left out, which an index of
+    a folder's present rows by thread finds in one lookup. In the All scope, a conversation with
+    mail on the server in the folder shows at its newest such row; one whose mail there is only
+    in the vault, at its newest vault copy. The row says who wrote the conversation and how many
+    messages it holds, `(5) ▸`: its present server rows, a message once, and its vault copies
+    the server has none of, from every folder, whatever the scope. `→` and a click on `▸` show
+    those messages below the row, one conversation at a time, the rows above not moving; `←`
+    hides them. Selecting the row, or `e` on it, takes every message of it.
 - **The scope switch** (`z`, under the folders) picks a folder's rows: **All**, every message once,
   the server's rows and the vault copies the server has no present copy of; **Server**, what the
   server has, server only or in your vault; **Vault**, the folder's own vault copies, in your vault
@@ -947,6 +984,15 @@ message from a label folder only removes the label, so the mail stays in All Mai
   https links open, as the confirmation shows them: in ASCII, the host in punycode. An attachment
   is saved only where the user confirms, to a new file, under a plain file name. Opening a message
   indexes its HTML text for search, and never marks it read in Phase 1 (D21).
+- **The thread view** (`widgets/thread.py`, #10) is the reader on a conversation's row: every
+  message the row counts, oldest first or newest first (`thread_order`), each a card with its
+  state, sender, date and folder, then its body, folded as one message's is, filled in as the
+  app opens each, the current one first. The message the row stands for is current, marked `▶`,
+  and the view scrolls to it; `j` and `k` in the reader make the next or the one before current,
+  and past the last `j` moves the list on. The banner, the links, attachments and source keys,
+  and the folds keys act on the current message. A change above what is in view, a body
+  arriving or folds opening, keeps that text where it is on the screen, measured in the pane's
+  own layout, which scrolling doesn't move. The chat view (#22) shows the same rows and bodies.
 - **Progress appears in the status bar, never as a modal.** Toasts use Textual's `notify`.
 
 ### 6.2 Keys
@@ -965,6 +1011,7 @@ MailVault's defaults are kept wherever a terminal can deliver them. All keys can
 | Clear selection / close | `Esc` | `Esc` | 1 |
 | Settings | `Cmd+,` | `,` (terminals don't send Cmd) | 1 |
 | Star / delete / move | `s` / `#` / `m` | same | 2 |
+| Show / hide a conversation's messages | click | `→` / `←`, a click on `▸` | 2 |
 | Mark read / unread | none listed | `U` | 2 |
 | Undo | `Cmd+Z` | `u` | 2 |
 | Reply / reply all / forward / compose | `r` / `a` / `f` / `c` | same | 4 |

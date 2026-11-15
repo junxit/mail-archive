@@ -1,0 +1,581 @@
+"""Conversations (#10): the JWZ algorithm, as table tests, and the threads sync keeps in the header
+cache.
+
+The tables cover what the ticket names: missing parents, reference cycles, duplicate Message-IDs
+and messages arriving out of order, beside replies, pruning and the subject fallback. A thread
+is written as a nested tuple, ``(key, children...)``, with None for the stand-in that holds
+replies whose parent never arrived.
+"""
+
+import itertools
+import logging
+import random
+import sqlite3
+from collections.abc import Iterator, Sequence
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from mail_archive.core import conversations
+from mail_archive.core.conversations import (
+    MAX_REFERENCES,
+    Message,
+    Node,
+    Thread,
+    ThreadKey,
+    base_subject,
+    parent_ids,
+    rethread,
+    thread,
+    thread_of,
+    update,
+)
+from mail_archive.core.db import CACHE, connect
+from mail_archive.core.sync import sync_account
+from mail_archive.demo.fake_server import FakeImapServer
+from mail_archive.demo.generator import AccountShape, generate
+from tests.messages import crlf
+
+ACCOUNT = "work"
+WHEN = datetime(2026, 9, 21, 8, 0, tzinfo=UTC)
+
+
+# --- The algorithm ------------------------------------------------------------------------------
+
+
+def shape(node: Node) -> tuple[object, ...]:
+    """Write a thread's tree as nested tuples of keys, None for a stand-in."""
+    key = node.message.key if node.message is not None else None
+    return (key, *(shape(child) for child in node.children))
+
+
+def shapes(threads: Sequence[Thread]) -> list[tuple[object, ...]]:
+    """Write each thread's tree."""
+    return [shape(each.root) for each in threads]
+
+
+def m(key: str, *references: str, date: int | None = None, subject: str | None = None) -> Message:
+    """A message whose Message-ID is its key, with references by key."""
+    return Message(
+        key,
+        f"<{key}>",
+        tuple(f"<{reference}>" for reference in references),
+        subject,
+        date if date is not None else ord(key[0]),
+    )
+
+
+@pytest.mark.parametrize(
+    ("messages", "expected"),
+    [
+        pytest.param([m("a")], [("a",)], id="one message"),
+        pytest.param([m("a"), m("b", "a"), m("c", "a", "b")], [("a", ("b", ("c",)))], id="a chain"),
+        pytest.param(
+            [m("a"), m("c", "a", date=300), m("b", "a", date=200)],
+            [("a", ("b",), ("c",))],
+            id="siblings by date",
+        ),
+        pytest.param(
+            [m("b", "a"), m("c", "a"), m("d")],
+            [(None, ("b",), ("c",)), ("d",)],
+            id="missing parent: a stand-in holds its replies",
+        ),
+        pytest.param(
+            [m("b", "a")], [("b",)], id="missing parent of one reply: the reply is the root"
+        ),
+        pytest.param(
+            [m("c", "a", "b")],
+            [("c",)],
+            id="missing parent and grandparent: their places are pruned",
+        ),
+        pytest.param(
+            [m("x", "a", "b"), m("y", "a", "c")],
+            [(None, ("x",), ("y",))],
+            id="missing root, different missing parents: one stand-in, at the top",
+        ),
+        pytest.param(
+            [m("p", "1", "2", "3"), m("q", "1", "3")],
+            [(None, ("p",), ("q",))],
+            id="References that disagree, as the description's example",
+        ),
+        pytest.param(
+            [m("a"), m("c", "a", "b"), m("b", "a")],
+            [("a", ("b", ("c",)))],
+            id="a parent that arrives after its reply takes its place",
+        ),
+        pytest.param(
+            [m("x", "y"), m("y", "x")],
+            [("y", ("x",))],
+            id="cycle of two: each the other's parent",
+        ),
+        pytest.param(
+            [m("a", "c"), m("b", "a"), m("c", "b")],
+            [("c", ("a", ("b",)))],
+            id="cycle of three",
+        ),
+        pytest.param([m("a", "a")], [("a",)], id="cycle: a message that names itself"),
+        pytest.param(
+            [m("a"), m("b", "a", "b", "a")],
+            [("a", ("b",))],
+            id="cycle in References: a message named twice",
+        ),
+        pytest.param(
+            [m("a"), m("b", "a"), m("c", "b"), m("a2", "c")],
+            [("a", ("b", ("c", ("a2",))))],
+            id="a reply to a reply",
+        ),
+    ],
+)
+def test_jwz_threads_messages(messages: list[Message], expected: list[tuple[object, ...]]) -> None:
+    """Each table's messages make the threads written beside them."""
+    assert shapes(thread(messages)) == expected
+
+
+def test_duplicate_message_ids_keep_both_messages() -> None:
+    """A message whose Message-ID another holds gets a place of its own (RFC 5256), by its own
+    References, and a reply to the ID goes to the older one."""
+    first = Message("first", "<a>", (), date=1)
+    copy = Message("copy", "<a>", ("<p>",), date=2)
+    parent = Message("p", "<p>", (), date=0)
+    reply = Message("reply", "<r>", ("<a>",), date=3)
+    other = Message("other", "<a>", (), date=4)
+
+    found = shapes(thread([reply, copy, other, first, parent]))
+
+    assert found == [("p", ("copy",)), ("first", ("reply",)), ("other",)]
+
+
+def test_messages_without_a_message_id_thread_by_their_references() -> None:
+    """A message without a Message-ID can't be replied to, but its References place it."""
+    messages = [
+        Message("a", "<a>", (), date=1),
+        Message("loose", None, ("<a>",), date=2),
+        Message("alone", None, (), date=3),
+    ]
+
+    assert shapes(thread(messages)) == [("a", ("loose",)), ("alone",)]
+
+
+def test_messages_arriving_out_of_order_thread_the_same() -> None:
+    """Whatever order a conversation's messages arrive in, as they reach folders one by one,
+    the threads are the same; and a reply dated before its parent, as a wrong clock dates it,
+    still goes under it."""
+    messages = [
+        m("a", date=10),
+        m("b", "a", date=20),
+        m("c", "a", "b", date=30),
+        m("d", "a", date=25),
+        m("e", "z", date=40),
+        m("f", "z", date=50),
+    ]
+    expected = shapes(thread(messages))
+    assert expected == [("a", ("b", ("c",)), ("d",)), (None, ("e",), ("f",))]
+    for order in itertools.permutations(messages):
+        assert shapes(thread(order)) == expected
+
+    early = [m("parent", date=100), m("reply", "parent", date=50)]
+    assert shapes(thread(early)) == [("parent", ("reply",))]
+
+
+def test_every_message_is_in_exactly_one_thread_whatever_the_references() -> None:
+    """Random References over a few IDs, with cycles, duplicates, gaps and messages without an
+    ID: threading ends, and every message is in exactly one thread, once."""
+    pool = [f"<id{n}>" for n in range(12)]
+    for seed in range(200):
+        r = random.Random(seed)  # noqa: S311 - test data
+        messages = []
+        for number in range(r.randint(1, 14)):
+            own = r.choice([*pool, None])
+            references = tuple(r.choice(pool) for _ in range(r.randint(0, 6)))
+            messages.append(Message(f"m{number}", own, references, date=r.randint(0, 5)))
+        found = thread(messages)
+        keys = [message.key for each in found for message in each.messages]
+        assert sorted(keys) == sorted(message.key for message in messages), seed
+        nodes = [id(node) for each in found for node in each.root.walk()]
+        assert len(nodes) == len(set(nodes)), seed
+
+
+def test_a_deep_conversation_threads_without_recursion() -> None:
+    """Thousands of replies, each to the one before, thread without Python's recursion limit."""
+    messages = [Message("m0", "<m0>", (), date=0)]
+    for number in range(1, 5_000):
+        messages.append(Message(f"m{number}", f"<m{number}>", (f"<m{number - 1}>",), date=number))
+
+    (found,) = thread(messages)
+
+    assert [message.key for message in found.messages] == [message.key for message in messages]
+    assert found.started == 0
+
+
+def test_a_thread_knows_every_id_its_messages_name() -> None:
+    """A thread's IDs are its messages' own and every one they refer to, for the next sync."""
+    (found,) = thread([m("b", "a"), m("c", "a", "b")])
+
+    assert found.ids == {"<a>", "<b>", "<c>"}
+
+
+@pytest.mark.parametrize(
+    ("messages", "expected"),
+    [
+        pytest.param(
+            [m("a", subject="Plans"), m("b", subject="Re: Plans")],
+            [("a", ("b",))],
+            id="a reply without References goes under its original",
+        ),
+        pytest.param(
+            [m("b", subject="RE[2]: re: Plans"), m("a", subject="plans")],
+            [("a", ("b",))],
+            id="reply prefixes, in any case and repeated, are set aside",
+        ),
+        pytest.param(
+            [m("a", subject="Re: Plans"), m("b", subject="Re: Plans")],
+            [(None, ("a",), ("b",))],
+            id="two replies are siblings under a stand-in",
+        ),
+        pytest.param(
+            [
+                m("x", "gone", subject="Plans"),
+                m("y", "gone", subject="Plans"),
+                m("z", subject="Re: plans"),
+            ],
+            [(None, ("x",), ("y",), ("z",))],
+            id="a stand-in takes another root with its subject",
+        ),
+        pytest.param(
+            [m("a", subject=""), m("b", subject="")],
+            [("a",), ("b",)],
+            id="no subject joins nothing",
+        ),
+    ],
+)
+def test_the_subject_fallback_joins_roots_by_subject(
+    messages: list[Message], expected: list[tuple[object, ...]]
+) -> None:
+    """With the subject fallback on, roots with the same subject join, as step 5 says."""
+    assert shapes(thread(messages, subjects=True)) == expected
+
+
+def test_the_subject_fallback_is_off_by_default() -> None:
+    """Mail without References stays apart by default, whatever its subject (#10)."""
+    messages = [m("a", subject="Plans"), m("b", subject="Re: Plans")]
+
+    assert shapes(thread(messages)) == [("a",), ("b",)]
+    assert base_subject("Re: Re[4]:  Lunch  Friday") == ("lunch friday", True)
+    assert base_subject(None) == ("", False)
+
+
+@pytest.mark.parametrize(
+    ("references", "in_reply_to", "expected"),
+    [
+        pytest.param(None, None, (), id="none"),
+        pytest.param("<a@x> <b@x>", None, ("<a@x>", "<b@x>"), id="references"),
+        pytest.param("<a@x>\r\n\t<b@\r\n x>", None, ("<a@x>", "<b@x>"), id="folded"),
+        pytest.param("<a@x>", "<b@x>", ("<a@x>", "<b@x>"), id="in-reply-to added"),
+        pytest.param("<a@x> <b@x>", "<b@x>", ("<a@x>", "<b@x>"), id="in-reply-to already last"),
+        pytest.param(
+            None,
+            "Dana's message of Tue, 1 Sep 2026 <b@x> <c@x>",
+            ("<b@x>",),
+            id="in-reply-to: the first ID, among other text",
+        ),
+        pytest.param(None, "thirty-five ham and cheese sandwiches", (), id="in-reply-to: no ID"),
+        pytest.param("<> <a@x> <a@x>", "<>", ("<a@x>",), id="empty and repeated IDs"),
+    ],
+)
+def test_parent_ids_read_references_then_in_reply_to(
+    references: str | None, in_reply_to: str | None, expected: tuple[str, ...]
+) -> None:
+    """A message's ancestors: its References, then the first ID in its In-Reply-To."""
+    assert parent_ids(references, in_reply_to) == expected
+
+
+def test_parent_ids_keep_the_first_and_the_nearest_of_a_long_references() -> None:
+    """Past the cap, the root and the nearest ancestors are kept, so a crafted References costs
+    no more than the cap."""
+    references = " ".join(f"<r{n}@x>" for n in range(MAX_REFERENCES * 3))
+
+    found = parent_ids(references, None)
+
+    assert len(found) == MAX_REFERENCES
+    assert found[0] == "<r0@x>"
+    assert found[-1] == f"<r{MAX_REFERENCES * 3 - 1}@x>"
+
+
+# --- Threads in the header cache ----------------------------------------------------------------
+
+
+@pytest.fixture
+def cache(tmp_path: Path) -> Iterator[sqlite3.Connection]:
+    """A new header cache.
+
+    Yields:
+        The connection.
+    """
+    connection = connect(tmp_path / "cache.db", CACHE)
+    try:
+        yield connection
+    finally:
+        connection.close()
+
+
+def note(
+    name: str,
+    *,
+    references: Sequence[str] = (),
+    in_reply_to: str | None = None,
+    subject: str = "Plans for Friday",
+    message_id: bool = True,
+) -> bytes:
+    """A short message whose Message-ID is ``<name@example.com>``, with References by name."""
+    lines = [
+        "Date: Mon, 21 Sep 2026 08:00:00 +0000",
+        "From: Ines Moreau <ines@example.com>",
+        "To: Tobias Klein <tobias@example.org>",
+        f"Subject: {subject}",
+    ]
+    if message_id:
+        lines.append(f"Message-ID: <{name}@example.com>")
+    if references:
+        lines.append("References: " + " ".join(f"<{ref}@example.com>" for ref in references))
+    if in_reply_to is not None:
+        lines.append(f"In-Reply-To: <{in_reply_to}@example.com>")
+    lines += ["MIME-Version: 1.0", "Content-Type: text/plain; charset=utf-8", "", f"{name}.", ""]
+    return crlf("\n".join(lines))
+
+
+def plain_server() -> FakeImapServer:
+    """A plain IMAP server with INBOX, Archive and Sent."""
+    server = FakeImapServer()
+    server.add_folder("Archive")
+    server.add_folder("Sent", special_use="\\Sent")
+    return server
+
+
+def deliver(
+    server: FakeImapServer, folder: str, raw: bytes, minutes: int, **options: object
+) -> int:
+    """Deliver a message, received some minutes after :data:`WHEN`."""
+    when = WHEN + timedelta(minutes=minutes)
+    return server.add_message(folder, raw, internal_date=when, **options)  # type: ignore[arg-type]
+
+
+def sync(server: FakeImapServer, cache: sqlite3.Connection) -> None:
+    """Sweep the account, as sync does, threading as it goes."""
+    with server.connect() as session:
+        assert sync_account(session, cache, ACCOUNT).swept
+
+
+def threads_by_message(cache: sqlite3.Connection) -> dict[str, int]:
+    """Each present message's thread, by its Message-ID's name."""
+    found = {}
+    for message_id, thread_id in cache.execute(
+        "SELECT message_id, thread FROM server_messages WHERE present = 1 ORDER BY id"
+    ):
+        name = message_id.removeprefix("<").split("@")[0]
+        found[name] = thread_id
+    return found
+
+
+def partition(cache: sqlite3.Connection) -> set[frozenset[int]]:
+    """The account's rows, grouped by thread."""
+    groups: dict[int | None, set[int]] = {}
+    for row_id, thread_id in cache.execute("SELECT id, thread FROM server_messages"):
+        groups.setdefault(thread_id, set()).add(row_id)
+    return {frozenset(group) for group in groups.values()}
+
+
+def test_a_reply_filed_in_sent_joins_its_conversation_in_inbox(
+    cache: sqlite3.Connection,
+) -> None:
+    """Threads span the account's folders: a reply in Sent, and the answer to it in INBOX, are
+    one conversation with the message they answer (#10)."""
+    server = plain_server()
+    deliver(server, "INBOX", note("question"), 0)
+    deliver(server, "Sent", note("answer", references=["question"]), 5)
+    deliver(server, "INBOX", note("thanks", references=["question", "answer"]), 9)
+    deliver(server, "INBOX", note("other", subject="Something else"), 3)
+
+    sync(server, cache)
+
+    found = threads_by_message(cache)
+    assert found["question"] == found["answer"] == found["thanks"] is not None
+    assert found["other"] != found["question"]
+    assert thread_of(cache, 1) == ThreadKey(ACCOUNT, found["question"])
+
+
+def test_gmail_threads_by_x_gm_thrid(cache: sqlite3.Connection) -> None:
+    """On Gmail, a message's X-GM-THRID is its conversation, whatever its References say."""
+    server = FakeImapServer(gmail=True)
+    deliver(server, "INBOX", note("first"), 0, gm_thrid=7)
+    deliver(server, "INBOX", note("later", subject="New subject"), 4, gm_thrid=7)
+    deliver(server, "INBOX", note("apart", references=["first"]), 6, gm_thrid=9)
+
+    sync(server, cache)
+
+    found = threads_by_message(cache)
+    assert found["first"] == found["later"] != found["apart"]
+    gm_thrids = dict(cache.execute("SELECT id, gm_thrid FROM threads"))
+    assert gm_thrids[found["first"]] == 7 and gm_thrids[found["apart"]] == 9
+
+
+def test_thread_ids_stay_the_same_across_syncs(cache: sqlite3.Connection) -> None:
+    """A sync with nothing new changes no thread; a reply takes its conversation's id; a
+    message moved to another folder keeps its own."""
+    server = plain_server()
+    uid = deliver(server, "INBOX", note("start"), 0)
+    deliver(server, "INBOX", note("aside", subject="Other plans"), 1)
+    sync(server, cache)
+    before = threads_by_message(cache)
+
+    sync(server, cache)
+    assert threads_by_message(cache) == before
+
+    deliver(server, "INBOX", note("reply", references=["start"]), 10)
+    server.add_message("Archive", note("start"), internal_date=WHEN)
+    server.expunge("INBOX", [uid])
+    sync(server, cache)
+
+    after = threads_by_message(cache)
+    assert after["start"] == after["reply"] == before["start"]
+    assert after["aside"] == before["aside"]
+
+
+def test_when_jwz_joins_two_threads_the_older_roots_id_is_kept(
+    cache: sqlite3.Connection,
+) -> None:
+    """A message that names both of two conversations joins them, and the joined thread keeps
+    the id of the one whose root is older, even when the newer one's root becomes the root."""
+    server = plain_server()
+    deliver(server, "INBOX", note("older"), 0)
+    deliver(server, "INBOX", note("older-reply", references=["older"]), 2)
+    deliver(server, "INBOX", note("newer"), 30)
+    sync(server, cache)
+    before = threads_by_message(cache)
+    assert before["older"] != before["newer"]
+
+    # Its References put "newer" first, so "newer" becomes the root of the joined thread.
+    deliver(server, "INBOX", note("bridge", references=["newer", "older"]), 40)
+    sync(server, cache)
+
+    after = threads_by_message(cache)
+    assert len(set(after.values())) == 1
+    assert after["bridge"] == before["older"]
+    (threads,) = cache.execute("SELECT count(*) FROM threads").fetchone()
+    assert threads == 1
+
+
+def test_mail_that_arrives_before_its_parent_joins_it_when_it_comes(
+    cache: sqlite3.Connection,
+) -> None:
+    """Replies synced before the message they answer, as when Sent syncs first, are one
+    conversation already, and the message joins it when it arrives, keeping its id."""
+    server = plain_server()
+    deliver(server, "Sent", note("reply-one", references=["original"]), 10)
+    deliver(server, "INBOX", note("reply-two", references=["original"]), 20)
+    sync(server, cache)
+    before = threads_by_message(cache)
+    assert before["reply-one"] == before["reply-two"]
+
+    deliver(server, "Archive", note("original"), 0)
+    sync(server, cache)
+
+    after = threads_by_message(cache)
+    assert after["original"] == after["reply-one"] == after["reply-two"] == before["reply-one"]
+
+
+def test_a_row_whose_headers_are_read_again_is_threaded_again(cache: sqlite3.Connection) -> None:
+    """A row written again under its UID, as a message back in a folder is, or a minimal row
+    whose headers the daily retry reads, loses its thread until the next update threads it
+    again with what its headers say, and it gets its own thread back: in a conversation, and
+    alone, when no other row holds the thread's id."""
+    server = plain_server()
+    deliver(server, "INBOX", note("start"), 0)
+    deliver(server, "INBOX", note("reply", references=["start"]), 5)
+    deliver(server, "INBOX", note("alone", subject="Something else"), 9)
+    sync(server, cache)
+    before = threads_by_message(cache)
+    cache.execute(
+        "UPDATE server_messages SET thread = NULL "
+        "WHERE message_id LIKE '<reply@%' OR message_id LIKE '<alone@%'"
+    )
+
+    found = update(cache, ACCOUNT)
+
+    assert found.rows == 2
+    assert threads_by_message(cache) == before
+
+
+def test_an_update_with_nothing_new_does_nothing(cache: sqlite3.Connection) -> None:
+    """With every row threaded, an update reads one index and writes nothing."""
+    server = plain_server()
+    deliver(server, "INBOX", note("start"), 0)
+    sync(server, cache)
+
+    assert update(cache, ACCOUNT) == conversations.Threaded()
+
+
+def test_threading_that_fails_never_fails_the_sync(
+    cache: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Should threading fail, the sync still completes; the rows wait, and the log says why by
+    its kind alone, never quoting a message."""
+    server = plain_server()
+    deliver(server, "INBOX", note("secret-plans"), 0)
+
+    def broken(cache: sqlite3.Connection, account: str) -> object:
+        raise KeyError("<secret-plans@example.com>")
+
+    monkeypatch.setattr(conversations, "update", broken)
+    with caplog.at_level(logging.WARNING, logger="mail_archive"):
+        sync(server, cache)
+
+    assert "couldn't thread work's new mail into conversations (KeyError)" in caplog.text
+    assert "secret" not in caplog.text
+    (unthreaded,) = cache.execute(
+        "SELECT count(*) FROM server_messages WHERE thread IS NULL"
+    ).fetchone()
+    assert unthreaded == 1
+
+
+def test_threading_as_mail_arrives_gives_what_threading_it_all_at_once_does(
+    cache: sqlite3.Connection,
+) -> None:
+    """The demo generator's mail, conversations across folders, duplicate Message-IDs and all,
+    delivered in a shuffled order over several syncs: each sync threads only what it touches,
+    and the threads are those that threading all of it at once finds, with the same ids."""
+    messages = list(generate(AccountShape.IMAP, seed=3, size=400))
+    r = random.Random(10)  # noqa: S311 - test data
+    r.shuffle(messages)
+    server = FakeImapServer(delimiter=".")
+    folders = sorted({message.folder for message in messages} - {"INBOX"})
+    for folder in folders:
+        special = {"Sent": "\\Sent", "Trash": "\\Trash", "Junk": "\\Junk"}.get(folder)
+        if folder.split(".")[0] != folder:
+            continue  # A child folder: its parent is made with it.
+        server.add_folder(folder, special_use=special)
+    for folder in folders:
+        if "." in folder:
+            server.add_folder(folder)
+    start = 0
+    while start < len(messages):
+        batch = messages[start : start + r.randint(20, 90)]
+        for message in batch:
+            server.add_message(
+                message.folder,
+                message.raw,
+                flags=message.flags,
+                internal_date=message.internal_date,
+            )
+        start += len(batch)
+        sync(server, cache)
+
+    before = partition(cache)
+    threads = {thread_id for (thread_id,) in cache.execute("SELECT thread FROM server_messages")}
+    assert None not in threads
+    assert len(threads) < len(messages)  # Conversations hold more than one message.
+
+    again = rethread(cache, ACCOUNT)
+
+    assert again.rows == 0  # Every row keeps its thread id.
+    assert partition(cache) == before

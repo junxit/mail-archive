@@ -48,17 +48,18 @@ def demo_cache(demo: DemoMailbox) -> Iterator[sqlite3.Connection]:
 
 
 def rows_of(app: MailArchiveApp, demo: DemoMailbox) -> list[Row]:
-    """The open folder's rows, in the list's order."""
+    """The open folder's rows, in the list's order: a row a conversation (#10)."""
     assert app.folder is not None and app.folder.source is not None
     with demo_cache(demo) as cache:
-        return listing.page(cache, app.folder.source, app.scope, limit=10_000)
+        return listing.page(cache, app.folder.source, app.scope, limit=10_000, conversations=True)
 
 
 async def go_to(
     pilot: object, app: MailArchiveApp, demo: DemoMailbox, wanted: Callable[[Row], bool]
 ) -> Row:
-    """Move the list's cursor to the first row that a test wants, and wait for the reader."""
-    index = next(n for n, row in enumerate(rows_of(app, demo)) if wanted(row))
+    """Move the list's cursor to the first row of one message that a test wants, which the
+    reader shows alone, and wait for the reader."""
+    index = next(n for n, row in enumerate(rows_of(app, demo)) if row.messages == 1 and wanted(row))
     app.query_one(MessageList).move_to(index)
     await settle(pilot)  # type: ignore[arg-type]
     reader = app.query_one(ReaderPane)
@@ -165,16 +166,20 @@ async def test_with_the_network_off_archived_mail_opens_and_other_mail_says_so(
 async def test_enter_and_space_toggle_folds_in_the_reader_only(
     demo_mailbox: DemoMailbox,
 ) -> None:
-    """In the reader, Enter and space open and close every fold; in the list, space selects
+    """In the reader, Enter and space open and close every fold of a message shown alone, as
+    a conversation's message is once the list shows them (#10); in the list, space selects
     (D11)."""
     app = app_on(demo_mailbox)
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot)
         messages = app.query_one(MessageList)
         reader = app.query_one(ReaderPane)
-        for _ in range(messages.rows):
-            if reader.query(FoldView):
+        for _ in range(200):
+            if not reader.in_conversation and reader.query(FoldView):
                 break
+            if reader.in_conversation and messages.opened is not reader.row:
+                await pilot.press("right")  # Its messages, below its row.
+                await settle(pilot)
             await pilot.press("j")
             await settle(pilot)
         folds = list(reader.query(FoldView))
@@ -460,9 +465,15 @@ async def test_v_shows_the_source_and_controls_render_inert(demo_mailbox: DemoMa
 
 
 async def show(pilot: object, app: MailArchiveApp, raw: bytes) -> ReaderPane:
-    """Show a message in the reader, as if it had just been opened from the cache."""
+    """Show a message in the reader, as if it had just been opened from the cache: on the
+    first row of one message, which the reader shows alone."""
     reader = app.query_one(ReaderPane)
-    assert reader.row is not None
+    messages = app.query_one(MessageList)
+    index = 0
+    while reader.row is None or reader.row.messages > 1:
+        messages.move_to(index)
+        await settle(pilot)  # type: ignore[arg-type]
+        index += 1
     reader.show_body(reader.row, Loaded(Opened(raw, Origin.CACHE), mime.render(raw)))
     await settle(pilot)  # type: ignore[arg-type]
     return reader

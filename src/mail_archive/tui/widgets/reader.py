@@ -16,11 +16,20 @@ and ``V`` shows the source. A link opens only once its full target has been show
 confirmed (:mod:`~mail_archive.tui.screens.links`); an attachment is written only where the
 user confirms, and never over a file (:mod:`~mail_archive.tui.screens.attachments`).
 
+**Conversations (#10).** A conversation's row shows the thread view
+(:mod:`~mail_archive.tui.widgets.thread`) in place of one message: every message of it, as the
+list's row counts them, oldest first or newest first as the config says (``thread_order``),
+each filled in as the app opens it. The message the row stands for is current at first, and
+the reader scrolls to it; ``j`` and ``k`` here make the next or the one before current, and the
+banner, the keys for links, attachments and the source, and ``Enter`` and ``space``, which open
+or close its folds, all act on it. Whatever opens or closes, or arrives, the text in view stays
+where it is (:meth:`ReaderPane.keep_place`).
+
 Every string from mail is drawn through ``one_line()`` or ``safe_text()`` as Rich ``Text``,
 never as markup (D20).
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import tzinfo
 from functools import partial
@@ -30,6 +39,7 @@ from typing import Any
 from rich.style import Style
 from rich.text import Text
 from textual.containers import VerticalScroll
+from textual.widget import Widget
 from textual.widgets import Static
 
 from mail_archive.core.listing import Details, Row
@@ -47,9 +57,10 @@ from mail_archive.tui.screens.attachments import describe as describe_attachment
 from mail_archive.tui.screens.links import ConfirmLink, LinkList, open_in_browser
 from mail_archive.tui.screens.links import describe as describe_link
 from mail_archive.tui.screens.source import SourceScreen, source_lines
-from mail_archive.tui.text import NO_SENDER, banner, full_date, mailbox, one_line, subject
+from mail_archive.tui.text import NO_SENDER, banner, count, full_date, mailbox, one_line, subject
 from mail_archive.tui.theme import STATE_COLORS, UNICODE, Glyphs, color
 from mail_archive.tui.widgets.body import MessageBody
+from mail_archive.tui.widgets.thread import MessageCard, ThreadView
 
 #: Where the copy shown came from, for the banner.
 ORIGINS = {
@@ -57,6 +68,9 @@ ORIGINS = {
     Origin.CACHE: "opened from this computer's cache",
     Origin.SERVER: "fetched from the server",
 }
+
+#: How many refreshes the reader waits at most for a widget it keeps in view to be laid out.
+PLACE_TRIES = 10
 
 #: The hints each place's banner gives, as an action's name and what it does: shown while the
 #: key table has keys for the action, as archiving (#29) has, and archive & delete (#15) will.
@@ -99,9 +113,13 @@ class ReaderPane(VerticalScroll):
 
     Attributes:
         keys: The keys in effect, for the hints.
-        row: The message shown, or None.
-        loaded: The message, once opened; None until then, or when it couldn't be.
+        row: The message shown, or the conversation's row; or None.
+        loaded: The message, once opened; None until then, or when it couldn't be. For a
+            conversation, the current message's.
         problem: Why it couldn't be opened, if it couldn't.
+        newest_first: Whether a conversation's messages run newest first.
+        members: For a conversation, its messages, in the order they show; else empty.
+        current: For a conversation, the message the keys act on, once its messages are read.
     """
 
     DEFAULT_CSS = """
@@ -122,6 +140,7 @@ class ReaderPane(VerticalScroll):
         keys: KeyTable | None = None,
         tz: tzinfo | None = None,
         glyphs: Glyphs = UNICODE,
+        newest_first: bool = False,
         **options: Any,
     ) -> None:
         """Make an empty pane.
@@ -130,20 +149,30 @@ class ReaderPane(VerticalScroll):
             keys: The keys in effect; the defaults when None.
             tz: The zone dates are shown in; None for the local one.
             glyphs: The glyph set.
+            newest_first: Show a conversation's messages newest first.
             **options: Textual's widget options.
         """
         super().__init__(**options)
         self.keys = keys if keys is not None else KeyTable.from_config({})
         self._tz = tz
         self.glyphs = glyphs
+        self.newest_first = newest_first
         self.row: Row | None = None
         self.loaded: Loaded | None = None
         self.problem: Problem | None = None
+        self.members: list[Row] = []
+        self.current: Row | None = None
+        self._opened: dict[tuple[int, int], Loaded | Problem] = {}
+        self._anchor: tuple[Widget, int] | None = None  # What keep_place() holds in view.
+        self._held: tuple[Widget, int] | None = None  # The card scrolled to, till scrolled away.
+        self._placing = False
+        self._scrolling = False
         self._details: Details | None = None
         self._folder: str | None = None
 
     def compose(self) -> Any:
-        """Lay out the banner, the headers, a note, the body, the links and the attachments.
+        """Lay out the banner, the headers, a note, the body, the links and the attachments,
+        and the thread view, hidden until a conversation shows.
 
         Yields:
             The parts.
@@ -156,6 +185,9 @@ class ReaderPane(VerticalScroll):
         yield body
         yield Static(Text(), id="reader-links")
         yield Static(Text(), id="reader-attachments")
+        thread = ThreadView(glyphs=self.glyphs, tz=self._tz, id="reader-thread")
+        thread.display = False
+        yield thread
 
     # --- What it shows ----------------------------------------------------------------------
 
@@ -172,6 +204,7 @@ class ReaderPane(VerticalScroll):
         self._details = details
         self._folder = folder
         if new:
+            self._leave_conversation()
             self.loaded = None
             self.problem = None
             self._draw_body()
@@ -220,6 +253,290 @@ class ReaderPane(VerticalScroll):
         self._draw_headers()
         self._draw_body()
 
+    # --- A conversation (#10) -----------------------------------------------------------------
+
+    @property
+    def in_conversation(self) -> bool:
+        """Whether the thread view shows, for a conversation's row."""
+        return self.row is not None and self.row.messages > 1
+
+    def show_conversation(self, row: Row, folder: str | None = None) -> None:
+        """Show a conversation's row while its messages are read: its banner, its subject and
+        how many messages it holds. The same conversation read again, as after a refresh, keeps
+        the messages opened already.
+
+        Args:
+            row: The conversation's row in the list.
+            folder: Where the row is, such as ``INBOX · Personal``, already safe to draw.
+        """
+        same = self.in_conversation and self.row is not None and self.row.thread == row.thread
+        self.row = row
+        self._details = None
+        self._folder = folder
+        if not same:
+            self._leave_conversation()
+            self.loaded = None
+            self.problem = None
+            self.scroll_home(animate=False, immediate=True)
+        for each in ("#reader-body", "#reader-links", "#reader-attachments"):
+            self.query_one(each).display = False
+        self._note(Text())
+        self.query_one("#reader-thread", ThreadView).display = True
+        self._draw_banner()
+        self._draw_headers()
+
+    async def show_thread(self, row: Row, members: Sequence[Row]) -> None:
+        """Lay out a conversation's messages, once read, each filled in as it is opened: those
+        opened already at once. The message the row stands for is current, else the newest, and
+        the view scrolls to it once the cards are laid out.
+
+        The same conversation shown again, as after a refresh, keeps its current message and
+        its place in view: with the same messages, their cards stay and only their lines change,
+        as when their states do; else the card in view is found again among the new ones.
+
+        Args:
+            row: The conversation's row.
+            members: Its messages, oldest first, as
+                :func:`~mail_archive.core.listing.conversation_rows` reads them.
+        """
+        if row is not self.row:
+            return
+        shown = list(reversed(members)) if self.newest_first else list(members)
+        keys = [(each.kind, each.id) for each in shown]
+        own = (row.kind, row.id)
+        place = keys.index(own) if own in keys else (0 if self.newest_first else len(shown) - 1)
+        before = self.current
+        if before is not None and (before.kind, before.id) in keys:
+            place = keys.index((before.kind, before.id))
+        self.members = shown
+        self.current = shown[place] if shown else None
+        self._opened = {key: result for key, result in self._opened.items() if key in set(keys)}
+        view = self.query_one("#reader-thread", ThreadView)
+        if before is not None and [(card.row.kind, card.row.id) for card in view.cards] == keys:
+            view.update(shown, place)
+            self._current_opened()
+            self._draw_banner()
+            self._draw_headers()
+            return
+        kept = self._card_in_view() if before is not None else None
+        held = self._held is not None
+        mounted = view.show(shown, place)
+        for card in view.cards:
+            result = self._opened.get((card.row.kind, card.row.id))
+            if result is not None:
+                self._fill(card, result)
+        self._current_opened()
+        self._draw_banner()
+        self._draw_headers()
+        await mounted
+        if row is not self.row:
+            return
+        card = view.current_card
+        if before is None or held:
+            if card is not None:
+                self._scroll_to_card(card)
+        elif kept is not None and kept[0] in keys:
+            again = view.cards[keys.index(kept[0])]
+            self._anchor = (again, kept[1])
+            self._place_later()
+
+    def _card_in_view(self) -> tuple[tuple[int, int], int] | None:
+        """The card held in view, else the first card in view: its message, and how far its
+        top is below the view's."""
+        found = self._held or self._in_view()
+        if found is None:
+            return None
+        card = next(
+            (each for each in found[0].ancestors_with_self if isinstance(each, MessageCard)), None
+        )
+        y = self._content_y(card) if card is not None else None
+        if card is None or y is None:
+            return None
+        return (card.row.kind, card.row.id), y - round(self.scroll_y)
+
+    def _scroll_to_card(self, card: MessageCard) -> None:
+        """Scroll so that a card's top is at the top of the view, as far as the view scrolls,
+        once it is laid out; and hold it where that leaves it while other cards' bodies
+        arrive and folds open, until the view is scrolled otherwise."""
+        self._held = self._anchor = (card, 0)
+        self._place_later()
+
+    def wants(self, row: Row, member: Row) -> bool:
+        """Say whether a conversation's message is still to be opened for the thread view.
+
+        Args:
+            row: The conversation's row.
+            member: The message.
+
+        Returns:
+            True while the row shows and the message has no body yet.
+        """
+        return row is self.row and (member.kind, member.id) not in self._opened
+
+    def show_message(self, row: Row, member: Row, result: Loaded | Problem | None) -> None:
+        """Show what opening one of a conversation's messages gave, keeping the text in view
+        where it is.
+
+        Args:
+            row: The conversation's row.
+            member: The message.
+            result: What opening it gave; None when it was skipped.
+        """
+        if row is not self.row or result is None:
+            return
+        self._opened[member.kind, member.id] = result
+        view = self.query_one("#reader-thread", ThreadView)
+        card = view.card(member)
+        if card is not None:
+            self.keep_place(partial(self._fill, card, result))
+        current = self.current
+        if current is not None and (current.kind, current.id) == (member.kind, member.id):
+            self._current_opened()
+            self._draw_banner()
+
+    def step(self, delta: int) -> bool:
+        """Make the conversation's next message current, or the one before for a negative
+        number, and scroll to it.
+
+        Args:
+            delta: How many messages on.
+
+        Returns:
+            Whether there was one that far.
+        """
+        if not self.in_conversation:
+            return False
+        view = self.query_one("#reader-thread", ThreadView)
+        card = view.step(delta)
+        if card is None:
+            return False
+        self.current = card.row
+        self._current_opened()
+        self._draw_banner()
+        self._scroll_to_card(card)
+        return True
+
+    def _current_opened(self) -> None:
+        """Take the current message's body as the one the keys act on."""
+        current = self.current
+        result = self._opened.get((current.kind, current.id)) if current is not None else None
+        self.loaded = result if isinstance(result, Loaded) else None
+        self.problem = result if isinstance(result, Problem) else None
+
+    def _fill(self, card: MessageCard, result: Loaded | Problem) -> None:
+        """Fill a card with what opening its message gave."""
+        if isinstance(result, Problem):
+            card.fill((), note=_problem_text(result))
+            return
+        rendered = result.rendered
+        notes = self._notes(rendered)
+        card.fill(
+            rendered.blocks,
+            note=notes if notes.plain.strip() else None,
+            links=self._links_text(rendered.links),
+            attachments=self._attachments_text(rendered.attachments),
+        )
+
+    def _leave_conversation(self) -> None:
+        """Hide the thread view, and forget its conversation."""
+        view = self.query_one("#reader-thread", ThreadView)
+        if view.display or self.members:
+            view.display = False
+            view.show([], 0)
+        self.members = []
+        self.current = None
+        self._opened = {}
+        self._held = self._anchor = None
+        for each in ("#reader-links", "#reader-attachments"):
+            self.query_one(each).display = True
+
+    def keep_place(self, change: Callable[[], object]) -> None:
+        """Make a change that can grow or shrink what is above the text in view, such as a
+        fold opening or a message arriving, and keep that text where it is on the screen.
+
+        The text is the first line of text in view: the widget that holds it, and how far it
+        is below the top of the view. Its place is measured in the pane's own layout, which
+        scrolling doesn't move, and put back once the change is laid out. Changes that come
+        before that keep the first one's text, so however many arrive at once, it is put back
+        once, where it was.
+
+        Args:
+            change: The change.
+        """
+        if self._anchor is None:
+            self._anchor = self._held or self._in_view()
+        change()
+        self._place_later()
+
+    def _in_view(self) -> tuple[Widget, int] | None:
+        """The first widget of text in view, and how far its top is below the view's."""
+        top = round(self.scroll_y)
+        for each in self.query(Static):
+            if not each.display:
+                continue
+            y = self._content_y(each)
+            if y is not None and y + each.virtual_region.height > top:
+                return each, y - top
+        return None
+
+    def _content_y(self, widget: Widget) -> int | None:
+        """Where a widget's top is in the pane's content, which scrolling doesn't move; None
+        for one that isn't laid out in it."""
+        if not widget.virtual_region.height:
+            return None
+        y = 0
+        node: Widget = widget
+        while node is not self:
+            parent = node.parent
+            if not isinstance(parent, Widget):
+                return None
+            y += node.virtual_region.y + (parent.styles.gutter.top if parent is not self else 0)
+            node = parent
+        return y
+
+    def _place_later(self) -> None:
+        """Put the text in view back where it was, once what changed is laid out."""
+        if not self._placing:
+            self._placing = True
+            self.call_after_refresh(self._place, PLACE_TRIES, None)
+
+    def _place(self, tries: int, before: int | None) -> None:
+        """Scroll so that the widget kept in view is where it was, and again after each
+        refresh while its place still moves, as when a card's body mounts widgets of its own,
+        which are laid out a refresh later; a few times at most.
+
+        Args:
+            tries: How many more times it may look.
+            before: Where the widget was the last time it looked, if it did.
+        """
+        self._placing = False
+        anchor = self._anchor
+        if anchor is None or not anchor[0].is_attached:
+            self._anchor = None
+            return
+        widget, offset = anchor
+        y = self._content_y(widget)
+        if y is not None:
+            # At once, not after the next refresh as by default: the next change measures
+            # what is in view from where this leaves it.
+            self._scrolling = True
+            try:
+                self.scroll_to(y=max(0, y - offset), animate=False, immediate=True)
+            finally:
+                self._scrolling = False
+        if tries > 1 and (y is None or y != before):
+            self._placing = True
+            self.call_after_refresh(self._place, tries - 1, y)
+        else:
+            self._anchor = None
+
+    def watch_scroll_y(self, old: float, new: float) -> None:
+        """Let go of the card the view holds once the view is scrolled otherwise, as by the
+        user, so that what is then in view is kept instead."""
+        super().watch_scroll_y(old, new)
+        if not self._scrolling:
+            self._held = self._anchor = None
+
     @property
     def links(self) -> tuple[Link, ...]:
         """The open message's links, by number."""
@@ -242,8 +559,9 @@ class ReaderPane(VerticalScroll):
         return display(keys[0]) if keys else ""
 
     def _draw_banner(self) -> None:
-        """The state's glyph and words, then the hints and where the copy shown came from."""
-        row = self.row
+        """The state's glyph and words, then the hints and where the copy shown came from: of
+        the message shown, or a conversation's current message."""
+        row = self.current if self.in_conversation and self.current is not None else self.row
         if row is None:
             return
         state = row.state
@@ -263,9 +581,17 @@ class ReaderPane(VerticalScroll):
         self.query_one("#reader-banner", Static).update(line)
 
     def _draw_headers(self) -> None:
-        """The headers: the message's own once opened, else the cache's."""
+        """The headers: the message's own once opened, else the cache's; for a conversation,
+        its subject above, and how many messages it holds, in which order."""
         row = self.row
         if row is None:
+            return
+        if self.in_conversation:
+            self.border_title = Text(subject(row.subject))
+            order = "newest first" if self.newest_first else "oldest first"
+            line = Text(f"{count(row.messages, 'message')} in this conversation, {order}")
+            line.stylize("dim")
+            self.query_one("#reader-headers", Static).update(line)
             return
         if self.loaded is not None:
             headers = self.loaded.rendered.headers
@@ -349,9 +675,18 @@ class ReaderPane(VerticalScroll):
     # --- What its keys do -------------------------------------------------------------------
 
     def toggle_folds(self) -> None:
-        """Open every fold of the body, or close them all once all are open."""
-        body = self.query_one("#reader-body", MessageBody)
-        if not body.display or not body.toggle_folds():
+        """Open every fold of the body, or close them all once all are open: of a
+        conversation, the current message's. The text in view stays where it is."""
+        toggled: list[bool] = []
+        if self.in_conversation:
+            card = self.query_one("#reader-thread", ThreadView).current_card
+            if card is not None:
+                self.keep_place(lambda: toggled.append(card.toggle_folds()))
+        else:
+            body = self.query_one("#reader-body", MessageBody)
+            if body.display:
+                self.keep_place(lambda: toggled.append(body.toggle_folds()))
+        if not any(toggled):
             self.app.bell()
 
     def open_link(self, number: int | None = None) -> None:
