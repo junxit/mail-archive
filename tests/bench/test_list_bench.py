@@ -73,10 +73,11 @@ def cache(corpus: Corpus) -> Iterator[sqlite3.Connection]:
 
 
 def app_on(corpus: Corpus) -> MailArchiveApp:
-    """The app on the corpus, with the tests' clock."""
+    """The app on the corpus, with the tests' clock, and no live updates: the corpus has no
+    server."""
     backends = corpus.backends
     config = load_config(backends.config_path, default_vault=backends.default_vault, required=True)
-    return MailArchiveApp(backends, config, now=lambda: NOW, tz=UTC)
+    return MailArchiveApp(backends, config, now=lambda: NOW, tz=UTC, live=False)
 
 
 def p95(runs: list[float]) -> float:

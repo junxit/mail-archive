@@ -35,14 +35,17 @@ its results fill the list in place of the folder until ``Esc``.
 another process's sync or one of the app's own jobs, :meth:`MailArchiveApp.refresh_mail`
 reads again what the screen shows: the sidebar's counts, the folder's header, and the rows in
 view, the cursor staying on its message; or the search, run again. A job's end refreshes too.
-#13's live updates come in the same way.
 
 **Opening mail.** The reader shows the cursor's message: the app finds where it is on the data
 thread (:func:`~mail_archive.core.opening.locate`), then reads it on a thread worker, from its
 vault file, the On Demand cache, or the server through :attr:`MailArchiveApp.foreground`, a
 connection per account apart from sync's (D6), and indexes it for search on the data thread.
 
-**Seams for what follows.** #9's server writes and #13's live updates run as jobs, with
+**Live updates (#13).** :mod:`~mail_archive.tui.live` watches each account's INBOX with IDLE,
+refreshing as new mail is synced, and syncs every account every ``sync_minutes``, with
+:meth:`MailArchiveApp.start_sync`, the job ``ctrl+r`` starts too.
+
+**Seams for what follows.** #9's server writes run as jobs, with
 :meth:`MailArchiveApp.start_job`, and refresh through the same path. #30 adds themes and glyph
 sets beside :data:`~mail_archive.tui.theme.DARK` and :data:`~mail_archive.tui.theme.UNICODE`,
 and screens beside the keys screen.
@@ -52,7 +55,7 @@ import asyncio
 import logging
 import signal
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, tzinfo
 from functools import partial
@@ -63,6 +66,7 @@ from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingsMap, BindingType
 from textual.containers import Horizontal, Vertical
+from textual.css.query import NoMatches
 from textual.screen import Screen
 from textual.timer import Timer
 from textual.widget import Widget
@@ -93,6 +97,7 @@ from mail_archive.tui.archiving import ArchiveRequest
 from mail_archive.tui.commands import ActionCommands
 from mail_archive.tui.data import DataUnavailable, MailData
 from mail_archive.tui.keys import BY_NAME, CHORD_TIMEOUT, KeyTable, display
+from mail_archive.tui.live import LIVE_GROUP, LiveChanged, LiveUpdates
 from mail_archive.tui.screens.help import HelpScreen
 from mail_archive.tui.text import count, one_line
 from mail_archive.tui.theme import DARK, UNICODE, color, variable_defaults
@@ -170,8 +175,10 @@ class MailArchiveApp(App[None]):
         signalled: The signal that ended the app, SIGTERM or SIGHUP, or None.
         chord_timeout: How long a chord's second key may take, in seconds.
         poll_seconds: How often to look for writes by other connections, in seconds.
+        sync_seconds: How often to sync every account, in seconds, from ``sync_minutes``.
         archive_batch_size: The most messages one fetch of an archive asks for.
         jobs: The jobs running, by kind.
+        live: The live updates (#13), or None when the app runs without them.
     """
 
     TITLE = "mail-archive"
@@ -198,6 +205,7 @@ class MailArchiveApp(App[None]):
         *,
         now: Callable[[], datetime] | None = None,
         tz: tzinfo | None = None,
+        live: bool = True,
     ) -> None:
         """Create the app.
 
@@ -206,6 +214,8 @@ class MailArchiveApp(App[None]):
             config: The run's config.
             now: The clock; the real one when None. Tests fix it.
             tz: The zone dates are shown in; None for the local one (D18).
+            live: Watch for new mail and sync now and then, without a key (#13). Tests that
+                need a still mailbox turn it off.
         """
         super().__init__()
         self.backends = backends
@@ -220,8 +230,10 @@ class MailArchiveApp(App[None]):
         self.signalled: int | None = None
         self.chord_timeout = CHORD_TIMEOUT
         self.poll_seconds = POLL_SECONDS
+        self.sync_seconds = config.sync_minutes * 60.0
         self.archive_batch_size = BATCH_SIZE
         self.jobs: dict[str, Job] = {}
+        self.live = LiveUpdates(self) if live else None
         self._search: _Search | None = None
         self._indexed = False
         self._polling = False
@@ -304,6 +316,8 @@ class MailArchiveApp(App[None]):
         own, which a slow server can't hold up."""
         for job in self.jobs.values():
             job.stop()
+        if self.live is not None:
+            self.live.stop()
         self.data.stop()
         threading.Thread(
             target=self.foreground.close, name="foreground-logout", daemon=True
@@ -350,6 +364,8 @@ class MailArchiveApp(App[None]):
         self._accounts = entries
         self.query_one(Sidebar).fill(entries)
         self.set_interval(self.poll_seconds, self._poll, name="poll")
+        if self.live is not None and self.config.accounts:
+            self.live.start()
         first = self._first_folder()
         if first is not None:
             self.open_folder(first)
@@ -827,13 +843,33 @@ class MailArchiveApp(App[None]):
         if not self.config.accounts:
             self.notify("No accounts yet: run mail-archive account add.", markup=False)
             return
+        self.start_sync(self.config.accounts)
+
+    def start_sync(self, accounts: Sequence[Account], *, automatic: bool = False) -> bool:
+        """Sync some accounts, as a job, unless a sync is running already.
+
+        With live updates, each sweep borrows its account's background connection.
+
+        Args:
+            accounts: The accounts, in the config's order.
+            automatic: Whether the app starts it on its own, as live updates do: then it shows
+                only what went wrong.
+
+        Returns:
+            Whether it started.
+        """
+        if "sync" in self.jobs or not accounts:
+            return False
         body = partial(
             syncing.sync,
             backends=self.backends,
             vault_root=self.config.vault,
-            accounts=self.config.accounts,
+            accounts=accounts,
+            sessions=None if self.live is None else self.live.sessions,
+            quiet=automatic,
         )
-        self.start_job(Job("sync", "Syncing"), body)
+        self.start_job(Job("sync", "Syncing", automatic=automatic), body)
+        return True
 
     def action_cancel(self) -> None:
         """Stop the jobs that are running, at their next step."""
@@ -874,7 +910,9 @@ class MailArchiveApp(App[None]):
             self._show_jobs()
 
     def on_job_note(self, message: JobNote) -> None:
-        """Show what a job says, as a notification."""
+        """Show what a job says, as a notification; an automatic one's, only when it's news."""
+        if message.job.automatic and self.live is not None and not self.live.worth_saying(message):
+            return
         timeout = _TIMEOUTS.get(message.severity, 6.0)
         self.notify(message.text, severity=message.severity, markup=False, timeout=timeout)
 
@@ -889,10 +927,20 @@ class MailArchiveApp(App[None]):
             self._indexed = True
         self._show_jobs()
         self.refresh_mail()
+        if self.live is not None:
+            self.live.job_ended(job)
+
+    def on_live_changed(self, message: LiveChanged) -> None:
+        """Take in what an account's watcher reports (#13)."""
+        if self.live is not None:
+            self.live.changed(message.event)
 
     def _show_jobs(self) -> None:
         """Show the jobs that are running in the status bar, with the key that stops them."""
-        status = self.query_one(StatusBar)
+        try:
+            status = self.query_one(StatusBar)
+        except NoMatches:  # The app is closing, and its screen is gone: a job's news came late.
+            return
         if not self.jobs:
             status.set_progress(None)
             return
@@ -1189,7 +1237,11 @@ class MailArchiveApp(App[None]):
         """Whether the app has drawn all it was asked to: nothing is read or waiting to be."""
         if not self.data.idle or self.query_one(MessageList).busy:
             return False
-        return not any(worker.is_running for worker in self.workers if worker.name != "mail-data")
+        return not any(
+            worker.is_running
+            for worker in self.workers
+            if worker.name != "mail-data" and worker.group != LIVE_GROUP
+        )
 
 
 def _found(cache: Any, query: Query, tz: tzinfo | None) -> Found:

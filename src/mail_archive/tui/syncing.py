@@ -5,6 +5,11 @@ Each account is swept while holding its sync lock, so the TUI's sync and another
 never run at once for one account: when another holds it, the TUI says so and leaves that
 account to it, whose writes reach the screen through the app's poll of ``data_version``.
 
+With live updates (#13, :mod:`~mail_archive.tui.live`), the sweep borrows the account's
+background connection from its watcher, which holds the lock as it lends it; without, it opens a
+connection of its own (:func:`locked_session`). An automatic sync, the periodic one, is quiet:
+it says nothing when all goes well, nor that another sync holds an account.
+
 After a complete sweep, still holding the lock and the session, it does what the sync command
 does (:func:`mail_archive.cli._after_sweep`), in the same order: it marks the rows of folders
 the vault says were renumbered (:func:`~mail_archive.core.links.mark_renumbered`), links
@@ -18,8 +23,9 @@ Sync reads the server only through the read-only session (D9, invariant 7).
 
 import logging
 import sqlite3
-from collections.abc import Callable, Sequence
-from contextlib import closing
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager, closing, contextmanager
+from functools import partial
 from pathlib import Path
 
 from mail_archive.backends import Backends
@@ -53,8 +59,40 @@ class _Stopped(Exception):
     consistent."""
 
 
+#: Where a sync gets an account's session: a context manager that holds the account's sync
+#: lock, and raises :class:`~mail_archive.core.sync.SyncAlreadyRunning` if another sync holds it.
+type Sessions = Callable[[Account], AbstractContextManager[ImapSession]]
+
+
+@contextmanager
+def locked_session(backends: Backends, account: Account) -> Iterator[ImapSession]:
+    """Take an account's sync lock, then open a session of its own, to be logged out after.
+
+    Args:
+        backends: What the run works on.
+        account: The account.
+
+    Yields:
+        The session.
+
+    Raises:
+        SyncAlreadyRunning: If another sync holds the lock, before anything connects.
+        ImapError: If the server can't be reached or refuses the login.
+        CredentialError: If the password can't be had.
+    """
+    with account_lock(backends.data_dir / LOCK_DIR, account.id):
+        with backends.open_session(account) as session:
+            yield session
+
+
 def sync(
-    reporter: Reporter, backends: Backends, vault_root: Path, accounts: Sequence[Account]
+    reporter: Reporter,
+    backends: Backends,
+    vault_root: Path,
+    accounts: Sequence[Account],
+    *,
+    sessions: Sessions | None = None,
+    quiet: bool = False,
 ) -> None:
     """Sweep each account, one after another: a job's body.
 
@@ -66,8 +104,13 @@ def sync(
         backends: What the run works on.
         vault_root: The vault's directory, from the config.
         accounts: The accounts, in the config file's order.
+        sessions: Where each account's session comes from; by default
+            :func:`locked_session`.
+        quiet: Say only what went wrong, and not that another sync holds an account: for an
+            automatic sync.
     """
-    lock_dir = backends.data_dir / LOCK_DIR
+    if sessions is None:
+        sessions = partial(locked_session, backends)
     with closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
         for account in accounts:
             if reporter.stopping:
@@ -75,29 +118,29 @@ def sync(
             name = one_line(account.name) or account.id
             found: list[str] = []
             try:
-                with account_lock(lock_dir, account.id):
-                    with backends.open_session(account) as session:
-                        result = sync_account(
-                            session, cache, account.id, progress=_shower(reporter, name)
+                with sessions(account) as session:
+                    result = sync_account(
+                        session, cache, account.id, progress=_shower(reporter, name)
+                    )
+                    if result.swept:
+                        found = _after_sweep(
+                            reporter, backends, vault_root, cache, name, account.id, session
                         )
-                        if result.swept:
-                            found = _after_sweep(
-                                reporter, backends, vault_root, cache, name, account.id, session
-                            )
             except _Stopped:
                 reporter.note(f"Sync of {name} stopped; what it found is kept.", "warning")
                 return
             except SyncAlreadyRunning:
-                reporter.note(
-                    f"A sync of {name} is running already, in another mail-archive; what it "
-                    "finds shows here as it goes.",
-                    "warning",
-                )
+                if not quiet:
+                    reporter.note(
+                        f"A sync of {name} is running already, in another mail-archive; what "
+                        "it finds shows here as it goes.",
+                        "warning",
+                    )
                 continue
             except (ImapError, CredentialError) as error:
                 reporter.note(f"Couldn't sync {name}: {error}", "error")
                 continue
-            _report(reporter, name, result, found)
+            _report(reporter, name, result, found, quiet=quiet)
 
 
 def _shower(reporter: Reporter, name: str) -> Callable[[SyncEvent], None]:
@@ -119,7 +162,9 @@ def _shower(reporter: Reporter, name: str) -> Callable[[SyncEvent], None]:
     return show
 
 
-def _report(reporter: Reporter, name: str, result: AccountResult, found: list[str]) -> None:
+def _report(
+    reporter: Reporter, name: str, result: AccountResult, found: list[str], *, quiet: bool
+) -> None:
     """Say what a sync of an account found, and every failure, as the sync command does.
 
     Args:
@@ -127,6 +172,7 @@ def _report(reporter: Reporter, name: str, result: AccountResult, found: list[st
         name: The account's name, safe to draw.
         result: What the sync did.
         found: What linking and recording after its sweep changed.
+        quiet: Say only what went wrong.
     """
     synced = [one for one in result.folders if one.error is None]
     totals = (
@@ -140,7 +186,8 @@ def _report(reporter: Reporter, name: str, result: AccountResult, found: list[st
     if result.error is not None:
         reporter.note(f"Sync of {name} stopped: {result.error}; the next sync carries on.", "error")
         return
-    reporter.note(f"Synced {name}: {'; '.join([', '.join(said), *found])}.")
+    if not quiet:
+        reporter.note(f"Synced {name}: {'; '.join([', '.join(said), *found])}.")
     if not result.swept and result.incomplete is not None:
         reporter.note(f"{name}: {result.incomplete}", "warning")
 

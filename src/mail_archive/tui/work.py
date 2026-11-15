@@ -18,8 +18,9 @@ notes that give the reason; :func:`run_body` turns anything else into one too.
 such as an archive, and its indexing for search, between batches. The app stops every job as
 it exits, so that none keeps the process waiting for longer than a step.
 
-**For #9 and #13.** Server writes and live updates are jobs too: a body, its progress, its
-notes, and the refresh that :class:`JobEnded` brings.
+**For #9 and #13.** Server writes are jobs too: a body, its progress, its notes, and the
+refresh that :class:`JobEnded` brings. So is live updates' periodic sync (#13), which is
+:attr:`Job.automatic`: the app shows its progress, but only notes that something went wrong.
 
 Typical usage example, as the app's :meth:`~mail_archive.tui.app.MailArchiveApp.start_job` does
 it:
@@ -56,18 +57,21 @@ class Job:
     Attributes:
         kind: What it is, such as ``archive`` or ``sync``: the app runs one of each at a time.
         words: What the status bar calls it while it runs, such as ``Archiving``.
+        automatic: Whether the app started it on its own, rather than for a key.
         progress: What the status bar shows of it now, already safe to draw, or None.
     """
 
-    def __init__(self, kind: str, words: str) -> None:
+    def __init__(self, kind: str, words: str, *, automatic: bool = False) -> None:
         """Describe a job, which hasn't started.
 
         Args:
             kind: What it is.
             words: What the status bar calls it.
+            automatic: Whether the app started it on its own.
         """
         self.kind = kind
         self.words = words
+        self.automatic = automatic
         self.progress: str | None = None
         self._stop = threading.Event()
 
