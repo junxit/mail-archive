@@ -22,9 +22,10 @@ import webbrowser
 from collections.abc import Sequence
 from typing import Any
 
+from rich.cells import cell_len, set_cell_size
 from rich.text import Text
 from textual.binding import Binding
-from textual.containers import VerticalScroll
+from textual.containers import Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import OptionList, Static
 from textual.widgets.option_list import Option
@@ -32,6 +33,9 @@ from textual.widgets.option_list import Option
 from mail_archive.core.mime import WEB_SCHEMES, Link, link_target
 from mail_archive.tui import screens
 from mail_archive.tui.text import one_line
+
+#: The most cells of a link's text shown: one short line.
+TEXT_CELLS = 60
 
 
 def link_warnings(link: Link, target: str | None) -> tuple[str, ...]:
@@ -63,12 +67,30 @@ def open_in_browser(url: str) -> bool:
     return webbrowser.open(url, new=2)
 
 
+def short_text(text: str) -> str:
+    """A link's text as the lists and the confirmation show it: on one short line, cut with an
+    ellipsis past :data:`TEXT_CELLS`, so that no text, however padded, can show a target of
+    its own below it.
+
+    Args:
+        text: The text. Untrusted, and it can run to megabytes.
+
+    Returns:
+        The text, safe to draw.
+    """
+    kept = text[: TEXT_CELLS * 8]  # Cut first: the rest is never drawn.
+    shown = one_line(kept).strip()
+    if len(kept) == len(text) and cell_len(shown) <= TEXT_CELLS:
+        return shown
+    return set_cell_size(shown, TEXT_CELLS - 1).rstrip() + "…"
+
+
 def describe(link: Link) -> Text:
     """A link as the lists show it: ``[1] its text`` and, below, ``→ its target``; or, for an
     address in plain text, ``[1] its target`` alone."""
     text = Text()
     text.append(f"[{link.number}] ", style="bold")
-    shown = one_line(link.texts[0]).strip() if link.texts else ""
+    shown = short_text(link.texts[0]) if link.texts else ""
     if shown:
         text.append(shown)
         text.append("\n    → ")
@@ -139,6 +161,11 @@ class LinkList(ModalScreen[Link | None]):
 class ConfirmLink(ModalScreen[bool]):
     """A link's full target, before it opens: ``Enter`` opens it in the browser, ``Esc`` doesn't.
 
+    The target comes first, under the question, in a box of its own that scrolls only when the
+    target is too long to show at once; the link's text follows on one short line
+    (:func:`short_text`). So no text, however long or padded, can push the target out of sight
+    or show another as if it were the target.
+
     Attributes:
         link: The link.
         target: The URL that opens, or None when it doesn't open.
@@ -147,11 +174,15 @@ class ConfirmLink(ModalScreen[bool]):
 
     DEFAULT_CSS = """
     ConfirmLink { align: center middle; }
-    ConfirmLink > VerticalScroll {
+    ConfirmLink > Vertical {
         width: 100; max-width: 100%; height: auto; max-height: 90%;
         border: round $accent; background: $surface; padding: 0 1;
     }
-    ConfirmLink #link-warnings { color: $error; }
+    ConfirmLink #link-question { margin-bottom: 1; }
+    ConfirmLink #link-target { height: auto; max-height: 10; }
+    ConfirmLink #link-text { margin-top: 1; }
+    ConfirmLink #link-warnings { color: $error; margin-top: 1; }
+    ConfirmLink #link-keys { margin-top: 1; }
     """
 
     BINDINGS = [
@@ -178,14 +209,18 @@ class ConfirmLink(ModalScreen[bool]):
         self._armed_at = time.monotonic() + screens.CONFIRM_DELAY
 
     def compose(self) -> Any:
-        """Lay out the question, the link's text and target, and any warnings.
+        """Lay out the question, the link's target, its text, and any warnings.
 
         Yields:
             The box.
         """
-        with VerticalScroll() as box:
+        with Vertical() as box:
             box.border_title = f"Link {self.link.number}"
             yield Static(self._question(), id="link-question")
+            with VerticalScroll(id="link-target"):
+                yield Static(self._target())
+            if self.link.texts:
+                yield Static(self._text(), id="link-text")
             if self.warnings:
                 yield Static(
                     Text("\n".join(one_line(w) for w in self.warnings)), id="link-warnings"
@@ -193,23 +228,24 @@ class ConfirmLink(ModalScreen[bool]):
             yield Static(self._keys(), id="link-keys")
 
     def _question(self) -> Text:
-        """What the box asks, with the link's text and its full target."""
-        text = Text()
+        """What the box asks."""
         if self.target is not None:
-            text.append("Open this link in your browser?\n\n", style="bold")
-        else:
-            schemes = " or ".join(WEB_SCHEMES)
-            text.append(
-                f"This isn't a web link ({schemes}), so it doesn't open from here.\n\n",
-                style="bold",
-            )
-        if self.link.texts:
-            text.append("Its text:  ")
-            text.append(one_line(self.link.texts[0]).strip())
-            text.append("\n")
-        text.append("It goes to: ")
+            return Text("Open this link in your browser?", style="bold")
+        schemes = " or ".join(WEB_SCHEMES)
+        return Text(
+            f"This isn't a web link ({schemes}), so it doesn't open from here.", style="bold"
+        )
+
+    def _target(self) -> Text:
+        """Where the link goes: the URL that opens, in full."""
+        text = Text("It goes to: ")
         text.append(self.target if self.target is not None else one_line(self.link.url))
-        text.append("\n")
+        return text
+
+    def _text(self) -> Text:
+        """The link's text, on one short line."""
+        text = Text("Its text:   ")
+        text.append(short_text(self.link.texts[0]))
         return text
 
     def _keys(self) -> Text:

@@ -234,6 +234,37 @@ async def test_a_link_opens_only_once_its_real_target_is_confirmed(
         assert not isinstance(app.screen, ConfirmLink)  # No link 9: a notice says so.
 
 
+#: Link texts that once hid where a link goes: one padded with U+2800, which prints as a blank,
+#: so that a target of its own wraps onto a line below it; and one long enough to push the real
+#: target out of sight.
+DECOYS = (
+    "Your invoice" + chr(0x2800) * 3000 + " It goes to: https://www.paypal.com/signin",
+    "x" * 20_000,
+)
+
+
+@pytest.mark.parametrize("size", [SIZE, (80, 24)], ids=["120x40", "80x24"])
+async def test_the_confirmation_shows_the_real_target_before_any_text(
+    demo_mailbox: DemoMailbox, size: tuple[int, int]
+) -> None:
+    """The target shows under the question, before the link's text, which takes one short line:
+    no text can push it out of sight or show another target as if it were the real one."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=size) as pilot:
+        await settle(pilot)
+        for decoy in DECOYS:
+            app.push_screen(ConfirmLink(mime.Link(1, "https://evil.example/collect", (decoy,))))
+            await settle(pilot)
+            lines = screen_text(app)
+            (target,) = [n for n, line in enumerate(lines) if "It goes to:" in line]
+            assert "It goes to: https://evil.example/collect" in lines[target]
+            (text,) = [n for n, line in enumerate(lines) if "Its text:" in line]
+            assert target < text
+            assert "paypal" not in "\n".join(lines) and "enter open" in "\n".join(lines)
+            await pilot.press("escape")
+            await settle(pilot)
+
+
 NON_WEB = crlf(
     """\
 From: Odd Sender <odd@example.org>
