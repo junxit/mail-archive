@@ -1234,16 +1234,20 @@ def _search(args: argparse.Namespace, backends: Backends) -> int:
     # A vault on a drive that isn't connected or mounted can't say what it holds: searching
     # without it would show archived mail as only on the server. _unreachable() reads
     # /etc/fstab too, so a mount point left behind, empty, while its drive isn't mounted is
-    # refused as well (#75). Its reason ends in what to do; the config check's advice about
-    # the accounts doesn't help a search, so search says its own.
-    why = _unreachable(config.vault)
+    # refused as well (#75), unless the backends say not to, as only the demo's do (#89). Its
+    # reason ends in what to do; the config check's advice about the accounts doesn't help a
+    # search, so search says its own.
+    mounts = backends.check_mounts
+    why = _unreachable(config.vault, check_mounts=mounts)
     if why is not None:
         raise VaultError(
             f"search can't read the vault at {config.vault}: {why}, then search again; if that "
             "vault is gone for good, point the vault key elsewhere"
         )
-    archived_accounts(config.vault, strict=True)  # As for a vault with mail but no records.
-    vault = open_vault(config.vault) if (config.vault / MARKER).is_file() else None
+    # As for a vault with mail but no records.
+    archived_accounts(config.vault, strict=True, check_mounts=mounts)
+    marked = (config.vault / MARKER).is_file()
+    vault = open_vault(config.vault, check_mounts=mounts) if marked else None
     with contextlib.closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
         with attach_vault(cache, vault):
             if vault is not None:

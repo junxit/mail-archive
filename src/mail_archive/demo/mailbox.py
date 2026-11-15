@@ -258,6 +258,9 @@ class DemoMailbox:
             open_session=self._open_session,
             describe_server=describe_server,
             passwords=MemoryPasswords(),
+            # Its vault is a throwaway one in this directory, so whichever disk that is on
+            # doesn't matter: making it and searching it don't read /etc/fstab (#89).
+            check_mounts=False,
             demo=True,
         )
         self._config_written = False
@@ -309,7 +312,7 @@ class DemoMailbox:
                 server, plan.messages, (n for n in range(len(plan.messages)) if n not in later)
             )
         data_dir = self.backends.data_dir
-        vault = open_vault(self.vault_root, create=True)
+        vault = open_vault(self.vault_root, create=True, check_mounts=self.backends.check_mounts)
         with (
             closing(connect_database(data_dir / CACHE_FILE, CACHE)) as cache,
             vault_lock(data_dir / LOCK_DIR, vault),

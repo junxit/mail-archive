@@ -12,7 +12,7 @@ the connection first.
 
 Typical usage example:
 
-    data = MailData(backends.data_dir, config.vault)
+    data = MailData(backends.data_dir, config.vault, check_mounts=backends.check_mounts)
     app.run_worker(data.serve, thread=True, exit_on_error=False)
     rows = await data.call(listing.page, source, Scope.ALL)
 """
@@ -73,17 +73,22 @@ class MailData:
     Attributes:
         data_dir: The app data dir, which holds ``cache.db``.
         vault_root: The vault's directory, from the config file.
+        check_mounts: Whether opening the vault reads ``/etc/fstab``, as search does: the run's
+            :attr:`~mail_archive.backends.Backends.check_mounts`.
     """
 
-    def __init__(self, data_dir: Path, vault_root: Path) -> None:
+    def __init__(self, data_dir: Path, vault_root: Path, *, check_mounts: bool = True) -> None:
         """Describe what to read. Nothing is opened until :meth:`serve` runs.
 
         Args:
             data_dir: The app data dir.
             vault_root: The vault's directory.
+            check_mounts: Read ``/etc/fstab`` as the vault is opened; False only for the
+                demo's own vault (#89).
         """
         self.data_dir = data_dir
         self.vault_root = vault_root
+        self.check_mounts = check_mounts
         self._queue: queue.Queue[_Request | None] = queue.Queue()
         self._ready: concurrent.futures.Future[None] = concurrent.futures.Future()
         self._stopped = threading.Event()
@@ -129,11 +134,14 @@ class MailData:
         Raises:
             VaultError: If the vault can't be reached, or holds mail it has no records of.
         """
-        why = _unreachable(self.vault_root)
+        mounts = self.check_mounts
+        why = _unreachable(self.vault_root, check_mounts=mounts)
         if why is not None:
             raise VaultError(f"can't read the vault at {self.vault_root}: {why}")
-        archived_accounts(self.vault_root, strict=True)  # As for a vault with mail but no records.
-        vault = open_vault(self.vault_root) if (self.vault_root / MARKER).is_file() else None
+        # As for a vault with mail but no records.
+        archived_accounts(self.vault_root, strict=True, check_mounts=mounts)
+        marked = (self.vault_root / MARKER).is_file()
+        vault = open_vault(self.vault_root, check_mounts=mounts) if marked else None
         self.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         cache = stack.enter_context(
             contextlib.closing(connect_database(self.data_dir / CACHE_FILE, CACHE))

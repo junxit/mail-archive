@@ -91,6 +91,10 @@ class Backends:
             what follows "logged in to" in "work: logged in to imap.example.com:993 with
             TLS.", which is the account's server, port and TLS, or the demo's in-memory server.
         passwords: Where ``account add`` and ``account remove`` keep and delete passwords.
+        check_mounts: Whether making the vault, and searching it, read ``/etc/fstab``, so that
+            no vault is made or searched on the disk below a drive's mount point while the
+            drive isn't mounted (#66). Only the demo's backends say no: its vault is a
+            throwaway one in its own temporary directory, which the run removes (#89).
         demo: Whether this is the demo mailbox, so that the command line and the TUI can say so.
             It is for display only: everything a demo run does differently comes from the
             other attributes.
@@ -103,4 +107,5 @@ class Backends:
     open_session: Callable[[Account], ImapSession]
     describe_server: Callable[[Account], str]
     passwords: PasswordStore
+    check_mounts: bool = True
     demo: bool = False

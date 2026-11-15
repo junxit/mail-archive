@@ -1338,6 +1338,64 @@ def test_a_command_that_makes_no_vault_names_an_automount_point_it_cant_list(
         open_vault(mount_point)
 
 
+def test_without_the_mount_check_fstab_is_never_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With check_mounts false, as only the demo's own vault has (#89), nothing reads
+    /etc/fstab: not as a vault is made, or made again after an interrupted start, nor as it is
+    opened, asked what it holds, or looked for where there's none. The checks that don't read
+    it stay as they are."""
+
+    def read(path: Path) -> list[vault_module._MountPoint]:
+        raise AssertionError(f"{path} was read")
+
+    monkeypatch.setattr(vault_module, "_fstab_mount_points", read)
+    root = tmp_path / "vault"
+    vault = open_vault(root, create=True, check_mounts=False)
+    assert open_vault(root, check_mounts=False) == vault
+    assert archived_accounts(root, strict=True, check_mounts=False) == frozenset()
+    assert vault_module._unreachable(root, check_mounts=False) is None
+    started = tmp_path / "started"  # What a crash between the marker's two steps leaves.
+    started.mkdir()
+    (started / MARKER).write_bytes(b"")
+    _age(started / MARKER, 2 * vault_module._MARKER_STALE)
+    assert open_vault(started, create=True, check_mounts=False).root == started
+    (tmp_path / "empty").mkdir()
+    for nowhere in (tmp_path / "missing", tmp_path / "empty"):
+        with pytest.raises(VaultError) as caught:
+            open_vault(nowhere, check_mounts=False)
+        assert str(caught.value) == (
+            f"there's no vault at {nowhere} yet; mail-archive archive makes one"
+        )
+    unlistable = tmp_path / "unlistable"
+    unlistable.mkdir()
+    real_listdir = os.listdir
+
+    def listdir(path: str) -> list[str]:
+        if Path(path) == unlistable:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+        return real_listdir(path)
+
+    monkeypatch.setattr(vault_module.os, "listdir", listdir)
+    with pytest.raises(PermissionError):
+        open_vault(unlistable, check_mounts=False)
+
+    gone = tmp_path / "gone" / "vault"
+    with pytest.raises(VaultError) as caught:
+        open_vault(gone, create=True, check_mounts=False)
+    assert str(caught.value) == (
+        f"can't make the vault at {gone}, because {gone.parent} doesn't exist; if the vault is "
+        "on an external drive, connect it"
+    )
+    drives = tmp_path / "Volumes"
+    drives.mkdir()
+    monkeypatch.setattr(vault_module, "_DRIVE_ROOTS", (drives,))
+    assert vault_module._unreachable(drives / "Backup", check_mounts=False) == (
+        f"it isn't there, and {drives} is where drives are mounted; if the vault is on an "
+        "external drive, connect it"
+    )
+
+
 @pytest.mark.parametrize("code", [errno.ENOENT, errno.ENODEV], ids=["ENOENT", "ENODEV"])
 def test_an_automount_point_counts_as_mounted_only_once_its_drive_mounts(
     tmp_path: Path,
