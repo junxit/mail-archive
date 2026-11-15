@@ -30,6 +30,7 @@ from mail_archive.core.db import CACHE, CACHE_FILE, connect
 from mail_archive.core.imap import ImapConnectionError
 from mail_archive.core.jobs import JobState
 from mail_archive.core.listing import SERVER, VAULT, Row
+from mail_archive.core.search import BodyText
 from mail_archive.core.state import Place
 from mail_archive.core.sync import LOCK_DIR, account_lock
 from mail_archive.core.vault import VaultGone, open_vault, vault_lock
@@ -496,6 +497,21 @@ async def test_e_in_the_sidebar_archives_a_gmail_view_by_its_rows(small: DemoMai
         )
         header = app.query_one(ListHeader).header
         assert header is not None and header.counts.in_vault == header.counts.messages
+
+
+async def test_an_archive_indexes_html_parts_too(small: DemoMailbox) -> None:
+    """What e archives is indexed with its HTML parts' text, as the archive command indexes it
+    (#8), so a search finds words that only an HTML part has."""
+    app = app_on(small)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await to_folder(pilot, app, "personal", "INBOX")
+        await pilot.press("e")
+        await until(pilot, lambda: "archive" not in app.jobs, "the archive of INBOX")
+        await settle(pilot)
+    with closing(connect(small.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        sources = {source for (source,) in cache.execute("SELECT source FROM bodies")}
+    assert sources == {BodyText.HTML}
 
 
 async def test_archive_errors_are_notifications_that_say_why(

@@ -41,7 +41,8 @@ from mail_archive.core.jobs import (
     start_archive,
 )
 from mail_archive.core.listing import Source
-from mail_archive.core.search import IndexProgress, index_vault
+from mail_archive.core.mime import read_document
+from mail_archive.core.search import BodyText, IndexProgress, index_vault
 from mail_archive.core.state import attach_vault
 from mail_archive.core.sync import LOCK_DIR
 from mail_archive.core.vault import MARKER, Vault, VaultBusy, VaultError, open_vault, vault_lock
@@ -299,8 +300,9 @@ def index(reporter: Reporter, backends: Backends, vault_root: Path) -> None:
 def _index(
     reporter: Reporter, cache: sqlite3.Connection, vault: Vault, account: str | None
 ) -> None:
-    """Index archived mail for search, best-effort, as the archive command does: a failure
-    costs only the search of that mail, and the next archive or search tries again.
+    """Index archived mail for search, best-effort, as the archive command does: HTML parts'
+    text too (#8), indexing again what text/plain alone indexed. A failure costs only the
+    search of that mail, and the next archive or search tries again.
 
     Once the job is asked to stop, it indexes nothing more: it doesn't start, or it stops after
     the batch in hand, which is kept, and the next archive or search indexes the rest.
@@ -321,7 +323,14 @@ def _index(
         return
     try:
         with attach_vault(cache, vault):
-            result = index_vault(cache, vault, account=account, progress=show)
+            result = index_vault(
+                cache,
+                vault,
+                account=account,
+                source=BodyText.HTML,
+                reader=read_document,
+                progress=show,
+            )
     except _Stopped:
         reporter.note("Indexing for search stopped; the next search indexes the rest.", "warning")
         return
