@@ -37,6 +37,8 @@ CALLS: dict[str, Callable[[ImapSession], object]] = {
     "fetch_flags": lambda session: session.fetch_flags([1]),
     "fetch_changed_since": lambda session: session.fetch_changed_since(0),
     "fetch_messages": lambda session: session.fetch_messages([1]),
+    "idle": lambda session: session.idle(0),
+    "abort": lambda session: session.abort(),
     "logout": lambda session: session.logout(),
 }
 

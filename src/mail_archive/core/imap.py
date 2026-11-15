@@ -20,6 +20,10 @@ are fetched with ``BODY.PEEK``, so not even ``\\Seen`` changes. On a real server
 in :mod:`mail_archive.core.imap_guard` enforces this. Writing comes in Phase 2, through a
 separate class (docs/decisions.md, D9, invariant 7).
 
+**Waiting for mail.** :meth:`ImapSession.idle` waits, with ``IDLE`` (RFC 2177), until the server
+reports a change to the open folder, and :meth:`ImapSession.abort` lets another thread end a
+wait, or any call, at once. Live updates (:mod:`mail_archive.core.live`) use both.
+
 **Errors.** Every call can raise :class:`ImapConnectionError` once the connection is gone, and
 :class:`ImapCommandError` when the server refuses a command. Opening a session on a real server
 can also raise :class:`ImapLoginError`.
@@ -35,7 +39,7 @@ import email.errors
 import email.header
 import email.utils
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from datetime import UTC, datetime, timedelta, timezone
 from types import TracebackType
 from typing import Protocol, Self, runtime_checkable
@@ -57,6 +61,10 @@ from mail_archive.core.text import replace_surrogates
 #: its identity, from its first field, as the vault reads it (:func:`first_message_id`).
 #: ``ENVELOPE`` reports one field too, but with two the server chooses which: Dovecot's the last.
 HEADER_FIELDS = ("REFERENCES", "LIST-UNSUBSCRIBE", "PRECEDENCE", "AUTO-SUBMITTED", "MESSAGE-ID")
+
+#: How long :meth:`ImapSession.idle` waits, at most, between asking whether to end early, in
+#: seconds.
+IDLE_CHECK_SECONDS = 1.0
 
 
 class ImapError(Exception):
@@ -96,7 +104,7 @@ class ImapSession(Protocol):
     them; ``INBOX`` is matched without regard to case. UIDs are positive integers.
 
     Once the connection is gone or the session has logged out, every method except
-    :meth:`logout` raises :class:`ImapConnectionError`. The fetch methods raise
+    :meth:`logout` and :meth:`abort` raises :class:`ImapConnectionError`. The fetch methods raise
     :class:`ValueError`, without sending anything, for a UID below 1.
     """
 
@@ -288,6 +296,41 @@ class ImapSession(Protocol):
 
         Raises:
             ImapCommandError: If no folder is open.
+        """
+        ...
+
+    def idle(self, seconds: float, *, interrupt: Callable[[], bool] | None = None) -> bool:
+        """Wait for the open folder to change, with ``IDLE`` (RFC 2177), for at most some time.
+
+        It returns as soon as the server reports a change to the folder made since it was
+        opened: new mail (``EXISTS``), mail gone (``EXPUNGE`` or ``VANISHED``), or changed
+        flags (``FETCH``), including a change that the server reported during another command.
+        Otherwise it ends the ``IDLE`` with ``DONE`` when the time is up, or when ``interrupt``
+        returns True, which it asks at least once every :data:`IDLE_CHECK_SECONDS`. Either way
+        the folder stays open, and the session is ready for the next command. Changes to other
+        folders aren't reported.
+
+        Args:
+            seconds: The most time to wait. RFC 2177 asks a client to end an ``IDLE`` within 29
+                minutes, since a server may log out a client that has been idle for 30.
+            interrupt: Asked, on the session's thread, whether to end the wait early.
+
+        Returns:
+            True if the server reported a change, False if the wait ended without one.
+
+        Raises:
+            ImapCommandError: If no folder is open, the server doesn't offer ``IDLE``, or it
+                refuses it.
+        """
+        ...
+
+    def abort(self) -> None:
+        """Close the connection at once, without logging out. Any thread may call it.
+
+        A call blocked on the server, in another thread, returns at once, raising
+        :class:`ImapConnectionError`, rather than waiting out its timeout, and so does every
+        later call but :meth:`logout`. Use it to stop work on a server that has stopped
+        answering.
         """
         ...
 

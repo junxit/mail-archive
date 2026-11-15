@@ -35,6 +35,12 @@ non-synchronizing literal (LITERAL+), which the guard would refuse.
 UIDs, so an unsolicited FETCH for another message can't pass for one that was asked for. A message
 whose reply can't be read is left out of the result, with a warning in the log.
 
+**IDLE** waits for each reply to begin a second at a time, through imaplib, which keeps what it
+has read of a line across a timeout, then reads the rest with the session's timeout. So a server
+that stops answering mid-reply, or never answers ``DONE``, ends the session after the timeout
+rather than hanging it, and :meth:`ReadOnlyImapSession.abort`, from another thread, ends an
+``IDLE`` within the second, without a ``DONE``.
+
 Typical usage example:
 
     login = PasswordLogin(account.username, get_password(account))
@@ -52,6 +58,7 @@ import operator
 import os
 import re
 import ssl
+import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -66,6 +73,7 @@ from imapclient.response_parser import parse_message_list, parse_response
 
 from mail_archive.core.imap import (
     HEADER_FIELDS,
+    IDLE_CHECK_SECONDS,
     ImapCommandError,
     ImapConnectionError,
     ImapError,
@@ -138,6 +146,8 @@ _HEADER_FIELDS_ITEM = f"BODY.PEEK[HEADER.FIELDS ({' '.join(HEADER_FIELDS)})]"
 # The minimal fetch's header: all of it, so no server's choice of fields decides what it holds.
 _HEADER_ITEM = "BODY.PEEK[HEADER]"
 _GMAIL_ITEMS = ("X-GM-MSGID", "X-GM-THRID", "X-GM-LABELS")
+# The untagged replies, as imaplib files them, that report a change to the open folder.
+_CHANGES = ("EXISTS", "EXPUNGE", "FETCH", "VANISHED")
 # What Dovecot and UW-IMAP put in an envelope for an address that has no domain.
 _NO_DOMAIN = frozenset({b"MISSING_DOMAIN", b".MISSING-HOST-NAME."})
 _MONTHS = {
@@ -746,6 +756,50 @@ def _close(client: GuardedIMAPClient) -> None:
         client.shutdown()
 
 
+def _tagged(connection: imaplib.IMAP4, tag: bytes) -> tuple[str, list[object]] | None:
+    """Take a command's tagged reply, once it has come.
+
+    Args:
+        connection: The connection.
+        tag: The command's tag.
+
+    Returns:
+        Its kind and data, or None while it hasn't come; imaplib keeps waiting for it then.
+    """
+    reply = connection.tagged_commands.get(tag)
+    if reply is not None:
+        del connection.tagged_commands[tag]
+    return reply
+
+
+def _changed(connection: imaplib.IMAP4) -> bool:
+    """Whether the server has reported a change to the open folder since it was opened.
+
+    Args:
+        connection: The connection.
+
+    Returns:
+        True if imaplib holds an untagged EXISTS, EXPUNGE, FETCH or VANISHED.
+    """
+    return any(kind in connection.untagged_responses for kind in _CHANGES)
+
+
+def _consume_changes(connection: imaplib.IMAP4) -> bool:
+    """Say whether the server reported a change, and forget the reports, so the next IDLE
+    waits for a new one.
+
+    Args:
+        connection: The connection.
+
+    Returns:
+        True if it reported one.
+    """
+    changed = _changed(connection)
+    for kind in _CHANGES:
+        connection.untagged_responses.pop(kind, None)
+    return changed
+
+
 class _Unreadable(ValueError):
     """A reply from the server doesn't have the shape IMAP gives it."""
 
@@ -777,6 +831,7 @@ class ReadOnlyImapSession:
             raise TypeError("a read-only session needs a GuardedIMAPClient on a guarded connection")
         self._client = client
         self._closed = False
+        self._aborted = False  # Set by abort(), from any thread.
         self._selected: str | None = None
         # Each folder's name as the server sent it in LIST, so commands spell it the same way.
         self._wire_names: dict[str, bytes] = {}
@@ -918,6 +973,9 @@ class ReadOnlyImapSession:
             ),
             read_only=b"READ-ONLY" in reply,
         )
+        # The folder's state as it opened, which no later IDLE may take for a change.
+        for kind in _CHANGES:
+            self._client._imap.untagged_responses.pop(kind, None)
         self._selected = folder
         return info
 
@@ -1058,6 +1116,36 @@ class ReadOnlyImapSession:
         """
         return self._rows(_wanted(uids), ["FLAGS", "RFC822.SIZE", "BODY.PEEK[]"], _raw_message)
 
+    def idle(self, seconds: float, *, interrupt: Callable[[], bool] | None = None) -> bool:
+        """Wait for the open folder to change, with ``IDLE``, for at most some time.
+
+        A change the server reported during an earlier command, since the folder was opened,
+        returns at once, with no ``IDLE``. A server that ends the ``IDLE`` itself, with its
+        tagged reply, gets no ``DONE``.
+
+        Args:
+            seconds: The most time to wait.
+            interrupt: Asked, about once a second, whether to end the wait early.
+
+        Returns:
+            True if the server reported a change.
+        """
+        self._require_open()
+        self._require_selected()
+        if "IDLE" not in self._capabilities:
+            raise ImapCommandError("the server doesn't offer IDLE")
+        return self._call(lambda: self._idle(time.monotonic() + seconds, interrupt))
+
+    def abort(self) -> None:
+        """Have the session close its connection, without logging out; any thread may ask.
+
+        Only the thread using the session closes the connection, so nothing touches the socket
+        while another thread reads it: an ``IDLE`` ends within :data:`IDLE_CHECK_SECONDS`, a
+        command waiting on the server ends once its reply comes or its timeout passes, and every
+        later call closes the connection and raises, :meth:`logout` without sending ``LOGOUT``.
+        """
+        self._aborted = True
+
     def logout(self) -> None:
         """Send ``LOGOUT`` and close the connection; again, it does nothing.
 
@@ -1065,6 +1153,9 @@ class ReadOnlyImapSession:
             ImapConnectionError: If ``LOGOUT`` fails. The connection is closed either way.
         """
         if self._closed:
+            return
+        if self._aborted:
+            self._drop()
             return
         self._closed = True
         self._selected = None
@@ -1141,6 +1232,9 @@ class ReadOnlyImapSession:
                 mail-archive. The session is over.
         """
         self._require_open()
+        if self._aborted:
+            self._drop()
+            raise ImapConnectionError("the connection was closed, as asked")
         try:
             return action()
         except ProtocolError as error:
@@ -1211,6 +1305,57 @@ class ReadOnlyImapSession:
             said = _text(data[-1]) if data else ""
             raise connection.error(f"{name} {args[0] if args else ''} failed: {kind} {said}")
         return connection._untagged_response(kind, data, reply)[1]
+
+    def _idle(self, deadline: float, interrupt: Callable[[], bool] | None) -> bool:
+        """Run an ``IDLE`` through imaplib until a change, the deadline or an interruption.
+
+        Only the wait for a reply to begin is cut into seconds (imaplib's ``start_timeout``),
+        so that ``interrupt`` and :meth:`abort` are heeded; the rest of a reply, and the reply
+        to ``DONE``, are read with the session's timeout.
+
+        Args:
+            deadline: When to end it, by :func:`time.monotonic`.
+            interrupt: Asked whether to end it early.
+
+        Returns:
+            True if the server reported a change.
+
+        Raises:
+            imaplib.IMAP4.error: If the server refuses ``IDLE``, or its ``DONE``.
+            imaplib.IMAP4.abort: If the server says ``BYE``, the connection ends, or
+                :meth:`abort` was called.
+        """
+        connection = self._client._imap
+        if _changed(connection):
+            return _consume_changes(connection)
+        tag = connection._command("IDLE")
+        while connection._get_response() is not None:  # Until "+ idling", or a refusal.
+            connection._check_bye()
+            ended = _tagged(connection, tag)
+            if ended is not None:
+                said = _text(ended[1][-1]) if ended[1] else ""
+                raise connection.error(f"IDLE failed: {ended[0]} {said}")
+        while not _changed(connection):
+            if self._aborted:
+                raise connection.abort("the connection was closed, as asked")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or (interrupt is not None and interrupt()):
+                break
+            try:
+                connection._get_response(start_timeout=min(remaining, IDLE_CHECK_SECONDS))
+            except connection._responsetimeout:
+                continue
+            connection._check_bye()
+            ended = _tagged(connection, tag)
+            if ended is not None:  # The server ended the IDLE itself: no DONE.
+                if ended[0] != "OK":
+                    raise connection.error(f"IDLE ended: {ended[0]}")
+                return _consume_changes(connection)
+        if self._aborted:
+            raise connection.abort("the connection was closed, as asked")
+        self._client._idle_tag = tag  # IMAPClient's DONE answers the IDLE with this tag.
+        self._client.idle_done()
+        return _consume_changes(connection)
 
     def _wire_name(self, folder: str) -> bytes:
         """Spell a folder's name as the server does.

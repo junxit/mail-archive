@@ -21,6 +21,11 @@ fail::
     server.before("fetch_headers", lambda: server.expunge("INBOX", [uid]))
     server.fail("UID FETCH", nth=2)  # the second UID FETCH drops the connection
 
+**IDLE.** :meth:`FakeImapSession.idle` waits until another client changes the session's open
+folder, as the methods above do, or until its time is up; a change made since the folder was
+opened returns at once, as a real server reports it during the next command.
+:meth:`FakeImapSession.abort`, from any thread, drops the connection and wakes the wait.
+
 Every call is recorded in :attr:`FakeImapServer.calls`, by session method and by the IMAP
 command it sends, so a test can check what a sync cost::
 
@@ -46,6 +51,7 @@ do (D6). Each session is used by one thread at a time, as a real connection is.
 """
 
 import threading
+import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass, replace
@@ -84,7 +90,8 @@ from mail_archive.core.models import (
     normalize_flags,
 )
 
-#: What a plain server announces, much like Dovecot: CONDSTORE, MOVE, UIDPLUS and SPECIAL-USE.
+#: What a plain server announces, much like Dovecot: CONDSTORE, IDLE, MOVE, UIDPLUS and
+#: SPECIAL-USE.
 CAPABILITIES = frozenset(
     {
         "IMAP4REV1",
@@ -92,6 +99,7 @@ CAPABILITIES = frozenset(
         "CONDSTORE",
         "ENABLE",
         "ID",
+        "IDLE",
         "MOVE",
         "NAMESPACE",
         "SPECIAL-USE",
@@ -116,13 +124,19 @@ METHODS = frozenset(
         "fetch_flags",
         "fetch_changed_since",
         "fetch_messages",
+        "idle",
+        "abort",
         "logout",
     }
 )
 
 #: The IMAP commands those methods send, which :class:`CallLog` and the scripting methods also
-#: match. ``capabilities`` sends none, and neither does a fetch of no UIDs.
-COMMANDS = frozenset({"LIST", "STATUS", "EXAMINE", "UID SEARCH", "UID FETCH", "LOGOUT"})
+#: match. ``capabilities`` and ``abort`` send none, and neither does a fetch of no UIDs.
+COMMANDS = frozenset({"LIST", "STATUS", "EXAMINE", "UID SEARCH", "UID FETCH", "IDLE", "LOGOUT"})
+
+# How long an IDLE waits, at most, between asking whether to end early: less than
+# IDLE_CHECK_SECONDS, so that tests that interrupt one don't wait a second.
+_IDLE_WAIT = 0.02
 
 # Gmail's folders: name, attribute, and the label that puts a message in the folder. The
 # Starred folder holds flagged messages instead, and All Mail, Spam and Trash are where a
@@ -552,6 +566,8 @@ class FakeImapServer:
         self._delimiter = delimiter
         self._envelope_reports_last = envelope_message_id == "last"
         self._lock = threading.RLock()
+        # Notified, under the lock, whenever mail changes or a session drops, for IDLE.
+        self._changed = threading.Condition(self._lock)
         self._folders: dict[str, _Folder] = {}
         # Gmail mode: the folder for each attribute (\All, \Trash, ...) and system label.
         self._gmail_special: dict[str, str] = {}
@@ -1017,6 +1033,7 @@ class FakeImapServer:
         session._selected = None
         target = self._selectable(folder)
         session._selected = target.name
+        session._seen = target.highest_modseq
         return SelectInfo(
             exists=len(target.messages),
             uidvalidity=target.uidvalidity,
@@ -1024,6 +1041,40 @@ class FakeImapServer:
             highest_modseq=self._modseq_if_supported(target.highest_modseq),
             read_only=True,
         )
+
+    def _idle(
+        self, session: FakeImapSession, seconds: float, interrupt: Callable[[], bool] | None
+    ) -> bool:
+        """Wait for a change to a session's open folder, as ``IDLE`` does.
+
+        It runs under the server's lock, which the wait lets go of.
+
+        Args:
+            session: The session.
+            seconds: The most time to wait.
+            interrupt: Asked whether to end the wait early.
+
+        Returns:
+            True if the folder changed since the session opened it, or last heard of a change.
+
+        Raises:
+            ImapCommandError: If no folder is open, or the server doesn't offer IDLE.
+            ImapConnectionError: If the session's connection drops meanwhile.
+        """
+        folder = self._open_folder(session)
+        if "IDLE" not in self._capabilities:
+            raise ImapCommandError("BAD IDLE isn't offered")
+        deadline = time.monotonic() + seconds
+        while True:
+            if session._closed:
+                raise ImapConnectionError("the server closed the connection")
+            if folder.highest_modseq != session._seen:  # Every change takes a new one.
+                session._seen = folder.highest_modseq
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or (interrupt is not None and interrupt()):
+                return False
+            self._changed.wait(min(remaining, _IDLE_WAIT))
 
     def _search(self, session: FakeImapSession) -> list[int]:
         """List the UIDs in a session's open folder, as ``UID SEARCH ALL`` does.
@@ -1309,6 +1360,7 @@ class FakeImapServer:
             A mod-sequence higher than any before it.
         """
         self._modseq += 1
+        self._changed.notify_all()  # A change is coming, which IDLE sees once it is made.
         return self._modseq
 
     def _new_uidvalidity(self) -> int:
@@ -1580,6 +1632,7 @@ class FakeImapSession:
         self._server = server
         self.number = number
         self._selected: str | None = None
+        self._seen: int | None = None  # The open folder's mod-sequence, when it last heard.
         self._closed = False
 
     def capabilities(self) -> frozenset[str]:
@@ -1717,6 +1770,31 @@ class FakeImapSession:
         wanted = _uid_set(uids)
         call = self._fetch_call("fetch_messages", wanted)
         return self._server._serve(self, call, lambda: self._server._fetch_messages(self, wanted))
+
+    def idle(self, seconds: float, *, interrupt: Callable[[], bool] | None = None) -> bool:
+        """Wait for the open folder to change, with ``IDLE``.
+
+        Args:
+            seconds: The most time to wait.
+            interrupt: Asked, many times a second, whether to end the wait early.
+
+        Returns:
+            True if the folder changed.
+        """
+        call = Call(self.number, "idle", "IDLE", self._selected)
+        return self._server._serve(self, call, lambda: self._server._idle(self, seconds, interrupt))
+
+    def abort(self) -> None:
+        """Drop the connection at once, from any thread, waking an ``IDLE`` that waits."""
+        if self._closed:
+            return
+
+        def drop() -> None:
+            self._drop()
+            self._server._changed.notify_all()
+
+        with suppress(ImapConnectionError):  # Dropped meanwhile, by another thread.
+            self._server._serve(self, Call(self.number, "abort", None), drop)
 
     def logout(self) -> None:
         """Send ``LOGOUT`` and close the connection; again, it does nothing."""

@@ -5,6 +5,8 @@ unchanged against every server in ``servers.SERVERS``. Expectations that depend 
 server supports, such as CONDSTORE or Gmail's extensions, follow its capabilities.
 """
 
+import threading
+import time
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
@@ -631,3 +633,118 @@ def test_a_with_block_logs_out(server: ContractServer) -> None:
         session.list_folders()
     with pytest.raises(ImapConnectionError):
         session.list_folders()
+
+
+# --- IDLE (#13) ------------------------------------------------------------------------------
+
+
+def soon(action: Callable[[], object], seconds: float = 0.3) -> threading.Timer:
+    """Run an action on another thread in a moment, as another client would.
+
+    Args:
+        action: What to run.
+        seconds: How soon.
+
+    Returns:
+        The thread, started; join it.
+    """
+    timer = threading.Timer(seconds, action)
+    timer.start()
+    return timer
+
+
+#: Changes another client makes to INBOX, given its one message's UID, that IDLE reports.
+CHANGES: dict[str, Callable[[ContractServer, int], object]] = {
+    "new mail": lambda server, uid: server.append("INBOX", note(9), internal_date=WHEN),
+    "flags": lambda server, uid: server.set_flags("INBOX", uid, ["\\Flagged"]),
+    "expunge": lambda server, uid: server.expunge("INBOX", uid),
+}
+
+
+@pytest.mark.parametrize("change", sorted(CHANGES))
+def test_idle_returns_when_another_client_changes_the_open_folder(
+    server: ContractServer, session: ImapSession, change: str
+) -> None:
+    """New mail, changed flags and mail gone each end an IDLE as they happen, and the session
+    goes on, with the folder still open."""
+    (uid,) = append_notes(server, 1)
+    session.examine("INBOX")
+    timer = soon(lambda: CHANGES[change](server, uid))
+    started = time.monotonic()
+    try:
+        assert session.idle(20) is True
+    finally:
+        timer.join()
+    assert time.monotonic() - started < 15
+    expected = {"new mail": 2, "flags": 1, "expunge": 0}[change]
+    assert len(session.search_all_uids()) == expected
+
+
+def test_idle_reports_a_change_made_before_it_began(
+    server: ContractServer, session: ImapSession
+) -> None:
+    """Mail that came after the folder was opened, before the IDLE, is reported at once; once
+    reported, the next IDLE waits for something new."""
+    session.examine("INBOX")
+    append_notes(server, 1)
+    assert session.idle(20) is True
+    assert session.idle(0.5) is False
+
+
+def test_idle_ends_without_a_change_when_its_time_is_up(session: ImapSession) -> None:
+    """With nothing changing, an IDLE ends when its time is up, and the session goes on."""
+    session.examine("INBOX")
+    started = time.monotonic()
+    assert session.idle(0.5) is False
+    assert 0.5 <= time.monotonic() - started < 10
+    assert session.search_all_uids() == []
+
+
+def test_idle_ends_when_interrupted(session: ImapSession) -> None:
+    """An IDLE ends soon after ``interrupt`` says so, and the session goes on."""
+    session.examine("INBOX")
+    asked: list[float] = []
+
+    def interrupt() -> bool:
+        asked.append(time.monotonic())
+        return len(asked) > 1
+
+    started = time.monotonic()
+    assert session.idle(60, interrupt=interrupt) is False
+    assert time.monotonic() - started < 5
+    assert session.status("INBOX").messages == 0
+
+
+def test_idle_ignores_other_folders(server: ContractServer, session: ImapSession) -> None:
+    """Only the open folder's changes end an IDLE."""
+    server.create_folder("Projects")
+    session.examine("INBOX")
+    timer = soon(lambda: server.append("Projects", note(1), internal_date=WHEN))
+    try:
+        assert session.idle(2) is False
+    finally:
+        timer.join()
+
+
+def test_idle_needs_an_open_folder(session: ImapSession) -> None:
+    """With no folder open, IDLE is refused, and the session goes on."""
+    with pytest.raises(ImapCommandError):
+        session.idle(0.1)
+    assert session.status("INBOX").messages == 0
+
+
+def test_abort_from_another_thread_ends_an_idle(session: ImapSession) -> None:
+    """abort(), from another thread, ends an IDLE within a few seconds; the session is over,
+    and logging out raises nothing."""
+    session.examine("INBOX")
+    timer = soon(session.abort)
+    started = time.monotonic()
+    try:
+        with pytest.raises(ImapConnectionError):
+            session.idle(60)
+    finally:
+        timer.join()
+    assert time.monotonic() - started < 5
+    with pytest.raises(ImapConnectionError):
+        session.status("INBOX")
+    session.logout()
