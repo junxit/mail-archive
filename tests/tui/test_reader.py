@@ -28,7 +28,7 @@ from mail_archive.tui.screens.attachments import SaveAttachment, suggestions
 from mail_archive.tui.screens.attachments import describe as describe_attachment
 from mail_archive.tui.screens.links import ConfirmLink, LinkList
 from mail_archive.tui.screens.source import SourceScreen
-from mail_archive.tui.widgets.body import FoldView
+from mail_archive.tui.widgets.body import FoldView, MessageBody
 from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.widgets.reader import Loaded, ReaderPane
 from tests.conftest import copy_demo
@@ -487,6 +487,25 @@ async def test_a_subject_of_markup_shows_as_it_is_in_the_sources_title(
         await settle(pilot)
         assert isinstance(app.screen, SourceScreen)
         assert f"Source · {MARKUP}" in "\n".join(screen_text(app))
+
+
+async def test_the_body_keeps_its_widgets_from_message_to_message(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """A message whose blocks are of the same kinds as the last one's, text then a quote, is
+    shown in the same widgets, updated: going from message to message makes none, which keeps
+    the UI thread's work for each within #29's 50 ms."""
+    first = crlf("From: a@example.org\nSubject: One\nContent-Type: text/plain\n\nHi.\n\n> Q.\n")
+    second = crlf("From: b@example.org\nSubject: Two\nContent-Type: text/plain\n\nAgain.\n\n> R.\n")
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        reader = await show(pilot, app, first)
+        before = list(reader.query_one(MessageBody).children)
+        await show(pilot, app, second)
+        after = list(reader.query_one(MessageBody).children)
+        assert len(after) == 2 and all(a is b for a, b in zip(after, before, strict=True))
+        assert "Again." in reader_text(app) and "Hi." not in reader_text(app)
 
 
 async def test_a_date_past_the_year_9999_reads_as_dashes_and_the_body_shows(

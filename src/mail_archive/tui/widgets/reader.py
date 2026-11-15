@@ -29,7 +29,7 @@ from typing import Any
 
 from rich.style import Style
 from rich.text import Text
-from textual.containers import Vertical, VerticalScroll
+from textual.containers import VerticalScroll
 from textual.widgets import Static
 
 from mail_archive.core.listing import Details, Row
@@ -141,7 +141,6 @@ class ReaderPane(VerticalScroll):
         self.problem: Problem | None = None
         self._details: Details | None = None
         self._folder: str | None = None
-        self._body: MessageBody | None = None
 
     def compose(self) -> Any:
         """Lay out the banner, the headers, a note, the body, the links and the attachments.
@@ -152,7 +151,9 @@ class ReaderPane(VerticalScroll):
         yield Static(Text(self.EMPTY, style="dim"), id="reader-banner")
         yield Static(Text(), id="reader-headers")
         yield Static(Text(), id="reader-note")
-        yield Vertical(id="reader-body")
+        body = MessageBody((), id="reader-body")
+        body.display = False
+        yield body
         yield Static(Text(), id="reader-links")
         yield Static(Text(), id="reader-attachments")
 
@@ -271,25 +272,25 @@ class ReaderPane(VerticalScroll):
         self.query_one("#reader-headers", Static).update(drawn)
 
     def _draw_body(self) -> None:
-        """The body, links and attachments of the message opened; or why it couldn't be."""
-        body = self.query_one("#reader-body", Vertical)
-        body.remove_children()  # Removed once the queue gets to it; the new body is apart.
-        self._body = None
+        """The body, links and attachments of the message opened; or why it couldn't be.
+
+        The body's widgets stay, hidden while no body shows, and the next message's blocks
+        reuse them (:meth:`MessageBody.show`): going from message to message makes and
+        removes no widget unless the blocks differ in kind, which keeps the UI thread's work
+        for each small."""
+        body = self.query_one("#reader-body", MessageBody)
         links = self.query_one("#reader-links", Static)
         attachments = self.query_one("#reader-attachments", Static)
         links.update(Text())
         attachments.update(Text())
-        if self.problem is not None:
-            self._note(_problem_text(self.problem))
-            return
-        if self.loaded is None:
-            self._note(Text())
+        if self.problem is not None or self.loaded is None:
+            body.display = False
+            self._note(_problem_text(self.problem) if self.problem is not None else Text())
             return
         rendered = self.loaded.rendered
         self._note(self._notes(rendered))
-        if rendered.blocks:
-            self._body = MessageBody(rendered.blocks)
-            body.mount(self._body)
+        body.show(rendered.blocks)
+        body.display = bool(rendered.blocks)
         links.update(self._links_text(rendered.links))
         attachments.update(self._attachments_text(rendered.attachments))
 
@@ -343,7 +344,8 @@ class ReaderPane(VerticalScroll):
 
     def toggle_folds(self) -> None:
         """Open every fold of the body, or close them all once all are open."""
-        if self._body is None or not self._body.toggle_folds():
+        body = self.query_one("#reader-body", MessageBody)
+        if not body.display or not body.toggle_folds():
             self.app.bell()
 
     def open_link(self, number: int | None = None) -> None:
