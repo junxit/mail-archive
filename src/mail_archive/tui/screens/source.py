@@ -9,6 +9,7 @@ the vault file, or the cached one, holds them all.
 
 from typing import Any
 
+from rich.text import Text
 from textual.binding import Binding
 from textual.screen import ModalScreen
 from textual.widgets import Log
@@ -74,7 +75,9 @@ class SourceScreen(ModalScreen[None]):
         """
         log = Log(auto_scroll=False, id="source")
         title = one_line(self.subject).strip()
-        log.border_title = f"Source · {title}" if title else "Source"
+        # Rich Text, as a str title would be read as markup: "[/]" in a subject crashes the app,
+        # and "[@click=…]" runs an action on a click (D20).
+        log.border_title = Text(f"Source · {title}") if title else "Source"
         yield log
 
     def on_mount(self) -> None:

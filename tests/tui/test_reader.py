@@ -339,6 +339,36 @@ async def test_v_shows_the_source_and_controls_render_inert(demo_mailbox: DemoMa
         assert not isinstance(app.screen, SourceScreen)
 
 
+async def show(pilot: object, app: MailArchiveApp, raw: bytes) -> ReaderPane:
+    """Show a message in the reader, as if it had just been opened from the cache."""
+    reader = app.query_one(ReaderPane)
+    assert reader.row is not None
+    reader.show_body(reader.row, Loaded(Opened(raw, Origin.CACHE), mime.render(raw)))
+    await settle(pilot)  # type: ignore[arg-type]
+    return reader
+
+
+#: A subject that Textual would read as markup: a closing tag with nothing to close, a tag that
+#: would vanish, a click action and a hyperlink.
+MARKUP = "[External] [/] [@click=app.quit]Pay[/] [link=https://evil.example/]now[/link]"
+
+
+async def test_a_subject_of_markup_shows_as_it_is_in_the_sources_title(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """V's title shows a subject's brackets as they are, never as markup: as markup, "[/]"
+    would crash the app and "[@click=…]" would run an action (D20)."""
+    raw = crlf(f"From: a@example.org\nSubject: {MARKUP}\nContent-Type: text/plain\n\nHi.\n")
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await show(pilot, app, raw)
+        await pilot.press("V")
+        await settle(pilot)
+        assert isinstance(app.screen, SourceScreen)
+        assert f"Source · {MARKUP}" in "\n".join(screen_text(app))
+
+
 async def test_opened_mail_is_indexed_with_its_html_text(demo_mailbox: DemoMailbox) -> None:
     """The message the reader opens is indexed for search, its HTML parts included."""
     app = app_on(demo_mailbox)
