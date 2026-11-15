@@ -1,9 +1,11 @@
 """Isolation for every test: an in-memory keychain, and a throwaway home, config and data dir.
 
 Nothing in the suite may touch the real keychain, ``~/.config``, the app data dir or the vault,
-or depend on the machine's own ``/etc/fstab``.
+or depend on the machine's own ``/etc/fstab``; nor ask the real ISPDB, autoconfig servers or
+DNS for a domain's servers (#34, D14).
 """
 
+import http.client
 import itertools
 import logging
 import os
@@ -15,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import dns.resolver
 import keyring
 import pytest
 from keyring.backend import KeyringBackend
@@ -100,6 +103,30 @@ def fstab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     path = tmp_path / "etc" / "fstab"
     monkeypatch.setattr(vault, "_FSTAB", path)
     return path
+
+
+@pytest.fixture(autouse=True)
+def no_lookups(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
+    """Fail any test that would reach the network for server auto-detection (#34, D14): an
+    HTTPS connection, or a DNS resolver. A test of the look-ups puts fakes of its own there.
+
+    The failure is also checked once the test ends, since a job's thread turns what it raises
+    into a notification.
+
+    Yields:
+        What each refused one was given; a test of this fixture clears it.
+    """
+    reached: list[str] = []
+
+    class Refused:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            reached.append(f"{args} {kwargs}")
+            raise AssertionError("a test reached the network to look a server up")
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", Refused)
+    monkeypatch.setattr(dns.resolver, "Resolver", Refused)
+    yield reached
+    assert reached == [], "a test reached the network to look a server up"
 
 
 # Tells which of two fake mounts, a drive's or a bind's, was mounted first.

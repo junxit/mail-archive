@@ -71,9 +71,9 @@ add-account screen (:mod:`~mail_archive.tui.screens.add_account`), whose connect
 add run as jobs too.
 
 **Seams for what follows.** #9's server writes run as jobs, with
-:meth:`MailArchiveApp.start_job`, and refresh through the same path. #34's auto-detection
-fills the add-account screen's server fields through
-:meth:`~mail_archive.tui.screens.add_account.AddAccountScreen.fill`.
+:meth:`MailArchiveApp.start_job`, and refresh through the same path. The add-account screen's
+Look up (#34) is a job of the same kind as its test and add, whose progress and result go to
+the screen that asked.
 """
 
 import asyncio
@@ -122,7 +122,7 @@ from mail_archive.core.vault import MAILDIR, RetiredAccount
 from mail_archive.tui import archiving, configuring, syncing
 from mail_archive.tui.archiving import ArchiveRequest
 from mail_archive.tui.commands import ActionCommands
-from mail_archive.tui.configuring import AccountAdded, LoginTested
+from mail_archive.tui.configuring import AccountAdded, LoginTested, ServersFound
 from mail_archive.tui.data import DataUnavailable, MailData
 from mail_archive.tui.hangup import HangupWatch
 from mail_archive.tui.keys import BY_NAME, CHORD_TIMEOUT, KeyTable, display
@@ -1192,10 +1192,15 @@ class MailArchiveApp(App[None]):
         )
 
     def on_job_progress(self, message: JobProgress) -> None:
-        """Show a job's progress."""
+        """Show a job's progress; the add-account screen's on the form too, as which service a
+        look-up asks (#34, D16)."""
         message.job.progress = message.text
         if self.jobs.get(message.job.kind) is message.job:
             self._show_jobs()
+        if message.job.kind == "account" and message.text is not None:
+            screen = self._open_screen(AddAccountScreen)
+            if screen is not None:
+                screen.show_progress(message.text)
 
     def on_job_note(self, message: JobNote) -> None:
         """Show what a job says, as a notification; an automatic one's, only when it's news."""
@@ -1244,6 +1249,13 @@ class MailArchiveApp(App[None]):
             screen.show_login(message)
         elif message.problem is not None:
             self.notify(f"Can't log in: {message.problem}", severity="error", markup=False)
+
+    def on_servers_found(self, message: ServersFound) -> None:
+        """Hand what a look-up found to the add-account screen that asked (#34); once that has
+        closed, it is no one's."""
+        screen = self._open_screen(AddAccountScreen)
+        if screen is not None and screen.asked == message.email:
+            screen.show_found(message)
 
     def on_account_added(self, message: AccountAdded) -> None:
         """Take an account that was added: list it in the sidebar, watch it for new mail (#13),

@@ -18,8 +18,14 @@ text to the clipboard, which the terminal would hand to the system's; the passwo
 job in a :class:`~mail_archive.tui.configuring.NewAccount`, whose repr leaves it out, and
 nothing on the screen ever quotes it.
 
-**For #34.** Auto-detection fills the server fields through :meth:`AddAccountScreen.fill` as a
-preset does, from what the email address's domain says, for the user to check before adding.
+**Looking the server up (#34).** On a run that can (:attr:`Backends.lookups
+<mail_archive.backends.Backends.lookups>`), a Look up button sits beside the address, and the
+line under it says what it asks: the Mozilla ISPDB, ``autoconfig.<domain>`` and DNS (D16).
+Nothing is looked up unless it is pressed, so filling in the server instead skips it. The
+look-up is a job too (:func:`~mail_archive.tui.configuring.find_servers`), whose progress names
+each service as it is asked. What it finds goes into the form through
+:meth:`AddAccountScreen.fill`, with the provider chosen when the server is a preset's, for the
+user to check: nothing is saved until the account is added.
 """
 
 from collections.abc import Callable
@@ -34,19 +40,21 @@ from textual.containers import Horizontal, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Select, Static
 
+from mail_archive.autodetect import asked, describe, domain_of
 from mail_archive.config import (
     DEFAULT_PORTS,
     PRESETS,
     TLS_MODES,
     Account,
     FieldError,
+    Preset,
     TlsMode,
     check_account_field,
     make_account,
     unused_color,
 )
 from mail_archive.tui import configuring
-from mail_archive.tui.configuring import AccountAdded, LoginTested, NewAccount
+from mail_archive.tui.configuring import AccountAdded, LoginTested, NewAccount, ServersFound
 from mail_archive.tui.text import one_line
 from mail_archive.tui.theme import color
 from mail_archive.tui.work import Job, Reporter
@@ -121,6 +129,7 @@ class AddAccountScreen(ModalScreen[Account | None]):
         stored_in: Where a typed password goes, such as ``the keychain``.
         sent: The account the form last sent to a test or an add, which the result names; None
             until it sends one.
+        asked: The address the form last looked up (#34); None until it looks one up.
     """
 
     DEFAULT_CSS = """
@@ -136,6 +145,8 @@ class AddAccountScreen(ModalScreen[Account | None]):
     AddAccountScreen #tls { width: 16; }
     AddAccountScreen #port-label { width: 6; margin-left: 2; }
     AddAccountScreen #port { width: 8; }
+    AddAccountScreen #look-up { margin-left: 1; }
+    AddAccountScreen #look-up-note { color: $text-muted; margin-left: 12; }
     AddAccountScreen #hint { color: $text-muted; margin-top: 1; }
     AddAccountScreen #buttons { height: 1; margin-top: 1; }
     AddAccountScreen #buttons > Button { margin-right: 2; }
@@ -167,6 +178,7 @@ class AddAccountScreen(ModalScreen[Account | None]):
         self.accounts = accounts
         self.stored_in = stored_in
         self.sent: Account | None = None
+        self.asked: str | None = None
         self._waiting = False
         self._adding = False
 
@@ -174,6 +186,11 @@ class AddAccountScreen(ModalScreen[Account | None]):
     def mail_app(self) -> MailArchiveApp:
         """The app, with its backends and its jobs."""
         return cast("MailArchiveApp", self.app)
+
+    @property
+    def can_look_up(self) -> bool:
+        """Whether the run looks servers up (#34): not the demo's, which looks nothing up."""
+        return self.mail_app.backends.lookups is not None
 
     def compose(self) -> Any:
         """Lay out the provider, the fields, the buttons and the line that says how it went.
@@ -217,6 +234,10 @@ class AddAccountScreen(ModalScreen[Account | None]):
                         placeholder=self._placeholder(field_id),
                         id=field_id,
                     )
+                    if field_id == "email" and self.can_look_up:
+                        yield Button("Look up", id="look-up", compact=True)
+                if field_id == "email" and self.can_look_up:
+                    yield Static(self._look_up_note(), id="look-up-note")
             yield Static(Text(), id="hint")
             with Horizontal(id="buttons"):
                 yield Button("Test the connection", id="test", compact=True)
@@ -277,6 +298,14 @@ class AddAccountScreen(ModalScreen[Account | None]):
             case _:
                 return "a command that prints the password, run without a shell"
 
+    def _look_up_note(self) -> Text:
+        """Say what Look up asks about the address typed so far (D16)."""
+        try:
+            domain = domain_of(self._value("email")) if self.is_mounted else "<domain>"
+        except ValueError:
+            domain = "<domain>"
+        return Text(one_line(f"Look up asks {asked(domain)}."))
+
     def _value(self, field_id: str) -> str:
         """A text field's value, as typed."""
         return self.query_one(f"#{field_id}", Input).value
@@ -297,20 +326,26 @@ class AddAccountScreen(ModalScreen[Account | None]):
         if event.select.id == "preset":
             preset = PRESETS[self._preset()]
             self.fill(ServerFields(host=preset.host or ""))
-            hint = self.query_one("#hint", Static)
-            hint.update(Text(preset.hint))
-            hint.display = bool(preset.hint)
-            self._show_defaults()
+            self._show_provider(preset)
         elif event.select.id == "tls":
             port = self.query_one("#port", Input)
             if port.value.strip() in {str(each) for each in DEFAULT_PORTS.values()}:
                 port.value = str(DEFAULT_PORTS[self._tls()])
 
+    def _show_provider(self, preset: Preset) -> None:
+        """Show a provider's hint, if it has one, and the defaults it gives."""
+        hint = self.query_one("#hint", Static)
+        hint.update(Text(preset.hint))
+        hint.display = bool(preset.hint)
+        self._show_defaults()
+
     def on_input_changed(self, event: Input.Changed) -> None:
-        """Show the defaults that follow from the address."""
+        """Show the defaults that follow from the address, and what looking it up asks."""
         event.stop()
         if event.input.id == "email":
             self._show_defaults()
+            if self.can_look_up:
+                self.query_one("#look-up-note", Static).update(self._look_up_note())
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         """Move to the next field, as a form does."""
@@ -385,18 +420,46 @@ class AddAccountScreen(ModalScreen[Account | None]):
     # --- Testing and adding: jobs -----------------------------------------------------------
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        """Test the connection, or add the account."""
+        """Look up the server, test the connection, or add the account."""
         event.stop()
-        if event.button.id == "test":
+        if event.button.id == "look-up":
+            self._look_up()
+        elif event.button.id == "test":
             self._run("Testing the connection", configuring.try_login)
         elif event.button.id == "add":
             self._run("Adding the account", configuring.add)
 
+    def _busy(self) -> bool:
+        """Whether a look-up, test or add is running: then say to wait for it."""
+        if "account" in self.mail_app.jobs:
+            self._say("Wait for the look-up, test or add that is running to end.")
+            return True
+        return False
+
+    def _look_up(self) -> None:
+        """Look up the address's server as a job, unless one is running (#34). Only this, the
+        user's press of Look up, starts one (D16)."""
+        app = self.mail_app
+        lookups = app.backends.lookups
+        if lookups is None or self._busy():
+            return
+        email = self._value("email").strip()
+        try:
+            domain = domain_of(email)
+        except ValueError as error:
+            self._refuse("email", str(error))
+            return
+        self.asked = email
+        self._waiting = True
+        self._buttons(enabled=False)
+        self._say(f"Looking up {domain}'s server…")
+        body = partial(configuring.find_servers, lookups=lookups, email=email)
+        app.start_job(Job("account", "Looking up the server"), body)
+
     def _run(self, words: str, body: Callable[..., None]) -> None:
         """Run the test or the add as a job, unless one is running, once the form reads."""
         app = self.mail_app
-        if "account" in app.jobs:
-            self._say("Wait for the test or the add that is running to end.")
+        if self._busy():
             return
         new = self.new_account()
         if new is None:
@@ -426,6 +489,50 @@ class AddAccountScreen(ModalScreen[Account | None]):
             return
         folders = f"{tested.folders:,} folder{'' if tested.folders == 1 else 's'}"
         self._say(f"Logged in to {tested.server}: {folders}. Nothing was saved yet.", "state-vault")
+
+    def show_progress(self, text: str) -> None:
+        """Say how the job the form waits for goes, such as which service a look-up is asking
+        (D16).
+
+        Args:
+            text: Its progress, safe to draw on one line.
+        """
+        if self._waiting:
+            self._say(text)
+
+    def show_found(self, looked_up: ServersFound) -> None:
+        """Put the server a look-up found into the form, for the user to check before adding;
+        else say what happened.
+
+        A preset's server chooses that provider, as choosing it would, with its hint. The login
+        goes into the username only when it isn't the default the placeholder shows already.
+
+        Args:
+            looked_up: How the look-up went.
+        """
+        self._waiting = False
+        domain = domain_of(looked_up.email)
+        found = looked_up.found
+        if found is None:
+            if looked_up.stopped:
+                self._say("Stopped looking the server up.")
+            else:
+                self._say(f"Found nothing for {domain}: give the server yourself.", "warning")
+                self.query_one("#host", Input).focus()
+            return
+        key = found.preset or "custom"
+        with self.prevent(Select.Changed):  # Else choosing it would fill in its server again.
+            self.query_one("#preset", Select).value = key
+        self._show_provider(PRESETS[key])
+        default = PRESETS[key].username_for(looked_up.email.strip())
+        login = "" if found.username in (None, default) else found.username
+        self.fill(ServerFields(host=found.host, tls=found.tls, port=found.port, username=login))
+        provider = f" ({PRESETS[key].name})" if found.preset else ""
+        self._say(
+            f"Found by {found.source}: {describe(found)}{provider}. Check it, then test the "
+            "connection or add the account.",
+            "state-vault",
+        )
 
     def added(self, added: AccountAdded) -> None:
         """Close once the account is added; else say why it wasn't.

@@ -27,6 +27,7 @@ Typical usage example:
     mail-archive --demo --demo-size 20000 --demo-seed 7 archive --account personal
     mail-archive --version
     mail-archive account add         # in a terminal, asks for each field
+    mail-archive account add --email me@example.com    # and offers to look its server up
     mail-archive account add --preset gmail --id personal --email me@gmail.com
     mail-archive account list
     mail-archive account test personal
@@ -56,6 +57,7 @@ from pathlib import Path
 from typing import Literal, TextIO
 
 from mail_archive import __version__
+from mail_archive.autodetect import Found, Internet, Lookups, asked, describe, detect, domain_of
 from mail_archive.backends import Backends
 from mail_archive.config import (
     DEFAULT_PORTS,
@@ -212,8 +214,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="add an account",
         description=(
             "Add an account. In a terminal it asks for anything not given as an option; "
-            "otherwise the defaults apply. The password is read with a hidden prompt and kept "
-            "in the keychain, unless --password-cmd is given."
+            "otherwise the defaults apply. For a custom provider without --host, it first "
+            "offers to look the address's server up, asking the Mozilla ISPDB, the domain's "
+            "autoconfig server and DNS, and offers what it finds as the answers. The password "
+            "is read with a hidden prompt and kept in the keychain, unless --password-cmd is "
+            "given."
         ),
     )
     add.add_argument("--preset", choices=list(PRESETS), help="the provider (default: custom)")
@@ -567,6 +572,7 @@ def _backends(args: argparse.Namespace) -> Iterator[Backends]:
             open_session=open_session,
             describe_server=describe_server,
             passwords=Keychain(),
+            lookups=Internet(),
         )
         configure_logging(backends.data_dir, verbose=args.verbose)
         try:
@@ -1719,25 +1725,34 @@ def _account_add(args: argparse.Namespace, backends: Backends) -> int:
     # A retired id's server and user name are offered as answers in a terminal only: a
     # script's add gets nothing it didn't ask for, and is refused if it gives another account.
     offered = retired if interactive else None
+    found: Found | None = None
     if preset.host is None:
-        host = field(
-            "host",
-            args.host,
-            label="IMAP server",
-            default=None if offered is None else offered.host,
+        # Auto-detection only proposes answers, in a terminal, when asked (#34, D16).
+        lookups = backends.lookups
+        if interactive and args.host is None and offered is None and lookups is not None:
+            found = _look_up(email, lookups)
+        if found is not None:
+            offered_host: str | None = found.host
+        else:
+            offered_host = None if offered is None else offered.host
+        host = field("host", args.host, label="IMAP server", default=offered_host)
+        tls = field(
+            "tls",
+            args.tls,
+            label="TLS: implicit or starttls",
+            default="implicit" if found is None else found.tls,
         )
-        tls = field("tls", args.tls, label="TLS: implicit or starttls", default="implicit")
-        port = field("port", args.port, label="Port", default=str(DEFAULT_PORTS[tls]), parse=_port)
+        usual = found.port if found is not None and found.tls == tls else DEFAULT_PORTS[tls]
+        port = field("port", args.port, label="Port", default=str(usual), parse=_port)
     else:  # The preset's server, unless an option overrides it.
         host = preset.host if args.host is None else args.host
         tls = "implicit" if args.tls is None else args.tls
         port = DEFAULT_PORTS[tls] if args.port is None else args.port
-    username = field(
-        "username",
-        args.username,
-        label="Username",
-        default=preset.username_for(email) if offered is None else offered.username,
-    )
+    if found is not None and found.username is not None:
+        login = found.username
+    else:
+        login = preset.username_for(email) if offered is None else offered.username
+    username = field("username", args.username, label="Username", default=login)
     color = field("color", args.color, label="Color", default=unused_color(config.accounts))
     password_cmd = args.password_cmd
     if password_cmd is None and interactive:
@@ -1770,6 +1785,9 @@ def _account_add(args: argparse.Namespace, backends: Backends) -> int:
         raise ConfigError(path, "accounts", conflict)
 
     if account.password_cmd is None:
+        # The provider's hint, as when it was chosen, for a server auto-detection found as its.
+        if found is not None and found.preset is not None and account.host == found.host:
+            preset = PRESETS[found.preset]
         if preset.hint:
             print(preset.hint)
         password = getpass.getpass(f"Password for {account.email}: ")
@@ -1798,6 +1816,29 @@ def _account_add(args: argparse.Namespace, backends: Backends) -> int:
             f"vault at {config.vault}."
         )
     return 0
+
+
+def _look_up(email: str, lookups: Lookups) -> Found | None:
+    """Offer to look up an address's server, naming what that asks first, and say whom each
+    look-up asks and what was found: the answers to the prompts after it (#34, D16).
+
+    Returns:
+        The server found, or None when the user said no or nothing was found.
+    """
+    try:
+        domain = domain_of(email)
+    except ValueError:
+        return None  # Not a domain that can be looked up: the server is asked for as before.
+    question = f"Look up {domain}'s server? It asks {asked(domain)}"
+    if _choose(question, ["yes", "no"], "yes") == "no":
+        return None
+    found = detect(email, lookups, asking=lambda service: print(f"  Asking {service}…"))
+    if found is None:
+        print(f"  Found nothing for {domain}; give the server yourself.")
+    else:
+        print(f"  Found by {safe_line(found.source)}: {safe_line(describe(found))}.")
+        print("  Press Enter to keep each answer below, or type another.")
+    return found
 
 
 def _retirement(config: Config, account_id: str) -> RetiredAccount | None:

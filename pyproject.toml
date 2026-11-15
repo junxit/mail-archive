@@ -28,6 +28,7 @@ classifiers = [
 # Exact pins: nothing changes version unless a pin here is edited on purpose. A dependency is
 # added by the change that first imports it (docs/decisions.md, D5).
 dependencies = [
+    "dnspython==2.9.2",
     "filelock==4.2.10",
     "imapclient==4.1.0",
     "inscriptis==2.7.6",

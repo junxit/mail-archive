@@ -200,6 +200,7 @@ def test_interactive_add_asks_for_each_field(
         "Work Mail",  # not a valid id
         "work",
         "",  # Name: the id
+        "no",  # Look up the server: no (#34; tests/test_autodetect.py says yes)
         "mail.work.example",
         "starttls",
         "",  # Port: 143, for STARTTLS
@@ -214,6 +215,8 @@ def test_interactive_add_asks_for_each_field(
         "Account id (permanent): ",
         "Account id (permanent): ",
         "Name [work]: ",
+        "Look up work.example's server? It asks the Mozilla ISPDB, autoconfig.work.example "
+        "and DNS (yes, no) [yes]: ",
         "IMAP server: ",
         "TLS: implicit or starttls [implicit]: ",
         "Port [143]: ",

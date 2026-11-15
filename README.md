@@ -266,11 +266,13 @@ The TUI:
   - `nerd`, for a font patched with Nerd Fonts' icons;
   - `ascii`: `S V L .`, for a terminal that draws the others badly.
 - **Add an account** from the settings: pick a provider, which fills in its server, and give
-  the address and an id. Each field left empty takes the default `account add` gives it, which
-  it shows. The password goes to the keychain; or give a command that prints it instead. Test
-  the connection logs in with what you typed, as `account test` does, and saves nothing; Add
-  the account writes the config file as `account add` does. `esc` closes the form, adding
-  nothing.
+  the address and an id. Or give the address and press Look up, beside it, which finds the
+  server and fills it in for you to check (see [Server auto-detection](#server-auto-detection));
+  it asks nothing until you press it. Each field left empty takes the default `account add`
+  gives it, which it shows. The password goes to the keychain; or give a command that prints it
+  instead. Test the connection logs in with what you typed, as `account test` does, and saves
+  nothing; Add the account writes the config file as `account add` does. `esc` closes the form,
+  adding nothing.
 
 | Keys | Does | Name in `[keys]` |
 |---|---|---|
@@ -310,6 +312,10 @@ Accounts:
 ```bash
 # Add an account. In a terminal it asks for each field, offering defaults
 uv run mail-archive account add
+
+# For a custom provider, it first offers to look the address's server up, and offers what it
+# finds as the answers (see Server auto-detection, below)
+uv run mail-archive account add --email me@example.com
 
 # Or give the fields as options, as a script would. The password is still asked for, hidden,
 # and saved in the keychain
@@ -692,6 +698,24 @@ An unknown key is an error, so a misspelled setting is reported rather than igno
 | `forward-email` | `imap.forwardemail.net` | Needs the password generated for the alias |
 | `custom` | You give it | The default. You also choose the TLS mode and port |
 
+### Server auto-detection
+
+For an address whose provider has no preset, `account add` in a terminal and the TUI's
+add-account form can look its IMAP server up. Each asks first, naming what it will ask, and
+looks nothing up unless you say yes or press Look up; give the server yourself to skip it. It
+tries, in order, until one finds the server:
+
+1. the Mozilla ISPDB, `https://autoconfig.thunderbird.net/v1.1/<domain>`;
+2. the provider's own `https://autoconfig.<domain>/mail/config-v1.1.xml`;
+3. the DNS SRV record `_imaps._tcp.<domain>`;
+4. the domain's MX records, when they point to Gmail, iCloud, Fastmail or Forward Email, which
+   gives that preset's server.
+
+Only the domain is sent, never the address, and a look-up that gets no answer for 5 seconds
+gives up. HTTPS look-ups check the certificate and follow no redirect. What it finds fills in the answers for
+you to check, and nothing is saved until you add the account. A script's `account add` and a
+`--demo` run look nothing up.
+
 ### Passwords
 
 Passwords never go in the config file. Each account's password comes from one of two places:
@@ -1021,6 +1045,7 @@ mail-archive/
 ├── src/mail_archive/
 │   ├── __init__.py      version
 │   ├── __main__.py      python -m mail_archive
+│   ├── autodetect.py    server auto-detection: the Mozilla ISPDB, autoconfig, SRV and MX look-ups
 │   ├── backends.py      what a run works on: config, data dir, passwords, sessions; --demo swaps them
 │   ├── cli.py           command-line entry point and its commands
 │   ├── config.py        config.toml: where things live, accounts, presets, comment-keeping edits
@@ -1171,8 +1196,9 @@ secret-tool clear service mail-archive username <id>        # Linux
 - **Phase 1 can't change a server.** The IMAP session refuses any command that could change
   mail or folders, before it reaches the network, and never marks mail as read. A test fails on
   the usual ways around it, such as a connection opened outside the IMAP adapter, a write
-  straight to a socket, or another program started to connect for it. Its docstring, in
-  `tests/core/test_no_unguarded_io.py`, says what it can't see.
+  straight to a socket, or another program started to connect for it. Server auto-detection's
+  HTTPS and DNS look-ups, which reach no mail server, are the one other module allowed to
+  connect. Its docstring, in `tests/core/test_no_unguarded_io.py`, says what it can't see.
 - **No secrets in files.** Passwords live in the OS keychain or come from a `password_cmd`.
   The config file, the logs and error messages never hold them, and the tests use an in-memory
   keychain and throwaway directories.

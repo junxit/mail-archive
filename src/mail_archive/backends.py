@@ -9,11 +9,12 @@ picks once per run, so ``--demo`` is one swap rather than a test in each command
   :func:`~mail_archive.config.config_path`, the app data dir at
   :func:`~mail_archive.config.data_dir`, the vault the config names, or else
   :func:`~mail_archive.config.default_vault`, the OS keychain
-  (:class:`~mail_archive.credentials.Keychain`), and read-only sessions on real servers.
+  (:class:`~mail_archive.credentials.Keychain`), read-only sessions on real servers, and
+  server auto-detection's look-ups on the network (:class:`~mail_archive.autodetect.Internet`).
 - **The demo mailbox's**, from :class:`mail_archive.demo.mailbox.DemoMailbox`: a config file,
   data dir and vault in a temporary directory, passwords kept in memory, and sessions on
   in-memory servers. A demo run never reads or writes the user's own config, app data, vault or
-  keychain.
+  keychain, and looks no server up.
 
 The vault is where the config file says, or the run's default vault when it names none, so
 swapping the two swaps the vault too.
@@ -29,6 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from mail_archive.autodetect import Lookups
 from mail_archive.config import Account
 from mail_archive.core.imap import ImapSession
 
@@ -122,6 +124,11 @@ class Backends:
         demo: Whether this is the demo mailbox, so that the command line and the TUI can say so.
             It is for display only: everything a demo run does differently comes from the
             other attributes.
+        lookups: Where server auto-detection asks for an address's server (#34): the Mozilla
+            ISPDB, the provider's autoconfig server and DNS, for a run of your own. None for a
+            run that looks nothing up, as the demo's, which never leaves the machine (D12):
+            then neither ``account add`` nor the add-account screen offers it. Only the user
+            starts a look-up (D16).
     """
 
     config_path: Path
@@ -133,3 +140,4 @@ class Backends:
     passwords: PasswordStore
     check_mounts: bool = True
     demo: bool = False
+    lookups: Lookups | None = None

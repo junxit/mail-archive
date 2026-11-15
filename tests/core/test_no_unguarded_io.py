@@ -109,9 +109,14 @@ SOURCE = Path(__file__).parents[2] / "src" / "mail_archive"
 # The policy. Each entry is a deliberate change, reviewed in its pull request.
 
 #: The modules under src/ that may use network modules, or start other programs: which ones,
-#: and why. A later feature adds its own line, in its own pull request: SMTP (#18), OAuth (#26)
-#: and server auto-detection (#34).
+#: and why. A later feature adds its own line, in its own pull request: SMTP (#18) and OAuth
+#: (#26).
 ALLOWLIST: dict[str, tuple[set[str], str]] = {
+    "autodetect.py": (
+        {"http.client", "ssl", "dns"},
+        "server auto-detection, which the user starts: the Mozilla ISPDB and the provider's "
+        "autoconfig server over verified HTTPS, and DNS; it reads, and sends no mail (#34, D16)",
+    ),
     "core/imap_adapter.py": ({"imaplib", "imapclient", "ssl"}, "IMAP over TLS, behind the guard"),
     "credentials.py": ({"subprocess"}, "runs the account's password_cmd, without a shell (D7)"),
     "tui/screens/links.py": (
