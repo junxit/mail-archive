@@ -18,6 +18,10 @@ from mail_archive.core.text import safe_line
 #: The widest a date in the list gets, as in "Sep 24, 2025".
 DATE_WIDTH = 12
 
+#: Below this many columns, the reader takes the list's place, and the sidebar hides until
+#: ``\`` shows it (docs/PLAN.md §6.1).
+NARROW = 100
+
 #: What the list and the reader show for a missing field.
 NO_SENDER = "(no sender)"
 NO_SUBJECT = "(no subject)"

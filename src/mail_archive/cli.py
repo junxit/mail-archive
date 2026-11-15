@@ -754,7 +754,7 @@ def _account_remove(args: argparse.Namespace, backends: Backends) -> int:
     return 0
 
 
-def open_session(account: Account) -> ImapSession:
+def open_session(account: Account, *, password: str | None = None) -> ImapSession:
     """Log in to an account's IMAP server, read-only: the session factory of a run that isn't
     a demo (:attr:`~mail_archive.backends.Backends.open_session`).
 
@@ -763,6 +763,8 @@ def open_session(account: Account) -> ImapSession:
 
     Args:
         account: The account.
+        password: The password to log in with, as the TUI's add-account screen tests one
+            before saving it; None to fetch the account's own.
 
     Returns:
         The session. Use it in a ``with`` block, which logs out at the end.
@@ -775,12 +777,9 @@ def open_session(account: Account) -> ImapSession:
     # Imported here, so that commands that never connect don't pay for loading IMAPClient.
     from mail_archive.core.imap_adapter import PasswordLogin, connect
 
-    return connect(
-        account.host,
-        account.port,
-        tls=account.tls,
-        login=PasswordLogin(account.username, get_password(account)),
-    )
+    login = PasswordLogin(account.username, get_password(account) if password is None else password)
+    del password  # Keep it out of tracebacks that show local variables.
+    return connect(account.host, account.port, tls=account.tls, login=login)
 
 
 def describe_server(account: Account) -> str:

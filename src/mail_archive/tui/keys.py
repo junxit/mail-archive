@@ -60,9 +60,9 @@ class Action:
     priority: bool = False
 
 
-#: Every action, in the order the help screen lists them (docs/PLAN.md §6.2, Phase 1). Settings
-#: arrive with #30. ``open_link``'s keys open link 1, 2 and so on, in their order: overriding it
-#: with ``"f1, f2"`` makes f1 open the first link.
+#: Every action, in the order the help screen lists them (docs/PLAN.md §6.2, Phase 1).
+#: ``open_link``'s keys open link 1, 2 and so on, in their order: overriding it with
+#: ``"f1, f2"`` makes f1 open the first link.
 ACTIONS: tuple[Action, ...] = (
     Action("next_message", (("j",), ("down",)), "Next message or folder", "List, sidebar"),
     Action("previous_message", (("k",), ("up",)), "Previous message or folder", "List, sidebar"),
@@ -71,6 +71,7 @@ ACTIONS: tuple[Action, ...] = (
     Action("first_message", (("home",),), "First message", "List"),
     Action("last_message", (("end",),), "Last message", "List"),
     Action("select", (("x",), ("space",)), "Select or deselect", "List"),
+    Action("open_message", (("enter",),), "Read the message", "List"),
     Action(
         "toggle_folds",
         (("enter",), ("space",)),
@@ -99,6 +100,8 @@ ACTIONS: tuple[Action, ...] = (
     Action("previous_pane", (("shift+tab",),), "Previous pane"),
     Action("left_pane", (("h",),), "The pane to the left"),
     Action("right_pane", (("l",),), "The pane to the right"),
+    Action("toggle_sidebar", (("backslash",),), "Show or hide the sidebar"),
+    Action("settings", (("comma",),), "Settings: look, files, accounts"),
     Action("help", (("question_mark",),), "Show the keys"),
     Action("command_palette", (("ctrl+p",),), "Every action, by name", priority=True),
     Action("quit", (("q",),), "Quit"),

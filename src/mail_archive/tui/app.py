@@ -45,13 +45,25 @@ connection per account apart from sync's (D6), and indexes it for search on the 
 refreshing as new mail is synced, and syncs every account every ``sync_minutes``, with
 :meth:`MailArchiveApp.start_sync`, the job ``ctrl+r`` starts too.
 
+**Narrow terminals (#30).** Below :data:`NARROW` columns, the reader takes the list's place:
+``Enter`` opens the cursor's message, and ``Esc`` goes back to the list; the sidebar hides,
+and ``\\`` shows it beside the one that shows. ``\\`` hides and shows it at any width, and
+``tab``, ``h`` and ``l`` move to the list or the reader as they would on a wide screen.
+
+**Settings (#30).** ``,`` opens the settings screen (:mod:`~mail_archive.tui.screens.settings`):
+the files the app uses, the theme and the glyph set, which apply at once and are saved in
+the config file by a job (:mod:`~mail_archive.tui.configuring`), and the accounts, with the
+add-account screen (:mod:`~mail_archive.tui.screens.add_account`), whose connection test and
+add run as jobs too.
+
 **Seams for what follows.** #9's server writes run as jobs, with
-:meth:`MailArchiveApp.start_job`, and refresh through the same path. #30 adds themes and glyph
-sets beside :data:`~mail_archive.tui.theme.DARK` and :data:`~mail_archive.tui.theme.UNICODE`,
-and screens beside the keys screen.
+:meth:`MailArchiveApp.start_job`, and refresh through the same path. #34's auto-detection
+fills the add-account screen's server fields through
+:meth:`~mail_archive.tui.screens.add_account.AddAccountScreen.fill`.
 """
 
 import asyncio
+import dataclasses
 import logging
 import signal
 import threading
@@ -92,15 +104,18 @@ from mail_archive.core.opening import (
 )
 from mail_archive.core.search import Query, QueryError, parse_query
 from mail_archive.core.vault import MAILDIR
-from mail_archive.tui import archiving, syncing
+from mail_archive.tui import archiving, configuring, syncing
 from mail_archive.tui.archiving import ArchiveRequest
 from mail_archive.tui.commands import ActionCommands
+from mail_archive.tui.configuring import AccountAdded, LoginTested
 from mail_archive.tui.data import DataUnavailable, MailData
 from mail_archive.tui.keys import BY_NAME, CHORD_TIMEOUT, KeyTable, display
 from mail_archive.tui.live import LIVE_GROUP, LiveChanged, LiveUpdates
+from mail_archive.tui.screens.add_account import AddAccountScreen
 from mail_archive.tui.screens.help import HelpScreen
-from mail_archive.tui.text import count, one_line
-from mail_archive.tui.theme import DARK, UNICODE, color, variable_defaults
+from mail_archive.tui.screens.settings import SettingsScreen
+from mail_archive.tui.text import NARROW, count, one_line
+from mail_archive.tui.theme import GLYPH_SETS, THEMES, color, variable_defaults
 from mail_archive.tui.widgets.list_header import ListHeader
 from mail_archive.tui.widgets.message_list import MAX_PAGES, PAGE_ROWS, MessageList
 from mail_archive.tui.widgets.reader import Loaded, Problem, ReaderPane
@@ -131,6 +146,9 @@ SEARCH_LIMIT = MAX_PAGES * PAGE_ROWS
 
 #: How long a notification stays, in seconds, by its severity.
 _TIMEOUTS = {"information": 6.0, "warning": 10.0, "error": 15.0}
+
+#: The kinds of job whose end changes no mail, so the screen's mail isn't read again after.
+_NOT_MAIL = frozenset({"look", "account"})
 
 
 @dataclass(slots=True)
@@ -170,6 +188,10 @@ class MailArchiveApp(App[None]):
         foreground: The foreground IMAP connections, which fetch the mail the reader opens.
         bodies: The On Demand cache, ``bodies/`` in the app data dir, which keeps that mail.
         glyphs: The glyph set.
+        narrow: Whether the terminal is narrower than :data:`NARROW` columns.
+        reading: Whether the reader shows in the list's place, as when narrow.
+        sidebar_shown: Whether the sidebar shows: when wide, until ``\\`` hides it; when
+            narrow, once ``\\`` shows it.
         scope: Which of a folder's rows the list shows.
         folder: The folder the list shows, or None; during a search, the one it gives back.
         signalled: The signal that ended the app, SIGTERM or SIGHUP, or None.
@@ -194,6 +216,10 @@ class MailArchiveApp(App[None]):
     }
     #sidebar { height: 1fr; }
     #messages { height: 1fr; }
+    #panes.-no-sidebar > #sidebar-pane { display: none; }
+    #panes.-narrow > #reader { display: none; }
+    #panes.-narrow.-reading > #reader { display: block; }
+    #panes.-narrow.-reading > #list-pane { display: none; }
     """
     COMMANDS: ClassVar[set[Any]] = {ActionCommands}
     BINDINGS: ClassVar[list[BindingType]] = []
@@ -224,7 +250,10 @@ class MailArchiveApp(App[None]):
         self.data = MailData(backends.data_dir, config.vault, check_mounts=backends.check_mounts)
         self.foreground = Foreground(self._open_session)
         self.bodies = BodyCache(backends.data_dir / BODIES_DIR, limit=config.body_cache_bytes)
-        self.glyphs = UNICODE
+        self.glyphs = GLYPH_SETS[config.glyphs]
+        self.narrow = False
+        self.reading = False
+        self.sidebar_shown = True
         self.scope = Scope.ALL
         self.folder: Folder | None = None
         self.signalled: int | None = None
@@ -244,10 +273,13 @@ class MailArchiveApp(App[None]):
         self._chord: str | None = None
         self._chord_timer: Timer | None = None
         self._taken: dict[int, Any] = {}
+        self._unsaved_look: dict[str, str] = {}
+        self._mounted = False
         # Every key is the key table's, Textual's own command palette key included.
         self._bindings = BindingsMap(self._key_bindings())
-        self.register_theme(DARK)
-        self.theme = DARK.name
+        for theme in THEMES.values():
+            self.register_theme(theme)
+        self.theme = THEMES[config.theme].name
         if backends.demo:
             self.sub_title = "DEMO"
 
@@ -300,9 +332,13 @@ class MailArchiveApp(App[None]):
         yield StatusBar(glyphs=self.glyphs, id="status")
 
     def on_mount(self) -> None:
-        """Start reading the mail, and say what the config couldn't apply."""
+        """Lay the panes out for the terminal, start reading the mail, and say what the config
+        couldn't apply."""
         self.query_one("#sidebar-pane").border_title = "Accounts"
         self.query_one(StatusBar).set_hints(self._hints())
+        self._mounted = True
+        self._fit(self.size.width)
+        self._lay_out()
         for warning in (*self.config.warnings, *self.keys.warnings):
             self.notify(one_line(warning), severity="warning", markup=False, timeout=10)
         self.run_worker(
@@ -369,17 +405,24 @@ class MailArchiveApp(App[None]):
         first = self._first_folder()
         if first is not None:
             self.open_folder(first)
-        elif not entries:
-            messages.show(None, self.scope, note="No accounts yet: run mail-archive account add.")
         else:
-            messages.show(None, self.scope, note=self._not_synced())
+            messages.show(None, self.scope, note=self._no_folder())
 
-    def _not_synced(self) -> str:
-        """What the list says before the first sync, with the sync key in effect."""
+    def _no_folder(self) -> str:
+        """What the list says while no account has a folder: how to add one, or to sync."""
+        if not self.config.accounts:
+            return f"No accounts yet: {self._how_to_add()}."
         keys = self.keys.keys_for("sync")
         if keys:
             return f"Not synced yet: press {display(keys[0])}, or run mail-archive sync."
         return "Not synced yet: run mail-archive sync."
+
+    def _how_to_add(self) -> str:
+        """Say how to add an account, with the settings key in effect."""
+        keys = self.keys.keys_for("settings")
+        if keys:
+            return f"press {display(keys[0])} for the settings, and add one there"
+        return "run mail-archive account add"
 
     def _unavailable(self, why: str) -> None:
         """Say in the list, and in a notification, why the mail can't be shown."""
@@ -411,6 +454,9 @@ class MailArchiveApp(App[None]):
             cursor: The row to put the cursor on, once the folder is counted.
         """
         self._end_search()
+        if self.narrow and self.reading:  # The list shows the folder, in the reader's place.
+            self.reading = False
+            self._lay_out()
         self.folder = folder
         self._title(folder)
         self.query_one(Sidebar).show_folder(folder)
@@ -586,18 +632,19 @@ class MailArchiveApp(App[None]):
     # --- Actions: every key of the key table ------------------------------------------------
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        """Keep each action to the panes it works in (D11): selecting to the list, folds to
-        the reader, and the reader's links, attachments and source to it and the list.
+        """Keep each action to the panes it works in (D11): selecting and opening a message to
+        the list, folds to the reader, and the reader's links, attachments and source to it and
+        the list.
 
         Returns:
             Whether the action can run now.
         """
-        if action == "select":
+        if action in ("select", "open_message"):
             return self.focused is self.query_one(MessageList)
         if action == "toggle_folds":
             return self.focused is self.query_one(ReaderPane)
         if action in _MESSAGE_ACTIONS:
-            return PANES[self._pane()] in ("messages", "reader")
+            return self._pane() in ("messages", "reader")
         return True
 
     def _step(self, delta: int) -> None:
@@ -641,10 +688,18 @@ class MailArchiveApp(App[None]):
         """Select or deselect the cursor's message."""
         self.query_one(MessageList).toggle_selection()
 
+    def action_open_message(self) -> None:
+        """Read the cursor's message: in the reader, which takes the list's place when narrow."""
+        if self.query_one(MessageList).current is not None:
+            self._go_to_pane("reader")
+
     def action_clear(self) -> None:
         """Clear the selection; with none, close the search, which brings the folder back. In
-        the search box, close the search."""
+        the search box, close the search. When narrow, the reader goes back to the list first."""
         box = self.query_one(SearchBox)
+        if self.narrow and self.reading:
+            self._go_to_pane("messages")
+            return
         if self.focused is not box and self.query_one(MessageList).deselect_all():
             return
         if self._search is not None or box.display:
@@ -690,36 +745,61 @@ class MailArchiveApp(App[None]):
         """Step the scope: All, Server, Vault, then All again."""
         self.set_scope(self.query_one(ScopeSwitch).next_scope())
 
-    def _pane(self) -> int:
-        """Which pane has the focus, by its place in :data:`PANES`; the list if none."""
-        focused = self.focused
-        node: Widget | None = focused
+    def _pane(self) -> str:
+        """Which pane of the main screen has the focus, by its name in :data:`PANES`; the list
+        if none, as while another screen is over it."""
+        node: Widget | None = self.default_screen.focused
         while node is not None:
             if node.id in PANES:
-                return PANES.index(node.id)
+                return node.id
             parent = node.parent
             node = parent if isinstance(parent, Widget) else None
-        return PANES.index("messages")
+        return "messages"
 
-    def _focus_pane(self, index: int) -> None:
-        """Focus a pane, by its place in :data:`PANES`."""
-        self.query_one(f"#{PANES[index]}").focus()
+    def _visited(self) -> list[str]:
+        """The panes ``tab``, ``h`` and ``l`` move between, left to right: the sidebar while it
+        shows, the list and the reader; when narrow, moving to one of the two shows it."""
+        return [name for name in PANES if name != "sidebar" or self.sidebar_shown]
+
+    def _go_to_pane(self, name: str) -> None:
+        """Focus a pane, by its name in :data:`PANES`; when narrow, the list or the reader
+        shows first, in the other's place."""
+        if self.narrow and name in ("messages", "reader"):
+            self.reading = name == "reader"
+            self._lay_out()
+        self.query_one(f"#{name}").focus()
+
+    def _step_pane(self, delta: int, *, wrap: bool) -> None:
+        """Focus the pane some places to the right, or the left for a negative number."""
+        order = self._visited()
+        here = self._pane()
+        index = order.index(here) + delta if here in order else 0
+        if wrap:
+            index %= len(order)
+        self._go_to_pane(order[max(0, min(index, len(order) - 1))])
 
     def action_next_pane(self) -> None:
         """Focus the next pane, round to the first."""
-        self._focus_pane((self._pane() + 1) % len(PANES))
+        self._step_pane(1, wrap=True)
 
     def action_previous_pane(self) -> None:
         """Focus the previous pane, round to the last."""
-        self._focus_pane((self._pane() - 1) % len(PANES))
+        self._step_pane(-1, wrap=True)
 
     def action_left_pane(self) -> None:
         """Focus the pane to the left."""
-        self._focus_pane(max(0, self._pane() - 1))
+        self._step_pane(-1, wrap=False)
 
     def action_right_pane(self) -> None:
         """Focus the pane to the right."""
-        self._focus_pane(min(len(PANES) - 1, self._pane() + 1))
+        self._step_pane(1, wrap=False)
+
+    def action_toggle_sidebar(self) -> None:
+        """Show the sidebar, with the focus, or hide it."""
+        self.sidebar_shown = not self.sidebar_shown
+        self._lay_out()
+        if self.sidebar_shown:
+            self.query_one(Sidebar).focus()
 
     def action_help(self) -> None:
         """Show the keys in effect."""
@@ -745,6 +825,43 @@ class MailArchiveApp(App[None]):
     def action_view_source(self) -> None:
         """Show the message's raw source."""
         self.query_one(ReaderPane).view_source()
+
+    def action_settings(self) -> None:
+        """Show the settings: the files, the look and the accounts."""
+        if not any(isinstance(screen, SettingsScreen) for screen in self.screen_stack):
+            self.push_screen(SettingsScreen())
+
+    # --- The layout: three panes, or one of the list and the reader when narrow -------------
+
+    def on_resize(self, event: events.Resize) -> None:
+        """Lay the panes out again for the terminal's new width."""
+        self._fit(event.size.width)
+
+    def _fit(self, width: int) -> None:
+        """Lay the panes out for a width, once it crosses :data:`NARROW`: when narrow, the list
+        or the reader, whichever had the focus, without the sidebar; when wide, all three."""
+        narrow = width < NARROW
+        if narrow == self.narrow:
+            return
+        self.narrow = narrow
+        self.sidebar_shown = not narrow
+        self.reading = narrow and self._mounted and self._pane() == "reader"
+        self._lay_out()
+
+    def _lay_out(self) -> None:
+        """Show the panes the layout has, and keep the focus in one of them."""
+        if not self._mounted:  # Not composed yet: the mount lays them out.
+            return
+        panes = self.query_one("#panes")
+        panes.set_class(self.narrow, "-narrow")
+        panes.set_class(self.narrow and self.reading, "-reading")
+        panes.set_class(not self.sidebar_shown, "-no-sidebar")
+        main = "reader" if self.narrow and self.reading else "messages"
+        shown = {main} if self.narrow else {"messages", "reader"}
+        if self.sidebar_shown:
+            shown.add("sidebar")
+        if self._pane() not in shown:
+            self.query_one(f"#{main}").focus()
 
     # --- Archive, sync and cancel: jobs on thread workers (D6) ------------------------------
 
@@ -841,7 +958,7 @@ class MailArchiveApp(App[None]):
             self._tell_running("A sync is running already")
             return
         if not self.config.accounts:
-            self.notify("No accounts yet: run mail-archive account add.", markup=False)
+            self.notify(f"No accounts yet: {self._how_to_add()}.", markup=False)
             return
         self.start_sync(self.config.accounts)
 
@@ -900,6 +1017,9 @@ class MailArchiveApp(App[None]):
             thread=True,
             name=f"job:{job.kind}",
             group=f"job:{job.kind}",
+            # Not the body's repr, Textual's default, which would show what it was given, such
+            # as a new account's password, in the worker's description (D16).
+            description=job.words,
             exit_on_error=False,
         )
 
@@ -917,7 +1037,9 @@ class MailArchiveApp(App[None]):
         self.notify(message.text, severity=message.severity, markup=False, timeout=timeout)
 
     def on_job_ended(self, message: JobEnded) -> None:
-        """Take a job that ended off the status bar, and read the screen's mail again."""
+        """Take a job that ended off the status bar, and read the screen's mail again, unless
+        the job changes no mail: then save the look again if it changed meanwhile, or tell the
+        add-account screen that its test or add has ended."""
         job = message.job
         if self.jobs.get(job.kind) is job:
             del self.jobs[job.kind]
@@ -926,7 +1048,14 @@ class MailArchiveApp(App[None]):
         elif job.kind == "index":
             self._indexed = True
         self._show_jobs()
-        self.refresh_mail()
+        if job.kind == "look" and self._unsaved_look:
+            self._save_look()
+        elif job.kind == "account":
+            screen = self._open_screen(AddAccountScreen)
+            if screen is not None:
+                screen.job_ended()
+        if job.kind not in _NOT_MAIL:
+            self.refresh_mail()
         if self.live is not None:
             self.live.job_ended(job)
 
@@ -934,6 +1063,87 @@ class MailArchiveApp(App[None]):
         """Take in what an account's watcher reports (#13)."""
         if self.live is not None:
             self.live.changed(message.event)
+
+    def _open_screen[S: Screen[Any]](self, kind: type[S]) -> S | None:
+        """The screen of a kind on the stack, the topmost, if one is open."""
+        return next((s for s in reversed(self.screen_stack) if isinstance(s, kind)), None)
+
+    def on_login_tested(self, message: LoginTested) -> None:
+        """Show what a connection test found on the add-account screen, or, if it has closed,
+        in a notification."""
+        screen = self._open_screen(AddAccountScreen)
+        if screen is not None:
+            screen.show_login(message)
+        elif message.problem is not None:
+            self.notify(f"Can't log in: {message.problem}", severity="error", markup=False)
+
+    def on_account_added(self, message: AccountAdded) -> None:
+        """Take an account that was added: list it in the sidebar, say so, and close the
+        add-account screen; or show why it wasn't added."""
+        account = message.account
+        if message.config is not None:
+            self.config = dataclasses.replace(self.config, accounts=message.config.accounts)
+            self.refresh_mail()
+            self.notify(self._added(message), markup=False, timeout=10)
+        screen = self._open_screen(AddAccountScreen)
+        if screen is not None:
+            screen.added(message)
+        elif message.problem is not None:
+            why = f"Didn't add account {account.id!r}: {message.problem}"
+            self.notify(why, severity="error", markup=False, timeout=15)
+
+    def _added(self, message: AccountAdded) -> str:
+        """Say that an account was added, where its password is, and how to sync it."""
+        account = message.account
+        said = f"Added account {account.id!r} ({one_line(account.email)})."
+        if account.password_cmd is None:
+            said += f" Its password is in {self.backends.passwords.where}."
+        else:
+            said += " Its password comes from its password_cmd."
+        if message.resumed:
+            said += " Its id was retired; it carries on with its mail in the vault."
+        keys = self.keys.keys_for("sync")
+        if keys:
+            said += f" Press {display(keys[0])} to sync it."
+        return said
+
+    # --- The look: the theme and the glyph set --------------------------------------------
+
+    def set_look(self, *, theme: str | None = None, glyphs: str | None = None) -> None:
+        """Change the theme or the glyph set at once, and save it in the config file.
+
+        Args:
+            theme: The theme's name, one of :data:`~mail_archive.tui.theme.THEMES`; None to
+                keep it.
+            glyphs: The glyph set's name, one of :data:`~mail_archive.tui.theme.GLYPH_SETS`;
+                None to keep it.
+        """
+        changed: dict[str, str] = {}
+        if theme is not None and theme != self.config.theme:
+            self.theme = THEMES[theme].name
+            changed["theme"] = theme
+        if glyphs is not None and glyphs != self.config.glyphs:
+            self.glyphs = GLYPH_SETS[glyphs]
+            for widget in (ListHeader, MessageList, ReaderPane, StatusBar):
+                self.query_one(widget).glyphs = self.glyphs
+            changed["glyphs"] = glyphs
+        if not changed:
+            return
+        self.config = dataclasses.replace(self.config, **changed)
+        # What was drawn with the old look's colors or glyphs, drawn again.
+        for widget in (ListHeader, MessageList, StatusBar):
+            self.query_one(widget).refresh()
+        self.query_one(ReaderPane).redraw()
+        self._show_jobs()
+        self._unsaved_look.update(changed)
+        if "look" not in self.jobs:  # Else it is saved once that save has ended.
+            self._save_look()
+
+    def _save_look(self) -> None:
+        """Save the look's changes not saved yet, in a job: one at a time, the last one last."""
+        settings, self._unsaved_look = self._unsaved_look, {}
+        body = partial(configuring.save, backends=self.backends, settings=settings)
+        self.start_job(Job("look", "Saving the settings"), body)
 
     def _show_jobs(self) -> None:
         """Show the jobs that are running in the status bar, with the key that stops them."""
@@ -961,7 +1171,11 @@ class MailArchiveApp(App[None]):
     # --- Search ---------------------------------------------------------------------------
 
     def action_search(self) -> None:
-        """Open the search box, with the search shown, if any, to change."""
+        """Open the search box, with the search shown, if any, to change; above the list, which
+        comes back when narrow."""
+        if self.narrow and self.reading:
+            self.reading = False
+            self._lay_out()
         box = self.query_one(SearchBox)
         box.display = True
         box.focus()
@@ -1114,8 +1328,11 @@ class MailArchiveApp(App[None]):
             )
         else:
             first = self._first_folder()
+            messages = self.query_one(MessageList)
             if first is not None:  # The first sync has filled the cache.
                 self.open_folder(first)
+            elif self.folder is None and messages.note != self._no_folder():
+                messages.show(None, self.scope, note=self._no_folder())  # An account was added.
 
     # --- Chords ---------------------------------------------------------------------------
 

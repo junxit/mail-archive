@@ -33,6 +33,29 @@ from mail_archive.config import Account
 from mail_archive.core.imap import ImapSession
 
 
+class SessionOpener(Protocol):
+    """How a run logs in to an account's server: :attr:`Backends.open_session`."""
+
+    def __call__(self, account: Account, *, password: str | None = None) -> ImapSession:
+        """Log in to an account's server, read-only.
+
+        Args:
+            account: The account.
+            password: The password to log in with, in place of the account's own from the
+                keychain or its ``password_cmd``: the add-account screen's connection test logs
+                in with the password typed, before anything is saved (#30). None for the
+                account's own.
+
+        Returns:
+            The session, to be used in a ``with`` block.
+
+        Raises:
+            ImapError: If the server can't be reached or refuses the login.
+            CredentialError: If the account's own password can't be had.
+        """
+        ...
+
+
 class PasswordStore(Protocol):
     """Where the account commands keep the passwords of accounts without a ``password_cmd``.
 
@@ -85,8 +108,9 @@ class Backends:
             as the defaults.
         data_dir: The app data dir, for ``cache.db``, ``locks/``, ``logs/`` and the log salt.
         open_session: Logs in to an account's server, read-only, and returns the session, to be
-            used in a ``with`` block. It raises ``ImapError`` if the server can't be reached or
-            refuses the login, and ``CredentialError`` if the password can't be had.
+            used in a ``with`` block (:class:`SessionOpener`). It raises ``ImapError`` if the
+            server can't be reached or refuses the login, and ``CredentialError`` if the
+            password can't be had. Given a password, it logs in with that one instead.
         describe_server: Says what ``open_session`` logs in to for an account, for messages:
             what follows "logged in to" in "work: logged in to imap.example.com:993 with
             TLS.", which is the account's server, port and TLS, or the demo's in-memory server.
@@ -104,7 +128,7 @@ class Backends:
     default_vault: Path
     config_required: bool
     data_dir: Path
-    open_session: Callable[[Account], ImapSession]
+    open_session: SessionOpener
     describe_server: Callable[[Account], str]
     passwords: PasswordStore
     check_mounts: bool = True

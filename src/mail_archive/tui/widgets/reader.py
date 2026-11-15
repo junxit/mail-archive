@@ -186,6 +186,12 @@ class ReaderPane(VerticalScroll):
         if new:
             self.scroll_home(animate=False)
 
+    def redraw(self) -> None:
+        """Draw the banner again, where the pane is scrolled to, as after the theme or the glyph
+        set changed: it is the one part drawn with their colors and glyphs, which the rest of
+        the pane takes from its styles."""
+        self._draw_banner()
+
     def opening(self, row: Row, *, fetching: bool) -> None:
         """Say that the message is being opened, or fetched from the server.
 

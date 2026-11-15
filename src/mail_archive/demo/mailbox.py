@@ -405,11 +405,13 @@ class DemoMailbox:
         write_atomically(self.backends.config_path, tomlkit.dumps(document).encode(), mode=0o600)
         self._config_written = True
 
-    def _open_session(self, account: Account) -> ImapSession:
+    def _open_session(self, account: Account, *, password: str | None = None) -> ImapSession:
         """Open a session on an account's in-memory server: the demo's session factory.
 
         Args:
             account: The account.
+            password: A password typed for the login, which the in-memory servers don't ask
+                for.
 
         Returns:
             The session.

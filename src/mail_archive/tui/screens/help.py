@@ -9,7 +9,8 @@ from textual.containers import VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Static
 
-from mail_archive.tui.keys import ACTIONS, CHORD_TIMEOUT, KeyTable
+from mail_archive.tui.keys import ACTIONS, CHORD_TIMEOUT, KeyTable, display
+from mail_archive.tui.text import NARROW
 
 
 class HelpScreen(ModalScreen[None]):
@@ -78,13 +79,23 @@ class HelpScreen(ModalScreen[None]):
         return table
 
     def note(self) -> Text:
-        """Say how chords and overrides work.
+        """Say how chords and overrides work, and how a narrow terminal shows the panes.
 
         Returns:
             The note.
         """
+        said = [
+            f"{display(keys[0])} {does}"
+            for name, does in (("open_message", "opens a message"), ("clear", "goes back"))
+            if (keys := self.keys.keys_for(name))
+        ]
+        sidebar = self.keys.keys_for("toggle_sidebar")
+        narrow = f"Below {NARROW} columns, the reader takes the list's place"
+        narrow += f" ({', '.join(said)})" if said else ""
+        narrow += f"; the sidebar hides, and {display(sidebar[0])} shows it." if sidebar else "."
         return Text(
             f"\nA chord such as g i is two keys, the second within {CHORD_TIMEOUT:g} second. "
-            'Change any key under [keys] in config.toml: next_message = "n, down", say.',
+            'Change any key under [keys] in config.toml: next_message = "n, down", say.\n'
+            f"{narrow}",
             style="dim",
         )

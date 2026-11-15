@@ -1,27 +1,102 @@
-"""Snapshots of the TUI (#7, docs/PLAN.md §6.4): the main screen at 120×40, on the demo mailbox
-with a fixed seed, a fixed clock and UTC dates, so the same screen draws on every run.
+"""Snapshots of the TUI (#7 and #30, docs/PLAN.md §6.4): the main screen, the settings and the
+add-account screen at 80×24 and 120×40, in the dark and the light theme, and other screens at
+120×40, on the demo mailbox with a fixed seed, a fixed clock and UTC dates, so the same screen
+draws on every run.
 
 pytest-textual-snapshot compares each with its SVG under ``__snapshots__/``; after a change to
 the screen that is meant, ``uv run pytest tests/tui/test_snapshots.py --snapshot-update`` writes
-them again, and the diff of the SVGs goes in the pull request. #30 adds 80×24 and the light
-theme.
+them again, and the diff of the SVGs goes in the pull request.
 """
 
 from collections.abc import Callable
 from pathlib import Path
 
+import pytest
 from textual.pilot import Pilot
+from textual.widgets import Input, Select
 
 from mail_archive.demo.mailbox import DemoMailbox
+from mail_archive.tui.screens.add_account import AddAccountScreen
+from mail_archive.tui.screens.settings import SettingsScreen
 from tests.conftest import copy_demo
-from tests.tui.helpers import SIZE, app_on, settle
+from tests.tui.helpers import NARROW_SIZE, SIZE, app_on, settle
+
+#: The sizes and themes the main screen, the settings and the add-account screen are pinned at.
+LOOKS = pytest.mark.parametrize(
+    ("size", "theme"),
+    [(NARROW_SIZE, "dark"), (NARROW_SIZE, "light"), (SIZE, "dark"), (SIZE, "light")],
+    ids=["80x24-dark", "80x24-light", "120x40-dark", "120x40-light"],
+)
 
 
-def test_the_main_screen_at_120_by_40(
-    demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool]
+@pytest.fixture
+def home_above_the_demo(demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Put the home directory just above the demo, so the settings show its paths as
+    ``~/demo/...`` on every machine."""
+    monkeypatch.setenv("HOME", str(demo_mailbox.root.parent))
+
+
+@LOOKS
+def test_the_main_screen(
+    demo_mailbox: DemoMailbox,
+    snap_compare: Callable[..., bool],
+    size: tuple[int, int],
+    theme: str,
 ) -> None:
-    """The main screen as it opens: the first INBOX, its newest message in the reader."""
-    assert snap_compare(app_on(demo_mailbox), terminal_size=SIZE, run_before=settle)
+    """The main screen as it opens: the first INBOX, its newest message in the reader; at 80
+    columns, the list alone."""
+    app = app_on(demo_mailbox, theme=theme)
+    assert snap_compare(app, terminal_size=size, run_before=settle)
+
+
+@LOOKS
+@pytest.mark.usefixtures("home_above_the_demo")
+def test_the_settings_screen(
+    demo_mailbox: DemoMailbox,
+    snap_compare: Callable[..., bool],
+    size: tuple[int, int],
+    theme: str,
+) -> None:
+    """``,`` over the main screen: the look, the files and the accounts."""
+
+    async def open_settings(pilot: Pilot[None]) -> None:
+        await settle(pilot)
+        await pilot.press("comma")
+        await pilot.pause()
+        assert isinstance(pilot.app.screen, SettingsScreen)
+
+    app = app_on(demo_mailbox, theme=theme)
+    assert snap_compare(app, terminal_size=size, run_before=open_settings)
+
+
+@LOOKS
+@pytest.mark.usefixtures("home_above_the_demo")
+def test_the_add_account_screen(
+    demo_mailbox: DemoMailbox,
+    snap_compare: Callable[..., bool],
+    size: tuple[int, int],
+    theme: str,
+) -> None:
+    """The add-account screen, from the settings, with Gmail chosen and an address typed: the
+    server filled in, and the defaults the empty fields take in their placeholders."""
+
+    async def open_add_account(pilot: Pilot[None]) -> None:
+        await settle(pilot)
+        await pilot.press("comma")
+        await pilot.pause()
+        await pilot.click("#add-account")
+        await pilot.pause()
+        screen = pilot.app.screen
+        assert isinstance(screen, AddAccountScreen)
+        screen.query_one("#preset", Select).value = "gmail"
+        await pilot.pause()
+        await pilot.press(*"robin@example.com")
+        for field in screen.query(Input):
+            field.cursor_blink = False  # Else the cursor shows or not by the time.
+        await pilot.pause()
+
+    app = app_on(demo_mailbox, theme=theme)
+    assert snap_compare(app, terminal_size=size, run_before=open_add_account)
 
 
 def test_the_main_screen_with_a_selection_and_another_scope(
