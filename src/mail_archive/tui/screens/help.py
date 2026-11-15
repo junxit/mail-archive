@@ -1,8 +1,12 @@
-"""The ``?`` screen: every key in effect, overrides from ``[keys]`` included (D11)."""
+"""The ``?`` screen: every key in effect, overrides from ``[keys]`` included (D11).
+
+The table is one text of fixed columns rather than a Rich table: the screen opens on the UI
+thread, and a Rich table of every action is laid out several times as it is drawn, which takes
+most of the 50 ms a handler may (#29's test of the UI thread).
+"""
 
 from typing import Any
 
-from rich.table import Table
 from rich.text import Text
 from textual.binding import Binding
 from textual.containers import VerticalScroll
@@ -12,18 +16,24 @@ from textual.widgets import Static
 from mail_archive.tui.keys import ACTIONS, CHORD_TIMEOUT, KeyTable, display
 from mail_archive.tui.text import NARROW
 
+#: The table's headings.
+HEADINGS = ("Keys", "Does", "Where", "Name in [keys]")
+
 
 class HelpScreen(ModalScreen[None]):
     """The keys, each action's with what it does and where; Esc, q or ? closes it."""
 
-    # Wide enough for the table and the scroll bar it needs at 40 rows, so that no action's name
-    # in [keys] is cut short.
+    # Wide enough for the table beside the scroll bar it needs at 40 rows, so that no action's
+    # name in [keys] is cut short; the bar's place is kept, so it doesn't lay the table out again
+    # as it shows.
     DEFAULT_CSS = """
     HelpScreen { align: center middle; }
     HelpScreen > VerticalScroll {
         width: 100; max-width: 100%; height: auto; max-height: 90%;
         border: round $accent; background: $surface; padding: 0 1;
+        scrollbar-gutter: stable;
     }
+    HelpScreen #keys { text-wrap: nowrap; text-overflow: ellipsis; }
     """
 
     BINDINGS = [
@@ -53,31 +63,43 @@ class HelpScreen(ModalScreen[None]):
             yield Static(self.table(), id="keys")
             yield Static(self.note(), id="keys-note")
 
-    def table(self) -> Table:
-        """Build the table: each action's keys, name, description and where they work.
+    def table(self) -> Text:
+        """Build the table: each action's keys, name, description and where they work, a line
+        each, in columns as wide as their widest cell, two spaces apart.
 
         Returns:
             The table.
         """
-        table = Table(box=None, expand=True, padding=(0, 1), show_edge=False)
-        table.add_column(Text("Keys"), style="bold", no_wrap=True)
-        table.add_column(Text("Does"), no_wrap=True)
-        table.add_column(Text("Where"), style="dim", no_wrap=True)
-        table.add_column(Text("Name in [keys]"), style="dim", no_wrap=True)
+        rows: list[tuple[Text, ...]] = [tuple(Text(heading, style="bold") for heading in HEADINGS)]
         for action in ACTIONS:
             shown = self.keys.shown(action.name)
-            table.add_row(
-                Text(shown or "(none)", style="" if shown else "dim"),
-                Text(action.description),
-                Text(action.where),
-                Text(action.name),
+            rows.append(
+                (
+                    Text(shown or "(none)", style="bold" if shown else "bold dim"),
+                    Text(action.description),
+                    Text(action.where, style="dim"),
+                    Text(action.name, style="dim"),
+                )
             )
-        table.add_row(
-            Text("enter, space", style="bold"),
-            Text("Open a folder; fold it"),
-            Text("Sidebar"),
-            Text(""),
+        rows.append(
+            (
+                Text("enter, space", style="bold"),
+                Text("Open a folder; fold it"),
+                Text("Sidebar", style="dim"),
+                Text(""),
+            )
         )
+        widths = [max(row[column].cell_len for row in rows) for column in range(len(HEADINGS))]
+        table = Text()
+        for number, row in enumerate(rows):
+            line = Text(" ")
+            for column, cell in enumerate(row):
+                if column:
+                    line.append(" " * (widths[column - 1] - row[column - 1].cell_len + 2))
+                line.append_text(cell)
+            if number:
+                table.append("\n")
+            table.append_text(line)
         return table
 
     def note(self) -> Text:
