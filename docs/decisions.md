@@ -24,7 +24,8 @@ name or logo.
 **Content**
 
 - One file per message, holding exactly the bytes `BODY.PEEK[]` returned, CRLF line endings
-  included. The app never rewrites a message's bytes.
+  included. The app never rewrites a message's bytes. Copies with the same bytes share one
+  file (below).
 
 **File name**
 
@@ -94,6 +95,21 @@ then purged:
 
 - While the server copy exists, a flag change renames the file to match (Phase 2). Once the
   server copy is gone, only the user's own actions change its flags.
+
+**Copies with the same bytes**
+
+- An account's vault holds one file for the same bytes. When a message's bytes match a file
+  already in the account's vault, in any folder, the archive records the message against that
+  file in vault.db and writes no second one. On Gmail, copies are matched by `X-GM-MSGID`, as
+  above.
+- The file stays where it was first archived: in that folder's directory, under the numbers it
+  was fetched under. Only vault.db knows the other copies it stands for.
+- Its flags follow that first folder's server copy: a flag change on another copy doesn't
+  rename it.
+- Removing it from the vault (#33) removes it for every copy it stands for, and the
+  confirmation says how many it holds.
+- Added 2026-11-14, for #90, as the owner approved. Before it, archiving a folder that another
+  client had moved mail into wrote a second file of the same bytes (#85).
 
 **Why:** double-clicking a vault file opens it in Mail.app, and Quick Look previews it, as in
 MailVault.
