@@ -121,6 +121,7 @@ async def test_a_dropped_connection_comes_back_without_a_key_or_duplicate_rows(
         await started(pilot, app)
         assert app.folder is not None
         server = demo.servers[app.folder.account]
+        rows = app.query_one(MessageList).rows
         server.before("idle", lambda: server.add_message("INBOX", note(902)))
         server.fail("idle")
         server.add_message("INBOX", note(901))  # Ends the IDLE under way; the next one drops.
@@ -134,6 +135,7 @@ async def test_a_dropped_connection_comes_back_without_a_key_or_duplicate_rows(
         await until(lambda: shown(app, "Note 903") == 1, "the mail after")
         await pilot.pause(0.5)
         assert [shown(app, f"Note {n}") for n in (901, 902, 903)] == [1, 1, 1]
+        assert app.query_one(MessageList).rows == rows + 3
 
 
 async def test_a_stalled_server_never_stalls_the_screen(demo: DemoMailbox) -> None:

@@ -135,4 +135,5 @@ async def test_after_a_drop_dovecot_mail_shows_once(
         dovecot.append("INBOX", note(3), internal_date=datetime.now(UTC))
         await until(lambda: shown(app, "Note 3") == 1, "the new mail", seconds=5)
         await pilot.pause(0.5)
-        assert [shown(app, f"Note {n}") for n in (1, 3)] == [1, 1]
+        # Two rows, each once; the reader shows the cursor's message, Note 1, beside the list.
+        assert app.query_one(MessageList).rows == 2
