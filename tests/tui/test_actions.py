@@ -729,17 +729,29 @@ async def test_no_handler_blocks_the_ui_thread_for_more_than_50_ms(
         _hooked = True
     slowest: list[tuple[float, str]] = []
     original = asyncio.events.Handle._run
+    collecting: list[float] = []  # When the collection under way on the UI thread began.
+    collected = [0.0]  # The UI thread's time in collections during the callback being timed.
+
+    def collection(phase: str, info: dict[str, int]) -> None:
+        if threading.current_thread() is threading.main_thread():
+            if phase == "start":
+                collecting.append(time.thread_time())
+            elif collecting:
+                collected[0] += time.thread_time() - collecting.pop()
 
     def timed(handle: asyncio.Handle) -> None:
         if threading.current_thread() is not threading.main_thread() or _watched is None:
             return original(handle)
+        resumes = _resumes(handle)  # Before it runs: where its task waits until then.
+        collected[0] = 0.0
         started = time.thread_time()
         try:
             return original(handle)
         finally:
             spent = time.thread_time() - started
             if spent > 0.01:
-                slowest.append((spent, repr(handle)[:200]))
+                what = f"{repr(handle)[:120]}{resumes}, {collected[0] * 1000:.1f} ms collecting"
+                slowest.append((spent, what))
 
     monkeypatch.setattr(asyncio.events.Handle, "_run", timed)
     app = app_on(big)
@@ -748,6 +760,7 @@ async def test_no_handler_blocks_the_ui_thread_for_more_than_50_ms(
         await settle(pilot)
         gc.collect()
         gc.freeze()
+        gc.callbacks.append(collection)
         _watched = []
         try:
             await to_folder(pilot, app, "personal", "[Gmail]/All Mail")
@@ -764,10 +777,28 @@ async def test_no_handler_blocks_the_ui_thread_for_more_than_50_ms(
             await settle(pilot)
         finally:
             watched, _watched = _watched, None
+            gc.callbacks.remove(collection)
             gc.unfreeze()
     assert watched == [], watched
-    worst = max(slowest, default=(0.0, "nothing over 10 ms"))
-    assert worst[0] < 0.05, f"{worst[0] * 1000:.1f} ms in {worst[1]}"
+    worst = sorted(slowest, reverse=True)[:3] or [(0.0, "nothing over 10 ms")]
+    assert worst[0][0] < 0.05, "; ".join(
+        f"{spent * 1000:.1f} ms in {what}" for spent, what in worst
+    )
+
+
+def _resumes(handle: asyncio.Handle) -> str:
+    """Say what a callback that steps a task resumes: the task, and where its coroutines wait."""
+    task = getattr(getattr(handle, "_callback", None), "__self__", None)
+    if not isinstance(task, asyncio.Task):
+        return ""
+    frames: list[str] = []
+    awaited = task.get_coro()
+    while awaited is not None:
+        frame = getattr(awaited, "cr_frame", None) or getattr(awaited, "gi_frame", None)
+        if frame is not None:
+            frames.append(f"{frame.f_code.co_qualname}:{frame.f_lineno}")
+        awaited = getattr(awaited, "cr_await", None) or getattr(awaited, "gi_yieldfrom", None)
+    return f" ({task.get_name()[:60]}: {' > '.join(frames[:4])})"
 
 
 # --- Search --------------------------------------------------------------------------------------
