@@ -597,7 +597,8 @@ def test_the_app_keeps_its_backends_and_config(demo_mailbox: DemoMailbox) -> Non
 
 def test_the_key_table_lists_each_action_once() -> None:
     """Every action has a name, a description and default keys, and two share a key only when
-    they work in different panes (D11): space selects in the list, and folds in the reader."""
+    they work in different panes (D11): space selects in the list, and enter reads the message
+    from it (#30); both fold in the reader."""
     names = [action.name for action in ACTIONS]
     assert len(names) == len(set(names))
     panes: dict[str, list[set[str]]] = {}
@@ -610,5 +611,5 @@ def test_the_key_table_lists_each_action_once() -> None:
         for number, one in enumerate(wheres):
             for other in wheres[number + 1 :]:
                 assert "anywhere" not in one | other and not one & other, key
-    assert [key for key, wheres in panes.items() if len(wheres) > 1] == ["space"]
+    assert [key for key, wheres in panes.items() if len(wheres) > 1] == ["space", "enter"]
     assert all(action.description and action.keys for action in ACTIONS)

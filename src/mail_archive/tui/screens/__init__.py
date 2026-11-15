@@ -1,6 +1,6 @@
-"""The TUI's other screens: the keys screen (``?``), and the reader's: its links, its source and
-saving an attachment (#8). Later tickets add settings, add-account, Explorer, bulk operations and
-compose (docs/PLAN.md §6).
+"""The TUI's other screens: the keys screen (``?``); the reader's: its links, its source and
+saving an attachment (#8); and the settings (``,``), with the add-account form (#30). Later
+tickets add Explorer, bulk operations and compose (docs/PLAN.md §6).
 
 A screen that asks before something leaves the app, a link opening or a file being written, is a
 :class:`Confirmation`: it ignores ``Enter`` until it has been drawn, then for

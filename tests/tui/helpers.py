@@ -1,6 +1,7 @@
 """What the TUI's tests share: the app on a demo mailbox, with a fixed clock, and ways to wait
 for it and read its screen."""
 
+import dataclasses
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -18,6 +19,9 @@ NOW = datetime(2026, 10, 1, 12, 0, tzinfo=UTC)
 #: The size the tests draw the app at, as the snapshot does (docs/PLAN.md §6.4).
 SIZE = (120, 40)
 
+#: The narrow size the snapshots pin too, below the 100 columns that need three panes.
+NARROW_SIZE = (80, 24)
+
 
 def config_of(backends: Backends) -> Config:
     """Read a run's config as the command line does."""
@@ -29,7 +33,11 @@ def config_of(backends: Backends) -> Config:
 
 
 def app_on(
-    demo: DemoMailbox, *, backends: Backends | None = None, live: bool = False
+    demo: DemoMailbox,
+    *,
+    backends: Backends | None = None,
+    live: bool = False,
+    theme: str | None = None,
 ) -> MailArchiveApp:
     """Make the app on a demo mailbox, as ``mail-archive --demo`` does, with a fixed clock and
     UTC dates.
@@ -39,12 +47,16 @@ def app_on(
         backends: Other backends to use, such as the demo's without ``demo`` set.
         live: Run live updates (#13), which ``mail-archive --demo`` does. Off by default, so
             that what a test shows doesn't change under it, unless it changes the mail itself.
+        theme: A theme to start in, as if the config file named it; None for the file's.
 
     Returns:
         The app, not yet running.
     """
     chosen = backends if backends is not None else demo.backends
-    return MailArchiveApp(chosen, config_of(chosen), now=lambda: NOW, tz=UTC, live=live)
+    config = config_of(chosen)
+    if theme is not None:
+        config = dataclasses.replace(config, theme=theme)
+    return MailArchiveApp(chosen, config, now=lambda: NOW, tz=UTC, live=live)
 
 
 def add_keys(demo: DemoMailbox, lines: str) -> None:

@@ -2,12 +2,14 @@
 
 - **Watchers.** As the app starts, :class:`LiveUpdates` runs an
   :class:`~mail_archive.core.live.AccountWatcher` for each account on a Textual thread worker
-  (D6). Each waits in ``IDLE`` on its account's background connection, and syncs INBOX, or All
-  Mail on Gmail, when the server reports a change. What a watcher reports comes to the app as a
+  (D6), and for an account added in the TUI, as it is added (:meth:`LiveUpdates.watch`). Each
+  waits in ``IDLE`` on its account's background connection, and syncs INBOX, or All Mail on
+  Gmail, when the server reports a change. What a watcher reports comes to the app as a
   :class:`LiveChanged` message, and a folder sync that changed mail refreshes the screen through
   the app's refresh path (#29) at once, rather than at the next poll.
 - **Periodic sync.** As the app starts, and then every ``sync_minutes`` of the config (5 by
-  default), the app runs its sync job on every account, as ``ctrl+r`` does, but automatically:
+  default), the app runs its sync job on every account, as ``ctrl+r`` does, but automatically;
+  in a run that began with no accounts, every ``sync_minutes`` from when the first is added.
   :meth:`LiveUpdates.sessions` lends it each watcher's connection, so an account never has a
   second one for syncing. An automatic sync says nothing when all goes well, and each warning or
   error once, until a sync no longer says it.
@@ -105,34 +107,48 @@ class LiveUpdates:
         self._states: dict[str, LiveEvent] = {}
         self._sweeps: set[str] = set()  # Accounts to sweep soon, as mail left them.
         self._timer: Timer | None = None
+        self._periodic: Timer | None = None
         self._said: set[str] = set()  # What the last automatic sync said.
         self._saying: set[str] = set()  # What the one running says.
 
     def start(self) -> None:
         """Start a watcher per account, the periodic sync, and a first sync now."""
+        for account in self._app.config.accounts:
+            self.watch(account)
+        self.sync_all()
+
+    def watch(self, account: Account) -> None:
+        """Start an account's watcher, as the app starts or once the account is added in the
+        TUI; and the periodic sync, unless it runs already, as when the run began with none.
+
+        Args:
+            account: The account.
+        """
+        if account.id in self._watchers:  # As when an add ended while the app was starting.
+            return
         app = self._app
         backends = app.backends
-        for account in app.config.accounts:
-            watcher = AccountWatcher(
-                account.id,
-                partial(backends.open_session, account),
-                backends.data_dir,
-                self._post,
-                idle_seconds=self.idle_seconds,
-                retry_seconds=self.retry_seconds,
-                first_backoff=self.first_backoff,
-                max_backoff=self.max_backoff,
-            )
-            self._watchers[account.id] = watcher
-            app.run_worker(
-                watcher.run,
-                thread=True,
-                name=f"live:{account.id}",
-                group=LIVE_GROUP,
-                exit_on_error=False,
-            )
-        app.set_interval(app.sync_seconds, self.sync_all, name="periodic-sync")
-        self.sync_all()
+        watcher = AccountWatcher(
+            account.id,
+            partial(backends.open_session, account),
+            backends.data_dir,
+            self._post,
+            idle_seconds=self.idle_seconds,
+            retry_seconds=self.retry_seconds,
+            first_backoff=self.first_backoff,
+            max_backoff=self.max_backoff,
+        )
+        self._watchers[account.id] = watcher
+        app.run_worker(
+            watcher.run,
+            thread=True,
+            name=f"live:{account.id}",
+            group=LIVE_GROUP,
+            exit_on_error=False,
+        )
+        if self._periodic is None:
+            self._periodic = app.set_interval(app.sync_seconds, self.sync_all, name="periodic-sync")
+        self._show()  # Not live until this account is watched too.
 
     def stop(self) -> None:
         """Stop every watcher, closing its connection, so none keeps the app waiting."""

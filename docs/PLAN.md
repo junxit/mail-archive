@@ -186,7 +186,7 @@ mail-archive/
 │   ├── __main__.py  cli.py     TUI by default; subcommands for headless use
 │   ├── backends.py             what a run works on: config file, data dir, passwords, sessions;
 │   │                           the CLI picks them once, the user's own or with --demo the demo's
-│   ├── config.py               TOML config, accounts, key overrides
+│   ├── config.py               TOML config, accounts, the TUI's look, key overrides
 │   ├── credentials.py          keyring and password_cmd
 │   ├── core/
 │   │   ├── files.py            replacing a small file in one step (config, log salt)
@@ -224,14 +224,15 @@ mail-archive/
 │       ├── data.py             reads of cache.db and vault.db, on a thread worker of their own;
 │       │                       the data_version poll that spots other processes' writes
 │       ├── work.py             jobs: network and disk work on thread workers, their progress,
-│       │                       notes and cancel; archiving.py and syncing.py are two of them
+│       │                       notes and cancel; archiving.py, syncing.py and configuring.py
+│       │                       (the settings' saves, a new account's login test and add) use it
 │       ├── text.py             one-line fields, dates, fitting text to cells
 │       ├── theme.py            dark and light themes, state colors, glyph sets
 │       ├── widgets/            sidebar, message_list (virtual), list_header, search_box,
 │       │                       reader, body (its folds, which the thread and chat views
 │       │                       share), status_bar
-│       └── screens/            help, links, source, attachments; later add_account, bulk,
-│                               explorer, compose, chat, insights
+│       └── screens/            help, links, source, attachments, settings, add_account; later
+│                               bulk, explorer, compose, chat, insights
 └── tests/  core/  demo/  contract/  integration/  tui/  bench/
 ```
 
@@ -872,8 +873,9 @@ message from a label folder only removes the label, so the mail stays in All Mai
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Narrow terminals.** Below about 100 columns the reader replaces the list (`Enter` opens a
-  message, `Esc` goes back), and the sidebar collapses to a toggle (`\`).
+- **Narrow terminals.** Below 100 columns the reader replaces the list (`Enter` opens a
+  message, `Esc` goes back), and the sidebar collapses to a toggle (`\`), which hides and shows
+  it at any width.
 - **The message list is virtual.** It renders only visible rows through Textual's Line API, fed by
   keyset-paged SQLite queries, so memory stays flat at 100,000 rows.
   - `core/listing.py` reads a folder newest first by INTERNALDATE (D18), server rows before vault
@@ -901,6 +903,13 @@ message from a label folder only removes the label, so the mail stays in All Mai
   indexes what was left. After a complete sweep, the TUI's sync marks renumbered folders,
   links archived mail by its bytes, then records what left the server, as the sync command
   does (§5.5). #9's writes and #13's live updates are jobs too.
+- **Settings** (`,`) show the config file, the vault and the app data, and the accounts. The
+  add-account screen has the presets and `account add`'s fields and defaults; its connection
+  test, through the read-only session, logs in with the password typed and saves nothing. The
+  add checks the id against the file as it is and the vault's retired ids (D7), then keeps the
+  password in the keychain, or nowhere for a `password_cmd`, and adds the account through
+  config.py as `account add` does. Both are jobs, and #34's auto-detection fills the server
+  fields through the screen's `fill()`.
 - **Search** (`/`) opens a box above the list; the query runs on the data thread over every
   account, and the newest 400 hits fill the list in place of the folder until `Esc`.
 - **Refresh.** Every 2 seconds the data thread compares both databases' `PRAGMA data_version`
@@ -1010,9 +1019,12 @@ Bulk operations is two steps: pick the range, then review it. Delete actions nee
 ### 6.4 Look
 
 - **Themes.** Dark and light Textual themes with semantic colors of our own choosing: accent
-  (violet), server (blue), vault (green), only copy (amber) and danger (red).
+  (violet), server (blue), vault (green), only copy (amber) and danger (red). The light theme's
+  are the same hues, darker, to read at 5:1 or better on its background.
 - **Glyph sets.** `unicode` is the default. `nerd` is for patched fonts. `ascii` (`S V L .`) is for
   terminals that draw ambiguous-width glyphs badly.
+- **Kept in the config.** The settings screen switches the theme and the glyph set at once; a
+  job saves them as `theme` and `glyphs` in `config.toml`, through tomlkit, keeping comments.
 - **Snapshot sizes.** Snapshot tests pin the layout at 80×24 and 120×40.
 
 ## 7. Roadmap

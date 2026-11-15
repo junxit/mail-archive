@@ -1,16 +1,19 @@
-"""The TUI's look: the default dark theme, its semantic state colors, and the glyph sets
+"""The TUI's look: the dark and light themes, their semantic state colors, and the glyph sets
 (docs/PLAN.md §6.4).
 
 **Colors.** Every color a state needs is a CSS variable, so the widgets name the meaning and the
 theme the color: ``$state-server`` (blue), ``$state-vault`` (green), ``$state-only`` (amber),
 ``$state-backup`` and ``$danger`` (red), beside Textual's own, with ``$accent`` violet. The
-colors are this project's own choice, not MailVault's (D1). #30 adds the light theme, with the
-same variables.
+colors are this project's own choice, not MailVault's (D1). Both themes set the same variables,
+each with the same hue; the light theme's are darker, to read on its light background.
 
 **Glyphs.** ``unicode`` is the default, with core's state glyphs
-(:mod:`mail_archive.core.state`). #30 adds ``nerd``, for patched fonts, and ``ascii``
-(``S V L .``), for terminals that draw ambiguous-width glyphs badly, as other :class:`Glyphs`
-the settings screen switches between.
+(:mod:`mail_archive.core.state`); ``nerd`` is for fonts patched with Nerd Fonts' icons; and
+``ascii`` (``S V L .``) is for terminals that draw ambiguous-width glyphs badly. The settings
+screen switches between them (``,``), and between the themes; ``theme`` and ``glyphs`` in
+``config.toml`` keep the choice, by the names :data:`THEMES` and :data:`GLYPH_SETS` give them,
+which are the config's own (:data:`mail_archive.config.THEMES` and
+:data:`mail_archive.config.GLYPH_SETS`).
 """
 
 from collections.abc import Mapping
@@ -30,6 +33,16 @@ SEMANTIC: Mapping[str, str] = {
     "state-only": "#efb041",
     "state-backup": "#55c58c",
     "danger": "#ec5f5b",
+}
+
+#: The light theme's semantic variables: each the dark one's hue, darker, so that it reads at
+#: 5:1 or better on the light background.
+LIGHT_SEMANTIC: Mapping[str, str] = {
+    "state-server": "#1f63c4",
+    "state-vault": "#17783f",
+    "state-only": "#9a5b00",
+    "state-backup": "#17783f",
+    "danger": "#c22f2a",
 }
 
 #: The CSS variable of each state's color.
@@ -55,6 +68,26 @@ DARK = Theme(
     dark=True,
     variables=dict(SEMANTIC),
 )
+
+#: The light theme.
+LIGHT = Theme(
+    name="mail-archive-light",
+    primary="#6a4bd0",
+    secondary="#8577c2",
+    accent="#6a4bd0",
+    warning=LIGHT_SEMANTIC["state-only"],
+    error=LIGHT_SEMANTIC["danger"],
+    success=LIGHT_SEMANTIC["state-vault"],
+    foreground="#24212d",
+    background="#f6f5fa",
+    surface="#ffffff",
+    panel="#e4e0ef",
+    dark=False,
+    variables=dict(LIGHT_SEMANTIC),
+)
+
+#: The themes, by the name ``theme`` gives them in ``config.toml``.
+THEMES: Mapping[str, Theme] = {"dark": DARK, "light": LIGHT}
 
 
 def variable_defaults() -> dict[str, str]:
@@ -122,3 +155,41 @@ UNICODE = Glyphs(
     bar_empty="▁",
     working="⟳",
 )
+
+#: Icons from the Nerd Fonts' Font Awesome set, which patched fonts draw in one cell each: a
+#: cloud, an archive box, a ban sign and a hard disk for the states, then a star, a paper clip,
+#: a caret, a check mark and a refresh sign. Written as code points, in the Private Use Area.
+NERD = Glyphs(
+    name="nerd",
+    places={
+        Place.SERVER_ONLY: chr(0xF0C2),
+        Place.IN_VAULT: chr(0xF187),
+        Place.ONLY_COPY: chr(0xF05E),
+    },
+    backup=chr(0xF0A0),
+    star=chr(0xF005),
+    attachment=chr(0xF0C6),
+    cursor=chr(0xF0DA),
+    selected=chr(0xF00C),
+    bar_full="█",
+    bar_empty="▁",
+    working=chr(0xF021),
+)
+
+#: Plain ASCII, for terminals that draw ambiguous-width glyphs badly: S for server only, V for
+#: in your vault, L for only copy (the last one), and a dot for the backup drive.
+ASCII = Glyphs(
+    name="ascii",
+    places={Place.SERVER_ONLY: "S", Place.IN_VAULT: "V", Place.ONLY_COPY: "L"},
+    backup=".",
+    star="*",
+    attachment="@",
+    cursor=">",
+    selected="+",
+    bar_full="#",
+    bar_empty="-",
+    working="~",
+)
+
+#: The glyph sets, by the name ``glyphs`` gives them in ``config.toml``.
+GLYPH_SETS: Mapping[str, Glyphs] = {glyphs.name: glyphs for glyphs in (UNICODE, NERD, ASCII)}
