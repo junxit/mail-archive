@@ -175,6 +175,30 @@ async def test_finding_nothing_leaves_the_server_to_the_user(demo_mailbox: DemoM
     assert [each[0] for each in lookups.asked] == ["fetch", "fetch", "srv", "mx"]
 
 
+async def test_a_typed_username_stays_unless_the_answer_gives_one(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """A username typed before Look up stays when the answer gives none, or only the default
+    the placeholder shows, as choosing a provider leaves it; a login the answer gives replaces
+    it, for the user to check."""
+    lookups = FakeLookups(services={"_imaps._tcp.example.com": [(0, 0, 993, "imap.example.com")]})
+    app = app_on(demo_mailbox, backends=dataclasses.replace(demo_mailbox.backends, lookups=lookups))
+    async with app.run_test(size=SIZE) as pilot:
+        screen = await open_form(pilot)
+        await fill(pilot, screen, email="robin@example.com", username="rsmith")
+        await press_and_wait(pilot, "look-up")  # SRV, which gives no login.
+        no_login = values(screen, "host", "username")
+        lookups.pages[ISPDB] = document("mail.example.com", username="%EMAILADDRESS%")
+        await press_and_wait(pilot, "look-up")
+        the_default = values(screen, "host", "username")
+        lookups.pages[ISPDB] = document("mail.example.com", username="robin.smith")
+        await press_and_wait(pilot, "look-up")
+        a_login = values(screen, "username")
+    assert no_login == {"host": "imap.example.com", "username": "rsmith"}
+    assert the_default == {"host": "mail.example.com", "username": "rsmith"}
+    assert a_login == {"username": "robin.smith"}
+
+
 async def test_the_form_names_what_look_up_asks_before_and_as_it_asks(
     demo_mailbox: DemoMailbox,
 ) -> None:

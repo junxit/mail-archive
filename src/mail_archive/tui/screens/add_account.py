@@ -505,7 +505,8 @@ class AddAccountScreen(ModalScreen[Account | None]):
         else say what happened.
 
         A preset's server chooses that provider, as choosing it would, with its hint. The login
-        goes into the username only when it isn't the default the placeholder shows already.
+        goes into the username only when it isn't the default the placeholder shows already;
+        else the username stays as the user left it, as choosing a provider leaves it.
 
         Args:
             looked_up: How the look-up went.
@@ -525,7 +526,7 @@ class AddAccountScreen(ModalScreen[Account | None]):
             self.query_one("#preset", Select).value = key
         self._show_provider(PRESETS[key])
         default = PRESETS[key].username_for(looked_up.email.strip())
-        login = "" if found.username in (None, default) else found.username
+        login = None if found.username in (None, default) else found.username
         self.fill(ServerFields(host=found.host, tls=found.tls, port=found.port, username=login))
         provider = f" ({PRESETS[key].name})" if found.preset else ""
         self._say(
