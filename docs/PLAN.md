@@ -202,6 +202,7 @@ mail-archive/
 │   │   ├── vault.py            file and folder names, atomic write, verify, doctor, rebuild-index
 │   │   ├── state.py            per-message state derivation
 │   │   ├── listing.py          the message list's pages, by keyset, per scope; sidebar folders
+│   │   ├── ui_state.py         the TUI's state on this machine, in cache.db: the scope switch (D19)
 │   │   ├── links.py            linking archived mail to the server's rows by its bytes, after a sweep
 │   │   ├── jobs.py             the job journal; journaled archive, delete, archive and delete
 │   │   ├── db.py               connections and the migration runner for vault.db and cache.db
@@ -248,7 +249,8 @@ mail-archive/
 └── .bin/                             anything removed from the vault, kept for N days
 
 <data dir>/mail-archive/              ~/Library/Application Support on macOS, the XDG data dir on Linux
-├── cache.db                          header cache, folder sync state, FTS5 indexes; safe to drop
+├── cache.db                          header cache, folder sync state, FTS5 indexes, the TUI's state
+│                                     on this machine (ui_state, D19); safe to drop
 ├── bodies/                           On Demand cache: the reader's fetched mail, 500 MB by default,
 │                                     least recently used evicted first; never counted as a vault copy
 ├── locks/                            <account>.lock, so two syncs of one account never run at once;
@@ -890,6 +892,14 @@ message from a label folder only removes the label, so the mail stays in All Mai
   the server's rows and the vault copies the server has no present copy of; **Server**, what the
   server has, server only or in your vault; **Vault**, the folder's own vault copies, in your vault
   or only copy, by where they were archived from.
+  - The TUI opens in the scope it was left in (#91), kept in `cache.db`'s `ui_state` table
+    (`core/ui_state.py`, D19), one text value per key, where D19's other entries go too. The
+    data thread reads it as the TUI starts, before the first folder opens, and writes each
+    pick, but one a later pick replaced before its turn; a pick made while the start reads
+    stands.
+  - Losing it is harmless: with none kept, one the app doesn't know, a new `cache.db`, or one
+    it can't read, the TUI opens in All and says nothing; a failed write is only logged. A
+    demo run keeps it in the demo's own `cache.db` (D12).
 - **Gmail's folders** that sync doesn't sweep are views of All Mail (D2): INBOX of the `\Inbox`
   label, Sent, Drafts and Important of theirs, Starred of `\Flagged`, and each label folder of its
   label, on the server side and in the vault copies' recorded labels.
