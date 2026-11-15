@@ -21,6 +21,8 @@ from mail_archive.core import vault as vault_module
 from mail_archive.core.db import CACHE, CACHE_FILE, connect, transaction
 from mail_archive.core.imap import ImapSession
 from mail_archive.core.models import HeaderRow
+from mail_archive.core.search import index_vault, search
+from mail_archive.core.state import attach_vault
 from mail_archive.core.sync import LOCK_DIR
 from mail_archive.core.vault import (
     DB_FILE,
@@ -257,6 +259,57 @@ def test_search_indexes_archived_mail_it_finds_unindexed(
     assert main(["search", "river"]) == 0
     (line,) = capsys.readouterr().out.splitlines()
     assert line.endswith("Lunch on Friday?  [server copy unknown]")  # Not synced since.
+
+
+HTML_MENU = crlf(
+    """\
+Date: Thu, 24 Sep 2026 09:00:00 +0000
+From: Ines Moreau <ines@example.com>
+To: Jade <jade@work.example>
+Subject: The offsite menu
+Message-ID: <menu-html@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="menu"
+
+--menu
+Content-Type: text/plain; charset=utf-8
+
+See the menu.
+--menu
+Content-Type: text/html; charset=utf-8
+
+<p>See the menu: a <b>persimmon</b> tart.</p>
+--menu--
+"""
+)
+
+
+def test_archived_mail_is_found_by_words_only_in_its_html(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """archive indexes HTML parts' text too (#8); and mail indexed before from its text/plain
+    parts alone is indexed again by the next search."""
+    server.add_message("INBOX", HTML_MENU, internal_date=WHEN + timedelta(hours=2))
+    assert main(["sync"]) == 0
+    assert main(["archive", "--account", "work", "--folder", "INBOX"]) == 0
+    capsys.readouterr()
+    assert main(["search", "persimmon"]) == 0
+    (line,) = capsys.readouterr().out.splitlines()
+    assert line.endswith("The offsite menu")
+
+    (data_dir() / CACHE_FILE).unlink()
+    for leftover in data_dir().glob(f"{CACHE_FILE}-*"):
+        leftover.unlink()
+    assert main(["sync"]) == 0
+    vault = open_vault(configured_vault())
+    with closing(connect(data_dir() / CACHE_FILE, CACHE)) as cache:
+        with attach_vault(cache, vault):
+            index_vault(cache, vault)  # As before #8: the text/plain parts alone.
+            assert search(cache, "persimmon").hits == []
+    capsys.readouterr()
+    assert main(["search", "persimmon"]) == 0
+    (line,) = capsys.readouterr().out.splitlines()
+    assert line.endswith("The offsite menu")
 
 
 def test_sync_records_archived_mail_gone_from_the_server(

@@ -22,6 +22,7 @@ from pathlib import Path
 
 from mail_archive.backends import Backends
 from mail_archive.core.db import CACHE, CACHE_FILE, connect, transaction
+from mail_archive.core.imap import ImapConnectionError
 from mail_archive.core.state import attach_vault, record_server_gone
 from mail_archive.core.sync import sync_account
 from mail_archive.core.vault import message_file_name, open_vault, vault_folder, vault_identity
@@ -44,7 +45,8 @@ class Corpus:
     Attributes:
         root: Its directory.
         backends: A run on it, as the command line would make one: its config file, data dir
-            and vault, and no servers, which the list never needs.
+            and vault, and no servers: the list never needs one, and the reader finds none, as
+            with the network off.
     """
 
     root: Path
@@ -52,7 +54,7 @@ class Corpus:
 
 
 def _no_session(account: object) -> object:
-    raise AssertionError("the list benchmark opened a session")
+    raise ImapConnectionError("the list benchmark has no server")
 
 
 def build_corpus(root: Path, *, size: int = SIZE, seed: int = 2026) -> Corpus:

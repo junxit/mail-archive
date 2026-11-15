@@ -327,7 +327,7 @@ def demo_mailbox(tmp_path_factory: pytest.TempPathFactory) -> Iterator[DemoMailb
     yield built
 
 
-def copy_demo(demo: DemoMailbox, root: Path) -> DemoMailbox:
+def copy_demo(demo: DemoMailbox, root: Path, *, servers: bool = False) -> DemoMailbox:
     """Copy a built demo mailbox into a directory, for a test that changes it.
 
     Each database is copied through SQLite's backup API, which reads one consistent snapshot,
@@ -340,9 +340,13 @@ def copy_demo(demo: DemoMailbox, root: Path) -> DemoMailbox:
     Args:
         demo: The demo.
         root: Where the copy goes; it must not exist.
+        servers: Whether the copy's sessions reach the demo's own servers, as the TUI's
+            reader fetches mail through them. Those tests only read the servers: the call
+            logs they add to are the shared demo's. Without, the copy has no servers, as
+            with the network off.
 
     Returns:
-        The copy, which has no servers: tests of it only read its files.
+        The copy.
     """
     from mail_archive.demo.mailbox import CONFIG_FILE, VAULT_DIR, DemoMailbox
 
@@ -361,4 +365,7 @@ def copy_demo(demo: DemoMailbox, root: Path) -> DemoMailbox:
             source.backup(target)
     config = root / CONFIG_FILE
     config.write_text(config.read_text().replace(str(demo.root / VAULT_DIR), str(root / VAULT_DIR)))
-    return DemoMailbox(root, size=demo.size, seed=demo.seed)
+    copy = DemoMailbox(root, size=demo.size, seed=demo.seed)
+    if servers:
+        copy.servers = demo.servers
+    return copy

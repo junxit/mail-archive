@@ -109,11 +109,15 @@ SOURCE = Path(__file__).parents[2] / "src" / "mail_archive"
 # The policy. Each entry is a deliberate change, reviewed in its pull request.
 
 #: The modules under src/ that may use network modules, or start other programs: which ones,
-#: and why. A later feature adds its own line, in its own pull request: SMTP (#18), OAuth (#26),
-#: server auto-detection (#34), and the reader's links, which open in a browser (#8).
+#: and why. A later feature adds its own line, in its own pull request: SMTP (#18), OAuth (#26)
+#: and server auto-detection (#34).
 ALLOWLIST: dict[str, tuple[set[str], str]] = {
     "core/imap_adapter.py": ({"imaplib", "imapclient", "ssl"}, "IMAP over TLS, behind the guard"),
     "credentials.py": ({"subprocess"}, "runs the account's password_cmd, without a shell (D7)"),
+    "tui/screens/links.py": (
+        {"webbrowser"},
+        "opens a web link the user chose, once its target was shown and confirmed (#8, D16)",
+    ),
 }
 
 #: The classes that may subclass a network class, and why each is guarded.

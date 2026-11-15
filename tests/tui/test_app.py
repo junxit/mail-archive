@@ -596,9 +596,19 @@ def test_the_app_keeps_its_backends_and_config(demo_mailbox: DemoMailbox) -> Non
 
 
 def test_the_key_table_lists_each_action_once() -> None:
-    """Every action has a name, a description and default keys, and no two share a key."""
+    """Every action has a name, a description and default keys, and two share a key only when
+    they work in different panes (D11): space selects in the list, and folds in the reader."""
     names = [action.name for action in ACTIONS]
     assert len(names) == len(set(names))
-    singles = [key for key, _ in keys_module.KeyTable.from_config({}).singles]
-    assert len(singles) == len(set(singles))
+    panes: dict[str, list[set[str]]] = {}
+    for key, name in keys_module.KeyTable.from_config({}).singles:
+        where = keys_module.BY_NAME[name].where.lower()
+        panes.setdefault(key, []).append(
+            {"anywhere"} if where == "anywhere" else set(where.split(", "))
+        )
+    for key, wheres in panes.items():
+        for number, one in enumerate(wheres):
+            for other in wheres[number + 1 :]:
+                assert "anywhere" not in one | other and not one & other, key
+    assert [key for key, wheres in panes.items() if len(wheres) > 1] == ["space"]
     assert all(action.description and action.keys for action in ACTIONS)

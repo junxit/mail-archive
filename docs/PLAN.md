@@ -208,7 +208,10 @@ mail-archive/
 │   │   ├── migrations/         vault/ and cache/: numbered SQL files with Up and Down sections
 │   │   ├── search.py           query parser to FTS5 and SQL
 │   │   ├── conversations.py    JWZ threading
-│   │   ├── mime.py             parsing, HTML to text, links, attachments
+│   │   ├── mime.py             parsing, HTML to text, links, folds, attachments
+│   │   ├── opening.py          opening a message: its vault file, else bodies/, else the server
+│   │   │                       through a foreground session per account; indexing what opened
+│   │   ├── body_cache.py       the On Demand cache, bodies/: least recently used evicted first
 │   │   ├── safety.py           link checks, Authentication-Results, impersonation, trackers
 │   │   ├── exchange.py         MBOX and .eml export, imports
 │   │   └── send.py             SMTP, outbox, drafts (Phase 4)
@@ -225,8 +228,10 @@ mail-archive/
 │       ├── text.py             one-line fields, dates, fitting text to cells
 │       ├── theme.py            dark and light themes, state colors, glyph sets
 │       ├── widgets/            sidebar, message_list (virtual), list_header, search_box,
-│       │                       reader, status_bar
-│       └── screens/            help; later add_account, bulk, explorer, compose, chat, insights
+│       │                       reader, body (its folds, which the thread and chat views
+│       │                       share), status_bar
+│       └── screens/            help, links, source, attachments; later add_account, bulk,
+│                               explorer, compose, chat, insights
 └── tests/  core/  demo/  contract/  integration/  tui/  bench/
 ```
 
@@ -243,7 +248,8 @@ mail-archive/
 
 <data dir>/mail-archive/              ~/Library/Application Support on macOS, the XDG data dir on Linux
 ├── cache.db                          header cache, folder sync state, FTS5 indexes; safe to drop
-├── bodies/                           On Demand cache; evictable, never counted as a vault copy
+├── bodies/                           On Demand cache: the reader's fetched mail, 500 MB by default,
+│                                     least recently used evicted first; never counted as a vault copy
 ├── locks/                            <account>.lock, so two syncs of one account never run at once;
 │                                     vault-<id>.lock, so archive, doctor and rebuild-index never do
 ├── log-salt                          salt for hashing addresses in logs; kept out of logs/
@@ -881,6 +887,14 @@ message from a label folder only removes the label, so the mail stays in All Mai
   read again, the cursor staying on its message, and a search runs again.
 - **Links are numbered** `[1]`, `[2]`, and so on. Opening one always shows the full URL and asks
   for confirmation. Phase 5 adds the warning when the link's text and target disagree.
+- **The reader** (`core/mime.py`, `core/opening.py`, #8) opens archived mail from its vault file,
+  offline too, and other mail through the account's foreground session, which keeps it in
+  `bodies/`. It shows the plain text, or the HTML part through inscriptis when there is none or
+  `prefer_html` is set, with links numbered by our own pass over the HTML, since inscriptis drops
+  their targets. Quotes, with their "On … wrote:" line, and the signature fold. Only http and
+  https links open, as the confirmation shows them: in ASCII, the host in punycode. An attachment
+  is saved only where the user confirms, to a new file, under a plain file name. Opening a message
+  indexes its HTML text for search, and never marks it read in Phase 1 (D21).
 - **Progress appears in the status bar, never as a modal.** Toasts use Textual's `notify`.
 
 ### 6.2 Keys
