@@ -705,7 +705,7 @@ def test_a_message_too_deep_to_parse_never_stops_the_commands(
     assert main(["search", "nested"]) == 0
     (line,) = capsys.readouterr().out.splitlines()
     assert line.endswith("  ⊘  Odd  nested deep")  # Its identity is on no server row.
-    server.add_message("INBOX", INVOICE, internal_date=WHEN + timedelta(days=2))
+    server.add_message("INBOX", note(2), internal_date=WHEN + timedelta(days=2))
     assert main(["sync"]) == 0
     assert main(["archive", "--account", "work"]) == 0
     assert "Archived work: 1 message" in capsys.readouterr().out

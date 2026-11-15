@@ -261,7 +261,9 @@ mail-archive/
   its row, marked `missing_since`, which is no copy, so archiving fetches the message again and
   the new file takes that row back if it holds the same bytes and is the same message (the same
   UID, the same `X-GM-MSGID`, or a UID under another UIDVALIDITY), never another message with
-  the same bytes; a changed file stays changed for `doctor`; and a file moved to another folder's
+  the same bytes; while another file of the account holds those bytes, though, nothing is
+  written: the message is linked to that file (D2, §5.6), and its row stays missing for
+  `doctor`; a changed file stays changed for `doctor`; and a file moved to another folder's
   `cur/`, under the same name and with the same bytes as one gone, takes that row along.
 - **A folder's directory is chosen once.** Its name's levels, percent-encoded as D2 says, become
   nested directories; a sibling that a case- or normalization-insensitive disk would take for an
@@ -294,7 +296,8 @@ mail-archive/
   one. A folder whose messages all lack a Message-ID and differ in size from what the server
   reports keeps its directory by its spelling, then, unless such a twin is known. The owner
   confirms the row in its own spelling and keeps its files; any other folder gets a directory of
-  its own, so mail is never counted as archived from another folder's files. The archive's
+  its own, so mail is never counted as archived from another folder's files by their names, only
+  by their bytes (§5.6). The archive's
   selection and its writer apply the same rule (`ArchivePlan.server`, which `run_archive` takes
   with the plan), and nothing is confirmed when the cache lists none of the account's folders. The
   fill-in takes a recorded row's missing size, date and identity only from its owner's cache
@@ -396,8 +399,9 @@ your vault 790/812") take two queries per account, never one per message.
 
 - **Matching a vault copy to the server's.** By identity (§5.5); by provenance (folder,
   UIDVALIDITY, UID), which never mistakes one message for another; by the archive journal: an
-  archive that finds a message's bytes already in the vault, as after a UIDVALIDITY change, links
-  the UID it found the message under to that copy, and so does the link by bytes after each
+  archive that finds a message's bytes already in a file of the account, in any folder, as after
+  a UIDVALIDITY change or another client's move or copy (§5.6), links the UID it found the
+  message under to that copy, and so does the link by bytes after each
   complete sweep (below); and, for a copy without an identity, as one `rebuild-index` restored
   before its size was filled in, by Message-ID and the file's length, which stands in for the
   RFC822.SIZE it lacks. Each way works both ways round, so a message shows once. A row whose
@@ -420,8 +424,8 @@ your vault 790/812") take two queries per account, never one per message.
     was archived from: another client may have moved it, or the server renumbered its folder.
     Nothing resolves this doubt but the bytes, `server_gone_at` included.
 - **Linking by bytes (#78).** After each complete sweep, before `record_server_gone()`,
-  `link_by_bytes()` in `core/links.py` settles those doubts as the archive's `_same_bytes()`
-  does within one folder. It fetches, once, through the sync's read-only session and with
+  `link_by_bytes()` in `core/links.py` settles those doubts by the bytes, as the archive does
+  with what it fetches (§5.6). It fetches, once, through the sync's read-only session and with
   `BODY.PEEK[]`, each present message that keeps a copy unknown: with the copy's Message-ID, in
   any folder; for a copy without one, a message without one of its size, in any folder, or of
   any size that came out of a renumbering, or in the copy's own folder once that has been
@@ -443,8 +447,10 @@ your vault 790/812") take two queries per account, never one per message.
   So mail without a Message-ID that is still on the server, after its folder is renumbered or
   another client moves it, shows once, in your vault, after the next complete sweep, and so
   does mail on a server that reports another size for what it renumbered. Mail with a
-  Message-ID that another client moves keeps its identity, so archiving its new folder still
-  gives it a file there too (#4's per-folder layout). Two narrower cases remain, both on a
+  Message-ID that another client moves keeps its identity, so it shows once, in your vault,
+  right away; archiving its new folder finds its bytes in the vault and writes no second file
+  there (#90), as for any mail whose bytes a file of the account holds. Two narrower cases
+  remain, both on a
   server that reports another size for what it renumbered, which no one has observed: mail
   without a Message-ID that another client moved into a folder of which the vault holds no
   mail of its own, which the server then renumbered, once cache.db is new, shows as only copy,
@@ -715,9 +721,19 @@ recorded either way, so it never stays unrecorded once its item ends. Each item 
 logged with its UID and why, and quiet skips with their UIDs as a set, one line for many. A
 message whose RFC822.SIZE disagrees with its bytes is fetched again first
 (§10); if the server refuses that fetch, or sends different bytes again, matching neither, only
-that message fails. Mail already in the vault, by provenance or on Gmail by `X-GM-MSGID`, isn't
-fetched; after a UIDVALIDITY reset, its bytes' sha256 shows it is already there, and once a
-sync has the folder's new UIDs, the job's items under the old ones are skipped without being
+that message fails. Mail already in the vault, by provenance, on Gmail by `X-GM-MSGID`, or by
+a done item of an earlier job, isn't fetched. Bytes already anywhere in the account's vault
+count as archived (#90): a fetched message whose sha256 is that of a file of the account, in
+any folder, gets no file, and its item is done with that file's row, which links its folder,
+UIDVALIDITY and UID to the copy, as after a UIDVALIDITY reset, another client's move or copy,
+or a second message with the same bytes, even in the same batch. `vault.db` finds them through
+`messages_by_account_sha256` (vault migration 0005). Proof is the sha256, never a Message-ID or
+a size; another account's files never count, nor does a row `rebuild-index` found missing; and
+on Gmail a row with another `X-GM-MSGID` is another message's copy, with its own labels (D2).
+A file a crash left under the message's own name comes first, and is recorded; its own row
+whose file went missing doesn't, and stays missing while it is linked to another file. A copy
+linked so is never filled in from the message, which may be another. Once a sync has the
+folder's new UIDs after a reset, the job's items under the old ones are skipped without being
 reported as problems. A crash, Ctrl-C or a lost connection leaves the job active, and the same
 selection resumes it; a cancelled job never resumes, and starting any archive rolls the
 account's active jobs forward, ending the items whose messages reached the vault since, and
@@ -735,7 +751,9 @@ mount point behind, the vault's directory, empty, on the disk below (#66). A fil
 written by the run is read back from the disk right after its write; a file found already in the
 vault, or recorded from a file a crash left, is hashed as it is read, maybe from the system's
 cache, and done without being compared with the server's bytes, so #14's delete steps must
-verify it, against the disk, in the same job.
+verify it, against the disk, in the same job. For a message linked by its bytes, that is the
+file its item's row names, which may be in another folder's directory under another message's
+name: the fetched bytes matched only the sha256 its row records.
 
 **Safety invariants.** Tests enforce these; they are not left to convention.
 

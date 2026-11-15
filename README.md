@@ -322,6 +322,11 @@ saved, and 130 when interrupted.
   archiving the same account twice saves only what is new. A file in the vault is never
   overwritten, renamed or deleted, even when the server renumbers a folder (a UIDVALIDITY
   change).
+- **One file for the same bytes.** A message whose exact bytes a file of the account already
+  holds, in any folder, gets no second file, as when another client moves or copies archived
+  mail to another folder. It counts as archived, linked in `vault.db` to that file, which stays
+  in the folder it was first archived from. A message that only shares a Message-ID or a size
+  with archived mail is saved as its own; so, on Gmail, is one with its own X-GM-MSGID.
 - **Picks up where it stopped.** Ctrl-C, a crash or a lost connection leaves the archive to be
   finished: run the same command again and it carries on, without saving anything twice. A file
   is only ever half-written in a folder's `tmp/`, never where your mail is, and the next archive
@@ -665,8 +670,9 @@ can be on an external drive. Unlike the header cache, it is not disposable.
   fetched under, and the header cache knows each folder's messages by those, with their
   Message-IDs, weighing every file so that one odd message doesn't decide. A folder whose files
   those aren't gets a directory of its own, so mail is never counted as archived from another
-  folder's files; a directory no listed folder's messages match stays as it is, its records
-  filled in from the cache's rows of the folder the server no longer lists under its name.
+  folder's files by their names, only by their bytes; a directory no listed folder's messages
+  match stays as it is, its records filled in from the cache's rows of the folder the server no
+  longer lists under its name.
 - **Account directories.** `Maildir/<id>/` has the account's id as its name, exactly. `doctor`
   and `rebuild-index` know it only by that name, so don't rename it, even in letter case: archive
   writes nothing into one renamed, and says to rename it back.

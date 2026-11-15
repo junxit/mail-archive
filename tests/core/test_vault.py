@@ -3293,15 +3293,15 @@ def test_a_twin_never_takes_its_siblings_directory_on_its_spelling_alone(
     with closing(_lose_vault_db(vault, vault_db)) as rebuilt:
         result = archive(server, cache, vault, rebuilt)
 
-        # A listed composed Café gets a directory of its own too, its message fetched again.
-        assert result is not None and result.archived == (1 if sibling == "deleted" else 2)
+        # A listed composed Café gets a directory of its own too. Its message, fetched again, is
+        # found by its bytes in the file it came from, so no second file is written (#90).
+        assert result is not None
+        assert (result.archived, result.already) == ((1, 0) if sibling == "deleted" else (1, 1))
         by_directory: dict[str, list[bytes]] = {}
         for name, data in vault_files(vault).items():
             by_directory.setdefault(name.partition("/cur/")[0], []).append(data)
         assert by_directory.pop(f"{ACCOUNT}/{directory.name}") == [ours]
-        assert sorted(by_directory.values()) == (
-            [[twins]] if sibling == "deleted" else sorted([[ours], [twins]])
-        )
+        assert list(by_directory.values()) == [[twins]]
         assert doctor(vault, rebuilt).problems == 0
 
 

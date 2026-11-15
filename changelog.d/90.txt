@@ -1,0 +1,4 @@
+- Fixed: archiving the folder another client moved archived mail with a Message-ID to no longer saves it a second time (#90)
+- Changed: a message whose bytes a vault file of its account holds, in any folder, is linked to that file in the journal, with no file of its own (#90)
+- Added: vault migration 0005, an index of each account's sha256 in vault.db, for that lookup (#90)
+- Changed: docs/PLAN.md §5.3, §5.4 and §5.6 and README.md say what counts as already in the vault (#90)
