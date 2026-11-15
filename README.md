@@ -711,8 +711,11 @@ tries, in order, until one finds the server:
 4. the domain's MX records, when they point to Gmail, iCloud, Fastmail or Forward Email, which
    gives that preset's server.
 
-Only the domain is sent, never the address, and a look-up that gets no answer for 5 seconds
-gives up. HTTPS look-ups check the certificate and follow no redirect. What it finds fills in the answers for
+Only the domain is sent, never the address. A look-up gives up after waiting 5 seconds to
+connect, for a DNS answer, or for the next part of an HTTPS answer. That bounds each wait, not
+the whole look-up: a server that keeps sending a little at a time can hold one for as long as
+it keeps on, and until it ends the add-account form can't test or add the account. HTTPS
+look-ups check the certificate and follow no redirect. What it finds fills in the answers for
 you to check, and nothing is saved until you add the account. A script's `account add` and a
 `--demo` run look nothing up.
 
