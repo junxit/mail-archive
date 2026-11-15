@@ -16,6 +16,7 @@ import keyring
 import keyring.errors
 import pytest
 from rich.cells import cell_len
+from rich.style import Style
 from textual.pilot import Pilot
 from textual.widgets import Button, Input, Select, Static
 
@@ -43,10 +44,21 @@ from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.configuring import AccountAdded, LoginTested, NewAccount
 from mail_archive.tui.screens.add_account import AddAccountScreen
 from mail_archive.tui.screens.settings import SettingsScreen
-from mail_archive.tui.theme import ASCII, DARK, GLYPH_SETS, LIGHT, NERD, SEMANTIC, THEMES
+from mail_archive.tui.theme import (
+    ASCII,
+    DARK,
+    GLYPH_SETS,
+    LIGHT,
+    NERD,
+    SEMANTIC,
+    THEMES,
+    UNICODE,
+    Glyphs,
+)
 from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.widgets.reader import ReaderPane
 from mail_archive.tui.widgets.sidebar import Sidebar
+from mail_archive.tui.widgets.status_bar import StatusBar
 from mail_archive.tui.work import Job, run_body
 from tests.conftest import MemoryKeyring, copy_demo
 from tests.tui.helpers import NARROW_SIZE, NOW, SIZE, app_on, config_of, screen_text, settle
@@ -190,6 +202,15 @@ async def test_the_theme_and_glyphs_change_at_once_and_are_kept(
         await pilot.click("#theme-light")
         await until(pilot, held.reached.is_set, "the first save")
         assert app.theme == LIGHT.name  # At once, while the file is being written.
+        status = app.query_one(StatusBar)
+        light = Style(color=LIGHT.to_color_system().generate()["accent"])
+        # The save's glyph in the status bar takes the new theme's accent once Textual sets it.
+        await until(
+            pilot,
+            lambda: bool(status.progress and status.progress.spans[0].style == light),
+            "the save in the light theme's accent",
+            seconds=10,
+        )
         await pilot.click("#glyphs-ascii")
         await pilot.click("#theme-dark")
         await pilot.click("#theme-light")
@@ -238,11 +259,18 @@ async def test_a_look_that_cant_be_saved_says_why_and_still_applies(
     assert config_of(demo.backends).glyphs == "unicode"
 
 
+@pytest.mark.parametrize(
+    ("picks", "glyphs"),
+    [(("theme-light",), UNICODE), (("theme-light", "glyphs-ascii"), ASCII)],
+    ids=["theme", "theme-and-glyphs"],
+)
 async def test_a_look_picked_draws_the_screen_as_a_run_started_with_it(
-    demo_mailbox: DemoMailbox,
+    demo_mailbox: DemoMailbox, picks: tuple[str, ...], glyphs: Glyphs
 ) -> None:
-    """Once the settings close, a theme and glyph set picked in them draw the main screen exactly
-    as a run that starts with them does: no part keeps the old look's colors or glyphs."""
+    """Once the settings close, a theme, alone or with a glyph set, picked in them draws the main
+    screen exactly as a run that starts with it does: no part keeps the old look's colors or
+    glyphs, the reader's banner included, which a new theme's colors reach only once Textual has
+    set them, after the click."""
 
     def drawn(svg: str) -> str:
         return re.sub(r"terminal-\d+", "terminal", svg)  # The export's own id.
@@ -256,14 +284,14 @@ async def test_a_look_picked_draws_the_screen_as_a_run_started_with_it(
         await settle(pilot)
         await pilot.press("comma")
         await pilot.pause()
-        await pilot.click("#theme-light")
-        await pilot.click("#glyphs-ascii")
+        for pick in picks:
+            await pilot.click(f"#{pick}")
         await until(pilot, lambda: not app.jobs, "the saves")
         await pilot.press("escape")
         await settle(pilot)
         picked = app.export_screenshot()
     again = app_on(demo_mailbox)
-    assert (again.theme, again.glyphs) == (LIGHT.name, ASCII)
+    assert (again.theme, again.glyphs) == (LIGHT.name, glyphs)
     async with again.run_test(size=SIZE) as pilot:
         await settle(pilot)
         started = again.export_screenshot()

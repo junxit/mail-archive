@@ -336,6 +336,9 @@ class MailArchiveApp(App[None]):
         couldn't apply."""
         self.query_one("#sidebar-pane").border_title = "Accounts"
         self.query_one(StatusBar).set_hints(self._hints())
+        # A new theme's colors are set only once the handler that picked it has returned, as
+        # Textual refreshes the CSS, which then publishes this signal.
+        self.theme_changed_signal.subscribe(self, lambda _: self._redraw_look(), immediate=True)
         self._mounted = True
         self._fit(self.size.width)
         self._lay_out()
@@ -1130,14 +1133,18 @@ class MailArchiveApp(App[None]):
         if not changed:
             return
         self.config = dataclasses.replace(self.config, **changed)
-        # What was drawn with the old look's colors or glyphs, drawn again.
+        if "theme" not in changed:  # Else once Textual has set its colors: see on_mount.
+            self._redraw_look()
+        self._unsaved_look.update(changed)
+        if "look" not in self.jobs:  # Else it is saved once that save has ended.
+            self._save_look()
+
+    def _redraw_look(self) -> None:
+        """Draw again what was drawn with the old look's colors or glyphs."""
         for widget in (ListHeader, MessageList, StatusBar):
             self.query_one(widget).refresh()
         self.query_one(ReaderPane).redraw()
         self._show_jobs()
-        self._unsaved_look.update(changed)
-        if "look" not in self.jobs:  # Else it is saved once that save has ended.
-            self._save_look()
 
     def _save_look(self) -> None:
         """Save the look's changes not saved yet, in a job: one at a time, the last one last."""
