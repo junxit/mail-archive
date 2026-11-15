@@ -185,11 +185,11 @@ The TUI:
     and a click opens one.
   - **Links** are numbered `[1]`, `[2]` after their text, and listed under the text. `1`–`9`
     opens one, and `L` lists them all; either way the full address is shown first, and it
-    opens in your browser only when you press `enter`, which is ignored for a moment as the
-    address appears, so a key typed ahead can't open it. The address shown is where the link
-    really goes, in plain ASCII, with a foreign or look-alike host name in its `xn--` form.
-    Only `http` and `https` links open; others, such as `javascript:` or `file:`, are shown
-    and say so.
+    opens in your browser only when you press `enter`, which is ignored for a moment once the
+    address shows, and again after each press too soon, so a key typed ahead or held down can't
+    open it. The address shown is where the link really goes, in plain ASCII, with a foreign
+    or look-alike host name in its `xn--` form. Only `http` and `https` links open; others,
+    such as `javascript:` or `file:`, are shown and say so.
   - **Attachments** are listed with their name, type and size, inline (with an inline image's
     `cid:`) or attached. `o` saves one to the path you choose, `~/Downloads/<name>` by default;
     it never replaces a file, suggests `name (2).pdf` when the name is taken, and never uses a

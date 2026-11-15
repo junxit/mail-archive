@@ -5,10 +5,10 @@ list both lead to :class:`ConfirmLink`, which shows the URL that opens, from
 :func:`~mail_archive.core.mime.link_target`: http or https, in ASCII, its host in punycode, so
 it is the real target. Only then does :func:`open_in_browser` hand it to the system browser,
 the one place in the app that may (D16: a link the user chooses is a network peer). The
-confirmation ignores ``Enter`` for its first moments
-(:data:`~mail_archive.tui.screens.CONFIRM_DELAY`), so a key typed ahead never opens a link
-unseen. A link that isn't a web link, such as ``javascript:`` or ``mailto:``, is shown, and
-doesn't open.
+confirmation is a :class:`~mail_archive.tui.screens.Confirmation`: it ignores ``Enter`` until
+it has been drawn, then for :data:`~mail_archive.tui.screens.CONFIRM_DELAY`, so a key typed
+ahead or held never opens a link unseen. A link that isn't a web link, such as
+``javascript:`` or ``mailto:``, is shown, and doesn't open.
 
 **For link safety (#21).** :func:`link_warnings` is where the warnings go that the confirmation
 shows, such as for link text that names another domain than its target. It finds none yet.
@@ -17,7 +17,6 @@ Every string from mail is drawn through :func:`~mail_archive.tui.text.one_line` 
 ``Text`` (D20).
 """
 
-import time
 import webbrowser
 from collections.abc import Sequence
 from typing import Any
@@ -31,7 +30,7 @@ from textual.widgets import OptionList, Static
 from textual.widgets.option_list import Option
 
 from mail_archive.core.mime import WEB_SCHEMES, Link, link_target
-from mail_archive.tui import screens
+from mail_archive.tui.screens import Confirmation
 from mail_archive.tui.text import one_line
 
 #: The most cells of a link's text shown: one short line.
@@ -158,7 +157,7 @@ class LinkList(ModalScreen[Link | None]):
         self.dismiss(None)
 
 
-class ConfirmLink(ModalScreen[bool]):
+class ConfirmLink(Confirmation[bool]):
     """A link's full target, before it opens: ``Enter`` opens it in the browser, ``Esc`` doesn't.
 
     The target comes first, under the question, in a box of its own that scrolls only when the
@@ -202,11 +201,6 @@ class ConfirmLink(ModalScreen[bool]):
         self.link = link
         self.target = link_target(link.url)
         self.warnings = link_warnings(link, self.target)
-        self._armed_at: float | None = None
-
-    def on_mount(self) -> None:
-        """Start the moment in which Enter is ignored."""
-        self._armed_at = time.monotonic() + screens.CONFIRM_DELAY
 
     def compose(self) -> Any:
         """Lay out the question, the link's target, its text, and any warnings.
@@ -255,12 +249,10 @@ class ConfirmLink(ModalScreen[bool]):
         return Text("enter open · esc cancel", style="dim")
 
     def action_open(self) -> None:
-        """Say yes: open the link, if it is a web link; unless the box has only just appeared,
-        when Enter was typed before its target could be read."""
-        if self._armed_at is None or time.monotonic() < self._armed_at:
-            self.app.bell()
-            return
-        self.dismiss(self.target is not None)
+        """Say yes: open the link, if it is a web link; unless the box has only just been drawn,
+        when Enter was typed, or held, before its target could be read."""
+        if self.ready():
+            self.dismiss(self.target is not None)
 
     def action_cancel(self) -> None:
         """Say no."""

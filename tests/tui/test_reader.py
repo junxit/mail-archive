@@ -1,6 +1,7 @@
 """The reader (#8): bodies, folds, links, attachments and the source, offline and on demand,
 driven with Textual's Pilot against a copy of the demo mailbox each (tests/tui/conftest.py)."""
 
+import asyncio
 import re
 import sqlite3
 import time
@@ -9,6 +10,8 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pytest
+from textual.app import ComposeResult, RenderResult
+from textual.widgets import Static
 
 from mail_archive.core import listing, mime
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
@@ -21,7 +24,7 @@ from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui import screens
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.keys import KeyTable
-from mail_archive.tui.screens.attachments import SaveAttachment
+from mail_archive.tui.screens.attachments import SaveAttachment, suggestions
 from mail_archive.tui.screens.attachments import describe as describe_attachment
 from mail_archive.tui.screens.links import ConfirmLink, LinkList
 from mail_archive.tui.screens.source import SourceScreen
@@ -513,3 +516,104 @@ async def test_enter_typed_ahead_never_opens_a_link_or_saves_a_file(
         await pilot.press("enter")
         await settle(pilot)
         assert app.screen is not dialog and len(list(downloads.iterdir())) == 1
+
+
+class Stall(Static):
+    """A widget that takes a while to draw the first time, as a link of megabytes does."""
+
+    stalled = False
+
+    def render(self) -> RenderResult:
+        if not self.stalled:
+            self.stalled = True
+            time.sleep(0.8)
+        return super().render()
+
+
+class SlowToDraw(ConfirmLink):
+    """A link's confirmation whose first layout outlasts the wait."""
+
+    def compose(self) -> ComposeResult:
+        yield from super().compose()
+        yield Stall("…")
+
+
+async def test_the_wait_starts_once_a_confirmation_has_been_drawn(
+    demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An Enter typed while a confirmation is first laid out, for longer than the wait, says
+    nothing: the wait starts once the confirmation has been drawn, not as it is mounted."""
+    monkeypatch.setattr(screens, "CONFIRM_DELAY", 0.5)
+    answers: list[object] = []
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        confirmation = SlowToDraw(mime.Link(1, "https://example.com/", ()))
+        app.push_screen(confirmation, callback=answers.append)
+        await pilot.pause()  # Laid out and drawn, in 0.8 s.
+        await pilot.press("enter")
+        assert app.screen is confirmation and answers == []
+
+
+def link_confirmation() -> ConfirmLink:
+    """A link's confirmation."""
+    return ConfirmLink(mime.Link(1, "https://example.com/", ("Example",)))
+
+
+ONE_ATTACHMENT = crlf(
+    """\
+From: Dana Ortiz <dana@example.com>
+Subject: The plan
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="b"
+
+--b
+Content-Type: text/plain
+
+Attached.
+--b
+Content-Type: application/pdf
+Content-Disposition: attachment; filename="plan.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQK
+--b--
+"""
+)
+
+
+def attachment_dialog() -> SaveAttachment:
+    """The dialog that saves a message's one attachment, to the home directory."""
+    attachments = mime.render(ONE_ATTACHMENT).attachments
+    return SaveAttachment(ONE_ATTACHMENT, attachments, suggestions(Path.home(), attachments))
+
+
+@pytest.mark.parametrize("make", [link_confirmation, attachment_dialog], ids=["link", "save"])
+async def test_a_confirmation_waits_again_once_uncovered_and_while_enter_is_held(
+    demo_mailbox: DemoMailbox,
+    monkeypatch: pytest.MonkeyPatch,
+    make: Callable[[], ConfirmLink | SaveAttachment],
+) -> None:
+    """A confirmation uncovered, as when the source V opened over it closes, waits again before
+    Enter says yes; and each Enter too soon starts the wait again, so a held one never does."""
+    monkeypatch.setattr(screens, "CONFIRM_DELAY", 0.5)
+    answers: list[object] = []
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        confirmation = make()
+        app.push_screen(confirmation, callback=answers.append)
+        await settle(pilot)
+        app.push_screen(SourceScreen(["Over the confirmation."], None))
+        await settle(pilot)
+        await asyncio.sleep(0.6)  # The wait passes while it is covered...
+        await pilot.press("escape", "enter")  # ...so, uncovered, it waits again.
+        assert app.screen is confirmation and answers == []
+        for _ in range(15):  # Held, Enter repeats, each time too soon.
+            await pilot.press("enter")
+            await asyncio.sleep(0.05)
+        assert app.screen is confirmation and answers == []
+        await asyncio.sleep(0.6)
+        await pilot.press("enter")
+        await settle(pilot)
+        assert answers and answers[0]

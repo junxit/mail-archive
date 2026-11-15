@@ -12,4 +12,4 @@
 - Added: the reader's banner says where the copy shown came from, and hints `e archive` for server-only mail once #29 adds the key (#8)
 - Changed: the TUI's tests each run on a copy of the demo that reaches its servers, so the reader never writes to the shared demo (#8)
 - Added: a benchmark: archived and cached mail opens in under 100 ms at p95 while a 5,000-message archive job runs through core (#8)
-- Added: the link and attachment confirmations ignore Enter for 0.4 s once they appear, so a key typed ahead never says yes (#8)
+- Added: the link and attachment confirmations ignore Enter for 0.4 s once drawn, uncovered or pressed too soon, so a key typed ahead or held never says yes (#8)
