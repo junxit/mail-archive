@@ -19,7 +19,6 @@ Typical usage example:
 
 import sqlite3
 
-from mail_archive.core.db import transaction
 from mail_archive.core.listing import Scope
 
 #: The scope switch's key.
@@ -46,20 +45,25 @@ def get(cache: sqlite3.Connection, key: str) -> str | None:
 def put(cache: sqlite3.Connection, key: str, value: str) -> None:
     """Keep an entry, in place of the one kept before.
 
+    It is one statement in autocommit mode, so it is atomic on its own and locks only
+    ``cache.db``. :func:`~mail_archive.core.db.transaction`'s ``BEGIN IMMEDIATE`` would take
+    the write lock of every database the connection has attached as well: on the TUI's data
+    thread, ``vault.db``'s, which would make a pick wait out another writer there, such as an
+    archive, for up to :data:`~mail_archive.core.db.BUSY_TIMEOUT`.
+
     Args:
-        cache: A connection to ``cache.db``, in autocommit mode.
+        cache: A connection to ``cache.db``, in autocommit mode with no transaction open.
         key: The entry's key, such as :data:`SCOPE`.
         value: Its value.
 
     Raises:
         sqlite3.Error: If it can't be written.
     """
-    with transaction(cache):
-        cache.execute(
-            "INSERT INTO ui_state (key, value) VALUES (?, ?)"
-            " ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            (key, value),
-        )
+    cache.execute(
+        "INSERT INTO ui_state (key, value) VALUES (?, ?)"
+        " ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )
 
 
 def saved_scope(cache: sqlite3.Connection) -> Scope:

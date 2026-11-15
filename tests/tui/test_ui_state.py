@@ -10,8 +10,9 @@ from typing import Any
 import pytest
 
 from mail_archive.core import ui_state
-from mail_archive.core.db import CACHE, CACHE_FILE, connect, transaction
+from mail_archive.core.db import BUSY_TIMEOUT, CACHE, CACHE_FILE, connect, transaction
 from mail_archive.core.listing import SERVER, VAULT, Scope
+from mail_archive.core.vault import DB_FILE
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.widgets.message_list import MessageList
@@ -183,3 +184,31 @@ async def test_a_scope_picked_while_the_tui_starts_stands(
         assert shown(app) == (Scope.SERVER,) * 3
         assert app.folder is not None
     assert kept(demo_mailbox) == [("scope", "server")]
+
+
+async def test_a_pick_is_kept_at_once_while_another_connection_writes_vault_db(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """Keeping a pick locks only cache.db, though the data thread's connection has vault.db
+    attached: while another connection holds vault.db's write lock, as an archive's planning
+    does, the pick is kept at once rather than after BUSY_TIMEOUT, and the list shows the new
+    scope's rows."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        with closing(sqlite3.connect(app.config.vault / DB_FILE, autocommit=True)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            try:
+                await pilot.press("z")
+                await until(
+                    pilot,
+                    lambda: kept(demo_mailbox) == [("scope", "server")],
+                    "the pick to be kept",
+                    seconds=BUSY_TIMEOUT / 4,
+                )
+                await settle(pilot, seconds=BUSY_TIMEOUT / 4)
+                assert shown(app) == (Scope.SERVER,) * 3
+                current = app.query_one(MessageList).current
+                assert current is not None and current.kind == SERVER
+            finally:
+                writer.execute("ROLLBACK")
