@@ -18,6 +18,7 @@ from textual.widgets import Input, Select
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui.screens.add_account import AddAccountScreen
 from mail_archive.tui.screens.settings import SettingsScreen
+from mail_archive.tui.widgets.message_list import MessageList
 from tests.conftest import copy_demo
 from tests.tui.helpers import NARROW_SIZE, SIZE, app_on, settle
 
@@ -27,6 +28,9 @@ LOOKS = pytest.mark.parametrize(
     [(NARROW_SIZE, "dark"), (NARROW_SIZE, "light"), (SIZE, "dark"), (SIZE, "light")],
     ids=["80x24-dark", "80x24-light", "120x40-dark", "120x40-light"],
 )
+
+#: The subject of the demo's message whose link text names another domain.
+BILLING = "Action needed: confirm your billing details"
 
 
 @pytest.fixture
@@ -135,12 +139,28 @@ def test_a_links_confirmation(demo_mailbox: DemoMailbox, snap_compare: Callable[
 
     async def confirm_a_link(pilot: Pilot[None]) -> None:
         await settle(pilot)
-        await pilot.press("j", "j")
-        await settle(pilot)
+        messages = pilot.app.query_one(MessageList)
+        while (row := messages.current) is None or row.subject != BILLING:
+            await pilot.press("j")
+            await settle(pilot)
         await pilot.press("3")
         await settle(pilot)
 
     assert snap_compare(app_on(demo_mailbox), terminal_size=SIZE, run_before=confirm_a_link)
+
+
+def test_a_conversation_expanded_and_in_the_thread_view(
+    demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool]
+) -> None:
+    """``right`` on a conversation's row (#10): its messages below it in the list, and the
+    thread view in the reader, at the message the row stands for."""
+
+    async def expand(pilot: Pilot[None]) -> None:
+        await settle(pilot)
+        await pilot.press("right")
+        await settle(pilot)
+
+    assert snap_compare(app_on(demo_mailbox), terminal_size=SIZE, run_before=expand)
 
 
 def test_the_keys_screen(demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool]) -> None:

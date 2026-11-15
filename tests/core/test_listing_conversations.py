@@ -1,0 +1,330 @@
+"""The message list's conversations (#10): each conversation once in a folder, at its newest row,
+with every message of it, across the account's folders, against the demo mailbox.
+
+Pages are checked against the folder's rows worked out the slow way, as the list's own tests
+do (:func:`tests.core.test_listing.reference`), then grouped in Python by thread.
+"""
+
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from mail_archive.core.db import CACHE, CACHE_FILE, connect
+from mail_archive.core.listing import (
+    SERVER,
+    VAULT,
+    Edge,
+    Row,
+    Scope,
+    Size,
+    Source,
+    account_folders,
+    conversation,
+    conversation_rows,
+    last_page,
+    page,
+    size,
+)
+from mail_archive.core.state import Detail, Place, attach_vault, vault_row_states
+from mail_archive.core.sync import sync_account
+from mail_archive.core.vault import open_vault
+from mail_archive.demo.fake_server import FakeImapServer
+from mail_archive.demo.mailbox import DemoMailbox
+from tests.core.test_listing import reference
+from tests.messages import crlf
+
+
+@pytest.fixture(scope="module")
+def cache(demo_mailbox: DemoMailbox) -> Iterator[sqlite3.Connection]:
+    """The demo's header cache, with its vault.db attached.
+
+    Yields:
+        The connection.
+    """
+    path = demo_mailbox.backends.data_dir / CACHE_FILE
+    with closing(connect(path, CACHE)) as connection:
+        with attach_vault(connection, open_vault(demo_mailbox.vault_root)):
+            yield connection
+
+
+@pytest.fixture(scope="module")
+def sources(cache: sqlite3.Connection) -> list[Source]:
+    """Every folder of both demo accounts that holds mail of its own."""
+    return [
+        folder.source
+        for account in ("personal", "work")
+        for folder in account_folders(cache, account)
+        if folder.source is not None
+    ]
+
+
+def vault_thread(cache: sqlite3.Connection, vault_id: int) -> int | None:
+    """A vault copy's thread, the slow way: a threaded server row of its message, by identity,
+    else by provenance."""
+    account, identity, folder, uidvalidity, uid = cache.execute(
+        "SELECT v.account, v.identity, vf.name, v.uidvalidity, v.uid FROM vault.messages v "
+        "JOIN vault.folders vf ON vf.id = v.folder_id WHERE v.id = ?",
+        (vault_id,),
+    ).fetchone()
+    if identity is not None:
+        found = cache.execute(
+            "SELECT thread FROM server_messages WHERE account = ? AND identity = ? "
+            "AND thread IS NOT NULL",
+            (account, identity),
+        ).fetchone()
+        if found is not None:
+            return found[0]
+    found = cache.execute(
+        "SELECT s.thread FROM server_messages s JOIN folders g ON g.id = s.folder_id "
+        "WHERE g.account = ? AND g.name = ? AND s.uidvalidity = ? AND s.uid = ? "
+        "AND s.thread IS NOT NULL",
+        (account, folder, uidvalidity, uid),
+    ).fetchone()
+    return None if found is None else found[0]
+
+
+def conversation_of(cache: sqlite3.Connection, edge: Edge) -> int | None:
+    """A row's thread, the slow way."""
+    if edge.kind == SERVER:
+        (thread,) = cache.execute(
+            "SELECT thread FROM server_messages WHERE id = ?", (edge.id,)
+        ).fetchone()
+        return thread
+    return vault_thread(cache, edge.id)
+
+
+def grouped(cache: sqlite3.Connection, source: Source, scope: Scope) -> list[Edge]:
+    """Work out a folder's conversations the slow way: its rows in the list's order, the vault
+    copies of a conversation with mail on the folder's server side left out in the All scope,
+    then each conversation's first row."""
+    rows = reference(cache, source, scope)
+    threads = {edge: conversation_of(cache, edge) for edge in rows}
+    on_server = {threads[edge] for edge in rows if edge.kind == SERVER}
+    shown: list[Edge] = []
+    seen: set[int] = set()
+    for edge in rows:
+        thread = threads[edge]
+        if thread is None:
+            shown.append(edge)
+        elif scope is Scope.ALL and edge.kind == VAULT and thread in on_server:
+            continue
+        elif thread not in seen:
+            seen.add(thread)
+            shown.append(edge)
+    return shown
+
+
+def forward(cache: sqlite3.Connection, source: Source, scope: Scope, limit: int) -> list[Row]:
+    """Page through a folder's conversations from the start."""
+    found: list[Row] = []
+    after = None
+    while True:
+        rows = page(cache, source, scope, after=after, limit=limit, conversations=True)
+        found += rows
+        if len(rows) < limit:
+            return found
+        after = rows[-1].edge
+
+
+def backward(cache: sqlite3.Connection, source: Source, scope: Scope, limit: int) -> list[Row]:
+    """Page through a folder's conversations from the end."""
+    rows = last_page(cache, source, scope, limit=limit, conversations=True)
+    found = list(rows)
+    while len(rows) == limit:
+        rows = page(cache, source, scope, before=found[0].edge, limit=limit, conversations=True)
+        found = rows + found
+    return found
+
+
+def members_of(cache: sqlite3.Connection, thread: int) -> set[tuple[str, object]]:
+    """A conversation's messages, the slow way: its present server rows, a message once, and the
+    vault copies of its messages that state says the server has no present copy of."""
+    found: set[tuple[str, object]] = set()
+    rows = cache.execute(
+        "SELECT id, identity, present FROM server_messages WHERE thread = ?", (thread,)
+    ).fetchall()
+    for row_id, identity, present in rows:
+        if present:
+            found.add(("message", identity if identity is not None else ("server", row_id)))
+    copies = [
+        vault_id
+        for (vault_id,) in cache.execute(
+            "SELECT id FROM vault.messages WHERE missing_since IS NULL"
+        )
+        if vault_thread(cache, vault_id) == thread
+    ]
+    states = vault_row_states(cache, copies)
+    for vault_id in copies:
+        state = states[vault_id]
+        if state.place is Place.ONLY_COPY or state.detail is Detail.SERVER_COPY_UNKNOWN:
+            (identity,) = cache.execute(
+                "SELECT identity FROM vault.messages WHERE id = ?", (vault_id,)
+            ).fetchone()
+            found.add(("message", identity if identity is not None else ("vault", vault_id)))
+    return found
+
+
+def keys_of(cache: sqlite3.Connection, rows: list[Row]) -> set[tuple[str, object]]:
+    """The messages some rows stand for, as :func:`members_of` names them."""
+    found: set[tuple[str, object]] = set()
+    for row in rows:
+        if row.kind == SERVER:
+            statement = "SELECT identity FROM server_messages WHERE id = ?"
+        else:
+            statement = "SELECT identity FROM vault.messages WHERE id = ?"
+        (identity,) = cache.execute(statement, (row.id,)).fetchone()
+        kind = "server" if row.kind == SERVER else "vault"
+        found.add(("message", identity if identity is not None else (kind, row.id)))
+    return found
+
+
+@pytest.mark.parametrize("scope", list(Scope))
+@pytest.mark.parametrize("limit", [1, 9, 50])
+def test_a_folder_lists_each_conversation_once_at_its_newest_row(
+    cache: sqlite3.Connection, sources: list[Source], scope: Scope, limit: int
+) -> None:
+    """Paging forward from the start, or back from the end, reads each folder's conversations
+    once, each at its newest row there, in the list's order, for every folder and Gmail view,
+    in every scope."""
+    for source in sources:
+        wanted = grouped(cache, source, scope)
+        assert [row.edge for row in forward(cache, source, scope, limit)] == wanted, source
+        assert [row.edge for row in backward(cache, source, scope, limit)] == wanted, source
+
+
+@pytest.mark.parametrize("scope", list(Scope))
+def test_a_page_of_conversations_at_an_offset_is_the_same_as_paging_there(
+    cache: sqlite3.Connection, sources: list[Source], scope: Scope
+) -> None:
+    """A jump reads the conversations paging there would, and the size counts them."""
+    for source in sources:
+        wanted = grouped(cache, source, scope)
+        known = size(cache, source, scope, conversations=True)
+        assert known == Size(len(wanted), sum(edge.date is not None for edge in wanted))
+        for offset in range(0, len(wanted) + 3, 6):
+            rows = page(
+                cache, source, scope, offset=offset, size=known, limit=7, conversations=True
+            )
+            assert [row.edge for row in rows] == wanted[offset : offset + 7], (source, offset)
+
+
+def test_a_conversations_row_holds_every_message_of_it_and_the_thread_view_shows_them(
+    cache: sqlite3.Connection, sources: list[Source]
+) -> None:
+    """A conversation's row counts its messages across the account's folders, Sent included,
+    and its vault copies the server no longer has, each message once, whatever the scope; and
+    the rows that the thread view and the expanded list show are exactly those messages."""
+    spread = vaulted = 0
+    for source in sources:
+        for scope in Scope:
+            for row in forward(cache, source, scope, 50):
+                if row.thread is None:
+                    assert row.messages == 1
+                    continue
+                shown = conversation_rows(cache, row.members)
+                assert len(shown) == row.messages == len(members_of(cache, row.thread)), row
+                assert keys_of(cache, shown) == members_of(cache, row.thread)
+                assert [each.edge for each in shown] == list(row.members)
+                assert all(each.place for each in shown)
+                if row.messages > 1:  # Its row stands for every message of it.
+                    assert set(row.keys) == {(each.kind, each.id) for each in shown}
+                else:
+                    assert row.keys == ((row.kind, row.id),)
+                spread += len({each.place for each in shown}) > 1
+                vaulted += any(each.kind == VAULT for each in shown)
+    assert spread and vaulted  # Conversations across folders, and with mail only in the vault.
+
+
+def test_a_rows_senders_are_its_conversations_each_once_oldest_first(
+    cache: sqlite3.Connection, sources: list[Source]
+) -> None:
+    """The senders a conversation's row names are those of its messages, each once."""
+    for source in sources:
+        for row in forward(cache, source, Scope.ALL, 50):
+            if row.messages < 2:
+                continue
+            shown = conversation_rows(cache, row.members)
+            addresses = [each.from_address for each in shown if each.from_address]
+            assert [address for _, address in row.senders if address] == list(
+                dict.fromkeys(addresses)
+            )
+
+
+def note(name: str, *references: str, subject: str = "Plans for Friday") -> bytes:
+    """A short message whose Message-ID is ``<name@example.com>``."""
+    lines = [
+        "Date: Mon, 21 Sep 2026 08:00:00 +0000",
+        f"From: {name.title()} <{name}@example.com>",
+        "To: Tobias Klein <tobias@example.org>",
+        f"Subject: {subject}",
+        f"Message-ID: <{name}@example.com>",
+    ]
+    if references:
+        lines.append("References: " + " ".join(f"<{ref}@example.com>" for ref in references))
+    lines += ["MIME-Version: 1.0", "Content-Type: text/plain; charset=utf-8", "", f"{name}.", ""]
+    return crlf("\n".join(lines))
+
+
+def test_a_reply_filed_in_sent_shows_in_its_conversation_in_inbox(tmp_path: Path) -> None:
+    """INBOX lists a conversation once, and its row holds the reply filed in Sent, which the
+    thread view shows with the folder it is in (#10)."""
+    server = FakeImapServer()
+    server.add_folder("Sent", special_use="\\Sent")
+    when = datetime(2026, 9, 21, 8, 0, tzinfo=UTC)
+    server.add_message("INBOX", note("dana"), internal_date=when)
+    server.add_message("Sent", note("tobias", "dana"), internal_date=when + timedelta(hours=1))
+    server.add_message("INBOX", note("priya", "dana", "tobias"), internal_date=when + timedelta(2))
+    server.add_message("INBOX", note("sam", subject="Other"), internal_date=when + timedelta(1))
+    with closing(connect(tmp_path / "cache.db", CACHE)) as cache:
+        with server.connect() as session:
+            assert sync_account(session, cache, "work").swept
+        with attach_vault(cache, None):
+            (inbox,) = [
+                folder.source
+                for folder in account_folders(cache, "work")
+                if folder.name == "INBOX" and folder.source is not None
+            ]
+            rows = page(cache, inbox, Scope.ALL, conversations=True)
+            assert [row.subject for row in rows] == ["Plans for Friday", "Other"]
+            assert [row.messages for row in rows] == [3, 1]
+            assert [address for _, address in rows[0].senders] == [
+                "dana@example.com",
+                "tobias@example.com",
+                "priya@example.com",
+            ]
+            shown = conversation_rows(cache, rows[0].members)
+            assert [(row.from_address, row.place) for row in shown] == [
+                ("dana@example.com", "INBOX"),
+                ("tobias@example.com", "Sent"),
+                ("priya@example.com", "INBOX"),
+            ]
+            assert rows[0].thread is not None
+            assert conversation(cache, rows[0].thread) == shown
+            assert size(cache, inbox, Scope.ALL, conversations=True) == Size(2, 2)
+            assert size(cache, inbox, Scope.ALL) == Size(3, 3)
+
+
+def test_folders_not_grouped_list_every_row_as_before(
+    cache: sqlite3.Connection, sources: list[Source]
+) -> None:
+    """Without conversations, a page is what it was before #10: every row, with no thread."""
+    for source in sources[:4]:
+        rows = page(cache, source, Scope.ALL, limit=500)
+        assert [row.edge for row in rows] == reference(cache, source, Scope.ALL)[:500]
+        assert all(row.thread is None and not row.members for row in rows)
+
+
+def test_every_row_of_the_demo_is_threaded(cache: sqlite3.Connection) -> None:
+    """The demo's sync threads all its mail, into conversations of up to many messages."""
+    (unthreaded,) = cache.execute(
+        "SELECT count(*) FROM server_messages WHERE thread IS NULL"
+    ).fetchone()
+    (longest,) = cache.execute(
+        "SELECT max(n) FROM (SELECT count(*) AS n FROM server_messages GROUP BY thread)"
+    ).fetchone()
+    assert unthreaded == 0
+    assert longest >= 5

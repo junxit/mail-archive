@@ -221,6 +221,10 @@ async def test_the_theme_and_glyphs_change_at_once_and_are_kept(
         await until(pilot, lambda: not app.jobs, "the saves")
         await pilot.press("escape")
         await settle(pilot)
+        # The first row is a conversation's (#10): the thread view opens at its newest message,
+        # below the banner, and its cards' lines are drawn with the glyphs too.
+        app.query_one(ReaderPane).scroll_home(animate=False, immediate=True)
+        await settle(pilot)
         shown = screen_text(app)
     assert any(">S  " in line for line in shown), shown  # The list's cursor and state.
     assert any("S server only  V in your vault  L only copy" in line for line in shown), shown

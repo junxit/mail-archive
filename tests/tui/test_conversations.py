@@ -1,0 +1,418 @@
+"""Conversations in the TUI (#10): a conversation's row in the list, which expands and collapses,
+and the thread view in the reader, with its folds; driven with Pilot.
+
+Most tests run on a mailbox made for them: one account on the fake server, whose INBOX holds a
+conversation of 50 messages, every reply quoting the one before it under an attribution line
+and ending with a signature, the account's own replies filed in Sent; and two messages on their
+own. The rest run on a copy of the demo mailbox.
+"""
+
+from collections.abc import Iterator
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from textual.widgets import Static
+
+from mail_archive.backends import Backends
+from mail_archive.config import load_config
+from mail_archive.core import listing
+from mail_archive.core.db import CACHE, CACHE_FILE, connect
+from mail_archive.core.listing import Scope
+from mail_archive.core.state import Place, attach_vault
+from mail_archive.core.sync import sync_account
+from mail_archive.core.vault import open_vault
+from mail_archive.demo.fake_server import FakeImapServer
+from mail_archive.demo.mailbox import DemoMailbox, MemoryPasswords
+from mail_archive.tui.app import MailArchiveApp
+from mail_archive.tui.widgets.body import FoldView
+from mail_archive.tui.widgets.message_list import MessageList
+from mail_archive.tui.widgets.reader import ReaderPane
+from mail_archive.tui.widgets.thread import MessageCard, ThreadView
+from tests.messages import crlf
+from tests.tui.helpers import NOW, SIZE, app_on, screen_text, settle
+from tests.tui.test_actions import notes, until
+from tests.tui.test_reader import reader_text
+
+#: How many messages the made conversation holds.
+LENGTH = 50
+
+#: When its first message arrived.
+START = datetime(2026, 9, 1, 9, 0, tzinfo=UTC)
+
+#: The account's own address: its replies are filed in Sent.
+ME = "tobias@example.org"
+
+
+def message(number: int) -> bytes:
+    """The conversation's message of a number: the first asks, each after replies to the one
+    before, quoting it, and every one ends with a signature."""
+    me = number % 3 == 2
+    name, address = ("Tobias Klein", ME) if me else ("Dana Ortiz", "dana@example.com")
+    to = "dana@example.com" if me else ME
+    when = START + timedelta(hours=number)
+    lines = [
+        f"Date: {when.strftime('%a, %d %b %Y %H:%M:%S +0000')}",
+        f"From: {name} <{address}>",
+        f"To: {to}",
+        f"Subject: {'Re: ' if number else ''}Garden plans for the spring",
+        f"Message-ID: <garden-{number}@example.com>",
+    ]
+    if number:
+        lines.append("References: " + " ".join(f"<garden-{n}@example.com>" for n in range(number)))
+        lines.append(f"In-Reply-To: <garden-{number - 1}@example.com>")
+    lines += [
+        "MIME-Version: 1.0",
+        "Content-Type: text/plain; charset=utf-8",
+        "",
+        f"Message {number} of the garden plans.",
+        "We should plant the beans before the peas this year.",
+        "",
+    ]
+    if number:
+        earlier = when - timedelta(hours=1)
+        lines.append(f"On {earlier.strftime('%a, %b %d, %Y')}, someone wrote:")
+        lines += [f"> Message {number - 1} of the garden plans.", "> The peas can wait."]
+        lines.append("")
+    lines += ["-- ", name, ""]
+    return crlf("\n".join(lines))
+
+
+def single(number: int) -> bytes:
+    """A message on its own, of no conversation."""
+    return crlf(
+        f"Date: Mon, 05 Oct 2026 08:00:00 +0000\n"
+        f"From: Sam Lee <sam@example.com>\nTo: {ME}\n"
+        f"Subject: Note {number}\nMessage-ID: <note-{number}@example.com>\n"
+        "MIME-Version: 1.0\nContent-Type: text/plain; charset=utf-8\n\nA note.\n"
+    )
+
+
+def made_backends(root: Path, server: FakeImapServer, *, order: str = "oldest") -> Backends:
+    """A run's backends on a fake server, with its config file and app data dir, synced."""
+    root.mkdir()
+    config = root / "config.toml"
+    config.write_text(
+        f'vault = "{root / "vault"}"\nthread_order = "{order}"\n\n'
+        '[[accounts]]\nid = "work"\nname = "Work"\n'
+        f'email = "{ME}"\nhost = "imap.example.org"\n'
+    )
+    config.chmod(0o600)
+    backends = Backends(
+        config_path=config,
+        default_vault=root / "vault",
+        config_required=True,
+        data_dir=root / "data",
+        open_session=lambda account: server.connect(),
+        describe_server=lambda account: "the tests' fake server",
+        passwords=MemoryPasswords(),
+        check_mounts=False,
+    )
+    backends.data_dir.mkdir(mode=0o700)
+    with closing(connect(backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        with server.connect() as session:
+            assert sync_account(session, cache, "work").swept
+    return backends
+
+
+def garden_server() -> FakeImapServer:
+    """The fake server with the made mailbox: the conversation, and two messages on their own."""
+    server = FakeImapServer()
+    server.add_folder("Sent", special_use="\\Sent")
+    for number in range(LENGTH):
+        folder = "Sent" if number % 3 == 2 else "INBOX"
+        flags = {"\\Seen"} if folder == "Sent" else set()
+        server.add_message(
+            folder, message(number), flags=flags, internal_date=START + timedelta(hours=number)
+        )
+    for number in range(2):
+        when = START - timedelta(days=number + 1)
+        server.add_message("INBOX", single(number), internal_date=when)
+    return server
+
+
+@pytest.fixture
+def garden(tmp_path: Path) -> Iterator[Backends]:
+    """The made mailbox's backends.
+
+    Yields:
+        The backends.
+    """
+    yield made_backends(tmp_path / "garden", garden_server())
+
+
+def app_of(backends: Backends) -> MailArchiveApp:
+    """The app on some backends, with the tests' clock and UTC dates, and no live updates
+    (#13), so that what a test shows doesn't change under it."""
+    config = load_config(backends.config_path, default_vault=backends.default_vault, required=True)
+    return MailArchiveApp(backends, config, now=lambda: NOW, tz=UTC, live=False)
+
+
+def cards(app: MailArchiveApp) -> list[MessageCard]:
+    """The thread view's cards, in order."""
+    return app.query_one(ReaderPane).query_one(ThreadView).cards
+
+
+def offset_in_view(app: MailArchiveApp, card: MessageCard) -> int:
+    """How far a card's top is below the top of the reader's view."""
+    return card.region.y - app.query_one(ReaderPane).content_region.y
+
+
+async def test_a_conversation_shows_once_with_its_count_and_its_reply_from_sent(
+    garden: Backends,
+) -> None:
+    """INBOX lists the conversation once, at its newest message there, saying how many it
+    holds; and the thread view stacks them all, the replies filed in Sent among them (#10)."""
+    app = app_of(garden)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        messages = app.query_one(MessageList)
+        assert messages.rows == 3
+        row = messages.current
+        assert row is not None and row.messages == LENGTH
+        assert [address for _, address in row.senders] == ["dana@example.com", ME]
+        text = "\n".join(screen_text(app))
+        (line,) = [each for each in screen_text(app) if f"({LENGTH}) ▸" in each]
+        assert "Dana Ortiz, Tob" in line  # Who wrote it, as far as the list's width goes.
+        reader = app.query_one(ReaderPane)
+        assert reader.in_conversation and len(reader.members) == LENGTH
+        assert len(cards(app)) == LENGTH
+        places = {card.row.place for card in cards(app)}
+        assert places == {"INBOX", "Sent"}
+        assert "Sent" in text  # A card of the account's own reply, in view.
+        reader.scroll_home(animate=False, immediate=True)
+        await settle(pilot)
+        said = " ".join(reader_text(app).replace("│", " ").split())
+        assert f"{LENGTH} messages in this conversation, oldest first" in said
+
+
+async def test_thread_counts_in_the_list_match_the_thread_view(garden: Backends) -> None:
+    """For every row, the count the list shows is the number of messages the thread view
+    stacks, and the number the list shows when the row expands."""
+    app = app_of(garden)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        messages = app.query_one(MessageList)
+        reader = app.query_one(ReaderPane)
+        for index in range(messages.rows):
+            messages.move_to(index)
+            await settle(pilot, seconds=30)
+            row = messages.current
+            assert row is not None
+            if row.messages == 1:
+                assert not reader.in_conversation
+                continue
+            assert len(reader.members) == len(cards(app)) == row.messages
+            before = messages.rows
+            assert messages.expand_conversation()
+            await settle(pilot)
+            assert messages.rows == before + row.messages
+            assert messages.collapse_conversation()
+            await settle(pilot)
+
+
+async def test_right_and_left_expand_and_collapse_a_conversation_in_place(
+    garden: Backends,
+) -> None:
+    """right shows the conversation's messages below its row, each named with its folder when
+    that is another, and left hides them; the list doesn't scroll, and from one of them left
+    goes back to the conversation's row."""
+    app = app_of(garden)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        messages = app.query_one(MessageList)
+        scrolled = messages.scroll_y
+        await pilot.press("right")
+        await settle(pilot)
+        assert messages.rows == 3 + LENGTH
+        assert messages.scroll_y == scrolled
+        text = "\n".join(screen_text(app))
+        assert f"({LENGTH}) ▾" in text and "Sent · Re: Garden plans" in text
+        await pilot.press("j")
+        await settle(pilot)
+        member = messages.current
+        reader = app.query_one(ReaderPane)
+        assert member is not None and member.messages == 1 and member.place in ("INBOX", "Sent")
+        assert not reader.in_conversation and reader.row is member
+        assert reader.loaded is not None  # The message alone, opened.
+        await pilot.press("left")
+        await settle(pilot)
+        assert messages.rows == 3 and messages.cursor == 0
+        assert messages.scroll_y == scrolled
+        assert f"({LENGTH}) ▸" in "\n".join(screen_text(app))
+
+
+async def test_a_50_message_thread_renders_with_folds_and_keeps_its_place(
+    garden: Backends,
+) -> None:
+    """Every message of the conversation renders with its quote and signature folded; the
+    reader opens at the message the row stands for, and holds it in view while the bodies
+    above it arrive; j and k step through the messages; and opening or closing a message's
+    folds keeps the message where it is in the view."""
+    app = app_of(garden)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        reader = app.query_one(ReaderPane)
+        shown = cards(app)
+        assert len(shown) == LENGTH and all(card.filled for card in shown)
+        assert len(shown[0].query(FoldView)) == 1  # The first message has no quote.
+        for card in shown[1:]:
+            assert len(card.query(FoldView)) == 2, card.row.subject  # Its quote and signature.
+        current = shown[-1]  # The conversation's newest, the one its row stands for.
+        assert reader.current is current.row and current.current
+        # The view runs to its end, as far as it goes towards the message, which stays in it.
+        assert reader.scroll_y == reader.max_scroll_y > 0
+        offset = offset_in_view(app, current)
+        assert 0 <= offset <= reader.content_region.height - current.outer_size.height
+        await pilot.press("l")
+        assert app.focused is reader
+        for _ in range(20):
+            await pilot.press("k")
+        await settle(pilot)
+        middle = shown[-21]
+        assert reader.current is middle.row and offset_in_view(app, middle) == 0
+        folds = list(middle.query(FoldView))
+        await pilot.press("enter")
+        await settle(pilot)
+        assert all(fold.opened for fold in folds)
+        assert "> The peas can wait." in "\n".join(screen_text(app))
+        assert offset_in_view(app, middle) == 0
+        await pilot.press("space")
+        await settle(pilot)
+        assert not any(fold.opened for fold in folds)
+        assert offset_in_view(app, middle) == 0
+        # Scrolled by hand, the view keeps what is then in view as the folds open.
+        reader.scroll_to(y=reader.scroll_y + 3, animate=False, immediate=True)
+        await settle(pilot)
+        seen = offset_in_view(app, middle)
+        await pilot.press("enter")
+        await settle(pilot)
+        assert all(fold.opened for fold in folds) and offset_in_view(app, middle) == seen
+
+
+async def test_j_past_the_last_message_goes_on_to_the_next_row(garden: Backends) -> None:
+    """In the reader, j and k step through the conversation's messages, and j past the last
+    goes on to the list's next row, as reading on would."""
+    app = app_of(garden)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        messages = app.query_one(MessageList)
+        reader = app.query_one(ReaderPane)
+        await pilot.press("l")
+        await pilot.press("k")
+        await settle(pilot)
+        assert reader.current is cards(app)[-2].row and messages.cursor == 0
+        await pilot.press("j", "j")
+        await settle(pilot, seconds=30)
+        assert messages.cursor == 1 and not reader.in_conversation
+
+
+async def test_the_thread_view_can_run_newest_first(tmp_path: Path) -> None:
+    """thread_order = "newest" runs the thread view, and the expanded list, newest first."""
+    backends = made_backends(tmp_path / "newest", garden_server(), order="newest")
+    app = app_of(backends)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        dates = [card.row.date for card in cards(app)]
+        assert dates == sorted(dates, reverse=True)
+        reader = app.query_one(ReaderPane)
+        assert reader.current is cards(app)[0].row  # The newest, its row's own, comes first.
+        reader.scroll_home(animate=False, immediate=True)
+        await settle(pilot)
+        assert "newest first" in "\n".join(screen_text(app))
+        messages = app.query_one(MessageList)
+        await pilot.press("right")
+        await settle(pilot)
+        first, second = messages.row_at(1), messages.row_at(2)
+        assert first is not None and second is not None
+        assert (first.date or 0) > (second.date or 0)
+
+
+async def test_e_on_a_conversations_row_archives_every_message_of_it(garden: Backends) -> None:
+    """A conversation's row stands for all its messages: e archives every one, Sent's too,
+    and each then shows in your vault, in the same cards, the reader staying where it was."""
+    app = app_of(garden)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot, seconds=30)
+        reader = app.query_one(ReaderPane)
+        before, current, scrolled = list(cards(app)), reader.current, reader.scroll_y
+        await pilot.press("e")
+        await until(pilot, lambda: "archive" not in app.jobs, "the archive of the conversation")
+        await settle(pilot, seconds=30)
+        said = notes(app)
+        assert any(note.startswith(f"Archived {LENGTH} messages from Work") for note in said)
+        assert all(card.row.state.place is Place.IN_VAULT for card in cards(app))
+        assert cards(app) == before and reader.scroll_y == scrolled
+        assert current is not None and reader.current is not None
+        assert (reader.current.kind, reader.current.id) == (current.kind, current.id)
+        assert "In your vault" in str(reader.query_one("#reader-banner", Static).content)
+
+
+async def test_the_demos_conversations_open_in_the_thread_view(demo_mailbox: DemoMailbox) -> None:
+    """In the demo, a conversation's row holds as many messages as the thread view shows, and
+    the list counts each conversation once."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        assert app.folder is not None and app.folder.source is not None
+        with closing(connect(demo_mailbox.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+            with attach_vault(cache, open_vault(demo_mailbox.vault_root)):
+                rows = listing.page(
+                    cache, app.folder.source, Scope.ALL, limit=1_000, conversations=True
+                )
+        conversations = [n for n, row in enumerate(rows) if row.messages > 1]
+        assert conversations
+        messages = app.query_one(MessageList)
+        reader = app.query_one(ReaderPane)
+        for index in conversations[:4]:
+            messages.move_to(index)
+            await settle(pilot)
+            row = messages.current
+            assert row is not None and row.messages == rows[index].messages
+            assert len(reader.members) == len(cards(app)) == row.messages
+
+
+async def test_the_thread_view_keeps_its_cards_from_one_conversation_to_the_next(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """Going down the list, each conversation's messages take the cards the ones before had,
+    and the cards over are hidden: no more are made than the longest conversation so far has
+    messages, so that moving about leaves no widgets for the garbage collector, whose pauses
+    are the UI thread's."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        messages = app.query_one(MessageList)
+        view = app.query_one(ReaderPane).query_one(ThreadView)
+        longest = 0
+        made: list[MessageCard] = []
+        for index in range(min(messages.rows, 20)):
+            messages.move_to(index)
+            await settle(pilot)
+            row = messages.current
+            assert row is not None
+            mounted = [card for card in view.children if isinstance(card, MessageCard)]
+            assert mounted[: len(made)] == made  # The same cards, in the same order.
+            made = mounted
+            if row.messages < 2:
+                continue
+            longest = max(longest, row.messages)
+            assert len(mounted) == longest
+            assert view.cards == mounted[: row.messages]
+            assert all(card.display and card.filled for card in view.cards)
+            assert not any(card.display for card in mounted[row.messages :])
+        assert longest > 2
+
+
+def test_the_made_conversation_is_one_thread(tmp_path: Path) -> None:
+    """The made mailbox's conversation is one thread across INBOX and Sent, as sync left it."""
+    backends = made_backends(tmp_path / "made", garden_server())
+    with closing(connect(backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        threads = {
+            thread
+            for (thread,) in cache.execute(
+                "SELECT thread FROM server_messages WHERE message_id LIKE '<garden-%'"
+            )
+        }
+    assert len(threads) == 1

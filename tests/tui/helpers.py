@@ -81,11 +81,25 @@ async def settle(pilot: Pilot[None], *, seconds: float = 10.0) -> None:
     steps = int(seconds / 0.01)
     for _ in range(steps):
         await pilot.pause(0.01)
-        if app.settled:
+        if app.settled and laid_out(app):
             await pilot.pause()
-            if app.settled:
+            if app.settled and laid_out(app):
                 return
     raise AssertionError("the app never settled")
+
+
+def laid_out(app: MailArchiveApp) -> bool:
+    """Whether the screen has nothing left to lay out or draw, such as widgets that mounted
+    since its last refresh, which the reader's thread view (#10) then scrolls to keep its place
+    as they take theirs. Textual keeps this in the screen's own flags."""
+    screen = app.screen
+    return not (
+        screen._layout_required
+        or screen._scroll_required
+        or screen._repaint_required
+        or screen._recompose_required
+        or screen._dirty_widgets
+    )
 
 
 def screen_text(app: MailArchiveApp) -> list[str]:

@@ -176,6 +176,16 @@ The TUI:
   lives is as of their last sync, which the folder's counts say: on the server too where that
   sync found it, only copy where a complete sweep found it gone, and "server copy unknown"
   where neither is known.
+- **Conversations.** A folder lists each conversation once, at its newest message there: who
+  wrote it, and how many messages it holds, such as `Sam Lee, Priya Nair (5) ▸`. Its messages
+  come from every folder of the account, so your reply filed in Sent is part of the
+  conversation in INBOX, and so is mail of it that is only in your vault. `→` shows them below
+  its row, each with the folder it is in when that is another, and `←` hides them; a click on
+  `(5) ▸` does either. Sync works out the conversations as it goes, from each message's
+  Message-ID, References and In-Reply-To, as Netscape and Evolution do (the JWZ algorithm),
+  and on Gmail from Gmail's own conversations. Mail without References doesn't join another by
+  its subject. A conversation keeps its place, and its messages, from one sync to the next.
+  A retired account's folders list each message on its own.
 - **The reader** shows the message under the cursor: where it lives, with a hint such as
   `e archive` while it's only on the server, and where the copy shown came from; its From, To,
   Cc, Date (the sender's own, in your time zone) and Subject; then its text, its numbered links
@@ -202,6 +212,14 @@ The TUI:
     it never replaces a file, suggests `name (2).pdf` when the name is taken, and never uses a
     name from the mail that names a path, such as `../../x`.
   - **`V`** shows the message's raw source, with every control character taken out.
+  - **A conversation** shows as one stack: every message of it, oldest first, or newest first
+    with `thread_order = "newest"` (under Configuration), each with where it lives, who wrote
+    it, when and the folder it is in, and its text with quotes and signature folded. The
+    message its row stands for, its newest in the folder, is marked `▶`, and the reader opens
+    there; in the reader, `j` and `k` mark the next or the one before, and past the last, `j`
+    goes on to the next row. The links, attachments, source and folds keys act on the marked
+    message. Opening and closing folds, or messages arriving as they open, never moves the
+    text you are reading.
   - Every string from the mail is shown as plain text: escape sequences and control characters
     can't recolor or move anything in your terminal.
 - **The scope switch** (`z`) picks which of a folder's messages show: **All**, each once;
@@ -209,7 +227,8 @@ The TUI:
   copies included. The TUI opens in the scope you left it in, kept in `cache.db` on this
   machine, or in All when none is kept, as after `cache.db` is deleted.
 - **Archive** (`e`) saves mail to your vault, as `mail-archive archive` does: in the list, the
-  selected messages, or the one under the cursor; in the reader, its message; in the sidebar,
+  selected messages, or the one under the cursor, every message of a conversation's row
+  included; in the reader, its message, or a conversation's; in the sidebar,
   the folder under the cursor, or on an account, all its mail. On Gmail, INBOX and labels are
   archived from All Mail, once per message; mail in Trash or Spam can't be. The status bar
   shows how far it has got, and `ctrl+x` stops it after the batch in hand: what it archived
@@ -254,10 +273,11 @@ The TUI:
 
 | Keys | Does | Name in `[keys]` |
 |---|---|---|
-| `j`, `↓` / `k`, `↑` | Next / previous message; in the sidebar, the next or previous folder, which opens | `next_message`, `previous_message` |
+| `j`, `↓` / `k`, `↑` | Next / previous message; in the sidebar, the next or previous folder, which opens; in a conversation in the reader, its next or previous message | `next_message`, `previous_message` |
 | `pgdn`, `pgup`, `home`, `end` | A page down or up; the first or last message | `page_down`, `page_up`, `first_message`, `last_message` |
-| `x`, `space` | Select or deselect the message, in the list | `select` |
+| `x`, `space` | Select or deselect the message, or every message of a conversation's row, in the list | `select` |
 | `enter` | Read the message, in the list: the reader takes the focus, and below 100 columns the list's place | `open_message` |
+| `→` / `←` | Show / hide a conversation's messages below its row, in the list | `expand_thread`, `collapse_thread` |
 | `enter`, `space` | Show or hide quoted text and the signature, in the reader | `toggle_folds` |
 | `1`–`9`, `L` | Open a link, once its full address is shown; list them all. In the reader or the list | `open_link`, `list_links` |
 | `o` | Save an attachment, in the reader or the list | `save_attachment` |
@@ -609,6 +629,7 @@ body_cache_mb = 500      # how much fetched mail the On Demand cache keeps
 sync_minutes = 5         # how often the open TUI syncs every account
 theme = "light"          # the TUI's settings (,) set these two
 glyphs = "ascii"
+thread_order = "oldest"  # a conversation's messages, oldest first
 
 [[accounts]]
 id = "personal"          # permanent: it names this account's folders in the vault
@@ -639,6 +660,7 @@ go_to_sent = "g t"       # a chord: g, then t within a second
 | `body_cache_mb` | How much mail fetched for the reader the On Demand cache (`bodies/`, under The header cache) keeps, in megabytes, from 0 to 1,000,000; the least recently read goes first | `500` |
 | `theme` | The TUI's theme: `dark` or `light` | `dark` |
 | `glyphs` | The TUI's glyphs for where mail lives: `unicode`, `nerd` (for a font patched with Nerd Fonts' icons) or `ascii` | `unicode` |
+| `thread_order` | How a conversation's messages run, in the reader and below its row in the list: `"oldest"` first or `"newest"` first | `"oldest"` |
 | `accounts[].id` | Up to 64 lowercase letters, digits and hyphens, starting with a letter or digit, and unique. It names the account's folders in the vault, so it can't change once mail is archived: see Account ids never change, below. `imported` is reserved | required |
 | `accounts[].name` | The name the app shows | the id |
 | `accounts[].email` | The account's address | required |

@@ -21,13 +21,24 @@ its own, so overrides apply to it as to everything else.
 place of a folder's. :meth:`reload` reads a folder's rows in view again, as after another
 process wrote: the old rows stay drawn until the new ones are in, and the cursor stays on its
 message, wherever that has moved.
+
+**Conversations (#10).** A folder lists each conversation once, at its newest row there
+(:func:`mail_archive.core.listing.page` with ``conversations``). A conversation of more than one
+message shows who wrote it and how many messages it holds, ``(5) ▸``.
+:meth:`~MessageList.expand_conversation` shows its messages below it, from every folder of the
+account, each with the folder it is in when that is another, oldest first or newest first as
+the config says (``thread_order``), and :meth:`~MessageList.collapse_conversation` hides them;
+one conversation is expanded at a time, and the rows above it don't move, so the list keeps its
+place. Selecting a conversation's row selects every message of it.
 """
 
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import datetime, tzinfo
 from typing import Any
 
+from rich.cells import cell_len
 from rich.segment import Segment
 from rich.style import Style
 from textual.events import Click
@@ -43,9 +54,13 @@ from mail_archive.core.state import Place
 from mail_archive.tui.data import MailData
 from mail_archive.tui.text import DATE_WIDTH, fit, list_date, one_line, sender, subject
 from mail_archive.tui.theme import UNICODE, Glyphs
+from mail_archive.tui.widgets.body import CLOSED, OPEN
 
 #: Lines each row takes.
 ROW_HEIGHT = 2
+
+#: How far a conversation's messages are set in, below its row.
+INDENT = 2
 
 #: Rows a page holds, and the most pages kept at once.
 PAGE_ROWS = listing.PAGE
@@ -69,15 +84,35 @@ _EMPTY = {
 RETIRED_SERVER = "Retired account: its server isn't read."
 
 
+@dataclass(slots=True)
+class _Opened:
+    """The conversation whose messages show below its row.
+
+    Attributes:
+        top: Its row, among the list's own rows: what the folder's pages count.
+        row: That row.
+        members: Its messages, as rows, in the order they show.
+        home: The folder its row is in, which its messages there don't name.
+    """
+
+    top: int
+    row: Row
+    members: list[Row]
+    home: str | None
+
+
 class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
     """The list of a folder's messages.
 
     Attributes:
         source: The folder shown, or None.
         scope: Which of its rows.
-        cursor: The row the cursor is on, counting from 0.
-        selected: The selected rows, each ``(kind, id)``.
+        cursor: The row the cursor is on, counting from 0, an expanded conversation's messages
+            included.
+        selected: The selected messages, each ``(kind, id)``.
         note: What the list says while it has no rows, such as why it can't show any.
+        conversations: Whether a folder lists each conversation once (#10).
+        newest_first: Whether a conversation's messages run newest first.
     """
 
     DEFAULT_CSS = """
@@ -149,6 +184,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         now: Callable[[], datetime],
         tz: tzinfo | None = None,
         glyphs: Glyphs = UNICODE,
+        newest_first: bool = False,
         **options: Any,
     ) -> None:
         """Make an empty list.
@@ -158,6 +194,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
             now: The clock, for dates such as "Yesterday".
             tz: The zone dates are shown in; None for the local one.
             glyphs: The glyph set.
+            newest_first: Show a conversation's messages newest first.
             **options: Textual's widget options, such as ``id``.
         """
         super().__init__(**options)
@@ -165,6 +202,8 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         self._now = now
         self._tz = tz
         self.glyphs = glyphs
+        self.conversations = True
+        self.newest_first = newest_first
         self.source: Source | None = None
         self.scope = Scope.ALL
         self._count = listing.Size()
@@ -177,13 +216,45 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         self._generation = 0
         self._highlighted: Row | None = None
         self._restore = 0
+        self._opened: _Opened | None = None
 
     # --- What it lists ----------------------------------------------------------------------
 
     @property
     def rows(self) -> int:
-        """How many rows the list holds, as far as it knows."""
-        return self._count.rows
+        """How many rows the list holds, as far as it knows: an expanded conversation's
+        messages included."""
+        return self._count.rows + self._extra
+
+    @property
+    def _extra(self) -> int:
+        """How many rows the expanded conversation's messages add."""
+        return len(self._opened.members) if self._opened is not None else 0
+
+    def _split(self, index: int) -> tuple[int, int | None]:
+        """Say which row a line of rows shows: one of the list's own, or a message of the
+        expanded conversation.
+
+        Returns:
+            The list's own row, and the message's place among the conversation's, or None.
+        """
+        opened = self._opened
+        if opened is None or index <= opened.top:
+            return index, None
+        if index <= opened.top + len(opened.members):
+            return opened.top, index - opened.top - 1
+        return index - len(opened.members), None
+
+    def _shown(self, top: int) -> int:
+        """Where one of the list's own rows shows, once the expanded conversation's messages
+        are counted."""
+        opened = self._opened
+        return top if opened is None or top <= opened.top else top + len(opened.members)
+
+    @property
+    def opened(self) -> Row | None:
+        """The row of the conversation whose messages show, if one does."""
+        return self._opened.row if self._opened is not None else None
 
     @property
     def busy(self) -> bool:
@@ -209,11 +280,13 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         """
         self._generation += 1
         self.workers.cancel_group(self, "list")
+        self.workers.cancel_group(self, "conversation")
         self.source, self.scope = source, scope
         self._count = listing.Size()
         self._known = source is None
         self._pages.clear()
         self._loading.clear()
+        self._opened = None
         self.cursor = 0
         self._restore = cursor
         self.selected.clear()
@@ -235,7 +308,11 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         """Count the folder's rows, then let the visible pages load."""
         try:
             size = await self._data.call(
-                listing.size, source, scope, wanted=lambda: generation == self._generation
+                _size,
+                source,
+                scope,
+                self.conversations,
+                wanted=lambda: generation == self._generation,
             )
         except Exception as error:  # Shown in the list, never as a traceback.
             if generation == self._generation:
@@ -271,9 +348,11 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         before, cursor = self.current, self.cursor
         self._generation += 1
         self.workers.cancel_group(self, "list")
+        self.workers.cancel_group(self, "conversation")
         self.source = None
         self._known = True
         self._loading.clear()
+        self._opened = None
         self._count = listing.Size(len(rows), sum(row.internal_date is not None for row in rows))
         self._pages = OrderedDict(
             (number, list(rows[start : start + PAGE_ROWS]))
@@ -310,22 +389,36 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
             return
         self._generation += 1
         self.workers.cancel_group(self, "list")
+        self.workers.cancel_group(self, "conversation")
         self._loading.clear()
         generation = self._generation
-        numbers = sorted({*self._visible_pages(), self.cursor // PAGE_ROWS})
+        numbers = sorted({*self._visible_pages(), self._split(self.cursor)[0] // PAGE_ROWS})
+        opened = self._opened.row.thread if self._opened is not None else None
         self.run_worker(
-            self._read_again(self.source, self.scope, numbers, generation),
+            self._read_again(self.source, self.scope, numbers, opened, generation),
             group="list",
             exit_on_error=False,
         )
 
     async def _read_again(
-        self, source: Source, scope: Scope, numbers: list[int], generation: int
+        self,
+        source: Source,
+        scope: Scope,
+        numbers: list[int],
+        opened: int | None,
+        generation: int,
     ) -> None:
-        """Count the folder again and read the pages in view, then show them at once."""
+        """Count the folder again and read the pages in view, and the expanded conversation's
+        messages, then show them at once."""
         try:
-            size, pages = await self._data.call(
-                _pages_again, source, scope, numbers, wanted=lambda: generation == self._generation
+            size, pages, members = await self._data.call(
+                _pages_again,
+                source,
+                scope,
+                numbers,
+                self.conversations,
+                opened,
+                wanted=lambda: generation == self._generation,
             )
         except Exception as error:  # Shown as a notification, never as a traceback.
             if generation == self._generation:
@@ -338,6 +431,10 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         self._count = size
         self._known = True
         self._pages = OrderedDict(pages)
+        self._opened = None
+        if members is not None:
+            top, row, shown = members
+            self._opened = self._open(top, row, shown)
         self.note = _empty(source, scope) if size.rows == 0 else None
         self._place_cursor(before, cursor)
         self._resize()
@@ -349,21 +446,33 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         self._announce()
 
     def _place_cursor(self, row: Row | None, index: int) -> None:
-        """Put the cursor back on a row the pages hold now, else at its index, in sight."""
+        """Put the cursor back on a row the pages hold now, or a message of the expanded
+        conversation, else at its index, in sight."""
         found = None
         if row is not None:
             key = (row.kind, row.id)
-            found = next(
-                (
-                    number * PAGE_ROWS + offset
-                    for number, rows in self._pages.items()
-                    for offset, each in enumerate(rows)
-                    if (each.kind, each.id) == key
-                ),
-                None,
-            )
-        self.cursor = found if found is not None else max(0, min(index, self._count.rows - 1))
-        if self._count.rows and self.cursor != index:
+            opened = self._opened
+            if opened is not None and row is not opened.row:
+                found = next(
+                    (
+                        opened.top + 1 + offset
+                        for offset, each in enumerate(opened.members)
+                        if (each.kind, each.id) == key
+                    ),
+                    None,
+                )
+            if found is None:
+                found = next(
+                    (
+                        self._shown(number * PAGE_ROWS + offset)
+                        for number, rows in self._pages.items()
+                        for offset, each in enumerate(rows)
+                        if (each.kind, each.id) == key
+                    ),
+                    None,
+                )
+        self.cursor = found if found is not None else max(0, min(index, self.rows - 1))
+        if self.rows and self.cursor != index:
             top = self.cursor * ROW_HEIGHT
             width = max(1, self.scrollable_content_region.width)
             self.scroll_to_region(Region(0, top, width, ROW_HEIGHT), animate=False)
@@ -379,9 +488,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
 
     def _resize(self) -> None:
         """Make the scrollable height the rows' lines."""
-        self.virtual_size = Size(
-            self.scrollable_content_region.width, self._count.rows * ROW_HEIGHT
-        )
+        self.virtual_size = Size(self.scrollable_content_region.width, self.rows * ROW_HEIGHT)
 
     def on_resize(self) -> None:
         """Keep the width the view's, and the cursor in sight."""
@@ -391,17 +498,22 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
     # --- Pages ----------------------------------------------------------------------------
 
     def row_at(self, index: int) -> Row | None:
-        """The row at an index, if its page is loaded."""
-        rows = self._pages.get(index // PAGE_ROWS)
+        """The row at an index, a message of the expanded conversation included, if its page
+        is loaded."""
+        top, member = self._split(index)
+        if member is not None and self._opened is not None:
+            return self._opened.members[member]
+        rows = self._pages.get(top // PAGE_ROWS)
         if rows is None:
             return None
-        offset = index % PAGE_ROWS
+        offset = top % PAGE_ROWS
         return rows[offset] if offset < len(rows) else None
 
     def _visible_pages(self) -> range:
         """The pages the view shows, with one more each way."""
-        top = int(self.scroll_offset.y) // ROW_HEIGHT
-        bottom = top + max(1, self.size.height // ROW_HEIGHT) + 1
+        first = int(self.scroll_offset.y) // ROW_HEIGHT
+        top = self._split(first)[0]
+        bottom = self._split(first + max(1, self.size.height // ROW_HEIGHT) + 1)[0]
         last = max(0, (self._count.rows - 1) // PAGE_ROWS)
         return range(max(0, top // PAGE_ROWS - 1), min(last, bottom // PAGE_ROWS + 1) + 1)
 
@@ -450,11 +562,14 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         def wanted() -> bool:
             return generation == self._generation and number in self._visible_pages()
 
+        grouped = self.conversations
         try:
             if last is not None:
-                rows = await self._data.call(_last_page, source, scope, last, wanted=wanted)
+                rows = await self._data.call(
+                    _last_page, source, scope, last, grouped, wanted=wanted
+                )
             else:
-                rows = await self._data.call(_page, source, scope, how, wanted=wanted)
+                rows = await self._data.call(_page, source, scope, how, grouped, wanted=wanted)
         except Exception as error:  # Shown in the list, never as a traceback.
             if generation == self._generation:
                 self._loading.discard(number)
@@ -485,7 +600,9 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
             # The folder ends sooner than it was counted, as after another process synced.
             last = number * PAGE_ROWS + len(rows)
             self._count = listing.Size(last, min(self._count.dated, last))
-            self.cursor = min(self.cursor, max(0, last - 1))
+            if self._opened is not None and self._opened.top >= last:
+                self._opened = None
+            self.cursor = min(self.cursor, max(0, self.rows - 1))
             self._resize()
         self.refresh()
         self._announce()
@@ -505,14 +622,14 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         base = self.rich_style
         line = int(self.scroll_offset.y) + y
         index, part = divmod(line, ROW_HEIGHT)
-        if self._count.rows == 0 or index >= self._count.rows:
+        if self._count.rows == 0 or index >= self.rows:
             if line == 0 and self.note:
                 text = fit(f" {self.note}", width)
                 return Strip([Segment(text, base + self._style("muted"))], width)
             return Strip.blank(width, base)
         row = self.row_at(index)
         if row is None:
-            self._want(index // PAGE_ROWS)
+            self._want(self._split(index)[0] // PAGE_ROWS)
             dots = "·" * min(24, max(0, width - 5)) if part == 0 else ""
             text = fit(f"    {dots}", width)
             return Strip([Segment(text, base + self._style("placeholder"))], width)
@@ -522,40 +639,62 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         """A component class's style, by its name after ``message-list--``."""
         return self.get_component_rich_style(f"message-list--{name}", partial=True)
 
+    def _tag(self, row: Row) -> str:
+        """What a conversation's row says after who wrote it, such as `` (5) ▸``; empty for a
+        row of one message."""
+        if row.messages < 2:
+            return ""
+        opened = self._opened is not None and self._opened.row is row
+        return f" ({row.messages:,}) {OPEN if opened else CLOSED}"
+
     def _draw(self, row: Row, index: int, part: int, width: int, base: Style) -> Strip:
-        """Draw one of a row's two lines."""
-        key = (row.kind, row.id)
+        """Draw one of a row's two lines: one of the list's own, or, set in, a message of the
+        expanded conversation."""
+        chosen = self._chosen(row)
         if index == self.cursor:
             base = base + self._style("cursor")
-        elif key in self.selected:
+        elif chosen:
             base = base + self._style("selected")
         glyphs = self.glyphs
         unread = self._style("unread") if row.unread else Style()
         muted = base + self._style("muted")
+        indent = " " * INDENT if self._split(index)[1] is not None else ""
         if part == 0:
             if index == self.cursor:
                 mark = glyphs.cursor
             else:
-                mark = glyphs.selected if key in self.selected else " "
+                mark = glyphs.selected if chosen else " "
             star = f" {glyphs.star}" if row.starred else ""
             date = list_date(row.date, self._now(), self._tz)
-            room = width - 4 - len(star) - 1 - DATE_WIDTH - 1
+            room = width - 4 - len(indent) - len(star) - 1 - DATE_WIDTH - 1
+            tag = self._tag(row)
+            if row.senders:
+                who = ", ".join(sender(name, address) for name, address in row.senders)
+            else:
+                who = sender(row.from_name, row.from_address)
             segments = [
                 Segment(mark, base + self._style("mark")),
                 Segment(glyphs.places[row.state.place], base + self._style(_place(row))),
                 Segment(glyphs.backup if row.state.backup else " ", base + self._style("backup")),
-                Segment(" ", base),
-                Segment(fit(sender(row.from_name, row.from_address), room), base + unread),
+                Segment(" " + indent, base),
+                Segment(fit(who, max(0, room - len(tag))), base + unread),
+                Segment(tag[: max(0, room)], muted),
                 Segment(star, base + self._style("star")),
                 Segment(" " + date.rjust(DATE_WIDTH) + " ", muted),
             ]
         else:
-            room = width - 4 - 3
+            room = width - 4 - len(indent) - 3
             mark = f" {glyphs.attachment} " if row.attachment else "   "
+            place = ""
+            if indent and self._opened is not None and row.place != self._opened.home:
+                place = f"{one_line(row.place)} · "
+            place = fit(place, min(cell_len(place), max(0, room)))
             segments = [
-                Segment("    ", base),
+                Segment("    " + indent, base),
+                Segment(place, muted),
                 Segment(
-                    fit(subject(row.subject), room), (muted if not row.unread else base) + unread
+                    fit(subject(row.subject), max(0, room - cell_len(place))),
+                    (muted if not row.unread else base) + unread,
                 ),
                 Segment(mark, muted),
             ]
@@ -579,13 +718,13 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         """
         if self._count.rows == 0:
             return
-        self.cursor = max(0, min(index, self._count.rows - 1))
+        self.cursor = max(0, min(index, self.rows - 1))
         top = self.cursor * ROW_HEIGHT
         self.scroll_to_region(
             Region(0, top, max(1, self.scrollable_content_region.width), ROW_HEIGHT), animate=False
         )
         self.refresh()
-        self._want(self.cursor // PAGE_ROWS)
+        self._want(self._split(self.cursor)[0] // PAGE_ROWS)
         self._want_visible()
         self._announce()
 
@@ -594,17 +733,105 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         self.move(pages * max(1, self.size.height // ROW_HEIGHT))
 
     def toggle_selection(self) -> None:
-        """Select the cursor's row, or deselect it."""
+        """Select the cursor's row, or deselect it: a conversation's row, every message of it."""
         row = self.row_at(self.cursor)
         if row is None:
             return
-        key = (row.kind, row.id)
-        if key in self.selected:
-            self.selected.discard(key)
+        keys = set(row.keys)
+        if self._chosen(row):
+            self.selected -= keys
         else:
-            self.selected.add(key)
+            self.selected |= keys
         self.refresh()
         self.post_message(self.SelectionChanged(len(self.selected)))
+
+    def _chosen(self, row: Row) -> bool:
+        """Whether a row is selected: every message it stands for."""
+        return all(key in self.selected for key in row.keys)
+
+    # --- Conversations (#10) ------------------------------------------------------------------
+
+    def expand_conversation(self) -> bool:
+        """Show the messages of the conversation the cursor is on, below its row, in place of
+        any other's; the rows above don't move.
+
+        Returns:
+            Whether the cursor is on a conversation of more than one message.
+        """
+        top, member = self._split(self.cursor)
+        row = self.row_at(self.cursor) if member is None else None
+        if row is None or row.messages < 2 or self.source is None:
+            return False
+        if self._opened is not None and self._opened.row is row:
+            return True
+        generation = self._generation
+        self.workers.cancel_group(self, "conversation")
+        self.run_worker(
+            self._read_members(top, row, generation), group="conversation", exit_on_error=False
+        )
+        return True
+
+    async def _read_members(self, top: int, row: Row, generation: int) -> None:
+        """Read a conversation's messages on the data thread, then show them below its row."""
+        try:
+            members = await self._data.call(
+                listing.conversation_rows,
+                row.members,
+                wanted=lambda: generation == self._generation,
+            )
+        except Exception as error:  # Shown as a notification, never as a traceback.
+            if generation == self._generation:
+                why = one_line(f"Can't read this conversation: {error}")
+                self.app.notify(why, severity="error", markup=False)
+            return
+        if generation != self._generation or self.row_at(self._shown(top)) is not row:
+            return
+        before = self.current
+        self._opened = self._open(top, row, members)
+        self._place_cursor(before, self.cursor)
+        self._resize()
+        self.refresh()
+
+    def _open(self, top: int, row: Row, members: Sequence[Row]) -> _Opened:
+        """Describe an expanded conversation: its messages in the order they show, and the
+        folder its row is in, which its messages there don't name."""
+        own = (row.kind, row.id)
+        home = next((each.place for each in members if (each.kind, each.id) == own), None)
+        shown = list(reversed(members)) if self.newest_first else list(members)
+        return _Opened(top, row, shown, home)
+
+    def collapse_conversation(self) -> bool:
+        """Hide the expanded conversation's messages; the cursor goes to its row if it was on
+        one of them.
+
+        Returns:
+            Whether a conversation was expanded.
+        """
+        opened = self._opened
+        if opened is None:
+            return False
+        on_member = self._split(self.cursor)[1] is not None
+        after = self.cursor > opened.top + len(opened.members)
+        self._opened = None
+        if on_member:
+            self.cursor = opened.top
+        elif after:
+            self.cursor -= len(opened.members)
+        self._resize()
+        self.refresh()
+        self.move_to(self.cursor)
+        return True
+
+    def toggle_conversation(self) -> bool:
+        """Expand the conversation the cursor is on, or collapse it.
+
+        Returns:
+            Whether there was one.
+        """
+        opened = self._opened
+        if opened is not None and self._split(self.cursor)[0] == opened.top:
+            return self.collapse_conversation()
+        return self.expand_conversation()
 
     def deselect_all(self) -> bool:
         """Deselect every row.
@@ -640,9 +867,18 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         self._want_visible()
 
     def on_click(self, event: Click) -> None:
-        """Put the cursor on the row clicked."""
+        """Put the cursor on the row clicked; a click on a conversation's ``(5) ▸`` expands it
+        or collapses it too."""
         self.focus()
-        self.move_to((int(self.scroll_offset.y) + event.y) // ROW_HEIGHT)
+        line = int(self.scroll_offset.y) + event.y
+        self.move_to(line // ROW_HEIGHT)
+        row = self.current
+        if row is None or line % ROW_HEIGHT or self._split(self.cursor)[1] is not None:
+            return
+        star = 2 if row.starred else 0
+        end = self.scrollable_content_region.width - star - 1 - DATE_WIDTH - 1
+        if end - cell_len(self._tag(row)) <= event.x < end:
+            self.toggle_conversation()
 
 
 def _place(row: Row) -> str:
@@ -657,28 +893,44 @@ def _empty(source: Source, scope: Scope) -> str:
     return _EMPTY[scope]
 
 
-def _page(cache: Any, source: Source, scope: Scope, how: dict[str, Any]) -> list[Row]:
+def _size(cache: Any, source: Source, scope: Scope, conversations: bool) -> listing.Size:
+    """Count a folder on the data thread: :func:`mail_archive.core.listing.size`."""
+    return listing.size(cache, source, scope, conversations=conversations)
+
+
+def _page(
+    cache: Any, source: Source, scope: Scope, how: dict[str, Any], conversations: bool = True
+) -> list[Row]:
     """Read a page on the data thread: :func:`mail_archive.core.listing.page`."""
-    return listing.page(cache, source, scope, limit=PAGE_ROWS, **how)
+    return listing.page(cache, source, scope, limit=PAGE_ROWS, conversations=conversations, **how)
 
 
-def _last_page(cache: Any, source: Source, scope: Scope, count: int) -> list[Row]:
+def _last_page(
+    cache: Any, source: Source, scope: Scope, count: int, conversations: bool = True
+) -> list[Row]:
     """Read the folder's last page on the data thread: :func:`listing.last_page`."""
-    return listing.last_page(cache, source, scope, limit=max(1, count))
+    return listing.last_page(cache, source, scope, limit=max(1, count), conversations=conversations)
 
 
 def _pages_again(
-    cache: Any, source: Source, scope: Scope, numbers: list[int]
-) -> tuple[listing.Size, dict[int, list[Row]]]:
+    cache: Any,
+    source: Source,
+    scope: Scope,
+    numbers: list[int],
+    conversations: bool = True,
+    opened: int | None = None,
+) -> tuple[listing.Size, dict[int, list[Row]], tuple[int, Row, list[Row]] | None]:
     """Count a folder and read some of its pages on the data thread, on one snapshot: each by
-    keyset from the one before it when that one is full, else by its offset.
+    keyset from the one before it when that one is full, else by its offset; and the messages
+    of the expanded conversation, by its thread, when the pages still hold its row.
 
     Returns:
-        The folder's size, and the pages it still has, by number.
+        The folder's size, the pages it still has, by number, and the expanded conversation's
+        row, where it is among the list's own rows, and its messages; or None.
     """
     pages: dict[int, list[Row]] = {}
     with read_transaction(cache):
-        size = listing.size(cache, source, scope)
+        size = listing.size(cache, source, scope, conversations=conversations)
         for number in numbers:
             if number * PAGE_ROWS >= size.rows:
                 break
@@ -689,5 +941,11 @@ def _pages_again(
                 how = {}
             else:
                 how = {"offset": number * PAGE_ROWS, "size": size}
-            pages[number] = _page(cache, source, scope, how)
-    return size, pages
+            pages[number] = _page(cache, source, scope, how, conversations)
+        if opened is not None:
+            for number, rows in pages.items():
+                for offset, row in enumerate(rows):
+                    if row.thread == opened and row.messages > 1:
+                        members = listing.conversation_rows(cache, row.members)
+                        return size, pages, (number * PAGE_ROWS + offset, row, members)
+    return size, pages, None
