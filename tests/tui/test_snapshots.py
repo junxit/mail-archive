@@ -51,7 +51,7 @@ def test_a_search_in_the_list(
         await pilot.press("slash", *"is:starred", "enter")
         await settle(pilot)
 
-    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    demo = copy_demo(demo_mailbox, tmp_path / "demo", servers=True)  # The reader fetches the hit.
     assert snap_compare(app_on(demo), terminal_size=SIZE, run_before=search)
 
 

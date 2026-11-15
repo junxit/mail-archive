@@ -35,6 +35,7 @@ from mail_archive.core.sync import LOCK_DIR, account_lock
 from mail_archive.core.vault import VaultGone, open_vault, vault_lock
 from mail_archive.credentials import CredentialError
 from mail_archive.demo.mailbox import DemoMailbox
+from mail_archive.tui import app as tui_app
 from mail_archive.tui import archiving, syncing
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.archiving import ArchiveRequest
@@ -82,6 +83,19 @@ def no_flush_to_the_disk(monkeypatch: pytest.MonkeyPatch) -> None:
     an archive of a thousand messages takes a second or two, and its thread competes with the
     UI's for the CPU all the time, as it would with a fast disk."""
     monkeypatch.setattr(vault_module, "full_fsync", lambda descriptor: None)
+
+
+@pytest.fixture(autouse=True)
+def reader_aside(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the reader (#8) from fetching and indexing what the cursor lands on: the calls these
+    tests count on a server, and hold at a gate, are the jobs' alone, and so are the bodies
+    they find indexed."""
+
+    def offline(app: MailArchiveApp, account_id: str) -> None:
+        raise ImapConnectionError("the reader stays offline in these tests")
+
+    monkeypatch.setattr(MailArchiveApp, "_open_session", offline)
+    monkeypatch.setattr(tui_app, "index_opened", lambda cache, where, raw: False)
 
 
 def with_servers(demo: DemoMailbox, root: Path) -> Iterator[DemoMailbox]:
