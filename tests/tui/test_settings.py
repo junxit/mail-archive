@@ -347,7 +347,8 @@ async def test_an_account_added_in_the_tui_is_the_one_account_add_writes(
     once."""
     configure_logging(data_dir(), verbose=True)
     backends = own_backends()
-    app = MailArchiveApp(backends, config_of(backends), now=lambda: NOW, tz=UTC)
+    # Without live updates (#13), which would log in to the new account's real server.
+    app = MailArchiveApp(backends, config_of(backends), now=lambda: NOW, tz=UTC, live=False)
     seen: list[str] = []
     async with app.run_test(size=SIZE, notifications=True) as pilot:
         screen = await open_form(pilot)
