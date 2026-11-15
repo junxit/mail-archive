@@ -2,7 +2,9 @@
 
 The table is one text of fixed columns rather than a Rich table: the screen opens on the UI
 thread, and a Rich table of every action is laid out several times as it is drawn, which takes
-most of the 50 ms a handler may (#29's test of the UI thread).
+most of the 50 ms a handler may (#29's test of the UI thread). It is laid out for the width it
+is drawn at: when that is narrower than the table, as at 80 columns, the descriptions are cut
+short, so that each key and each name in ``[keys]`` still shows whole.
 """
 
 from typing import Any
@@ -18,6 +20,54 @@ from mail_archive.tui.text import NARROW
 
 #: The table's headings.
 HEADINGS = ("Keys", "Does", "Where", "Name in [keys]")
+
+#: The column that gives up room when the table is drawn narrower than it is: the descriptions.
+SHRINKS = HEADINGS.index("Does")
+
+
+class KeysTable(Static):
+    """The table: a line each, in columns as wide as their widest cell, two spaces apart, the
+    descriptions cut short when it is drawn narrower than that.
+
+    Attributes:
+        rows: The headings, then a row for each action.
+    """
+
+    def __init__(self, rows: list[tuple[Text, ...]], **options: Any) -> None:
+        """Make the table.
+
+        Args:
+            rows: The headings, then a row for each action.
+            **options: Textual's widget options.
+        """
+        super().__init__(**options)
+        self.rows = rows
+
+    def render(self) -> Text:
+        """Lay the table out for its width, which Textual draws it at again as it changes.
+
+        Returns:
+            The table.
+        """
+        widths = [max(row[column].cell_len for row in self.rows) for column in range(len(HEADINGS))]
+        over = 1 + sum(widths) + 2 * (len(widths) - 1) - self.size.width
+        if self.size.width and over > 0:  # A width of 0 is before the first layout.
+            widths[SHRINKS] = max(widths[SHRINKS] - over, 0)
+        table = Text()
+        for number, row in enumerate(self.rows):
+            line = Text(" ")
+            for column, cell in enumerate(row):
+                shown = cell
+                if cell.cell_len > widths[column]:
+                    shown = cell.copy()
+                    shown.truncate(widths[column], overflow="ellipsis")
+                line.append_text(shown)
+                if column < len(row) - 1:
+                    line.append(" " * (widths[column] - shown.cell_len + 2))
+            if number:
+                table.append("\n")
+            table.append_text(line)
+        return table
 
 
 class HelpScreen(ModalScreen[None]):
@@ -60,15 +110,15 @@ class HelpScreen(ModalScreen[None]):
         """
         with VerticalScroll() as scroll:
             scroll.border_title = "Keys"
-            yield Static(self.table(), id="keys")
+            yield KeysTable(self.rows(), id="keys")
             yield Static(self.note(), id="keys-note")
 
-    def table(self) -> Text:
-        """Build the table: each action's keys, name, description and where they work, a line
-        each, in columns as wide as their widest cell, two spaces apart.
+    def rows(self) -> list[tuple[Text, ...]]:
+        """The table's rows: the headings, then each action's keys, description, where they
+        work and name.
 
         Returns:
-            The table.
+            The rows.
         """
         rows: list[tuple[Text, ...]] = [tuple(Text(heading, style="bold") for heading in HEADINGS)]
         for action in ACTIONS:
@@ -89,18 +139,7 @@ class HelpScreen(ModalScreen[None]):
                 Text(""),
             )
         )
-        widths = [max(row[column].cell_len for row in rows) for column in range(len(HEADINGS))]
-        table = Text()
-        for number, row in enumerate(rows):
-            line = Text(" ")
-            for column, cell in enumerate(row):
-                if column:
-                    line.append(" " * (widths[column - 1] - row[column - 1].cell_len + 2))
-                line.append_text(cell)
-            if number:
-                table.append("\n")
-            table.append_text(line)
-        return table
+        return rows
 
     def note(self) -> Text:
         """Say how chords and overrides work, and how a narrow terminal shows the panes.

@@ -42,6 +42,7 @@ from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui import configuring
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.configuring import AccountAdded, LoginTested, NewAccount
+from mail_archive.tui.keys import ACTIONS
 from mail_archive.tui.screens.add_account import AddAccountScreen
 from mail_archive.tui.screens.settings import SettingsScreen
 from mail_archive.tui.theme import (
@@ -724,6 +725,23 @@ async def test_at_80_columns_the_list_and_the_reader_take_turns(demo_mailbox: De
         assert shown_panes(app) == ["sidebar-pane", "reader"] and app.focused is reader
         await pilot.press("backslash")
         assert shown_panes(app) == ["reader"] and app.focused is reader
+
+
+async def test_at_80_columns_the_keys_screen_shows_each_name_in_keys_whole(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """At 80 columns the ``?`` screen's table fits: the long descriptions are cut short, so that
+    each key, and each name in [keys], at the end of its row, shows whole."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=(NARROW_SIZE[0], 60)) as pilot:  # Tall enough for every row.
+        await settle(pilot)
+        await pilot.press("question_mark")
+        await pilot.pause()
+        text = "\n".join(screen_text(app))
+    for action in ACTIONS:
+        assert re.search(rf"  {re.escape(action.name)} *│$", text, re.MULTILINE), action.name
+    assert re.search(r"j, ↓ +Next message or folder +List, sidebar", text)
+    assert re.search(r"⏎, space +Show or hide quoted text …  Reader", text)
 
 
 async def test_the_layout_follows_the_terminals_width(demo_mailbox: DemoMailbox) -> None:
