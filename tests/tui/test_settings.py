@@ -672,6 +672,42 @@ def test_a_retired_id_is_added_back_only_for_its_own_user_and_server(
     assert [account.id for account in config_of(backends).accounts] == ["personal", "work"]
 
 
+@pytest.mark.parametrize("first", ["add", "look"])
+def test_a_look_saved_and_an_account_added_at_once_keep_both(
+    first: str, memory_keyring: MemoryKeyring, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A look's save and an add that run at once take turns: the second waits for the first to
+    write the config file, then edits what it wrote. Neither writes the file as it read it over
+    the other's edit, which would drop the look, or the account and keep its password."""
+    bodies = {
+        "add": partial(configuring.add, backends=own_backends(), new=NewAccount(PERSONAL, SECRET)),
+        "look": partial(configuring.save, backends=own_backends(), settings={"theme": "light"}),
+    }
+    told = {kind: Recorder() for kind in bodies}
+
+    def run(kind: str) -> None:
+        run_body(told[kind], Job(kind, kind), bodies[kind])  # type: ignore[arg-type]
+
+    second = threading.Thread(target=run, args=("look" if first == "add" else "add",))
+    real = config_module._save
+
+    def held(*args: object, **options: object) -> None:
+        if second.ident is None:  # The first job's write, of the file as it read it.
+            second.start()
+            second.join(0.5)  # Time for the second to edit the file meanwhile, if it may.
+        real(*args, **options)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(config_module, "_save", held)
+    run(first)
+    second.join(10)
+    assert not second.is_alive() and told["add"].notes == told["look"].notes == []
+    (added,) = [message for message in told["add"].messages if isinstance(message, AccountAdded)]
+    assert added.problem is None
+    kept = config_of(own_backends())
+    assert ([one.id for one in kept.accounts], kept.theme) == (["personal"], "light")
+    assert memory_keyring.passwords == {("mail-archive", "personal"): SECRET}
+
+
 def test_the_connection_tests_body_says_why_a_login_fails(demo_mailbox: DemoMailbox) -> None:
     """A login that fails is said on one line, inert; an account with a password_cmd is tested
     with its command's password, as account test does, so none is handed over."""

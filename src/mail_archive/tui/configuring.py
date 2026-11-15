@@ -14,6 +14,9 @@ says what the server has, as ``mail-archive account test`` does
 (:func:`mail_archive.cli._account_test`), through the run's read-only sessions; with a typed
 password, it logs in with that, so nothing is saved before the user adds the account.
 
+**One edit at a time.** A look's save and an add each read the config file, then write it,
+holding one lock, so that neither writes the file as it read it over the other's edit.
+
 **Passwords never show** (D7, D16). A typed password travels in a :class:`NewAccount`, whose
 repr leaves it out, and goes only to the store or to the login. What a failure says comes from
 the server, the store or the config, never quoting it, and reaches the screen on one line as
@@ -29,6 +32,7 @@ import contextlib
 import dataclasses
 import logging
 import sqlite3
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
@@ -52,6 +56,10 @@ from mail_archive.tui.text import one_line
 from mail_archive.tui.work import Reporter
 
 logger = logging.getLogger(__name__)
+
+#: Held while a job reads, then writes, the config file: a look saved and an account added at
+#: once would each write the file as it read it, and drop the other's edit.
+_CONFIG_LOCK = threading.Lock()
 
 #: What adding an account, or testing its login, can expect to go wrong: each says why.
 _EXPECTED = (ConfigError, CredentialError, ImapError, VaultError, DatabaseError, sqlite3.Error)
@@ -148,12 +156,13 @@ def save(reporter: Reporter, *, backends: Backends, settings: Mapping[str, str])
         settings: The settings to save, such as ``{"theme": "light"}``.
     """
     try:
-        save_look(
-            settings,
-            backends.config_path,
-            default_vault=backends.default_vault,
-            required=backends.config_required,
-        )
+        with _CONFIG_LOCK:
+            save_look(
+                settings,
+                backends.config_path,
+                default_vault=backends.default_vault,
+                required=backends.config_required,
+            )
     except ConfigError as error:
         reporter.note(f"Couldn't save the settings: {error}", "error")
 
@@ -191,7 +200,8 @@ def add(reporter: Reporter, *, backends: Backends, new: NewAccount) -> None:
     """
     account = new.account
     try:
-        config, resumed = _add(backends, new)
+        with _CONFIG_LOCK:  # From the check to the add, or the password taken back.
+            config, resumed = _add(backends, new)
     except _EXPECTED as error:
         logger.info("adding %s failed: %s", account.id, type(error).__name__)
         reporter.post(AccountAdded(account, problem=one_line(str(error) or type(error).__name__)))
