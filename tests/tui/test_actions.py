@@ -24,6 +24,7 @@ from textual import events
 from textual.pilot import Pilot
 
 from mail_archive.config import Account
+from mail_archive.core import search as search_module
 from mail_archive.core import vault as vault_module
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
 from mail_archive.core.imap import ImapConnectionError
@@ -42,6 +43,7 @@ from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.widgets.reader import ReaderPane
 from mail_archive.tui.widgets.search_box import SearchBox
 from mail_archive.tui.widgets.sidebar import Sidebar
+from mail_archive.tui.widgets.status_bar import StatusBar
 from mail_archive.tui.work import Job, JobEnded, JobNote, Reporter, run_body
 from tests.conftest import DEMO_SEED, DEMO_SIZE, copy_demo
 from tests.tui.helpers import SIZE, app_on, config_of, screen_text, settle
@@ -49,6 +51,10 @@ from tests.tui.test_app import CONTROLS
 
 #: The big demo's size: its All Mail holds more than 1,000 messages that aren't archived.
 BIG = 3_000
+
+#: How many files a batch of indexing reads, in the tests that stop it: fewer than index_vault()'s
+#: own, so that the shared demo's mail takes many batches.
+INDEX_BATCH = 10
 
 #: The repository's root, where ``python -m tests...`` finds the tests' modules.
 ROOT = Path(__file__).resolve().parents[2]
@@ -117,6 +123,52 @@ class Gate:
         """Wait at the gate, on the job's thread."""
         self.reached.set()
         assert self.opened.wait(60), "the test never opened the gate"
+
+
+class Reads:
+    """Stands in for indexing's reads of vault files: counts them, holds the next at a gate
+    after :meth:`hold`, and while ``slow`` is set takes 20 ms over each, so that the rest of the
+    indexing would take seconds, as on a big vault."""
+
+    def __init__(self) -> None:
+        """Count none yet."""
+        self.count = 0
+        self.slow = threading.Event()
+        self._real = search_module.read_file
+        self._gate: Gate | None = None
+
+    def hold(self) -> Gate:
+        """Have the next read wait at a gate, on the job's thread.
+
+        Returns:
+            The gate, closed.
+        """
+        self._gate = Gate()
+        return self._gate
+
+    def __call__(self, path: Path) -> bytes:
+        """Read a file, as the job's thread does."""
+        self.count += 1
+        gate, self._gate = self._gate, None
+        if gate is not None:
+            gate()
+        if self.slow.is_set():
+            time.sleep(0.02)
+        return self._real(path)
+
+
+@pytest.fixture
+def reads(monkeypatch: pytest.MonkeyPatch) -> Reads:
+    """Watch indexing's reads, with batches of :data:`INDEX_BATCH`.
+
+    Returns:
+        What indexing reads.
+    """
+    watched = Reads()
+    monkeypatch.setattr(search_module, "read_file", watched)
+    batches = partial(search_module.index_vault, batch_size=INDEX_BATCH)
+    monkeypatch.setattr(archiving, "index_vault", batches)
+    return watched
 
 
 async def until(
@@ -195,6 +247,12 @@ def archive_jobs(demo: DemoMailbox) -> list[tuple[int, str, int, int]]:
         ).fetchall()
 
 
+def bodies(demo: DemoMailbox) -> int:
+    """How many bodies the search index holds."""
+    with closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        return cache.execute("SELECT count(*) FROM bodies").fetchone()[0]
+
+
 # --- Archive -------------------------------------------------------------------------------------
 
 
@@ -242,10 +300,12 @@ async def test_cancel_stops_the_job_cleanly_and_a_rerun_finishes_it_without_dupl
     small: DemoMailbox,
 ) -> None:
     """ctrl+x stops an archive after its batch; the job is cancelled, what it archived stays,
-    and e on the same folder archives the rest once, with no message twice in the vault."""
+    and nothing is indexed. e on the same folder archives the rest once, with no message twice
+    in the vault, and indexes it all."""
     gate = Gate()
     small.servers["personal"].before("fetch_messages", gate, nth=2)
     before = vault_rows(small, "personal")
+    assert bodies(small) == 0  # The demo archives without indexing.
     app = app_on(small)
     app.archive_batch_size = 10
     async with app.run_test(size=SIZE, notifications=True) as pilot:
@@ -263,6 +323,7 @@ async def test_cancel_stops_the_job_cleanly_and_a_rerun_finishes_it_without_dupl
         )
         (first,) = archive_jobs(small)
         assert first[1:] == (JobState.CANCELLED, 20, first[3]) and first[3] > 20
+        assert bodies(small) == 0
         await pilot.press("e")
         await until(pilot, lambda: "archive" not in app.jobs, "the rerun")
         await settle(pilot)
@@ -274,6 +335,66 @@ async def test_cancel_stops_the_job_cleanly_and_a_rerun_finishes_it_without_dupl
     assert len(after) == len(before) + 20 + rest
     assert len({row[:3] for row in after}) == len(after)  # No message twice.
     assert len({row[3] for row in after}) == len(after)  # No bytes twice.
+    assert bodies(small) > 0
+
+
+async def test_ctrl_x_while_an_archive_indexes_ends_the_job_promptly(
+    small: DemoMailbox, reads: Reads
+) -> None:
+    """ctrl+x once an archive has saved its mail and indexes it for search stops the indexing
+    after the batch in hand, which is kept, so the job ends at once, though the rest would take
+    seconds. The next search indexes the rest, even after an earlier search had indexed."""
+    app = app_on(small)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        app._indexed = True  # As after an earlier search: the next wouldn't index again.
+        await to_folder(pilot, app, "personal", "[Gmail]/All Mail")
+        gate = reads.hold()
+        await pilot.press("e")
+        await until(pilot, gate.reached.is_set, "the indexing after the archive")
+        await until(pilot, lambda: any(n.startswith("Archived ") for n in notes(app)), "its note")
+        held = reads.count
+        reads.slow.set()
+        await pilot.press("ctrl+x")
+        assert "stopping" in screen_text(app)[-1]
+        gate.opened.set()
+        await until(pilot, lambda: "archive" not in app.jobs, "the stopped job", seconds=2)
+        reads.slow.clear()
+        assert reads.count - held < INDEX_BATCH  # The rest of its batch, no more.
+        await settle(pilot)
+        assert notes(app)[-1] == "Indexing for search stopped; the next search indexes the rest."
+        assert app.query_one(StatusBar).progress is None
+        await pilot.press("l", "slash", *"state:vault", "enter")
+        await until(pilot, lambda: app._indexed, "the search's indexing")
+        await settle(pilot)
+    searched = reads.count
+    reporter = Reporter(Recorder(), Job("index", "Indexing"))  # type: ignore[arg-type]
+    archiving.index(reporter, small.backends, small.vault_root)
+    assert reads.count == searched  # The search left nothing to index.
+
+
+async def test_quitting_while_an_archive_indexes_ends_the_app_promptly(
+    small: DemoMailbox, reads: Reads
+) -> None:
+    """q while an archive indexes for search stops the indexing after the batch in hand, so the
+    run ends at once, though the rest would take seconds: as app.run() returns, asyncio waits
+    for every thread of its default executor, the job's included."""
+    app = app_on(small)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await to_folder(pilot, app, "personal", "[Gmail]/All Mail")
+        gate = reads.hold()
+        await pilot.press("e")
+        await until(pilot, gate.reached.is_set, "the indexing after the archive")
+        held = reads.count
+        reads.slow.set()
+        await pilot.press("q")
+    gate.opened.set()
+    started = time.monotonic()
+    await asyncio.wait_for(asyncio.get_running_loop().shutdown_default_executor(), timeout=60)
+    took = time.monotonic() - started
+    assert took < 2, f"the run took {took:.1f} s to end"
+    assert reads.count - held < INDEX_BATCH  # The rest of its batch, no more.
 
 
 async def test_e_archives_the_cursors_message_or_the_selection(small: DemoMailbox) -> None:

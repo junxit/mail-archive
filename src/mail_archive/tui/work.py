@@ -15,8 +15,8 @@ screen's mail again. Every text a job sends is shown on one line, as plain text,
 notes that give the reason; :func:`run_body` turns anything else into one too.
 
 **Cancelling.** :meth:`Job.stop` sets the job's event, which the body checks between steps,
-such as an archive between batches. The app stops every job as it exits, so that none keeps
-the process waiting for longer than a step.
+such as an archive, and its indexing for search, between batches. The app stops every job as
+it exits, so that none keeps the process waiting for longer than a step.
 
 **For #9 and #13.** Server writes and live updates are jobs too: a body, its progress, its
 notes, and the refresh that :class:`JobEnded` brings.

@@ -747,7 +747,9 @@ class MailArchiveApp(App[None]):
         job = message.job
         if self.jobs.get(job.kind) is job:
             del self.jobs[job.kind]
-        if job.kind == "index":
+        if job.stopping and job.kind in ("archive", "index"):
+            self._indexed = False  # Its indexing may be cut short; the next search does the rest.
+        elif job.kind == "index":
             self._indexed = True
         self._show_jobs()
         self.refresh_mail()

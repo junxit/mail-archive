@@ -12,7 +12,8 @@ progress in the status bar and what it did in notifications:
    (:func:`~mail_archive.core.jobs.run_archive`), which stops between batches once the job is
    asked to stop. A stopped job is cancelled; what it archived stays archived, and the next
    ``e`` on the same mail journals the rest in a new job, so nothing is archived twice.
-3. Outside the lock, it indexes what it archived for search.
+3. Outside the lock, it indexes what it archived for search, unless the job was asked to stop,
+   which stops the indexing too, after its batch; the next archive or search indexes the rest.
 
 Nothing here can change a server: the session is read-only (D9, invariant 7).
 """
@@ -49,6 +50,10 @@ from mail_archive.tui.text import count, size
 from mail_archive.tui.work import Reporter, Severity
 
 logger = logging.getLogger(__name__)
+
+
+class _Stopped(Exception):
+    """Raised from indexing's progress callback to stop it, between its batches."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -297,6 +302,9 @@ def _index(
     """Index archived mail for search, best-effort, as the archive command does: a failure
     costs only the search of that mail, and the next archive or search tries again.
 
+    Once the job is asked to stop, it indexes nothing more: it doesn't start, or it stops after
+    the batch in hand, which is kept, and the next archive or search indexes the rest.
+
     Args:
         reporter: The job's reporter.
         cache: The header cache.
@@ -305,11 +313,18 @@ def _index(
     """
 
     def show(event: IndexProgress) -> None:
+        if reporter.stopping and event.done < event.total:
+            raise _Stopped  # After the batch's commit: index_vault keeps what it did.
         reporter.progress(f"Indexing for search {event.done:,}/{event.total:,}")
 
+    if reporter.stopping:
+        return
     try:
         with attach_vault(cache, vault):
             result = index_vault(cache, vault, account=account, progress=show)
+    except _Stopped:
+        reporter.note("Indexing for search stopped; the next search indexes the rest.", "warning")
+        return
     except Exception as error:  # Whatever it is, the archive stands.
         logger.warning("indexing archived mail for search failed: %s", type(error).__name__)
         reporter.note(

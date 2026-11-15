@@ -180,7 +180,8 @@ The TUI:
 - **Search** (`/`) opens a box above the list; `enter` runs the query, with the syntax of
   `mail-archive search` (below), over every account, and the newest 400 messages that match
   fill the list. `esc` gives the folder back. The first search indexes the archived mail that
-  isn't indexed yet, so that its bodies can be found.
+  isn't indexed yet, so that its bodies can be found; once `ctrl+x` has stopped an archive or
+  that indexing, the next search does the rest.
 - **Sync** (`ctrl+r`) brings every account up to date, as `mail-archive sync` does. While
   another `mail-archive` syncs an account, the TUI says so and leaves that account to it.
 - **Up to date.** Every two seconds the TUI looks for changes another process made, such as a

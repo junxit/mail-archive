@@ -868,10 +868,11 @@ message from a label folder only removes the label, so the mail stays in All Mai
 - **Actions run as jobs** (`tui/work.py`): `e` archives and `ctrl+r` sweeps every account, each
   on a thread worker, through the read-only session, with progress and the cancel key
   (`ctrl+x`) in the status bar and notifications for what it did or why it couldn't. A
-  cancelled archive job stays cancelled; `e` again journals the rest in a new job. After a
-  complete sweep, the TUI's sync marks renumbered folders, links archived mail by its bytes,
-  then records what left the server, as the sync command does (§5.5). #9's writes and #13's
-  live updates are jobs too.
+  cancelled archive job stays cancelled; `e` again journals the rest in a new job. Stopping
+  an archive stops its indexing for search too, after the batch in hand, and the next search
+  indexes what was left. After a complete sweep, the TUI's sync marks renumbered folders,
+  links archived mail by its bytes, then records what left the server, as the sync command
+  does (§5.5). #9's writes and #13's live updates are jobs too.
 - **Search** (`/`) opens a box above the list; the query runs on the data thread over every
   account, and the newest 400 hits fill the list in place of the folder until `Esc`.
 - **Refresh.** Every 2 seconds the data thread compares both databases' `PRAGMA data_version`
