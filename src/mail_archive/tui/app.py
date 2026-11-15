@@ -47,6 +47,12 @@ connection per account apart from sync's (D6), and indexes it for search on the 
 refreshing as new mail is synced, and syncs every account every ``sync_minutes``, with
 :meth:`MailArchiveApp.start_sync`, the job ``ctrl+r`` starts too.
 
+**Retired accounts (#92).** After the config file's accounts, the sidebar lists each retired
+one whose mail the vault holds (D7), marked retired, with the folders the vault holds its mail
+from (:func:`~mail_archive.core.listing.retired_folders`). Its mail opens from the vault alone:
+nothing logs in to its server, syncs it, watches it or archives it, since all of those take the
+config file's accounts.
+
 **Narrow terminals (#30).** Below :data:`NARROW` columns, the reader takes the list's place:
 ``Enter`` opens the cursor's message, and ``Esc`` goes back to the list; the sidebar hides,
 and ``\\`` shows it beside the one that shows. ``\\`` hides and shows it at any width, and
@@ -105,7 +111,7 @@ from mail_archive.core.opening import (
     open_message,
 )
 from mail_archive.core.search import Query, QueryError, parse_query
-from mail_archive.core.vault import MAILDIR
+from mail_archive.core.vault import MAILDIR, RetiredAccount
 from mail_archive.tui import archiving, configuring, syncing
 from mail_archive.tui.archiving import ArchiveRequest
 from mail_archive.tui.commands import ActionCommands
@@ -395,10 +401,7 @@ class MailArchiveApp(App[None]):
         messages.show(None, self.scope, note="Loading…")
         try:
             await self.data.ready()
-            entries = []
-            for account in self.config.accounts:
-                folders = await self.data.call(listing.account_folders, account.id)
-                entries.append(AccountFolders(account, folders))
+            entries = await self._read_accounts()
         except DataUnavailable as error:
             self._unavailable(f"Can't read the mail: {error}")
             return
@@ -419,6 +422,26 @@ class MailArchiveApp(App[None]):
             self.open_folder(first)
         else:
             messages.show(None, self.scope, note=self._no_folder())
+
+    async def _read_accounts(self) -> list[AccountFolders]:
+        """Read the sidebar's accounts on the data thread: the config file's, each with its
+        folders, then each retired one whose mail the vault holds (D7), with the folders it
+        holds mail from, but for an id the file lists again, which is listed once, as the
+        file's.
+
+        Returns:
+            The accounts, in the sidebar's order.
+        """
+        accounts = self.config.accounts
+        entries = [
+            AccountFolders(account, await self.data.call(listing.account_folders, account.id))
+            for account in accounts
+        ]
+        listed = {account.id for account in accounts}
+        for retired, folders in await self.data.call(listing.retired_folders):
+            if retired.account not in listed:
+                entries.append(AccountFolders(retired, folders))
+        return entries
 
     def _no_folder(self) -> str:
         """What the list says while no account has a folder: how to add one, or to sync."""
@@ -479,10 +502,12 @@ class MailArchiveApp(App[None]):
         )
 
     def _title(self, folder: Folder) -> None:
-        """Name a folder and its account above the list."""
+        """Name a folder and its account above the list, and say so of a retired one (D7)."""
         account = self._account(folder.account)
         name = one_line(folder.path[-1] if folder.path else folder.name)
-        owner = one_line(account.name) if account is not None else folder.account
+        owner = one_line(account.name) if account is not None else one_line(folder.account)
+        if folder.source is not None and folder.source.retired:
+            owner += " (retired)"
         self.query_one("#list-pane").border_title = Text(f"{name} · {owner}")
 
     async def _read_header(self, folder: Folder) -> None:
@@ -548,7 +573,7 @@ class MailArchiveApp(App[None]):
         else:
             return None
         account = self._account(account_id)
-        owner = one_line(account.name) if account is not None else account_id
+        owner = one_line(account.name) if account is not None else one_line(account_id)
         return f"{one_line(folder)} · {owner}"
 
     def _account_name(self, account: Account) -> str:
@@ -628,16 +653,20 @@ class MailArchiveApp(App[None]):
         Returns:
             The message, why it couldn't be opened, or None when the reader moved on first.
         """
+        # Nothing logs in for an account the config doesn't list, as a retired one (D7).
+        listed = self._account(where.account) is not None
         try:
             opened = open_message(
                 where,
                 maildir=self.config.vault / MAILDIR,
                 bodies=self.bodies,
-                fetch=partial(self.foreground.fetch, wanted=wanted),
+                fetch=partial(self.foreground.fetch, wanted=wanted) if listed else None,
             )
         except Skipped:
             return None
         except Unavailable as error:
+            if not listed and error.offline:  # Only on a server that nothing reads.
+                return Problem("its account isn't in the config file, so its server isn't read")
             return Problem(str(error), offline=error.offline)
         try:
             rendered = render(opened.raw, prefer_html=self.config.prefer_html)
@@ -745,8 +774,8 @@ class MailArchiveApp(App[None]):
         """Open the current account's INBOX, Sent or Drafts."""
         account_id = self.folder.account if self.folder is not None else None
         if account_id is None and self._accounts:
-            account_id = self._accounts[0].account.id
-        entry = next((e for e in self._accounts if e.account.id == account_id), None)
+            account_id = self._accounts[0].id
+        entry = next((e for e in self._accounts if e.id == account_id), None)
         if entry is None:
             return
         use = _ROLES[role]
@@ -760,8 +789,7 @@ class MailArchiveApp(App[None]):
             None,
         )
         if found is None:
-            name = one_line(entry.account.name) or entry.account.id
-            self.notify(f"{name} has no {role.title()} folder.", markup=False)
+            self.notify(f"{entry.name} has no {role.title()} folder.", markup=False)
             return
         self.open_folder(found)
 
@@ -934,6 +962,8 @@ class MailArchiveApp(App[None]):
             if isinstance(data, Account):
                 name = self._account_name(data)
                 return [ArchiveRequest(data, name, name)]
+            if isinstance(data, RetiredAccount):  # Nothing reads its server (D7).
+                return f"Nothing to archive from {one_line(data.account)}: it's retired."
             if isinstance(data, Folder) and data.source is not None:
                 return self._folder_request(data)
             return "Nothing to archive there: put the sidebar's cursor on a folder or account."
@@ -969,9 +999,11 @@ class MailArchiveApp(App[None]):
         """Archive a folder: by its name; a Gmail view, by its rows (D2)."""
         account = self._account(folder.account)
         source = folder.source
-        owner = self._account_name(account) if account is not None else folder.account
+        owner = self._account_name(account) if account is not None else one_line(folder.account)
         label = f"{one_line(folder.name)} · {owner}"
         short = one_line(folder.path[-1] if folder.path else folder.name)
+        if source is not None and source.retired:
+            return f"Nothing to archive from {label}: its account is retired."
         if account is None or source is None:
             return f"Nothing to archive from {label}: its account isn't in the config file."
         if source.server_folder is None:
@@ -1343,10 +1375,7 @@ class MailArchiveApp(App[None]):
             # First, as a poll would: a vault a job made is attached, and what is read now
             # isn't read again on the next poll.
             await self.data.call(self.data.changed)
-            entries = [
-                AccountFolders(account, await self.data.call(listing.account_folders, account.id))
-                for account in self.config.accounts
-            ]
+            entries = await self._read_accounts()
         except Exception as error:  # Shown as a notification, never as a traceback.
             self.notify(one_line(f"Can't read the mail: {error}"), severity="error", markup=False)
             return

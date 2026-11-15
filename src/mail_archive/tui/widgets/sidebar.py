@@ -1,5 +1,6 @@
 """The sidebar: each account, with its color and unread count, its folder tree, and the scope
-switch (docs/PLAN.md §6.1).
+switch (docs/PLAN.md §6.1). After the config file's accounts come the retired ones whose mail
+the vault holds (D7), each marked retired, with the folders the vault holds its mail from.
 
 Folder names come from the server or the vault, so every label is built as Rich ``Text`` from
 :func:`~mail_archive.tui.text.one_line`, never as markup (D20): :class:`Sidebar` reads a plain
@@ -20,10 +21,14 @@ from textual.widgets.tree import TreeNode
 
 from mail_archive.config import Account
 from mail_archive.core.listing import Folder, Scope
+from mail_archive.core.vault import RetiredAccount
 from mail_archive.tui.text import one_line
 
 #: What the account's own row is called in the tree when it has no folders yet.
 NOT_SYNCED = "not synced yet: run mail-archive sync"
+
+#: What a node holds: its folder, its account, or None for a level with no folder of its own.
+type NodeData = Folder | Account | RetiredAccount | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,12 +36,33 @@ class AccountFolders:
     """An account and its folders, for the sidebar.
 
     Attributes:
-        account: The account, from the config file.
-        folders: Its folders, as :func:`mail_archive.core.listing.account_folders` lists them.
+        account: The account, from the config file; or a retired one's record (D7), as
+            :func:`mail_archive.core.listing.retired_folders` lists it, with no config entry.
+        folders: Its folders, as :func:`mail_archive.core.listing.account_folders` lists them;
+            a retired account's, as :func:`~mail_archive.core.listing.retired_folders` does.
     """
 
-    account: Account
+    account: Account | RetiredAccount
     folders: Sequence[Folder]
+
+    @property
+    def id(self) -> str:
+        """The account's id."""
+        account = self.account
+        return account.account if isinstance(account, RetiredAccount) else account.id
+
+    @property
+    def retired(self) -> bool:
+        """Whether the account is retired (D7): read from the vault alone."""
+        return isinstance(self.account, RetiredAccount)
+
+    @property
+    def name(self) -> str:
+        """What the app calls the account, safe to draw: its name, else its id."""
+        account = self.account
+        if isinstance(account, RetiredAccount):
+            return one_line(account.account)
+        return one_line(account.name) or account.id
 
     @property
     def unread(self) -> int:
@@ -44,12 +70,13 @@ class AccountFolders:
         return next((folder.unread for folder in self.folders if folder.is_inbox), 0)
 
 
-class Sidebar(Tree[Folder | Account | None]):
+class Sidebar(Tree[NodeData]):
     """The accounts and their folder trees.
 
     Each node's data is its :class:`~mail_archive.core.listing.Folder`, its account's
-    :class:`~mail_archive.config.Account`, or None for a level that holds no folder of its own.
-    Moving the cursor onto a folder opens it.
+    :class:`~mail_archive.config.Account`, a retired account's
+    :class:`~mail_archive.core.vault.RetiredAccount`, or None for a level that holds no folder
+    of its own. Moving the cursor onto a folder opens it.
     """
 
     DEFAULT_CSS = """
@@ -83,9 +110,9 @@ class Sidebar(Tree[Folder | Account | None]):
         super().__init__("Accounts", **options)  # type: ignore[arg-type]
         self.show_root = False
         self.guide_depth = 2
-        self._folder_nodes: dict[tuple[str, str], TreeNode[Folder | Account | None]] = {}
-        self._account_nodes: dict[str, TreeNode[Folder | Account | None]] = {}
-        self._shape: list[tuple[str, tuple[str, ...]]] = []
+        self._folder_nodes: dict[tuple[str, str], TreeNode[NodeData]] = {}
+        self._account_nodes: dict[str, TreeNode[NodeData]] = {}
+        self._shape: list[tuple[str, bool, tuple[str, ...]]] = []
 
     def process_label(self, label: str | Text) -> Text:
         """Take a label as plain text, never as markup (D20).
@@ -103,7 +130,8 @@ class Sidebar(Tree[Folder | Account | None]):
         """Show the accounts and their folders, replacing what was shown.
 
         Args:
-            accounts: Each account with its folders, in the config file's order.
+            accounts: Each account with its folders, in the config file's order, then the
+                retired ones.
         """
         self.clear()
         self._folder_nodes.clear()
@@ -112,12 +140,11 @@ class Sidebar(Tree[Folder | Account | None]):
         if not accounts:
             self.root.add_leaf(Text("No accounts yet: add one with mail-archive account add"))
         for entry in accounts:
-            account = entry.account
-            node = self.root.add(_account_label(account, entry.unread), account, expand=True)
-            self._account_nodes[account.id] = node
+            node = self.root.add(_account_label(entry), entry.account, expand=True)
+            self._account_nodes[entry.id] = node
             if not entry.folders:
                 node.add_leaf(Text(NOT_SYNCED, style="italic"), None)
-            levels: dict[tuple[str, ...], TreeNode[Folder | Account | None]] = {(): node}
+            levels: dict[tuple[str, ...], TreeNode[NodeData]] = {(): node}
             for folder in entry.folders:
                 parent = node
                 for depth in range(1, len(folder.path)):
@@ -144,14 +171,15 @@ class Sidebar(Tree[Folder | Account | None]):
         place, so the cursor and the folds stay; or, when folders came or went, afresh.
 
         Args:
-            accounts: Each account with its folders, in the config file's order.
+            accounts: Each account with its folders, in the config file's order, then the
+                retired ones.
         """
         if _shape(accounts) != self._shape:
             self.fill(accounts)
             return
         for entry in accounts:
-            account = self._account_nodes[entry.account.id]
-            label = _account_label(entry.account, entry.unread)
+            account = self._account_nodes[entry.id]
+            label = _account_label(entry)
             if account.label.plain != label.plain:
                 account.set_label(label)
             for folder in entry.folders:
@@ -171,21 +199,19 @@ class Sidebar(Tree[Folder | Account | None]):
         if node is not None:
             self.call_after_refresh(self._move_to, node)
 
-    def _move_to(self, node: TreeNode[Folder | Account | None]) -> None:
+    def _move_to(self, node: TreeNode[NodeData]) -> None:
         """Move the cursor onto a node, unless it is there already."""
         if self.cursor_node is not node:
             self.move_cursor(node)
 
-    def on_tree_node_highlighted(
-        self, event: Tree.NodeHighlighted[Folder | Account | None]
-    ) -> None:
+    def on_tree_node_highlighted(self, event: Tree.NodeHighlighted[NodeData]) -> None:
         """Open a folder as the cursor lands on it."""
         event.stop()
         data = event.node.data
         if isinstance(data, Folder) and data.source is not None:
             self.post_message(self.Opened(data))
 
-    def on_tree_node_selected(self, event: Tree.NodeSelected[Folder | Account | None]) -> None:
+    def on_tree_node_selected(self, event: Tree.NodeSelected[NodeData]) -> None:
         """Choosing a folder, with Enter or a click, opens it too."""
         event.stop()
         data = event.node.data
@@ -193,20 +219,29 @@ class Sidebar(Tree[Folder | Account | None]):
             self.post_message(self.Opened(data))
 
 
-def _shape(accounts: Sequence[AccountFolders]) -> list[tuple[str, tuple[str, ...]]]:
-    """What the tree's nodes are: each account, with its folders' names in order."""
+def _shape(accounts: Sequence[AccountFolders]) -> list[tuple[str, bool, tuple[str, ...]]]:
+    """What the tree's nodes are: each account, retired or not, with its folders' names in
+    order."""
     return [
-        (entry.account.id, tuple(folder.name for folder in entry.folders)) for entry in accounts
+        (entry.id, entry.retired, tuple(folder.name for folder in entry.folders))
+        for entry in accounts
     ]
 
 
-def _account_label(account: Account, unread: int) -> Text:
-    """Label an account: a dot in its color, its name, and its unread count."""
+def _account_label(entry: AccountFolders) -> Text:
+    """Label an account: a dot in its color, its name, and its unread count; a retired one, an
+    open dot, its id, and the word "retired", all dimmed."""
     label = Text()
+    account = entry.account
+    if isinstance(account, RetiredAccount):
+        label.append("○ ", style="dim")
+        label.append(entry.name, style="bold dim")
+        label.append("  retired", style="dim italic")
+        return label
     label.append("● ", style=Style(color=account.color))
-    label.append(one_line(account.name) or account.id, style="bold")
-    if unread:
-        label.append(f"  {unread:,}", style="dim")
+    label.append(entry.name, style="bold")
+    if entry.unread:
+        label.append(f"  {entry.unread:,}", style="dim")
     return label
 
 

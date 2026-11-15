@@ -1,0 +1,7 @@
+- Added: the TUI lists each retired account whose mail the vault holds after the others, marked retired, with the folders the vault holds its mail from (#92)
+- Added: a retired account's mail opens from the vault alone; nothing logs in to its server, syncs, watches or archives it, and `e` on it says so (#92)
+- Added: its folders list every copy in All and Vault, none in Server, with states as of its last sweep and only copy only after a complete one (#92)
+- Added: `core.listing.retired_folders()` and `Source.retired`, which give a retired account's folders no server side, and count its copies in the header (#92)
+- Changed: the reader never fetches mail of an account the config file doesn't list, as a retired one's search hit, and says its server isn't read (#92)
+- Changed: a vault file that can't be read, with nothing to fetch it from, says so, rather than that the message isn't in the vault (#92)
+- Changed: README.md and docs/PLAN.md §6.1 say how the TUI lists retired accounts (#92)

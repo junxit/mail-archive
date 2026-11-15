@@ -903,6 +903,17 @@ message from a label folder only removes the label, so the mail stays in All Mai
 - **Gmail's folders** that sync doesn't sweep are views of All Mail (D2): INBOX of the `\Inbox`
   label, Sent, Drafts and Important of theirs, Starred of `\Flagged`, and each label folder of its
   label, on the server side and in the vault copies' recorded labels.
+- **Retired accounts** (D7, #92) come after the config file's, each marked retired, with the
+  folders the vault holds its mail from (`retired_folders()` in `core/listing.py`); an id the
+  file lists again is listed once, as the file's. Nothing reads a retired account's server: its
+  folders have no server side, so All lists every copy, as Vault does, and Server lists none;
+  its mail opens from the vault, and nothing logs in to its server, syncs it, watches it or
+  archives it. Its copies' states are worked out as any account's, from what the header cache
+  last saw of its server, which retiring it leaves as it was: in your vault where its last sync
+  found the message, only copy where its last complete sweep found it nowhere, and in your
+  vault with "server copy unknown" where the cache can't tell, as with a new `cache.db`. A
+  folder's header counts its copies, all in the vault, as of the account's last complete sweep,
+  which nothing brings up to date.
 - **The list's header** says "as of" when states may be stale: the folder's last sync failed, is
   running or never finished, or its account doesn't read as completely swept.
 - **Actions run as jobs** (`tui/work.py`): `e` archives and `ctrl+r` sweeps every account, each

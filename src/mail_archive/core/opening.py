@@ -248,8 +248,8 @@ def open_message(
     cached = bodies.get(where.account, where.folder, where.uidvalidity, where.uid)
     if cached is not None:
         return Opened(cached, Origin.CACHE)
-    if fetch is None:
-        raise Unavailable(problem or "it's only on the server", offline=True)
+    if fetch is None:  # Offline, unless it is archived: then its file is what went wrong.
+        raise Unavailable(problem or "it's only on the server", offline=problem is None)
     raw = fetch(where.account, where.folder, where.uidvalidity, where.uid)
     bodies.put(where.account, where.folder, where.uidvalidity, where.uid, raw)
     return Opened(raw, Origin.SERVER)
