@@ -119,6 +119,8 @@ class AddAccountScreen(ModalScreen[Account | None]):
         taken: The ids the config file has already.
         accounts: Its accounts, so that a new one gets a color none has.
         stored_in: Where a typed password goes, such as ``the keychain``.
+        sent: The account the form last sent to a test or an add, which the result names; None
+            until it sends one.
     """
 
     DEFAULT_CSS = """
@@ -164,6 +166,7 @@ class AddAccountScreen(ModalScreen[Account | None]):
         self.taken = taken
         self.accounts = accounts
         self.stored_in = stored_in
+        self.sent: Account | None = None
         self._waiting = False
         self._adding = False
 
@@ -398,6 +401,7 @@ class AddAccountScreen(ModalScreen[Account | None]):
         new = self.new_account()
         if new is None:
             return
+        self.sent = new.account
         self._waiting = True
         self._adding = body is configuring.add
         self._buttons(enabled=False)

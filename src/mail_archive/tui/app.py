@@ -1072,10 +1072,10 @@ class MailArchiveApp(App[None]):
         return next((s for s in reversed(self.screen_stack) if isinstance(s, kind)), None)
 
     def on_login_tested(self, message: LoginTested) -> None:
-        """Show what a connection test found on the add-account screen, or, if it has closed,
-        in a notification."""
+        """Show what a connection test found on the add-account screen that started it, or, if
+        that has closed, in a notification: never on another one, opened since."""
         screen = self._open_screen(AddAccountScreen)
-        if screen is not None:
+        if screen is not None and screen.sent is message.account:
             screen.show_login(message)
         elif message.problem is not None:
             self.notify(f"Can't log in: {message.problem}", severity="error", markup=False)

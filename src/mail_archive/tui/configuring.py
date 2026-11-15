@@ -21,8 +21,8 @@ plain text (D20).
 
 **What a job tells the app.** Beside its notes, a job posts :class:`LoginTested` or
 :class:`AccountAdded` to the app, which hands it to the add-account screen if it is still
-open; the app takes the accounts an add leaves in the file, so its sidebar lists the new one
-at once.
+open, a test's result only to the screen that started it; the app takes the accounts an add
+leaves in the file, so its sidebar lists the new one at once.
 """
 
 import contextlib

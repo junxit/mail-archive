@@ -493,6 +493,44 @@ async def test_the_connection_test_logs_in_with_the_typed_password_and_saves_not
     assert memory_keyring.passwords == {}
 
 
+async def test_a_test_whose_form_has_closed_says_nothing_on_the_next_form(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """A connection test still running as its form closes says how it went in a notification,
+    as with no form open, never on the add-account form opened since, which tested nothing."""
+    reached, gate = threading.Event(), threading.Event()
+    real = demo_mailbox.backends.open_session
+
+    def logging_in(account: Account, *, password: str | None = None) -> object:
+        if account.id != "new":  # The reader's own logins, for the main screen's message.
+            return real(account, password=password)
+        reached.set()
+        assert gate.wait(60), "the test never opened the gate"
+        raise ImapLoginError("[AUTHENTICATIONFAILED] Invalid credentials")
+
+    backends = dataclasses.replace(demo_mailbox.backends, open_session=logging_in)
+    app = app_on(demo_mailbox, backends=backends)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        first = await open_form(pilot)
+        await fill(pilot, first, email="new@example.com", id="new", host="imap.new.example")
+        await fill(pilot, first, password=SECRET)
+        await press(pilot, "test")
+        await until(pilot, reached.is_set, "the test's login")
+        await pilot.press("escape")  # Closes the form, which a test doesn't hold open.
+        await pilot.pause()
+        assert isinstance(app.screen, SettingsScreen)
+        await press(pilot, "add-account")
+        await pilot.pause()
+        second = app.screen
+        assert isinstance(second, AddAccountScreen) and second is not first
+        gate.set()
+        await until(pilot, lambda: not app.jobs, "the test")
+        await settle(pilot)
+        said, line = notes(app), result_line(second)
+    assert line == "Esc closes, and adds nothing."
+    assert said == ["Can't log in: [AUTHENTICATIONFAILED] Invalid credentials"]
+
+
 async def test_the_password_field_never_reaches_the_clipboard(demo_mailbox: DemoMailbox) -> None:
     """Selected, the password copies and cuts to nothing, where another field's text copies,
     since the terminal hands the clipboard to the system's."""
