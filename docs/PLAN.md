@@ -672,7 +672,8 @@ every thread that names an ID they name, and of every thread that names an ID th
 no other thread does, which gives what threading the whole account would, at a cost of the
 threads touched. A thread keeps its id across syncs: a message that joins it takes its id; when
 JWZ joins two threads, the joined one keeps the id of the one whose root is older; and a thread
-JWZ splits keeps it for the part with its oldest message. A row whose headers are written
+JWZ splits keeps it for the part with its oldest message. No id is given twice: the id of a
+thread that a join removes, the newest's too, names no later one. A row whose headers are written
 again, as the daily retry writes them, is threaded again, and gets its thread back. Explorer
 (#11), saved views (#12), compose (#19) and the chat view (#22) key on the thread id with its
 account (`ThreadKey`). Mail only in the vault is threaded only while the header cache has its

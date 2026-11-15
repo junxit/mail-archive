@@ -33,7 +33,8 @@ are its server copies, by identity or by provenance (:data:`VAULT_THREAD`). With
 compose (#19) and the chat view (#22) key on, and it stays the same across syncs: a message
 that joins a thread takes its id, and when JWZ joins two threads, the joined one keeps the id
 of the thread whose root is older, by its earliest date (``started``). A thread JWZ splits keeps
-its id for the part with its oldest message.
+its id for the part with its oldest message. No id is given twice: the id of a thread that a
+join removes, the newest's too, names no later one.
 
 **Gmail** gives every message the X-GM-THRID of its conversation, so a Gmail row is threaded
 by that alone, never by JWZ, and its thread keeps the X-GM-THRID beside its id. A row without

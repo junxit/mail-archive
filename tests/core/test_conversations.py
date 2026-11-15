@@ -465,6 +465,29 @@ def test_when_jwz_joins_two_threads_the_older_roots_id_is_kept(
     assert threads == 1
 
 
+def test_the_id_of_a_thread_a_join_removes_is_never_given_again(
+    cache: sqlite3.Connection,
+) -> None:
+    """A join that removes the newest thread leaves its id unused: the next conversation gets
+    one of its own, since anything still holding the old id would then name another."""
+    server = plain_server()
+    deliver(server, "INBOX", note("older"), 0)
+    sync(server, cache)
+    deliver(server, "INBOX", note("newer"), 30)
+    sync(server, cache)
+    before = threads_by_message(cache)
+    assert before["newer"] > before["older"]
+
+    deliver(server, "INBOX", note("bridge", references=["newer", "older"]), 40)
+    sync(server, cache)
+    deliver(server, "INBOX", note("later", subject="Something else"), 50)
+    sync(server, cache)
+
+    after = threads_by_message(cache)
+    assert after["newer"] == after["bridge"] == before["older"]
+    assert after["later"] not in before.values()
+
+
 def test_mail_that_arrives_before_its_parent_joins_it_when_it_comes(
     cache: sqlite3.Connection,
 ) -> None:

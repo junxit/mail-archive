@@ -7,7 +7,8 @@
 -- view (#22) key on, with the account. It stays the same across syncs: a message that joins a
 -- thread takes its id, and when JWZ joins two threads into one, the joined thread keeps the id of
 -- the one whose root is older (started). A Gmail conversation keeps Gmail's X-GM-THRID beside its
--- id, and is never joined with another.
+-- id, and is never joined with another. No id is given twice (AUTOINCREMENT): the id of a thread
+-- that a join removes, the newest's too, names no later one.
 --
 -- server_messages.thread is each row's thread: every row of the account, present or not, since a
 -- vault copy shows in its message's thread through the rows that are its server copies, by
@@ -26,7 +27,7 @@
 -- Up
 
 CREATE TABLE threads (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     account TEXT NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
     gm_thrid INTEGER,           -- X-GM-THRID, for a Gmail conversation; NULL for one JWZ made
     -- The earliest INTERNALDATE among its messages, else their earliest Date header: which of
