@@ -272,7 +272,8 @@ def test_tables_lay_out_a_row_a_line_and_hidden_text_stays_hidden() -> None:
 
 #: HTML that inscriptis, as it lays parts out by default, turned into millions of characters: a
 #: table whose cells it pads to their column's width and their row's height, lists nested 250
-#: deep that indent each line four spaces a level, and styles' padding and margins.
+#: deep that indent each line four spaces a level, a list item's value of 4,000 digits that
+#: numbers every item after it, closed or not, and styles' padding and margins.
 CRAFTED_HTML = {
     "table": "<table><tr>"
     + ("<td>" + "x" * 60 + "</td>") * 50
@@ -280,9 +281,21 @@ CRAFTED_HTML = {
     + ("<tr><td>" + "<br>" * 1200 + "</td>" + "<td></td>" * 49 + "</tr>") * 6
     + "</table>",
     "nested-lists": "<ul>" * 250 + "<li>x" * 20_000,
+    "list-value": '<ol><li value="9' + "9" * 4000 + '">a</li>' + "<li>a</li>" * 2000 + "</ol>",
+    "list-value-unclosed": '<ol><li value="' + "9" * 4000 + '">a' + "<li>a" * 2000,
     "padding": '<div style="padding-left:9999em">' + "x<br>" * 2000 + "</div>",
     "margins": '<p style="margin-top:9999em;margin-bottom:9999em">x</p>' * 200,
 }
+
+
+def test_a_list_items_value_numbers_it_up_to_six_digits() -> None:
+    """A short value numbers its item and those after it; a longer one, or one that isn't in
+    ASCII digits, is left out, and the item takes the next number."""
+    html = (
+        '<ol><li value="7">a</li><li>b</li><li value="1234567">c</li>'
+        f'<li value="{chr(0x663)}">d</li></ol>'
+    )
+    assert mime.html_text(html).splitlines() == ["7. a", "8. b", "9. c", "10. d"]
 
 
 @pytest.mark.parametrize("html", CRAFTED_HTML.values(), ids=CRAFTED_HTML.keys())

@@ -11,10 +11,10 @@ for its parser gives its headers alone, as the search index reads it.
 (``prefer_html``), as the stdlib's ``get_body()`` picks it; a message with one kind shows that
 one. HTML becomes text through inscriptis, with its profile of Firefox's defaults, but for what
 would let a crafted part grow far past its own size: tables are laid out a row a line, not as a
-padded grid, lists aren't indented, and styles' margins and padding are left out. When inscriptis
-can't make the HTML out, as for elements nested past libxml2's limit, a simpler reader of our
-own does. Charsets are decoded with fallbacks (:func:`decode`). A body longer than
-:data:`MAX_SHOWN` characters is cut there.
+padded grid, lists aren't indented, a list item's value past six digits is ignored, and styles'
+margins and padding are left out. When inscriptis can't make the HTML out, as for elements
+nested past libxml2's limit, a simpler reader of our own does. Charsets are decoded with
+fallbacks (:func:`decode`). A body longer than :data:`MAX_SHOWN` characters is cut there.
 
 **Links.** inscriptis drops each link's target, so the links are found first, with the stdlib's
 ``html.parser``: each ``<a href>`` gets a numbered marker, `` [1]``, after its text, and the
@@ -56,7 +56,7 @@ import email.parser
 import logging
 import os
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC
 from email import policy
@@ -72,8 +72,10 @@ from inscriptis.css_profiles import STRICT_CSS_PROFILE
 from inscriptis.html_properties import Display
 from inscriptis.model.config import ParserConfig
 from inscriptis.model.css import CssParse
+from inscriptis.model.html_document_state import HtmlDocumentState
 from inscriptis.model.html_element import HtmlElement
 from inscriptis.model.tag import CustomHtmlTagHandlerMapping
+from inscriptis.model.tag.list_tag import li_start_handler
 
 from mail_archive.core import search
 from mail_archive.core.search import MAX_BODY_TEXT, MAX_PART_DEPTH, Document
@@ -102,11 +104,13 @@ MAX_NAME_BYTES = 255
 # grow as text far past its own size, as a crafted one did from 145 KB to 250 million
 # characters. A table is laid out a row a line, its cells apart by a space, rather than as a
 # grid whose cells are padded to their column's width and their row's height; lists aren't
-# indented, since each of 255 levels would indent every line in it by four more spaces; and a
-# style's margins and padding, up to 100,000 lines or spaces each, are left out, while its
-# display and white-space are kept. Images show by their alt text, and blockquotes are marked so
-# that their lines fold.
+# indented, since each of 255 levels would indent every line in it by four more spaces; a list
+# item's value, which numbers it and every item after it, is taken only up to six digits, as one
+# of 4,000 digits made every later item's number that long; and a style's margins and padding,
+# up to 100,000 lines or spaces each, are left out, while its display and white-space are kept.
+# Images show by their alt text, and blockquotes are marked so that their lines fold.
 _TABLE_TAGS = ("table", "tr", "td", "th")
+_MAX_VALUE_DIGITS = 6
 _CSS = {
     **STRICT_CSS_PROFILE,
     "ul": HtmlElement(display=Display.block),
@@ -127,6 +131,17 @@ def _no_grid_end(state: object) -> None:
     """Leave a table's end tag to the CSS above, rather than to inscriptis' grid."""
 
 
+def _list_item(state: HtmlDocumentState, attributes: Mapping[str, str]) -> None:
+    """Number a list item as inscriptis does, but for a value of more than a few digits, or not
+    in ASCII digits, which is left out: the item takes the number after the one before."""
+    value = attributes.get("value")
+    if value is not None and not (
+        value.isascii() and value.isdigit() and len(value) <= _MAX_VALUE_DIGITS
+    ):
+        attributes = {name: text for name, text in attributes.items() if name != "value"}
+    li_start_handler(state, attributes)
+
+
 def _style(value: str, element: HtmlElement) -> None:
     """Apply an element's style attribute as inscriptis does, but for its margins and padding."""
     kept = (element.margin_before, element.margin_after, element.padding_inline)
@@ -136,11 +151,11 @@ def _style(value: str, element: HtmlElement) -> None:
 
 def _config(**options: Any) -> ParserConfig:
     """Make inscriptis' config, laid out as above."""
-    no_grid = CustomHtmlTagHandlerMapping(
-        start_tag_mapping=dict.fromkeys(_TABLE_TAGS, _no_grid_start),
+    handlers = CustomHtmlTagHandlerMapping(
+        start_tag_mapping={**dict.fromkeys(_TABLE_TAGS, _no_grid_start), "li": _list_item},
         end_tag_mapping=dict.fromkeys(_TABLE_TAGS, _no_grid_end),
     )
-    config = ParserConfig(css=_CSS, custom_html_tag_handler_mapping=no_grid, **options)
+    config = ParserConfig(css=_CSS, custom_html_tag_handler_mapping=handlers, **options)
     attributes = config.attribute_handler
     attributes.attribute_mapping = {**attributes.attribute_mapping, "style": _style}
     return config
