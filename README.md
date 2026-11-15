@@ -199,7 +199,8 @@ The TUI:
     can't recolor or move anything in your terminal.
 - **The scope switch** (`z`) picks which of a folder's messages show: **All**, each once;
   **Server**, what the server has; **Vault**, what your vault has from that folder, the only
-  copies included.
+  copies included. The TUI opens in the scope you left it in, kept in `cache.db` on this
+  machine, or in All when none is kept, as after `cache.db` is deleted.
 - **Archive** (`e`) saves mail to your vault, as `mail-archive archive` does: in the list, the
   selected messages, or the one under the cursor; in the reader, its message; in the sidebar,
   the folder under the cursor, or on an account, all its mail. On Gmail, INBOX and labels are
@@ -710,15 +711,16 @@ Logs go to the `logs/` folder of the app data directory:
 
 | Path | What it holds |
 |---|---|
-| `cache.db` | Each account's folders and the headers of their messages: senders, subjects, dates, flags and Gmail labels; only the size and Message-ID of a message whose headers can't be read. The sha256 of each message sync fetched to match archived mail by its bytes, so it never fetches one twice. The search index over them and over the text of archived mail, with the headers of each archived file. The index takes about four times the text it holds: for generated mail, about 70 MiB for the bodies of 30,000 archived messages and 20 MiB for the headers of 50,000; long real mail takes more. SQLite, in WAL mode |
+| `cache.db` | Each account's folders and the headers of their messages: senders, subjects, dates, flags and Gmail labels; only the size and Message-ID of a message whose headers can't be read. The sha256 of each message sync fetched to match archived mail by its bytes, so it never fetches one twice. The search index over them and over the text of archived mail, with the headers of each archived file. The index takes about four times the text it holds: for generated mail, about 70 MiB for the bodies of 30,000 archived messages and 20 MiB for the headers of 50,000; long real mail takes more. The TUI's state on this machine: the scope switch as you left it. SQLite, in WAL mode |
 | `bodies/` | The On Demand cache: each message the reader fetched from a server, one file each, named by a hash, readable by you alone. The least recently read go first once it holds `body_cache_mb` (500 MB by default). It is never a vault copy: mail only here is server only |
 | `locks/<account>.lock` | One empty file per account, which a running sync locks so that no second sync of that account starts |
 | `locks/vault-<id>.lock` | One empty file per vault, which `archive`, `doctor` and `rebuild-index` lock while they run |
 
 The cache is disposable. Deleting `cache.db` loses nothing but time: the next sync fetches every
-header again, and the next archive or search indexes the vault's mail again. It never holds
-message bodies, only the search index of their words, and it isn't the vault. Deleting
-`bodies/` loses nothing either: the reader fetches that mail again when it is opened.
+header again, and the next archive or search indexes the vault's mail again; the TUI opens in
+All until you pick another scope. It never holds message bodies, only the search index of their
+words, and it isn't the vault. Deleting `bodies/` loses nothing either: the reader fetches that
+mail again when it is opened.
 
 ### The vault
 

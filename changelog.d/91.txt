@@ -1,0 +1,3 @@
+- Added: the TUI opens in the scope it was left in, All, Server or Vault, picked with `z` or a click; with none kept, it opens in All and says nothing (#91)
+- Added: cache migration 0006, a `ui_state` table in cache.db for the TUI's state on this machine (D19), and `core/ui_state.py`, which reads and writes it (#91)
+- Changed: README.md and docs/PLAN.md (§5.2, §5.3 and §6.1) say where the scope is kept and what happens without it (#91)

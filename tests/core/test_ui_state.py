@@ -1,0 +1,65 @@
+"""The TUI's state on this machine, in cache.db's ui_state table (#91, decisions D19)."""
+
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from mail_archive.core import ui_state
+from mail_archive.core.db import CACHE, CACHE_FILE, connect, transaction
+from mail_archive.core.listing import Scope
+
+
+@pytest.fixture
+def cache(tmp_path: Path) -> Iterator[sqlite3.Connection]:
+    """A new cache.db, as the app opens one.
+
+    Yields:
+        Its connection.
+    """
+    with closing(connect(tmp_path / CACHE_FILE, CACHE)) as connection:
+        yield connection
+
+
+def test_a_kept_scope_is_the_one_read_back(cache: sqlite3.Connection) -> None:
+    """Each scope kept is read back, and replaces the one kept before: one row, under its key."""
+    for scope in (Scope.VAULT, Scope.SERVER, Scope.ALL, Scope.VAULT):
+        ui_state.keep_scope(cache, scope)
+        assert ui_state.saved_scope(cache) is scope
+    assert cache.execute("SELECT key, value FROM ui_state").fetchall() == [("scope", "vault")]
+
+
+@pytest.mark.parametrize("value", [None, "explorer", "", "Vault", " vault"])
+def test_no_scope_kept_or_one_this_app_doesnt_know_reads_as_all(
+    cache: sqlite3.Connection, value: str | None
+) -> None:
+    """A new cache.db, or a value that isn't a scope's own word, reads as All, with no error."""
+    if value is not None:
+        with transaction(cache):
+            cache.execute("INSERT INTO ui_state (key, value) VALUES ('scope', ?)", (value,))
+    assert ui_state.saved_scope(cache) is Scope.ALL
+
+
+def test_each_entry_has_a_key_of_its_own(cache: sqlite3.Connection) -> None:
+    """Other entries, such as #12's last folder for each account, sit beside the scope's and
+    leave it alone."""
+    ui_state.keep_scope(cache, Scope.SERVER)
+    ui_state.put(cache, "last_folder:personal", "INBOX")
+    ui_state.put(cache, "last_folder:work", "Receipts/2026")
+    ui_state.put(cache, "last_folder:personal", "[Gmail]/Sent Mail")
+    assert ui_state.saved_scope(cache) is Scope.SERVER
+    assert ui_state.get(cache, "last_folder:personal") == "[Gmail]/Sent Mail"
+    assert ui_state.get(cache, "last_folder:work") == "Receipts/2026"
+    assert ui_state.get(cache, "last_folder:retired") is None
+
+
+def test_a_table_that_cant_be_read_raises_for_the_caller(cache: sqlite3.Connection) -> None:
+    """Reading or keeping fails with sqlite3's error, which the TUI logs and doesn't show."""
+    cache.execute("DROP TABLE ui_state")
+    with pytest.raises(sqlite3.OperationalError):
+        ui_state.saved_scope(cache)
+    with pytest.raises(sqlite3.OperationalError):
+        ui_state.keep_scope(cache, Scope.VAULT)
+    assert not cache.in_transaction

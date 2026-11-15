@@ -11,6 +11,7 @@ import pty
 import re
 import select
 import signal
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -27,6 +28,7 @@ from textual.pilot import Pilot
 
 from mail_archive import cli
 from mail_archive.cli import main
+from mail_archive.core import ui_state
 from mail_archive.core import vault as vault_module
 from mail_archive.core.db import CACHE_FILE
 from mail_archive.core.vault import open_vault
@@ -221,6 +223,50 @@ def test_a_demo_run_touches_no_real_location_and_not_the_keychain(
     assert "Its password is in the demo's memory." in out
     assert "The demo's memory had no password for it." in out
     assert "keychain" not in out
+    assert not real_locations.exists()
+    assert list(system_tmp.iterdir()) == []
+
+
+def test_a_demo_run_keeps_its_scope_in_its_own_cache_db(
+    real_locations: Path, system_tmp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The TUI of a demo run reads the scope it opens in from the demo's own cache.db, and keeps
+    the one picked there, never in the user's (D12, D19); that cache.db goes with the demo's
+    directory at the end of the run."""
+    used: list[tuple[str, Path]] = []
+
+    def watched(name: str) -> Any:
+        real = getattr(ui_state, name)
+
+        def call(cache: sqlite3.Connection, *args: Any) -> Any:
+            (main_file,) = [
+                row[2] for row in cache.execute("PRAGMA database_list") if row[1] == "main"
+            ]
+            used.append((name, Path(main_file).resolve()))
+            return real(cache, *args)
+
+        return call
+
+    for name in ("saved_scope", "keep_scope"):
+        monkeypatch.setattr(ui_state, name, watched(name))
+    caches: list[Path] = []
+    real_run = MailArchiveApp.run
+
+    def run(app: MailArchiveApp) -> None:
+        async def pick_then_quit(pilot: Pilot[None]) -> None:
+            await settle(pilot)
+            await pilot.press("z")
+            await settle(pilot)
+            caches.append((app.backends.data_dir / CACHE_FILE).resolve())
+            await pilot.press("q")
+
+        real_run(app, headless=True, size=SIZE, auto_pilot=pick_then_quit)
+
+    monkeypatch.setattr(MailArchiveApp, "run", run)
+    assert main(TINY) == 0
+    (cache,) = caches
+    assert used == [("saved_scope", cache), ("keep_scope", cache)]
+    assert cache.is_relative_to(system_tmp.resolve())
     assert not real_locations.exists()
     assert list(system_tmp.iterdir()) == []
 

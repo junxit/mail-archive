@@ -9,7 +9,9 @@ and the reader (:mod:`~mail_archive.tui.widgets.reader`), then the status bar
 **Data.** Nothing here reads the disk on the UI thread (D6):
 :class:`~mail_archive.tui.data.MailData` reads the header cache and the vault on a thread
 worker of its own, through :mod:`mail_archive.core.listing`, and the widgets await what they
-ask of it.
+ask of it. It keeps the scope switch too, in ``cache.db``'s ``ui_state`` table
+(:mod:`mail_archive.core.ui_state`, D19), so the app opens in the scope it was left in: All
+when none was kept, or it can't be read, which isn't said.
 
 **Keys.** Every key is the key table's (:mod:`~mail_archive.tui.keys`), with the config's
 ``[keys]`` applied (D11): the app binds each action's keys itself, and calls the focused pane,
@@ -87,7 +89,7 @@ from textual.worker import WorkerFailed
 
 from mail_archive.backends import Backends
 from mail_archive.config import Account, Config
-from mail_archive.core import listing
+from mail_archive.core import listing, ui_state
 from mail_archive.core.body_cache import BODIES_DIR, BodyCache
 from mail_archive.core.imap import ImapSession
 from mail_archive.core.jobs import BATCH_SIZE
@@ -192,7 +194,8 @@ class MailArchiveApp(App[None]):
         reading: Whether the reader shows in the list's place, as when narrow.
         sidebar_shown: Whether the sidebar shows: when wide, until ``\\`` hides it; when
             narrow, once ``\\`` shows it.
-        scope: Which of a folder's rows the list shows.
+        scope: Which of a folder's rows the list shows: at start, the one it was left in, from
+            ``cache.db``'s ``ui_state`` (D19), else All.
         folder: The folder the list shows, or None; during a search, the one it gives back.
         signalled: The signal that ended the app, SIGTERM or SIGHUP, or None.
         chord_timeout: How long a chord's second key may take, in seconds.
@@ -264,6 +267,7 @@ class MailArchiveApp(App[None]):
         self.jobs: dict[str, Job] = {}
         self.live = LiveUpdates(self) if live else None
         self._search: _Search | None = None
+        self._scope_picked = False  # Whether z or a click has picked a scope since the start.
         self._indexed = False
         self._polling = False
         self._poll_error: str | None = None
@@ -385,7 +389,8 @@ class MailArchiveApp(App[None]):
     # --- Opening folders ----------------------------------------------------------------
 
     async def _start(self) -> None:
-        """Read the accounts' folders, fill the sidebar, and open the first INBOX."""
+        """Read the accounts' folders and the scope the app was left in, fill the sidebar, and
+        open the first INBOX in that scope."""
         messages = self.query_one(MessageList)
         messages.show(None, self.scope, note="Loading…")
         try:
@@ -400,6 +405,10 @@ class MailArchiveApp(App[None]):
         except Exception as error:  # Shown in the app, never as a traceback.
             self._unavailable(f"Can't read the mail: {error}")
             return
+        saved = await self._saved_scope()
+        if not self._scope_picked:  # Else the one picked while the mail was read stands.
+            self.scope = saved
+            self.query_one(ScopeSwitch).scope = saved
         self._accounts = entries
         self.query_one(Sidebar).fill(entries)
         self.set_interval(self.poll_seconds, self._poll, name="poll")
@@ -493,15 +502,39 @@ class MailArchiveApp(App[None]):
             self.query_one(ListHeader).show(header)
 
     def set_scope(self, scope: Scope) -> None:
-        """Show the open folder's rows in another scope; during a search, once it ends.
+        """Show the open folder's rows in another scope, during a search once it ends, and keep
+        it for the next launch.
 
         Args:
             scope: The scope.
         """
+        self._scope_picked = True
         self.scope = scope
         self.query_one(ScopeSwitch).scope = scope
         if self.folder is not None and self._search is None:
             self.query_one(MessageList).show(self.folder.source, scope)
+        self.run_worker(self._keep_scope(scope), group="ui-state", exit_on_error=False)
+
+    async def _saved_scope(self) -> Scope:
+        """Read the scope the app was left in, on the data thread (D6).
+
+        Returns:
+            The scope, or All when none was kept, or it can't be read: losing it is harmless
+            (D19), so that isn't said.
+        """
+        try:
+            return await self.data.call(ui_state.saved_scope)
+        except Exception as error:
+            logger.warning("the scope switch couldn't be read: %s", type(error).__name__)
+            return Scope.ALL
+
+    async def _keep_scope(self, scope: Scope) -> None:
+        """Keep a scope picked for the next launch, on the data thread (D6), unless another is
+        picked first. Losing it is harmless (D19), so a failure is logged, never said."""
+        try:
+            await self.data.call(ui_state.keep_scope, scope, wanted=lambda: self.scope is scope)
+        except Exception as error:
+            logger.warning("the scope switch couldn't be kept: %s", type(error).__name__)
 
     def _folder_label(self, row: Row | None = None) -> str | None:
         """Where a message is, for the reader, such as ``INBOX · Personal``: a search's hit's

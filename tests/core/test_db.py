@@ -601,6 +601,39 @@ def test_the_link_migration_adds_what_is_known_of_bytes_and_keeps_every_row(
     assert_consistent(blank)
 
 
+def test_the_ui_state_migration_makes_its_table_and_keeps_every_row(
+    blank: sqlite3.Connection,
+) -> None:
+    """0006 makes ui_state, a strict table of one text value per key, for the TUI's state on
+    this machine (#91, D19), and its Down section drops it; the cache's rows stay both ways."""
+    migrations = load_migrations(CACHE)
+    migrate(blank, migrations, 5)
+    blank.execute("INSERT INTO accounts (id, last_complete_sweep) VALUES ('work', 1)")
+    blank.execute(FOLDER, (1, "INBOX", 7))
+    blank.execute(HEADER_ROW, (10, 1, 1))
+    rows = blank.execute("SELECT * FROM server_messages ORDER BY id").fetchall()
+
+    migrate(blank, migrations, 6)
+
+    # Each column's name, type, NOT NULL and place in the primary key.
+    columns = [(c[1], c[2], c[3], c[5]) for c in blank.execute("PRAGMA table_info(ui_state)")]
+    assert columns == [("key", "TEXT", 1, 1), ("value", "TEXT", 1, 0)]
+    blank.execute("INSERT INTO ui_state (key, value) VALUES ('scope', 'vault')")
+    # A second value for a key, no key, no value, and a value that isn't text (STRICT).
+    for key, value in (("scope", "server"), (None, "vault"), ("panes", None), ("panes", b"30")):
+        with pytest.raises(sqlite3.IntegrityError):
+            blank.execute("INSERT INTO ui_state (key, value) VALUES (?, ?)", (key, value))
+    assert blank.execute("SELECT * FROM ui_state").fetchall() == [("scope", "vault")]
+    assert blank.execute("SELECT * FROM server_messages ORDER BY id").fetchall() == rows
+    assert_consistent(blank)
+
+    migrate(blank, migrations, 5)
+
+    assert "ui_state" not in {name for kind, name, _ in schema(blank) if kind == "table"}
+    assert blank.execute("SELECT * FROM server_messages ORDER BY id").fetchall() == rows
+    assert_consistent(blank)
+
+
 def test_opening_again_changes_nothing(tmp_path: Path) -> None:
     """A migrated database is left alone, with no write lock taken."""
     connect(tmp_path / "cache.db", CACHE).close()
