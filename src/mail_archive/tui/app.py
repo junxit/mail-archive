@@ -1081,12 +1081,14 @@ class MailArchiveApp(App[None]):
             self.notify(f"Can't log in: {message.problem}", severity="error", markup=False)
 
     def on_account_added(self, message: AccountAdded) -> None:
-        """Take an account that was added: list it in the sidebar, say so, and close the
-        add-account screen; or show why it wasn't added."""
+        """Take an account that was added: list it in the sidebar, watch it for new mail (#13),
+        say so, and close the add-account screen; or show why it wasn't added."""
         account = message.account
         if message.config is not None:
             self.config = dataclasses.replace(self.config, accounts=message.config.accounts)
             self.refresh_mail()
+            if self.live is not None:
+                self.live.watch(account)
             self.notify(self._added(message), markup=False, timeout=10)
         screen = self._open_screen(AddAccountScreen)
         if screen is not None:

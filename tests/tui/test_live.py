@@ -1,6 +1,6 @@
 """Live updates in the TUI (#13): new mail shows up in the open list without a key, after a
 dropped connection too, a stalled server never stalls the screen, and the periodic sync and the
-sweep after mail leaves run on their own.
+sweep after mail leaves run on their own, for an account added while the app runs too (#30).
 
 Each test builds a small demo of its own, whose in-memory servers it changes as another client
 would, and runs the app with live updates on and short timings.
@@ -12,21 +12,27 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 
 import pytest
 from textual.pilot import Pilot
 
+from mail_archive.config import Account, remove_account
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
 from mail_archive.core.imap import ImapCommandError
+from mail_archive.core.sync import LOCK_DIR
 from mail_archive.demo import MIN_SIZE
 from mail_archive.demo.mailbox import DemoMailbox
+from mail_archive.tui import configuring
 from mail_archive.tui.app import MailArchiveApp
+from mail_archive.tui.configuring import NewAccount
 from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.widgets.status_bar import StatusBar
+from mail_archive.tui.work import Job
 from tests.conftest import DEMO_SEED
 from tests.messages import note
-from tests.tui.helpers import SIZE, app_on, screen_text
+from tests.tui.helpers import SIZE, app_on, screen_text, settle
 
 
 @pytest.fixture
@@ -210,6 +216,61 @@ async def test_mail_leaving_inbox_brings_a_sweep_soon(demo: DemoMailbox) -> None
         await until(lambda: server.calls.count("status", folder="Archive") > sweeps, "a sweep")
         await until(lambda: "sync" not in app.jobs, "the sweep's end")
         assert account_row(cache_path, "work")["dirty"] == 0
+
+
+def remove(demo: DemoMailbox, *account_ids: str) -> list[Account]:
+    """Take accounts out of a demo's config file before a run, as ``account remove`` does.
+
+    Returns:
+        The accounts, as the file had them.
+    """
+    backends = demo.backends
+    return [
+        remove_account(
+            account_id,
+            backends.config_path,
+            lock_dir=backends.data_dir / LOCK_DIR,
+            default_vault=backends.default_vault,
+            required=True,
+        )[0]
+        for account_id in account_ids
+    ]
+
+
+async def add(app: MailArchiveApp, account: Account) -> None:
+    """Add an account while the app runs, with the job the add-account form's button starts."""
+    body = partial(configuring.add, backends=app.backends, new=NewAccount(account, "typed"))
+    app.start_job(Job("account", "Adding the account"), body)
+    await until(lambda: "account" not in app.jobs, "the add")
+    assert [one.id for one in app.config.accounts][-1] == account.id
+
+
+async def test_an_account_added_while_the_app_runs_is_watched_at_once(demo: DemoMailbox) -> None:
+    """An account added in the TUI is watched from then on, not from the next start: mail that
+    reaches its INBOX after comes in without a key, long before a periodic sync."""
+    (work,) = remove(demo, "work")
+    app = live_app(demo)
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        await add(app, work)
+        demo.servers["work"].add_message("INBOX", note(901))
+        cache_path = demo.backends.data_dir / CACHE_FILE
+        await until(lambda: "Note 901" in subjects(cache_path, "work", "INBOX"), "the new mail")
+        await until(lambda: app.query_one(StatusBar).live == "live", "both accounts watched")
+
+
+async def test_the_first_account_added_starts_the_periodic_sync(demo: DemoMailbox) -> None:
+    """In a run that began with no accounts, the first one added is watched, and synced every
+    ``sync_minutes``: mail in a folder no watcher looks at comes in on its own."""
+    _, work = remove(demo, "personal", "work")
+    app = live_app(demo, sync_seconds=0.3)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)  # Nothing to watch or sync yet.
+        await add(app, work)
+        demo.servers["work"].add_message("Archive", note(904))
+        cache_path = demo.backends.data_dir / CACHE_FILE
+        await until(lambda: "Note 904" in subjects(cache_path, "work", "Archive"), "a sync")
+        await until(lambda: app.query_one(StatusBar).live == "live", "the account watched")
 
 
 def subjects(cache_path: Path, account: str, folder: str) -> list[str]:

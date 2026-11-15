@@ -5,6 +5,7 @@
 - Added: the form writes the config `account add` writes, and keeps the password in the keychain, or nowhere for a `password_cmd` (#30)
 - Added: the password never shows, and its field won't copy or cut it to the clipboard, which the terminal hands to the system's (#30)
 - Added: the form refuses an id the file has, or one retired for another account, before the password goes to the keychain, so none is replaced (#30)
+- Added: an account added in the TUI is watched for new mail at once, and synced every `sync_minutes`, even in a run that began with none (#30)
 - Added: a light theme, with the dark one's semantic state colors in darker shades; and the `nerd` and `ascii` glyph sets beside `unicode` (#30)
 - Added: below 100 columns the list and the reader take turns: `enter` reads the message and `esc` goes back; `\` shows or hides the sidebar (#30)
 - Added: the `[keys]` names `open_message` (`enter`), `toggle_sidebar` (`\`) and `settings` (`,`) (#30)
