@@ -39,6 +39,7 @@ from typing import Any
 from rich.style import Style
 from rich.text import Text
 from textual.containers import VerticalScroll
+from textual.geometry import Size
 from textual.widget import Widget
 from textual.widgets import Static
 
@@ -221,9 +222,10 @@ class ReaderPane(VerticalScroll):
 
     def redraw(self) -> None:
         """Draw the banner again, where the pane is scrolled to, as after the theme or the glyph
-        set changed: it is the one part drawn with their colors and glyphs, which the rest of
-        the pane takes from its styles."""
+        set changed, and the thread view's cards' lines (#10): they are the parts drawn with
+        their colors and glyphs, which the rest of the pane takes from its styles."""
         self._draw_banner()
+        self.query_one("#reader-thread", ThreadView).redraw(self.glyphs)
 
     def opening(self, row: Row, *, fetching: bool) -> None:
         """Say that the message is being opened, or fetched from the server.
@@ -494,6 +496,12 @@ class ReaderPane(VerticalScroll):
             node = parent
         return y
 
+    @property
+    def placing(self) -> bool:
+        """Whether the pane has yet to put the text in view back where it was, after a change
+        that is still being laid out."""
+        return self._placing
+
     def _place_later(self) -> None:
         """Put the text in view back where it was, once what changed is laid out."""
         if not self._placing:
@@ -536,6 +544,15 @@ class ReaderPane(VerticalScroll):
         super().watch_scroll_y(old, new)
         if not self._scrolling:
             self._held = self._anchor = None
+
+    def watch_virtual_size(self, old: Size, new: Size) -> None:
+        """Keep the card the view holds where it is as what is around it is laid out: a body's
+        widgets are, a refresh or more after it arrives, which can be after its place was put
+        back, so that it moves again."""
+        if self._held is not None and new.height != old.height:
+            if self._anchor is None:
+                self._anchor = self._held
+            self._place_later()
 
     @property
     def links(self) -> tuple[Link, ...]:

@@ -1616,8 +1616,11 @@ class MailArchiveApp(App[None]):
 
     @property
     def settled(self) -> bool:
-        """Whether the app has drawn all it was asked to: nothing is read or waiting to be."""
+        """Whether the app has drawn all it was asked to: nothing is read or waiting to be, and
+        the reader has put the text in view where it belongs (#10)."""
         if not self.data.idle or self.query_one(MessageList).busy:
+            return False
+        if self.query_one(ReaderPane).placing:
             return False
         return not any(
             worker.is_running

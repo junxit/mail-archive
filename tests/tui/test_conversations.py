@@ -373,6 +373,38 @@ async def test_the_demos_conversations_open_in_the_thread_view(demo_mailbox: Dem
             assert len(reader.members) == len(cards(app)) == row.messages
 
 
+async def test_the_thread_view_keeps_its_cards_from_one_conversation_to_the_next(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """Going down the list, each conversation's messages take the cards the ones before had,
+    and the cards over are hidden: no more are made than the longest conversation so far has
+    messages, so that moving about leaves no widgets for the garbage collector, whose pauses
+    are the UI thread's."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        messages = app.query_one(MessageList)
+        view = app.query_one(ReaderPane).query_one(ThreadView)
+        longest = 0
+        made: list[MessageCard] = []
+        for index in range(min(messages.rows, 20)):
+            messages.move_to(index)
+            await settle(pilot)
+            row = messages.current
+            assert row is not None
+            mounted = [card for card in view.children if isinstance(card, MessageCard)]
+            assert mounted[: len(made)] == made  # The same cards, in the same order.
+            made = mounted
+            if row.messages < 2:
+                continue
+            longest = max(longest, row.messages)
+            assert len(mounted) == longest
+            assert view.cards == mounted[: row.messages]
+            assert all(card.display and card.filled for card in view.cards)
+            assert not any(card.display for card in mounted[row.messages :])
+        assert longest > 2
+
+
 def test_the_made_conversation_is_one_thread(tmp_path: Path) -> None:
     """The made mailbox's conversation is one thread across INBOX and Sent, as sync left it."""
     backends = made_backends(tmp_path / "made", garden_server())

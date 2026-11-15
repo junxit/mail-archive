@@ -203,8 +203,8 @@ async def test_memory_stays_flat_however_far_the_list_scrolls(
 
             for index in range(0, total // 10, PAGE_ROWS):  # A tenth, a page at a time.
                 await visit(index)
-            # What is kept, not what waits for the collector: the thread view (#10) makes
-            # and drops a card of widgets for each message, whose cycles it frees later.
+            # What is kept, not what waits for the collector: the thread view (#10) keeps
+            # its cards, but drops a body's widgets that the next one doesn't take.
             gc.collect()
             tenth, _ = tracemalloc.get_traced_memory()
             for index in range(total // 10, total, total // 50):  # The rest, in jumps.

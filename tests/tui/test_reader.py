@@ -163,6 +163,12 @@ async def test_with_the_network_off_archived_mail_opens_and_other_mail_says_so(
             assert reader.loaded is not None and reader.loaded.opened.origin is Origin.VAULT
 
 
+def alone(reader: ReaderPane) -> list[FoldView]:
+    """The folds of the message the reader shows alone, not those of the thread view's cards,
+    which stay hidden for the next conversation (#10)."""
+    return list(reader.query_one("#reader-body", MessageBody).query(FoldView))
+
+
 async def test_enter_and_space_toggle_folds_in_the_reader_only(
     demo_mailbox: DemoMailbox,
 ) -> None:
@@ -175,14 +181,14 @@ async def test_enter_and_space_toggle_folds_in_the_reader_only(
         messages = app.query_one(MessageList)
         reader = app.query_one(ReaderPane)
         for _ in range(200):
-            if not reader.in_conversation and reader.query(FoldView):
+            if not reader.in_conversation and alone(reader):
                 break
             if reader.in_conversation and messages.opened is not reader.row:
                 await pilot.press("right")  # Its messages, below its row.
                 await settle(pilot)
             await pilot.press("j")
             await settle(pilot)
-        folds = list(reader.query(FoldView))
+        folds = alone(reader)
         assert folds and not any(fold.opened for fold in folds)
         await pilot.press("space")  # In the list: selects.
         assert len(messages.selected) == 1 and not folds[0].opened
