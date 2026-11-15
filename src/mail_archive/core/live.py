@@ -1,0 +1,527 @@
+"""Live updates: IDLE on each account's background connection, between the sweeps that borrow it.
+
+docs/PLAN.md §5.5 (step 8) and §5.7 describe the design.
+
+**One background connection per account (D6).** An :class:`AccountWatcher` owns it, on a thread
+of its own. While nothing else needs it, the watcher waits on it with ``IDLE`` (RFC 2177) in the
+folder new mail arrives in: INBOX, or All Mail (``\\All``) on Gmail, where INBOX is a view of it
+(D2). When the server reports a change there, the watcher syncs that folder alone
+(:func:`~mail_archive.core.sync.sync_account` with ``folder``), and waits again. It syncs the
+folder as it starts, and after each reconnection, too: mail may have come while nothing watched.
+A sweep borrows the same connection with :meth:`AccountWatcher.lend`: the watcher ends its
+``IDLE`` within :data:`~mail_archive.core.imap.IDLE_CHECK_SECONDS` and hands the connection over,
+then takes it back once the sweep is done. So sync and IDLE share one connection per account,
+and the foreground one stays free for opening mail.
+
+**After a sweep.** Mail that came after the sweep's ``STATUS`` of the folder is in the folder as
+the watcher opens it again, which ``IDLE`` never reports. So the watcher compares what that
+``EXAMINE`` reports, UIDVALIDITY, UIDNEXT, EXISTS and HIGHESTMODSEQ, with the folder's row in
+the cache, as the sweep left it, and syncs the folder only when they differ. A quiet sweep then
+costs the watcher only the ``EXAMINE`` that ``IDLE`` needs: no ``LIST``, and no ``STATUS`` beyond
+the sweep's one per folder (D15).
+
+**Timing.** An ``IDLE`` is re-issued every :data:`IDLE_SECONDS`, 29 minutes, as RFC 2177 asks,
+since a server may log out a client that has been idle for 30. A connection that drops, or can't
+be made, is tried again after a wait that doubles from :data:`FIRST_BACKOFF` up to
+:data:`MAX_BACKOFF`, and starts over once an ``IDLE`` has ended as it should. A refused login, a
+password that can't be had, or a server without ``IDLE``, ends the watching instead: trying again
+wouldn't help, and a server may lock an account that fails to log in again and again.
+
+**Locking.** The watcher's folder sync holds the account's sync lock
+(:func:`~mail_archive.core.sync.account_lock`), and yields to any other sync that holds it, in
+this process or another: it tries again :data:`RETRY_SECONDS` later, in ``IDLE`` meanwhile. A
+sweep that borrows the connection takes the lock once it has the connection, so neither waits
+on the other while holding what the other needs.
+
+**Only copy.** A folder sync that finds mail gone leaves the account dirty, so "only copy"
+isn't shown until the next complete sweep (D9, invariant 3). Its event says so
+(:attr:`FolderSynced.sweep_wanted`), for the caller to sweep soon.
+
+**Read-only.** Everything goes through the read-only session (D9, invariant 7), whose wire guard
+allows ``IDLE`` and the ``DONE`` that ends it.
+
+Typical usage example, on a thread of the caller's:
+
+    watcher = AccountWatcher(account.id, partial(open_session, account), data_dir, report)
+    worker = threading.Thread(target=watcher.run)
+    worker.start()
+    with watcher.lend() as session:  # A sweep, on another thread.
+        sync_account(session, cache, account.id)
+    watcher.stop()
+"""
+
+import logging
+import sqlite3
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+from mail_archive.core.db import CACHE, CACHE_FILE
+from mail_archive.core.db import connect as connect_database
+from mail_archive.core.imap import ImapCommandError, ImapConnectionError, ImapError, ImapSession
+from mail_archive.core.models import SelectInfo
+from mail_archive.core.sync import (
+    LOCK_DIR,
+    AccountResult,
+    SyncAlreadyRunning,
+    account_lock,
+    sync_account,
+)
+from mail_archive.core.text import safe_line
+
+#: How long one ``IDLE`` lasts before it is re-issued, in seconds: 29 minutes (RFC 2177).
+IDLE_SECONDS = 29 * 60.0
+
+#: How soon a folder sync that another sync's lock kept out tries again, in seconds.
+RETRY_SECONDS = 10.0
+
+#: The first wait before reconnecting, in seconds; each failure in a row doubles it.
+FIRST_BACKOFF = 1.0
+
+#: The longest wait before reconnecting, in seconds.
+MAX_BACKOFF = 300.0
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class Watching:
+    """The watcher is in ``IDLE``: new mail in its folder is synced as it arrives.
+
+    Attributes:
+        account: The account id.
+        folder: The folder it watches, as the server names it. Untrusted text (D20).
+    """
+
+    account: str
+    folder: str
+
+
+@dataclass(frozen=True, slots=True)
+class Offline:
+    """The connection dropped, or couldn't be made; the watcher tries again after a wait.
+
+    Attributes:
+        account: The account id.
+        reason: Why. Untrusted text, since it can quote the server.
+        retry_in: Seconds until it tries again.
+    """
+
+    account: str
+    reason: str
+    retry_in: float
+
+
+@dataclass(frozen=True, slots=True)
+class FolderSynced:
+    """The watcher synced the folder it watches.
+
+    Attributes:
+        account: The account id.
+        result: What the sync did.
+        sweep_wanted: Whether it found mail gone, so that only a sweep of the account can tell
+            again what is only in the vault (D9, invariant 3).
+    """
+
+    account: str
+    result: AccountResult
+    sweep_wanted: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Ended:
+    """The watcher has stopped: as asked, or because watching can't go on.
+
+    Attributes:
+        account: The account id.
+        reason: Why it can't go on, such as a refused login; None when it was asked to stop.
+            Untrusted text.
+    """
+
+    account: str
+    reason: str | None
+
+
+#: What a watcher reports.
+type LiveEvent = Watching | Offline | FolderSynced | Ended
+
+
+class _Stopping(Exception):
+    """The watcher was asked to stop."""
+
+
+class _CantWatch(Exception):
+    """Watching can't go on, for the reason the message gives."""
+
+
+class AccountWatcher:
+    """One account's background connection: in ``IDLE`` while no sweep borrows it.
+
+    :meth:`run` is the body of the watcher's own thread; :meth:`lend` and :meth:`stop` may be
+    called from any other thread. Every event goes to ``report``, on the watcher's thread.
+
+    Attributes:
+        account: The account id.
+    """
+
+    def __init__(
+        self,
+        account: str,
+        open_session: Callable[[], ImapSession],
+        data_dir: Path,
+        report: Callable[[LiveEvent], object],
+        *,
+        idle_seconds: float = IDLE_SECONDS,
+        retry_seconds: float = RETRY_SECONDS,
+        first_backoff: float = FIRST_BACKOFF,
+        max_backoff: float = MAX_BACKOFF,
+    ) -> None:
+        """Describe a watcher, which hasn't started.
+
+        Args:
+            account: The account id.
+            open_session: Logs in to the account's server, read-only. It raises
+                ``ImapError`` when it can't, and may raise others, such as a password that
+                can't be had.
+            data_dir: The app data dir, which holds ``cache.db`` and the lock files.
+            report: Told each event.
+            idle_seconds: How long one ``IDLE`` lasts.
+            retry_seconds: How soon a folder sync that a lock kept out tries again.
+            first_backoff: The first wait before reconnecting.
+            max_backoff: The longest wait before reconnecting.
+        """
+        self.account = account
+        self._open_session = open_session
+        self._cache_path = data_dir / CACHE_FILE
+        self._lock_dir = data_dir / LOCK_DIR
+        self._report = report
+        self._idle_seconds = idle_seconds
+        self._retry_seconds = retry_seconds
+        self._first_backoff = first_backoff
+        self._max_backoff = max_backoff
+        # Who may use the session, and whether a sweep waits for it, under the condition's lock.
+        self._condition = threading.Condition()
+        self._session: ImapSession | None = None
+        self._held = False
+        self._waiting = 0
+        self._lent = False  # Whether a sweep has had the connection since the watcher had it.
+        self._stopping = False
+        # Whether the watcher will take the connection back after a sweep: true until it ends.
+        self._running = True
+        self._watching = False  # Whether it last reported Watching.
+
+    # --- Any thread ------------------------------------------------------------------------
+
+    def stop(self) -> None:
+        """Ask the watcher to stop, and close the background connection, from any thread.
+
+        An ``IDLE`` ends within a second, without a ``DONE``; the thread then reports
+        :class:`Ended`.
+        """
+        with self._condition:
+            self._stopping = True
+            session = self._session
+            self._condition.notify_all()
+        if session is not None:
+            session.abort()
+
+    @contextmanager
+    def lend(self) -> Iterator[ImapSession]:
+        """Lend the background connection to a sweep, with the account's sync lock held.
+
+        It waits for the watcher to end its ``IDLE``, or its folder sync, then takes the lock,
+        and opens a connection if there is none, as when the last one dropped. Once the block
+        ends, the watcher takes the connection back; if it has ended, the connection is closed.
+
+        Yields:
+            The session, which only the block may use.
+
+        Raises:
+            SyncAlreadyRunning: If another sync holds the account's lock.
+            ImapConnectionError: If the watcher is stopping, or a connection can't be made.
+            Exception: Whatever opening a session raises.
+        """
+        with self._condition:
+            self._waiting += 1
+            try:
+                while self._held and not self._stopping:
+                    self._condition.wait()
+            finally:
+                self._waiting -= 1
+            if self._stopping:
+                raise ImapConnectionError("live updates are stopping")
+            self._held = True
+            self._lent = True
+            session = self._session
+        try:
+            with account_lock(self._lock_dir, self.account):
+                if session is None:
+                    session = self._connect()
+                yield session
+        finally:
+            with self._condition:
+                keep = self._running and not self._stopping
+                self._session = session if keep else None
+                self._held = False
+                self._condition.notify_all()
+            if session is not None and not keep:
+                _close(session)
+
+    # --- The watcher's thread --------------------------------------------------------------
+
+    def run(self) -> None:
+        """Watch until stopped, or until watching can't go on: the watcher thread's body.
+
+        It never raises: what stops it is reported as :class:`Ended`.
+        """
+        reason: str | None = None
+        try:
+            with closing(connect_database(self._cache_path, CACHE)) as cache:
+                self._watch(cache)
+        except _Stopping:
+            pass
+        except (_CantWatch, ImapError) as error:
+            reason = str(error)
+            logger.warning("watching %s stopped: %s", self.account, safe_line(reason))
+        except Exception as error:  # Reported, never raised: the thread has no one to tell.
+            # Only the kind in the log: what it says could quote mail (D16).
+            logger.warning("watching %s stopped: %s", self.account, type(error).__name__)
+            reason = str(error) or type(error).__name__
+        finally:
+            with self._condition:
+                self._running = False
+                session = None if self._held else self._session
+                if session is not None:
+                    self._session = None
+            if session is not None:
+                _close(session)
+        self._report(Ended(self.account, reason))
+
+    def _watch(self, cache: sqlite3.Connection) -> None:
+        """Watch the account's folder, reconnecting after drops, until stopped.
+
+        Args:
+            cache: The watcher's own connection to the cache.
+
+        Raises:
+            _Stopping: When asked to stop.
+            _CantWatch: If the server can't be watched.
+            ImapError: If the server refuses the login.
+        """
+        backoff = 0.0
+        due = True  # Sync the folder first: mail may have come while nothing watched it.
+        after_sweep = False  # Whether a sweep has had the connection since the last EXAMINE.
+        folder: str | None = None
+        while True:
+            session, lent = self._take()
+            after_sweep = after_sweep or lent
+            try:
+                if session is None:
+                    session = self._connect()
+                    folder = None
+                if folder is None:
+                    folder = _folder_to_watch(session)
+                if self._wanted():
+                    continue
+                opened = session.examine(folder)
+                if after_sweep:
+                    # Mail that came after the sweep's STATUS of the folder, and before this
+                    # EXAMINE, is in the folder as opened, which IDLE never reports; the
+                    # EXAMINE's counters show it, against what the sweep left in the cache.
+                    due = due or not _matches_cache(cache, self.account, folder, opened)
+                    after_sweep = False
+                if due and not self._wanted():
+                    due = not self._sync(session, cache, folder)
+                if self._wanted():
+                    continue
+                if not self._watching:
+                    self._watching = True
+                    self._report(Watching(self.account, folder))
+                seconds = self._retry_seconds if due else self._idle_seconds
+                changed = session.idle(seconds, interrupt=self._wanted)
+                backoff = 0.0
+                due = due or changed
+            except (ImapConnectionError, ImapCommandError) as error:
+                # Gone, timed out, or a refused EXAMINE or IDLE: start over on a new connection.
+                if self._stopping:
+                    raise _Stopping from None
+                _close(session)
+                session = None
+                backoff = min(max(backoff * 2, self._first_backoff), self._max_backoff)
+                due = True
+                self._watching = False
+                logger.info("watching %s: %s", self.account, safe_line(str(error)))
+                self._report(Offline(self.account, str(error), backoff))
+            finally:
+                self._give_back(session)
+            if session is None:
+                self._pause(backoff)
+
+    def _take(self) -> tuple[ImapSession | None, bool]:
+        """Take the connection, once no sweep holds it or waits for it.
+
+        Returns:
+            The session, or None when there is none, and whether a sweep has had it since the
+            watcher last did.
+
+        Raises:
+            _Stopping: When asked to stop.
+        """
+        with self._condition:
+            while not self._stopping and (self._held or self._waiting):
+                self._condition.wait()
+            if self._stopping:
+                raise _Stopping
+            self._held = True
+            lent, self._lent = self._lent, False
+            return self._session, lent
+
+    def _give_back(self, session: ImapSession | None) -> None:
+        """Let a waiting sweep have the connection.
+
+        Args:
+            session: The session, or None if it was closed.
+        """
+        with self._condition:
+            self._session = session
+            self._held = False
+            self._condition.notify_all()
+
+    def _wanted(self) -> bool:
+        """Whether a sweep waits for the connection, or the watcher should stop.
+
+        Returns:
+            True if the watcher should let go of the connection now.
+        """
+        return self._stopping or self._waiting > 0
+
+    def _pause(self, seconds: float) -> None:
+        """Wait before reconnecting, unless stopped, or a sweep opened a connection meanwhile.
+
+        Args:
+            seconds: How long.
+        """
+        with self._condition:
+            self._condition.wait_for(
+                lambda: self._stopping or (self._session is not None and not self._held),
+                timeout=seconds,
+            )
+
+    def _connect(self) -> ImapSession:
+        """Open a connection, for this watcher or a sweep that borrows it.
+
+        Returns:
+            The session, which :meth:`stop` can now abort.
+
+        Raises:
+            ImapError: If the server can't be reached or refuses the login.
+            Exception: Whatever else opening a session raises.
+        """
+        session = self._open_session()
+        with self._condition:
+            stopping = self._stopping
+            if not stopping:
+                self._session = session
+        if stopping:
+            _close(session)
+            raise ImapConnectionError("live updates are stopping")
+        return session
+
+    def _sync(self, session: ImapSession, cache: sqlite3.Connection, folder: str) -> bool:
+        """Sync the watched folder, unless another sync holds the account's lock.
+
+        Args:
+            session: The session.
+            cache: The cache.
+            folder: The folder.
+
+        Returns:
+            True if it synced; False if another sync held the lock, so it is still due.
+        """
+        try:
+            with account_lock(self._lock_dir, self.account):
+                result = sync_account(session, cache, self.account, folder=folder)
+        except SyncAlreadyRunning:
+            logger.info("another sync of %s is running; watching yields to it", self.account)
+            return False
+        wanted = any(one.removed for one in result.folders)
+        self._report(FolderSynced(self.account, result, wanted))
+        return True
+
+
+def _folder_to_watch(session: ImapSession) -> str:
+    """Pick the folder new mail arrives in: INBOX, or All Mail on Gmail (D2).
+
+    Args:
+        session: The session.
+
+    Returns:
+        The folder's name.
+
+    Raises:
+        _CantWatch: If the server doesn't offer IDLE, or Gmail doesn't show All Mail.
+    """
+    capabilities = session.capabilities()
+    if "IDLE" not in capabilities:
+        raise _CantWatch("the server doesn't offer IDLE, so new mail shows at each sync instead")
+    if "X-GM-EXT-1" not in capabilities:
+        return "INBOX"
+    for folder in session.list_folders():
+        if folder.selectable and folder.special_use == "\\All":
+            return folder.name
+    raise _CantWatch(
+        "Gmail's All Mail isn't shown over IMAP; turn on 'Show in IMAP' for it in Gmail's "
+        "settings, under Labels"
+    )
+
+
+def _matches_cache(
+    cache: sqlite3.Connection, account: str, folder: str, opened: SelectInfo
+) -> bool:
+    """Whether a folder, as ``EXAMINE`` just opened it, holds what the cache has for it.
+
+    The folder's row holds what its last complete sync found (:mod:`mail_archive.core.sync`):
+    the UIDVALIDITY of its rows, UIDNEXT and HIGHESTMODSEQ from the ``STATUS`` that began it,
+    and how many of its messages are present. When the ``EXAMINE`` reports the same, no mail
+    has arrived or left since, nor, with CONDSTORE, have flags changed, as a sync's own
+    ``STATUS`` would find. A HIGHESTMODSEQ of 0, or none, means the folder keeps no mod-sequences,
+    or the server lacks CONDSTORE; then neither command can see a flag change. A HIGHESTMODSEQ
+    on one side only, as from a server whose ``EXAMINE`` leaves it out, is a difference.
+
+    Args:
+        cache: The watcher's connection to the cache.
+        account: The account id.
+        folder: The folder's name.
+        opened: What the ``EXAMINE`` reported.
+
+    Returns:
+        True if every counter matches; False if one differs, the ``EXAMINE`` left UIDNEXT out,
+        or the cache holds none for the folder, as before its first complete sync.
+    """
+    row = cache.execute(
+        "SELECT uidvalidity, uidnext, messages, highest_modseq FROM folders "
+        "WHERE account = ? AND name = ?",
+        (account, folder),
+    ).fetchone()
+    if row is None or opened.uidnext is None:
+        return False
+    uidvalidity, uidnext, messages, highest_modseq = row
+    # A NULL counter, as after a UIDVALIDITY change, never matches what EXAMINE reports.
+    examined = (opened.uidvalidity, opened.uidnext, opened.exists, opened.highest_modseq or None)
+    return examined == (uidvalidity, uidnext, messages, highest_modseq or None)
+
+
+def _close(session: ImapSession | None) -> None:
+    """Log a session out, ignoring any error: it is over either way.
+
+    Args:
+        session: The session, or None.
+    """
+    if session is None:
+        return
+    try:
+        session.logout()
+    except ImapError as error:
+        logger.debug("logging out failed: %s", safe_line(str(error)))

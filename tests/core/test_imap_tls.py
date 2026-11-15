@@ -2,19 +2,22 @@
 
 These cover what the fake socket can't: that LOGIN and AUTHENTICATE go only over TLS, that a
 certificate for another host is refused, and that nothing a man in the middle sends before TLS
-begins survives into the session.
+begins survives into the session. And, since they need a real socket's timeouts, IDLE (#13): what
+it reports, and that a server that stops answering never hangs a session.
 """
 
 import base64
 import imaplib
 import socket
 import ssl
+import threading
+import time
 from collections.abc import Callable, Iterator
 
 import imapclient
 import pytest
 
-from mail_archive.core.imap import ImapConnectionError, ImapLoginError
+from mail_archive.core.imap import ImapCommandError, ImapConnectionError, ImapLoginError
 from mail_archive.core.imap_adapter import (
     GuardedIMAPClient,
     PasswordLogin,
@@ -423,3 +426,155 @@ def test_a_session_needs_a_guarded_connection(monkeypatch: pytest.MonkeyPatch) -
     client._imap = imaplib.IMAP4.__new__(imaplib.IMAP4)
     with pytest.raises(TypeError, match="guard"):
         ReadOnlyImapSession(client)
+
+
+# --- IDLE (#13) ------------------------------------------------------------------------------
+
+#: The timeout of the sessions these tests open, in seconds: what a server that stops answering
+#: costs.
+SHORT = 0.5
+
+
+def scripted(*then: bytes) -> ScriptedServer:
+    """A scripted server that answers IDLE with its continuation, then lines of its own at
+    once; DONE gets the usual answer.
+
+    Args:
+        *then: Lines to send after the continuation, such as ``* 3 EXISTS``, with CRLF.
+
+    Returns:
+        The server.
+    """
+    script = ScriptedServer()
+
+    def idle(tag: str, command: bytes) -> bytes:
+        script._answering = ("idle", tag)  # So that DONE is read as the end of the IDLE.
+        return b"+ idling\r\n" + b"".join(then)
+
+    script.replies["IDLE"] = idle
+    return script
+
+
+def open_idle(
+    certificates: Certificates, tls_server: Callable[..., TlsImapServer], script: ScriptedServer
+) -> ReadOnlyImapSession:
+    """Open a session with a short timeout on a scripted server, with INBOX open.
+
+    Returns:
+        The session.
+    """
+    server = tls_server(certificates.server, script=script)
+    session = connect(
+        HOST, server.port, login=LOGIN, ssl_context=trusting(certificates), timeout=SHORT
+    )
+    session.examine("INBOX")
+    return session
+
+
+def test_idle_returns_on_new_mail_and_ends_with_done(
+    certificates: Certificates, tls_server: Callable[..., TlsImapServer]
+) -> None:
+    """New mail during an IDLE ends it at once: DONE goes out, and the session goes on."""
+    script = scripted(b"* 3 EXISTS\r\n")
+    with open_idle(certificates, tls_server, script) as session:
+        started = time.monotonic()
+        assert session.idle(30) is True
+        assert time.monotonic() - started < 5
+        assert session.status("INBOX").messages == 2
+    assert b"DONE\r\n" in script.received
+    assert script.commands[-3:] == ["IDLE", "STATUS", "LOGOUT"]
+
+
+def test_idle_without_a_change_ends_when_its_time_is_up(
+    certificates: Certificates, tls_server: Callable[..., TlsImapServer]
+) -> None:
+    """An IDLE in which nothing happens ends with DONE when its time is up, longer than the
+    session's timeout, which only a reply that has begun is held to."""
+    script = scripted()
+    with open_idle(certificates, tls_server, script) as session:
+        started = time.monotonic()
+        assert session.idle(SHORT * 3) is False
+        assert SHORT * 3 <= time.monotonic() - started < 10
+        assert session.status("INBOX").messages == 2
+
+
+def test_a_server_that_never_agrees_to_idle_ends_the_session_at_its_timeout(
+    certificates: Certificates, tls_server: Callable[..., TlsImapServer]
+) -> None:
+    """A server that never answers IDLE can't hang the session: its timeout ends it."""
+    script = scripted()
+    script.replies["IDLE"] = lambda tag, command: b""
+    with open_idle(certificates, tls_server, script) as session:
+        started = time.monotonic()
+        with pytest.raises(ImapConnectionError, match="timed out"):
+            session.idle(60)
+        assert time.monotonic() - started < 5
+        with pytest.raises(ImapConnectionError):
+            session.status("INBOX")
+
+
+def test_a_server_that_never_answers_done_ends_the_session_at_its_timeout(
+    certificates: Certificates, tls_server: Callable[..., TlsImapServer]
+) -> None:
+    """A server that goes quiet after IDLE, and never answers DONE, can't hang the session."""
+    script = scripted()
+    script.replies["IDLE"] = lambda tag, command: b"+ idling\r\n"
+    script.replies[""] = lambda tag, command: b""  # DONE, read as a command, gets no answer.
+    with open_idle(certificates, tls_server, script) as session:
+        started = time.monotonic()
+        with pytest.raises(ImapConnectionError, match="timed out"):
+            session.idle(SHORT)
+        assert time.monotonic() - started < 5
+
+
+def test_a_server_that_never_greets_times_out() -> None:
+    """A server that takes the connection and then says nothing, not even TLS's handshake,
+    times out rather than hang the connect."""
+    with socket.create_server((HOST, 0)) as silent:  # Never accepted: the kernel takes it.
+        started = time.monotonic()
+        with pytest.raises(ImapConnectionError, match="timed out"):
+            connect(HOST, silent.getsockname()[1], login=LOGIN, timeout=SHORT)
+        assert time.monotonic() - started < 5
+
+
+def test_bye_during_idle_ends_the_session(
+    certificates: Certificates, tls_server: Callable[..., TlsImapServer]
+) -> None:
+    """A BYE during IDLE, as a server shutting down sends, ends the session at once."""
+    script = scripted(b"* BYE Shutting down\r\n")
+    with open_idle(certificates, tls_server, script) as session:
+        with pytest.raises(ImapConnectionError, match="Shutting down"):
+            session.idle(30)
+
+
+def test_a_refused_idle_is_a_command_error_and_the_session_goes_on(
+    certificates: Certificates, tls_server: Callable[..., TlsImapServer]
+) -> None:
+    """A tagged NO to IDLE is the server's refusal, not a broken connection."""
+    script = scripted()
+    script.replies["IDLE"] = lambda tag, command: b"%s NO Not now\r\n" % tag.encode()
+    with open_idle(certificates, tls_server, script) as session:
+        with pytest.raises(ImapCommandError, match="Not now"):
+            session.idle(30)
+        assert session.status("INBOX").messages == 2
+
+
+def test_abort_from_another_thread_ends_an_idle_without_done(
+    certificates: Certificates, tls_server: Callable[..., TlsImapServer]
+) -> None:
+    """abort() from another thread ends an IDLE within a second or so, sending no DONE, and
+    leaves nothing to log out."""
+    script = scripted()
+    session = open_idle(certificates, tls_server, script)
+    aborter = threading.Timer(0.2, session.abort)
+    aborter.start()
+    started = time.monotonic()
+    try:
+        with pytest.raises(ImapConnectionError, match="as asked"):
+            session.idle(60)
+    finally:
+        aborter.join()
+    assert time.monotonic() - started < 5
+    session.logout()
+    assert b"DONE" not in script.received
+    assert "LOGOUT" not in script.commands

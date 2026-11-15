@@ -136,7 +136,8 @@ def test_the_file_and_the_locks_are_the_callers_to_name(
 
 
 def test_missing_file_gives_defaults() -> None:
-    """With no config file there are no accounts, and the vault is ~/MailArchive."""
+    """With no config file there are no accounts, the vault is ~/MailArchive, and the TUI syncs
+    every 5 minutes."""
     config = load_config(config_path(), default_vault=default_vault())
     assert config.path == config_path()
     assert config.vault == Path.home() / "MailArchive"
@@ -144,6 +145,7 @@ def test_missing_file_gives_defaults() -> None:
     assert config.keys == {}
     assert config.prefer_html is False
     assert (config.body_cache_mb, config.body_cache_bytes) == (500, 500_000_000)
+    assert config.sync_minutes == 5
     assert config.warnings == ()
 
 
@@ -206,6 +208,7 @@ def test_full_config_loads() -> None:
 vault = "~/Mail Vault"
 prefer_html = true
 body_cache_mb = 0
+sync_minutes = 15
 
 [[accounts]]
 id = "work-2"
@@ -241,6 +244,7 @@ quit = "ctrl+q"
     assert config.keys == {"archive": "e", "quit": "ctrl+q"}
     assert config.prefer_html is True
     assert config.body_cache_mb == 0
+    assert config.sync_minutes == 15
 
 
 def test_account_defaults() -> None:
@@ -318,6 +322,11 @@ ACCOUNT = '[[accounts]]\nid = "a"\nemail = "a@example.com"\nhost = "imap.example
         ("body_cache_mb = 2000000", "body_cache_mb", "must be from 0 to 1,000,000, not 2,000,000"),
         ("body_cache_mb = true", "body_cache_mb", "must be a whole number, not true or false"),
         ('body_cache_mb = "500"', "body_cache_mb", "must be a whole number, not a string"),
+        ("sync_minutes = 0", "sync_minutes", "must be from 1 to 1,440 minutes, not 0"),
+        ("sync_minutes = 1441", "sync_minutes", "must be from 1 to 1,440 minutes, not 1441"),
+        ('sync_minutes = "5"', "sync_minutes", "must be a whole number, not a string"),
+        ("sync_minutes = 2.5", "sync_minutes", "must be a whole number, not a decimal number"),
+        ("sync_minutes = true", "sync_minutes", "must be a whole number, not true or false"),
     ],
 )
 def test_invalid_config_names_file_key_and_problem(text: str, key: str, problem: str) -> None:

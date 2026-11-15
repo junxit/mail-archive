@@ -1,4 +1,5 @@
-"""The config file: where the vault is, the mail accounts, and key overrides.
+"""The config file: where the vault is, the mail accounts, key overrides, and how often the TUI
+syncs.
 
 The file is TOML, at ``$XDG_CONFIG_HOME/mail-archive/config.toml``, else
 ``~/.config/mail-archive/config.toml``, on macOS as on Linux (D7). It never holds a secret: each
@@ -91,13 +92,19 @@ RESERVED_ACCOUNT_IDS = frozenset({"imported"})
 COLORS = ("#e5739a", "#46b8a6", "#e89a4f", "#5fa8e8", "#b08ee8", "#a3be5a")
 """Account colors, handed out in turn: pink, teal, orange, sky, lilac and olive."""
 
-_SETTINGS = ("vault", "accounts", "keys", "prefer_html", "body_cache_mb")
+_SETTINGS = ("vault", "accounts", "keys", "prefer_html", "body_cache_mb", "sync_minutes")
 
 #: How much the On Demand cache keeps by default, in megabytes (docs/PLAN.md §5.3).
 DEFAULT_BODY_CACHE_MB = 500
 
 #: The most it may keep: a terabyte, far past any disk it should fill.
 MAX_BODY_CACHE_MB = 1000 * 1000
+
+#: How often the open TUI syncs every account, in minutes, unless ``sync_minutes`` says (#13).
+DEFAULT_SYNC_MINUTES = 5
+
+#: The most minutes ``sync_minutes`` may be: a day.
+MAX_SYNC_MINUTES = 1440
 _REQUIRED_FIELDS = ("id", "email", "host")
 _ACCOUNT_ID = re.compile(r"[a-z0-9][a-z0-9-]*")
 _EMAIL = re.compile(r"[^@\s]+@[^@\s]+")
@@ -188,6 +195,8 @@ class Config:
             than its plain text, when it has both.
         body_cache_mb: How much mail fetched to be read the On Demand cache (``bodies/``)
             keeps, in megabytes (10^6 bytes); 0 keeps none.
+        sync_minutes: How often the open TUI syncs every account, in minutes; new INBOX mail
+            comes sooner, through IDLE (#13).
         warnings: Problems worth telling the user about that don't stop the app.
     """
 
@@ -197,6 +206,7 @@ class Config:
     keys: dict[str, str] = field(default_factory=dict)
     prefer_html: bool = False
     body_cache_mb: int = DEFAULT_BODY_CACHE_MB
+    sync_minutes: int = DEFAULT_SYNC_MINUTES
     warnings: tuple[str, ...] = ()
 
     @property
@@ -845,6 +855,7 @@ def _from_data(
         keys=_keys(data.get("keys", {}), path),
         prefer_html=_prefer_html(data.get("prefer_html", False), path),
         body_cache_mb=_body_cache_mb(data.get("body_cache_mb", DEFAULT_BODY_CACHE_MB), path),
+        sync_minutes=_sync_minutes(data.get("sync_minutes", DEFAULT_SYNC_MINUTES), path),
     )
 
 
@@ -914,6 +925,16 @@ def _keys(value: object, path: Path) -> dict[str, str]:
                 path, f"keys.{action}", f'must be a key in quotes, such as "e", not {_kind(key)}'
             )
     return dict(value)
+
+
+def _sync_minutes(value: object, path: Path) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(path, "sync_minutes", f"must be a whole number, not {_kind(value)}")
+    if not 1 <= value <= MAX_SYNC_MINUTES:
+        raise ConfigError(
+            path, "sync_minutes", f"must be from 1 to {MAX_SYNC_MINUTES:,} minutes, not {value}"
+        )
+    return value
 
 
 def _permission_warnings(path: Path) -> tuple[str, ...]:

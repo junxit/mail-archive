@@ -28,19 +28,23 @@ def config_of(backends: Backends) -> Config:
     )
 
 
-def app_on(demo: DemoMailbox, *, backends: Backends | None = None) -> MailArchiveApp:
+def app_on(
+    demo: DemoMailbox, *, backends: Backends | None = None, live: bool = False
+) -> MailArchiveApp:
     """Make the app on a demo mailbox, as ``mail-archive --demo`` does, with a fixed clock and
     UTC dates.
 
     Args:
         demo: The demo.
         backends: Other backends to use, such as the demo's without ``demo`` set.
+        live: Run live updates (#13), which ``mail-archive --demo`` does. Off by default, so
+            that what a test shows doesn't change under it, unless it changes the mail itself.
 
     Returns:
         The app, not yet running.
     """
     chosen = backends if backends is not None else demo.backends
-    return MailArchiveApp(chosen, config_of(chosen), now=lambda: NOW, tz=UTC)
+    return MailArchiveApp(chosen, config_of(chosen), now=lambda: NOW, tz=UTC, live=live)
 
 
 def add_keys(demo: DemoMailbox, lines: str) -> None:

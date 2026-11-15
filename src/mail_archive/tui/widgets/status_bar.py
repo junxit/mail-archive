@@ -1,6 +1,7 @@
 """The status bar: the state legend, a pending chord's first key, the selection, and the key
 hints (docs/PLAN.md §6.1). Progress shows here, never as a modal: the app shows the running
-jobs' progress, with the key that stops them, through :meth:`StatusBar.set_progress` (#29)."""
+jobs' progress, with the key that stops them, through :meth:`StatusBar.set_progress` (#29), and
+whether mail is live, through :meth:`StatusBar.set_live` (#13)."""
 
 from typing import Any
 
@@ -17,6 +18,8 @@ class StatusBar(Widget):
     Attributes:
         pending: A chord's first key while its second is awaited, as shown, or None.
         progress: A job's progress, or None.
+        live: What live updates say, such as ``live``, or None.
+        live_warning: Whether that is a warning, such as an account offline.
         selected: How many messages are selected.
         hints: The key hints, each a key as shown and what it does.
     """
@@ -36,6 +39,8 @@ class StatusBar(Widget):
         self.glyphs = glyphs
         self.pending: str | None = None
         self.progress: Text | None = None
+        self.live: str | None = None
+        self.live_warning = False
         self.selected = 0
         self.hints: list[tuple[str, str]] = []
 
@@ -55,6 +60,17 @@ class StatusBar(Widget):
             progress: What to show; None to clear.
         """
         self.progress = progress
+        self.refresh()
+
+    def set_live(self, text: str | None, *, warning: bool = False) -> None:
+        """Show what live updates say, or clear it.
+
+        Args:
+            text: What they say, safe to draw, such as ``live``; None to clear.
+            warning: Show it as a warning, as for an account offline.
+        """
+        self.live = text
+        self.live_warning = warning
         self.refresh()
 
     def set_selected(self, count: int) -> None:
@@ -87,6 +103,9 @@ class StatusBar(Widget):
         if self.progress is not None:
             text.append("   ")
             text.append(self.progress)
+        if self.live is not None:
+            text.append("   ")
+            text.append(self.live, style=color(self, "warning") if self.live_warning else "dim")
         hints = Text()
         for key, what in self.hints:
             hints.append(f"  {key}", style="bold")
