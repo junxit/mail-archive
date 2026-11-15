@@ -174,7 +174,7 @@ def _after_sweep(
         )
 
     try:
-        vault = open_vault(vault_root)
+        vault = open_vault(vault_root, check_mounts=backends.check_mounts)
         with attach_vault(cache, vault):
             # Before the vault's lock, which another command may hold: it writes only the
             # cache, and keeps mail that only the vault can tell was renumbered unknown.

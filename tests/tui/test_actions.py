@@ -16,6 +16,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -443,6 +444,48 @@ def test_what_starting_an_archive_raises_is_said(
     request = ArchiveRequest(account, "Personal", "Personal", ids=(1,))
     archiving.archive(reporter, demo.backends, config, [request])
     assert recorder.notes == [(said, "error")]
+
+
+def test_the_demos_jobs_never_read_fstab(
+    small: DemoMailbox, fstab: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With an /etc/fstab that can't be read, the demo's first archive makes its vault, and the
+    search's indexing and a sync open it, none of them reading fstab: the demo's own vault skips
+    the mount check in the TUI's jobs too, as in the CLI (#89). A vault of your own is still
+    checked as the archive makes it, which shows that a read would be seen."""
+    fstab.mkdir(parents=True)  # Reading it fails, as for a file that can't be read.
+    read: list[Path] = []
+    real_read = vault_module._fstab_mount_points
+
+    def reading(path: Path) -> list[vault_module._MountPoint]:
+        read.append(path)
+        return real_read(path)
+
+    monkeypatch.setattr(vault_module, "_fstab_mount_points", reading)
+    shutil.rmtree(small.vault_root)  # So that the first archive makes it.
+    config = config_of(small.backends)
+    account = config.accounts[0]
+    request = ArchiveRequest(account, "Personal", "Personal")
+    own = dataclasses.replace(small.backends, check_mounts=True)
+    recorder = Recorder()
+    reporter = Reporter(recorder, Job("archive", "Archiving"))  # type: ignore[arg-type]
+    archiving.archive(reporter, own, config, [request])
+    ((said, severity),) = recorder.notes
+    assert said.startswith("Can't archive: ") and severity == "error"
+    assert read == [fstab]
+
+    read.clear()
+    recorder = Recorder()
+    demo = small.backends
+    for body in (
+        partial(archiving.archive, backends=demo, config=config, requests=[request]),
+        partial(archiving.index, backends=demo, vault_root=config.vault),
+        partial(syncing.sync, backends=demo, vault_root=config.vault, accounts=config.accounts),
+    ):
+        run_body(recorder, Job("job", "Working"), body)  # type: ignore[arg-type]
+    assert read == []
+    assert recorder.notes[0][0].startswith("Archived "), recorder.notes
+    assert all(severity == "information" for _, severity in recorder.notes), recorder.notes
 
 
 def test_a_job_that_raises_what_it_didnt_expect_says_why_and_ends() -> None:

@@ -123,7 +123,7 @@ def _archive(
 ) -> None:
     """Do what :func:`archive` says, raising what it can expect."""
     with closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
-        vault = open_vault(config.vault, create=True)
+        vault = open_vault(config.vault, create=True, check_mounts=backends.check_mounts)
         archived: set[str] = set()
         with vault_lock(backends.data_dir / LOCK_DIR, vault), closing(vault.open_db()) as vault_db:
             # Another command may have removed the account since the TUI read the config; its
@@ -285,7 +285,8 @@ def index(reporter: Reporter, backends: Backends, vault_root: Path) -> None:
         return
     try:
         with closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
-            _index(reporter, cache, open_vault(vault_root), None)
+            vault = open_vault(vault_root, check_mounts=backends.check_mounts)
+            _index(reporter, cache, vault, None)
     except (VaultError, DatabaseError, sqlite3.Error, OSError) as error:
         reporter.note(f"Couldn't index the archived mail for search: {error}", "warning")
 
