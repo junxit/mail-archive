@@ -19,8 +19,10 @@ own does. Charsets are decoded with fallbacks (:func:`decode`). A body longer th
 **Links.** inscriptis drops each link's target, so the links are found first, with the stdlib's
 ``html.parser``: each ``<a href>`` gets a numbered marker, `` [1]``, after its text, and the
 footnote list (:attr:`Rendered.links`) holds its target. A plain-text body's web addresses are
-numbered the same way, and the same target keeps its number. :func:`link_target` gives the URL
-that a link opens: http and https only, in ASCII, with its host in punycode, so what the
+numbered the same way, and the same target keeps its number. At most :data:`MAX_LINKS` are
+numbered, and a body cut short lists only the links up to the last marker it shows; however a
+body is crafted, each step takes time in proportion to its size. :func:`link_target` gives the
+URL that a link opens: http and https only, in ASCII, with its host in punycode, so what the
 confirmation shows is the real target.
 
 **Folds** (:func:`fold`): quoted lines (``>``, or inside ``<blockquote>``), with the "On …
@@ -85,6 +87,10 @@ MAX_SHOWN = MAX_BODY_TEXT
 
 #: The most characters of an HTML part converted to text.
 MAX_HTML = 2 * 1024 * 1024
+
+#: The most links a body numbers: far more than mail written for people has. Those past it get
+#: no marker and aren't listed, so a crafted message can't make the reader list 50,000.
+MAX_LINKS = 500
 
 #: The schemes a link may open with: the web's (docs/PLAN.md §6.1).
 WEB_SCHEMES = ("http", "https")
@@ -152,6 +158,9 @@ _UNSAFE_CODECS = frozenset({"raw-unicode-escape", "unicode-escape", "idna", "und
 _URL = re.compile(r"\bhttps?://[^\s<>\"'`]+", re.IGNORECASE)
 _TRAILING = ".,;:!?*"
 _CLOSERS = {")": "(", "]": "[", "}": "{"}
+
+# A link's marker in a body's text, as the cut there finds the last one shown.
+_MARKER = re.compile(r"\[([0-9]{1,6})\]")
 
 # The lines a fold starts or ends at: "On Tue, Sep 1, 2026 at 9:00 AM Dana <d@x> wrote:", which a
 # client may wrap after the date; and a signature's separator, "-- ".
@@ -469,14 +478,14 @@ def _headers(message: Message) -> Headers:
 
 
 class _Links:
-    """A body's links, numbered by target as they are found."""
+    """A body's links, numbered by target as they are found, up to :data:`MAX_LINKS`."""
 
     def __init__(self) -> None:
         self._numbers: dict[str, int] = {}
         self._urls: list[str] = []
-        self._texts: list[list[str]] = []
+        self._texts: list[dict[str, None]] = []  # A dict, for its order and its quick lookup.
 
-    def add(self, url: str, text: str = "") -> int:
+    def add(self, url: str, text: str = "") -> int | None:
         """Number a link's target, the same as before for a target seen already.
 
         Args:
@@ -484,17 +493,18 @@ class _Links:
             text: The link's text, if any.
 
         Returns:
-            Its number.
+            Its number; None for a new target once :data:`MAX_LINKS` are numbered.
         """
         key = _URL_BREAKS.sub("", url.strip(_URL_EDGES))
         number = self._numbers.get(key)
         if number is None:
+            if len(self._urls) >= MAX_LINKS:
+                return None
             number = self._numbers[key] = len(self._urls) + 1
             self._urls.append(url)
-            self._texts.append([])
-        texts = self._texts[number - 1]
-        if text and text not in texts:
-            texts.append(text)
+            self._texts.append({})
+        if text:
+            self._texts[number - 1].setdefault(text)
         return number
 
     def links(self) -> tuple[Link, ...]:
@@ -572,8 +582,9 @@ def _mark_links(html: str, links: _Links) -> str:
     last = 0
     for offset, href, text in found:
         number = links.add(href, text)
-        pieces += [html[last:offset], f" [{number}]"]
-        last = offset
+        if number is not None:
+            pieces += [html[last:offset], f" [{number}]"]
+            last = offset
     pieces.append(html[last:])
     return "".join(pieces)
 
@@ -583,18 +594,23 @@ def _mark_plain_links(text: str, links: _Links) -> str:
 
     def marked(match: re.Match[str]) -> str:
         url = match.group()
-        rest = ""
-        while url:
-            last = url[-1]
-            if last in _TRAILING or (
-                last in _CLOSERS and url.count(_CLOSERS[last]) < url.count(last)
-            ):
-                url, rest = url[:-1], last + rest
-                continue
-            break
+        # Strip what ends the address but isn't part of it, counting brackets once, not again
+        # for each character stripped: an address can be followed by 200,000 of them.
+        opened = {closer: url.count(opener) for closer, opener in _CLOSERS.items()}
+        closed = {closer: url.count(closer) for closer in _CLOSERS}
+        end = len(url)
+        while end:
+            last = url[end - 1]
+            if last in _CLOSERS and opened[last] < closed[last]:
+                closed[last] -= 1
+            elif last not in _TRAILING:
+                break
+            end -= 1
+        url, rest = url[:end], url[end:]
         if "://" not in url or url.endswith("://"):
             return match.group()
-        return f"{url} [{links.add(url)}]{rest}"
+        number = links.add(url)
+        return match.group() if number is None else f"{url} [{number}]{rest}"
 
     return _URL.sub(marked, text)
 
@@ -723,9 +739,9 @@ def _convert(html: str) -> _Converted:
     try:
         converted = get_annotated_text(cleaned, _LAYOUT) or {}
         text = converted.get("text", "")
-        spans = [
+        spans = sorted(
             (begin, end) for begin, end, label in converted.get("label", ()) if label == _QUOTE
-        ]
+        )
     except Exception as error:  # A bug a message could trigger: the fallback reads it.
         logger.debug("inscriptis couldn't read an HTML part (%s)", type(error).__name__)
     if not text.strip():
@@ -738,11 +754,16 @@ def _convert(html: str) -> _Converted:
         if fallback.lines:
             return _Converted([line for line, _ in fallback.lines], [q for _, q in fallback.lines])
         return _Converted([], [])
+    # A line is quoted when a blockquote's span holds its start. The lines and the spans, by
+    # where they begin, are swept once together: the furthest any span begun so far reaches.
     lines, quoted = [], []
-    start = 0
+    start = reach = index = 0
     for line in text[: MAX_SHOWN + 1].split("\n"):  # No more is shown.
+        while index < len(spans) and spans[index][0] <= start:
+            reach = max(reach, spans[index][1])
+            index += 1
         lines.append(line.rstrip())
-        quoted.append(any(begin <= start < end for begin, end in spans) and bool(line.strip()))
+        quoted.append(start < reach and bool(line.strip()))
         start += len(line) + 1
     return _Converted(lines, quoted)
 
@@ -1043,6 +1064,7 @@ def render(raw: bytes, *, prefer_html: bool = False) -> Rendered:
     chosen = _body(message, prefer_html)
     links = _Links()
     blocks: tuple[Block, ...] = ()
+    kept: list[str] = []
     shown = Part.NONE
     truncated = False
     if chosen is not None:
@@ -1055,9 +1077,12 @@ def render(raw: bytes, *, prefer_html: bool = False) -> Rendered:
             lines, quoted = converted.lines, converted.quoted
         else:
             shown = Part.PLAIN
-            lines = _mark_plain_links(text.replace("\r\n", "\n"), links).split("\n")
+            plain = text.replace("\r\n", "\n")
+            truncated = len(plain) > MAX_SHOWN
+            # Cut first: no more is shown, so no more is searched for addresses.
+            lines = _mark_plain_links(plain[:MAX_SHOWN], links).split("\n")
             quoted = None
-        kept, length = [], 0
+        length = 0
         for line in lines:
             if length + len(line) > MAX_SHOWN:
                 truncated = True
@@ -1065,10 +1090,14 @@ def render(raw: bytes, *, prefer_html: bool = False) -> Rendered:
             kept.append(line)
             length += len(line) + 1
         blocks = fold(kept, None if quoted is None else quoted[: len(kept)])
+    listed = links.links()
+    if truncated:  # Links are numbered in order: past the last marker shown, none shows.
+        shown_numbers = (int(n) for line in kept for n in _MARKER.findall(line))
+        listed = listed[: max((n for n in shown_numbers if n <= len(listed)), default=0)]
     return Rendered(
         headers=headers,
         blocks=blocks,
-        links=links.links(),
+        links=listed,
         attachments=_attachments(message, None if chosen is None else chosen[1]),
         shown=shown,
         truncated=truncated,

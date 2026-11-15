@@ -5,6 +5,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 from functools import cache
 from pathlib import Path
 
@@ -12,6 +13,7 @@ import pytest
 
 from mail_archive.core import mime
 from mail_archive.core.mime import (
+    MAX_LINKS,
     MAX_SHOWN,
     AttachmentError,
     Block,
@@ -315,6 +317,53 @@ def test_plain_text_addresses_are_numbered_without_their_punctuation() -> None:
         "https://example.com/b",
         "https://example.com/wiki/Thing_(x)",
     ]
+
+
+def test_a_body_numbers_at_most_max_links_links() -> None:
+    """Past MAX_LINKS targets, an address or a link gets no marker and isn't listed."""
+    count = MAX_LINKS + 50
+    plain = message("text/plain", "\n".join(f"https://example.com/{n}" for n in range(count)))
+    lines = body_text(plain).splitlines()
+    assert lines[MAX_LINKS - 1] == f"https://example.com/{MAX_LINKS - 1} [{MAX_LINKS}]"
+    assert lines[MAX_LINKS] == f"https://example.com/{MAX_LINKS}"
+    html = message(
+        "text/html", "".join(f'<a href="https://x.example/{n}">{n}</a>' for n in range(count))
+    )
+    for raw in (plain, html):
+        assert len(render(raw).links) == MAX_LINKS
+
+
+def test_a_body_cut_short_lists_only_the_links_it_shows() -> None:
+    """A link past where a long body is cut isn't listed, plain text or HTML."""
+    lines = MAX_SHOWN // 100 + 10
+    plain = "https://example.com/shown\n" + ("x" * 99 + "\n") * lines + "https://example.com/past\n"
+    html = (
+        '<p><a href="https://example.com/shown">shown</a></p>'
+        + ("<p>" + "x" * 99 + "</p>") * lines
+        + '<p><a href="https://example.com/past">past</a></p>'
+    )
+    for raw in (message("text/plain", plain), message("text/html", html)):
+        shown = render(raw)
+        assert shown.truncated
+        assert [link.url for link in shown.links] == ["https://example.com/shown"]
+
+
+#: Bodies that took time growing with the square of their size: an address followed by 300,000
+#: closing brackets, 32,000 blockquotes, and one target linked 50,000 times with a text each.
+SLOW_BODIES = {
+    "brackets": message("text/plain", "http://a" + ")" * 300_000),
+    "quotes": message("text/html", "<blockquote>q</blockquote>\n" * 32_000),
+    "texts": message("text/html", "".join(f"<a href=x>{n}</a>" for n in range(50_000))),
+}
+
+
+@pytest.mark.parametrize("raw", SLOW_BODIES.values(), ids=SLOW_BODIES.keys())
+def test_crafted_bodies_render_in_moments(raw: bytes) -> None:
+    """Each once took seven seconds or more; now each step takes time in proportion to its
+    size."""
+    start = time.perf_counter()
+    render(raw)
+    assert time.perf_counter() - start < 3
 
 
 # --- Folds --------------------------------------------------------------------------------------
