@@ -9,7 +9,9 @@ for its parser gives its headers alone, as the search index reads it.
 
 **The text** is the best text part: plain text, unless the config prefers HTML
 (``prefer_html``), as the stdlib's ``get_body()`` picks it; a message with one kind shows that
-one. HTML becomes text through inscriptis, with its profile of Firefox's defaults. When inscriptis
+one. HTML becomes text through inscriptis, with its profile of Firefox's defaults, but for what
+would let a crafted part grow far past its own size: tables are laid out a row a line, not as a
+padded grid, lists aren't indented, and styles' margins and padding are left out. When inscriptis
 can't make the HTML out, as for elements nested past libxml2's limit, a simpler reader of our
 own does. Charsets are decoded with fallbacks (:func:`decode`). A body longer than
 :data:`MAX_SHOWN` characters is cut there.
@@ -60,12 +62,16 @@ from email.message import EmailMessage, Message
 from enum import StrEnum
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 from inscriptis import get_annotated_text, get_text
 from inscriptis.css_profiles import STRICT_CSS_PROFILE
+from inscriptis.html_properties import Display
 from inscriptis.model.config import ParserConfig
+from inscriptis.model.css import CssParse
+from inscriptis.model.html_element import HtmlElement
+from inscriptis.model.tag import CustomHtmlTagHandlerMapping
 
 from mail_archive.core import search
 from mail_archive.core.search import MAX_BODY_TEXT, MAX_PART_DEPTH, Document
@@ -86,13 +92,57 @@ WEB_SCHEMES = ("http", "https")
 #: The longest file name most file systems take, in bytes of UTF-8.
 MAX_NAME_BYTES = 255
 
-# How inscriptis lays HTML out: as Firefox does by default, with images shown by their alt
-# text, and blockquotes marked so that their lines fold.
+# How inscriptis lays HTML out: as Firefox does by default, but for whatever would let a part
+# grow as text far past its own size, as a crafted one did from 145 KB to 250 million
+# characters. A table is laid out a row a line, its cells apart by a space, rather than as a
+# grid whose cells are padded to their column's width and their row's height; lists aren't
+# indented, since each of 255 levels would indent every line in it by four more spaces; and a
+# style's margins and padding, up to 100,000 lines or spaces each, are left out, while its
+# display and white-space are kept. Images show by their alt text, and blockquotes are marked so
+# that their lines fold.
+_TABLE_TAGS = ("table", "tr", "td", "th")
+_CSS = {
+    **STRICT_CSS_PROFILE,
+    "ul": HtmlElement(display=Display.block),
+    "ol": HtmlElement(display=Display.block),
+    "table": HtmlElement(display=Display.block),
+    "caption": HtmlElement(display=Display.block),
+    "tr": HtmlElement(display=Display.block),
+    "td": HtmlElement(suffix=" ", limit_whitespace_affixes=True),
+    "th": HtmlElement(suffix=" ", limit_whitespace_affixes=True),
+}
+
+
+def _no_grid_start(state: object, attributes: object) -> None:
+    """Leave a table's start tag to the CSS above, rather than to inscriptis' grid."""
+
+
+def _no_grid_end(state: object) -> None:
+    """Leave a table's end tag to the CSS above, rather than to inscriptis' grid."""
+
+
+def _style(value: str, element: HtmlElement) -> None:
+    """Apply an element's style attribute as inscriptis does, but for its margins and padding."""
+    kept = (element.margin_before, element.margin_after, element.padding_inline)
+    CssParse.attr_style(value, element)
+    element.margin_before, element.margin_after, element.padding_inline = kept
+
+
+def _config(**options: Any) -> ParserConfig:
+    """Make inscriptis' config, laid out as above."""
+    no_grid = CustomHtmlTagHandlerMapping(
+        start_tag_mapping=dict.fromkeys(_TABLE_TAGS, _no_grid_start),
+        end_tag_mapping=dict.fromkeys(_TABLE_TAGS, _no_grid_end),
+    )
+    config = ParserConfig(css=_CSS, custom_html_tag_handler_mapping=no_grid, **options)
+    attributes = config.attribute_handler
+    attributes.attribute_mapping = {**attributes.attribute_mapping, "style": _style}
+    return config
+
+
 _QUOTE = "quote"
-_LAYOUT = ParserConfig(
-    css=STRICT_CSS_PROFILE, display_images=True, annotation_rules={"blockquote": [_QUOTE]}
-)
-_INDEXED = ParserConfig(css=STRICT_CSS_PROFILE)
+_LAYOUT = _config(display_images=True, annotation_rules={"blockquote": [_QUOTE]})
+_INDEXED = _config()
 
 # Python codecs that a charset mustn't name: two turn escape sequences, such as one for U+202E,
 # into the characters they stand for, and two raise however errors are handled (as in imap.py).
@@ -690,7 +740,7 @@ def _convert(html: str) -> _Converted:
         return _Converted([], [])
     lines, quoted = [], []
     start = 0
-    for line in text.split("\n"):
+    for line in text[: MAX_SHOWN + 1].split("\n"):  # No more is shown.
         lines.append(line.rstrip())
         quoted.append(any(begin <= start < end for begin, end in spans) and bool(line.strip()))
         start += len(line) + 1
@@ -704,7 +754,7 @@ def html_text(html: str) -> str:
         html: The part's text.
 
     Returns:
-        Its text, or what the fallback reader makes of it.
+        Its text, or what the fallback reader makes of it, at most as much as the index keeps.
     """
     cleaned = safe_text(html[:MAX_HTML])
     try:
@@ -713,14 +763,14 @@ def html_text(html: str) -> str:
         logger.debug("inscriptis couldn't read an HTML part (%s)", type(error).__name__)
         text = ""
     if text.strip():
-        return text
+        return text[:MAX_BODY_TEXT]
     fallback = _PlainHtml()
     try:
         fallback.feed(cleaned)
         fallback.close()
     except Exception:  # html.parser shouldn't raise.
         return ""
-    return "\n".join(line for line, _ in fallback.lines)
+    return "\n".join(line for line, _ in fallback.lines)[:MAX_BODY_TEXT]
 
 
 def read_document(raw: bytes) -> Document:

@@ -256,6 +256,42 @@ def test_html_with_control_characters_and_nul_bytes_renders() -> None:
     assert body_text(message("text/html; charset=utf-8", html)) == "Before[31mred[0mafter"
 
 
+def test_tables_lay_out_a_row_a_line_and_hidden_text_stays_hidden() -> None:
+    """A table's cells show a row a line, a space apart; lists show their bullets, unindented;
+    and what a style hides stays hidden."""
+    html = (
+        '<div style="display:none">Preview text</div><table><tr><th>Item</th><th>Qty</th></tr>'
+        "<tr><td>Widget</td><td>2</td></tr></table><ul><li>One<ul><li>Two</li></ul></li></ul>"
+    )
+    expected = ["Item Qty", "Widget 2", "* One", "+ Two"]
+    assert body_text(message("text/html; charset=utf-8", html)).splitlines() == expected
+    assert mime.html_text(html).splitlines() == expected
+
+
+#: HTML that inscriptis, as it lays parts out by default, turned into millions of characters: a
+#: table whose cells it pads to their column's width and their row's height, lists nested 250
+#: deep that indent each line four spaces a level, and styles' padding and margins.
+CRAFTED_HTML = {
+    "table": "<table><tr>"
+    + ("<td>" + "x" * 60 + "</td>") * 50
+    + "</tr>"
+    + ("<tr><td>" + "<br>" * 1200 + "</td>" + "<td></td>" * 49 + "</tr>") * 6
+    + "</table>",
+    "nested-lists": "<ul>" * 250 + "<li>x" * 20_000,
+    "padding": '<div style="padding-left:9999em">' + "x<br>" * 2000 + "</div>",
+    "margins": '<p style="margin-top:9999em;margin-bottom:9999em">x</p>' * 200,
+}
+
+
+@pytest.mark.parametrize("html", CRAFTED_HTML.values(), ids=CRAFTED_HTML.keys())
+def test_html_never_grows_far_past_its_own_size_as_text(html: str) -> None:
+    """As text, for the reader or the index, a part is at most twice its size: no layout can
+    multiply it (a 145 KB part once became 250 million characters)."""
+    assert len(mime.html_text(html)) <= 2 * len(html)
+    shown = render(message("text/html; charset=utf-8", html))
+    assert sum(len(line) + 1 for block in shown.blocks for line in block.lines) <= 2 * len(html)
+
+
 # --- Plain text ---------------------------------------------------------------------------------
 
 
