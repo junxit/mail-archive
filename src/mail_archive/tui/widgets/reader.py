@@ -540,8 +540,13 @@ class ReaderPane(VerticalScroll):
 
     def watch_scroll_y(self, old: float, new: float) -> None:
         """Let go of the card the view holds once the view is scrolled otherwise, as by the
-        user, so that what is then in view is kept instead."""
+        user, so that what is then in view is kept instead.
+
+        The scrollbar's thumb follows too while the scrollbar is hidden, which Textual's own
+        watcher skips: a message shown after a conversation scrolled down goes back to the top
+        before its body is laid out, and would show the thumb where the conversation was."""
         super().watch_scroll_y(old, new)
+        self.vertical_scrollbar.position = new
         if not self._scrolling:
             self._held = self._anchor = None
 
