@@ -114,7 +114,7 @@ class SaveAttachment(Confirmation[Path | None]):
     Attributes:
         raw: The message's bytes, which the attachment is read from.
         attachments: The message's attachments.
-        chosen: The one to save, once chosen.
+        chosen: The one to save: the only one, or the one highlighted in the list.
         saved: Where it was saved, once it was.
     """
 
@@ -184,9 +184,11 @@ class SaveAttachment(Confirmation[Path | None]):
             self.query_one(Input).focus()
 
     def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
-        """Show where the highlighted attachment would go."""
-        attachment = self.attachments[event.option_index]
-        self.query_one(Input).value = shown_path(self.suggested[attachment.number])
+        """Take the highlighted attachment as the one to save, and show where it would go: what
+        is saved is always the attachment whose path shows."""
+        self.chosen = self.attachments[event.option_index]
+        self.query_one(Input).value = shown_path(self.suggested[self.chosen.number])
+        self.ask_again()  # Its path, read first.
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         """Take the chosen attachment, and go on to the path."""

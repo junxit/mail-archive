@@ -349,6 +349,59 @@ async def test_o_saves_an_attachment_to_downloads_and_never_over_a_file(
     assert sorted(p.name for p in downloads.iterdir()) == [attachment.file_name]
 
 
+TWO_ATTACHMENTS = crlf(
+    """\
+From: Dana Ortiz <dana@example.com>
+Subject: Two files
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="b"
+
+--b
+Content-Type: text/plain
+
+Both attached.
+--b
+Content-Type: application/octet-stream
+Content-Disposition: attachment; filename="first.bin"
+Content-Transfer-Encoding: base64
+
+Zmlyc3Q=
+--b
+Content-Type: application/pdf
+Content-Disposition: attachment; filename="second.pdf"
+Content-Transfer-Encoding: base64
+
+c2Vjb25k
+--b--
+"""
+)
+
+
+async def test_the_attachment_saved_is_the_one_whose_path_shows(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """Choosing one attachment, then highlighting another, saves the other, whose path shows:
+    never the first one's bytes under the second one's name."""
+    downloads = Path.home() / "Downloads"
+    downloads.mkdir()
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await show(pilot, app, TWO_ATTACHMENTS)
+        await pilot.press("o")
+        await settle(pilot)
+        assert isinstance(app.screen, SaveAttachment)
+        await pilot.press("enter")  # first.bin, then on to its path...
+        await settle(pilot)
+        await pilot.press("shift+tab", "down", "tab")  # ...but back, to second.pdf.
+        await settle(pilot)
+        await pilot.press("enter")
+        await settle(pilot)
+        assert not isinstance(app.screen, SaveAttachment)
+    assert [path.name for path in downloads.iterdir()] == ["second.pdf"]
+    assert (downloads / "second.pdf").read_bytes() == b"second"
+
+
 async def test_v_shows_the_source_and_controls_render_inert(demo_mailbox: DemoMailbox) -> None:
     """Escape sequences and control characters in the subject, sender and body draw inert, in
     the reader and in the source V shows (D20)."""
