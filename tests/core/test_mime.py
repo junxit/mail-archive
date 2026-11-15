@@ -170,6 +170,14 @@ def test_a_long_body_is_cut() -> None:
     assert sum(len(line) + 1 for block in shown.blocks for line in block.lines) <= MAX_SHOWN + 1
 
 
+def test_a_long_html_body_says_it_was_cut_though_its_lines_end_in_spaces() -> None:
+    """Lines that end in spaces, as preformatted text's can, are shown without them, so the
+    lines fit once stripped: an HTML body cut short says so all the same."""
+    html = "<pre>" + ("x" * 99 + " \n") * 2700 + "</pre>"
+    shown = render(message("text/html; charset=utf-8", html))
+    assert shown.truncated and shown.blocks
+
+
 # --- Charsets -----------------------------------------------------------------------------------
 
 

@@ -736,10 +736,12 @@ class _PlainHtml(HTMLParser):
 
 @dataclass(frozen=True, slots=True)
 class _Converted:
-    """An HTML part as text: its lines, and whether each is quoted."""
+    """An HTML part as text: its lines, whether each is quoted, and whether text was cut off
+    after them, as past :data:`MAX_SHOWN` characters."""
 
     lines: list[str]
     quoted: list[bool]
+    cut: bool = False
 
 
 def _convert(html: str) -> _Converted:
@@ -780,7 +782,9 @@ def _convert(html: str) -> _Converted:
         lines.append(line.rstrip())
         quoted.append(start < reach and bool(line.strip()))
         start += len(line) + 1
-    return _Converted(lines, quoted)
+    # Said here, as the lines are measured without their trailing spaces, which every table
+    # row ends in: they could fit once stripped though the text went on.
+    return _Converted(lines, quoted, cut=bool(text[MAX_SHOWN + 1 :].strip()))
 
 
 def html_text(html: str) -> str:
@@ -1087,8 +1091,8 @@ def render(raw: bytes, *, prefer_html: bool = False) -> Rendered:
         text = _text_of(part)
         if part.get_content_subtype() == "html":
             shown = Part.HTML
-            truncated = len(text) > MAX_HTML
             converted = _convert(_mark_links(text[:MAX_HTML], links))
+            truncated = len(text) > MAX_HTML or converted.cut
             lines, quoted = converted.lines, converted.quoted
         else:
             shown = Part.PLAIN
