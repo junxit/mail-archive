@@ -109,6 +109,7 @@ def test_the_add_account_screen(
 @pytest.mark.parametrize(
     ("size", "theme"), [(NARROW_SIZE, "dark"), (SIZE, "light")], ids=["80x24-dark", "120x40-light"]
 )
+@pytest.mark.usefixtures("home_above_the_demo")
 def test_the_add_account_screen_after_a_look_up(
     demo_mailbox: DemoMailbox,
     snap_compare: Callable[..., bool],
@@ -127,8 +128,12 @@ def test_the_add_account_screen_after_a_look_up(
         await pilot.click("#add-account")
         await pilot.pause()
         await pilot.press(*"robin@example.com")
-        await pilot.click("#look-up")
+        # Enter moves on to Look up, and Enter presses it: no mouse over the button.
+        await pilot.press("enter", "enter")
+        button = pilot.app.screen.query_one("#look-up")
         await until(pilot, lambda: not pilot.app.jobs, "the look-up")
+        # A pressed button shows it for a fifth of a second, which would show or not by the time.
+        await until(pilot, lambda: not button.has_class("-active"), "the press to fade")
         for field in pilot.app.screen.query(Input):
             field.cursor_blink = False  # Else the cursor shows or not by the time.
         await pilot.pause()
