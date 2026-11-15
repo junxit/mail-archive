@@ -1,0 +1,4 @@
+- Fixed: the TUI ends when its terminal goes away without a SIGHUP, as on the first SIGHUP and by it, rather than spin; a demo run removes its directory (#93)
+- Added: `tui/hangup.py`, which watches the terminal's input for its hangup with `poll()` on a thread of its own, reading nothing from it (#93)
+- Changed: once its terminal has gone, the TUI points the standard output and error at /dev/null, so that Textual's last writes and reports don't fail (#93)
+- Changed: README.md and docs/PLAN.md §5.2 say how a terminal that goes away without a SIGHUP ends the TUI (#93)

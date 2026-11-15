@@ -18,6 +18,7 @@ import sys
 import tempfile
 import termios
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -738,6 +739,111 @@ def test_sighup_to_the_tui_removes_the_demo(tmp_path: Path, signum: int, times: 
     assert b"Logging error" not in shown
     assert b"Traceback" not in shown
     assert b"\x1b[?1049l" in shown  # Textual left the alternate screen: the terminal is back.
+    assert list(tmp.iterdir()) == []
+
+
+#: How soon the TUI ends once its terminal has gone, in seconds, at most (#93).
+GONE_SECONDS = 5
+
+#: Run mail-archive as Linux can leave it as its terminal goes: a read of the terminal fails
+#: with EIO rather than find its end, which Textual takes for an error in its input thread and
+#: reports as the app ends; and the app is busy then, so the report comes before its exit.
+READS_FAIL = """
+import errno, os, runpy, time
+from mail_archive.tui.app import MailArchiveApp
+
+read = os.read
+
+
+def read_or_fail(fd, size):
+    data = read(fd, size)
+    if fd == 0 and not data:
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+    return data
+
+
+def busy_on_hangup(app, on_hangup=MailArchiveApp._on_hangup):
+    time.sleep(0.2)  # Long enough for Textual to report the EIO first.
+    on_hangup(app)
+
+
+os.read = read_or_fail
+MailArchiveApp._on_hangup = busy_on_hangup
+runpy.run_module("mail_archive", run_name="__main__")
+"""
+
+
+def sighup_ignored() -> None:
+    """In a child, before it runs: the signals as :func:`default_signals` leaves them, but with
+    SIGHUP ignored, as under ``nohup``."""
+    default_signals()
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+
+@pytest.mark.parametrize(
+    ("run", "prepare", "key"),
+    [
+        (["-m", "mail_archive"], default_signals, True),
+        (["-m", "mail_archive"], sighup_ignored, True),
+        # As on Linux, where a read can fail so, and a key doesn't hide the hangup.
+        (["-c", READS_FAIL], default_signals, False),
+    ],
+    ids=["sighup-default", "sighup-ignored", "reads-fail-with-eio"],
+)
+def test_a_terminal_gone_without_a_sighup_ends_the_tui(
+    tmp_path: Path, run: list[str], prepare: Callable[[], None], key: bool
+) -> None:
+    """A terminal can go away without a SIGHUP, as this pseudo-terminal does: the TUI isn't in
+    its session, so the kernel signals no one as it closes. Reading it then finds its end, and
+    Textual's input thread would spin on that for ever; but the TUI sees it go, even just after
+    a key, which on macOS hides the hangup from the watch's ``poll()`` under way, and ends
+    within a few seconds as the first SIGHUP ends it: once the demo's directory is gone, by
+    SIGHUP, which a shell reports as 129 (#93). So does a TUI that ignores SIGHUP, as under
+    ``nohup``, which no SIGHUP could end; and one whose reads of the terminal fail with EIO as
+    it goes, which Textual reports as an error: the report is printed to ``/dev/null``, as the
+    terminal is gone, rather than fail.
+    """
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    controller, terminal = pty.openpty()
+    fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    process = subprocess.Popen(  # noqa: S603 - runs this interpreter's own package
+        [sys.executable, *run, "--demo", "--demo-size", str(MIN_SIZE)],
+        cwd=ROOT,
+        env={**os.environ, "TMPDIR": str(tmp), "TERM": "xterm-256color"},
+        stdin=terminal,
+        stdout=terminal,
+        stderr=terminal,
+        start_new_session=True,  # So the terminal isn't its controlling one, and can't SIGHUP it.
+        preexec_fn=prepare,
+    )
+    os.close(terminal)
+    shown = bytearray()
+    try:
+        deadline = time.monotonic() + 60
+        while b"on backup drive" not in shown:  # The status bar's legend: it's up.
+            assert process.poll() is None, shown.decode(errors="replace")
+            assert time.monotonic() < deadline, "the TUI never came up"
+            shown += read_some(controller)
+        assert list(tmp.glob(f"{TEMPORARY_PREFIX}*/{DATA_DIR}/{CACHE_FILE}"))
+        if key:
+            os.write(controller, b"j")
+            typed = time.monotonic()
+            while time.monotonic() < typed + 0.2:
+                shown += read_some(controller)
+        os.close(controller)  # The terminal goes away.
+        controller = -1
+        deadline = time.monotonic() + GONE_SECONDS
+        while process.poll() is None:
+            assert time.monotonic() < deadline, "the TUI didn't end once its terminal had gone"
+            time.sleep(0.05)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        if controller != -1:
+            os.close(controller)
+    assert process.returncode == -signal.SIGHUP
     assert list(tmp.iterdir()) == []
 
 

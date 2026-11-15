@@ -119,7 +119,8 @@ whose output goes to a file or a pipe loses whatever it printed but hadn't flush
 a sync is all of it, as any command those signals end does. A second SIGHUP, which zsh, macOS's
 default shell, sends on its own as the window closes, is ignored, so the removal still
 finishes. The TUI takes both signals itself: it puts the terminal back first, then the run
-removes its directory and ends by the signal, as the TUI on your own mail does too. A run
+removes its directory and ends by the signal, as the TUI on your own mail does too; a terminal
+that goes away without a SIGHUP ends the run the same way, by SIGHUP. A run
 killed outright, as by `kill -9`, or by a second SIGTERM, can't remove its directory, so the
 directory records the run's process id, and the next `--demo` run removes it once that process
 is gone. The run says `DEMO` first, on stderr. Nothing in it reads or changes your own config
@@ -301,7 +302,8 @@ add-account form's fields, every letter types, `j` and `q` included. To change a
 under The config file, below; `open_link`'s keys open link 1, 2 and so on, in their order, so
 `open_link = "f1, f2"` makes `f1` open the first link. The TUI ends on SIGTERM and SIGHUP too,
 closing the window included, once it has put the terminal back; an archive or sync stops at
-its next step first.
+its next step first. A terminal that goes away without a SIGHUP, as one the TUI isn't in the
+session of, ends it the same way, and the run then ends by SIGHUP.
 
 Accounts:
 
@@ -1052,6 +1054,7 @@ mail-archive/
 │   │   └── mailbox.py      the demo mailbox: two accounts on fake servers, with a vault of their own
 │   └── tui/             the Textual app
 │       ├── app.py       the app: its panes, every key's action, chords, and SIGTERM and SIGHUP
+│       ├── hangup.py    the terminal going away without a SIGHUP, which ends the app as one does
 │       ├── keys.py      the key table: each action's keys, with [keys] from the config file
 │       ├── commands.py  the command palette's actions
 │       ├── data.py      the cache and vault, read on a thread of their own, and the check for

@@ -220,6 +220,8 @@ mail-archive/
 │   │                           which --demo makes in a temporary directory (D12; tests too)
 │   └── tui/
 │       ├── app.py              App, key chords, SIGTERM and SIGHUP
+│       ├── hangup.py           the terminal going away without a SIGHUP, watched on a thread
+│       │                       of its own with poll(), which ends the app as a SIGHUP does
 │       ├── keys.py             the key table: every action, its keys, [keys] overrides
 │       ├── commands.py         the command palette's provider: every action
 │       ├── data.py             reads of cache.db and vault.db, on a thread worker of their own;

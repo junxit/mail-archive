@@ -24,7 +24,10 @@ effect, and the command palette (``ctrl+p``) every action.
 Textual restores the terminal first. Once the app has stopped, the signals' own handlers come
 back, such as the demo's, which removes its directory (#5), and the run then ends by the
 signal: :attr:`MailArchiveApp.signalled` tells the command line which. A second SIGTERM ends
-the run at once; a second SIGHUP, which zsh sends as its window closes, is ignored.
+the run at once; a second SIGHUP, which zsh sends as its window closes, is ignored. A terminal
+that goes away without a SIGHUP, as one the TUI isn't in the session of, ends the run as the
+first SIGHUP does, by SIGHUP too, even where SIGHUP is ignored, as a run can't go on without
+its terminal: :mod:`~mail_archive.tui.hangup` watches for that (#93).
 
 **Actions (#29).** ``e`` archives (:mod:`~mail_archive.tui.archiving`) and ``ctrl+r`` syncs
 (:mod:`~mail_archive.tui.syncing`), each as a job (:mod:`~mail_archive.tui.work`) on a thread
@@ -77,6 +80,7 @@ import asyncio
 import dataclasses
 import logging
 import signal
+import sys
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -120,6 +124,7 @@ from mail_archive.tui.archiving import ArchiveRequest
 from mail_archive.tui.commands import ActionCommands
 from mail_archive.tui.configuring import AccountAdded, LoginTested
 from mail_archive.tui.data import DataUnavailable, MailData
+from mail_archive.tui.hangup import HangupWatch
 from mail_archive.tui.keys import BY_NAME, CHORD_TIMEOUT, KeyTable, display
 from mail_archive.tui.live import LIVE_GROUP, LiveChanged, LiveUpdates
 from mail_archive.tui.screens.add_account import AddAccountScreen
@@ -206,7 +211,8 @@ class MailArchiveApp(App[None]):
         scope: Which of a folder's rows the list shows: at start, the one it was left in, from
             ``cache.db``'s ``ui_state`` (D19), else All.
         folder: The folder the list shows, or None; during a search, the one it gives back.
-        signalled: The signal that ended the app, SIGTERM or SIGHUP, or None.
+        signalled: The signal that ended the app, SIGTERM or SIGHUP, or None; SIGHUP too when
+            the terminal went away without one.
         chord_timeout: How long a chord's second key may take, in seconds.
         poll_seconds: How often to look for writes by other connections, in seconds.
         sync_seconds: How often to sync every account, in seconds, from ``sync_minutes``.
@@ -1556,16 +1562,21 @@ class MailArchiveApp(App[None]):
     # --- Signals --------------------------------------------------------------------------
 
     async def run_async(self, **options: Any) -> None:
-        """Run the app, with SIGTERM and SIGHUP asking it to exit, and their handlers given
-        back once it has stopped.
+        """Run the app, with SIGTERM and SIGHUP asking it to exit, as does the terminal going
+        away without a SIGHUP, and the signals' handlers given back once it has stopped.
 
         Args:
             **options: As for ``App.run_async``.
         """
         self._take_signals()
+        watch: HangupWatch | None = None
         try:
+            if not options.get("headless"):
+                watch = self._watch_terminal()
             return await super().run_async(**options)
         finally:
+            if watch is not None:
+                watch.stop()
             self._give_back_signals()
 
     def _take_signals(self) -> None:
@@ -1611,6 +1622,30 @@ class MailArchiveApp(App[None]):
             signal.signal(signum, signal.SIG_DFL)
             signal.raise_signal(signum)
         # A repeated SIGHUP, which zsh sends as its window closes, is ignored.
+
+    def _watch_terminal(self) -> HangupWatch | None:
+        """Watch the terminal, which then asks the app to exit if it goes away without a
+        SIGHUP (:mod:`~mail_archive.tui.hangup`).
+
+        Returns:
+            The watch, or None if the standard input, which Textual reads, isn't a terminal.
+        """
+        stdin = sys.__stdin__
+        try:
+            if stdin is None or not stdin.isatty():
+                return None
+            fd = stdin.fileno()
+        except ValueError, OSError:  # Closed.
+            return None
+        loop = asyncio.get_running_loop()
+        watch = HangupWatch(fd, partial(loop.call_soon_threadsafe, self._on_hangup))
+        watch.start()
+        return watch
+
+    def _on_hangup(self) -> None:
+        """Exit as on the first SIGHUP, now that the terminal has gone without one."""
+        logger.info("the terminal went away without a SIGHUP")
+        self._on_signal(signal.SIGHUP)
 
     # --- For tests and benchmarks -----------------------------------------------------------
 
