@@ -1,0 +1,1 @@
+- Changed: decision D2: copies with the same bytes share one vault file, whose flags follow the folder it was first archived from (#90)
