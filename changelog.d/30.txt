@@ -1,0 +1,2 @@
+- Added: `theme` (`dark` or `light`) and `glyphs` (`unicode`, `nerd` or `ascii`) in `config.toml`, the TUI's look; anything else is an error (#30)
+- Added: `config.save_look()` sets them, keeping the file's comments, after its other settings; with no file, it makes one, mode 0600 (#30)

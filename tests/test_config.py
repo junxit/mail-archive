@@ -23,6 +23,7 @@ from mail_archive.config import (
     load_config,
     make_account,
     remove_account,
+    save_look,
     unused_color,
 )
 from mail_archive.core.sync import LOCK_DIR
@@ -136,17 +137,27 @@ def test_the_file_and_the_locks_are_the_callers_to_name(
 
 
 def test_missing_file_gives_defaults() -> None:
-    """With no config file there are no accounts, the vault is ~/MailArchive, and the TUI syncs
-    every 5 minutes."""
+    """With no config file there are no accounts, the vault is ~/MailArchive, and the TUI is
+    dark with the unicode glyphs and syncs every 5 minutes."""
     config = load_config(config_path(), default_vault=default_vault())
     assert config.path == config_path()
     assert config.vault == Path.home() / "MailArchive"
+    assert (config.theme, config.glyphs) == ("dark", "unicode")
     assert config.accounts == ()
     assert config.keys == {}
     assert config.prefer_html is False
     assert (config.body_cache_mb, config.body_cache_bytes) == (500, 500_000_000)
     assert config.sync_minutes == 5
     assert config.warnings == ()
+
+
+@pytest.mark.parametrize("theme", config_module.THEMES)
+@pytest.mark.parametrize("glyphs", config_module.GLYPH_SETS)
+def test_the_look_loads(theme: str, glyphs: str) -> None:
+    """``theme`` and ``glyphs`` take any of their names."""
+    write_config(f'theme = "{theme}"\nglyphs = "{glyphs}"\n')
+    config = load_config(config_path(), default_vault=default_vault())
+    assert (config.theme, config.glyphs) == (theme, glyphs)
 
 
 def test_the_vault_to_fall_back_on_is_the_callers(tmp_path: Path) -> None:
@@ -327,6 +338,9 @@ ACCOUNT = '[[accounts]]\nid = "a"\nemail = "a@example.com"\nhost = "imap.example
         ('sync_minutes = "5"', "sync_minutes", "must be a whole number, not a string"),
         ("sync_minutes = 2.5", "sync_minutes", "must be a whole number, not a decimal number"),
         ("sync_minutes = true", "sync_minutes", "must be a whole number, not true or false"),
+        ('theme = "solarized"', "theme", 'must be "dark" or "light", not \'solarized\''),
+        ("theme = true", "theme", 'must be "dark" or "light", not true or false'),
+        ('glyphs = "emoji"', "glyphs", 'must be "unicode", "nerd" or "ascii", not \'emoji\''),
     ],
 )
 def test_invalid_config_names_file_key_and_problem(text: str, key: str, problem: str) -> None:
@@ -554,6 +568,61 @@ def test_failed_write_leaves_the_file(monkeypatch: pytest.MonkeyPatch) -> None:
             "work", config_path(), lock_dir=data_dir() / LOCK_DIR, default_vault=default_vault()
         )
     assert path.read_text() == HAND_WRITTEN
+
+
+def test_the_look_is_saved_among_the_settings_keeping_the_comments() -> None:
+    """A new setting goes after the file's other top-level ones, before its tables; one the
+    file has changes in place, keeping its comment; nothing else changes (#30)."""
+    path = write_config(HAND_WRITTEN)
+    save_look({"theme": "light"}, config_path(), default_vault=default_vault())
+    vault_line = 'vault = "~/MailArchive"  # on the internal disk\n'
+    assert path.read_text() == HAND_WRITTEN.replace(vault_line, vault_line + 'theme = "light"\n')
+    save_look({"glyphs": "ascii", "theme": "dark"}, config_path(), default_vault=default_vault())
+    assert path.read_text() == HAND_WRITTEN.replace(
+        vault_line, vault_line + 'theme = "dark"\nglyphs = "ascii"\n'
+    )
+    config = load_config(config_path(), default_vault=default_vault())
+    assert (config.theme, config.glyphs) == ("dark", "ascii")
+    assert [account.id for account in config.accounts] == ["personal", "work"]
+
+    path.write_text(path.read_text().replace('theme = "dark"', 'theme = "dark"  # mine'))
+    save_look({"theme": "light"}, config_path(), default_vault=default_vault())
+    assert 'theme = "light"  # mine\n' in path.read_text()
+
+
+def test_the_look_makes_a_private_file_when_there_is_none() -> None:
+    """With no config file, saving the look makes one, mode 0600, that names the vault."""
+    save_look({"glyphs": "nerd"}, config_path(), default_vault=default_vault())
+    path = config_path()
+    assert os.stat(path).st_mode & 0o777 == 0o600
+    assert path.read_text().endswith('vault = "~/MailArchive"\nglyphs = "nerd"\n')
+
+
+@pytest.mark.parametrize(
+    ("settings", "key", "problem"),
+    [
+        ({"theme": "solarized"}, "theme", 'must be "dark" or "light", not \'solarized\''),
+        ({"vault": "/elsewhere"}, "vault", "isn't a setting of the look"),
+    ],
+)
+def test_the_look_refuses_what_it_doesnt_know(
+    settings: dict[str, str], key: str, problem: str
+) -> None:
+    """Only the look's settings, and only their names, are saved; the file stays as it was."""
+    path = write_config(HAND_WRITTEN)
+    with pytest.raises(ConfigError) as caught:
+        save_look(settings, config_path(), default_vault=default_vault())
+    assert caught.value.key == key
+    assert problem in caught.value.problem
+    assert path.read_text() == HAND_WRITTEN
+
+
+def test_the_look_isnt_saved_in_a_file_that_isnt_valid() -> None:
+    """A file with a mistake isn't edited, as for the account commands."""
+    path = write_config('vault = "Mail"\n')
+    with pytest.raises(ConfigError, match="must be an absolute path"):
+        save_look({"theme": "light"}, config_path(), default_vault=default_vault())
+    assert path.read_text() == 'vault = "Mail"\n'
 
 
 def test_edit_keeps_the_mode_and_the_symlink(tmp_path: Path) -> None:

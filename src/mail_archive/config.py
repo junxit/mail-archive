@@ -1,5 +1,5 @@
-"""The config file: where the vault is, the mail accounts, key overrides, and how often the TUI
-syncs.
+"""The config file: where the vault is, the TUI's look, the mail accounts, key overrides, and how
+often the TUI syncs.
 
 The file is TOML, at ``$XDG_CONFIG_HOME/mail-archive/config.toml``, else
 ``~/.config/mail-archive/config.toml``, on macOS as on Linux (D7). It never holds a secret: each
@@ -7,9 +7,9 @@ account's password is in the OS keychain, or comes from its ``password_cmd``
 (:mod:`mail_archive.credentials`). New files get mode 0600, and loading a file that other users
 can read or change adds a warning to the result.
 
-Reading uses :mod:`tomllib`. Edits go through tomlkit, so ``account add`` and ``account remove``
-keep the user's comments and layout. Each edit is read back before it is written, and the file is
-left alone if anything besides the edited account would change.
+Reading uses :mod:`tomllib`. Edits go through tomlkit, so ``account add``, ``account remove``
+and the TUI's settings keep the user's comments and layout. Each edit is read back before it is
+written, and the file is left alone if anything besides what was edited would change.
 
 **Account ids are permanent.** An id is a lowercase slug, unique within the file: letters, digits
 and hyphens (``[a-z0-9-]+``), starting with a letter or digit, at most 64 characters. It names the
@@ -92,7 +92,26 @@ RESERVED_ACCOUNT_IDS = frozenset({"imported"})
 COLORS = ("#e5739a", "#46b8a6", "#e89a4f", "#5fa8e8", "#b08ee8", "#a3be5a")
 """Account colors, handed out in turn: pink, teal, orange, sky, lilac and olive."""
 
-_SETTINGS = ("vault", "accounts", "keys", "prefer_html", "body_cache_mb", "sync_minutes")
+THEMES = ("dark", "light")
+"""The TUI's themes, by the name ``theme`` takes; the first is the default (docs/PLAN.md §6.4)."""
+
+GLYPH_SETS = ("unicode", "nerd", "ascii")
+"""The TUI's glyph sets, by the name ``glyphs`` takes; the first is the default: ``nerd`` is for
+patched fonts, and ``ascii`` for terminals that draw ambiguous-width glyphs badly."""
+
+#: The settings the TUI's settings screen changes: each one's name, with the values it takes.
+LOOK: Mapping[str, tuple[str, ...]] = {"theme": THEMES, "glyphs": GLYPH_SETS}
+
+_SETTINGS = (
+    "vault",
+    "theme",
+    "glyphs",
+    "accounts",
+    "keys",
+    "prefer_html",
+    "body_cache_mb",
+    "sync_minutes",
+)
 
 #: How much the On Demand cache keeps by default, in megabytes (docs/PLAN.md §5.3).
 DEFAULT_BODY_CACHE_MB = 500
@@ -189,6 +208,8 @@ class Config:
     Attributes:
         path: The file they came from. It may not exist yet.
         vault: The vault directory.
+        theme: The TUI's theme, one of :data:`THEMES`.
+        glyphs: The TUI's glyph set, one of :data:`GLYPH_SETS`.
         accounts: The accounts, in file order.
         keys: Key overrides from ``[keys]``, action name to key (D11). The TUI applies them.
         prefer_html: Whether the reader shows a message's HTML part, converted to text, rather
@@ -202,6 +223,8 @@ class Config:
 
     path: Path
     vault: Path
+    theme: str = THEMES[0]
+    glyphs: str = GLYPH_SETS[0]
     accounts: tuple[Account, ...] = ()
     keys: dict[str, str] = field(default_factory=dict)
     prefer_html: bool = False
@@ -823,6 +846,60 @@ def remove_account(
     return removed, retired
 
 
+def save_look(
+    settings: Mapping[str, str], path: Path, *, default_vault: Path, required: bool = False
+) -> None:
+    """Set the TUI's look, as its settings screen changes it, creating the file if there isn't
+    one. A setting the file has keeps its place and its comment; a new one goes after the file's
+    other top-level settings, before its tables.
+
+    Args:
+        settings: Each setting of :data:`LOOK` to set, such as ``{"theme": "light"}``, with its
+            new value.
+        path: The run's config file (:attr:`mail_archive.backends.Backends.config_path`). It
+            has no default, so that no caller edits the real file by leaving it out.
+        default_vault: The vault a new file names, as for :func:`add_account`, with no default
+            either.
+        required: Refuse a file that doesn't exist or names no vault, as :func:`load_config`
+            does.
+
+    Raises:
+        ConfigError: If a setting or its value isn't one of :data:`LOOK`'s; if the file isn't
+            valid or can't be written; or, when ``required``, if it doesn't exist or names no
+            vault. The file is left as it was.
+    """
+    for key, value in settings.items():
+        if key not in LOOK:
+            raise ConfigError(path, key, f"isn't a setting of the look; they are {', '.join(LOOK)}")
+        _choice(value, path, key)
+    document, before, _config, existed = _open_for_edit(
+        path, default_vault=default_vault, required=required
+    )
+    for key, value in settings.items():
+        last = _last_setting(document)
+        if key in document or last is None:
+            document[key] = value  # In place, keeping its comment; or before the first table.
+        else:
+            # After the last setting, rather than just before the first table, where tomlkit
+            # would put it, between the table and the comment lines above it.
+            document._insert_after(last, key, value)
+    _save(document, path, {**before, **settings}, existed, default_vault=default_vault)
+    logger.info(
+        "set %s in %s", ", ".join(f"{key} = {value}" for key, value in settings.items()), path
+    )
+
+
+def _last_setting(document: TOMLDocument) -> str | None:
+    """Name the document's last top-level setting, such as ``vault``, which come before its
+    tables; None if it has none."""
+    names = [
+        key.key
+        for key, item in document.body
+        if key is not None and not isinstance(item, Table | AoT)
+    ]
+    return names[-1] if names else None
+
+
 def _read(path: Path) -> str | None:
     """Return the file's text, keeping its line endings, or ``None`` if it doesn't exist."""
     try:
@@ -851,12 +928,24 @@ def _from_data(
     return Config(
         path=path,
         vault=_vault(data.get("vault"), path, default_vault=default_vault, required=required),
+        theme=_choice(data.get("theme", THEMES[0]), path, "theme"),
+        glyphs=_choice(data.get("glyphs", GLYPH_SETS[0]), path, "glyphs"),
         accounts=_accounts(data.get("accounts", []), path),
         keys=_keys(data.get("keys", {}), path),
         prefer_html=_prefer_html(data.get("prefer_html", False), path),
         body_cache_mb=_body_cache_mb(data.get("body_cache_mb", DEFAULT_BODY_CACHE_MB), path),
         sync_minutes=_sync_minutes(data.get("sync_minutes", DEFAULT_SYNC_MINUTES), path),
     )
+
+
+def _choice(value: object, path: Path, key: str) -> str:
+    """Check a setting that takes one of a few names, as :data:`LOOK` lists them."""
+    options = LOOK[key]
+    if value in options:
+        return str(value)
+    shown = repr(value) if isinstance(value, str) else _kind(value)
+    names = ", ".join(f'"{option}"' for option in options[:-1]) + f' or "{options[-1]}"'
+    raise ConfigError(path, key, f"must be {names}, not {shown}")
 
 
 def _prefer_html(value: object, path: Path) -> bool:
