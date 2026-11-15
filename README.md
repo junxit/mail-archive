@@ -213,6 +213,14 @@ The TUI:
   that indexing, the next search does the rest.
 - **Sync** (`ctrl+r`) brings every account up to date, as `mail-archive sync` does. While
   another `mail-archive` syncs an account, the TUI says so and leaves that account to it.
+- **New mail comes in on its own.** While the TUI is open, it waits on each account's INBOX,
+  All Mail on Gmail, with IMAP IDLE, and new mail shows in the list within seconds, no key
+  needed. As it starts, and then every `sync_minutes` (5 by default, see The config file,
+  below), it also syncs every account, as `ctrl+r` does, but quietly: a notification only for
+  what went wrong, and only once. The status bar says `live` while every account is watched, and
+  names an account that is offline while the TUI reconnects to it, which it does on its own,
+  after a wait that grows to 5 minutes. A server without IDLE, or one that refuses the login,
+  gets a notification, and its new mail comes with the next sync.
 - **Up to date.** Every two seconds the TUI looks for changes another process made, such as a
   `mail-archive sync` in another terminal, and shows them, the cursor staying on its message.
 - **Never waits.** Syncing, archiving, searching and reading the disk run beside the screen,
@@ -571,6 +579,7 @@ An example:
 vault = "~/MailArchive"
 prefer_html = false      # the reader shows the plain text when a message has both
 body_cache_mb = 500      # how much fetched mail the On Demand cache keeps
+sync_minutes = 5         # how often the open TUI syncs every account
 
 [[accounts]]
 id = "personal"          # permanent: it names this account's folders in the vault
@@ -608,6 +617,7 @@ go_to_sent = "g t"       # a chord: g, then t within a second
 | `accounts[].tls` | `implicit` (TLS from the start) or `starttls`. Unencrypted IMAP isn't offered | `implicit` |
 | `accounts[].username` | The IMAP login, with no control characters or line breaks | the email address |
 | `accounts[].password_cmd` | A command that prints the password (see Passwords) | none: the keychain |
+| `sync_minutes` | How often the open TUI syncs every account, in minutes, from 1 to 1,440. New INBOX mail comes sooner, through IDLE | 5 |
 | `keys.<action>` | The keys for a TUI action, which replace its own: one key, such as `"n"`, `"?"`, `"ctrl+r"`, `"escape"` or `"f5"`, or a chord of two with a space between, such as `"g t"`, with commas between several. A key you give is taken from any other action that had it, and a key that starts a chord can't also stand alone | the built-in keys |
 
 An unknown key is an error, so a misspelled setting is reported rather than ignored. Under
@@ -968,6 +978,7 @@ mail-archive/
 │   │   ├── imap_guard.py    the wire guard: refuses any command that could change a server
 │   │   ├── jobs.py      the job journal, and the archive job
 │   │   ├── links.py     after a sweep, links archived mail to the server's by its bytes
+│   │   ├── live.py      live updates: IDLE on each account's background connection, which sweeps borrow
 │   │   ├── listing.py   the TUI's message list: a folder's mail a page at a time, by scope, or a search's
 │   │   ├── locks.py     lock files that keep two runs of the same work apart
 │   │   ├── logs.py      log files and address hashing
@@ -994,6 +1005,7 @@ mail-archive/
 │       │                their progress, notifications and cancel
 │       ├── archiving.py archiving with e, and indexing for search, as jobs
 │       ├── syncing.py   syncing with ctrl+r, as a job
+│       ├── live.py      live updates: a watcher per account, the periodic sync, the status bar's live
 │       ├── text.py      how senders, subjects and dates are shown
 │       ├── theme.py     the dark theme, its state colors, and the glyphs
 │       ├── widgets/     the sidebar, the search box, the message list and its header, the

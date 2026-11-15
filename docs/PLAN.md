@@ -630,7 +630,21 @@ each folder in an account:
    last complete sweep. A folder that fails stays stale, and the next sync does it again. So does
    one holding a message that not even the minimal fetch can read, or whose minimal row can't
    be stored either: that message is unknown, and unknown never counts as absent.
-8. **Live updates.** IDLE on INBOX while the TUI is open (Phase 2).
+8. **Live updates.** While the TUI is open, `core/live.py` watches each account on its
+   background connection (§5.7) with `IDLE` (RFC 2177), in INBOX, or in All Mail on Gmail, where
+   INBOX is a view of it. When the server reports a change there (`EXISTS`, `EXPUNGE`,
+   `VANISHED` or `FETCH`), even one it reported during an earlier command, the watcher syncs that
+   folder alone, holding the account's lock, and waits again; it syncs the folder as it starts,
+   after each reconnection, and after each sweep, too, since `IDLE` never reports what the folder
+   held when it was opened. An `IDLE` is re-issued every 29 minutes. A dropped connection is
+   tried again after 1 second, then a wait that doubles up to 5 minutes, and starts over once an
+   `IDLE` ends as it should; a refused login, or a server without `IDLE`, ends the watching, and
+   the periodic sync carries on. Every `sync_minutes` (5 by default), and once as it starts, the
+   TUI sweeps every account, as `ctrl+r` does, quietly, on the same connection. Both yield to
+   another sync's lock: the sweep leaves that account to it, and the watcher tries again 10
+   seconds later. A folder sync that finds mail gone leaves the account `dirty`, so "only copy"
+   is hidden until a complete sweep (D9, invariant 3); a sweep of that account follows 10
+   seconds later.
 
 **Complete account sweeps.** Only a complete sweep of the account can produce the "only copy"
 state ([D9](decisions.md#d9-safety-invariants), invariant 3). A sweep is complete when, in one
@@ -810,7 +824,13 @@ message from a label folder only removes the label, so the mail stays in All Mai
 
 - **Two IMAP connections per account.** IMAPClient is synchronous. A background connection handles
   sync and IDLE; a foreground connection handles opening messages and changing flags. Opening mail
-  never waits behind a sync, in line with MailVault's rule that a lagging click is a defect.
+  never waits behind a sync, in line with MailVault's rule that a lagging click is a defect. The
+  background connection belongs to the account's watcher (`core/live.py`, §5.5 step 8), on a
+  thread worker of its own; a sweep borrows it, and the watcher ends its `IDLE` within a second
+  to hand it over, so sync and IDLE never need a second one. Every network call has a timeout
+  (30 seconds), and an `IDLE` only waits a second at a time for a reply to begin, so a server
+  that stops answering ends the session rather than hang it, and the app's exit closes a watcher's
+  connection within the second.
 - **The UI thread never touches the network or the disk.** Network and disk writes run in Textual
   thread workers. The TUI's reads of SQLite run on a data thread of its own (`tui/data.py`, one
   thread worker with one connection), since an attached `vault.db`, in rollback-journal mode, can

@@ -1,0 +1,8 @@
+- Added: new mail shows in the open TUI within seconds, with no key: each account's INBOX, All Mail on Gmail, is watched with IMAP IDLE (#13)
+- Added: the TUI syncs every account as it starts and every `sync_minutes` (5 by default, a new config key), quietly, saying each problem once (#13)
+- Added: the status bar says `live` while every account is watched, or names one that is offline while the TUI reconnects to it on its own (#13)
+- Added: when mail leaves a watched folder, a sweep of the account follows within seconds, so "only copy" shows again (#13)
+- Added: `core/live.py`, one background connection per account, in IDLE between the sweeps that borrow it, re-issued every 29 minutes (#13)
+- Added: `ImapSession.idle()` and `abort()`, in the read-only adapter and the fake server, with contract tests run against Dovecot too (#13)
+- Fixed: quitting the TUI while a sync or archive reports its progress no longer ends the run with an error (#13)
+- Changed: README.md and docs/PLAN.md (§5.5 and §5.7) say how live updates work; Dovecot's test config checks for changes during IDLE each second (#13)
