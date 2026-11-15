@@ -169,6 +169,13 @@ The TUI:
 - **What it shows** is what the last sync and archive saved, the TUI's or `mail-archive`'s. On
   Gmail, INBOX, Sent, Drafts, Important, Starred and your labels list All Mail's mail by its
   labels, as Gmail does.
+- **Retired accounts**, which `account remove` took out while your vault held their mail (see
+  Account ids never change, below), come after the others, marked `retired`, with the folders
+  your vault holds their mail from. That mail opens from the vault: nothing logs in to their
+  servers, syncs them or archives them, and the Server scope lists nothing for them. Where it
+  lives is as of their last sync, which the folder's counts say: on the server too where that
+  sync found it, only copy where a complete sweep found it gone, and "server copy unknown"
+  where neither is known.
 - **The reader** shows the message under the cursor: where it lives, with a hint such as
   `e archive` while it's only on the server, and where the copy shown came from; its From, To,
   Cc, Date (the sender's own, in your time zone) and Subject; then its text, its numbered links

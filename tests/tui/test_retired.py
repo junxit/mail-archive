@@ -1,0 +1,375 @@
+"""Retired accounts in the TUI (#92): an account taken out of the config file while the vault
+holds its mail is listed after the others, marked retired, with the folders the vault holds its
+mail from, which opens from the vault alone (D7, docs/PLAN.md §6.1).
+
+Each test works on a copy of the shared demo with ``work`` removed, as ``account remove`` does,
+which retires its id and leaves the header cache as it was. The copy has no servers, and its
+sessions are recorded, so a test can tell that nothing tried to log in to ``work``'s.
+"""
+
+import dataclasses
+import hashlib
+import json
+import re
+from collections.abc import Callable
+from contextlib import closing
+from functools import partial
+from pathlib import Path
+
+import pytest
+from textual.pilot import Pilot
+from textual.widgets.tree import TreeNode
+
+from mail_archive.config import Account, remove_account
+from mail_archive.core.db import CACHE, CACHE_FILE, VAULT, connect, transaction
+from mail_archive.core.listing import VAULT as VAULT_ROW
+from mail_archive.core.listing import Folder
+from mail_archive.core.opening import Origin
+from mail_archive.core.sync import LOCK_DIR
+from mail_archive.core.vault import DB_FILE, RetiredAccount, retire_account, retired_accounts
+from mail_archive.demo.mailbox import DemoMailbox
+from mail_archive.tui.app import MailArchiveApp
+from mail_archive.tui.configuring import NewAccount, add
+from mail_archive.tui.widgets.message_list import PAGE_ROWS, RETIRED_SERVER, MessageList
+from mail_archive.tui.widgets.reader import ReaderPane
+from mail_archive.tui.widgets.sidebar import NodeData, Sidebar
+from mail_archive.tui.work import Job
+from tests.conftest import copy_demo
+from tests.tui.helpers import NOW, SIZE, app_on, config_of, screen_text, settle
+
+#: C0 and C1 controls but newline and tab, DEL, and the bidirectional controls U+202A to U+202E
+#: and U+2066 to U+2069 (D20), written as code points, never literally.
+_RANGES = ((0x00, 0x08), (0x0B, 0x1F), (0x7F, 0x9F), (0x202A, 0x202E), (0x2066, 0x2069))
+CONTROLS = re.compile("[" + "".join(f"{chr(a)}-{chr(b)}" for a, b in _RANGES) + "]")
+
+
+@dataclasses.dataclass
+class Retired:
+    """A demo copy with ``work`` retired, and the sessions opened on it.
+
+    Attributes:
+        demo: The copy.
+        work: ``work``'s config entry, as it was removed.
+        opened: The id of each account a session was opened for, in order.
+    """
+
+    demo: DemoMailbox
+    work: Account
+    opened: list[str]
+
+    def app(self, *, live: bool = False) -> MailArchiveApp:
+        """Make the app on the copy, with its sessions recorded."""
+        real = self.demo.backends.open_session
+
+        def open_session(account: Account, **options: object) -> object:
+            self.opened.append(account.id)
+            return real(account, **options)  # type: ignore[arg-type]
+
+        backends = dataclasses.replace(self.demo.backends, open_session=open_session)
+        return app_on(self.demo, backends=backends, live=live)
+
+
+@pytest.fixture
+def retired(demo_mailbox: DemoMailbox, tmp_path: Path) -> Retired:
+    """A copy of the shared demo with ``work`` taken out of its config file, as ``account
+    remove`` does: its mail stays in the vault, and its id is retired.
+
+    Returns:
+        The copy.
+    """
+    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    backends = demo.backends
+    work, retirement = remove_account(
+        "work",
+        backends.config_path,
+        lock_dir=backends.data_dir / LOCK_DIR,
+        default_vault=backends.default_vault,
+        required=True,
+    )
+    assert retirement is not None and retirement.matches(work.host, work.username)
+    return Retired(demo, work, [])
+
+
+def vault_files(root: Path) -> dict[str, str]:
+    """Every file in a vault, vault.db and the marker included, with its bytes' sha256."""
+    return {
+        str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+def notes(app: MailArchiveApp) -> list[str]:
+    """What the app's notifications said."""
+    return [notification.message for notification in app._notifications]
+
+
+def accounts_listed(app: MailArchiveApp) -> list[Account | RetiredAccount]:
+    """The sidebar's accounts, top to bottom."""
+    data = [node.data for node in app.query_one(Sidebar).root.children]
+    assert all(isinstance(one, Account | RetiredAccount) for one in data)
+    return data  # type: ignore[return-value]
+
+
+def folder_node(app: MailArchiveApp, account: str, name: str) -> TreeNode[NodeData]:
+    """A folder's node in the sidebar."""
+    pending = list(app.query_one(Sidebar).root.children)
+    while pending:
+        node = pending.pop()
+        data = node.data
+        if isinstance(data, Folder) and (data.account, data.name) == (account, name):
+            return node
+        pending.extend(node.children)
+    raise AssertionError(f"the sidebar has no folder {name!r} of {account!r}")
+
+
+async def open_in_sidebar(pilot: Pilot[None], app: MailArchiveApp, account: str, name: str) -> None:
+    """Go down the sidebar with j, from the top, until a folder opens: as a person would."""
+    await pilot.press("h", "home")
+    await settle(pilot)
+    for _ in range(80):
+        folder = app.folder
+        if folder is not None and (folder.account, folder.name) == (account, name):
+            return
+        await pilot.press("j")
+        await settle(pilot)
+    raise AssertionError(f"j never opened {name!r} of {account!r}")
+
+
+async def test_a_retired_account_is_listed_after_the_others_and_its_mail_opens(
+    retired: Retired,
+) -> None:
+    """The sidebar lists ``work`` after ``personal``, marked retired, with its vault folders;
+    its INBOX lists every vault copy from it, in All as in Vault, none in Server, and its first
+    message opens from its vault file. Nothing logs in to its server, and the vault's files
+    stay as they were, byte for byte."""
+    before = vault_files(retired.demo.vault_root)
+    app = retired.app()
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        listed = accounts_listed(app)
+        assert [type(one) for one in listed] == [Account, RetiredAccount]
+        assert isinstance(listed[1], RetiredAccount) and listed[1].account == "work"
+        text = "\n".join(screen_text(app))
+        assert "○ work  retired" in text
+        await open_in_sidebar(pilot, app, "work", "INBOX")
+        folder = app.folder
+        assert folder is not None and folder.source is not None and folder.source.retired
+        messages = app.query_one(MessageList)
+        count = messages.rows
+        assert count > 0
+        shown = [messages.row_at(n) for n in range(min(count, PAGE_ROWS))]
+        assert all(row is not None and row.kind == VAULT_ROW for row in shown)
+        lines = screen_text(app)
+        assert any("INBOX · work (retired)" in line for line in lines)
+        assert any(
+            f"{count:,} emails · in your vault {count:,}/{count:,}" in line for line in lines
+        )
+        assert any(" as of " in line for line in lines)
+        await pilot.press("l")
+        await settle(pilot)
+        reader = app.query_one(ReaderPane)
+        assert reader.row == messages.current
+        assert reader.loaded is not None and reader.loaded.opened.origin is Origin.VAULT
+        await pilot.press("z")  # Server: nothing of its server is listed.
+        await settle(pilot)
+        assert messages.rows == 0 and messages.note == RETIRED_SERVER
+        assert any(RETIRED_SERVER in line for line in screen_text(app))
+        await pilot.press("z")  # Vault: the same copies as All.
+        await settle(pilot)
+        assert messages.rows == count
+        await pilot.press("z")
+        await settle(pilot)
+        assert messages.rows == count
+    assert "work" not in retired.opened
+    assert vault_files(retired.demo.vault_root) == before
+
+
+async def test_nothing_archives_syncs_watches_or_logs_in_to_a_retired_account(
+    retired: Retired,
+) -> None:
+    """With live updates on: ``e`` on a retired account, on its folder, or on its mail in the
+    list archives nothing and says why; ``ctrl+r`` and the live updates sync and watch only the
+    config file's accounts; nothing opens a session on ``work``'s server, and the vault's files
+    stay as they were."""
+    before = vault_files(retired.demo.vault_root)
+    app = retired.app(live=True)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await open_in_sidebar(pilot, app, "work", "INBOX")
+        await pilot.press("e")  # On the retired folder, in the sidebar.
+        await pilot.press("k")  # Onto the retired account itself.
+        await settle(pilot)
+        await pilot.press("e")
+        await pilot.press("l", "e")  # On its mail, in the list.
+        await pilot.press("ctrl+r")
+        await settle(pilot)
+        said = notes(app)
+        assert "Nothing to archive from INBOX · work: its account is retired." in said
+        assert "Nothing to archive from work: it's retired." in said
+        assert "Nothing to archive: your vault holds it already." in said
+        assert "archive" not in app.jobs
+        names = {worker.name for worker in app.workers}
+        assert "live:personal" in names and "live:work" not in names
+        assert "personal" in retired.opened  # Sync and live updates tried the configured one.
+    assert "work" not in retired.opened
+    assert vault_files(retired.demo.vault_root) == before
+
+
+async def test_a_retired_copy_whose_file_cant_be_read_is_never_fetched(
+    retired: Retired,
+) -> None:
+    """A retired account's copy whose vault file is gone says it can't be read: the reader
+    never turns to its server for it."""
+    app = retired.app()
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await open_in_sidebar(pilot, app, "work", "INBOX")
+        reader = app.query_one(ReaderPane)
+        row = reader.row
+        assert row is not None and row.kind == VAULT_ROW
+        with closing(connect(retired.demo.vault_root / DB_FILE, VAULT)) as vault:
+            (path, name) = vault.execute(
+                "SELECT vf.path, v.file_name FROM messages v "
+                "JOIN folders vf ON vf.id = v.folder_id WHERE v.id = ?",
+                (row.id,),
+            ).fetchone()
+        (retired.demo.vault_root / "Maildir" / "work" / path / "cur" / name).unlink()
+        await pilot.press("j", "k")  # Away and back, to open it again.
+        await settle(pilot)
+        assert reader.row is not None and reader.row.id == row.id
+        problem = reader.problem
+        assert reader.loaded is None and problem is not None and not problem.offline
+        assert problem.message.startswith("its vault file can't be read (")
+        assert any("Can't open this message: its vault" in line for line in screen_text(app))
+    assert "work" not in retired.opened
+
+
+async def test_a_search_hit_only_on_a_retired_accounts_server_isnt_fetched(
+    retired: Retired,
+) -> None:
+    """Search finds a retired account's mail as the header cache last saw its server; a hit
+    that is only there says its server isn't read, and nothing logs in to fetch it."""
+    app = retired.app()
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await pilot.press("slash", *"state:server", "enter")
+        await settle(pilot)
+        search = app._search
+        assert search is not None and search.found is not None
+        places = search.found.places
+        messages = app.query_one(MessageList)
+        rows = [messages.row_at(n) for n in range(messages.rows)]
+        index = next(
+            n for n, row in enumerate(rows) if row and places[row.kind, row.id][0] == "work"
+        )
+        messages.move_to(index)
+        await settle(pilot)
+        problem = app.query_one(ReaderPane).problem
+        assert problem is not None and not problem.offline
+        assert problem.message == "its account isn't in the config file, so its server isn't read"
+    assert "work" not in retired.opened
+
+
+async def test_a_retired_id_the_config_lists_again_is_listed_once(retired: Retired) -> None:
+    """An account added again under a retired id, while the TUI runs, is listed once, as a
+    configured account; so is one the config file lists while vault.db still says retired, as
+    after a resume that didn't finish (D7)."""
+    app = retired.app()
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        assert [type(one) for one in accounts_listed(app)] == [Account, RetiredAccount]
+        new = NewAccount(retired.work, "typed")  # The add-account form's job, as its button runs.
+        app.start_job(
+            Job("account", "Adding the account"),
+            partial(add, backends=app.backends, new=new),
+        )
+        for _ in range(500):
+            if "account" not in app.jobs:
+                break
+            await pilot.pause(0.02)
+        await settle(pilot)
+        listed = accounts_listed(app)
+        assert [one.id for one in listed if isinstance(one, Account)] == ["personal", "work"]
+        assert len(listed) == 2
+    assert "work" not in retired_accounts(retired.demo.vault_root)
+    # Retired again in vault.db, while the file lists it: still listed once, as the file's.
+    retire_account(
+        retired.demo.vault_root,
+        "work",
+        host=retired.work.host,
+        username=retired.work.username,
+    )
+    assert [one.id for one in config_of(retired.demo.backends).accounts] == ["personal", "work"]
+    app = retired.app()
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        listed = accounts_listed(app)
+        assert [type(one) for one in listed] == [Account, Account]
+        assert [one.id for one in listed if isinstance(one, Account)] == ["personal", "work"]
+
+
+def test_the_main_screen_on_a_retired_accounts_inbox(
+    retired: Retired, snap_compare: Callable[..., bool]
+) -> None:
+    """A snapshot: ``work`` retired, after ``personal`` in the sidebar; its INBOX's vault copies
+    in the list, with the header's counts as of its last sweep, pinned to 9:00 AM; and the first
+    in the reader, opened from the vault."""
+    swept = int(NOW.timestamp()) - 3 * 3600
+    cache_path = retired.demo.backends.data_dir / CACHE_FILE
+    with closing(connect(cache_path, CACHE)) as cache, transaction(cache):
+        cache.execute("UPDATE accounts SET last_complete_sweep = ? WHERE id = 'work'", (swept,))
+
+    async def open_the_retired_inbox(pilot: Pilot[None]) -> None:
+        await settle(pilot)
+        app = pilot.app
+        assert isinstance(app, MailArchiveApp)
+        await open_in_sidebar(pilot, app, "work", "INBOX")
+        await pilot.press("l")
+        await settle(pilot)
+
+    app = retired.app()
+    assert snap_compare(app, terminal_size=SIZE, run_before=open_the_retired_inbox)
+
+
+async def test_a_retired_accounts_folder_names_senders_and_subjects_are_drawn_safely(
+    retired: Retired,
+) -> None:
+    """Control and bidirectional characters in a retired account's folder name, senders and
+    subjects never reach the screen, nor do the line breaks in them (D20)."""
+    evil = "Evil" + chr(0x1B) + "]0;owned" + chr(0x07) + chr(0x202E) + "\nforged"
+    subject = "Subject" + chr(0x1B) + "[31m" + chr(0x2066) + "\r\nforged"
+    sender = "Sender" + chr(0x9B) + "2J" + chr(0x202D) + "\nforged"
+    vault_path = retired.demo.vault_root / DB_FILE
+    with closing(connect(vault_path, VAULT)) as vault, transaction(vault):
+        (name,) = vault.execute(
+            "SELECT vf.name FROM folders vf WHERE vf.account = 'work' AND vf.name != 'INBOX' "
+            "AND EXISTS (SELECT 1 FROM messages v WHERE v.folder_id = vf.id) "
+            "ORDER BY vf.name LIMIT 1"
+        ).fetchone()
+        vault.execute(
+            "UPDATE folders SET name = ?, segments = ? WHERE account = 'work' AND name = ?",
+            (evil, json.dumps([evil]), name),
+        )
+    cache_path = retired.demo.backends.data_dir / CACHE_FILE
+    with closing(connect(cache_path, CACHE)) as cache, transaction(cache):
+        cache.execute(
+            "UPDATE folders SET name = ? WHERE account = 'work' AND name = ?", (evil, name)
+        )
+        for table in ("server_messages", "bodies"):
+            cache.execute(
+                f"UPDATE {table} SET subject = ?, from_name = ? WHERE account = 'work'",  # noqa: S608
+                (subject, sender),
+            )
+    app = retired.app()
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await open_in_sidebar(pilot, app, "work", evil)
+        await pilot.press("l")
+        await settle(pilot)
+        lines = screen_text(app)
+        assert not any(CONTROLS.search(line) for line in lines)
+        assert any("Evil]0;owned forged · work (retired)" in line for line in lines)
+        assert any("Subject[31m forged" in line for line in lines)
+        assert any("Sender2J forged" in line for line in lines)
+        folder_node(app, "work", evil)  # Listed, under its safe label.

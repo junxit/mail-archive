@@ -29,6 +29,7 @@ from mail_archive.core.listing import (
     header,
     last_page,
     page,
+    retired_folders,
     size,
 )
 from mail_archive.core.search import search
@@ -38,9 +39,10 @@ from mail_archive.core.state import (
     attach_vault,
     folder_counts,
     server_row_states,
+    sweeps,
     vault_row_states,
 )
-from mail_archive.core.vault import open_vault
+from mail_archive.core.vault import open_vault, retire_account
 from mail_archive.demo.mailbox import DemoMailbox
 from tests.conftest import copy_demo
 
@@ -332,6 +334,105 @@ def test_a_folder_the_server_no_longer_lists_shows_its_vault_copies(
             rows = page(cache, sent.source, Scope.VAULT, limit=1000)
             assert rows and all(row.kind == VAULT for row in rows)
             assert page(cache, sent.source, Scope.SERVER) == []
+
+
+def retired_states(
+    cache: sqlite3.Connection, folders: list[Folder]
+) -> dict[tuple[Place, Detail], int]:
+    """Count a retired account's rows in All, by place and detail, checking each folder's
+    header against them as it goes.
+
+    Returns:
+        The counts.
+    """
+    counted: dict[tuple[Place, Detail], int] = {}
+    sweep = sweeps(cache).get("work")
+    for folder in folders:
+        assert folder.source is not None
+        rows = page(cache, folder.source, Scope.ALL, limit=1000)
+        states = [(row.state.place, row.state.detail) for row in rows]
+        for state in states:
+            counted[state] = counted.get(state, 0) + 1
+        counts = header(cache, folder.source).counts
+        assert counts.messages == counts.in_vault == len(rows)
+        assert counts.only_copy == states.count((Place.ONLY_COPY, Detail.NONE))
+        assert counts.unconfirmed == states.count((Place.IN_VAULT, Detail.SERVER_COPY_UNKNOWN))
+        assert counts.stale and counts.as_of == (sweep.completed_at if sweep else None)
+    return counted
+
+
+def test_a_retired_accounts_folders_list_its_vault_copies_alone(
+    demo_mailbox: DemoMailbox, tmp_path: Path
+) -> None:
+    """A retired account's folders are those the vault holds its mail from: each lists every
+    copy whose file is there, in All as in Vault, and nothing in Server, since its server is
+    never read (D7)."""
+    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    retire_account(demo.vault_root, "work", host="imap.fennick.test", username="robin")
+    path = demo.backends.data_dir / CACHE_FILE
+    with closing(connect_database(path, CACHE)) as cache:
+        with attach_vault(cache, open_vault(demo.vault_root)):
+            ((retired, folders),) = retired_folders(cache)
+            assert (retired.account, retired.host) == ("work", "imap.fennick.test")
+            held = {
+                folder.name
+                for folder in account_folders(cache, "work")
+                if folder.source is not None and folder.source.vault_folders
+            }
+            assert [folder.name for folder in folders][0] == "INBOX"
+            assert {folder.name for folder in folders} == held
+            copies = dict(
+                cache.execute(
+                    "SELECT vf.name, count(*) FROM vault.messages v "
+                    "JOIN vault.folders vf ON vf.id = v.folder_id "
+                    "WHERE v.account = 'work' AND v.missing_since IS NULL GROUP BY vf.name"
+                ).fetchall()
+            )
+            for folder in folders:
+                source = folder.source
+                assert source is not None and source.retired and source.server_folder is None
+                assert folder.unread == 0
+                every = page(cache, source, Scope.ALL, limit=1000)
+                assert every == page(cache, source, Scope.VAULT, limit=1000)
+                assert len(every) == copies[folder.name] == size(cache, source, Scope.ALL).rows
+                assert all(row.kind == VAULT for row in every)
+                assert page(cache, source, Scope.SERVER) == []
+                assert size(cache, source, Scope.SERVER).rows == 0
+
+
+def test_a_retired_accounts_copies_read_only_copy_only_while_a_complete_sweep_stands(
+    demo_mailbox: DemoMailbox, tmp_path: Path
+) -> None:
+    """A retired account's copies read as the cache last saw its server, which retiring it
+    leaves as it was: only copy where its last complete sweep found them nowhere. Once that
+    sweep no longer stands, or with a new cache.db, they read in your vault with the server
+    copy unknown, never only copy (D9, invariant 3; D10). Each folder's header counts them."""
+    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    retire_account(demo.vault_root, "work", host="imap.fennick.test", username="robin")
+    path = demo.backends.data_dir / CACHE_FILE
+    vault = open_vault(demo.vault_root)
+
+    def counted() -> dict[tuple[Place, Detail], int]:
+        with closing(connect_database(path, CACHE)) as cache:
+            with attach_vault(cache, vault):
+                ((_, folders),) = retired_folders(cache)
+                return retired_states(cache, folders)
+
+    swept = counted()
+    assert swept[Place.ONLY_COPY, Detail.NONE] and swept[Place.IN_VAULT, Detail.NONE]
+    assert all(place is not Place.SERVER_ONLY for place, _ in swept)
+    unknown = sum(n for (place, _), n in swept.items() if place is Place.ONLY_COPY)
+    unknown += swept.get((Place.IN_VAULT, Detail.SERVER_COPY_UNKNOWN), 0)
+    with closing(connect_database(path, CACHE)) as cache, transaction(cache):
+        cache.execute("UPDATE accounts SET dirty = 1 WHERE id = 'work'")
+    dirty = counted()
+    assert all(place is not Place.ONLY_COPY for place, _ in dirty)
+    assert dirty[Place.IN_VAULT, Detail.SERVER_COPY_UNKNOWN] == unknown
+    path.unlink()  # A new cache.db knows nothing of the server.
+    for suffix in ("-wal", "-shm"):
+        path.with_name(path.name + suffix).unlink(missing_ok=True)
+    fresh = counted()
+    assert fresh == {(Place.IN_VAULT, Detail.SERVER_COPY_UNKNOWN): sum(swept.values())}
 
 
 def test_undated_rows_come_last_and_page_like_the_rest(

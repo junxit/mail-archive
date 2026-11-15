@@ -65,6 +65,9 @@ _EMPTY = {
     Scope.VAULT: "Nothing from this folder in your vault.",
 }
 
+#: What a retired account's folder says in the Server scope: its server is never read (D7).
+RETIRED_SERVER = "Retired account: its server isn't read."
+
 
 class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
     """The list of a folder's messages.
@@ -242,7 +245,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
             return
         self._count = size
         self._known = True
-        self.note = _EMPTY[scope] if size.rows == 0 else None
+        self.note = _empty(source, scope) if size.rows == 0 else None
         self._resize()
         self.refresh()
         if size.rows == 0:
@@ -335,7 +338,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         self._count = size
         self._known = True
         self._pages = OrderedDict(pages)
-        self.note = _EMPTY[scope] if size.rows == 0 else None
+        self.note = _empty(source, scope) if size.rows == 0 else None
         self._place_cursor(before, cursor)
         self._resize()
         self.refresh()
@@ -645,6 +648,13 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
 def _place(row: Row) -> str:
     """The component class, after ``message-list--``, of a row's state glyph."""
     return _PLACE_CLASSES[row.state.place].removeprefix("message-list--")
+
+
+def _empty(source: Source, scope: Scope) -> str:
+    """What a folder with no rows in a scope says: for a retired account's, in Server, why."""
+    if source.retired and scope is Scope.SERVER:
+        return RETIRED_SERVER
+    return _EMPTY[scope]
 
 
 def _page(cache: Any, source: Source, scope: Scope, how: dict[str, Any]) -> list[Row]:

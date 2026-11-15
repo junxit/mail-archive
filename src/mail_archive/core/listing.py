@@ -26,6 +26,14 @@ So ``all`` shows each message once, as ``state.search()`` does; ``vault`` shows 
 rows for the folder, the files under its directory, which is how a message archived from this
 folder and since moved on the server shows here and not in its new folder.
 
+**Retired accounts** (D7), which the config file no longer lists, have no server to read:
+:func:`retired_folders` lists the folders the vault holds their mail from, each a vault folder
+alone (:attr:`Source.retired`), so that ``all`` lists every copy, as ``vault`` does, and
+``server`` lists none. Their copies' states are worked out as any account's, from what the
+header cache last saw of the server, which retiring an account leaves as it was: only copy
+while its last complete sweep stands, else, where the cache can't tell, in your vault with the
+server copy unknown.
+
 **Order.** Newest first by INTERNALDATE (D18), then server rows before vault rows, then the
 newest row first. Rows without an INTERNALDATE, such as a message whose headers sync couldn't
 read, come after every dated row. :class:`Edge` is a row's place in that order.
@@ -78,6 +86,7 @@ from mail_archive.core.state import (
     sweeps,
     vault_row_states,
 )
+from mail_archive.core.vault import RetiredAccount
 
 #: The rows a page holds by default.
 PAGE = 50
@@ -125,6 +134,8 @@ class Source:
         vault_folders: ``vault.db``'s folder rows whose copies are the vault side.
         label: On Gmail, only rows that carry this X-GM-LABELS label.
         flag: On Gmail's Starred, only rows with this flag.
+        retired: The account is retired (D7): its server is never read, so it has no server
+            side, and every copy lists in All, not only those the server has no copy of.
     """
 
     account: str
@@ -133,6 +144,7 @@ class Source:
     vault_folders: tuple[int, ...] = ()
     label: str | None = None
     flag: str | None = None
+    retired: bool = False
 
 
 @dataclass(frozen=True, slots=True, order=True)
@@ -317,9 +329,9 @@ def _server_side(source: Source) -> _Side | None:
     """The server side of a folder: its present rows, with a view's label or flag.
 
     Returns:
-        The side, or None when the server lists no such folder.
+        The side, or None when the server lists no such folder, or the account is retired.
     """
-    if source.server_folder is None:
+    if source.server_folder is None or source.retired:
         return None
     where = ["s.folder_id = :server_folder", "s.present = 1"]
     params: dict[str, object] = {"server_folder": source.server_folder}
@@ -385,7 +397,9 @@ def _sides(source: Source, scope: Scope) -> list[_Side]:
     if scope is not Scope.VAULT:
         sides.append(_server_side(source))
     if scope is not Scope.SERVER:
-        sides.append(_vault_side(source, only_off_server=scope is Scope.ALL))
+        # A retired account's server rows show nowhere, so All has every copy (D7).
+        off_server = scope is Scope.ALL and not source.retired
+        sides.append(_vault_side(source, only_off_server=off_server))
     return [side for side in sides if side is not None]
 
 
@@ -983,6 +997,10 @@ def header(cache: sqlite3.Connection, source: Source) -> Header:
     many a copy on the backup drive, and its vault copies the server has none of, only copy or
     unknown.
 
+    A retired account's folder (D7) lists no server rows, so its messages are its vault copies,
+    every one in the vault; and its states are as of the account's last complete sweep, which
+    nothing brings up to date, so they read as stale.
+
     Args:
         cache: The header cache, with ``vault.db`` attached.
         source: The folder.
@@ -1017,6 +1035,15 @@ def header(cache: sqlite3.Connection, source: Source) -> Header:
             only_copy, off_server = cache.execute(statement, vault.params).fetchone()
             unconfirmed = off_server - only_copy
         sweep = sweeps(cache).get(source.account)
+        every = _vault_side(source, only_off_server=False) if source.retired else None
+        if every is not None:
+            statement = f"""
+                SELECT count(*), coalesce(sum(v.backed_up_at IS NOT NULL), 0)
+                FROM {every.rows} WHERE {every.where}
+                """  # noqa: S608 - built from constants
+            messages, backed_up = cache.execute(statement, every.params).fetchone()
+            in_vault = messages
+            as_of, stale = (sweep.completed_at if sweep is not None else None), True
     counts = FolderCounts(
         source.account,
         source.name,
@@ -1092,6 +1119,43 @@ def account_folders(cache: sqlite3.Connection, account: str) -> list[Folder]:
         for f in folders
     ]
     return sorted(folders, key=_folder_order)
+
+
+def retired_folders(cache: sqlite3.Connection) -> list[tuple[RetiredAccount, list[Folder]]]:
+    """List the retired accounts whose mail the vault holds, with their folders (D7).
+
+    A retired account's server is never read, so its folders are the vault's: those it holds
+    copies from whose files are there, each a vault folder alone (:attr:`Source.retired`),
+    with no unread count, since that counts the server's mail.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached.
+
+    Returns:
+        Each retired account with mail in the vault, by id, and its folders, INBOX first, then
+        by name. An id the config file lists again is here too, if its resume didn't finish.
+    """
+    statement = f"""
+        SELECT account, host, username, retired_at FROM {VAULT_SCHEMA}.retired_accounts
+        ORDER BY account
+        """  # noqa: S608 - built from constants
+    found = []
+    with read_transaction(cache):
+        retired = [RetiredAccount(*row) for row in cache.execute(statement)]
+        for account in retired:
+            folders = [
+                Folder(
+                    account.account,
+                    name,
+                    segments,
+                    None,
+                    Source(account.account, name, None, ids, retired=True),
+                )
+                for name, (ids, segments) in _vault_folders(cache, account.account).items()
+            ]
+            if folders:
+                found.append((account, sorted(folders, key=_folder_order)))
+    return found
 
 
 def _view(name: str, special_use: str | None) -> tuple[str | None, str | None]:
