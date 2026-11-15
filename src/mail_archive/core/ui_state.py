@@ -1,8 +1,10 @@
 """The TUI's state on this machine, kept in ``cache.db``'s ``ui_state`` table (D19).
 
-What the TUI was left showing, so that the next launch opens on it: the scope switch, and, as
-later tickets add them, the last folder for each account (#12), Explorer's mode and position,
-and pane sizes. Each entry is a key and a text value, one row per key (cache migration 0006).
+What the TUI was left showing, so that the next launch opens on it: the scope switch; the last
+folder of each account (#12), ``last_folder:<account id>``, and the account last used,
+``last_account``, whose folder the TUI opens in; and, as later tickets add them, Explorer's mode
+and position, and pane sizes. Each entry is a key and a text value, one row per key (cache
+migration 0006).
 
 Losing it is harmless, as ``cache.db`` is disposable (D8): an entry that is missing, or holds a
 value the app doesn't know, reads as the default. Saved views, tags and templates aren't UI
@@ -23,6 +25,12 @@ from mail_archive.core.listing import Scope
 
 #: The scope switch's key.
 SCOPE = "scope"
+
+#: The key of the account last used, whose last folder the TUI opens in.
+LAST_ACCOUNT = "last_account"
+
+#: Before an account's id, the key of its last folder, whose name is the value.
+LAST_FOLDER = "last_folder:"
 
 
 def get(cache: sqlite3.Connection, key: str) -> str | None:
@@ -96,3 +104,41 @@ def keep_scope(cache: sqlite3.Connection, scope: Scope) -> None:
         sqlite3.Error: If it can't be written.
     """
     put(cache, SCOPE, scope.value)
+
+
+def last_folders(cache: sqlite3.Connection) -> tuple[str | None, dict[str, str]]:
+    """Read where the TUI was left: the account last used, and each account's last folder.
+
+    Args:
+        cache: A connection to ``cache.db``.
+
+    Returns:
+        The account's id, or None when none is kept; and each account's last folder's name, by
+        the account's id. A folder or account gone since is the caller's to pass over.
+
+    Raises:
+        sqlite3.Error: If the table can't be read.
+    """
+    folders = {
+        key.removeprefix(LAST_FOLDER): value
+        for key, value in cache.execute(
+            "SELECT key, value FROM ui_state WHERE substr(key, 1, ?) = ?",
+            (len(LAST_FOLDER), LAST_FOLDER),
+        )
+    }
+    return get(cache, LAST_ACCOUNT), folders
+
+
+def keep_folder(cache: sqlite3.Connection, account: str, folder: str) -> None:
+    """Keep a folder as its account's last, and its account as the one last used.
+
+    Args:
+        cache: A connection to ``cache.db``, in autocommit mode.
+        account: The account's id.
+        folder: The folder's name, as the sidebar lists it.
+
+    Raises:
+        sqlite3.Error: If it can't be written.
+    """
+    put(cache, LAST_FOLDER + account, folder)
+    put(cache, LAST_ACCOUNT, account)
