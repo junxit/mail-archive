@@ -7,8 +7,8 @@ gives them, its body with quotes and signature folded
 (:class:`~mail_archive.tui.widgets.body.MessageBody`), its numbered links and its
 attachments; or why it can't be opened, such as that it isn't available offline. The banner
 says where the message lives, in D10's words, with a hint of what can be done, such as
-``e archive`` while it is server only once the key table has an ``archive`` action (#29),
-and where the copy shown came from: the vault, the On Demand cache, or the server.
+``e archive`` while it is server only (#29's action, by its key in effect), and where the copy
+shown came from: the vault, the On Demand cache, or the server.
 
 **Keys** are scoped to this pane (D11): ``Enter`` and ``space`` open or close every fold. From
 here or from the list, ``1``-``9`` open a link, ``L`` lists them all, ``o`` saves an attachment
@@ -58,8 +58,8 @@ ORIGINS = {
     Origin.SERVER: "fetched from the server",
 }
 
-#: The hints each place's banner gives, as an action's name and what it does: shown once the
-#: key table has keys for the action, as archiving (#29) and archive & delete (#15) bring.
+#: The hints each place's banner gives, as an action's name and what it does: shown while the
+#: key table has keys for the action, as archiving (#29) has, and archive & delete (#15) will.
 HINTS: dict[Place, tuple[tuple[str, str], ...]] = {
     Place.SERVER_ONLY: (("archive", "archive"), ("archive_and_delete", "archive & delete")),
     Place.IN_VAULT: (),

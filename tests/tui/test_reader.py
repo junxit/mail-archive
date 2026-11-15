@@ -105,10 +105,9 @@ async def test_an_archived_message_opens_from_the_vault(demo_mailbox: DemoMailbo
 async def test_server_mail_is_fetched_and_the_banner_hints_archive(
     demo_mailbox: DemoMailbox,
 ) -> None:
-    """A server-only message is fetched on demand and says so; its banner hints the archive
-    key once the key table has one (#29), and opening it doesn't mark it read (D21)."""
+    """A server-only message is fetched on demand and says so; its banner hints archiving's key
+    (#29), and opening it doesn't mark it read (D21)."""
     app = app_on(demo_mailbox)
-    app.keys = KeyTable({**app.keys.keys, "archive": (("e",),)})
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot)
         row = await go_to(
