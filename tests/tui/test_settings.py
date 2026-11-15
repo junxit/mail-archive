@@ -427,6 +427,22 @@ async def test_the_connection_test_logs_in_with_the_typed_password_and_saves_not
     assert memory_keyring.passwords == {}
 
 
+async def test_the_password_field_never_reaches_the_clipboard(demo_mailbox: DemoMailbox) -> None:
+    """Selected, the password copies and cuts to nothing, where another field's text copies,
+    since the terminal hands the clipboard to the system's."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        screen = await open_form(pilot)
+        await fill(pilot, screen, email="new@example.com")
+        await pilot.press("ctrl+shift+a", "ctrl+c")
+        assert app.clipboard == "new@example.com"  # What an ordinary field does.
+        await fill(pilot, screen, password=SECRET)
+        for key in ("ctrl+c", "ctrl+x"):
+            await pilot.press("ctrl+shift+a", key)
+            assert app.clipboard == "new@example.com"
+        assert screen.query_one("#password", Input).value == SECRET  # Not cut, either.
+
+
 async def test_escape_waits_for_an_add_under_way(
     demo_mailbox: DemoMailbox, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

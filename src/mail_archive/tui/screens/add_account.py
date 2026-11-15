@@ -13,7 +13,8 @@ command that prints it is given instead, run without a shell (D7).
 (:mod:`~mail_archive.tui.configuring`), which the app runs on thread workers and whose ends it
 hands back here: the test's result shows under the form, and an added account closes it.
 
-**Passwords never show** (D7, D16): the password field draws dots, the password goes to the
+**Passwords never show** (D7, D16): the password field draws dots, and never copies or cuts its
+text to the clipboard, which the terminal would hand to the system's; the password goes to the
 job in a :class:`~mail_archive.tui.configuring.NewAccount`, whose repr leaves it out, and
 nothing on the screen ever quotes it.
 
@@ -27,6 +28,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 from rich.text import Text
+from textual.actions import SkipAction
 from textual.binding import Binding
 from textual.containers import Horizontal, VerticalScroll
 from textual.screen import ModalScreen
@@ -87,6 +89,27 @@ class ServerFields:
     tls: TlsMode = "implicit"
     port: int | None = None
     username: str | None = None
+
+
+class SecretInput(Input):
+    """The password field: it draws dots, and its copy and cut keys do nothing, as if it had
+    none, since the clipboard would hand the password to the terminal's and the system's."""
+
+    def action_copy(self) -> None:
+        """Copy nothing.
+
+        Raises:
+            SkipAction: Always, so the key goes on as if the field didn't take it.
+        """
+        raise SkipAction()
+
+    def action_cut(self) -> None:
+        """Cut nothing.
+
+        Raises:
+            SkipAction: Always, so the key goes on as if the field didn't take it.
+        """
+        raise SkipAction()
 
 
 class AddAccountScreen(ModalScreen[Account | None]):
@@ -184,9 +207,10 @@ class AddAccountScreen(ModalScreen[Account | None]):
                         yield Input(str(DEFAULT_PORTS["implicit"]), compact=True, id="port")
                 with Horizontal(classes="row"):
                     yield Static(label, classes="label")
-                    yield Input(
+                    kind = SecretInput if field_id == "password" else Input
+                    yield kind(
                         compact=True,
-                        password=field_id == "password",
+                        password=kind is SecretInput,
                         placeholder=self._placeholder(field_id),
                         id=field_id,
                     )
