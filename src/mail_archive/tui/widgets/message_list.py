@@ -16,6 +16,11 @@ are drawn through :func:`~mail_archive.tui.text.one_line`, as plain segments, ne
 Keys come from the app's key table (:mod:`mail_archive.tui.keys`), which calls :meth:`move`,
 :meth:`page`, :meth:`toggle_selection` and :meth:`deselect_all`; this widget binds none of
 its own, so overrides apply to it as to everything else.
+
+**Searches and refreshes (#29).** :meth:`show_rows` lists rows given whole, a search's, in
+place of a folder's. :meth:`reload` reads a folder's rows in view again, as after another
+process wrote: the old rows stay drawn until the new ones are in, and the cursor stays on its
+message, wherever that has moved.
 """
 
 from collections import OrderedDict
@@ -32,6 +37,7 @@ from textual.scroll_view import ScrollView
 from textual.strip import Strip
 
 from mail_archive.core import listing
+from mail_archive.core.db import read_transaction
 from mail_archive.core.listing import Row, Scope, Source
 from mail_archive.core.state import Place
 from mail_archive.tui.data import MailData
@@ -166,7 +172,8 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         self._pages: OrderedDict[int, list[Row]] = OrderedDict()
         self._loading: set[int] = set()
         self._generation = 0
-        self._highlighted: tuple[int, int] | None = None
+        self._highlighted: Row | None = None
+        self._restore = 0
 
     # --- What it lists ----------------------------------------------------------------------
 
@@ -185,13 +192,17 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         """How many rows the page cache holds now: never more than :data:`MAX_PAGES` pages."""
         return sum(len(rows) for rows in self._pages.values())
 
-    def show(self, source: Source | None, scope: Scope, *, note: str | None = None) -> None:
+    def show(
+        self, source: Source | None, scope: Scope, *, note: str | None = None, cursor: int = 0
+    ) -> None:
         """List a folder in a scope, from its first row, or show a note in place of rows.
 
         Args:
             source: The folder, or None for no folder.
             scope: Which of its rows.
             note: What to say while there are no rows, as when the mail can't be read.
+            cursor: The row to put the cursor on once the folder is counted, as when a search
+                gives back the folder it was on.
         """
         self._generation += 1
         self.workers.cancel_group(self, "list")
@@ -201,6 +212,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         self._pages.clear()
         self._loading.clear()
         self.cursor = 0
+        self._restore = cursor
         self.selected.clear()
         self._highlighted = None
         self.note = note if source is None else "Loading…"
@@ -235,7 +247,123 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         self.refresh()
         if size.rows == 0:
             self.post_message(self.Highlighted(None))
+        restore, self._restore = self._restore, 0
+        if restore and size.rows:
+            self.move_to(restore)
         self._want_visible()
+
+    def show_rows(
+        self, rows: Sequence[Row], *, note: str | None = None, keep: bool = False
+    ) -> None:
+        """List rows given whole, such as a search's, in place of a folder's.
+
+        They are kept as pages, so a search shows at most :data:`MAX_PAGES` pages.
+
+        Args:
+            rows: The rows, in order.
+            note: What to say when there are none, or while they are read.
+            keep: Keep the cursor on its row, and the selection, as when the same search runs
+                again; else start from the first row, with nothing selected.
+        """
+        before, cursor = self.current, self.cursor
+        self._generation += 1
+        self.workers.cancel_group(self, "list")
+        self.source = None
+        self._known = True
+        self._loading.clear()
+        self._count = listing.Size(len(rows), sum(row.internal_date is not None for row in rows))
+        self._pages = OrderedDict(
+            (number, list(rows[start : start + PAGE_ROWS]))
+            for number, start in enumerate(range(0, len(rows), PAGE_ROWS))
+        )
+        self.note = note if not rows else None
+        if keep:
+            self._place_cursor(before, cursor)
+        else:
+            self.cursor = 0
+            self._highlighted = None
+            if self.selected:
+                self.selected.clear()
+                self.post_message(self.SelectionChanged(0))
+            self.scroll_to(0, 0, animate=False)
+        self._resize()
+        self.refresh()
+        if not rows:
+            self._highlighted = None
+            self.post_message(self.Highlighted(None))
+        self._announce()
+
+    def reload(self, source: Source | None = None) -> None:
+        """Read the folder's rows again, as after another process wrote: the cursor stays on
+        its message, and the selection stays; the rows shown stay until the new ones are in.
+
+        Args:
+            source: The folder as it is now, such as with a vault folder of its own since its
+                first archive; None for the one shown.
+        """
+        if source is not None:
+            self.source = source
+        if self.source is None:
+            return
+        self._generation += 1
+        self.workers.cancel_group(self, "list")
+        self._loading.clear()
+        generation = self._generation
+        numbers = sorted({*self._visible_pages(), self.cursor // PAGE_ROWS})
+        self.run_worker(
+            self._read_again(self.source, self.scope, numbers, generation),
+            group="list",
+            exit_on_error=False,
+        )
+
+    async def _read_again(
+        self, source: Source, scope: Scope, numbers: list[int], generation: int
+    ) -> None:
+        """Count the folder again and read the pages in view, then show them at once."""
+        try:
+            size, pages = await self._data.call(
+                _pages_again, source, scope, numbers, wanted=lambda: generation == self._generation
+            )
+        except Exception as error:  # Shown as a notification, never as a traceback.
+            if generation == self._generation:
+                why = one_line(f"Can't read this folder: {error}")
+                self.app.notify(why, severity="error", markup=False)
+            return
+        if generation != self._generation:
+            return
+        before, cursor = self.current, self.cursor  # As keys may have moved it meanwhile.
+        self._count = size
+        self._known = True
+        self._pages = OrderedDict(pages)
+        self.note = _EMPTY[scope] if size.rows == 0 else None
+        self._place_cursor(before, cursor)
+        self._resize()
+        self.refresh()
+        if size.rows == 0:
+            self._highlighted = None
+            self.post_message(self.Highlighted(None))
+        self._want_visible()
+        self._announce()
+
+    def _place_cursor(self, row: Row | None, index: int) -> None:
+        """Put the cursor back on a row the pages hold now, else at its index, in sight."""
+        found = None
+        if row is not None:
+            key = (row.kind, row.id)
+            found = next(
+                (
+                    number * PAGE_ROWS + offset
+                    for number, rows in self._pages.items()
+                    for offset, each in enumerate(rows)
+                    if (each.kind, each.id) == key
+                ),
+                None,
+            )
+        self.cursor = found if found is not None else max(0, min(index, self._count.rows - 1))
+        if self._count.rows and self.cursor != index:
+            top = self.cursor * ROW_HEIGHT
+            width = max(1, self.scrollable_content_region.width)
+            self.scroll_to_region(Region(0, top, width, ROW_HEIGHT), animate=False)
 
     def _fail(self, error: Exception) -> None:
         """Say in the list why it can't show rows."""
@@ -494,13 +622,13 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         return self.row_at(self.cursor) if self._count.rows else None
 
     def _announce(self) -> None:
-        """Say which row the cursor is on, once it is loaded and has changed."""
+        """Say which row the cursor is on, once it is loaded and has changed: another row, or
+        the same message read again with another state or flags."""
         row = self.current
         if row is None:
             return
-        key = (row.kind, row.id)
-        if key != self._highlighted:
-            self._highlighted = key
+        if row != self._highlighted:
+            self._highlighted = row
             self.post_message(self.Highlighted(row))
 
     def watch_scroll_y(self, old: float, new: float) -> None:
@@ -527,3 +655,29 @@ def _page(cache: Any, source: Source, scope: Scope, how: dict[str, Any]) -> list
 def _last_page(cache: Any, source: Source, scope: Scope, count: int) -> list[Row]:
     """Read the folder's last page on the data thread: :func:`listing.last_page`."""
     return listing.last_page(cache, source, scope, limit=max(1, count))
+
+
+def _pages_again(
+    cache: Any, source: Source, scope: Scope, numbers: list[int]
+) -> tuple[listing.Size, dict[int, list[Row]]]:
+    """Count a folder and read some of its pages on the data thread, on one snapshot: each by
+    keyset from the one before it when that one is full, else by its offset.
+
+    Returns:
+        The folder's size, and the pages it still has, by number.
+    """
+    pages: dict[int, list[Row]] = {}
+    with read_transaction(cache):
+        size = listing.size(cache, source, scope)
+        for number in numbers:
+            if number * PAGE_ROWS >= size.rows:
+                break
+            previous = pages.get(number - 1)
+            if previous is not None and len(previous) == PAGE_ROWS:
+                how: dict[str, Any] = {"after": previous[-1].edge}
+            elif number == 0:
+                how = {}
+            else:
+                how = {"offset": number * PAGE_ROWS, "size": size}
+            pages[number] = _page(cache, source, scope, how)
+    return size, pages

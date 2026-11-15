@@ -10,6 +10,13 @@ the connection first.
 ``vault.db`` is in rollback-journal mode, so a writer's commit, such as an archive job's
 (#29), can make a reader wait; on this thread that delays a page, never a key press.
 
+**Changes from elsewhere.** :meth:`MailData.changed` tells whether another connection has
+committed to either database since it last looked, by ``PRAGMA data_version``: another
+process, such as a ``mail-archive sync``, or the TUI's own jobs, which have connections of
+their own. The app asks every two seconds, and reads the screen's mail again when it has. A
+vault made since the thread opened, as by the TUI's first archive, is attached in place of the
+empty stand-in, which counts as a change.
+
 Typical usage example:
 
     data = MailData(backends.data_dir, config.vault, check_mounts=backends.check_mounts)
@@ -32,7 +39,7 @@ from textual.worker import NoActiveWorker, get_current_worker
 
 from mail_archive.core.db import CACHE, CACHE_FILE
 from mail_archive.core.db import connect as connect_database
-from mail_archive.core.state import attach_vault
+from mail_archive.core.state import VAULT_SCHEMA, attach_vault
 from mail_archive.core.vault import MARKER, VaultError, _unreachable, archived_accounts, open_vault
 
 #: How often the thread looks up from an empty queue, to see whether it was cancelled.
@@ -94,6 +101,10 @@ class MailData:
         self._stopped = threading.Event()
         self._busy = threading.Event()
         self._connection: sqlite3.Connection | None = None
+        # The vault's attachment, which a vault made since replaces; only the thread uses it.
+        self._attachment = ExitStack()
+        self._stand_in = True
+        self._versions: tuple[int, int] | None = None
 
     def serve(self) -> None:
         """Open both databases, then run what :meth:`call` hands over until :meth:`stop`.
@@ -140,16 +151,53 @@ class MailData:
             raise VaultError(f"can't read the vault at {self.vault_root}: {why}")
         # As for a vault with mail but no records.
         archived_accounts(self.vault_root, strict=True, check_mounts=mounts)
-        marked = (self.vault_root / MARKER).is_file()
-        vault = open_vault(self.vault_root, check_mounts=mounts) if marked else None
         self.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         cache = stack.enter_context(
             contextlib.closing(connect_database(self.data_dir / CACHE_FILE, CACHE))
         )
-        stack.enter_context(attach_vault(cache, vault))
+        stack.enter_context(self._attachment)
+        self._attach(cache)
         self._connection = cache
         stack.callback(self._forget_connection)
         return cache
+
+    def _attach(self, cache: sqlite3.Connection) -> None:
+        """Attach the vault's ``vault.db``, or the empty stand-in while there is no vault."""
+        marked = (self.vault_root / MARKER).is_file()
+        vault = open_vault(self.vault_root, check_mounts=self.check_mounts) if marked else None
+        self._attachment.enter_context(attach_vault(cache, vault))
+        self._stand_in = vault is None
+        self._versions = _versions(cache)
+
+    def changed(self, cache: sqlite3.Connection) -> bool:
+        """Say whether another connection has written either database since the last look, or
+        since they were opened.
+
+        It runs on the thread, through :meth:`call`. A vault made since the thread opened is
+        attached in place of the stand-in.
+
+        Args:
+            cache: The thread's connection.
+
+        Returns:
+            Whether the screen's mail should be read again.
+
+        Raises:
+            VaultError: If a vault made since can't be opened.
+            sqlite3.Error: If the databases can't be read.
+        """
+        if self._stand_in and (self.vault_root / MARKER).is_file():
+            self._attachment.close()  # Detaches the stand-in.
+            try:
+                self._attach(cache)
+            except Exception:
+                # The stand-in again, so that the list reads on; the next look tries again.
+                self._attachment.enter_context(attach_vault(cache, None))
+                raise
+            return True
+        versions = _versions(cache)
+        before, self._versions = self._versions, versions
+        return versions != before
 
     def _forget_connection(self) -> None:
         """Stop :meth:`stop` interrupting a connection that is closing."""
@@ -231,6 +279,14 @@ class MailData:
         connection = self._connection
         if connection is not None:
             connection.interrupt()
+
+
+def _versions(cache: sqlite3.Connection) -> tuple[int, int]:
+    """Read both databases' ``data_version``, which changes once another connection commits."""
+    return (
+        cache.execute("PRAGMA main.data_version").fetchone()[0],
+        cache.execute(f"PRAGMA {VAULT_SCHEMA}.data_version").fetchone()[0],
+    )
 
 
 def _why(error: Exception) -> str:

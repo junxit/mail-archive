@@ -84,6 +84,8 @@ class Sidebar(Tree[Folder | Account | None]):
         self.show_root = False
         self.guide_depth = 2
         self._folder_nodes: dict[tuple[str, str], TreeNode[Folder | Account | None]] = {}
+        self._account_nodes: dict[str, TreeNode[Folder | Account | None]] = {}
+        self._shape: list[tuple[str, tuple[str, ...]]] = []
 
     def process_label(self, label: str | Text) -> Text:
         """Take a label as plain text, never as markup (D20).
@@ -105,11 +107,14 @@ class Sidebar(Tree[Folder | Account | None]):
         """
         self.clear()
         self._folder_nodes.clear()
+        self._account_nodes.clear()
+        self._shape = _shape(accounts)
         if not accounts:
             self.root.add_leaf(Text("No accounts yet: add one with mail-archive account add"))
         for entry in accounts:
             account = entry.account
             node = self.root.add(_account_label(account, entry.unread), account, expand=True)
+            self._account_nodes[account.id] = node
             if not entry.folders:
                 node.add_leaf(Text(NOT_SYNCED, style="italic"), None)
             levels: dict[tuple[str, ...], TreeNode[Folder | Account | None]] = {(): node}
@@ -133,6 +138,27 @@ class Sidebar(Tree[Folder | Account | None]):
                 self._folder_nodes[folder.account, folder.name] = leaf
         for node in self._folder_nodes.values():
             node.allow_expand = bool(node.children)
+
+    def update(self, accounts: Sequence[AccountFolders]) -> None:
+        """Show the accounts' folders as read again, as after a sync: their unread counts in
+        place, so the cursor and the folds stay; or, when folders came or went, afresh.
+
+        Args:
+            accounts: Each account with its folders, in the config file's order.
+        """
+        if _shape(accounts) != self._shape:
+            self.fill(accounts)
+            return
+        for entry in accounts:
+            account = self._account_nodes[entry.account.id]
+            label = _account_label(entry.account, entry.unread)
+            if account.label.plain != label.plain:
+                account.set_label(label)
+            for folder in entry.folders:
+                node = self._folder_nodes[folder.account, folder.name]
+                if node.data != folder:  # Only what changed is drawn again.
+                    node.data = folder
+                    node.set_label(_folder_label(folder))
 
     def show_folder(self, folder: Folder) -> None:
         """Move the cursor onto a folder that is open already, once the tree has laid out its
@@ -165,6 +191,13 @@ class Sidebar(Tree[Folder | Account | None]):
         data = event.node.data
         if isinstance(data, Folder) and data.source is not None:
             self.post_message(self.Opened(data))
+
+
+def _shape(accounts: Sequence[AccountFolders]) -> list[tuple[str, tuple[str, ...]]]:
+    """What the tree's nodes are: each account, with its folders' names in order."""
+    return [
+        (entry.account.id, tuple(folder.name for folder in entry.folders)) for entry in accounts
+    ]
 
 
 def _account_label(account: Account, unread: int) -> Text:

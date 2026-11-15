@@ -326,12 +326,12 @@ async def test_overrides_that_cant_apply_are_told(
     """An action that doesn't exist, or a key that can't be read, is said in a notification;
     the defaults stand."""
     demo = copy_demo(demo_mailbox, tmp_path / "demo")
-    add_keys(demo, 'archive = "e"\nquit = "ctrl+nonsense"')
+    add_keys(demo, 'compose = "c"\nquit = "ctrl+nonsense"')
     app = app_on(demo)
     async with app.run_test(size=SIZE, notifications=True) as pilot:
         await settle(pilot)
         said = [notification.message for notification in app._notifications]
-        assert any("keys.archive: no such action" in message for message in said)
+        assert any("keys.compose: no such action" in message for message in said)
         assert any("keys.quit: can't read" in message for message in said)
         await pilot.press("q")
     assert app.return_code == 0
@@ -433,6 +433,35 @@ async def test_an_error_reaches_the_screen_inert(
         assert not any(CONTROLS.search(line) for line in lines)
         note = app.query_one(MessageList).note
         assert note is not None and "\n" not in note and note.endswith(" forged")
+
+
+async def test_a_date_python_cant_show_is_drawn_as_dashes(
+    demo_mailbox: DemoMailbox, tmp_path: Path
+) -> None:
+    """A row dated after year 9999, as a far-future Date header can make a restored copy, is
+    drawn with dashes for its date, and the list and the reader carry on (#86's known limit)."""
+    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    app = app_on(demo)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        first = app.query_one(MessageList).current
+    assert first is not None and first.kind == SERVER
+    with closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        with transaction(cache):
+            cache.execute(
+                "UPDATE server_messages SET internal_date = ? WHERE id = ?", (10**12, first.id)
+            )
+    app = app_on(demo)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        messages = app.query_one(MessageList)
+        assert messages.current is not None and messages.current.id == first.id
+        top = screen_text(app)[messages.region.y]
+        assert re.search(r"▶. .* -- +│", top), top  # The date column, then the list's border.
+        await pilot.press("j", "k")
+        await settle(pilot)
+        assert app.query_one(ReaderPane).row == messages.current
+    assert app.return_code in (None, 0)
 
 
 async def test_memory_holds_a_few_pages_however_far_the_list_scrolls(

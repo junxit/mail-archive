@@ -94,6 +94,7 @@ class Glyphs:
         selected: The mark of a selected row.
         bar_full: The filled part of a progress bar.
         bar_empty: The rest of it.
+        working: The mark of background work in the status bar, such as an archive.
     """
 
     name: str
@@ -105,6 +106,7 @@ class Glyphs:
     selected: str
     bar_full: str
     bar_empty: str
+    working: str
 
 
 #: The default glyph set.
@@ -118,4 +120,5 @@ UNICODE = Glyphs(
     selected="✓",
     bar_full="█",
     bar_empty="▁",
+    working="⟳",
 )

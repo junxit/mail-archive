@@ -24,18 +24,32 @@ back, such as the demo's, which removes its directory (#5), and the run then end
 signal: :attr:`MailArchiveApp.signalled` tells the command line which. A second SIGTERM ends
 the run at once; a second SIGHUP, which zsh sends as its window closes, is ignored.
 
-**Seams for what follows.** #29 runs archiving, search and sync through
-:attr:`MailArchiveApp.data`, with its own work on thread workers, and shows progress with
-:meth:`~mail_archive.tui.widgets.status_bar.StatusBar.set_progress`; its search box fills the
-list. #30 adds themes and glyph sets beside :data:`~mail_archive.tui.theme.DARK` and
-:data:`~mail_archive.tui.theme.UNICODE`, and screens beside the keys screen. #8 fills the
-reader below its headers, with keys of its own.
+**Actions (#29).** ``e`` archives (:mod:`~mail_archive.tui.archiving`) and ``ctrl+r`` syncs
+(:mod:`~mail_archive.tui.syncing`), each as a job (:mod:`~mail_archive.tui.work`) on a thread
+worker: the status bar shows its progress and the cancel key, and notifications say what it
+did, or why it couldn't. ``/`` opens the search box; a search runs on the data thread, and
+its results fill the list in place of the folder until ``Esc``.
+
+**Refresh.** Every :data:`POLL_SECONDS`, the data thread looks at ``PRAGMA data_version``
+(:meth:`~mail_archive.tui.data.MailData.changed`); when another connection has written, as
+another process's sync or one of the app's own jobs, :meth:`MailArchiveApp.refresh_mail`
+reads again what the screen shows: the sidebar's counts, the folder's header, and the rows in
+view, the cursor staying on its message; or the search, run again. A job's end refreshes too.
+#13's live updates come in the same way.
+
+**Seams for what follows.** #9's server writes and #13's live updates run as jobs, with
+:meth:`MailArchiveApp.start_job`, and refresh through the same path. #30 adds themes and glyph
+sets beside :data:`~mail_archive.tui.theme.DARK` and :data:`~mail_archive.tui.theme.UNICODE`,
+and screens beside the keys screen. #8 fills the reader below its headers, with keys of its
+own.
 """
 
 import asyncio
 import signal
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, tzinfo
+from functools import partial
 from typing import Any, ClassVar
 
 from rich.text import Text
@@ -46,23 +60,29 @@ from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
 from textual.timer import Timer
 from textual.widget import Widget
-from textual.widgets import Header
+from textual.widgets import Header, Input
 
 from mail_archive.backends import Backends
 from mail_archive.config import Account, Config
 from mail_archive.core import listing
-from mail_archive.core.listing import Folder, Row, Scope
+from mail_archive.core.jobs import BATCH_SIZE
+from mail_archive.core.listing import SERVER, Folder, Found, Row, Scope
+from mail_archive.core.search import Query, QueryError, parse_query
+from mail_archive.tui import archiving, syncing
+from mail_archive.tui.archiving import ArchiveRequest
 from mail_archive.tui.commands import ActionCommands
 from mail_archive.tui.data import DataUnavailable, MailData
 from mail_archive.tui.keys import BY_NAME, CHORD_TIMEOUT, KeyTable, display
 from mail_archive.tui.screens.help import HelpScreen
-from mail_archive.tui.text import one_line
-from mail_archive.tui.theme import DARK, UNICODE, variable_defaults
+from mail_archive.tui.text import count, one_line
+from mail_archive.tui.theme import DARK, UNICODE, color, variable_defaults
 from mail_archive.tui.widgets.list_header import ListHeader
-from mail_archive.tui.widgets.message_list import MessageList
+from mail_archive.tui.widgets.message_list import MAX_PAGES, PAGE_ROWS, MessageList
 from mail_archive.tui.widgets.reader import ReaderPane
+from mail_archive.tui.widgets.search_box import SearchBox
 from mail_archive.tui.widgets.sidebar import AccountFolders, ScopeSwitch, Sidebar
 from mail_archive.tui.widgets.status_bar import StatusBar
+from mail_archive.tui.work import Job, JobEnded, JobNote, JobProgress, Reporter, run_body
 
 #: The signals the app takes while it runs: SIGTERM, and SIGHUP, which closing a terminal sends.
 SIGNALS = (signal.SIGTERM, signal.SIGHUP)
@@ -72,6 +92,32 @@ PANES = ("sidebar", "messages", "reader")
 
 #: The folder each "go to" action finds in the account: its INBOX, or the SPECIAL-USE one.
 _ROLES = {"inbox": None, "sent": "\\Sent", "drafts": "\\Drafts"}
+
+#: How often the app looks for writes by other connections, in seconds (docs/PLAN.md §5.7).
+POLL_SECONDS = 2.0
+
+#: The most messages a search shows: the newest, as many as the list keeps at once.
+SEARCH_LIMIT = MAX_PAGES * PAGE_ROWS
+
+#: How long a notification stays, in seconds, by its severity.
+_TIMEOUTS = {"information": 6.0, "warning": 10.0, "error": 15.0}
+
+
+@dataclass(slots=True)
+class _Search:
+    """A search the list shows.
+
+    Attributes:
+        text: The query as typed.
+        query: The query, read.
+        cursor: Where the folder's cursor was, to put it back after.
+        found: What it found, once read.
+    """
+
+    text: str
+    query: Query
+    cursor: int
+    found: Found | None = None
 
 
 class MainScreen(Screen[None], inherit_bindings=False):
@@ -93,9 +139,12 @@ class MailArchiveApp(App[None]):
         data: The header cache and the vault, read on a thread of their own.
         glyphs: The glyph set.
         scope: Which of a folder's rows the list shows.
-        folder: The folder the list shows, or None.
+        folder: The folder the list shows, or None; during a search, the one it gives back.
         signalled: The signal that ended the app, SIGTERM or SIGHUP, or None.
         chord_timeout: How long a chord's second key may take, in seconds.
+        poll_seconds: How often to look for writes by other connections, in seconds.
+        archive_batch_size: The most messages one fetch of an archive asks for.
+        jobs: The jobs running, by kind.
     """
 
     TITLE = "mail-archive"
@@ -141,6 +190,13 @@ class MailArchiveApp(App[None]):
         self.folder: Folder | None = None
         self.signalled: int | None = None
         self.chord_timeout = CHORD_TIMEOUT
+        self.poll_seconds = POLL_SECONDS
+        self.archive_batch_size = BATCH_SIZE
+        self.jobs: dict[str, Job] = {}
+        self._search: _Search | None = None
+        self._indexed = False
+        self._polling = False
+        self._poll_error: str | None = None
         self._now = now if now is not None else (lambda: datetime.now(UTC))
         self._tz = tz
         self._accounts: list[AccountFolders] = []
@@ -194,6 +250,7 @@ class MailArchiveApp(App[None]):
                 yield Sidebar(id="sidebar")
                 yield ScopeSwitch(id="scope")
             with Vertical(id="list-pane"):
+                yield SearchBox(id="search")
                 yield ListHeader(now=self._now, tz=self._tz, glyphs=self.glyphs, id="list-header")
                 yield MessageList(
                     self.data, now=self._now, tz=self._tz, glyphs=self.glyphs, id="messages"
@@ -213,7 +270,10 @@ class MailArchiveApp(App[None]):
         self.run_worker(self._start(), name="start", group="start", exit_on_error=False)
 
     def on_unmount(self) -> None:
-        """Stop the data thread, so that nothing waits on it as the app ends."""
+        """Stop the jobs, at their next step, and the data thread, so that nothing keeps the
+        app waiting as it ends."""
+        for job in self.jobs.values():
+            job.stop()
         self.data.stop()
 
     def _hints(self) -> list[tuple[str, str]]:
@@ -245,13 +305,21 @@ class MailArchiveApp(App[None]):
             return
         self._accounts = entries
         self.query_one(Sidebar).fill(entries)
+        self.set_interval(self.poll_seconds, self._poll, name="poll")
         first = self._first_folder()
         if first is not None:
             self.open_folder(first)
         elif not entries:
             messages.show(None, self.scope, note="No accounts yet: run mail-archive account add.")
         else:
-            messages.show(None, self.scope, note="Not synced yet: run mail-archive sync.")
+            messages.show(None, self.scope, note=self._not_synced())
+
+    def _not_synced(self) -> str:
+        """What the list says before the first sync, with the sync key in effect."""
+        keys = self.keys.keys_for("sync")
+        if keys:
+            return f"Not synced yet: press {display(keys[0])}, or run mail-archive sync."
+        return "Not synced yet: run mail-archive sync."
 
     def _unavailable(self, why: str) -> None:
         """Say in the list, and in a notification, why the mail can't be shown."""
@@ -275,23 +343,29 @@ class MailArchiveApp(App[None]):
         """An account of the config, by its id."""
         return next((a for a in self.config.accounts if a.id == account_id), None)
 
-    def open_folder(self, folder: Folder) -> None:
-        """Show a folder in the list, and its counts in the header.
+    def open_folder(self, folder: Folder, *, cursor: int = 0) -> None:
+        """Show a folder in the list, and its counts in the header, ending any search.
 
         Args:
             folder: The folder.
+            cursor: The row to put the cursor on, once the folder is counted.
         """
+        self._end_search()
         self.folder = folder
-        account = self._account(folder.account)
-        name = one_line(folder.path[-1] if folder.path else folder.name)
-        owner = one_line(account.name) if account is not None else folder.account
-        self.query_one("#list-pane").border_title = Text(f"{name} · {owner}")
+        self._title(folder)
         self.query_one(Sidebar).show_folder(folder)
-        self.query_one(MessageList).show(folder.source, self.scope)
+        self.query_one(MessageList).show(folder.source, self.scope, cursor=cursor)
         self.query_one(ListHeader).show(None)
         self.run_worker(
             self._read_header(folder), group="header", exclusive=True, exit_on_error=False
         )
+
+    def _title(self, folder: Folder) -> None:
+        """Name a folder and its account above the list."""
+        account = self._account(folder.account)
+        name = one_line(folder.path[-1] if folder.path else folder.name)
+        owner = one_line(account.name) if account is not None else folder.account
+        self.query_one("#list-pane").border_title = Text(f"{name} · {owner}")
 
     async def _read_header(self, folder: Folder) -> None:
         """Read a folder's counts for the list's header."""
@@ -306,33 +380,49 @@ class MailArchiveApp(App[None]):
                 one_line(f"Can't count this folder: {error}"), severity="error", markup=False
             )
             return
-        if self.folder is folder:
+        if self.folder is folder and self._search is None:
             self.query_one(ListHeader).show(header)
 
     def set_scope(self, scope: Scope) -> None:
-        """Show the open folder's rows in another scope.
+        """Show the open folder's rows in another scope; during a search, once it ends.
 
         Args:
             scope: The scope.
         """
         self.scope = scope
         self.query_one(ScopeSwitch).scope = scope
-        if self.folder is not None:
+        if self.folder is not None and self._search is None:
             self.query_one(MessageList).show(self.folder.source, scope)
 
-    def _folder_label(self) -> str | None:
-        """Where the open folder is, for the reader, such as ``INBOX · Personal``."""
-        if self.folder is None:
+    def _folder_label(self, row: Row | None = None) -> str | None:
+        """Where a message is, for the reader, such as ``INBOX · Personal``: a search's hit's
+        own folder, else the open folder."""
+        found = self._search.found if self._search is not None else None
+        place = found.places.get((row.kind, row.id)) if found and row else None
+        if place is not None:
+            account_id, folder = place
+        elif self.folder is not None:
+            account_id, folder = self.folder.account, self.folder.name
+        else:
             return None
-        account = self._account(self.folder.account)
-        owner = one_line(account.name) if account is not None else self.folder.account
-        return f"{one_line(self.folder.name)} · {owner}"
+        account = self._account(account_id)
+        owner = one_line(account.name) if account is not None else account_id
+        return f"{one_line(folder)} · {owner}"
+
+    def _account_name(self, account: Account) -> str:
+        """What the app calls an account, safe to draw."""
+        return one_line(account.name) or account.id
 
     # --- What the panes say ---------------------------------------------------------------
 
     def on_sidebar_opened(self, event: Sidebar.Opened) -> None:
-        """Open the folder the sidebar's cursor landed on."""
-        if event.folder is not self.folder:
+        """Open the folder the sidebar's cursor landed on, unless it is open already, as after
+        the sidebar was read again."""
+        folder = self.folder
+        if folder is None or (event.folder.account, event.folder.name) != (
+            folder.account,
+            folder.name,
+        ):
             self.open_folder(event.folder)
 
     def on_scope_switch_changed(self, event: ScopeSwitch.Changed) -> None:
@@ -342,7 +432,7 @@ class MailArchiveApp(App[None]):
     def on_message_list_highlighted(self, event: MessageList.Highlighted) -> None:
         """Show the cursor's message in the reader: its banner at once, its headers once read."""
         reader = self.query_one(ReaderPane)
-        reader.show(event.row, None, self._folder_label())
+        reader.show(event.row, None, self._folder_label(event.row))
         if event.row is not None:
             self.run_worker(
                 self._read_details(event.row), group="reader", exclusive=True, exit_on_error=False
@@ -361,7 +451,7 @@ class MailArchiveApp(App[None]):
             )
             return
         if reader.row is row:
-            reader.show(row, details, self._folder_label())
+            reader.show(row, details, self._folder_label(row))
 
     def on_message_list_selection_changed(self, event: MessageList.SelectionChanged) -> None:
         """Show how many messages are selected."""
@@ -421,8 +511,13 @@ class MailArchiveApp(App[None]):
         self.query_one(MessageList).toggle_selection()
 
     def action_clear(self) -> None:
-        """Clear the selection."""
-        self.query_one(MessageList).deselect_all()
+        """Clear the selection; with none, close the search, which brings the folder back. In
+        the search box, close the search."""
+        box = self.query_one(SearchBox)
+        if self.focused is not box and self.query_one(MessageList).deselect_all():
+            return
+        if self._search is not None or box.display:
+            self.close_search()
 
     def _go(self, role: str) -> None:
         """Open the current account's INBOX, Sent or Drafts."""
@@ -498,6 +593,345 @@ class MailArchiveApp(App[None]):
     def action_help(self) -> None:
         """Show the keys in effect."""
         self.push_screen(HelpScreen(self.keys))
+
+    # --- Archive, sync and cancel: jobs on thread workers (D6) ------------------------------
+
+    def action_archive(self) -> None:
+        """Archive what is chosen: in the sidebar, the folder or account under its cursor; in
+        the reader, its message; else the list's selection, or the cursor's message."""
+        if "archive" in self.jobs:
+            self._tell_running("An archive is running already")
+            return
+        requests = self._archive_requests()
+        if isinstance(requests, str):
+            self.notify(requests, markup=False)
+            return
+        job = Job("archive", "Archiving")
+        body = partial(
+            archiving.archive,
+            backends=self.backends,
+            config=self.config,
+            requests=requests,
+            batch_size=self.archive_batch_size,
+        )
+        self.start_job(job, body)
+
+    def _archive_requests(self) -> list[ArchiveRequest] | str:
+        """Work out what ``e`` archives now, from what is on the screen, without the disk.
+
+        Returns:
+            One request for each account, or why there's nothing to archive.
+        """
+        sidebar = self.query_one(Sidebar)
+        if self.focused is sidebar:
+            node = sidebar.cursor_node
+            data = node.data if node is not None else None
+            if isinstance(data, Account):
+                name = self._account_name(data)
+                return [ArchiveRequest(data, name, name)]
+            if isinstance(data, Folder) and data.source is not None:
+                return self._folder_request(data)
+            return "Nothing to archive there: put the sidebar's cursor on a folder or account."
+        messages = self.query_one(MessageList)
+        row = messages.current
+        chosen = self.focused is not self.query_one(ReaderPane) and bool(messages.selected)
+        if chosen:
+            keys = set(messages.selected)
+        else:
+            keys = {(row.kind, row.id)} if row is not None else set()
+        if not keys:
+            return "Nothing to archive: no message is chosen."
+        by_account: dict[str, list[int]] = {}
+        for kind, row_id in keys:
+            account = self._row_account(kind, row_id)
+            if kind == SERVER and account is not None:
+                by_account.setdefault(account, []).append(row_id)
+        if not by_account:
+            return "Nothing to archive: your vault holds it already."
+        requests = []
+        for account_id, ids in by_account.items():
+            account = self._account(account_id)
+            if account is not None:
+                name = self._account_name(account)
+                requests.append(ArchiveRequest(account, name, name, ids=tuple(sorted(ids))))
+        if not requests:
+            return "Nothing to archive: its account isn't in the config file."
+        if chosen:
+            messages.deselect_all()
+        return requests
+
+    def _folder_request(self, folder: Folder) -> list[ArchiveRequest] | str:
+        """Archive a folder: by its name; a Gmail view, by its rows (D2)."""
+        account = self._account(folder.account)
+        source = folder.source
+        owner = self._account_name(account) if account is not None else folder.account
+        label = f"{one_line(folder.name)} · {owner}"
+        short = one_line(folder.path[-1] if folder.path else folder.name)
+        if account is None or source is None:
+            return f"Nothing to archive from {label}: its account isn't in the config file."
+        if source.server_folder is None:
+            return f"Nothing to archive from {label}: the server no longer lists it."
+        if source.label is not None or source.flag is not None:
+            return [ArchiveRequest(account, label, short, view=source)]
+        return [ArchiveRequest(account, label, short, folder=folder.name)]
+
+    def _row_account(self, kind: int, row_id: int) -> str | None:
+        """The account of a row the list shows: a search's hit's, else the open folder's."""
+        found = self._search.found if self._search is not None else None
+        if found is not None:
+            place = found.places.get((kind, row_id))
+            return place[0] if place is not None else None
+        return self.folder.account if self.folder is not None else None
+
+    def action_sync(self) -> None:
+        """Sync every account now, as ``mail-archive sync`` does."""
+        if "sync" in self.jobs:
+            self._tell_running("A sync is running already")
+            return
+        if not self.config.accounts:
+            self.notify("No accounts yet: run mail-archive account add.", markup=False)
+            return
+        body = partial(
+            syncing.sync,
+            backends=self.backends,
+            vault_root=self.config.vault,
+            accounts=self.config.accounts,
+        )
+        self.start_job(Job("sync", "Syncing"), body)
+
+    def action_cancel(self) -> None:
+        """Stop the jobs that are running, at their next step."""
+        if not self.jobs:
+            self.notify("Nothing is running.", markup=False)
+            return
+        for job in self.jobs.values():
+            job.stop()
+        self._show_jobs()
+
+    def _tell_running(self, what: str) -> None:
+        """Say that a job of a kind is running already, and how to stop it."""
+        keys = self.keys.keys_for("cancel")
+        stop = f"; {display(keys[0])} stops it" if keys else ""
+        self.notify(f"{what}{stop}.", markup=False)
+
+    def start_job(self, job: Job, body: Callable[[Reporter], None]) -> None:
+        """Run a job on a thread worker, with its progress in the status bar.
+
+        Args:
+            job: The job; none of its kind may be running.
+            body: What it does, on the worker's thread, given its reporter.
+        """
+        self.jobs[job.kind] = job
+        self._show_jobs()
+        self.run_worker(
+            partial(run_body, self, job, body),
+            thread=True,
+            name=f"job:{job.kind}",
+            group=f"job:{job.kind}",
+            exit_on_error=False,
+        )
+
+    def on_job_progress(self, message: JobProgress) -> None:
+        """Show a job's progress."""
+        message.job.progress = message.text
+        if self.jobs.get(message.job.kind) is message.job:
+            self._show_jobs()
+
+    def on_job_note(self, message: JobNote) -> None:
+        """Show what a job says, as a notification."""
+        timeout = _TIMEOUTS.get(message.severity, 6.0)
+        self.notify(message.text, severity=message.severity, markup=False, timeout=timeout)
+
+    def on_job_ended(self, message: JobEnded) -> None:
+        """Take a job that ended off the status bar, and read the screen's mail again."""
+        job = message.job
+        if self.jobs.get(job.kind) is job:
+            del self.jobs[job.kind]
+        if job.stopping and job.kind in ("archive", "index"):
+            self._indexed = False  # Its indexing may be cut short; the next search does the rest.
+        elif job.kind == "index":
+            self._indexed = True
+        self._show_jobs()
+        self.refresh_mail()
+
+    def _show_jobs(self) -> None:
+        """Show the jobs that are running in the status bar, with the key that stops them."""
+        status = self.query_one(StatusBar)
+        if not self.jobs:
+            status.set_progress(None)
+            return
+        text = Text()
+        for job in self.jobs.values():
+            if text:
+                text.append("  ")
+            text.append(f"{self.glyphs.working} ", style=color(self, "accent"))
+            text.append(job.progress or f"{job.words}…")
+            if job.stopping:
+                text.append(" · stopping", style="italic")
+        keys = self.keys.keys_for("cancel")
+        if keys and not all(job.stopping for job in self.jobs.values()):
+            text.append(f"  {display(keys[0])}", style="bold")
+            text.append(" cancel")
+        status.set_progress(text)
+
+    # --- Search ---------------------------------------------------------------------------
+
+    def action_search(self) -> None:
+        """Open the search box, with the search shown, if any, to change."""
+        box = self.query_one(SearchBox)
+        box.display = True
+        box.focus()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        """Run the search typed, and show what it finds in the list."""
+        if event.input is not self.query_one(SearchBox):
+            return
+        event.stop()
+        text = event.value.strip()
+        if not text:
+            self.close_search()
+            return
+        try:
+            query = parse_query(text)
+        except QueryError as error:
+            why = f"Can't read the query: {one_line(str(error))}"
+            self.notify(why, severity="error", markup=False)
+            return
+        messages = self.query_one(MessageList)
+        cursor = self._search.cursor if self._search is not None else messages.cursor
+        self._search = search = _Search(text, query, cursor)
+        messages.show_rows([], note="Searching…")
+        self._show_search(search)
+        messages.focus()
+        self._run_search(search, keep=False)
+        if not self._indexed and "index" not in self.jobs:
+            body = partial(archiving.index, backends=self.backends, vault_root=self.config.vault)
+            self.start_job(Job("index", "Indexing for search"), body)
+
+    def _run_search(self, search: _Search, *, keep: bool) -> None:
+        """Run a search on the data thread."""
+        self.run_worker(
+            self._read_search(search, keep), group="search", exclusive=True, exit_on_error=False
+        )
+
+    async def _read_search(self, search: _Search, keep: bool) -> None:
+        """Read what a search finds, and show it in the list."""
+        messages = self.query_one(MessageList)
+        try:
+            found = await self.data.call(_found, search.query, self._tz)
+        except Exception as error:  # Shown in the list and a notification, never a traceback.
+            if self._search is search:
+                why = one_line(f"Can't search: {error}")
+                messages.show_rows([], note=why)
+                self.notify(why, severity="error", markup=False)
+            return
+        if self._search is not search:
+            return
+        search.found = found
+        messages.show_rows(found.rows, note="No messages match.", keep=keep)
+        self._show_search(search)
+
+    def _show_search(self, search: _Search) -> None:
+        """Say in the list's header what a search is and found, and how to get back."""
+        note = Text(no_wrap=True, overflow="ellipsis")
+        note.append("Search ", style="bold")
+        note.append(one_line(search.text))
+        note.append("\n")
+        found = search.found
+        if found is None:
+            note.append("Searching…", style="italic")
+        elif found.more:
+            note.append(f"The newest {len(found.rows):,} of more that match", style="dim")
+            note.append(": narrow the search", style="dim")
+        else:
+            note.append(f"{count(len(found.rows), 'message')} found", style="dim")
+        keys = self.keys.keys_for("clear")
+        back = self._folder_label()
+        if keys and back is not None:
+            note.append(f"\n{display(keys[0])} back to {back}", style="dim")
+        self.query_one("#list-pane").border_title = Text("Search")
+        self.query_one(ListHeader).show_note(note)
+
+    def close_search(self) -> None:
+        """Close the search box, and bring back the folder the search was made from."""
+        search = self._search
+        self._end_search()
+        messages = self.query_one(MessageList)
+        if search is not None and self.folder is not None:
+            self.open_folder(self.folder, cursor=search.cursor)
+        messages.focus()
+
+    def _end_search(self) -> None:
+        """Forget the search, and hide its box."""
+        box = self.query_one(SearchBox)
+        box.display = False
+        self._search = None
+        self.workers.cancel_group(self, "search")
+
+    # --- Refreshing what the screen shows -----------------------------------------------------
+
+    def _poll(self) -> None:
+        """Look for writes by other connections, unless a look is under way."""
+        if not self._polling:
+            self._polling = True
+            self.run_worker(self._look(), group="poll", exit_on_error=False)
+
+    async def _look(self) -> None:
+        """Ask the data thread whether either database changed, and read again if so."""
+        try:
+            changed = await self.data.call(self.data.changed)
+        except Exception as error:  # Said once, never as a traceback.
+            why = one_line(f"Can't look for new mail: {error}")
+            if why != self._poll_error:
+                self._poll_error = why
+                self.notify(why, severity="warning", markup=False)
+            return
+        finally:
+            self._polling = False
+        self._poll_error = None
+        if changed:
+            self.refresh_mail()
+
+    def refresh_mail(self) -> None:
+        """Read again what the screen shows: the sidebar's folders and counts, the folder's
+        header and the rows in view, or the search, keeping the cursor on its message."""
+        self.run_worker(self._refresh(), group="refresh", exclusive=True, exit_on_error=False)
+
+    async def _refresh(self) -> None:
+        """Do what :meth:`refresh_mail` says."""
+        try:
+            # First, as a poll would: a vault a job made is attached, and what is read now
+            # isn't read again on the next poll.
+            await self.data.call(self.data.changed)
+            entries = [
+                AccountFolders(account, await self.data.call(listing.account_folders, account.id))
+                for account in self.config.accounts
+            ]
+        except Exception as error:  # Shown as a notification, never as a traceback.
+            self.notify(one_line(f"Can't read the mail: {error}"), severity="error", markup=False)
+            return
+        self._accounts = entries
+        sidebar = self.query_one(Sidebar)
+        sidebar.update(entries)
+        if self.folder is not None:
+            key = (self.folder.account, self.folder.name)
+            fresh = next(
+                (f for e in entries for f in e.folders if (f.account, f.name) == key), None
+            )
+            if fresh is not None:
+                self.folder = fresh
+                sidebar.show_folder(fresh)
+        if self._search is not None:
+            self._run_search(self._search, keep=True)
+        elif self.folder is not None and self.folder.source is not None:
+            self.query_one(MessageList).reload(self.folder.source)
+            self.run_worker(
+                self._read_header(self.folder), group="header", exclusive=True, exit_on_error=False
+            )
+        else:
+            first = self._first_folder()
+            if first is not None:  # The first sync has filled the cache.
+                self.open_folder(first)
 
     # --- Chords ---------------------------------------------------------------------------
 
@@ -620,3 +1054,8 @@ class MailArchiveApp(App[None]):
         if not self.data.idle or self.query_one(MessageList).busy:
             return False
         return not any(worker.is_running for worker in self.workers if worker.name != "mail-data")
+
+
+def _found(cache: Any, query: Query, tz: tzinfo | None) -> Found:
+    """Run a search on the data thread, for the list: :func:`mail_archive.core.listing.found`."""
+    return listing.found(cache, query, limit=SEARCH_LIMIT, tz=tz)

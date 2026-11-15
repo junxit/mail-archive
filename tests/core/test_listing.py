@@ -4,6 +4,7 @@ Every page is checked against the folder's rows worked out the slow way: each ro
 own, filtered in Python, and sorted as the list sorts.
 """
 
+import dataclasses
 import json
 import sqlite3
 from collections.abc import Iterator
@@ -30,6 +31,7 @@ from mail_archive.core.listing import (
     page,
     size,
 )
+from mail_archive.core.search import search
 from mail_archive.core.state import (
     Detail,
     Place,
@@ -407,3 +409,53 @@ def test_the_list_never_reads_a_whole_folder(
         assert "TEMP B-TREE" not in plan, plan
         index = "server_messages_by_date" if side.kind == SERVER else "messages_by_folder_date"
         assert index in plan, plan
+
+
+def test_rows_read_any_rows_by_their_places(
+    cache: sqlite3.Connection, folders: dict[tuple[str, str], Folder]
+) -> None:
+    """rows() reads rows of both sides, in the order asked, as a page does; one that is gone is
+    left out."""
+    source = folders["work", "INBOX"].source
+    assert source is not None
+    listed = page(cache, source, Scope.ALL, limit=1000)
+    picked = listed[::-7]
+    gone = Edge(1, SERVER, 10**9)
+    assert listing.rows(cache, [*(row.edge for row in picked), gone]) == picked
+    assert listing.rows(cache, []) == []
+
+
+def test_server_ids_are_the_folders_server_rows(
+    cache: sqlite3.Connection, folders: dict[tuple[str, str], Folder]
+) -> None:
+    """A folder's server ids are its list's server rows: on Gmail, All Mail's rows with the
+    view's label or flag, by which #29 archives a Gmail view."""
+    for key in (("work", "INBOX"), ("personal", "INBOX"), ("personal", "[Gmail]/Starred")):
+        source = folders[key].source
+        assert source is not None
+        server = [edge.id for edge in reference(cache, source, Scope.SERVER)]
+        assert server and listing.server_ids(cache, source) == sorted(server), key
+    source = folders["work", "INBOX"].source
+    assert source is not None
+    assert listing.server_ids(cache, dataclasses.replace(source, server_folder=None)) == []
+
+
+def test_found_reads_a_searchs_hits_as_rows(cache: sqlite3.Connection) -> None:
+    """found() gives a search's hits as the list's rows, in its order, with each one's account
+    and folder, and says when more match."""
+    results = search(cache, "is:unread", limit=30)
+    found = listing.found(cache, "is:unread", limit=30)
+    assert found.more == results.more and len(found.rows) == len(results.hits) == 30
+    kinds = {"server": SERVER, "vault": VAULT}
+    assert [(row.kind, row.id) for row in found.rows] == [
+        (kinds[hit.kind], hit.id) for hit in results.hits
+    ]
+    assert all(row.unread for row in found.rows)
+    for hit in results.hits:
+        assert found.places[kinds[hit.kind], hit.id] == (hit.account, hit.folder)
+        row = next(row for row in found.rows if row.id == hit.id and row.kind == kinds[hit.kind])
+        assert (row.subject, row.state) == (hit.subject, hit.state)
+    only = listing.found(cache, "state:only", account="work", limit=1000)
+    assert only.rows and not only.more
+    assert all(row.kind == VAULT and row.state.place is Place.ONLY_COPY for row in only.rows)
+    assert {place[0] for place in only.places.values()} == {"work"}

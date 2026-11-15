@@ -9,6 +9,7 @@ from rich.cells import cell_len
 from mail_archive.core.state import Detail, MessageState, Place
 from mail_archive.tui.text import (
     DATE_WIDTH,
+    NO_DATE,
     NO_SENDER,
     NO_SUBJECT,
     as_of,
@@ -57,6 +58,25 @@ def test_dates_are_shown_in_the_zone_given() -> None:
     assert list_date(moment, NOW, UTC) == "Yesterday"
     assert list_date(moment, NOW, timezone(timedelta(hours=2))) == "1:30 AM"
     assert full_date(moment, UTC) == "Wed, Sep 30, 2026, 11:30 PM"
+
+
+@pytest.mark.parametrize(
+    ("seconds", "tz"),
+    [
+        (10**12, UTC),  # Year 33658.
+        (-(10**12), UTC),  # Before year 1.
+        (10**20, UTC),  # Past the platform's time_t.
+        (int(datetime(9999, 12, 31, 23, 0, tzinfo=UTC).timestamp()), timezone(timedelta(hours=2))),
+        (10**12, None),  # In the local zone.
+    ],
+)
+def test_a_date_python_cant_show_reads_as_dashes(seconds: int, tz: timezone | None) -> None:
+    """A date out of Python's range, as a far-future Date header can claim, never raises: the
+    list, the reader and the header show NO_DATE (#86's known limit)."""
+    assert list_date(seconds, NOW, tz) == NO_DATE
+    assert full_date(seconds, tz) == NO_DATE
+    assert as_of(seconds, NOW, tz) == f"as of {NO_DATE}"
+    assert len(NO_DATE) <= DATE_WIDTH
 
 
 def test_as_of_says_how_old_the_states_are() -> None:

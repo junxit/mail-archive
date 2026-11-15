@@ -653,6 +653,11 @@ def _end_by_signal(error: SystemExit) -> None:
 
 
 def _open_tui(backends: Backends) -> int:
+    """Run the TUI until it ends.
+
+    Returns:
+        The app's return code: 0 once it quits, 1 if an error stopped it.
+    """
     # Imported here so that the commands don't pay for loading Textual.
     from mail_archive.tui.app import MailArchiveApp
 
@@ -660,7 +665,7 @@ def _open_tui(backends: Backends) -> int:
     app.run()
     if app.signalled is not None:  # Textual has restored the terminal by now.
         raise _Signalled(app.signalled)
-    return 0
+    return app.return_code or 0
 
 
 def _load(backends: Backends, *, check_vault: bool = True) -> Config:
