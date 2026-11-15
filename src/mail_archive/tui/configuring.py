@@ -4,11 +4,13 @@ add-account screen adds, after a connection test when asked; each a job on a thr
 Adding an account does what ``mail-archive account add`` does
 (:func:`mail_archive.cli._account_add`). First the account is checked against the config file
 as it is now: an id the file has already, or one retired for another user or server (D7), is
-refused before the password goes anywhere, so a refused add never replaces, then deletes, a
+refused before the password goes anywhere, so a refused add doesn't replace, then delete, a
 password the keychain keeps for another account under that id. Then the password goes to the
 run's password store, the keychain for a run of your own, and the account into the config
 file through :func:`~mail_archive.config.add_account`, which keeps the file's comments and
 writes a new file with mode 0600. If that fails, the password is taken back out of the store.
+So it is when ``vault.db`` can't be read, which hides a retirement from the check: then, as
+with ``account add``, the password stored may have replaced one the keychain had under the id.
 An account with a ``password_cmd`` keeps nothing in the store. The connection test logs in and
 says what the server has, as ``mail-archive account test`` does
 (:func:`mail_archive.cli._account_test`), through the run's read-only sessions; with a typed
