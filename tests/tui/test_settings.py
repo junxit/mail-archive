@@ -5,6 +5,7 @@ take turns and ``\\`` shows the sidebar. Driven with Pilot, the work on thread w
 
 import dataclasses
 import io
+import re
 import sys
 import threading
 from datetime import UTC
@@ -237,6 +238,38 @@ async def test_a_look_that_cant_be_saved_says_why_and_still_applies(
     assert config_of(demo.backends).glyphs == "unicode"
 
 
+async def test_a_look_picked_draws_the_screen_as_a_run_started_with_it(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """Once the settings close, a theme and glyph set picked in them draw the main screen exactly
+    as a run that starts with them does: no part keeps the old look's colors or glyphs."""
+
+    def drawn(svg: str) -> str:
+        return re.sub(r"terminal-\d+", "terminal", svg)  # The export's own id.
+
+    # The On Demand cache keeps nothing, so both runs fetch the reader's message from the server,
+    # and its banner says the same.
+    path = demo_mailbox.backends.config_path
+    path.write_text("body_cache_mb = 0\n" + path.read_text())
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await pilot.press("comma")
+        await pilot.pause()
+        await pilot.click("#theme-light")
+        await pilot.click("#glyphs-ascii")
+        await until(pilot, lambda: not app.jobs, "the saves")
+        await pilot.press("escape")
+        await settle(pilot)
+        picked = app.export_screenshot()
+    again = app_on(demo_mailbox)
+    assert (again.theme, again.glyphs) == (LIGHT.name, ASCII)
+    async with again.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        started = again.export_screenshot()
+    assert drawn(picked) == drawn(started)
+
+
 async def test_the_settings_show_the_runs_files_and_accounts(
     demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -251,10 +284,11 @@ async def test_the_settings_show_the_runs_files_and_accounts(
         await pilot.press("escape")
         await pilot.pause()
         assert not isinstance(app.screen, SettingsScreen)
+    demo = f"~/{demo_mailbox.root.name}"
     for what, path in (
-        ("Config", "~/demo/config.toml"),
-        ("Vault", "~/demo/vault"),
-        ("App data", "~/demo/data"),
+        ("Config", f"{demo}/config.toml"),
+        ("Vault", f"{demo}/vault"),
+        ("App data", f"{demo}/data"),
     ):
         assert f"{what.ljust(8)} {path}" in shown, shown
     assert "Personal  personal · robin.ashdown@example.com · imap.example.com" in shown
@@ -422,7 +456,10 @@ async def test_the_connection_test_logs_in_with_the_typed_password_and_saves_not
     )
     assert refused == "Can't log in: [AUTHENTICATIONFAILED] Invalid[31m credentials"
     assert not any(SECRET in line for line in shown)
-    assert given == [("new", SECRET), ("new", SECRET)]
+    # The typed password goes to the test's two logins only; the reader's own logins, for the
+    # message the main screen shows, take the account's own password (None here).
+    assert [login for login in given if login[0] == "new"] == [("new", SECRET), ("new", SECRET)]
+    assert all(password is None for account_id, password in given if account_id != "new")
     assert backends.config_path.read_text() == before
     assert memory_keyring.passwords == {}
 

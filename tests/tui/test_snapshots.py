@@ -31,8 +31,8 @@ LOOKS = pytest.mark.parametrize(
 
 @pytest.fixture
 def home_above_the_demo(demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Put the home directory just above the demo, so the settings show its paths as
-    ``~/demo/...`` on every machine."""
+    """Put the home directory just above the demo, so the settings show its paths under ``~``,
+    the same on every machine."""
     monkeypatch.setenv("HOME", str(demo_mailbox.root.parent))
 
 
