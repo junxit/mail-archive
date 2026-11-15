@@ -756,29 +756,35 @@ async def test_no_handler_blocks_the_ui_thread_for_more_than_50_ms(
     monkeypatch.setattr(asyncio.events.Handle, "_run", timed)
     app = app_on(big)
     app.poll_seconds = 0.5
-    async with app.run_test(size=SIZE, notifications=True) as pilot:
-        await settle(pilot)
-        gc.collect()
-        gc.freeze()
-        gc.callbacks.append(collection)
-        _watched = []
-        try:
-            await to_folder(pilot, app, "personal", "[Gmail]/All Mail")
-            await pilot.press("e", "l", "j", "j", "k", "x", "j", "x", "escape", "z", "z", "z")
-            await pilot.press("slash", *"from:a", "enter")
+    gc_enabled = gc.isenabled()
+    try:
+        async with app.run_test(size=SIZE, notifications=True) as pilot:
             await settle(pilot)
-            await pilot.press("j", "j", "x", "escape", "escape", "ctrl+r")
-            for _ in range(5):
-                await pilot.press("j", "k", "pagedown", "pageup")
-            await pilot.press("ctrl+x")
-            await until(pilot, lambda: not app.jobs, "the jobs")
-            await settle(pilot)
-            await pilot.press("question_mark", "escape", "tab", "tab", "tab", "h", "j", "k")
-            await settle(pilot)
-        finally:
-            watched, _watched = _watched, None
-            gc.callbacks.remove(collection)
-            gc.unfreeze()
+            gc.collect()
+            gc.disable()
+            gc.callbacks.append(collection)
+            _watched = []
+            try:
+                await to_folder(pilot, app, "personal", "[Gmail]/All Mail")
+                await pilot.press("e", "l", "j", "j", "k", "x", "j", "x", "escape", "z", "z", "z")
+                await pilot.press("slash", *"from:a", "enter")
+                await settle(pilot)
+                await pilot.press("j", "j", "x", "escape", "escape", "ctrl+r")
+                for _ in range(5):
+                    await pilot.press("j", "k", "pagedown", "pageup")
+                await pilot.press("ctrl+x")
+                await until(pilot, lambda: not app.jobs, "the jobs")
+                await settle(pilot)
+                await pilot.press("question_mark", "escape", "tab", "tab", "tab", "h", "j", "k")
+                await settle(pilot)
+            finally:
+                watched, _watched = _watched, None
+                gc.callbacks.remove(collection)
+    finally:
+        # Not in the watch's last callback, whose time would then count the first collection,
+        # which takes in all the watch made.
+        if gc_enabled:
+            gc.enable()
     assert watched == [], watched
     worst = sorted(slowest, reverse=True)[:3] or [(0.0, "nothing over 10 ms")]
     assert worst[0][0] < 0.05, "; ".join(
