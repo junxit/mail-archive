@@ -16,10 +16,12 @@ from mail_archive.tui.text import NARROW
 class HelpScreen(ModalScreen[None]):
     """The keys, each action's with what it does and where; Esc, q or ? closes it."""
 
+    # Wide enough for the table and the scroll bar it needs at 40 rows, so that no action's name
+    # in [keys] is cut short.
     DEFAULT_CSS = """
     HelpScreen { align: center middle; }
     HelpScreen > VerticalScroll {
-        width: 96; max-width: 100%; height: auto; max-height: 90%;
+        width: 100; max-width: 100%; height: auto; max-height: 90%;
         border: round $accent; background: $surface; padding: 0 1;
     }
     """
