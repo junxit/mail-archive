@@ -781,10 +781,11 @@ async def test_no_handler_blocks_the_ui_thread_for_more_than_50_ms(
                 watched, _watched = _watched, None
                 gc.callbacks.remove(collection)
     finally:
-        # Not in the watch's last callback, whose time would then count the first collection,
-        # which takes in all the watch made.
+        # Here, not in the watch's last callback, whose time would count collecting all the
+        # watch made; that is done now, at once.
         if gc_enabled:
             gc.enable()
+        gc.collect()
     assert watched == [], watched
     worst = sorted(slowest, reverse=True)[:3] or [(0.0, "nothing over 10 ms")]
     assert worst[0][0] < 0.05, "; ".join(
