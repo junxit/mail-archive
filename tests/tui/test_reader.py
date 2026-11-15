@@ -490,6 +490,23 @@ async def test_a_subject_of_markup_shows_as_it_is_in_the_sources_title(
         assert f"Source · {MARKUP}" in "\n".join(screen_text(app))
 
 
+async def test_a_date_past_the_year_9999_reads_as_dashes_and_the_body_shows(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """A Date that Python can't show, as one past the year 9999 in UTC, reads as dashes in the
+    reader's headers, and the message's text shows all the same."""
+    raw = crlf(
+        "From: a@example.org\nSubject: Far off\nDate: Fri, 31 Dec 9999 23:59:59 -1400\n"
+        "Content-Type: text/plain\n\nStill here.\n"
+    )
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await show(pilot, app, raw)
+        text = reader_text(app)
+        assert "Date: --" in text and "Still here." in text
+
+
 async def test_opened_mail_is_indexed_with_its_html_text(demo_mailbox: DemoMailbox) -> None:
     """The message the reader opens is indexed for search, its HTML parts included."""
     app = app_on(demo_mailbox)
