@@ -124,10 +124,10 @@ killed outright, as by `kill -9`, or by a second SIGTERM, can't remove its direc
 directory records the run's process id, and the next `--demo` run removes it once that process
 is gone. The run says `DEMO` first, on stderr. Nothing in it reads or changes your own config
 file, app data, vault or keychain: the demo has a config file, an app data directory and a
-vault of its own, keeps any password you give `account add` in memory, and its accounts are on
-in-memory servers, so it never connects to anything. If its config file goes missing, as a
-cleaner of the temporary directory could make happen, the run stops with an error rather than
-fall back on the default vault.
+vault of its own, keeps any password you give `account add` or the TUI's add-account form in
+memory, and its accounts are on in-memory servers, so it never connects to anything. If its
+config file goes missing, as a cleaner of the temporary directory could make happen, the run
+stops with an error rather than fall back on the default vault.
 
 - **Two accounts.** `personal`, Gmail-style, with labels, and `work`, on a plain IMAP server
   with nested folders. They share the demo's messages, half each. The mail is made up: every
@@ -228,17 +228,33 @@ The TUI:
   why.
 - **Fast at any size.** The list reads only the rows it shows, a page at a time, so a folder of
   100,000 messages scrolls as fast as one of 100, and memory doesn't grow with it.
+- **Narrow terminals.** Below 100 columns the list shows on its own: `enter` reads the message
+  under the cursor in its place, and `esc` goes back to the list. The sidebar hides; `\` shows
+  it beside the list or the reader, and hides it again, at any width.
+- **Settings** (`,`) shows where the config file, the vault and the app data are, and the
+  accounts. The theme, dark or light, and the glyph set apply at once, and are kept in the
+  config file as `theme` and `glyphs`:
+  - `unicode`, the default: `☁ ▣ ⊘ •`;
+  - `nerd`, for a font patched with Nerd Fonts' icons;
+  - `ascii`: `S V L .`, for a terminal that draws the others badly.
+- **Add an account** from the settings: pick a provider, which fills in its server, and give
+  the address and an id. Each field left empty takes the default `account add` gives it, which
+  it shows. The password goes to the keychain; or give a command that prints it instead. Test
+  the connection logs in with what you typed, as `account test` does, and saves nothing; Add
+  the account writes the config file as `account add` does. `esc` closes the form, adding
+  nothing.
 
 | Keys | Does | Name in `[keys]` |
 |---|---|---|
 | `j`, `↓` / `k`, `↑` | Next / previous message; in the sidebar, the next or previous folder, which opens | `next_message`, `previous_message` |
 | `pgdn`, `pgup`, `home`, `end` | A page down or up; the first or last message | `page_down`, `page_up`, `first_message`, `last_message` |
 | `x`, `space` | Select or deselect the message, in the list | `select` |
+| `enter` | Read the message, in the list: the reader takes the focus, and below 100 columns the list's place | `open_message` |
 | `enter`, `space` | Show or hide quoted text and the signature, in the reader | `toggle_folds` |
 | `1`–`9`, `L` | Open a link, once its full address is shown; list them all. In the reader or the list | `open_link`, `list_links` |
 | `o` | Save an attachment, in the reader or the list | `save_attachment` |
 | `V` | Show the raw source, in the reader or the list | `view_source` |
-| `esc` | Clear the selection; with none, close the search | `clear` |
+| `esc` | Clear the selection; with none, close the search. Below 100 columns, go back from the reader to the list | `clear` |
 | `e` | Archive the message or the selection; in the sidebar, the folder or account | `archive` |
 | `/` | Search all your mail | `search` |
 | `ctrl+r` | Sync every account now | `sync` |
@@ -246,12 +262,14 @@ The TUI:
 | `g i`, `g s`, `g d` | Go to the account's Inbox, Sent or Drafts: `g`, then the second key within a second; the status bar shows the `g` meanwhile | `go_to_inbox`, `go_to_sent`, `go_to_drafts` |
 | `z` | Scope: All, Server, Vault | `scope` |
 | `tab`, `shift+tab`, `h`, `l` | The next or previous pane; the pane to the left or right | `next_pane`, `previous_pane`, `left_pane`, `right_pane` |
+| `\` | Show or hide the sidebar | `toggle_sidebar` |
+| `,` | Settings: the files, the theme and glyphs, the accounts, and adding one | `settings` |
 | `?` | The keys in effect, your changes included | `help` |
 | `ctrl+p` | Every action, by name | `command_palette` |
 | `q` | Quit | `quit` |
 
-In the sidebar, `enter` opens a folder and `space` folds it. In the search box, every letter
-types, `j` and `q` included. Settings (`,`) come next in Phase 1. To change a key, see `keys`
+In the sidebar, `enter` opens a folder and `space` folds it. In the search box, and in the
+add-account form's fields, every letter types, `j` and `q` included. To change a key, see `keys`
 under The config file, below; `open_link`'s keys open link 1, 2 and so on, in their order, so
 `open_link = "f1, f2"` makes `f1` open the first link. The TUI ends on SIGTERM and SIGHUP too,
 closing the window included, once it has put the terminal back; an archive or sync stops at
@@ -564,9 +582,10 @@ $XDG_CONFIG_HOME/mail-archive/config.toml     when XDG_CONFIG_HOME is set
 ~/.config/mail-archive/config.toml            otherwise
 ```
 
-`account add` creates it with mode 0600, and every command warns if other users can read or
-change it. You can also edit it by hand. `account add` and `account remove` keep your comments
-and layout, and a mistake is reported with the file, the key and the problem:
+`account add` creates it with mode 0600, as the TUI's settings do, and every command warns if
+other users can read or change it. You can also edit it by hand. `account add`,
+`account remove` and the TUI's settings and add-account form keep your comments and layout, and
+a mistake is reported with the file, the key and the problem:
 
 ```text
 mail-archive: error: /Users/me/.config/mail-archive/config.toml: accounts[1].port: must be from 1 to 65535, not 0
@@ -580,6 +599,8 @@ vault = "~/MailArchive"
 prefer_html = false      # the reader shows the plain text when a message has both
 body_cache_mb = 500      # how much fetched mail the On Demand cache keeps
 sync_minutes = 5         # how often the open TUI syncs every account
+theme = "light"          # the TUI's settings (,) set these two
+glyphs = "ascii"
 
 [[accounts]]
 id = "personal"          # permanent: it names this account's folders in the vault
@@ -608,6 +629,8 @@ go_to_sent = "g t"       # a chord: g, then t within a second
 | `vault` | The vault directory: an absolute path, or one that starts with `~`. It must be new or empty the first time you archive, and the directory above it must exist (see The vault, below) | `~/MailArchive` |
 | `prefer_html` | `true` to have the reader show a message's HTML part, converted to text, rather than its plain text, when it has both | `false` |
 | `body_cache_mb` | How much mail fetched for the reader the On Demand cache (`bodies/`, under The header cache) keeps, in megabytes, from 0 to 1,000,000; the least recently read goes first | `500` |
+| `theme` | The TUI's theme: `dark` or `light` | `dark` |
+| `glyphs` | The TUI's glyphs for where mail lives: `unicode`, `nerd` (for a font patched with Nerd Fonts' icons) or `ascii` | `unicode` |
 | `accounts[].id` | Up to 64 lowercase letters, digits and hyphens, starting with a letter or digit, and unique. It names the account's folders in the vault, so it can't change once mail is archived: see Account ids never change, below. `imported` is reserved | required |
 | `accounts[].name` | The name the app shows | the id |
 | `accounts[].email` | The account's address | required |
@@ -622,7 +645,7 @@ go_to_sent = "g t"       # a chord: g, then t within a second
 
 An unknown key is an error, so a misspelled setting is reported rather than ignored. Under
 `[keys]`, the TUI says at the start, in a notice, which actions it doesn't know, such as
-`settings` before Phase 1 adds it, and which keys it can't read; it leaves those out.
+`reply` before Phase 4 adds it, and which keys it can't read; it leaves those out.
 
 ### Provider presets
 
@@ -642,8 +665,9 @@ An unknown key is an error, so a misspelled setting is reported rather than igno
 Passwords never go in the config file. Each account's password comes from one of two places:
 
 - **The keychain**, unless the account has a `password_cmd`. `account add` asks for the password
-  with a hidden prompt and saves it in the macOS Keychain, or the Secret Service on Linux, under
-  the service `mail-archive` with the account id as the account name.
+  with a hidden prompt, and the TUI's add-account form in a field that shows dots, and saves it
+  in the macOS Keychain, or the Secret Service on Linux, under the service `mail-archive` with
+  the account id as the account name.
 - **A `password_cmd`**: a command that prints the password, such as
   `security find-generic-password -s work-imap -w`. It runs without a shell, so pipes and
   `$VARIABLES` are passed to it as plain text; write `sh -c '...'` if you want a shell. It must
@@ -1006,11 +1030,13 @@ mail-archive/
 │       ├── archiving.py archiving with e, and indexing for search, as jobs
 │       ├── syncing.py   syncing with ctrl+r, as a job
 │       ├── live.py      live updates: a watcher per account, the periodic sync, the status bar's live
+│       ├── configuring.py  saving the settings, and testing and adding an account, as jobs
 │       ├── text.py      how senders, subjects and dates are shown
-│       ├── theme.py     the dark theme, its state colors, and the glyphs
+│       ├── theme.py     the dark and light themes, their state colors, and the glyph sets
 │       ├── widgets/     the sidebar, the search box, the message list and its header, the
 │       │                reader and a message's body with its folds, the status bar
-│       └── screens/     the keys screen (?); a message's links, its source, and saving an attachment
+│       └── screens/     the keys screen (?), the settings (,) and the add-account form; a
+│                        message's links, its source, and saving an attachment
 ├── tests/               pytest suite: core/, demo/, tui/, the IMAP contract suite in contract/, the benchmarks in bench/, and the Dovecot harness in integration/
 ├── docs/                design and decisions
 ├── .github/             CI workflow and Dependabot configuration
