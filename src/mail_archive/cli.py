@@ -1274,7 +1274,9 @@ def _search(args: argparse.Namespace, backends: Backends) -> int:
             if vault is not None:
                 _index_before_searching(cache, vault)
             with read_transaction(cache):  # The sweeps the hits' states were worked out from.
-                results = search(cache, query, account=args.account, limit=limit)
+                results = search(
+                    cache, query, account=args.account, limit=limit, me=config.addresses
+                )
                 known = sweeps(cache)
     _print_hits(results, known, limit)
     return 0

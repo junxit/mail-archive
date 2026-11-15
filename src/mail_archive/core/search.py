@@ -17,13 +17,19 @@ characters matches, inside a word too, ignoring case and accents, so "isket" fin
 
 - words and ``"quoted phrases"``, anywhere in the subject, names, addresses or body;
 - ``from:``, ``to:`` (To or Cc) and ``subject:``, each with a word or a quoted phrase;
+- ``from:me`` and ``to:me``: from, or to, one of my addresses, which :func:`search` is given
+  (``me``): each account's address from the config, and from #18 its identities';
 - ``has:attachment``; ``is:unread``, ``is:read``, ``is:starred``;
+- ``is:needs-reply``: mail to me, not from me, with no later message from me in its
+  conversation (#10), wherever that is, Sent included, on the server or not;
 - ``state:server``, ``state:vault``, ``state:only``, ``state:backup`` (decisions D10);
 - ``in:FOLDER``: a folder's name, any case; ``inbox``, ``sent``, ``drafts``, ``trash``,
   ``junk`` or ``spam``, ``archive`` and ``all`` also name the folder of that special use, and on
   Gmail a label;
 - ``before:YYYY-MM-DD`` and ``after:YYYY-MM-DD``, by the day the server received the message
   (INTERNALDATE) in the local time zone (D18): ``after:`` includes its day, ``before:`` doesn't;
+  and the same with a time ago, ``after:30d``, ``before:2w``, ``after:6m``, ``before:1y``: the
+  day that many days, weeks, months or years before today, so ``after:0d`` is today;
 - ``-`` before any term leaves out what it matches.
 
 A text term shorter than three characters can't use the trigram index, so it falls back to
@@ -46,6 +52,7 @@ Typical usage example:
             print(hit.state.glyph, safe_line(hit.subject or ""))
 """
 
+import calendar
 import email
 import email.parser
 import json
@@ -55,12 +62,13 @@ import sqlite3
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import UTC, date, datetime, time, tzinfo
+from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from email import policy
 from email.message import EmailMessage
 from enum import IntEnum, StrEnum
 from typing import Literal
 
+from mail_archive.core.conversations import VAULT_THREAD
 from mail_archive.core.db import read_transaction, transaction
 from mail_archive.core.identity import normalize_address
 from mail_archive.core.state import (
@@ -194,8 +202,64 @@ class DateTerm:
     negated: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class RelativeDateTerm:
+    """``before:`` or ``after:`` with a time ago, such as ``after:30d`` (#12): the day that many
+    days, weeks, months or years before today, in the local time zone, taken as
+    :class:`DateTerm` takes a day. Today is the search's, so a saved view moves on with the
+    calendar.
+
+    Attributes:
+        before: True for ``before:``, False for ``after:``.
+        count: How many.
+        unit: ``d`` days, ``w`` weeks, ``m`` months or ``y`` years.
+        negated: Whether it leaves out what it matches.
+    """
+
+    before: bool
+    count: int
+    unit: Literal["d", "w", "m", "y"]
+    negated: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class MeTerm:
+    """``from:me`` or ``to:me`` (#12): mail from one of my addresses, or to one, in To or Cc.
+    My addresses are the search's ``me``: the config's accounts', and, from #18, identities'.
+
+    Attributes:
+        field: :attr:`Field.FROM` or :attr:`Field.TO`.
+        negated: Whether it leaves out what it matches.
+    """
+
+    field: Literal[Field.FROM, Field.TO]
+    negated: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class NeedsReplyTerm:
+    """``is:needs-reply`` (#12): mail to me, not from me, with no later message from me in its
+    conversation (#10).
+
+    Attributes:
+        negated: Whether it leaves out what it matches.
+    """
+
+    negated: bool = False
+
+
 #: One term of a query.
-type Term = TextTerm | FlagTerm | StateTerm | AttachmentTerm | FolderTerm | DateTerm
+type Term = (
+    TextTerm
+    | FlagTerm
+    | StateTerm
+    | AttachmentTerm
+    | FolderTerm
+    | DateTerm
+    | RelativeDateTerm
+    | MeTerm
+    | NeedsReplyTerm
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,13 +294,19 @@ class Operator:
 #: An operator's name: letters only, then a colon.
 _OPERATOR = re.compile(r"([A-Za-z]+):")
 _DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+#: A time ago: a count, then d, w, m or y, in either case.
+_AGO = re.compile(r"([0-9]{1,6})([dwmy])", re.IGNORECASE)
+
+#: What ``from:`` and ``to:`` take, in any case, for my addresses.
+ME = "me"
 
 _FLAGS = ("unread", "read", "starred")
+_NEEDS_REPLY = "needs-reply"
 _STATES = ("server", "vault", "only", "backup")
 
 
 def _text(term_field: Field) -> OperatorParser:
-    """Make the parser of a text operator.
+    """Make the parser of a text operator: ``from:me`` and ``to:me`` are my addresses.
 
     Args:
         term_field: Where its term looks.
@@ -246,6 +316,8 @@ def _text(term_field: Field) -> OperatorParser:
     """
 
     def parse(value: str, negated: bool, position: int) -> Term:
+        if term_field in (Field.FROM, Field.TO) and value.lower() == ME:
+            return MeTerm(term_field, negated)
         return TextTerm(term_field, value, negated)
 
     return parse
@@ -274,8 +346,11 @@ def _choice(name: str, value: str, choices: Sequence[str], position: int) -> str
 
 
 def _is(value: str, negated: bool, position: int) -> Term:
-    """Parse ``is:``."""
-    return FlagTerm(_choice("is", value, _FLAGS, position), negated)
+    """Parse ``is:``: a flag, or ``needs-reply``."""
+    chosen = _choice("is", value, (*_FLAGS, _NEEDS_REPLY), position)
+    if chosen == _NEEDS_REPLY:
+        return NeedsReplyTerm(negated)
+    return FlagTerm(chosen, negated)
 
 
 def _state(value: str, negated: bool, position: int) -> Term:
@@ -295,7 +370,7 @@ def _in(value: str, negated: bool, position: int) -> Term:
 
 
 def _date(before: bool) -> OperatorParser:
-    """Make the parser of ``before:`` or ``after:``.
+    """Make the parser of ``before:`` or ``after:``: a day, or a time ago (#12).
 
     Args:
         before: True for ``before:``.
@@ -306,13 +381,19 @@ def _date(before: bool) -> OperatorParser:
     name = "before" if before else "after"
 
     def parse(value: str, negated: bool, position: int) -> Term:
+        ago = _AGO.fullmatch(value)
+        if ago is not None:
+            unit = ago.group(2).lower()
+            return RelativeDateTerm(before, int(ago.group(1)), unit, negated)
         try:
             if not _DAY.fullmatch(value):
                 raise ValueError
             day = date.fromisoformat(value)
         except ValueError:
             raise QueryError(
-                f'{name}: needs a day written YYYY-MM-DD, such as {name}:2026-01-31, not "{value}"',
+                f"{name}: needs a day written YYYY-MM-DD, such as {name}:2026-01-31, or a time "
+                f"ago in days, weeks, months or years, such as {name}:30d, {name}:2w, "
+                f'{name}:6m or {name}:1y; not "{value}"',
                 position,
             ) from None
         return DateTerm(before, day, negated)
@@ -322,10 +403,9 @@ def _date(before: bool) -> OperatorParser:
 
 #: Each operator, by name: what reads its value, and an example of it. A name is letters only
 #: (:data:`_OPERATOR`). #12's to:me, from:me, relative dates and is:needs-reply are values of
-#: operators already here, so #12 changes their parsers, a term dataclass where a value means
-#: something new, and a case in ``_Plan._term()``; and gives :func:`search` what those values
-#: need, which no parser can see now: each account's own addresses for "me", and a clock for
-#: relative dates. Until then, ``to:me`` is the text "me".
+#: operators here, each read into a term of its own (:class:`MeTerm`, :class:`RelativeDateTerm`
+#: and :class:`NeedsReplyTerm`), which ``_Plan._term()`` writes as SQL with what
+#: :func:`search` is given for them: my addresses for "me", and the time for a time ago.
 OPERATORS: dict[str, Operator] = {
     "from": Operator(_text(Field.FROM), "from:alice"),
     "to": Operator(_text(Field.TO), "to:alice"),
@@ -1403,6 +1483,8 @@ def search(
     limit: int = 50,
     offset: int = 0,
     tz: tzinfo | None = None,
+    me: Iterable[str] = (),
+    now: datetime | None = None,
 ) -> SearchResults:
     """Find the messages that match a query, newest first.
 
@@ -1420,6 +1502,11 @@ def search(
         limit: The most hits to return.
         offset: How many to pass over first, for the next page.
         tz: The time zone that ``before:`` and ``after:`` days are in; None for the local one.
+        me: My addresses, for ``from:me``, ``to:me`` and ``is:needs-reply``
+            (:attr:`mail_archive.config.Config.addresses`), each as
+            :func:`~mail_archive.core.identity.normalize_address` writes it. With none, they
+            match nothing.
+        now: The time a time ago counts back from, such as ``after:30d``'s; None for now.
 
     Returns:
         A page of hits.
@@ -1433,9 +1520,11 @@ def search(
     if isinstance(query, str):
         query = parse_query(query)
     wanted = offset + limit + 1  # One more than the page, to say whether more match.
+    moment = now if now is not None else _now()
+    today = (moment.astimezone(tz) if tz is not None else moment.astimezone()).date()
     with read_transaction(cache):
         (backups,) = cache.execute(f"SELECT {ANY_BACKED_UP}").fetchone()
-        plan = _Plan(query, account, tz, backups=bool(backups))
+        plan = _Plan(query, account, tz, backups=bool(backups), me=me, today=today)
         try:
             matches = plan.look_up(cache)
             server = _side(cache, plan, "server", wanted, None, matches)
@@ -1575,7 +1664,14 @@ class _Plan:
     """
 
     def __init__(
-        self, query: Query, account: str | None, tz: tzinfo | None, *, backups: bool
+        self,
+        query: Query,
+        account: str | None,
+        tz: tzinfo | None,
+        *,
+        backups: bool,
+        me: Iterable[str] = (),
+        today: date | None = None,
     ) -> None:
         """Plan a query.
 
@@ -1585,6 +1681,8 @@ class _Plan:
             tz: The time zone of its days, or None for the local one.
             backups: Whether any vault copy is on the backup drive yet; while none is,
                 ``state:backup`` matches nothing, and reads no row.
+            me: My addresses, normalized.
+            today: The day a time ago counts back from, in ``tz``; None for today, there.
         """
         self.params: dict[str, object] = {"account": account}
         self.lookups: list[str] = []  # Each lookup's FTS5 expression, by number.
@@ -1592,6 +1690,9 @@ class _Plan:
         self.vault: list[str] = []
         self.tz = tz
         self.backups = backups
+        self.me = sorted(set(me))
+        self.today = today if today is not None else _now().astimezone(tz).date()
+        self._mine: str | None = None  # My addresses' parameter, once a term needs it.
         self.folders = False  # Whether a term reads the server row's folder, "f".
         self.bodies = False  # Whether a term reads the vault row's body, "b".
         # The words that must appear: a test of each row a side reads in date order, and the
@@ -1835,14 +1936,116 @@ class _Plan:
             case FolderTerm(name=name):
                 return self._folder(name)
             case DateTerm(before=before, day=day):
-                moment = self._param(_day_start(day, self.tz))
-                operator = "<" if before else ">="
-                return (
-                    f"s.internal_date {operator} {moment}",
-                    f"{_VAULT_DATE} {operator} {moment}",
-                )
+                return self._date(before, day)
+            case RelativeDateTerm(before=before, count=count, unit=unit):
+                return self._date(before, _ago(self.today, count, unit))
+            case MeTerm(field=Field.FROM):
+                return self._from_me()
+            case MeTerm():
+                return self._to_me()
+            case NeedsReplyTerm():
+                return self._needs_reply()
             case _:
                 raise TypeError(f"search has no plan for the term {term!r}")
+
+    def _date(self, before: bool, day: date) -> tuple[str, str]:
+        """Match ``before:`` or ``after:`` a day, by INTERNALDATE (D18).
+
+        Args:
+            before: True for ``before:``, which leaves out the day itself.
+            day: The day, in the plan's time zone.
+
+        Returns:
+            The two conditions.
+        """
+        moment = self._param(_day_start(day, self.tz))
+        operator = "<" if before else ">="
+        return f"s.internal_date {operator} {moment}", f"{_VAULT_DATE} {operator} {moment}"
+
+    def _me(self) -> str:
+        """My addresses, as a subquery of their values, for ``IN``; one parameter a plan."""
+        if self._mine is None:
+            self._mine = self._param(json.dumps(self.me))
+        return f"(SELECT value FROM json_each({self._mine}))"  # noqa: S608 - a placeholder
+
+    def _from_me(self) -> tuple[str, str]:
+        """Match ``from:me``: the sender's address is one of mine.
+
+        A server row whose headers sync couldn't read is matched by its body's sender; a vault
+        row, by its body's, or until its file is indexed, its cache row's.
+
+        Returns:
+            The two conditions.
+        """
+        self.bodies = True
+        mine = self._me()
+        server = (
+            f"(ifnull(s.from_address IN {mine}, 0) OR (s.unreadable_headers = 1 AND EXISTS ("  # noqa: S608
+            f"SELECT 1 FROM bodies b WHERE b.id = {_SERVER_BODY_ID} AND b.from_address IN {mine})))"
+        )
+        vault = f"(ifnull(b.from_address IN {mine}, 0) OR ifnull(o.from_address IN {mine}, 0))"
+        return server, vault
+
+    def _to_me(self) -> tuple[str, str]:
+        """Match ``to:me``: one of mine is among the To and Cc addresses.
+
+        The header cache's lists are matched value by value; a body's recipients, its names
+        and addresses joined by spaces, word by word, as addresses hold no spaces.
+
+        Returns:
+            The two conditions.
+        """
+        self.bodies = True
+        mine = self._me()
+
+        def listed(column: str) -> str:
+            return (
+                f"EXISTS (SELECT 1 FROM json_each(iif(json_valid({column}), {column}, '[]')) "  # noqa: S608
+                f"WHERE value IN {mine})"
+            )
+
+        def recipients(alias: str) -> str:
+            return (
+                f"EXISTS (SELECT 1 FROM json_each({self._mine}) m "  # noqa: S608
+                f"WHERE instr(' ' || {alias}.recipients || ' ', ' ' || m.value || ' ') > 0)"
+            )
+
+        server = (
+            f"({listed('s.to_addresses')} OR {listed('s.cc_addresses')} "  # noqa: S608
+            f"OR (s.unreadable_headers = 1 AND EXISTS (SELECT 1 FROM bodies b "
+            f"WHERE b.id = {_SERVER_BODY_ID} AND {recipients('b')})))"
+        )
+        vault = f"({recipients('b')} OR {listed('o.to_addresses')} OR {listed('o.cc_addresses')})"
+        return server, vault
+
+    def _needs_reply(self) -> tuple[str, str]:
+        """Match ``is:needs-reply``: to me, not from me, and no message of its conversation
+        (#10) from me is later, by INTERNALDATE.
+
+        The conversation is the row's thread: a vault row's, that of its server copies
+        (:data:`~mail_archive.core.conversations.VAULT_THREAD`). Its messages are every row of
+        the thread in the header cache, present or not, so a reply that has left the server,
+        archived or not, still counts. A row without a thread yet has no later message.
+
+        Returns:
+            The two conditions.
+        """
+        to_server, to_vault = self._to_me()
+        from_server, from_vault = self._from_me()
+        mine = self._me()
+
+        def replied(thread: str, when: str) -> str:
+            return (
+                "EXISTS (SELECT 1 FROM server_messages r "  # noqa: S608
+                f"WHERE r.thread = {thread} AND r.internal_date > {when} "
+                f"AND r.from_address IN {mine})"
+            )
+
+        return (
+            f"({to_server} AND NOT {from_server} "
+            f"AND NOT {replied('s.thread', 's.internal_date')})",
+            f"({to_vault} AND NOT {from_vault} AND NOT {replied(VAULT_THREAD, _VAULT_DATE)})",
+        )
 
     def _indexed(self, fts: str) -> tuple[str, str]:
         """Match text terms through the trigram indexes, by testing each row a side reads.
@@ -2095,6 +2298,32 @@ _LEAD_VAULT = f"""v0 AS MATERIALIZED (
     WHERE :floor IS NULL OR internal_date IS NULL OR internal_date > :floor
     GROUP BY id
 )"""  # noqa: S608 - built from constants
+
+
+def _ago(today: date, count: int, unit: str) -> date:
+    """Find the day a time ago, such as ``30d``, points to.
+
+    Months and years go back by the calendar, to the same day of the month, or the month's
+    last day when it is shorter: a month before March 31 is February's last day.
+
+    Args:
+        today: The day it counts back from.
+        count: How many.
+        unit: ``d`` days, ``w`` weeks, ``m`` months or ``y`` years.
+
+    Returns:
+        The day; the first day Python's dates hold, for a time before it.
+    """
+    try:
+        if unit in ("d", "w"):
+            return today - timedelta(days=count * (7 if unit == "w" else 1))
+        months = today.year * 12 + today.month - 1 - count * (12 if unit == "y" else 1)
+        year, month = divmod(months, 12)
+        if year < date.min.year:
+            return date.min
+        return date(year, month + 1, min(today.day, calendar.monthrange(year, month + 1)[1]))
+    except OverflowError:
+        return date.min
 
 
 def _day_start(day: date, tz: tzinfo | None) -> int:
