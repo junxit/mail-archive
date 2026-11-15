@@ -219,8 +219,8 @@ The TUI:
   below), it also syncs every account, as `ctrl+r` does, but quietly: a notification only for
   what went wrong, and only once. The status bar says `live` while every account is watched, and
   names an account that is offline while the TUI reconnects to it, which it does on its own,
-  after a wait that grows to 5 minutes. A server without IDLE, or one that refuses the login,
-  gets a notification, and its new mail comes with the next sync.
+  after a wait that grows to 5 minutes. A server without IDLE gets a notification, and its new
+  mail comes with each sync; a refused login stops the watching until the TUI starts again.
 - **Up to date.** Every two seconds the TUI looks for changes another process made, such as a
   `mail-archive sync` in another terminal, and shows them, the cursor staying on its message.
 - **Never waits.** Syncing, archiving, searching and reading the disk run beside the screen,
