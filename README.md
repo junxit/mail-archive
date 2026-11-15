@@ -185,6 +185,7 @@ The TUI:
   Message-ID, References and In-Reply-To, as Netscape and Evolution do (the JWZ algorithm),
   and on Gmail from Gmail's own conversations. Mail without References doesn't join another by
   its subject. A conversation keeps its place, and its messages, from one sync to the next.
+  A retired account's folders list each message on its own.
 - **The reader** shows the message under the cursor: where it lives, with a hint such as
   `e archive` while it's only on the server, and where the copy shown came from; its From, To,
   Cc, Date (the sender's own, in your time zone) and Subject; then its text, its numbered links

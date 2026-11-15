@@ -62,7 +62,8 @@ conversation with mail on the server in the folder shows at its newest such row;
 there is only in the vault, at its newest vault copy. A row without a thread yet stands for a
 conversation of its own. :func:`conversation_rows` reads a conversation's messages as rows, with
 the folder each is in, for the thread view and the list's expanded conversation, so the count a
-row shows is the number of messages they show.
+row shows is the number of messages they show. A retired account's folder lists each message on
+its own, since a conversation's messages include its server rows, which show nowhere for it (D7).
 
 Typical usage example:
 
@@ -570,6 +571,12 @@ def _sides(source: Source, scope: Scope, *, conversations: bool = False) -> list
     return [side for side in sides if side is not None]
 
 
+def _grouped(source: Source, conversations: bool) -> bool:
+    """Whether to list a folder's conversations: never a retired account's (D7), since their
+    messages include server rows, which show nowhere for it."""
+    return conversations and not source.retired
+
+
 # --- Keyset pages -------------------------------------------------------------------------------
 
 
@@ -812,7 +819,8 @@ def page(
             again when not given.
         limit: The most rows.
         conversations: List each conversation once, at its newest row, with its messages
-            (#10). ``size`` must then be counted the same way.
+            (#10), but in a retired account's folder (D7). ``size`` must then be counted the
+            same way.
 
     Returns:
         The rows, in order: fewer than ``limit`` at an end of the folder.
@@ -825,6 +833,7 @@ def page(
         raise ValueError("a page starts after an edge, ends before one, or is at an offset")
     if limit < 1 or (offset is not None and offset < 0):
         raise ValueError(f"no page with limit {limit} and offset {offset}")
+    conversations = _grouped(source, conversations)
     sides = _sides(source, scope, conversations=conversations)
     with read_transaction(cache):
         if before is not None:
@@ -858,6 +867,7 @@ def last_page(
     Returns:
         The rows, in order.
     """
+    conversations = _grouped(source, conversations)
     sides = _sides(source, scope, conversations=conversations)
     with read_transaction(cache):
         found = _rows(cache, _merge_before(cache, sides, None, limit))
@@ -879,7 +889,7 @@ def size(
         How many rows it lists, and how many of them are dated.
     """
     with read_transaction(cache):
-        return _size(cache, _sides(source, scope, conversations=conversations))
+        return _size(cache, _sides(source, scope, conversations=_grouped(source, conversations)))
 
 
 def _size(cache: sqlite3.Connection, sides: Sequence[_Side]) -> Size:

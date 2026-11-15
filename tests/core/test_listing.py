@@ -394,6 +394,9 @@ def test_a_retired_accounts_folders_list_its_vault_copies_alone(
                 assert folder.unread == 0
                 every = page(cache, source, Scope.ALL, limit=1000)
                 assert every == page(cache, source, Scope.VAULT, limit=1000)
+                # One row a message with conversations too: theirs take in server rows (#10).
+                assert every == page(cache, source, Scope.ALL, limit=1000, conversations=True)
+                assert size(cache, source, Scope.ALL, conversations=True).rows == len(every)
                 assert len(every) == copies[folder.name] == size(cache, source, Scope.ALL).rows
                 assert all(row.kind == VAULT for row in every)
                 assert page(cache, source, Scope.SERVER) == []

@@ -951,7 +951,8 @@ message from a label folder only removes the label, so the mail stays in All Mai
   found the message, only copy where its last complete sweep found it nowhere, and in your
   vault with "server copy unknown" where the cache can't tell, as with a new `cache.db`. A
   folder's header counts its copies, all in the vault, as of the account's last complete sweep,
-  which nothing brings up to date.
+  which nothing brings up to date. Its folders list each message on its own, without
+  conversations (§5.5), whose messages include server rows.
 - **The list's header** says "as of" when states may be stale: the folder's last sync failed, is
   running or never finished, or its account doesn't read as completely swept.
 - **Actions run as jobs** (`tui/work.py`): `e` archives and `ctrl+r` sweeps every account, each
