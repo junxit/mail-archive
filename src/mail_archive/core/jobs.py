@@ -45,7 +45,9 @@ any archive of the account records its file, or skips its item if there is none,
 never waits for its own selection to be asked for again. A row whose file rebuild-index
 found missing is no copy: the message is fetched again, and the file written takes that row
 back, provided it holds the bytes the row records and is the same message: the same UID, the
-same X-GM-MSGID, or a UID under another UIDVALIDITY.
+same X-GM-MSGID, or a UID under another UIDVALIDITY. When another file of the account holds
+those bytes, nothing is written: the message is linked to that file, and its row stays missing
+(D2).
 
 **Errors** cost what they concern: a folder whose directory can't be made, its messages; a
 message that can't be written, that message. A full, read-only or failing disk, or a vault
@@ -2163,8 +2165,9 @@ class _ArchiveRun:
         with labels of its own (D2). A file the batch wrote for an earlier message counts too,
         once its row is recorded.
 
-        The message's own copy comes first: a file a crash left under its name is recorded as
-        it is, and a row of its own whose file went missing takes back the file written now.
+        A file a crash left under the message's own name comes first, and is recorded as it is.
+        A row of its own whose file went missing doesn't: the message is linked like any other
+        copy, and that row stays marked missing (D2, #100).
 
         Args:
             here: The folder.
@@ -2185,21 +2188,10 @@ class _ArchiveRun:
         if twin is not None and None not in (twin.gm_msgid, item.gm_msgid):
             twin = twin if twin.gm_msgid == item.gm_msgid else None  # Else another's (D2).
         if row is not None:
-            found = _Outcome(ItemState.DONE, message=row[0], linked=True)
-        elif twin is not None:
-            found = _Outcome(ItemState.DONE, twin=twin.id)
-        else:
-            return None
-        own = _missing_row(
-            self.db,
-            self.job.account,
-            here.vault_folder.id,
-            item.uidvalidity,
-            item.uid,
-            item.gm_msgid,
-            digest,
-        )
-        return found if own is None else None
+            return _Outcome(ItemState.DONE, message=row[0], linked=True)
+        if twin is not None:
+            return _Outcome(ItemState.DONE, twin=twin.id)
+        return None
 
     def _fetch(self, folder: str, uids: list[int]) -> dict[int, RawMessage | str]:
         """Fetch messages, and fetch again any whose RFC822.SIZE disagrees with its bytes.

@@ -261,7 +261,9 @@ mail-archive/
   its row, marked `missing_since`, which is no copy, so archiving fetches the message again and
   the new file takes that row back if it holds the same bytes and is the same message (the same
   UID, the same `X-GM-MSGID`, or a UID under another UIDVALIDITY), never another message with
-  the same bytes; a changed file stays changed for `doctor`; and a file moved to another folder's
+  the same bytes; while another file of the account holds those bytes, though, nothing is
+  written: the message is linked to that file (D2, §5.6), and its row stays missing for
+  `doctor`; a changed file stays changed for `doctor`; and a file moved to another folder's
   `cur/`, under the same name and with the same bytes as one gone, takes that row along.
 - **A folder's directory is chosen once.** Its name's levels, percent-encoded as D2 says, become
   nested directories; a sibling that a case- or normalization-insensitive disk would take for an
@@ -728,11 +730,11 @@ or a second message with the same bytes, even in the same batch. `vault.db` find
 `messages_by_account_sha256` (vault migration 0005). Proof is the sha256, never a Message-ID or
 a size; another account's files never count, nor does a row `rebuild-index` found missing; and
 on Gmail a row with another `X-GM-MSGID` is another message's copy, with its own labels (D2).
-The message's own copy comes first: a file a crash left under its name is recorded, and its
-own row whose file went missing takes back the file written for it. A copy linked so is never
-filled in from the message, which may be another. Once a sync has the folder's new UIDs after a
-reset, the job's items under the old ones are skipped without being reported as problems. A
-crash, Ctrl-C or a lost connection leaves the job active, and the same
+A file a crash left under the message's own name comes first, and is recorded; its own row
+whose file went missing doesn't, and stays missing while it is linked to another file. A copy
+linked so is never filled in from the message, which may be another. Once a sync has the
+folder's new UIDs after a reset, the job's items under the old ones are skipped without being
+reported as problems. A crash, Ctrl-C or a lost connection leaves the job active, and the same
 selection resumes it; a cancelled job never resumes, and starting any archive rolls the
 account's active jobs forward, ending the items whose messages reached the vault since, and
 those whose messages the header cache shows gone from the server or renumbered since they were
