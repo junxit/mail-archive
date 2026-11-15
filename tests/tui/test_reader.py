@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 from textual.app import ComposeResult, RenderResult
-from textual.widgets import Static
+from textual.widgets import Input, Static
 
 from mail_archive.core import listing, mime
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
@@ -400,6 +400,40 @@ async def test_the_attachment_saved_is_the_one_whose_path_shows(
         assert not isinstance(app.screen, SaveAttachment)
     assert [path.name for path in downloads.iterdir()] == ["second.pdf"]
     assert (downloads / "second.pdf").read_bytes() == b"second"
+
+
+def a_bug(raw: bytes, attachment: mime.Attachment) -> bytes:
+    """Fail as a bug would, with an error nothing expects."""
+    raise LookupError("a bug")
+
+
+@pytest.mark.parametrize(
+    ("typed", "bug"),
+    [("~Downloads/plan.pdf", False), (f"~/Down{chr(0)}loads/plan.pdf", False), ("~/", True)],
+    ids=["no-such-user", "nul", "a-bug"],
+)
+async def test_a_path_that_cant_be_saved_to_says_why_and_the_app_goes_on(
+    demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch, typed: str, bug: bool
+) -> None:
+    """A path that names another user's home, one with a NUL, or a bug while saving, says what
+    went wrong in the dialog, which stays open; the app never exits over it."""
+    if bug:
+        monkeypatch.setattr(screens.attachments, "attachment_data", a_bug)
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await show(pilot, app, ONE_ATTACHMENT)
+        await pilot.press("o")
+        await settle(pilot)
+        dialog = app.screen
+        assert isinstance(dialog, SaveAttachment)
+        dialog.query_one("#save-path", Input).value = typed
+        await settle(pilot)
+        await pilot.press("enter")
+        await settle(pilot)
+        assert app.screen is dialog and app.is_running
+        assert "Can't save it:" in "\n".join(screen_text(app))
+    assert list(Path.home().rglob("plan*")) == []
 
 
 async def test_v_shows_the_source_and_controls_render_inert(demo_mailbox: DemoMailbox) -> None:

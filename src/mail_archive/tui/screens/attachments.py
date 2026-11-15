@@ -23,6 +23,7 @@ from textual.binding import Binding
 from textual.containers import VerticalScroll
 from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
+from textual.worker import WorkerFailed
 
 from mail_archive.core.mime import (
     Attachment,
@@ -214,7 +215,10 @@ class SaveAttachment(Confirmation[Path | None]):
             group="save-attachment",
             exit_on_error=False,
         )
-        result = await worker.wait()
+        try:
+            result = await worker.wait()
+        except WorkerFailed as failed:  # A bug: said in the dialog, never a crash.
+            result = f"Can't save it: {str(failed.error) or type(failed.error).__name__}."
         if isinstance(result, Path):
             self.saved = result
             self.dismiss(result)
@@ -230,7 +234,11 @@ class SaveAttachment(Confirmation[Path | None]):
         text = typed.strip()
         if not text:
             return "Give a path to save it to."
-        path = Path(text).expanduser()
+        try:
+            path = Path(text).expanduser()
+        except RuntimeError:  # "~name" for a user that isn't there, as "~Downloads" is.
+            home = text.split("/", 1)[0]
+            return f"Can't save it: {home} names no home directory here; write ~/ for yours."
         if not path.is_absolute():
             return "Give a full path, such as ~/Downloads/" + attachment.file_name + "."
         if ".." in path.parts:
@@ -244,6 +252,8 @@ class SaveAttachment(Confirmation[Path | None]):
             return f"Can't save it: {error}."
         except OSError as error:
             return f"Can't save it: {error.strerror or error}."
+        except ValueError as error:  # Such as a NUL in the path, pasted.
+            return f"Can't save it: {error}."
 
     def _error(self, message: str) -> None:
         """Say what went wrong, keeping the dialog open."""
