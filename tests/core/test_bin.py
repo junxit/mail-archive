@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 import threading
+import unicodedata
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -280,6 +281,35 @@ def test_restoring_an_entry_that_isnt_there_is_refused(
     """An id the bin doesn't have is named."""
     with pytest.raises(BinError, match="no entry 7"):
         vault_bin.restore(vault, vault_db, 7)
+
+
+def test_put_finds_the_record_of_a_folder_a_disk_spells_decomposed(
+    server: FakeImapServer, cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """HFS+, exFAT and FAT32 list a composed name decomposed: put() given that spelling still
+    takes the file's row along, and restoring puts both back."""
+    server.add_folder("Café")
+    server.add_message("Café", note(5), internal_date=WHEN)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    ((row,),) = rows(
+        vault_db,
+        "SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id WHERE f.name = 'Café'",
+    )
+    path = file_of(vault, vault_db, row)
+    before = rows(vault_db, "SELECT * FROM messages WHERE id = ?", row)
+    decomposed = unicodedata.normalize("NFD", path.relative_to(vault.root).as_posix())
+    assert decomposed != path.relative_to(vault.root).as_posix()
+    if not (vault.root / decomposed).exists():  # A disk that tells the two apart, as Linux's.
+        os.rename(path.parents[1], vault.root / Path(decomposed).parents[1])
+
+    entry = vault_bin.put(vault, vault_db, decomposed, Reason.REMOVED, now=NOW)
+
+    assert entry.message_row == row
+    assert rows(vault_db, "SELECT * FROM messages WHERE id = ?", row) == []
+    vault_bin.restore(vault, vault_db, entry.id)
+    assert rows(vault_db, "SELECT * FROM messages WHERE id = ?", row) == before
+    assert (vault.root / decomposed).read_bytes() == note(5)
 
 
 def test_a_draft_revision_moves_in_and_out_with_no_record(

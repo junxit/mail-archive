@@ -69,6 +69,7 @@ import sqlite3
 import stat
 import threading
 import time
+import unicodedata
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -470,16 +471,29 @@ def _message_row(vault_db: sqlite3.Connection, parts: tuple[str, ...]) -> int | 
     """Find the ``messages`` row that records the file at a path, if one does.
 
     Only a file under ``Maildir/`` has one: its account's folder, by the folder's directory,
-    and its file name.
+    and its file name. The directory is compared composed, as a disk that lists names
+    decomposed (HFS+, exFAT, FAT32) may spell it the other way; the vault gives siblings that
+    such a disk would take for one directory names that differ composed too (D2).
     """
     if parts[0] != MAILDIR or len(parts) < 5:
         return None
-    found = vault_db.execute(
-        "SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id "
-        "WHERE f.account = ? AND f.path = ? AND m.file_name = ?",
-        (parts[1], "/".join(parts[2:-2]), parts[-1]),
-    ).fetchone()
-    return found[0] if found is not None else None
+    wanted = _composed("/".join(parts[2:-2]))
+    for folder_id, path in vault_db.execute(
+        "SELECT id, path FROM folders WHERE account = ?", (parts[1],)
+    ).fetchall():
+        if _composed(path) == wanted:
+            found = vault_db.execute(
+                "SELECT id FROM messages WHERE folder_id = ? AND file_name = ?",
+                (folder_id, parts[-1]),
+            ).fetchone()
+            if found is not None:
+                return found[0]
+    return None
+
+
+def _composed(path: str) -> str:
+    """Spell a path with its characters composed (NFC), to compare it with another."""
+    return unicodedata.normalize("NFC", path)
 
 
 def _new_entry(vault: Vault, vault_db: sqlite3.Connection, values: Mapping[str, object]) -> int:
@@ -603,7 +617,10 @@ def _conflict(vault_db: sqlite3.Connection, entry: Entry) -> str | None:
             "SELECT account, path FROM folders WHERE id = ?", (message.get("folder_id"),)
         ).fetchone()
         parts = _parts(entry.path)
-        if folder is None or (MAILDIR, folder[0], *folder[1].split("/")) != parts[:-2]:
+        if folder is None or (
+            (MAILDIR, folder[0], _composed(folder[1]))
+            != (parts[0], parts[1], _composed("/".join(parts[2:-2])))
+        ):
             return "vault.db no longer records its folder's directory as it did"
         if vault_db.execute(
             "SELECT 1 FROM messages WHERE folder_id = ? AND (file_name = ? "
