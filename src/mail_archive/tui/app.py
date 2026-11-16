@@ -681,7 +681,8 @@ class MailArchiveApp(App[None]):
 
     async def _open_conversation(self, row: Row) -> None:
         """Open a conversation for the thread view: read its messages on the data thread, then
-        open each as one message is opened, the current one first, and index it for search."""
+        open each as one message is opened, the current one first and then the nearest to it
+        (#114), and index it for search."""
         reader = self.query_one(ReaderPane)
 
         def wanted() -> bool:
@@ -695,9 +696,7 @@ class MailArchiveApp(App[None]):
             reader.show_body(row, Problem(f"its conversation can't be read ({error})"))
             return
         await reader.show_thread(row, members)
-        current = reader.current
-        first = [current] if current is not None else []
-        for member in [*first, *(each for each in reader.members if each is not current)]:
+        for member in reader.opening_order:
             if not wanted():
                 return
             if not reader.wants(row, member):

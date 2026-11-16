@@ -8,6 +8,15 @@ attachments and the source act on its message, and ``Enter`` and ``space`` open 
 folds. The reader fills each card once its message is opened, and says what it can't open, as
 it does for one message.
 
+A long conversation shows cards only for the messages near what is in view (#114): at first,
+:data:`BATCH` on either side of the one it opens at, and :data:`BATCH` more at a time as what is
+in view nears either end of those shown, which the reader watches. A line above them and one
+below say how many messages aren't shown. Past :data:`SHOWN_CARDS`, the cards more than two
+screens out of view are hidden, and kept for the messages to come. Each body that arrives is
+then laid out with the cards shown, not with every card of the conversation, so opening one
+costs about the same for each message, however long it is. ``j`` and ``k`` reach every
+message: a card is shown for one that has none.
+
 A card keeps its body's widgets while the reader opens the conversation's other messages, so
 opening one more costs only its own card. The cards are kept from one conversation to the next
 too: the next conversation's messages go in them, each body in the widgets of the one before,
@@ -28,21 +37,28 @@ from rich.style import Style
 from rich.text import Text
 from textual.containers import Vertical
 from textual.css.query import NoMatches
-from textual.widget import AwaitMount
+from textual.widget import AwaitMount, Widget
 from textual.widgets import Static
 
 from mail_archive.core.listing import Row
 from mail_archive.core.mime import Block
-from mail_archive.tui.text import full_date, one_line, sender
+from mail_archive.tui.text import count, full_date, one_line, sender
 from mail_archive.tui.theme import STATE_COLORS, UNICODE, Glyphs, color
 from mail_archive.tui.widgets.body import MessageBody
 
 #: What a card's body says until its message is opened.
 OPENING = "Opening…"
 
-#: How many cards the view keeps, shown or hidden, for the conversations that come next: a
-#: longer one has more made, which go once it does.
+#: How many cards the view keeps, shown or hidden, for the conversations that come next: more
+#: shown at once have more made, which go once fewer are.
 KEPT_CARDS = 100
+
+#: How many messages' cards the view shows at first on either side of the one it opens at, and
+#: how many more it shows at a time as what is in view nears either end of those shown (#114).
+BATCH = 10
+
+#: How many cards the view shows before it hides those far out of view (#114).
+SHOWN_CARDS = 40
 
 
 class MessageCard(Vertical):
@@ -237,15 +253,20 @@ class MessageCard(Vertical):
 
 
 class ThreadView(Vertical):
-    """A conversation's messages, one card each, in the order the config gives.
+    """A conversation's messages, in the order the config gives: a card each for those near
+    what is in view, between a line above and a line below that say how many more there are.
 
     Attributes:
-        cards: The cards shown, in order.
-        current: The current card's place among them.
+        rows: Every message of the conversation, in order.
+        cards: The cards shown, in order: those of ``rows[first : first + len(cards)]``.
+        first: The first card's message's place among the rows.
+        current: The current message's place among the rows.
     """
 
     DEFAULT_CSS = """
     ThreadView { height: auto; }
+    ThreadView > .thread-more { color: $text-muted; }
+    ThreadView > .thread-above { margin-bottom: 1; }
     """
 
     def __init__(
@@ -261,54 +282,177 @@ class ThreadView(Vertical):
         super().__init__(**options)
         self.glyphs = glyphs
         self._tz = tz
+        self.rows: list[Row] = []
         self.cards: list[MessageCard] = []
+        self.first = 0
         self.current = 0
-        self._kept: list[MessageCard] = []  # Every card mounted, those shown first.
+        self._spare: list[MessageCard] = []  # Mounted and hidden, for the messages to come.
+        self._above = Static(Text(), classes="thread-more thread-above")
+        self._below = Static(Text(), classes="thread-more thread-below")
 
-    def show(self, rows: Sequence[Row], current: int) -> AwaitMount:
-        """Lay out a card for each message, none opened yet, in place of the cards before.
+    def compose(self) -> Any:
+        """Lay out the lines that say how many messages aren't shown, hidden while there are
+        none; the cards go between them.
+
+        Yields:
+            The lines.
+        """
+        self._above.display = False
+        yield self._above
+        self._below.display = False
+        yield self._below
+
+    def show(self, rows: Sequence[Row], current: int, *, near: int | None = None) -> AwaitMount:
+        """Lay out cards for the messages around one, none opened yet, in place of the cards
+        before: :data:`BATCH` on either side of it, as far as there are messages.
 
         The cards before take the messages in turn, and more are made only for more messages
-        than there are cards; those left over are hidden, kept for the conversations to come,
-        up to :data:`KEPT_CARDS`.
+        than there are cards; those left over are hidden, kept for the messages to come, up to
+        :data:`KEPT_CARDS`.
 
         Args:
             rows: The messages, in the order they show.
             current: The current one's place among them.
+            near: The place of the message to show cards around; None for the current one.
 
         Returns:
             What to await for the cards made to be mounted; they are, awaited or not.
         """
+        self.rows = list(rows)
         self.current = current
-        kept = self._kept
-        for number, (card, row) in enumerate(zip(kept, rows, strict=False)):
-            card.reset(row, current=number == current)
+        middle = current if near is None else near
+        first = max(0, middle - BATCH)
+        wanted = self.rows[first : middle + BATCH + 1]
+        kept = [child for child in self.children if isinstance(child, MessageCard)]
+        for place, (card, row) in enumerate(zip(kept, wanted, strict=False), start=first):
+            card.reset(row, current=place == current)
             card.display = True
-        for card in kept[len(rows) :]:
+        for card in kept[len(wanted) :]:
             card.display = False
         made = [
-            MessageCard(row, glyphs=self.glyphs, tz=self._tz, current=number == current)
-            for number, row in enumerate(rows[len(kept) :], start=len(kept))
+            MessageCard(row, glyphs=self.glyphs, tz=self._tz, current=place == current)
+            for place, row in enumerate(wanted[len(kept) :], start=first + len(kept))
         ]
-        keep = max(len(rows), KEPT_CARDS)
+        keep = max(len(wanted), KEPT_CARDS)
         if len(kept) > keep:
             self.remove_children(kept[keep:])
             del kept[keep:]
-        kept.extend(made)
-        self.cards = kept[: len(rows)]
-        return self.mount_all(made)
+        self.first = first
+        self.cards = [*kept[: len(wanted)], *made]
+        self._spare = kept[len(wanted) :]
+        self._draw_lines()
+        if not made:
+            return AwaitMount(self, [])
+        return self.mount_all(made, before=self._below)
+
+    def extend(self, before: int = 0, after: int = 0) -> None:
+        """Show cards for more of the messages, none opened yet: some before the first card
+        shown and some after the last, as far as there are messages. The cards kept hidden
+        take them first.
+
+        Args:
+            before: How many more before.
+            after: How many more after.
+        """
+        cards = list(self.cards)
+        first = self.first
+        for place in range(first - 1, max(0, first - before) - 1, -1):
+            card = self._card_for(place)
+            self._put(card, before=cards[0] if cards else self._below)
+            cards.insert(0, card)
+            first = place
+        end = first + len(cards)
+        for place in range(end, min(len(self.rows), end + after)):
+            card = self._card_for(place)
+            if cards:
+                self._put(card, after=cards[-1])
+            else:
+                self._put(card, before=self._below)
+            cards.append(card)
+        self.first, self.cards = first, cards
+        self._draw_lines()
+
+    def drop(self, before: int = 0, after: int = 0) -> None:
+        """Hide some of the first cards shown and of the last, keeping them for the messages to
+        come; one card stays shown at least.
+
+        Args:
+            before: How many of the first.
+            after: How many of the last.
+        """
+        before = max(0, min(before, len(self.cards) - 1))
+        after = max(0, min(after, len(self.cards) - 1 - before))
+        kept = self.cards[before : len(self.cards) - after]
+        gone = [*self.cards[:before], *self.cards[len(self.cards) - after :]]
+        for card in gone:
+            card.display = False
+        self._spare.extend(gone)
+        self.first += before
+        self.cards = kept
+        self._draw_lines()
+
+    def reveal(self, place: int) -> None:
+        """Show a message's card: with those between it and the cards shown, or, for a message
+        more than :data:`BATCH` from them, with cards around it in their place.
+
+        Args:
+            place: The message's place among the rows.
+        """
+        end = self.first + len(self.cards)
+        if self.first <= place < end:
+            return
+        if self.first - BATCH <= place < self.first:
+            self.extend(before=self.first - place)
+        elif end <= place < end + BATCH:
+            self.extend(after=place - end + 1)
+        else:
+            self.show(self.rows, self.current, near=place)
+
+    def _card_for(self, place: int) -> MessageCard:
+        """A card for a message, shown: one kept hidden, given the message, or a new one, which
+        :meth:`_put` mounts."""
+        row = self.rows[place]
+        current = place == self.current
+        if self._spare:
+            card = self._spare.pop()
+            card.reset(row, current=current)
+            card.display = True
+            return card
+        return MessageCard(row, glyphs=self.glyphs, tz=self._tz, current=current)
+
+    def _put(
+        self, card: MessageCard, *, before: Widget | None = None, after: Widget | None = None
+    ) -> None:
+        """Put a card in its place among the cards: moved there, or mounted there if new."""
+        if card.parent is self:
+            if before is not None:
+                self.move_child(card, before=before)
+            elif after is not None:
+                self.move_child(card, after=after)
+        else:
+            self.mount(card, before=before, after=after)
+
+    def _draw_lines(self) -> None:
+        """Say how many messages there are above the cards shown and below them, if any."""
+        above = self.first
+        below = len(self.rows) - self.first - len(self.cards)
+        self._above.update(Text(f"{count(above, 'more message')} above", style="dim italic"))
+        self._above.display = above > 0
+        self._below.update(Text(f"{count(below, 'more message')} below", style="dim italic"))
+        self._below.display = below > 0
 
     def update(self, rows: Sequence[Row], current: int) -> None:
         """Show the same messages' rows again, as with other states, in their cards.
 
         Args:
-            rows: The messages, in the order their cards show, one for each card.
+            rows: The messages, in the order they show, as many as before.
             current: The current one's place among them.
         """
+        self.rows = list(rows)
         self.current = current
-        for number, (card, row) in enumerate(zip(self.cards, rows, strict=True)):
-            card.row = row
-            card.mark(number == current)
+        for place, card in enumerate(self.cards, start=self.first):
+            card.row = self.rows[place]
+            card.mark(place == current)
 
     def redraw(self, glyphs: Glyphs) -> None:
         """Draw every card's line again, with a glyph set and the theme's colors, as after either
@@ -318,33 +462,44 @@ class ThreadView(Vertical):
             glyphs: The glyph set.
         """
         self.glyphs = glyphs
-        for card in self._kept:
+        for card in [*self.cards, *self._spare]:
             card.redraw(glyphs)
 
     def card(self, row: Row) -> MessageCard | None:
-        """The card of a message, by its kind and id."""
+        """The card of a message, by its kind and id, if it is shown."""
         key = (row.kind, row.id)
         return next((card for card in self.cards if (card.row.kind, card.row.id) == key), None)
 
     @property
     def current_card(self) -> MessageCard | None:
-        """The current card, if there is one."""
-        return self.cards[self.current] if 0 <= self.current < len(self.cards) else None
+        """The current message's card, if it is shown."""
+        place = self.current - self.first
+        return self.cards[place] if 0 <= place < len(self.cards) else None
 
     def step(self, delta: int) -> MessageCard | None:
-        """Make the next card current, or the one before for a negative number.
+        """Make the next message current, or the one before for a negative number, its card
+        shown if it wasn't (:meth:`reveal`). Past :data:`SHOWN_CARDS` and a :data:`BATCH`
+        more, as when keys come faster than the reader hides the cards far out of view, those
+        farthest behind are hidden.
 
         Args:
-            delta: How many cards on.
+            delta: How many messages on.
 
         Returns:
-            The card now current; None when there is no card that far, and nothing changes.
+            The card now current; None when there is no message that far, and nothing changes.
         """
         place = self.current + delta
-        if not 0 <= place < len(self.cards):
+        if not 0 <= place < len(self.rows):
             return None
         if (old := self.current_card) is not None:
             old.mark(False)
         self.current = place
-        self.cards[place].mark(True)
-        return self.cards[place]
+        self.reveal(place)
+        excess = len(self.cards) - SHOWN_CARDS - BATCH
+        if excess > 0 and delta > 0:
+            self.drop(before=min(excess, place - self.first))
+        elif excess > 0:
+            self.drop(after=min(excess, self.first + len(self.cards) - 1 - place))
+        card = self.cards[place - self.first]
+        card.mark(True)
+        return card
