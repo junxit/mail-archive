@@ -177,8 +177,9 @@ async def test_a_conversation_shows_once_with_its_count_and_its_reply_from_sent(
         assert "Dana Ortiz, Tob" in line  # Who wrote it, as far as the list's width goes.
         reader = app.query_one(ReaderPane)
         assert reader.in_conversation and len(reader.members) == LENGTH
-        assert len(cards(app)) == LENGTH
-        places = {card.row.place for card in cards(app)}
+        rows = reader.query_one(ThreadView).rows  # Every message, with cards for those near.
+        assert len(rows) == LENGTH
+        places = {row.place for row in rows}
         assert places == {"INBOX", "Sent"}
         assert "Sent" in text  # A card of the account's own reply, in view.
         reader.scroll_home(animate=False, immediate=True)
@@ -203,7 +204,7 @@ async def test_thread_counts_in_the_list_match_the_thread_view(garden: Backends)
             if row.messages == 1:
                 assert not reader.in_conversation
                 continue
-            assert len(reader.members) == len(cards(app)) == row.messages
+            assert len(reader.members) == len(reader.query_one(ThreadView).rows) == row.messages
             before = messages.rows
             assert messages.expand_conversation()
             await settle(pilot)
@@ -254,11 +255,12 @@ async def test_a_50_message_thread_renders_with_folds_and_keeps_its_place(
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot, seconds=30)
         reader = app.query_one(ReaderPane)
-        shown = cards(app)
-        assert len(shown) == LENGTH and all(card.filled for card in shown)
-        assert len(shown[0].query(FoldView)) == 1  # The first message has no quote.
-        for card in shown[1:]:
-            assert len(card.query(FoldView)) == 2, card.row.subject  # Its quote and signature.
+        view = reader.query_one(ThreadView)
+        shown = cards(app)  # Those of the messages near the one in view (#114).
+        assert len(view.rows) == LENGTH and all(card.filled for card in shown)
+        for card in shown:
+            folds = 1 if card.row is view.rows[0] else 2  # The first message has no quote.
+            assert len(card.query(FoldView)) == folds, card.row.subject  # Its quote, signature.
         current = shown[-1]  # The conversation's newest, the one its row stands for.
         assert reader.current is current.row and current.current
         # The view runs to its end, as far as it goes towards the message, which stays in it.
@@ -270,7 +272,8 @@ async def test_a_50_message_thread_renders_with_folds_and_keeps_its_place(
         for _ in range(20):
             await pilot.press("k")
         await settle(pilot)
-        middle = shown[-21]
+        middle = view.card(view.rows[-21])
+        assert middle is not None
         assert reader.current is middle.row and offset_in_view(app, middle) == 0
         folds = list(middle.query(FoldView))
         await pilot.press("enter")

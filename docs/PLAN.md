@@ -998,12 +998,22 @@ message from a label folder only removes the label, so the mail stays in All Mai
 - **The thread view** (`widgets/thread.py`, #10) is the reader on a conversation's row: every
   message the row counts, oldest first or newest first (`thread_order`), each a card with its
   state, sender, date and folder, then its body, folded as one message's is, filled in as the
-  app opens each, the current one first. The message the row stands for is current, marked `▶`,
-  and the view scrolls to it; `j` and `k` in the reader make the next or the one before current,
-  and past the last `j` moves the list on. The banner, the links, attachments and source keys,
-  and the folds keys act on the current message. A change above what is in view, a body
-  arriving or folds opening, keeps that text where it is on the screen, measured in the pane's
-  own layout, which scrolling doesn't move. The chat view (#22) shows the same rows and bodies.
+  app opens each, the current one first, then those nearest it. The message the row stands for
+  is current, marked `▶`, and the view scrolls to it; `j` and `k` in the reader make the next or
+  the one before current, and past the last `j` moves the list on. The banner, the links,
+  attachments and source keys, and the folds keys act on the current message. A change above
+  what is in view, a body arriving or folds opening, keeps that text where it is on the screen,
+  measured in the pane's own layout, which scrolling doesn't move. The chat view (#22) shows the
+  same rows and bodies.
+  - **Cards near the view (#114).** Only the messages near what is in view have cards: at
+    first, 10 on either side of the current one, and 10 more at a time where what is in view
+    comes within a screen of either end of them, the text in view staying where it is. A
+    line above the cards and one below say how many messages have none. Past 40 cards, those
+    more than two screens out of view are hidden, and kept for the messages to come. Each
+    body that arrives is laid out with the cards shown, not with every card of the
+    conversation, so opening one costs about the same for each message, however long it is.
+    `j` and `k` reach every message, showing a card for one that has none; scrolled home,
+    the view shows cards from the first message on.
 - **Progress appears in the status bar, never as a modal.** Toasts use Textual's `notify`.
 
 ### 6.2 Keys

@@ -1,0 +1,6 @@
+- Changed: the thread view shows cards only for the messages near what is in view, so a long conversation opens in time linear in its length (#114)
+- Added: lines above and below a long conversation's cards say how many messages have none; `j`, `k` and scrolling reach them all (#114)
+- Changed: a conversation's bodies open the current one first, then those nearest it, so the cards in view fill first (#114)
+- Fixed: the reader keeps the message it scrolled to in place when the pane's text shrinks under the view, which isn't the user scrolling away (#114)
+- Added: Pilot tests open a 300-message conversation with no UI-thread callback over 50 ms, and step through all of it with `j` and `k` (#114)
+- Changed: docs/PLAN.md §6.1, README.md and the thread view's docstrings say how a long conversation's cards are shown and kept (#114)
