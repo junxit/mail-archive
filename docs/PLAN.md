@@ -105,7 +105,7 @@ Findings from its repository, docs and screenshots:
 
 | MailVault feature | In the TUI | Phase |
 |---|---|---|
-| IMAP accounts with server auto-detection (SRV, Mozilla autoconfig, MX) | Add-account form with provider presets. Auto-detection comes later | 1, 2 |
+| IMAP accounts with server auto-detection (SRV, Mozilla autoconfig, MX) | Add-account form with provider presets, and Look up, which asks the Mozilla ISPDB, `autoconfig.<domain>` and DNS when pressed (#34) | 1, 2 |
 | Maildir vault, one file per message | Same: `.eml` files with MailVault-style names | 1 |
 | Per-message state on each row, with a legend | Same: a glyph plus a color, with the legend in the status bar | 1 |
 | All / Server / Vault scope switch | Same (`z`) | 1 |
@@ -184,8 +184,10 @@ mail-archive/
 ├── .github/workflows/ci.yml  .github/dependabot.yml
 ├── src/mail_archive/
 │   ├── __main__.py  cli.py     TUI by default; subcommands for headless use
-│   ├── backends.py             what a run works on: config file, data dir, passwords, sessions;
-│   │                           the CLI picks them once, the user's own or with --demo the demo's
+│   ├── autodetect.py           server auto-detection (#34): the Mozilla ISPDB, autoconfig.<domain>,
+│   │                           SRV and MX, each with a timeout; only proposes, saves nothing
+│   ├── backends.py             what a run works on: config file, data dir, passwords, sessions,
+│   │                           look-ups; the CLI picks them once, the user's own or the demo's
 │   ├── config.py               TOML config, accounts, the TUI's look, key overrides
 │   ├── credentials.py          keyring and password_cmd
 │   ├── core/
@@ -970,8 +972,13 @@ message from a label folder only removes the label, so the mail stays in All Mai
   test, through the read-only session, logs in with the password typed and saves nothing. The
   add checks the id against the file as it is and the vault's retired ids (D7), then keeps the
   password in the keychain, or nowhere for a `password_cmd`, and adds the account through
-  config.py as `account add` does. Both are jobs, and #34's auto-detection fills the server
-  fields through the screen's `fill()`.
+  config.py as `account add` does. Both are jobs. So is Look up (#34), beside the address,
+  under which the form names what it asks: the Mozilla ISPDB, `autoconfig.<domain>` and DNS
+  (D16). Only its press asks anything, and the form names each service as it is asked; what it
+  finds goes into the server fields through the screen's `fill()`, choosing the provider when
+  the server is a preset's, for the user to check before adding. `account add` offers the same
+  in a terminal, for a custom provider, as the server's prompts' defaults. A demo run, whose
+  backends have no look-ups, offers neither.
 - **Search** (`/`) opens a box above the list; the query runs on the data thread over every
   account, and the newest 400 hits fill the list in place of the folder until `Esc`.
 - **Refresh.** Every 2 seconds the data thread compares both databases' `PRAGMA data_version`

@@ -1,0 +1,8 @@
+- Added: Look up on the TUI's add-account form, beside the address: it finds the IMAP server and fills it in for you to check before adding (#34)
+- Added: `account add` in a terminal offers the same look-up for a custom provider, with what it finds as the answers; a script's add asks nothing (#34)
+- Added: it asks the Mozilla ISPDB, then `autoconfig.<domain>`, the `_imaps._tcp` SRV record and MX records naming a preset's provider, in turn (#34)
+- Added: it asks nothing until you start it, names each service before and as it asks, sends only the domain, and saves nothing until the add (#34)
+- Added: each connection, read and DNS query times out after 5 s, and a failed look-up tries the next; HTTPS checks the certificate and follows no redirect (#34)
+- Added: dnspython 2.9.2 (ISC), pinned exactly, for the SRV and MX look-ups; it loads only when a look-up runs, not as a command starts (#34)
+- Added: the test suite fails any test that would reach the network to look a server up; the network scan allows `autodetect.py` HTTPS and DNS (#34)
+- Changed: README.md (Server auto-detection) and docs/PLAN.md (§4, §5.2 and §6.1) say how auto-detection works (#34)

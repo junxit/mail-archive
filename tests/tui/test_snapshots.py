@@ -8,6 +8,7 @@ the screen that is meant, ``uv run pytest tests/tui/test_snapshots.py --snapshot
 them again, and the diff of the SVGs goes in the pull request.
 """
 
+import dataclasses
 from collections.abc import Callable
 from pathlib import Path
 
@@ -20,7 +21,9 @@ from mail_archive.tui.screens.add_account import AddAccountScreen
 from mail_archive.tui.screens.settings import SettingsScreen
 from mail_archive.tui.widgets.message_list import MessageList
 from tests.conftest import copy_demo
+from tests.test_autodetect import ISPDB, FakeLookups, document
 from tests.tui.helpers import NARROW_SIZE, SIZE, app_on, settle
+from tests.tui.test_actions import until
 
 #: The sizes and themes the main screen, the settings and the add-account screen are pinned at.
 LOOKS = pytest.mark.parametrize(
@@ -101,6 +104,42 @@ def test_the_add_account_screen(
 
     app = app_on(demo_mailbox, theme=theme)
     assert snap_compare(app, terminal_size=size, run_before=open_add_account)
+
+
+@pytest.mark.parametrize(
+    ("size", "theme"), [(NARROW_SIZE, "dark"), (SIZE, "light")], ids=["80x24-dark", "120x40-light"]
+)
+@pytest.mark.usefixtures("home_above_the_demo")
+def test_the_add_account_screen_after_a_look_up(
+    demo_mailbox: DemoMailbox,
+    snap_compare: Callable[..., bool],
+    size: tuple[int, int],
+    theme: str,
+) -> None:
+    """The add-account screen on a run that looks servers up (#34): Look up beside the address,
+    what it asks under it, and the server it found filled in, with the line that says so."""
+    lookups = FakeLookups({ISPDB: document("mail.example.com", "143", "STARTTLS")})
+    backends = dataclasses.replace(demo_mailbox.backends, lookups=lookups)
+
+    async def look_up(pilot: Pilot[None]) -> None:
+        await settle(pilot)
+        await pilot.press("comma")
+        await pilot.pause()
+        await pilot.click("#add-account")
+        await pilot.pause()
+        await pilot.press(*"robin@example.com")
+        # Enter moves on to Look up, and Enter presses it: no mouse over the button.
+        await pilot.press("enter", "enter")
+        button = pilot.app.screen.query_one("#look-up")
+        await until(pilot, lambda: not pilot.app.jobs, "the look-up")
+        # A pressed button shows it for a fifth of a second, which would show or not by the time.
+        await until(pilot, lambda: not button.has_class("-active"), "the press to fade")
+        for field in pilot.app.screen.query(Input):
+            field.cursor_blink = False  # Else the cursor shows or not by the time.
+        await pilot.pause()
+
+    app = app_on(demo_mailbox, backends=backends, theme=theme)
+    assert snap_compare(app, terminal_size=size, run_before=look_up)
 
 
 def test_the_main_screen_with_a_selection_and_another_scope(

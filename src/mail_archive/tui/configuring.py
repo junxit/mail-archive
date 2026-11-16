@@ -28,6 +28,11 @@ plain text (D20).
 :class:`AccountAdded` to the app, which hands it to the add-account screen if it is still
 open, a test's result only to the screen that started it; the app takes the accounts an add
 leaves in the file, so its sidebar lists the new one at once.
+
+**Looking a server up (#34).** :func:`find_servers` runs auto-detection
+(:func:`mail_archive.autodetect.detect`) for the address the form gives, when the user presses
+its Look up button: its progress names each service as it is asked (D16), and it posts
+:class:`ServersFound`, which the app hands only to the screen that asked. It saves nothing.
 """
 
 import contextlib
@@ -40,6 +45,7 @@ from dataclasses import dataclass, field
 
 from textual.message import Message
 
+from mail_archive.autodetect import Found, Lookups, detect
 from mail_archive.backends import Backends
 from mail_archive.config import (
     Account,
@@ -147,6 +153,47 @@ class AccountAdded(Message):
         self.config = config
         self.resumed = resumed
         self.problem = problem
+
+
+class ServersFound(Message):
+    """A look-up of an address's server has ended (#34): what it found, if anything.
+
+    Attributes:
+        email: The address looked up, as the form gave it.
+        found: The server found; None when nothing was, or the look-up was stopped.
+        stopped: Whether it was stopped before it found one.
+    """
+
+    def __init__(self, email: str, found: Found | None, *, stopped: bool = False) -> None:
+        """Make the message.
+
+        Args:
+            email: The address looked up.
+            found: The server found, if any.
+            stopped: Whether it was stopped.
+        """
+        super().__init__()
+        self.email = email
+        self.found = found
+        self.stopped = stopped
+
+
+def find_servers(reporter: Reporter, *, lookups: Lookups, email: str) -> None:
+    """Look up an address's server, as ``account add`` offers to: a job's body. Its progress
+    names each service as it is asked (D16). Nothing is saved.
+
+    Args:
+        reporter: The job's reporter.
+        lookups: Where the look-ups go.
+        email: The address, whose domain :func:`~mail_archive.autodetect.domain_of` reads.
+    """
+    found = detect(
+        email,
+        lookups,
+        asking=lambda service: reporter.progress(f"Asking {service}…"),
+        stopping=lambda: reporter.stopping,
+    )
+    reporter.post(ServersFound(email, found, stopped=found is None and reporter.stopping))
 
 
 def save(reporter: Reporter, *, backends: Backends, settings: Mapping[str, str]) -> None:
