@@ -66,6 +66,12 @@ from (:func:`~mail_archive.core.listing.retired_folders`). Its mail opens from t
 nothing logs in to its server, syncs it, watches it or archives it, since all of those take the
 config file's accounts.
 
+**All Inboxes, views and the last folder (#12).** All Inboxes (``g a``) lists every account's
+INBOX as one, each row marked in its account's color. A saved view, under Views in the
+sidebar, runs as a search does; ``N`` and ``E`` save, edit and delete views in a form
+(:mod:`~mail_archive.tui.screens.view`). The app opens in the folder it was left in, and an
+account's row in the sidebar opens that account's last folder, both kept in ``ui_state``.
+
 **Narrow terminals (#30).** Below :data:`NARROW` columns, the reader takes the list's place:
 ``Enter`` opens the cursor's message, and ``Esc`` goes back to the list; the sidebar hides,
 and ``\\`` shows it beside the one that shows. ``\\`` hides and shows it at any width, and
@@ -109,7 +115,7 @@ from textual.worker import WorkerFailed
 
 from mail_archive.backends import Backends
 from mail_archive.config import Account, Config
-from mail_archive.core import listing, ui_state
+from mail_archive.core import listing, ui_state, views
 from mail_archive.core.body_cache import BODIES_DIR, BodyCache
 from mail_archive.core.imap import ImapSession
 from mail_archive.core.jobs import BATCH_SIZE
@@ -126,6 +132,7 @@ from mail_archive.core.opening import (
 )
 from mail_archive.core.search import Query, QueryError, parse_query
 from mail_archive.core.vault import MAILDIR, RetiredAccount
+from mail_archive.core.views import View
 from mail_archive.tui import archiving, configuring, syncing
 from mail_archive.tui.archiving import ArchiveRequest
 from mail_archive.tui.commands import ActionCommands
@@ -137,13 +144,21 @@ from mail_archive.tui.live import LIVE_GROUP, LiveChanged, LiveUpdates
 from mail_archive.tui.screens.add_account import AddAccountScreen
 from mail_archive.tui.screens.help import HelpScreen
 from mail_archive.tui.screens.settings import SettingsScreen
+from mail_archive.tui.screens.view import ViewSaved, ViewScreen
 from mail_archive.tui.text import NARROW, count, one_line
 from mail_archive.tui.theme import GLYPH_SETS, THEMES, color, variable_defaults
 from mail_archive.tui.widgets.list_header import ListHeader
 from mail_archive.tui.widgets.message_list import MAX_PAGES, PAGE_ROWS, MessageList
 from mail_archive.tui.widgets.reader import Loaded, Problem, ReaderPane
 from mail_archive.tui.widgets.search_box import SearchBox
-from mail_archive.tui.widgets.sidebar import AccountFolders, ScopeSwitch, Sidebar
+from mail_archive.tui.widgets.sidebar import (
+    ALL_INBOXES,
+    AccountFolders,
+    AllInboxes,
+    ScopeSwitch,
+    Sidebar,
+    all_inboxes,
+)
 from mail_archive.tui.widgets.status_bar import StatusBar
 from mail_archive.tui.work import Job, JobEnded, JobNote, JobProgress, Reporter, run_body
 
@@ -183,12 +198,14 @@ class _Search:
         query: The query, read.
         cursor: Where the folder's cursor was, to put it back after.
         found: What it found, once read.
+        view: The saved view it runs (#12), or None for a search typed.
     """
 
     text: str
     query: Query
     cursor: int
     found: Found | None = None
+    view: View | None = None
 
 
 class MainScreen(Screen[None], inherit_bindings=False):
@@ -217,7 +234,8 @@ class MailArchiveApp(App[None]):
             narrow, once ``\\`` shows it.
         scope: Which of a folder's rows the list shows: at start, the one it was left in, from
             ``cache.db``'s ``ui_state`` (D19), else All.
-        folder: The folder the list shows, or None; during a search, the one it gives back.
+        folder: The folder the list shows, or All Inboxes (#12), or None; during a search or a
+            saved view, the one it gives back.
         signalled: The signal that ended the app, SIGTERM or SIGHUP, or None; SIGHUP too when
             the terminal went away without one.
         chord_timeout: How long a chord's second key may take, in seconds.
@@ -284,7 +302,7 @@ class MailArchiveApp(App[None]):
         self.reading = False
         self.sidebar_shown = True
         self.scope = Scope.ALL
-        self.folder: Folder | None = None
+        self.folder: Folder | AllInboxes | None = None
         self.signalled: int | None = None
         self.chord_timeout = CHORD_TIMEOUT
         self.poll_seconds = POLL_SECONDS
@@ -301,6 +319,8 @@ class MailArchiveApp(App[None]):
         self._now = now if now is not None else (lambda: datetime.now(UTC))
         self._tz = tz
         self._accounts: list[AccountFolders] = []
+        self._views: list[View] = []
+        self._last_folders: dict[str, str] = {}  # Each account's last folder (#12, D19).
         self._chord: str | None = None
         self._chord_timer: Timer | None = None
         self._taken: dict[int, Any] = {}
@@ -428,13 +448,15 @@ class MailArchiveApp(App[None]):
     # --- Opening folders ----------------------------------------------------------------
 
     async def _start(self) -> None:
-        """Read the accounts' folders and the scope the app was left in, fill the sidebar, open
-        the first INBOX in that scope, then index what isn't indexed yet (#94)."""
+        """Read the accounts' folders, the saved views, and the scope and folder the app was
+        left in, fill the sidebar, and open that folder in that scope: else the first INBOX.
+        Then index what isn't indexed yet (#94)."""
         messages = self.query_one(MessageList)
         messages.show(None, self.scope, note="Loading…")
         try:
             await self.data.ready()
             entries = await self._read_accounts()
+            found_views = await self.data.call(views.views)
         except DataUnavailable as error:
             self._unavailable(f"Can't read the mail: {error}")
             return
@@ -445,18 +467,54 @@ class MailArchiveApp(App[None]):
         if not self._scope_picked:  # Else the one picked while the mail was read stands.
             self.scope = saved
             self.query_one(ScopeSwitch).scope = saved
-        self._accounts = entries
-        self.query_one(Sidebar).fill(entries)
+        left = await self._left_in()
+        self._accounts, self._views = entries, found_views
+        messages.account_colors = self._colors()
+        self.query_one(Sidebar).fill(entries, found_views)
         self.set_interval(self.poll_seconds, self._poll, name="poll")
         if self.live is not None and self.config.accounts:
             self.live.start()
-        first = self._first_folder()
+        first = self._folder_of(left) if left is not None else None
+        first = first if first is not None else self._first_folder()
         if first is not None:
-            self.open_folder(first)
+            self.open_folder(first, keep=False)
         else:
             messages.show(None, self.scope, note=self._no_folder())
         if self._index_at_start:
             self._start_index()
+
+    async def _left_in(self) -> str | None:
+        """Read where the app was left, on the data thread (D6): each account's last folder,
+        kept for the account rows, and the account last used.
+
+        Returns:
+            That account's id, or None when none was kept, or it can't be read: losing it is
+            harmless (D19), so that isn't said.
+        """
+        try:
+            account, self._last_folders = await self.data.call(ui_state.last_folders)
+        except Exception as error:
+            logger.warning("the last folders couldn't be read: %s", type(error).__name__)
+            return None
+        return account
+
+    def _folder_of(self, account_id: str) -> Folder | None:
+        """An account's last folder, if it still holds mail; else its INBOX, or its first
+        folder with mail; None for an account the sidebar doesn't list."""
+        entry = next((e for e in self._accounts if e.id == account_id), None)
+        if entry is None:
+            return None
+        name = self._last_folders.get(account_id)
+        held = [folder for folder in entry.folders if folder.source is not None]
+        return next(
+            (folder for folder in held if folder.name == name),
+            entry.inbox if entry.inbox is not None else next(iter(held), None),
+        )
+
+    def _colors(self) -> dict[str, str]:
+        """Each account's color, by its id, as the config file gives it; a retired account
+        has none, and is drawn muted."""
+        return {account.id: account.color for account in self.config.accounts}
 
     async def _read_accounts(self) -> list[AccountFolders]:
         """Read the sidebar's accounts on the data thread: the config file's, each with its
@@ -516,12 +574,24 @@ class MailArchiveApp(App[None]):
         """An account of the config, by its id."""
         return next((a for a in self.config.accounts if a.id == account_id), None)
 
-    def open_folder(self, folder: Folder, *, cursor: int = 0) -> None:
-        """Show a folder in the list, and its counts in the header, ending any search.
+    def open_folder(
+        self,
+        folder: Folder | AllInboxes,
+        *,
+        cursor: int = 0,
+        keep: bool = True,
+        follow: bool = True,
+    ) -> None:
+        """Show a folder, or All Inboxes, in the list, and its counts in the header, ending any
+        search or view.
 
         Args:
-            folder: The folder.
+            folder: The folder, or All Inboxes.
             cursor: The row to put the cursor on, once the folder is counted.
+            keep: Keep a folder as its account's last, for the next launch (D19); not when the
+                app opens one on its own.
+            follow: Move the sidebar's cursor onto it; not when it opens for the account
+                under that cursor.
         """
         self._end_search()
         if self.narrow and self.reading:  # The list shows the folder, in the reader's place.
@@ -529,15 +599,45 @@ class MailArchiveApp(App[None]):
             self._lay_out()
         self.folder = folder
         self._title(folder)
-        self.query_one(Sidebar).show_folder(folder)
+        sidebar = self.query_one(Sidebar)
+        if isinstance(folder, AllInboxes):
+            if follow:
+                sidebar.show_inboxes()
+        else:
+            if follow:
+                sidebar.show_folder(folder)
+            if keep:
+                self._keep_folder(folder)
         self.query_one(MessageList).show(folder.source, self.scope, cursor=cursor)
         self.query_one(ListHeader).show(None)
         self.run_worker(
             self._read_header(folder), group="header", exclusive=True, exit_on_error=False
         )
 
-    def _title(self, folder: Folder) -> None:
+    def _keep_folder(self, folder: Folder) -> None:
+        """Keep a folder as its account's last, here at once and in ``ui_state`` on the data
+        thread (D6), unless the account's last has changed again by then. Losing it is
+        harmless (D19), so a failure is logged, never said."""
+        self._last_folders[folder.account] = folder.name
+
+        async def keep() -> None:
+            try:
+                await self.data.call(
+                    ui_state.keep_folder,
+                    folder.account,
+                    folder.name,
+                    wanted=lambda: self._last_folders.get(folder.account) == folder.name,
+                )
+            except Exception as error:
+                logger.warning("the folder couldn't be kept: %s", type(error).__name__)
+
+        self.run_worker(keep(), group="ui-state", exit_on_error=False)
+
+    def _title(self, folder: Folder | AllInboxes) -> None:
         """Name a folder and its account above the list, and say so of a retired one (D7)."""
+        if isinstance(folder, AllInboxes):
+            self.query_one("#list-pane").border_title = Text(ALL_INBOXES)
+            return
         account = self._account(folder.account)
         name = one_line(folder.path[-1] if folder.path else folder.name)
         owner = one_line(account.name) if account is not None else one_line(folder.account)
@@ -545,8 +645,8 @@ class MailArchiveApp(App[None]):
             owner += " (retired)"
         self.query_one("#list-pane").border_title = Text(f"{name} · {owner}")
 
-    async def _read_header(self, folder: Folder) -> None:
-        """Read a folder's counts for the list's header."""
+    async def _read_header(self, folder: Folder | AllInboxes) -> None:
+        """Read a folder's counts, or All Inboxes' added up, for the list's header."""
         if folder.source is None:
             return
         try:
@@ -601,12 +701,18 @@ class MailArchiveApp(App[None]):
         own folder, else the open folder."""
         found = self._search.found if self._search is not None else None
         place = found.places.get((row.kind, row.id)) if found and row else None
+        opened = self.folder
         if place is not None:
             account_id, folder = place
-        elif row is not None and row.place is not None and self.folder is not None:
-            account_id, folder = self.folder.account, row.place  # A conversation's message.
-        elif self.folder is not None:
-            account_id, folder = self.folder.account, self.folder.name
+        elif isinstance(opened, AllInboxes):  # Each row is of its account's INBOX.
+            inbox = opened.inbox_of(row.account) if row is not None else None
+            if row is None or row.account is None or inbox is None:
+                return ALL_INBOXES
+            account_id, folder = row.account, row.place or inbox.name
+        elif row is not None and row.place is not None and opened is not None:
+            account_id, folder = opened.account, row.place  # A conversation's message.
+        elif opened is not None:
+            account_id, folder = opened.account, opened.name
         else:
             return None
         account = self._account(account_id)
@@ -621,13 +727,39 @@ class MailArchiveApp(App[None]):
 
     def on_sidebar_opened(self, event: Sidebar.Opened) -> None:
         """Open the folder the sidebar's cursor landed on, unless it is open already, as after
-        the sidebar was read again."""
-        folder = self.folder
-        if folder is None or (event.folder.account, event.folder.name) != (
+        the sidebar was read again, and no view hides it."""
+        if not self._shows(event.folder) or self._view_shown() is not None:
+            self.open_folder(event.folder)
+
+    def on_sidebar_inboxes_opened(self, event: Sidebar.InboxesOpened) -> None:
+        """Open All Inboxes when the sidebar's cursor lands on it, unless it is open already."""
+        if not isinstance(self.folder, AllInboxes) or self._view_shown() is not None:
+            self.open_folder(event.inboxes)
+
+    def on_sidebar_view_opened(self, event: Sidebar.ViewOpened) -> None:
+        """Run the view the sidebar's cursor landed on, unless it is shown already."""
+        shown = self._view_shown()
+        if shown is None or shown.id != event.view.id:
+            self.open_view(event.view)
+
+    def on_sidebar_account_opened(self, event: Sidebar.AccountOpened) -> None:
+        """Open the last folder of the account whose row the sidebar's cursor landed on, the
+        cursor staying there, unless that folder is open already."""
+        folder = self._folder_of(event.account)
+        if folder is not None and (not self._shows(folder) or self._view_shown() is not None):
+            self.open_folder(folder, follow=False)
+
+    def _shows(self, folder: Folder) -> bool:
+        """Whether a folder is the one open, by its account and name."""
+        opened = self.folder
+        return isinstance(opened, Folder) and (opened.account, opened.name) == (
             folder.account,
             folder.name,
-        ):
-            self.open_folder(event.folder)
+        )
+
+    def _view_shown(self) -> View | None:
+        """The saved view the list shows, if it shows one."""
+        return self._search.view if self._search is not None else None
 
     def on_scope_switch_changed(self, event: ScopeSwitch.Changed) -> None:
         """Show the scope that was clicked."""
@@ -884,8 +1016,13 @@ class MailArchiveApp(App[None]):
             self.close_search()
 
     def _go(self, role: str) -> None:
-        """Open the current account's INBOX, Sent or Drafts."""
-        account_id = self.folder.account if self.folder is not None else None
+        """Open the current account's INBOX, Sent or Drafts: in All Inboxes, the cursor's
+        row's account's."""
+        if isinstance(self.folder, AllInboxes):
+            row = self.query_one(MessageList).current
+            account_id = row.account if row is not None else None
+        else:
+            account_id = self.folder.account if self.folder is not None else None
         if account_id is None and self._accounts:
             account_id = self._accounts[0].id
         entry = next((e for e in self._accounts if e.id == account_id), None)
@@ -917,6 +1054,14 @@ class MailArchiveApp(App[None]):
     def action_go_to_drafts(self) -> None:
         """Open the account's Drafts folder."""
         self._go("drafts")
+
+    def action_all_inboxes(self) -> None:
+        """Open All Inboxes: every account's INBOX in one list (#12)."""
+        inboxes = all_inboxes(self._accounts)
+        if inboxes is None:
+            self.notify("No account has an INBOX yet: sync first.", markup=False)
+            return
+        self.open_folder(inboxes)
 
     def action_scope(self) -> None:
         """Step the scope: All, Server, Vault, then All again."""
@@ -1079,6 +1224,10 @@ class MailArchiveApp(App[None]):
                 return f"Nothing to archive from {one_line(data.account)}: it's retired."
             if isinstance(data, Folder) and data.source is not None:
                 return self._folder_request(data)
+            if isinstance(data, AllInboxes):  # Each INBOX, but a retired account's (D7).
+                asked = [self._folder_request(folder) for folder in data.inboxes]
+                requests = [one for each in asked if isinstance(each, list) for one in each]
+                return requests or "Nothing to archive from All Inboxes: no inbox can be."
             return "Nothing to archive there: put the sidebar's cursor on a folder or account."
         messages = self.query_one(MessageList)
         row = messages.current
@@ -1126,12 +1275,16 @@ class MailArchiveApp(App[None]):
         return [ArchiveRequest(account, label, short, folder=folder.name)]
 
     def _row_account(self, kind: int, row_id: int) -> str | None:
-        """The account of a row the list shows: a search's hit's, else the open folder's."""
+        """The account of a row the list shows: a search's hit's, else the row's own, as All
+        Inboxes' rows each say, else the open folder's."""
         found = self._search.found if self._search is not None else None
         if found is not None:
             place = found.places.get((kind, row_id))
             return place[0] if place is not None else None
-        return self.folder.account if self.folder is not None else None
+        owner = self.query_one(MessageList).account_of((kind, row_id))
+        if owner is not None:
+            return owner
+        return self.folder.account if isinstance(self.folder, Folder) else None
 
     def action_sync(self) -> None:
         """Sync every account now, as ``mail-archive sync`` does."""
@@ -1408,12 +1561,35 @@ class MailArchiveApp(App[None]):
 
     def _start_index(self) -> None:
         """Index the vault files not indexed yet, as a job, unless indexing runs already or has
-        run to its end since the start: at the start (#94), and at a search after none had, or
-        once ``ctrl+x`` stopped an archive's or the start's."""
+        run to its end since the start: at the start (#94), and at a search or a view (#12)
+        after none had, or once ``ctrl+x`` stopped an archive's or the start's."""
         if self._indexed or "index" in self.jobs:
             return
         body = partial(archiving.index, backends=self.backends, vault_root=self.config.vault)
         self.start_job(Job("index", "Indexing for search"), body)
+
+    def open_view(self, view: View) -> None:
+        """Show what a saved view finds (#12), as a search shows what it finds, until ``Esc``
+        gives back the folder; it runs again as the mail changes, after a sync too.
+
+        Args:
+            view: The view.
+        """
+        try:
+            query = parse_query(view.query)
+        except QueryError as error:  # As a later release may have saved it.
+            why = f"Can't read the view {one_line(view.name)}: {one_line(str(error))}"
+            self.notify(why, severity="error", markup=False)
+            return
+        messages = self.query_one(MessageList)
+        cursor = self._search.cursor if self._search is not None else messages.cursor
+        self._end_search()
+        self._search = search = _Search(view.query, query, cursor, view=view)
+        messages.show_rows([], note="Searching…")
+        self._show_search(search)
+        self.query_one(Sidebar).show_view(view)
+        self._run_search(search, keep=False)
+        self._start_index()
 
     def _run_search(self, search: _Search, *, keep: bool) -> None:
         """Run a search on the data thread."""
@@ -1424,8 +1600,9 @@ class MailArchiveApp(App[None]):
     async def _read_search(self, search: _Search, keep: bool) -> None:
         """Read what a search finds, and show it in the list."""
         messages = self.query_one(MessageList)
+        me, now = self.config.addresses, self._now()
         try:
-            found = await self.data.call(_found, search.query, self._tz)
+            found = await self.data.call(_found, search.query, self._tz, me, now)
         except Exception as error:  # Shown in the list and a notification, never a traceback.
             if self._search is search:
                 why = one_line(f"Can't search: {error}")
@@ -1439,10 +1616,16 @@ class MailArchiveApp(App[None]):
         self._show_search(search)
 
     def _show_search(self, search: _Search) -> None:
-        """Say in the list's header what a search is and found, and how to get back."""
+        """Say in the list's header what a search or a view is and found, and how to get
+        back."""
         note = Text(no_wrap=True, overflow="ellipsis")
-        note.append("Search ", style="bold")
-        note.append(one_line(search.text))
+        view = search.view
+        if view is not None:
+            note.append(one_line(view.name), style="bold")
+            note.append(f"  {one_line(search.text)}", style="dim")
+        else:
+            note.append("Search ", style="bold")
+            note.append(one_line(search.text))
         note.append("\n")
         found = search.found
         if found is None:
@@ -1456,16 +1639,18 @@ class MailArchiveApp(App[None]):
         back = self._folder_label()
         if keys and back is not None:
             note.append(f"\n{display(keys[0])} back to {back}", style="dim")
-        self.query_one("#list-pane").border_title = Text("Search")
+        title = one_line(view.name) if view is not None else "Search"
+        self.query_one("#list-pane").border_title = Text(title)
         self.query_one(ListHeader).show_note(note)
 
     def close_search(self) -> None:
-        """Close the search box, and bring back the folder the search was made from."""
+        """Close the search box, or the view, and bring back the folder the search was made
+        from."""
         search = self._search
         self._end_search()
         messages = self.query_one(MessageList)
         if search is not None and self.folder is not None:
-            self.open_folder(self.folder, cursor=search.cursor)
+            self.open_folder(self.folder, cursor=search.cursor, keep=False)
         messages.focus()
 
     def _end_search(self) -> None:
@@ -1474,6 +1659,54 @@ class MailArchiveApp(App[None]):
         box.display = False
         self._search = None
         self.workers.cancel_group(self, "search")
+
+    # --- Saved views (#12) ----------------------------------------------------------------
+
+    def action_new_view(self) -> None:
+        """Save a new view: the search shown, to name, or a query to type."""
+        search = self._search
+        query = search.text if search is not None and search.view is None else ""
+        screen = ViewScreen(
+            vault_root=self.config.vault, check_mounts=self.backends.check_mounts, query=query
+        )
+        self.push_screen(screen, self._view_saved)
+
+    def action_edit_view(self) -> None:
+        """Edit or delete a view: the one under the sidebar's cursor, else the one shown."""
+        sidebar = self.query_one(Sidebar)
+        view = sidebar.view if self.focused is sidebar else None
+        view = view if view is not None else self._view_shown()
+        if view is None:
+            self.notify("Open a view, or put the sidebar's cursor on one, to edit it.")
+            return
+        screen = ViewScreen(
+            vault_root=self.config.vault, check_mounts=self.backends.check_mounts, view=view
+        )
+        self.push_screen(screen, self._view_saved)
+
+    def _view_saved(self, result: ViewSaved | None) -> None:
+        """List a view saved, changed or deleted in the sidebar at once, and say so: one saved
+        opens; one deleted closes, if it was shown. The next poll reads them all again."""
+        if result is None:
+            return
+        view = result.view
+        name = one_line(view.name)
+        if result.deleted:
+            self._views = [each for each in self._views if each.id != view.id]
+            self.notify(f"Deleted the view {name}; the mail it found is as it was.", markup=False)
+        else:
+            known = any(each.id == view.id for each in self._views)
+            self._views = [view if each.id == view.id else each for each in self._views]
+            if not known:
+                self._views.append(view)
+            self.notify(f"Saved the view {name}.", markup=False)
+        self.query_one(Sidebar).update(self._accounts, self._views)
+        shown = self._view_shown()
+        if result.deleted:
+            if shown is not None and shown.id == view.id:
+                self.close_search()
+        else:
+            self.open_view(view)
 
     # --- Refreshing what the screen shows -----------------------------------------------------
 
@@ -1521,20 +1754,37 @@ class MailArchiveApp(App[None]):
             # isn't read again on the next poll.
             await self.data.call(self.data.changed)
             entries = await self._read_accounts()
+            found_views = await self.data.call(views.views)
         except Exception as error:  # Shown as a notification, never as a traceback.
             self.notify(one_line(f"Can't read the mail: {error}"), severity="error", markup=False)
             return
-        self._accounts = entries
+        self._accounts, self._views = entries, found_views
+        self.query_one(MessageList).account_colors = self._colors()
         sidebar = self.query_one(Sidebar)
-        sidebar.update(entries)
-        if self.folder is not None:
+        sidebar.update(entries, found_views)
+        shown = self._view_shown()
+        if shown is not None:  # Changed or deleted elsewhere, as by another window.
+            fresh_view = next((view for view in found_views if view.id == shown.id), None)
+            if fresh_view is None:
+                self.close_search()
+                return
+            if fresh_view != shown:
+                self.open_view(fresh_view)
+                return
+            sidebar.show_view(shown)
+        if isinstance(self.folder, AllInboxes):
+            self.folder = all_inboxes(entries) or self.folder
+            if shown is None:
+                sidebar.show_inboxes()
+        elif self.folder is not None:
             key = (self.folder.account, self.folder.name)
             fresh = next(
                 (f for e in entries for f in e.folders if (f.account, f.name) == key), None
             )
             if fresh is not None:
                 self.folder = fresh
-                sidebar.show_folder(fresh)
+                if shown is None:
+                    sidebar.show_folder(fresh)
         if self._search is not None:
             self._run_search(self._search, keep=True)
         elif self.folder is not None and self.folder.source is not None:
@@ -1546,7 +1796,7 @@ class MailArchiveApp(App[None]):
             first = self._first_folder()
             messages = self.query_one(MessageList)
             if first is not None:  # The first sync has filled the cache.
-                self.open_folder(first)
+                self.open_folder(first, keep=False)
             elif self.folder is None and messages.note != self._no_folder():
                 messages.show(None, self.scope, note=self._no_folder())  # An account was added.
 
@@ -1709,6 +1959,6 @@ class MailArchiveApp(App[None]):
         )
 
 
-def _found(cache: Any, query: Query, tz: tzinfo | None) -> Found:
+def _found(cache: Any, query: Query, tz: tzinfo | None, me: frozenset[str], now: datetime) -> Found:
     """Run a search on the data thread, for the list: :func:`mail_archive.core.listing.found`."""
-    return listing.found(cache, query, limit=SEARCH_LIMIT, tz=tz)
+    return listing.found(cache, query, limit=SEARCH_LIMIT, tz=tz, me=me, now=now)

@@ -128,6 +128,8 @@ class Glyphs:
         bar_full: The filled part of a progress bar.
         bar_empty: The rest of it.
         working: The mark of background work in the status bar, such as an archive.
+        account: The mark a row of a list of several accounts' mail, such as All Inboxes
+            (#12), shows in its account's color.
     """
 
     name: str
@@ -140,6 +142,7 @@ class Glyphs:
     bar_full: str
     bar_empty: str
     working: str
+    account: str
 
 
 #: The default glyph set.
@@ -154,11 +157,13 @@ UNICODE = Glyphs(
     bar_full="█",
     bar_empty="▁",
     working="⟳",
+    account="●",
 )
 
 #: Icons from the Nerd Fonts' Font Awesome set, which patched fonts draw in one cell each: a
 #: cloud, an archive box, a ban sign and a hard disk for the states, then a star, a paper clip,
-#: a caret, a check mark and a refresh sign. Written as code points, in the Private Use Area.
+#: a caret, a check mark, a refresh sign and a circle. Written as code points, in the Private
+#: Use Area.
 NERD = Glyphs(
     name="nerd",
     places={
@@ -174,10 +179,12 @@ NERD = Glyphs(
     bar_full="█",
     bar_empty="▁",
     working=chr(0xF021),
+    account=chr(0xF111),
 )
 
 #: Plain ASCII, for terminals that draw ambiguous-width glyphs badly: S for server only, V for
-#: in your vault, L for only copy (the last one), and a dot for the backup drive.
+#: in your vault, L for only copy (the last one), a dot for the backup drive, and an o for an
+#: account.
 ASCII = Glyphs(
     name="ascii",
     places={Place.SERVER_ONLY: "S", Place.IN_VAULT: "V", Place.ONLY_COPY: "L"},
@@ -189,6 +196,7 @@ ASCII = Glyphs(
     bar_full="#",
     bar_empty="-",
     working="~",
+    account="o",
 )
 
 #: The glyph sets, by the name ``glyphs`` gives them in ``config.toml``.

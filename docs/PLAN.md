@@ -957,6 +957,31 @@ message from a label folder only removes the label, so the mail stays in All Mai
   folder's header counts its copies, all in the vault, as of the account's last complete sweep,
   which nothing brings up to date. Its folders list each message on its own, without
   conversations (§5.5), whose messages include server rows.
+- **All Inboxes** (#12, `g a`), above the accounts in the sidebar with their INBOXes' unread
+  mail added up, lists every account's INBOX as one (`Unified` in `core/listing.py`): each
+  folder's sides are read as on their own and merged in the list's order, keyset pages,
+  offsets and conversations included, so it is a query across the accounts, never a copy, and
+  a page costs about one of each INBOX. A retired account's INBOX is in it as its own folder
+  lists it: from the vault alone, a row a message (D7). Each row keeps its own state and says
+  its account (`Row.account`), which marks it under its state glyph in the account's color
+  from the config (a retired account's, muted); a search's and a view's rows are marked the
+  same way. Its header adds the INBOXes' counts up, as stale as the stalest. In it, `g i`,
+  `g s` and `g d` go to the cursor's row's account, and `e` in the sidebar archives each
+  INBOX that can be.
+- **Where it was left** (#12, D19). A folder the user opens is kept as its account's last,
+  `last_folder:<account id>` in `ui_state`, with the account as `last_account`, on the data
+  thread, as the scope is. The TUI opens in that account's last folder, else the first INBOX;
+  the cursor on an account's own row in the sidebar opens the account's last folder, else its
+  INBOX, and stays on the row. A folder the TUI opens on its own isn't kept.
+- **Saved views** (#12, `core/views.py`) are named queries, vault data kept in `vault.db`
+  (vault migration 0006) so that they travel with the vault; a new `vault.db`, and the
+  stand-in before there is one, start with Needs reply (`is:needs-reply after:30d`), Starred
+  (`is:starred`) and Attachments (`has:attachment`). The sidebar lists them under Views, above
+  All Inboxes, and the cursor on one runs it as a search does, under its name, until `Esc`
+  gives the folder back; each refresh runs it again, as after a sync. `N` saves a new one,
+  from the search shown; `E` edits or deletes the one shown or under the sidebar's cursor. The
+  form writes on a thread worker through `vault.db`'s own connection, making the vault if
+  there is none, as the first archive would; the data thread only reads them.
 - **The list's header** says "as of" when states may be stale: the folder's last sync failed, is
   running or never finished, or its account doesn't read as completely swept.
 - **Actions run as jobs** (`tui/work.py`): `e` archives and `ctrl+r` sweeps every account, each
@@ -980,7 +1005,10 @@ message from a label folder only removes the label, so the mail stays in All Mai
   in a terminal, for a custom provider, as the server's prompts' defaults. A demo run, whose
   backends have no look-ups, offers neither.
 - **Search** (`/`) opens a box above the list; the query runs on the data thread over every
-  account, and the newest 400 hits fill the list in place of the folder until `Esc`.
+  account, and the newest 400 hits fill the list in place of the folder until `Esc`. Its "me",
+  in `from:me`, `to:me` and `is:needs-reply`, is the config's account addresses
+  (`Config.addresses`, where #18 adds identities'), and a time ago such as `after:30d` counts
+  back from the app's clock, in the local time zone (D18).
 - **Indexing at the start (#94).** Once the first folder is open, the TUI indexes the vault
   files not indexed yet, HTML parts' text included, as `mail-archive search` does before it
   searches (`index_vault()`, §5.4): a job on a thread worker of its own, not the data thread's,

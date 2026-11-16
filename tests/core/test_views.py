@@ -49,9 +49,7 @@ def vault(tmp_path: Path) -> Vault:
     return open_vault(tmp_path / "vault", create=True)
 
 
-def test_a_new_vault_starts_with_the_default_views(
-    cache: sqlite3.Connection, vault: Vault
-) -> None:
+def test_a_new_vault_starts_with_the_default_views(cache: sqlite3.Connection, vault: Vault) -> None:
     """Needs reply, Starred and Attachments, in that order; and so does the stand-in the TUI
     reads before there is a vault."""
     assert shown(cache, vault) == DEFAULTS
@@ -127,7 +125,9 @@ def test_a_view_can_keep_its_own_name_in_another_case(vault: Vault) -> None:
         assert change_view(vault_db, first, "NEEDS REPLY", "is:needs-reply").name == "NEEDS REPLY"
 
 
-def test_views_travel_with_the_vault(cache: sqlite3.Connection, vault: Vault, tmp_path: Path) -> None:
+def test_views_travel_with_the_vault(
+    cache: sqlite3.Connection, vault: Vault, tmp_path: Path
+) -> None:
     """A copy of the vault, as on another machine, has the same views; a deleted default stays
     deleted there, and in the vault opened again."""
     with closing(vault.open_db()) as vault_db:

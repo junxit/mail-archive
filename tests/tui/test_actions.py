@@ -29,7 +29,7 @@ from mail_archive.core import vault as vault_module
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
 from mail_archive.core.imap import ImapConnectionError
 from mail_archive.core.jobs import JobState
-from mail_archive.core.listing import SERVER, VAULT, Row
+from mail_archive.core.listing import SERVER, VAULT, Folder, Row
 from mail_archive.core.search import BodyText
 from mail_archive.core.state import Place
 from mail_archive.core.sync import LOCK_DIR, account_lock
@@ -234,7 +234,7 @@ async def to_folder(pilot: Pilot[None], app: MailArchiveApp, account: str, name:
     for step in ("j", "k"):
         for _ in range(60):
             folder = app.folder
-            if folder is not None and (folder.account, folder.name) == (account, name):
+            if isinstance(folder, Folder) and (folder.account, folder.name) == (account, name):
                 assert isinstance(app.focused, Sidebar)
                 return
             await pilot.press(step)

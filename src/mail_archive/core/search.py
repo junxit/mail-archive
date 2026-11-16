@@ -2042,8 +2042,7 @@ class _Plan:
             )
 
         return (
-            f"({to_server} AND NOT {from_server} "
-            f"AND NOT {replied('s.thread', 's.internal_date')})",
+            f"({to_server} AND NOT {from_server} AND NOT {replied('s.thread', 's.internal_date')})",
             f"({to_vault} AND NOT {from_vault} AND NOT {replied(VAULT_THREAD, _VAULT_DATE)})",
         )
 

@@ -299,9 +299,11 @@ async def test_question_mark_lists_the_keys_in_effect(demo_mailbox: DemoMailbox)
         await pilot.pause()
         assert isinstance(app.screen, HelpScreen)
         text = "\n".join(screen_text(app))
-        app.screen.query_one(VerticalScroll).scroll_end(animate=False)
-        await pilot.pause()
-        text += "\n" + "\n".join(screen_text(app))
+        scroll = app.screen.query_one(VerticalScroll)
+        while scroll.scroll_y < scroll.max_scroll_y:  # A page at a time, to the end.
+            scroll.scroll_page_down(animate=False)
+            await pilot.pause()
+            text += "\n" + "\n".join(screen_text(app))
         for action in ACTIONS:
             assert action.description in text, action.name
         assert re.search(r"j, ↓ +Next message", text)

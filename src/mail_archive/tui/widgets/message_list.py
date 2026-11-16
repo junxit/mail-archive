@@ -11,7 +11,8 @@ doesn't grow with the folder.
 Each row takes two lines: the cursor or selection mark, the state glyph, the backup dot, the
 sender, the star and the date; then the subject and the attachment mark. Senders and subjects
 are drawn through :func:`~mail_archive.tui.text.one_line`, as plain segments, never markup
-(D20).
+(D20). A list of several accounts' mail, a unified one such as All Inboxes (#12), a search's
+or a saved view's, marks each row under its state with its account's color.
 
 Keys come from the app's key table (:mod:`mail_archive.tui.keys`), which calls :meth:`move`,
 :meth:`page`, :meth:`toggle_selection` and :meth:`deselect_all`; this widget binds none of
@@ -49,12 +50,15 @@ from textual.strip import Strip
 
 from mail_archive.core import listing
 from mail_archive.core.db import read_transaction
-from mail_archive.core.listing import Row, Scope, Source
+from mail_archive.core.listing import Row, Scope, Source, Unified
 from mail_archive.core.state import Place
 from mail_archive.tui.data import MailData
 from mail_archive.tui.text import DATE_WIDTH, fit, list_date, one_line, sender, subject
 from mail_archive.tui.theme import UNICODE, Glyphs
 from mail_archive.tui.widgets.body import CLOSED, OPEN
+
+#: What the list reads: a folder, or a unified list of folders, such as All Inboxes (#12).
+type Listed = Source | Unified
 
 #: Lines each row takes.
 ROW_HEIGHT = 2
@@ -78,6 +82,13 @@ _EMPTY = {
     Scope.ALL: "No mail in this folder.",
     Scope.SERVER: "Nothing on the server in this folder.",
     Scope.VAULT: "Nothing from this folder in your vault.",
+}
+
+#: What an empty unified list says, by scope.
+_EMPTY_UNIFIED = {
+    Scope.ALL: "No mail in any inbox.",
+    Scope.SERVER: "Nothing on the server in any inbox.",
+    Scope.VAULT: "Nothing from any inbox in your vault.",
 }
 
 #: What a retired account's folder says in the Server scope: its server is never read (D7).
@@ -105,7 +116,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
     """The list of a folder's messages.
 
     Attributes:
-        source: The folder shown, or None.
+        source: The folder shown, or the unified list of folders, such as All Inboxes; or None.
         scope: Which of its rows.
         cursor: The row the cursor is on, counting from 0, an expanded conversation's messages
             included.
@@ -113,6 +124,9 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         note: What the list says while it has no rows, such as why it can't show any.
         conversations: Whether a folder lists each conversation once (#10).
         newest_first: Whether a conversation's messages run newest first.
+        account_colors: Each account's color, by its id. A list of several accounts' mail, a
+            unified list or rows given whole, as a search's, marks each row with its account's
+            color (#12); an account without one, as a retired account, is marked muted.
     """
 
     DEFAULT_CSS = """
@@ -204,7 +218,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         self.glyphs = glyphs
         self.conversations = True
         self.newest_first = newest_first
-        self.source: Source | None = None
+        self.source: Listed | None = None
         self.scope = Scope.ALL
         self._count = listing.Size()
         self._known = False
@@ -217,6 +231,9 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         self._highlighted: Row | None = None
         self._restore = 0
         self._opened: _Opened | None = None
+        self.account_colors: dict[str, str] = {}
+        self._marked = False  # Whether rows show their account's mark.
+        self._owners: dict[tuple[int, int], str | None] = {}  # Each selected message's account.
 
     # --- What it lists ----------------------------------------------------------------------
 
@@ -267,12 +284,12 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         return sum(len(rows) for rows in self._pages.values())
 
     def show(
-        self, source: Source | None, scope: Scope, *, note: str | None = None, cursor: int = 0
+        self, source: Listed | None, scope: Scope, *, note: str | None = None, cursor: int = 0
     ) -> None:
         """List a folder in a scope, from its first row, or show a note in place of rows.
 
         Args:
-            source: The folder, or None for no folder.
+            source: The folder, or a unified list of folders; or None for no folder.
             scope: Which of its rows.
             note: What to say while there are no rows, as when the mail can't be read.
             cursor: The row to put the cursor on once the folder is counted, as when a search
@@ -282,6 +299,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         self.workers.cancel_group(self, "list")
         self.workers.cancel_group(self, "conversation")
         self.source, self.scope = source, scope
+        self._marked = isinstance(source, Unified)
         self._count = listing.Size()
         self._known = source is None
         self._pages.clear()
@@ -290,6 +308,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         self.cursor = 0
         self._restore = cursor
         self.selected.clear()
+        self._owners.clear()
         self._highlighted = None
         self.note = note if source is None else "Loading…"
         self._resize()
@@ -304,7 +323,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
             self._read_size(source, scope, generation), group="list", exit_on_error=False
         )
 
-    async def _read_size(self, source: Source, scope: Scope, generation: int) -> None:
+    async def _read_size(self, source: Listed, scope: Scope, generation: int) -> None:
         """Count the folder's rows, then let the visible pages load."""
         try:
             size = await self._data.call(
@@ -350,6 +369,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         self.workers.cancel_group(self, "list")
         self.workers.cancel_group(self, "conversation")
         self.source = None
+        self._marked = True  # A search's rows come from every account.
         self._known = True
         self._loading.clear()
         self._opened = None
@@ -364,6 +384,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         else:
             self.cursor = 0
             self._highlighted = None
+            self._owners.clear()
             if self.selected:
                 self.selected.clear()
                 self.post_message(self.SelectionChanged(0))
@@ -375,7 +396,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
             self.post_message(self.Highlighted(None))
         self._announce()
 
-    def reload(self, source: Source | None = None) -> None:
+    def reload(self, source: Listed | None = None) -> None:
         """Read the folder's rows again, as after another process wrote: the cursor stays on
         its message, and the selection stays; the rows shown stay until the new ones are in.
 
@@ -402,7 +423,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
 
     async def _read_again(
         self,
-        source: Source,
+        source: Listed,
         scope: Scope,
         numbers: list[int],
         opened: int | None,
@@ -554,7 +575,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
             return {"last": self._count.rows - number * PAGE_ROWS}
         return {"offset": number * PAGE_ROWS, "size": self._count}
 
-    async def _read_page(self, source: Source, scope: Scope, number: int, generation: int) -> None:
+    async def _read_page(self, source: Listed, scope: Scope, number: int, generation: int) -> None:
         """Read a page on the data thread, keep it, and draw it."""
         how = self._how(number)
         last = how.pop("last", None)
@@ -689,8 +710,14 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
             if indent and self._opened is not None and row.place != self._opened.home:
                 place = f"{one_line(row.place)} · "
             place = fit(place, min(cell_len(place), max(0, room)))
+            lead = [Segment("    " + indent, base)]
+            if self._marked and row.account is not None:  # Under the state, its account's mark.
+                color = self.account_colors.get(row.account)
+                own = base + Style(color=color) if color else muted
+                dot = Segment(glyphs.account, own)
+                lead = [Segment(" ", base), dot, Segment("  " + indent, base)]
             segments = [
-                Segment("    " + indent, base),
+                *lead,
                 Segment(place, muted),
                 Segment(
                     fit(subject(row.subject), max(0, room - cell_len(place))),
@@ -742,12 +769,28 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
             self.selected -= keys
         else:
             self.selected |= keys
+            self._owners.update(dict.fromkeys(keys, row.account))  # A conversation is one's.
         self.refresh()
         self.post_message(self.SelectionChanged(len(self.selected)))
 
     def _chosen(self, row: Row) -> bool:
         """Whether a row is selected: every message it stands for."""
         return all(key in self.selected for key in row.keys)
+
+    def account_of(self, key: tuple[int, int]) -> str | None:
+        """The account of a message the list shows, as its row says: one selected, or one the
+        cursor's row stands for.
+
+        Args:
+            key: The message, ``(kind, id)``.
+
+        Returns:
+            Its account's id; None when the list can't say.
+        """
+        if key in self.selected and self._owners.get(key) is not None:
+            return self._owners[key]
+        row = self.current
+        return row.account if row is not None and key in row.keys else None
 
     # --- Conversations (#10) ------------------------------------------------------------------
 
@@ -842,6 +885,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         if not self.selected:
             return False
         self.selected.clear()
+        self._owners.clear()
         self.refresh()
         self.post_message(self.SelectionChanged(0))
         return True
@@ -886,27 +930,29 @@ def _place(row: Row) -> str:
     return _PLACE_CLASSES[row.state.place].removeprefix("message-list--")
 
 
-def _empty(source: Source, scope: Scope) -> str:
+def _empty(source: Listed, scope: Scope) -> str:
     """What a folder with no rows in a scope says: for a retired account's, in Server, why."""
+    if isinstance(source, Unified):
+        return _EMPTY_UNIFIED[scope]
     if source.retired and scope is Scope.SERVER:
         return RETIRED_SERVER
     return _EMPTY[scope]
 
 
-def _size(cache: Any, source: Source, scope: Scope, conversations: bool) -> listing.Size:
+def _size(cache: Any, source: Listed, scope: Scope, conversations: bool) -> listing.Size:
     """Count a folder on the data thread: :func:`mail_archive.core.listing.size`."""
     return listing.size(cache, source, scope, conversations=conversations)
 
 
 def _page(
-    cache: Any, source: Source, scope: Scope, how: dict[str, Any], conversations: bool = True
+    cache: Any, source: Listed, scope: Scope, how: dict[str, Any], conversations: bool = True
 ) -> list[Row]:
     """Read a page on the data thread: :func:`mail_archive.core.listing.page`."""
     return listing.page(cache, source, scope, limit=PAGE_ROWS, conversations=conversations, **how)
 
 
 def _last_page(
-    cache: Any, source: Source, scope: Scope, count: int, conversations: bool = True
+    cache: Any, source: Listed, scope: Scope, count: int, conversations: bool = True
 ) -> list[Row]:
     """Read the folder's last page on the data thread: :func:`listing.last_page`."""
     return listing.last_page(cache, source, scope, limit=max(1, count), conversations=conversations)
@@ -914,7 +960,7 @@ def _last_page(
 
 def _pages_again(
     cache: Any,
-    source: Source,
+    source: Listed,
     scope: Scope,
     numbers: list[int],
     conversations: bool = True,

@@ -54,7 +54,9 @@ def test_the_defaults_are_the_plans() -> None:
     assert table.warnings == ()
     assert table.keys_for("next_message") == (("j",), ("down",))
     assert table.keys_for("go_to_inbox") == (("g", "i"),)
-    assert table.chords == {"g": {"i": "go_to_inbox", "s": "go_to_sent", "d": "go_to_drafts"}}
+    assert table.chords == {
+        "g": {"i": "go_to_inbox", "s": "go_to_sent", "d": "go_to_drafts", "a": "all_inboxes"}
+    }
     assert table.shown("next_message") == "j, ↓"
     assert table.shown("help") == "?"
     assert table.shown("clear") == "esc"
@@ -67,7 +69,12 @@ def test_an_override_replaces_its_actions_keys() -> None:
     """The keys an override gives replace the action's defaults."""
     table = KeyTable.from_config({"next_message": "n", "go_to_sent": "g t"})
     assert table.keys_for("next_message") == (("n",),)
-    assert table.chords["g"] == {"i": "go_to_inbox", "t": "go_to_sent", "d": "go_to_drafts"}
+    assert table.chords["g"] == {
+        "i": "go_to_inbox",
+        "t": "go_to_sent",
+        "d": "go_to_drafts",
+        "a": "all_inboxes",
+    }
     assert table.warnings == ()
 
 
@@ -85,12 +92,13 @@ def test_an_override_takes_its_key_from_another_actions_defaults() -> None:
         "i": "go_to_inbox",
         "s": "go_to_sent",
         "d": "go_to_drafts",
+        "a": "all_inboxes",
         "q": "quit",
     }
     table = KeyTable.from_config({"go_to_inbox": "z i"})
     assert table.keys_for("scope") == ()  # Its z now starts a chord.
     assert table.chords == {
-        "g": {"s": "go_to_sent", "d": "go_to_drafts"},
+        "g": {"s": "go_to_sent", "d": "go_to_drafts", "a": "all_inboxes"},
         "z": {"i": "go_to_inbox"},
     }
 

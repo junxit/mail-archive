@@ -105,10 +105,15 @@ def notes(app: MailArchiveApp) -> list[str]:
 
 
 def accounts_listed(app: MailArchiveApp) -> list[Account | RetiredAccount]:
-    """The sidebar's accounts, top to bottom."""
+    """The sidebar's accounts, top to bottom, after the views and All Inboxes (#12)."""
     data = [node.data for node in app.query_one(Sidebar).root.children]
-    assert all(isinstance(one, Account | RetiredAccount) for one in data)
-    return data  # type: ignore[return-value]
+    accounts = [one for one in data if isinstance(one, Account | RetiredAccount)]
+    assert data[len(data) - len(accounts) :] == accounts
+    assert [type(one).__name__ for one in data[: len(data) - len(accounts)]] == [
+        "NoneType",  # The views' level.
+        "AllInboxes",
+    ]
+    return accounts
 
 
 def folder_node(app: MailArchiveApp, account: str, name: str) -> TreeNode[NodeData]:
@@ -129,7 +134,7 @@ async def open_in_sidebar(pilot: Pilot[None], app: MailArchiveApp, account: str,
     await settle(pilot)
     for _ in range(80):
         folder = app.folder
-        if folder is not None and (folder.account, folder.name) == (account, name):
+        if isinstance(folder, Folder) and (folder.account, folder.name) == (account, name):
             return
         await pilot.press("j")
         await settle(pilot)

@@ -105,6 +105,22 @@ def test_search_prints_each_message_on_a_line(
     assert out.err == ""  # Not a terminal: no legend.
 
 
+def test_me_is_each_accounts_address_in_the_config_file(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """to:me takes the config file's account addresses as me, in any case (#12)."""
+    capsys.readouterr()
+    assert main(["search", "to:me"]) == 0
+    assert capsys.readouterr().out == "No messages match.\n"  # Not to jade@work.example.
+    write_config(WORK.replace("jade@work.example", "Tobias@Example.org"))
+    assert main(["search", "to:me"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    subjects = ("Note 1", "Lunch on Friday?", "Invoice LU-2026-0917")
+    assert all(map(str.endswith, lines, subjects, strict=True))
+    assert main(["search", "from:me"]) == 0
+    assert capsys.readouterr().out == "No messages match.\n"
+
+
 def test_search_says_when_nothing_matches(
     server: FakeImapServer, capsys: pytest.CaptureFixture[str]
 ) -> None:

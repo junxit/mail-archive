@@ -1,0 +1,301 @@
+"""All Inboxes, account colors, each account's last folder and saved views in the TUI (#12),
+driven with Pilot on copies of the demo mailbox.
+
+All Inboxes lists every account's INBOX as one, each row marked in its account's color; the
+app comes back to the folder it was left in, and each account's row to its last folder, kept in
+``cache.db``'s ``ui_state`` (D19); saved views, kept in ``vault.db``, run through the search
+engine, run again after a sync, and survive a restart.
+"""
+
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+
+from rich.segment import Segment
+from textual.widgets import Input
+
+from mail_archive.core import listing
+from mail_archive.core.db import CACHE, CACHE_FILE, connect
+from mail_archive.core.listing import Folder, Unified
+from mail_archive.core.state import attach_vault
+from mail_archive.core.vault import open_vault
+from mail_archive.demo.mailbox import DemoMailbox
+from mail_archive.tui.app import SEARCH_LIMIT, MailArchiveApp
+from mail_archive.tui.screens.view import ViewScreen
+from mail_archive.tui.widgets.message_list import PAGE_ROWS, ROW_HEIGHT, MessageList
+from mail_archive.tui.widgets.sidebar import AllInboxes, Sidebar
+from tests.messages import note
+from tests.tui.helpers import NOW, SIZE, app_on, screen_text, settle
+from tests.tui.test_actions import notes, until
+from tests.tui.test_retired import Retired, retired  # noqa: F401 - the fixture
+from tests.tui.test_ui_state import kept
+
+
+@contextmanager
+def reading(demo: DemoMailbox) -> Iterator[sqlite3.Connection]:
+    """Read a demo's header cache, with its vault.db attached, as another process would."""
+    with closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        with attach_vault(cache, open_vault(demo.vault_root)):
+            yield cache
+
+
+def shown_rows(messages: MessageList, count: int) -> list[listing.Row | None]:
+    """The list's first rows, as it holds them."""
+    return [messages.row_at(index) for index in range(count)]
+
+
+def marks(messages: MessageList, count: int) -> list[str | None]:
+    """The color of each of the list's first rows' account marks, under its state glyph: its
+    subject line's second cell; None where it has none."""
+    found = []
+    for index in range(count):
+        cells: list[Segment] = list(messages.render_line(index * ROW_HEIGHT + 1))
+        mark = cells[1] if len(cells) > 1 and cells[1].text in ("●", "o") else None
+        color = mark.style.color if mark is not None and mark.style is not None else None
+        found.append(color.triplet.hex if color is not None and color.triplet else None)
+    return found
+
+
+async def test_all_inboxes_merges_every_inbox_and_marks_each_row_in_its_accounts_color(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """g a opens All Inboxes: every account's INBOX in date order, each row as its own folder
+    lists it, marked in its account's color, under the All Inboxes title; the sidebar has it
+    above the accounts, with their unread mail added up."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await pilot.press("g", "a")
+        await settle(pilot)
+        inboxes = app.folder
+        assert isinstance(inboxes, AllInboxes)
+        assert [folder.account for folder in inboxes.inboxes] == ["personal", "work"]
+        messages = app.query_one(MessageList)
+        with reading(demo_mailbox) as cache:
+            wanted = listing.page(
+                cache, inboxes.source, app.scope, limit=PAGE_ROWS, conversations=True
+            )
+        assert shown_rows(messages, len(wanted)) == wanted
+        assert {row.account for row in wanted} == {"personal", "work"}
+        colors = {account.id: account.color for account in app.config.accounts}
+        assert marks(messages, 12) == [colors[row.account or ""] for row in wanted[:12]]
+        assert app.query_one("#list-pane").border_title.plain == "All Inboxes"
+        sidebar = app.query_one(Sidebar)
+        node = sidebar.cursor_node
+        assert node is not None and isinstance(node.data, AllInboxes)
+        unread = sum(folder.unread for folder in inboxes.inboxes)
+        assert unread and f"All Inboxes  {unread:,}" in "\n".join(screen_text(app))
+        # A folder of one account has no marks.
+        await pilot.press("g", "i")
+        await settle(pilot)
+        assert isinstance(app.folder, Folder)
+        assert marks(messages, 3) == [None] * 3
+
+
+async def test_a_retired_accounts_inbox_is_in_all_inboxes_from_the_vault_alone(
+    retired: Retired,  # noqa: F811 - the fixture
+) -> None:
+    """A retired account's INBOX is in All Inboxes as the vault holds it, one row a message,
+    marked muted; nothing logs in to its server, even as its mail opens (D7)."""
+    app = retired.app()
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await pilot.press("g", "a", "l")
+        await settle(pilot)
+        inboxes = app.folder
+        assert isinstance(inboxes, AllInboxes)
+        sources = inboxes.source.sources
+        assert [(source.account, source.retired) for source in sources] == [
+            ("personal", False),
+            ("work", True),
+        ]
+        messages = app.query_one(MessageList)
+        with reading(retired.demo) as cache:
+            every = listing.page(cache, inboxes.source, app.scope, limit=10_000, conversations=True)
+            assert every == listing.page(
+                cache, Unified(sources), app.scope, limit=10_000, conversations=True
+            )
+        work = [index for index, row in enumerate(every) if row.account == "work"]
+        assert work and all(not every[index].members for index in work)
+        messages.move_to(work[0])
+        await settle(pilot)
+        assert messages.current is not None and messages.current.account == "work"
+        assert marks(messages, work[0] + 1)[work[0]] is not None  # The muted mark.
+    assert "work" not in retired.opened
+
+
+async def test_each_account_comes_back_to_the_folder_left_in_it(demo_mailbox: DemoMailbox) -> None:
+    """The app opens in the folder it was left in; an account's own row in the sidebar opens
+    the folder last used in it, the cursor staying on the row. Both are kept in ui_state."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        sidebar = app.query_one(Sidebar)
+        await pilot.press("h")
+        sidebar.move_cursor(sidebar._folder_nodes["work", "Sent"])
+        await settle(pilot)
+        sidebar.move_cursor(sidebar._folder_nodes["personal", "Family"])
+        await settle(pilot)
+        assert isinstance(app.folder, Folder) and app.folder.name == "Family"
+    state = dict(kept(demo_mailbox))
+    assert state["last_folder:work"] == "Sent"
+    assert state["last_folder:personal"] == "Family"
+    assert state["last_account"] == "personal"
+
+    again = app_on(demo_mailbox)
+    async with again.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        folder = again.folder
+        assert isinstance(folder, Folder) and (folder.account, folder.name) == (
+            "personal",
+            "Family",
+        )
+        sidebar = again.query_one(Sidebar)
+        await pilot.press("h")
+        row = sidebar._account_nodes["work"]
+        sidebar.move_cursor(row)
+        await settle(pilot)
+        folder = again.folder
+        assert isinstance(folder, Folder) and (folder.account, folder.name) == ("work", "Sent")
+        assert sidebar.cursor_node is row
+        await pilot.press("j")  # On to the account's first folder, which opens.
+        await settle(pilot)
+        assert isinstance(again.folder, Folder) and again.folder.name == "INBOX"
+    assert dict(kept(demo_mailbox))["last_folder:work"] == "INBOX"
+
+
+def view_named(app: MailArchiveApp, name: str) -> int:
+    """The id of the view the app lists by a name."""
+    found = [view.id for view in app._views if view.name == name]
+    assert found, f"no view {name!r} among {[view.name for view in app._views]}"
+    return found[0]
+
+
+async def test_saved_views_run_through_search_and_again_after_a_sync(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """The defaults are under Views; the cursor on one shows what its query finds, as a search
+    does, under its name; and a sync that brings mail it finds shows it."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        assert [view.name for view in app._views] == ["Needs reply", "Starred", "Attachments"]
+        text = "\n".join(screen_text(app))
+        assert "Views" in text and "Needs reply" in text and "Attachments" in text
+        sidebar = app.query_one(Sidebar)
+        await pilot.press("h")
+        sidebar.move_cursor(sidebar._view_nodes[view_named(app, "Starred")])
+        await settle(pilot)
+        view = app._view_shown()
+        assert view is not None and view.query == "is:starred"
+        assert app.query_one("#list-pane").border_title.plain == "Starred"
+        messages = app.query_one(MessageList)
+        with reading(demo_mailbox) as cache:
+            found = listing.found(
+                cache,
+                "is:starred",
+                limit=SEARCH_LIMIT,
+                me=app.config.addresses,
+                now=NOW,
+            )
+        assert found.rows and shown_rows(messages, len(found.rows)) == found.rows
+        before = messages.rows
+
+        demo_mailbox.servers["work"].add_message("INBOX", note(912), flags={"\\Flagged"})
+        await pilot.press("ctrl+r")
+        await until(pilot, lambda: "sync" not in app.jobs, "the sync")
+        await until(pilot, lambda: messages.rows == before + 1, "the view to run again")
+        await settle(pilot)
+        first = messages.row_at(0)
+        assert first is not None and first.subject == "Note 912" and first.starred
+        assert app._view_shown() == view
+
+
+async def test_views_are_saved_edited_and_deleted_and_survive_a_restart(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """N saves the search shown as a view, which opens; it is listed again after a restart; E
+    renames it, and deletes it once asked twice, which takes the list back to the folder."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await pilot.press("slash", *"from:me", "enter")
+        await settle(pilot)
+        await pilot.press("N")
+        await settle(pilot)
+        screen = app.screen
+        assert isinstance(screen, ViewScreen)
+        assert screen.query_one("#view-query", Input).value == "from:me"
+        await pilot.press(*"mine", "enter", "enter")
+        await until(pilot, lambda: not isinstance(app.screen, ViewScreen), "the form to close")
+        await settle(pilot)
+        view = app._view_shown()
+        assert view is not None and (view.name, view.query) == ("mine", "from:me")
+        assert "Saved the view mine." in notes(app)
+        assert "mine" in "\n".join(screen_text(app))
+
+    again = app_on(demo_mailbox)
+    async with again.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        assert [view.name for view in again._views][-1] == "mine"
+        sidebar = again.query_one(Sidebar)
+        await pilot.press("h")
+        sidebar.move_cursor(sidebar._view_nodes[view_named(again, "mine")])
+        await settle(pilot)
+        await pilot.press("E")
+        await settle(pilot)
+        screen = again.screen
+        assert isinstance(screen, ViewScreen) and screen.view is not None
+        screen.query_one("#view-name", Input).value = "ours"
+        await pilot.press("enter", "enter")
+        await until(pilot, lambda: not isinstance(again.screen, ViewScreen), "the form to close")
+        await settle(pilot)
+        assert [view.name for view in again._views][-1] == "ours"
+        shown = again._view_shown()
+        assert shown is not None and shown.name == "ours"
+
+        await pilot.press("E")
+        await settle(pilot)
+        await pilot.click("#view-delete")
+        await settle(pilot)
+        assert isinstance(again.screen, ViewScreen)  # Asked again first.
+        await pilot.click("#view-delete")
+        await settle(pilot)
+        print("DEBUG", "\n".join(screen_text(again)))
+        await until(pilot, lambda: not isinstance(again.screen, ViewScreen), "the form to close")
+        await settle(pilot)
+        assert "ours" not in [view.name for view in again._views]
+        assert again._view_shown() is None and isinstance(again.folder, Folder)
+    with closing(open_vault(demo_mailbox.vault_root).open_db()) as vault_db:
+        names = [row[0] for row in vault_db.execute("SELECT name FROM views ORDER BY id")]
+    assert names == ["Needs reply", "Starred", "Attachments"]
+
+
+async def test_a_view_that_cant_be_saved_says_why_and_saves_nothing(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """A query that doesn't read, or a name another view has, is said in the form, which stays
+    open; Esc closes it, saving nothing."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await pilot.press("N")
+        await settle(pilot)
+        screen = app.screen
+        assert isinstance(screen, ViewScreen)
+        await pilot.press(*"odd", "enter", *"is:nonsense", "enter")
+        await settle(pilot)
+        said = "\n".join(screen_text(app))
+        assert "Can't read the query: is: can't be" in said
+        screen.query_one("#view-name", Input).value = "starred"
+        screen.query_one("#view-query", Input).value = "is:unread"
+        await pilot.press("enter")
+        await until(
+            pilot,
+            lambda: 'There is a view called "starred" already' in "\n".join(screen_text(app)),
+            "the clash to be said",
+        )
+        await pilot.press("escape")
+        await settle(pilot)
+        assert not isinstance(app.screen, ViewScreen)
+        assert [view.name for view in app._views] == ["Needs reply", "Starred", "Attachments"]

@@ -194,7 +194,7 @@ def test_a_colon_after_anything_but_letters_is_text() -> None:
         ("after:2026-02-30", 'not "2026-02-30"', 0),
         ("after:2026-1-5", 'not "2026-1-5"', 0),
         ("after:26-01-05", 'not "26-01-05"', 0),
-        ("after:30", 'or a time ago in days, weeks, months or years, such as after:30d', 0),
+        ("after:30", "or a time ago in days, weeks, months or years, such as after:30d", 0),
         ("after:30h", 'not "30h"', 0),
         ("before:-7d", 'not "-7d"', 0),
         ("after:1234567d", 'not "1234567d"', 0),
