@@ -211,3 +211,36 @@ def test_the_keys_screen(demo_mailbox: DemoMailbox, snap_compare: Callable[..., 
         await pilot.pause()
 
     assert snap_compare(app_on(demo_mailbox), terminal_size=SIZE, run_before=open_keys)
+
+
+def test_all_inboxes(demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool]) -> None:
+    """``g a`` (#12): every account's INBOX in one list, newest first, each row marked under its
+    state in its account's color; the counts added up above it; All Inboxes under the
+    sidebar's cursor, below the saved views."""
+
+    async def open_all_inboxes(pilot: Pilot[None]) -> None:
+        await settle(pilot)
+        await pilot.press("g", "a")
+        await settle(pilot)
+
+    assert snap_compare(app_on(demo_mailbox), terminal_size=SIZE, run_before=open_all_inboxes)
+
+
+def test_saving_a_search_as_a_view(
+    demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool]
+) -> None:
+    """``N`` over a search (#12): the form that saves it as a view, with its query, and a name
+    typed."""
+
+    async def save_the_search(pilot: Pilot[None]) -> None:
+        await settle(pilot)
+        await pilot.press("slash", *"from:me", "enter")
+        await settle(pilot)
+        await pilot.press("N")
+        await pilot.pause()
+        await pilot.press(*"Mine")
+        for field in pilot.app.screen.query(Input):
+            field.cursor_blink = False  # Else the cursor shows or not by the time.
+        await pilot.pause()
+
+    assert snap_compare(app_on(demo_mailbox), terminal_size=SIZE, run_before=save_the_search)
