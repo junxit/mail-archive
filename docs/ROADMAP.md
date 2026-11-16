@@ -70,11 +70,11 @@ Read your mail, keep your mail, with nothing able to change a server. Exit crite
 | [#7](https://github.com/junxit/mail-archive/issues/7) | TUI: panes, message list and keys | [#5](https://github.com/junxit/mail-archive/issues/5), [#6](https://github.com/junxit/mail-archive/issues/6) | [#8](https://github.com/junxit/mail-archive/issues/8), [#29](https://github.com/junxit/mail-archive/issues/29), [#30](https://github.com/junxit/mail-archive/issues/30), [#91](https://github.com/junxit/mail-archive/issues/91), [#92](https://github.com/junxit/mail-archive/issues/92), [#93](https://github.com/junxit/mail-archive/issues/93), [#94](https://github.com/junxit/mail-archive/issues/94) |
 | [#29](https://github.com/junxit/mail-archive/issues/29) | TUI actions: archive, search and sync | [#7](https://github.com/junxit/mail-archive/issues/7) | [#9](https://github.com/junxit/mail-archive/issues/9), [#13](https://github.com/junxit/mail-archive/issues/13) |
 | [#30](https://github.com/junxit/mail-archive/issues/30) | TUI: settings, add-account, light theme, glyph sets and narrow layout | [#7](https://github.com/junxit/mail-archive/issues/7) | [#34](https://github.com/junxit/mail-archive/issues/34) |
-| [#8](https://github.com/junxit/mail-archive/issues/8) | Reader: MIME rendering, links and attachments | [#7](https://github.com/junxit/mail-archive/issues/7) | [#9](https://github.com/junxit/mail-archive/issues/9), [#10](https://github.com/junxit/mail-archive/issues/10), [#21](https://github.com/junxit/mail-archive/issues/21), [#33](https://github.com/junxit/mail-archive/issues/33) |
+| [#8](https://github.com/junxit/mail-archive/issues/8) | Reader: MIME rendering, links and attachments | [#7](https://github.com/junxit/mail-archive/issues/7) | [#9](https://github.com/junxit/mail-archive/issues/9), [#10](https://github.com/junxit/mail-archive/issues/10), [#21](https://github.com/junxit/mail-archive/issues/21), [#33](https://github.com/junxit/mail-archive/issues/33), [#113](https://github.com/junxit/mail-archive/issues/113) |
 
 ### Phase 2: Everyday client (P1)
 
-Another try at unreadable headers, a check that a new vault's drive is mounted, matching renumbered or moved mail by its bytes, follow-ups to the demo, the archive and the TUI, the vault bin, server writes, conversations, Explorer, unified inbox and views, live updates and auto-detection. Exit criteria: [PLAN §7](PLAN.md#7-roadmap). Rows are in build order.
+Another try at unreadable headers, a check that a new vault's drive is mounted, matching renumbered or moved mail by its bytes, follow-ups to the demo, the archive, search and the TUI, the vault bin, server writes, conversations and their follow-ups, Explorer, unified inbox and views, live updates and their follow-up, and auto-detection. Exit criteria: [PLAN §7](PLAN.md#7-roadmap). Rows are in build order.
 
 | # | Ticket | Builds on | Unblocks |
 |---|---|---|---|
@@ -84,17 +84,22 @@ Another try at unreadable headers, a check that a new vault's drive is mounted, 
 | [#89](https://github.com/junxit/mail-archive/issues/89) | Demo: skip the mount check for the demo's own vault | [#5](https://github.com/junxit/mail-archive/issues/5), [#66](https://github.com/junxit/mail-archive/issues/66) | nothing yet |
 | [#90](https://github.com/junxit/mail-archive/issues/90) | Archive: write no second file for mail already in the vault | [#78](https://github.com/junxit/mail-archive/issues/78) | nothing yet |
 | [#91](https://github.com/junxit/mail-archive/issues/91) | TUI: remember the scope switch | [#7](https://github.com/junxit/mail-archive/issues/7) | nothing yet |
-| [#92](https://github.com/junxit/mail-archive/issues/92) | TUI: list retired accounts' archived mail | [#7](https://github.com/junxit/mail-archive/issues/7) | nothing yet |
+| [#92](https://github.com/junxit/mail-archive/issues/92) | TUI: list retired accounts' archived mail | [#7](https://github.com/junxit/mail-archive/issues/7) | [#116](https://github.com/junxit/mail-archive/issues/116) |
 | [#93](https://github.com/junxit/mail-archive/issues/93) | TUI: exit when the terminal goes away without a hangup | [#7](https://github.com/junxit/mail-archive/issues/7) | nothing yet |
 | [#94](https://github.com/junxit/mail-archive/issues/94) | TUI: show sender and subject for vault copies the cache doesn't know | [#6](https://github.com/junxit/mail-archive/issues/6), [#7](https://github.com/junxit/mail-archive/issues/7) | nothing yet |
+| [#113](https://github.com/junxit/mail-archive/issues/113) | Search: index opened mail without locking vault.db | [#8](https://github.com/junxit/mail-archive/issues/8) | nothing yet |
 | [#33](https://github.com/junxit/mail-archive/issues/33) | Vault bin: remove from vault, restore and purge | [#8](https://github.com/junxit/mail-archive/issues/8) | [#9](https://github.com/junxit/mail-archive/issues/9), [#20](https://github.com/junxit/mail-archive/issues/20) |
 | [#9](https://github.com/junxit/mail-archive/issues/9) | Server writes: flags, move, delete, append and undo | [#8](https://github.com/junxit/mail-archive/issues/8), [#29](https://github.com/junxit/mail-archive/issues/29), [#33](https://github.com/junxit/mail-archive/issues/33) | [#14](https://github.com/junxit/mail-archive/issues/14), [#18](https://github.com/junxit/mail-archive/issues/18) |
-| [#10](https://github.com/junxit/mail-archive/issues/10) | Conversations: JWZ threading and thread view | [#8](https://github.com/junxit/mail-archive/issues/8) | [#11](https://github.com/junxit/mail-archive/issues/11), [#12](https://github.com/junxit/mail-archive/issues/12), [#19](https://github.com/junxit/mail-archive/issues/19), [#22](https://github.com/junxit/mail-archive/issues/22), [#103](https://github.com/junxit/mail-archive/issues/103), [#104](https://github.com/junxit/mail-archive/issues/104) |
+| [#10](https://github.com/junxit/mail-archive/issues/10) | Conversations: JWZ threading and thread view | [#8](https://github.com/junxit/mail-archive/issues/8) | [#11](https://github.com/junxit/mail-archive/issues/11), [#12](https://github.com/junxit/mail-archive/issues/12), [#19](https://github.com/junxit/mail-archive/issues/19), [#22](https://github.com/junxit/mail-archive/issues/22), [#103](https://github.com/junxit/mail-archive/issues/103), [#104](https://github.com/junxit/mail-archive/issues/104), [#114](https://github.com/junxit/mail-archive/issues/114), [#115](https://github.com/junxit/mail-archive/issues/115), [#116](https://github.com/junxit/mail-archive/issues/116) |
 | [#11](https://github.com/junxit/mail-archive/issues/11) | Explorer: browse by date, sender and conversation | [#10](https://github.com/junxit/mail-archive/issues/10) | nothing yet |
 | [#12](https://github.com/junxit/mail-archive/issues/12) | Unified inbox, account colors and saved views | [#10](https://github.com/junxit/mail-archive/issues/10) | [#17](https://github.com/junxit/mail-archive/issues/17), [#23](https://github.com/junxit/mail-archive/issues/23), [#32](https://github.com/junxit/mail-archive/issues/32) |
 | [#103](https://github.com/junxit/mail-archive/issues/103) | Conversations: thread vault copies the header cache has no row for | [#10](https://github.com/junxit/mail-archive/issues/10) | nothing yet |
-| [#13](https://github.com/junxit/mail-archive/issues/13) | Live updates: IDLE and periodic sync | [#29](https://github.com/junxit/mail-archive/issues/29) | [#25](https://github.com/junxit/mail-archive/issues/25) |
-| [#34](https://github.com/junxit/mail-archive/issues/34) | Server auto-detection | [#30](https://github.com/junxit/mail-archive/issues/30) | nothing yet |
+| [#114](https://github.com/junxit/mail-archive/issues/114) | Conversations: build a long thread's cards lazily | [#10](https://github.com/junxit/mail-archive/issues/10) | nothing yet |
+| [#115](https://github.com/junxit/mail-archive/issues/115) | TUI: shorten garbage-collection pauses on the UI thread | [#10](https://github.com/junxit/mail-archive/issues/10) | nothing yet |
+| [#116](https://github.com/junxit/mail-archive/issues/116) | Retired accounts: search and threads from the vault alone | [#10](https://github.com/junxit/mail-archive/issues/10), [#92](https://github.com/junxit/mail-archive/issues/92) | nothing yet |
+| [#13](https://github.com/junxit/mail-archive/issues/13) | Live updates: IDLE and periodic sync | [#29](https://github.com/junxit/mail-archive/issues/29) | [#25](https://github.com/junxit/mail-archive/issues/25), [#112](https://github.com/junxit/mail-archive/issues/112) |
+| [#112](https://github.com/junxit/mail-archive/issues/112) | Live updates: skip a refused login, own threads for watchers | [#13](https://github.com/junxit/mail-archive/issues/13) | nothing yet |
+| [#34](https://github.com/junxit/mail-archive/issues/34) | Server auto-detection | [#30](https://github.com/junxit/mail-archive/issues/30) | [#107](https://github.com/junxit/mail-archive/issues/107) |
 
 ### Phase 3: Clear the server safely (P1)
 
@@ -110,11 +115,12 @@ The journaled archive & delete engine, bulk operations, the backup mirror, expor
 
 ### Phase 4: Compose (P1)
 
-Identities, SMTP and the outbox with undo send; compose and reply; drafts. Exit criteria: [PLAN §7](PLAN.md#7-roadmap). Rows are in build order.
+Identities, SMTP and the outbox with undo send; SMTP auto-detection; compose and reply; drafts. Exit criteria: [PLAN §7](PLAN.md#7-roadmap). Rows are in build order.
 
 | # | Ticket | Builds on | Unblocks |
 |---|---|---|---|
-| [#18](https://github.com/junxit/mail-archive/issues/18) | Identities, SMTP and the outbox | [#9](https://github.com/junxit/mail-archive/issues/9) | [#19](https://github.com/junxit/mail-archive/issues/19), [#26](https://github.com/junxit/mail-archive/issues/26) |
+| [#18](https://github.com/junxit/mail-archive/issues/18) | Identities, SMTP and the outbox | [#9](https://github.com/junxit/mail-archive/issues/9) | [#19](https://github.com/junxit/mail-archive/issues/19), [#26](https://github.com/junxit/mail-archive/issues/26), [#107](https://github.com/junxit/mail-archive/issues/107) |
+| [#107](https://github.com/junxit/mail-archive/issues/107) | Auto-detect SMTP servers | [#18](https://github.com/junxit/mail-archive/issues/18), [#34](https://github.com/junxit/mail-archive/issues/34) | nothing yet |
 | [#19](https://github.com/junxit/mail-archive/issues/19) | Compose, reply and forward | [#10](https://github.com/junxit/mail-archive/issues/10), [#18](https://github.com/junxit/mail-archive/issues/18) | [#20](https://github.com/junxit/mail-archive/issues/20), [#24](https://github.com/junxit/mail-archive/issues/24) |
 | [#20](https://github.com/junxit/mail-archive/issues/20) | Drafts | [#19](https://github.com/junxit/mail-archive/issues/19), [#33](https://github.com/junxit/mail-archive/issues/33) | nothing yet |
 
@@ -171,14 +177,19 @@ flowchart LR
         T92["92. Retired accounts in the sidebar"]
         T93["93. Exit when the terminal goes away"]
         T94["94. Index vault files at TUI start"]
+        T113["113. Index opened mail without vault.db's lock"]
         T33["33. Vault bin"]
         T9["9. Server writes"]
         T10["10. Conversations"]
         T11["11. Explorer"]
         T12["12. Unified inbox and views"]
         T13["13. Live updates"]
+        T112["112. Refused logins, watchers' threads"]
         T34["34. Server auto-detection"]
         T103["103. Vault copies in their threads"]
+        T114["114. Long threads' cards made lazily"]
+        T115["115. Shorter collection pauses"]
+        T116["116. Retired accounts' search and threads"]
     end
     subgraph Phase3["Phase 3: Clear the server safely"]
         T14["14. Archive and delete engine"]
@@ -189,6 +200,7 @@ flowchart LR
     end
     subgraph Phase4["Phase 4: Compose"]
         T18["18. SMTP and outbox"]
+        T107["107. SMTP auto-detection"]
         T19["19. Compose"]
         T20["20. Drafts"]
     end
@@ -227,7 +239,12 @@ flowchart LR
     T10 --> T12
     T10 --> T103
     T10 --> T104
+    T10 --> T114
+    T10 --> T115
+    T10 --> T116
+    T92 --> T116
     T29 --> T13
+    T13 --> T112
     T9 --> T14
     T14 --> T15
     T15 --> T16
@@ -251,10 +268,13 @@ flowchart LR
     T7 --> T93
     T6 --> T94
     T7 --> T94
+    T8 --> T113
     T14 --> T31
     T12 --> T32
     T8 --> T33
     T30 --> T34
+    T18 --> T107
+    T34 --> T107
     T28 --> T44
     T28 --> T46
     T28 --> T47
@@ -296,9 +316,9 @@ login, builds on #55 and #62, so it can start once #62 is merged.
 |---|---|
 | Server writes and safe deletion | #33 → #9 (also needs #29) → #14 → #15 → #16; #14 → #31 |
 | Compose | #9 → #18 → #19 (also needs #10) → #20 (also needs #33) |
-| Conversations and views | #10 → #11, #12 and #103; #12 → #17, #23 and #32 |
-| Live updates | #13 (after #29) → #25 |
-| Account setup | #34, after #30 |
+| Conversations and views | #10 → #11, #12, #103, #114, #115 and #116 (also needs #92); #12 → #17, #23 and #32 |
+| Live updates | #13 (after #29) → #25 and #112 |
+| Account setup | #34, after #30 → #107 (also needs #18) |
 | Extras that need only Phase 1 or #10 | #21 after #8, #22 and #104 after #10 |
 | The rest of Phase 5 | #24 after #19, #26 after #18 |
 
@@ -326,6 +346,9 @@ merged, before Phase 1 is done. #94, which indexes the vault files that aren't i
 the TUI starts, so that every vault copy shows its sender and subject, builds on #6 and #7, so it
 can start once both are merged, before Phase 1 is done.
 
+#113, which indexes an opened message for search without taking `vault.db`'s write lock, builds
+only on #8, so it can start once #8 is merged, before Phase 1 is done.
+
 **Phases are milestones, not gates.** A ticket can start as soon as everything it builds on is
 merged. A phase is done only when its manual checks (below) pass.
 
@@ -334,7 +357,9 @@ merged. A phase is done only when its manual checks (below) pass.
 - Tickets that change the same screens are safer in sequence:
   - #29 and #30 both extend #7's app;
   - #11 and #12 both change the sidebar and the message list;
-  - #56 and #57 both change what `mail-archive sync` prints.
+  - #56 and #57 both change what `mail-archive sync` prints;
+  - #103 and #116 both change how the list gathers vault copies into conversations;
+  - #114 and #115 both change the thread view's cards.
 
 ## How a step gets done
 
