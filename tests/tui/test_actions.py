@@ -229,12 +229,18 @@ async def key(app: MailArchiveApp, name: str, done: Callable[[], bool], within: 
 
 
 async def to_folder(pilot: Pilot[None], app: MailArchiveApp, account: str, name: str) -> None:
-    """Move the sidebar's cursor to a folder, which opens it; the sidebar keeps the focus."""
+    """Move the sidebar's cursor to a folder, which opens it; the sidebar keeps the focus. The
+    account's own row opens its last folder too (#12), so the cursor must be on the folder."""
     await pilot.press("h")
+    sidebar = app.query_one(Sidebar)
     for step in ("j", "k"):
         for _ in range(60):
-            folder = app.folder
-            if isinstance(folder, Folder) and (folder.account, folder.name) == (account, name):
+            folder, node = app.folder, sidebar.cursor_node
+            under = node.data if node is not None else None
+            if all(
+                isinstance(each, Folder) and (each.account, each.name) == (account, name)
+                for each in (folder, under)
+            ):
                 assert isinstance(app.focused, Sidebar)
                 return
             await pilot.press(step)
@@ -716,9 +722,10 @@ def _audit(event: str, args: tuple[object, ...]) -> None:
 async def test_no_handler_blocks_the_ui_thread_for_more_than_50_ms(
     big: DemoMailbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Through an archive, a search, a sync, a cancel, moving about and the refreshes they
-    bring, the UI thread opens no file, socket or database (D6), and no callback of its event
-    loop, a handler or the drawing that follows, takes more than 50 ms of its time.
+    """Through an archive, a search, a sync, a cancel, moving about, All Inboxes, saved views
+    and the refreshes they bring, the UI thread opens no file, socket or database (D6), and no
+    callback of its event loop, a handler or the drawing that follows, takes more than 50 ms of
+    its time.
 
     Time is the UI thread's own CPU time, which waiting for the GIL doesn't count: the jobs'
     threads hold it in turn. Garbage collection is held off while the test watches, since a
@@ -776,6 +783,9 @@ async def test_no_handler_blocks_the_ui_thread_for_more_than_50_ms(
                 await until(pilot, lambda: not app.jobs, "the jobs")
                 await settle(pilot)
                 await pilot.press("question_mark", "escape", "tab", "tab", "tab", "h", "j", "k")
+                await settle(pilot)
+                # All Inboxes, then two saved views from the top of the sidebar (#12).
+                await pilot.press("g", "a", "l", "j", "pagedown", "pageup", "h", "home", "j", "j")
                 await settle(pilot)
             finally:
                 watched, _watched = _watched, None

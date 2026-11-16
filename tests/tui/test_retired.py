@@ -129,12 +129,22 @@ def folder_node(app: MailArchiveApp, account: str, name: str) -> TreeNode[NodeDa
 
 
 async def open_in_sidebar(pilot: Pilot[None], app: MailArchiveApp, account: str, name: str) -> None:
-    """Go down the sidebar with j, from the top, until a folder opens: as a person would."""
-    await pilot.press("h", "home")
+    """Go down the sidebar with j, from All Inboxes, until a folder opens with the cursor on it:
+    as a person would. All Inboxes is below the saved views (#12), each of which runs a search,
+    and the first search indexes the vault for search. The account's own row opens its last
+    folder too, the cursor staying on the row."""
+    await pilot.press("h")
+    sidebar = app.query_one(Sidebar)
+    assert sidebar._inboxes_node is not None
+    sidebar.move_cursor(sidebar._inboxes_node)
     await settle(pilot)
     for _ in range(80):
-        folder = app.folder
-        if isinstance(folder, Folder) and (folder.account, folder.name) == (account, name):
+        folder, node = app.folder, sidebar.cursor_node
+        under = node.data if node is not None else None
+        if all(
+            isinstance(each, Folder) and (each.account, each.name) == (account, name)
+            for each in (folder, under)
+        ):
             return
         await pilot.press("j")
         await settle(pilot)

@@ -12,7 +12,7 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 
 from rich.segment import Segment
-from textual.widgets import Input
+from textual.widgets import Button, Input
 
 from mail_archive.core import listing
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
@@ -79,7 +79,7 @@ async def test_all_inboxes_merges_every_inbox_and_marks_each_row_in_its_accounts
         assert {row.account for row in wanted} == {"personal", "work"}
         colors = {account.id: account.color for account in app.config.accounts}
         assert marks(messages, 12) == [colors[row.account or ""] for row in wanted[:12]]
-        assert app.query_one("#list-pane").border_title.plain == "All Inboxes"
+        assert app.query_one("#list-pane").border_title == "All Inboxes"
         sidebar = app.query_one(Sidebar)
         node = sidebar.cursor_node
         assert node is not None and isinstance(node.data, AllInboxes)
@@ -158,6 +158,9 @@ async def test_each_account_comes_back_to_the_folder_left_in_it(demo_mailbox: De
         folder = again.folder
         assert isinstance(folder, Folder) and (folder.account, folder.name) == ("work", "Sent")
         assert sidebar.cursor_node is row
+        again.refresh_mail()  # As after a sync: the folder is read again, the cursor stays.
+        await settle(pilot)
+        assert sidebar.cursor_node is row
         await pilot.press("j")  # On to the account's first folder, which opens.
         await settle(pilot)
         assert isinstance(again.folder, Folder) and again.folder.name == "INBOX"
@@ -188,7 +191,7 @@ async def test_saved_views_run_through_search_and_again_after_a_sync(
         await settle(pilot)
         view = app._view_shown()
         assert view is not None and view.query == "is:starred"
-        assert app.query_one("#list-pane").border_title.plain == "Starred"
+        assert app.query_one("#list-pane").border_title == "Starred"
         messages = app.query_one(MessageList)
         with reading(demo_mailbox) as cache:
             found = listing.found(
@@ -256,12 +259,13 @@ async def test_views_are_saved_edited_and_deleted_and_survive_a_restart(
 
         await pilot.press("E")
         await settle(pilot)
+        delete = again.screen.query_one("#view-delete", Button)
         await pilot.click("#view-delete")
         await settle(pilot)
         assert isinstance(again.screen, ViewScreen)  # Asked again first.
+        # A button ignores a click while it still shows the last one, as a double click.
+        await until(pilot, lambda: not delete.has_class("-active"), "the first press to end")
         await pilot.click("#view-delete")
-        await settle(pilot)
-        print("DEBUG", "\n".join(screen_text(again)))
         await until(pilot, lambda: not isinstance(again.screen, ViewScreen), "the form to close")
         await settle(pilot)
         assert "ours" not in [view.name for view in again._views]
