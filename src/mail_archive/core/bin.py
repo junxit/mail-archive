@@ -37,12 +37,14 @@ same bytes, which D2 says the vault holds once.
 **Purging** (:func:`purge`) deletes the entries that have waited for the retention period its
 caller gives, ``bin_retention_days`` in the config (30 days by default), oldest first, and stops
 at a deadline, as the TUI's purge at startup asks, leaving the rest for next time.
+Each entry is marked ``purging`` before its file goes, so a crash there is finished too.
 :func:`_delete` is the only code in mail-archive that deletes a file of the vault's, and it holds
 its only delete call. It deletes a regular file only, below ``.bin/<id>/``, reached from
 ``.bin/`` a directory at a time and never through a symbolic link, so nothing outside ``.bin/``
-can be reached; then the directories that leave empty, up to ``.bin/<id>/``. Its only callers
-are the purge, and the clearing of a copy :func:`put_bytes` was writing when it failed or a
-crash cut it short, which never became an entry.
+can be reached; :func:`_prune` then removes the directories that leaves empty, up to
+``.bin/<id>/``. The only callers of :func:`_delete` are the purge, and the clearing of a copy
+:func:`put_bytes` was writing when it failed or a crash cut it short, which never became an
+entry.
 
 The caller holds :func:`~mail_archive.core.vault.vault_lock` around each operation here that
 changes the vault, as for archiving. Nothing here writes to a server. Paths and what files say
