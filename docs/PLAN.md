@@ -248,8 +248,8 @@ mail-archive/
 │       │                       reader, body (its folds, which the thread and chat views
 │       │                       share), thread (the thread view), status_bar
 │       └── screens/            help, links, source, attachments, settings, add_account, view
-│                               (a saved view's form), removal; later bulk, explorer, compose, chat,
-│                               insights
+│                               (a saved view's form), removal; later bulk, explorer, compose,
+│                               chat, insights
 └── tests/  core/  demo/  contract/  integration/  tui/  bench/
 ```
 
