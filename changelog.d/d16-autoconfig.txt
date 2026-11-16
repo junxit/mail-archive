@@ -1,0 +1,1 @@
+- Changed: D16 lets server auto-detection ask the provider's own autoconfig server too, and only when the user starts it (#34)
