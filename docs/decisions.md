@@ -339,12 +339,16 @@ list, `space` selects.
 - No telemetry, and no account with us.
 - The only network peers are the user's mail servers, plus a few that each feature names
   explicitly:
-  - DNS and the Mozilla ISPDB, for server auto-detection;
+  - DNS, the Mozilla ISPDB and the provider's own autoconfig server (`autoconfig.<domain>`),
+    for server auto-detection. A look-up runs only when the user starts it, names each service
+    before asking it, and never sends the address;
   - DNS, for local DKIM checks, which are off by default (#21);
   - identity providers, for OAuth;
   - a link the user chooses to open.
 - Logs never contain credentials or message contents, and addresses are hashed at the default
   log level.
+- Changed 2026-11-16, for #34, as the owner approved. Auto-detection used to ask DNS and the
+  ISPDB alone; a provider's own autoconfig server also finds servers the ISPDB doesn't list.
 
 ## D17. License and platforms
 
