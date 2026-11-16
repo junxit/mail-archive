@@ -21,11 +21,13 @@ import tracemalloc
 from collections.abc import Iterator
 from contextlib import closing
 from datetime import UTC
+from pathlib import Path
 
 import pytest
 
 from mail_archive.config import load_config
 from mail_archive.core import listing
+from mail_archive.core import search as search_module
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
 from mail_archive.core.listing import Scope
 from mail_archive.core.state import Place, attach_vault
@@ -77,7 +79,7 @@ def cache(corpus: Corpus) -> Iterator[sqlite3.Connection]:
 
 def app_on(corpus: Corpus) -> MailArchiveApp:
     """The app on the corpus, with the tests' clock, and no live updates: the corpus has no
-    server."""
+    server. It indexes at the start (#94), as a run of ``mail-archive`` does."""
     backends = corpus.backends
     config = load_config(backends.config_path, default_vault=backends.default_vault, required=True)
     return MailArchiveApp(backends, config, now=lambda: NOW, tz=UTC, live=False)
@@ -227,11 +229,20 @@ async def test_memory_stays_flat_however_far_the_list_scrolls(
 
 
 async def test_with_a_warm_cache_the_main_screen_is_painted_in_under_a_second(
-    corpus: Corpus, capsys: pytest.CaptureFixture[str]
+    corpus: Corpus, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """From the app's start to its main screen painted: the sidebar filled, the folder's
     first page drawn, the reader showing its first message, and the header's counts. The
-    first run warms the cache; the next five are timed."""
+    first run warms the cache; the next five are timed. Each start's indexing (#94) runs, and
+    finds nothing to index, so it reads no vault file."""
+    reads: list[Path] = []
+    real_read = search_module.read_file
+
+    def read_file(path: Path) -> bytes:
+        reads.append(path)
+        return real_read(path)
+
+    monkeypatch.setattr(search_module, "read_file", read_file)
     timings: dict[str, list[float]] = {"first page": [], "everything, counts included": []}
     for run in range(6):
         started = time.perf_counter()
@@ -244,6 +255,7 @@ async def test_with_a_warm_cache_the_main_screen_is_painted_in_under_a_second(
             first = time.perf_counter() - started
             await settle(pilot, seconds=60)
             everything = time.perf_counter() - started
+            assert app._indexed, "the start's indexing didn't run"
         if run:
             timings["first page"].append(first)
             timings["everything, counts included"].append(everything)
@@ -256,6 +268,7 @@ async def test_with_a_warm_cache_the_main_screen_is_painted_in_under_a_second(
             )
     for name, runs in timings.items():
         assert max(runs) < STARTUP_TARGET, name
+    assert reads == []
 
 
 def test_the_corpus_is_one_folder_with_every_state(cache: sqlite3.Connection) -> None:

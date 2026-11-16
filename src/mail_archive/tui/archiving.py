@@ -279,8 +279,11 @@ def _said(
 
 def index(reporter: Reporter, backends: Backends, vault_root: Path) -> None:
     """Index the archived mail that isn't indexed yet, for search: a job's body, which the
-    TUI's first search starts, as ``mail-archive search`` indexes before it searches. It does
-    nothing while there is no vault.
+    TUI starts once its first folder is open (#94), as ``mail-archive search`` indexes before
+    it searches, and a search starts again once an indexing was stopped. A vault copy the
+    header cache has no row for takes its sender and subject from what this indexes. It reads
+    only vault files, and none when nothing needs indexing; it does nothing while there is no
+    vault.
 
     Args:
         reporter: The job's reporter.

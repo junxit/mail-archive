@@ -981,10 +981,24 @@ message from a label folder only removes the label, so the mail stays in All Mai
   backends have no look-ups, offers neither.
 - **Search** (`/`) opens a box above the list; the query runs on the data thread over every
   account, and the newest 400 hits fill the list in place of the folder until `Esc`.
+- **Indexing at the start (#94).** Once the first folder is open, the TUI indexes the vault
+  files not indexed yet, HTML parts' text included, as `mail-archive search` does before it
+  searches (`index_vault()`, §5.4): a job on a thread worker of its own, not the data thread's,
+  so the list answers while it runs, and the first folder shows before it is done. A vault copy
+  takes its sender and subject from its indexed body when the header cache has no row for it,
+  as after `rebuild-index`, whose folders have no names until a sync confirms them, or with a
+  new `cache.db`, a retired account's copies too (#92); each batch shows at the next refresh.
+  It reads vault files only, connects to no server, and rewrites no vault file (D2, D9). A start
+  with nothing to index reads no vault file, and reads nothing on the screen again (D15). A file
+  that can't be read is passed over and logged by its path, one notification says how many, and
+  the next start tries again. `ctrl+x` stops it after the batch in hand, as it does an archive's
+  indexing, and the next search indexes the rest; `q` and a hangup (#93) stop it the same way,
+  so the run ends at once, and the next start does the rest.
 - **Refresh.** Every 2 seconds the data thread compares both databases' `PRAGMA data_version`
   with the last look; when another connection has committed, as another process's sync or one
   of the TUI's own jobs, the sidebar's counts, the folder's header and the rows in view are
-  read again, the cursor staying on its message, and a search runs again.
+  read again, the cursor staying on its message, and a search runs again. An indexing job's end
+  reads again at once, but only if a database changed.
 - **Links are numbered** `[1]`, `[2]`, and so on. Opening one always shows the full URL and asks
   for confirmation. Phase 5 adds the warning when the link's text and target disagree.
 - **The reader** (`core/mime.py`, `core/opening.py`, #8) opens archived mail from its vault file,
