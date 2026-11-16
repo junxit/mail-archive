@@ -1783,7 +1783,7 @@ class MailArchiveApp(App[None]):
             )
             if fresh is not None:
                 self.folder = fresh
-                if shown is None:
+                if shown is None and not sidebar.on_account(fresh.account):
                     sidebar.show_folder(fresh)
         if self._search is not None:
             self._run_search(self._search, keep=True)

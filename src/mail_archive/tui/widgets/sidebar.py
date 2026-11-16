@@ -345,6 +345,22 @@ class Sidebar(Tree[NodeData]):
         node = self.cursor_node
         return node.data if node is not None and isinstance(node.data, View) else None
 
+    def on_account(self, account: str) -> bool:
+        """Whether the cursor is on an account's own row, which opens the account's last
+        folder and stays: the app then leaves it there as it reads the folder again.
+
+        Args:
+            account: The account's id.
+
+        Returns:
+            Whether it is.
+        """
+        node = self.cursor_node
+        data = node.data if node is not None else None
+        if isinstance(data, RetiredAccount):
+            return data.account == account
+        return isinstance(data, Account) and data.id == account
+
     def _move_to(self, node: TreeNode[NodeData]) -> None:
         """Move the cursor onto a node, unless it is there already."""
         if self.cursor_node is not node:
