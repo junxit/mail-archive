@@ -203,8 +203,11 @@ mail-archive/
 │   │   ├── locks.py            lock files: sync's per account, and the vault's
 │   │   ├── vault.py            file and folder names, atomic write, verify, doctor, rebuild-index
 │   │   ├── state.py            per-message state derivation
-│   │   ├── listing.py          the message list's pages, by keyset, per scope; sidebar folders
-│   │   ├── ui_state.py         the TUI's state on this machine, in cache.db: the scope switch (D19)
+│   │   ├── listing.py          the message list's pages, by keyset, per scope; sidebar folders;
+│   │   │                       several folders as one, such as All Inboxes
+│   │   ├── ui_state.py         the TUI's state on this machine, in cache.db: the scope switch,
+│   │   │                       each account's last folder (D19)
+│   │   ├── views.py            saved views: named queries, kept in vault.db
 │   │   ├── links.py            linking archived mail to the server's rows by its bytes, after a sweep
 │   │   ├── jobs.py             the job journal; journaled archive, delete, archive and delete
 │   │   ├── db.py               connections and the migration runner for vault.db and cache.db
@@ -236,8 +239,9 @@ mail-archive/
 │       ├── widgets/            sidebar, message_list (virtual), list_header, search_box,
 │       │                       reader, body (its folds, which the thread and chat views
 │       │                       share), thread (the thread view), status_bar
-│       └── screens/            help, links, source, attachments, settings, add_account; later
-│                               bulk, explorer, compose, chat, insights
+│       └── screens/            help, links, source, attachments, settings, add_account, view
+│                               (a saved view's form); later bulk, explorer, compose, chat,
+│                               insights
 └── tests/  core/  demo/  contract/  integration/  tui/  bench/
 ```
 
@@ -972,7 +976,8 @@ message from a label folder only removes the label, so the mail stays in All Mai
   `last_folder:<account id>` in `ui_state`, with the account as `last_account`, on the data
   thread, as the scope is. The TUI opens in that account's last folder, else the first INBOX;
   the cursor on an account's own row in the sidebar opens the account's last folder, else its
-  INBOX, and stays on the row. A folder the TUI opens on its own isn't kept.
+  INBOX, and stays on the row, where a refresh leaves it. A folder the TUI opens on its own,
+  All Inboxes and a view aren't kept.
 - **Saved views** (#12, `core/views.py`) are named queries, vault data kept in `vault.db`
   (vault migration 0006) so that they travel with the vault; a new `vault.db`, and the
   stand-in before there is one, start with Needs reply (`is:needs-reply after:30d`), Starred
@@ -1085,6 +1090,7 @@ MailVault's defaults are kept wherever a terminal can deliver them. All keys can
 | Open link N (or list them), save attachment, view source | click | `1`–`9` (`L` lists), `o`, `V` | 1 |
 | Switch pane, sync now, quit | click | `tab`/`h`/`l`, `ctrl+r`, `q` | 1 |
 | *TUI addition:* stop the archive or sync that runs | none | `ctrl+x` | 1 |
+| *TUI additions:* All Inboxes; save a view, edit or delete one | none listed | `g a`; `N`, `E` | 2 |
 
 Keys are scoped to the focused pane. In the reader, `space` and `Enter` toggle folds; in the
 list, `space` selects.

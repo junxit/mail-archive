@@ -5,6 +5,6 @@
 - Added: `after:` and `before:` take a time ago, as in `after:30d`, `before:2w`, `after:6m` or `before:1y`, counted back from today (#12)
 - Added: saved views under Views in the sidebar run through search and again after a sync; `N` saves one, `E` edits or deletes one (#12)
 - Added: vault migration 0006 keeps saved views in vault.db, starting with Needs reply, Starred and Attachments, so they travel with the vault (#12)
-- Added: the TUI opens in the folder it was left in, and an account's row opens its last folder, kept in cache.db's `ui_state` (#12)
+- Added: the TUI opens in the last folder opened, and an account's row in the sidebar opens its last folder, kept in cache.db's `ui_state` (#12)
 - Changed: search results and saved views mark each row with its account's color, as All Inboxes does (#12)
-- Changed: README.md and docs/PLAN.md (§6.1) describe All Inboxes, saved views, the new search terms and where the last folder is kept (#12)
+- Changed: README.md and docs/PLAN.md (§5.2, §6.1, §6.2) describe All Inboxes, views, their keys, the new search terms and where each is kept (#12)
