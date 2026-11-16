@@ -1,0 +1,1 @@
+- Added: follow-ups to the roadmap: #112 refused logins, #113 index lock, #114 long threads, #115 GC pauses, #116 retired search, #107 SMTP detection (follow-ups-2026-11-16)
