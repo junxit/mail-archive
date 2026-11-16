@@ -8,7 +8,8 @@ The user's copy is the product (docs/PLAN.md §1), so this module keeps three pr
 - **A file is never overwritten.** Archiving a message that is already in the vault finds the
   file there, checks that it holds the same bytes, and leaves it alone.
 - **A file is never renamed or deleted because a folder's UIDVALIDITY changed.** Nothing here
-  deletes a vault file at all: removal comes later, on request, through ``.bin/`` (#33).
+  deletes a vault file at all: removal is on request, through ``.bin/``
+  (:mod:`mail_archive.core.bin`, #33).
 
 **Layout** (docs/PLAN.md §5.3, D2 and D7)::
 
@@ -17,7 +18,7 @@ The user's copy is the product (docs/PLAN.md §1), so this module keeps three pr
     ├── vault.db                   custody records: core/migrations/vault/
     ├── Maildir/<account>/<folder>/cur/<uidvalidity>-<uid>:2,<FLAGS>.eml
     ├── Local/                     reserved, for mail that exists only here (#17, #18)
-    └── .bin/                      reserved, for the vault bin (#33)
+    └── .bin/                      the vault bin: what leaves the vault, until purged (#33)
 
 ``new/`` exists in every folder but stays empty, and ``tmp/`` holds a file only while it is
 being written.
@@ -3252,7 +3253,9 @@ def doctor(
 
     Each folder directory on disk is matched to its row as :func:`rebuild_index` matches it,
     so a disk that lists names decomposed, as HFS+, exFAT and FAT32 do, finds nothing wrong.
-    It only reads: nothing in the vault changes. The caller holds :func:`vault_lock`, so that
+    It reads ``Maildir/`` alone: the vault bin, ``.bin/``, is
+    :func:`mail_archive.core.bin.check`'s, which ``doctor`` reports apart (#33). It only reads:
+    nothing in the vault changes. The caller holds :func:`vault_lock`, so that
     an archive under way can't make a file look stray before its row is written.
 
     Args:

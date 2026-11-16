@@ -40,6 +40,7 @@ from mail_archive.tui import app as tui_app
 from mail_archive.tui import archiving, syncing
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.archiving import ArchiveRequest
+from mail_archive.tui.screens import Confirmation
 from mail_archive.tui.widgets.list_header import ListHeader
 from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.widgets.reader import ReaderPane
@@ -722,10 +723,10 @@ def _audit(event: str, args: tuple[object, ...]) -> None:
 async def test_no_handler_blocks_the_ui_thread_for_more_than_50_ms(
     big: DemoMailbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Through an archive, a search, a sync, a cancel, moving about, All Inboxes, saved views
-    and the refreshes they bring, the UI thread opens no file, socket or database (D6), and no
-    callback of its event loop, a handler or the drawing that follows, takes more than 50 ms of
-    its time.
+    """Through an archive, a search, a sync, a cancel, a removal from the vault, moving about,
+    All Inboxes, saved views and the refreshes they bring, the UI thread opens no file, socket
+    or database (D6), and no callback of its event loop, a handler or the drawing that follows,
+    takes more than 50 ms of its time.
 
     Time is the UI thread's own CPU time, which waiting for the GIL doesn't count: the jobs'
     threads hold it in turn. Garbage collection is held off while the test watches, since a
@@ -781,6 +782,22 @@ async def test_no_handler_blocks_the_ui_thread_for_more_than_50_ms(
                     await pilot.press("j", "k", "pagedown", "pageup")
                 await pilot.press("ctrl+x")
                 await until(pilot, lambda: not app.jobs, "the jobs")
+                await settle(pilot)
+                # R on the list's message (#33), yes to its question and, for the last copy, to
+                # the second; or, for mail that isn't in the vault, the note that says so.
+                app.query_one(MessageList).focus()
+                said = len(notes(app))
+                await pilot.press("R")
+                for _ in range(2):
+                    await until(
+                        pilot,
+                        lambda: isinstance(app.screen, Confirmation) or len(notes(app)) > said,
+                        "R's question or note",
+                    )
+                    if isinstance(app.screen, Confirmation):
+                        await settle(pilot)  # Drawn, so its Enter says yes.
+                        await pilot.press("enter")
+                await until(pilot, lambda: "remove" not in app.jobs, "the removal")
                 await settle(pilot)
                 await pilot.press("question_mark", "escape", "tab", "tab", "tab", "h", "j", "k")
                 await settle(pilot)

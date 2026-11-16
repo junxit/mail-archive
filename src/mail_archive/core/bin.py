@@ -1,0 +1,1244 @@
+"""The vault bin: what leaves the vault waits in ``<vault>/.bin/`` until it is purged (#33).
+
+Vault files are removed only on request, through ``.bin/`` (decisions D9, invariant 5). Three
+kinds of file wait there (D2, "The vault bin"), each an :class:`Entry` with its :class:`Reason`:
+
+- a file removed from the vault on request (:func:`remove`, or :func:`put` by its path), with
+  the ``vault.db`` row that recorded it;
+- a superseded draft revision (#20), through :func:`put`;
+- a copy of plain-deleted mail that was cached but never archived (#9), through
+  :func:`put_bytes`.
+
+**Where.** Each entry has a directory of its own, ``.bin/<id>/``, and below it the path the file
+had in the vault: ``Maildir/work/INBOX/cur/1700000001-5:2,S.eml`` waits as
+``.bin/12/Maildir/work/INBOX/cur/1700000001-5:2,S.eml``. Ids are never given twice, so a path
+removed twice, as mail archived again after it was removed, makes two entries that never meet.
+Each entry is a row of ``vault.db``'s ``bin`` table (vault migration 0006): its reason, its
+path, the size and sha256 of its bytes as they came in, when they came in, and the
+``messages`` row that recorded the file, with the ids of the ``job_items`` that linked that row.
+A file that holds the same bytes for several copies (D2, "Copies with the same bytes") is one
+row, which those items link, so removing it removes it for every copy it stands for.
+
+**Moving.** A file goes in and out by a rename within the vault's volume, and the directories
+on both sides are flushed to the disk, as the vault's writer flushes them (#4). The records
+change in the same step, in two transactions around the rename: the first marks the entry
+``moving`` or ``restoring``, and the second ends the move, taking the ``messages`` row out or
+putting it back. A crash between them leaves the mark, and :func:`recover`, which every
+operation here runs first, finishes or undoes the move by where the file is. A file is never in
+both places, nor, by this module's doing, in neither. Nothing here ever replaces a file: a
+rename goes ahead only once its target's name is checked to be free, under the vault's lock.
+
+**Restoring** (:func:`restore`) puts a file back at its path, and its row back as it was, under
+its old id while that is free, with the journal's links to it. It refuses, changing nothing,
+while the vault holds the message again: a file at its path, a row of its folder with its name
+or its UIDVALIDITY and UID, on Gmail one with its X-GM-MSGID, or a file of the account with the
+same bytes, which D2 says the vault holds once.
+
+**Purging** (:func:`purge`) deletes the entries that have waited for the retention period its
+caller gives, ``bin_retention_days`` in the config (30 days by default), oldest first, and stops
+at a deadline, as the TUI's purge at startup asks, leaving the rest for next time.
+:func:`_delete` is the only code in mail-archive that deletes a file of the vault's, and it holds
+its only delete call. It deletes a regular file only, below ``.bin/<id>/``, reached from
+``.bin/`` a directory at a time and never through a symbolic link, so nothing outside ``.bin/``
+can be reached; then the directories that leave empty, up to ``.bin/<id>/``. Its only callers
+are the purge, and the clearing of a copy :func:`put_bytes` was writing when it failed or a
+crash cut it short, which never became an entry.
+
+The caller holds :func:`~mail_archive.core.vault.vault_lock` around each operation here that
+changes the vault, as for archiving. Nothing here writes to a server. Paths and what files say
+are untrusted text (D20).
+
+Typical usage example:
+
+    with vault_lock(lock_dir, vault), closing(vault.open_db()) as vault_db:
+        entry = remove(vault, vault_db, message_row)
+        restore(vault, vault_db, entry.id)
+        purge(vault, vault_db, older_than=timedelta(days=30))
+"""
+
+import contextlib
+import dataclasses
+import email.parser
+import errno
+import hashlib
+import json
+import logging
+import os
+import re
+import sqlite3
+import stat
+import threading
+import time
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from email import policy
+from enum import StrEnum
+from pathlib import Path
+
+from mail_archive.core.db import transaction
+from mail_archive.core.vault import (
+    BIN,
+    LOCAL,
+    MAILDIR,
+    Vault,
+    _make_directories,
+    check_vault_present,
+    fsync_directory,
+    full_fsync,
+    sha256_file,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class Reason(StrEnum):
+    """Why a file is in the bin: the values ``vault.db`` records."""
+
+    REMOVED = "removed"
+    DRAFT = "draft"
+    DELETED = "deleted"
+
+
+#: What each reason says, for lists and notes.
+REASON_WORDS = {
+    Reason.REMOVED: "removed from the vault",
+    Reason.DRAFT: "a superseded draft revision",
+    Reason.DELETED: "a copy of deleted mail",
+}
+
+#: An entry's states: ``held`` while it waits; the others only between a move's two
+#: transactions, which :func:`recover` finishes or undoes.
+HELD, MOVING, RESTORING, PURGING = "held", "moving", "restoring", "purging"
+
+#: How much of a file :func:`describe` reads for its headers.
+_HEAD_BYTES = 64 * 1024
+
+#: A directory reached a level at a time, never through a symbolic link.
+_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+#: An account id, as D7 has them: the second level of a vault path names one.
+_ACCOUNT = re.compile(r"[a-z0-9][a-z0-9-]*")
+
+#: Where a message file's headers end.
+_HEADER_END = re.compile(rb"\r?\n\r?\n")
+
+_COLUMNS = (
+    "id, reason, state, account, path, size, sha256, removed_at, written, message_row, "
+    "message, links, note"
+)
+
+
+class BinError(Exception):
+    """A bin operation was refused, or couldn't be done; it says why, and what changed."""
+
+
+@dataclass(frozen=True, slots=True)
+class Entry:
+    """One file in the bin.
+
+    Attributes:
+        id: Its id, which names its directory, ``.bin/<id>/``.
+        reason: Why it is there.
+        state: :data:`HELD`, or the move a crash cut short.
+        account: The account it came from, when it came from one.
+        path: Where it was in the vault, relative to it, with ``/`` between levels: where
+            restoring puts it. Untrusted text (D20).
+        size: Its length in bytes, as it came in.
+        sha256: The sha256 of its bytes as they came in, in lowercase hex.
+        removed_at: When it came in, in Unix seconds.
+        written: Whether the bin wrote its bytes (:func:`put_bytes`), rather than moving it in.
+        message_row: The id of the ``messages`` row that recorded the file, if one did.
+        message: That row's columns, once it has left ``messages``; else None.
+        links: The ids of the ``job_items`` that linked that row.
+        note: What its caller said about it, if anything.
+    """
+
+    id: int
+    reason: Reason
+    state: str
+    account: str | None
+    path: str
+    size: int
+    sha256: str
+    removed_at: int
+    written: bool = False
+    message_row: int | None = None
+    message: Mapping[str, object] | None = None
+    links: tuple[int, ...] = ()
+    note: Mapping[str, object] | None = None
+
+    @property
+    def location(self) -> str:
+        """Where it waits, relative to the vault: ``.bin/<id>/<path>``."""
+        return f"{BIN}/{self.id}/{self.path}"
+
+    def purge_after(self, retention: timedelta) -> datetime:
+        """Say when it may be purged.
+
+        Args:
+            retention: How long the bin keeps a file.
+
+        Returns:
+            The time, in UTC.
+        """
+        return datetime.fromtimestamp(self.removed_at, UTC) + retention
+
+
+@dataclass(frozen=True, slots=True)
+class Restored:
+    """What :func:`restore` put back.
+
+    Attributes:
+        entry: The entry, which has left the bin.
+        message_row: The ``messages`` row it put back, if the file had one: its old id while
+            that was free, else a new one.
+    """
+
+    entry: Entry
+    message_row: int | None
+
+
+@dataclass(slots=True)
+class PurgeReport:
+    """What :func:`purge` did.
+
+    Attributes:
+        purged: The entries it deleted.
+        left: How many more were due, which its deadline, or a request to stop, left for
+            the next purge.
+        failed: The entries it couldn't delete, each with why; they stay, to be tried again.
+    """
+
+    purged: list[Entry] = field(default_factory=list)
+    left: int = 0
+    failed: list[tuple[Entry, str]] = field(default_factory=list)
+
+    @property
+    def bytes(self) -> int:
+        """How many bytes it deleted."""
+        return sum(entry.size for entry in self.purged)
+
+
+@dataclass(slots=True)
+class BinCheck:
+    """What :func:`check` found in the bin, for ``doctor``. Paths are untrusted (D20).
+
+    Attributes:
+        entries: Every entry, oldest first.
+        missing: Held entries whose file isn't in the bin.
+        changed: Held entries whose bytes are no longer those that came in.
+        unsettled: Entries a crash left between a move's two transactions; the next bin
+            operation finishes or undoes each.
+        strays: Files under ``.bin/`` that no entry names, relative to the vault.
+    """
+
+    entries: list[Entry] = field(default_factory=list)
+    missing: list[Entry] = field(default_factory=list)
+    changed: list[Entry] = field(default_factory=list)
+    unsettled: list[Entry] = field(default_factory=list)
+    strays: list[str] = field(default_factory=list)
+
+    @property
+    def bytes(self) -> int:
+        """How many bytes the entries hold."""
+        return sum(entry.size for entry in self.entries)
+
+    @property
+    def problems(self) -> int:
+        """How many missing, changed and stray files there are."""
+        return len(self.missing) + len(self.changed) + len(self.strays)
+
+
+# --- Paths ------------------------------------------------------------------------------------
+
+
+def _now() -> datetime:
+    """Tell the time.
+
+    Returns:
+        The current time, in UTC.
+    """
+    return datetime.now(UTC)
+
+
+def _parts(path: str) -> tuple[str, ...]:
+    """Split a vault file's path into its levels, refusing any that isn't one.
+
+    A vault file is a message in a folder's ``cur/``, under ``Maildir/`` or ``Local/`` (D2), so
+    nothing else of the vault's, such as ``vault.db`` or the bin itself, can go into the bin, and
+    no level can climb out of the directory it is joined to.
+
+    Args:
+        path: The path, relative to the vault, with ``/`` between levels.
+
+    Returns:
+        Its levels.
+
+    Raises:
+        BinError: If it isn't a vault file's path.
+    """
+    parts = tuple(path.split("/"))
+    if (
+        len(parts) < 4
+        or parts[0] not in (MAILDIR, LOCAL)
+        or parts[-2] != "cur"
+        or any(part in ("", ".", "..") or "\0" in part for part in parts)
+    ):
+        raise BinError(f"{path!r} isn't the path of a message file in the vault")
+    return parts
+
+
+def _relative(vault: Vault, path: Path | str) -> str:
+    """Name a file by its path relative to the vault.
+
+    Args:
+        vault: The vault.
+        path: An absolute path inside the vault, or a path relative to it.
+
+    Returns:
+        The relative path, with ``/`` between levels.
+
+    Raises:
+        BinError: If an absolute path isn't inside the vault.
+    """
+    if isinstance(path, Path) and path.is_absolute():
+        try:
+            return path.relative_to(vault.root).as_posix()
+        except ValueError:
+            raise BinError(f"{path} isn't in the vault at {vault.root}") from None
+    return str(path)
+
+
+def _account(parts: tuple[str, ...]) -> str | None:
+    """Find the account a vault path is of: its second level, when that is an account id."""
+    return parts[1] if _ACCOUNT.fullmatch(parts[1]) else None
+
+
+def _check_levels(root: Path, parts: tuple[str, ...]) -> None:
+    """Make sure each level of a path below a directory is a directory of its own.
+
+    Args:
+        root: The directory.
+        parts: The levels, each a directory.
+
+    Raises:
+        BinError: If a level is a symbolic link, or not a directory.
+        FileNotFoundError: If a level isn't there.
+    """
+    current = root
+    for part in parts:
+        current = current / part
+        mode = os.lstat(current).st_mode
+        if not stat.S_ISDIR(mode):
+            what = "a symbolic link" if stat.S_ISLNK(mode) else "not a directory"
+            raise BinError(f"{current} is {what}, so nothing is moved through it")
+
+
+def _regular_file(path: Path) -> os.stat_result | None:
+    """Look at a file without following a symbolic link.
+
+    Args:
+        path: The file.
+
+    Returns:
+        What ``lstat`` says of it, or None when nothing is there.
+
+    Raises:
+        BinError: If something other than a regular file is there.
+    """
+    try:
+        found = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(found.st_mode):
+        raise BinError(f"{path} isn't a regular file, so it isn't moved")
+    return found
+
+
+def _in_bin(vault: Vault, entry: Entry) -> Path:
+    """Where an entry's file waits."""
+    return vault.root / BIN / str(entry.id) / Path(*_parts(entry.path))
+
+
+def _at_home(vault: Vault, entry: Entry) -> Path:
+    """Where an entry's file was in the vault, and goes back to."""
+    return vault.root / Path(*_parts(entry.path))
+
+
+# --- Records ----------------------------------------------------------------------------------
+
+
+def _entry(found: tuple) -> Entry:
+    """Read an entry from its ``bin`` row, as :data:`_COLUMNS` lists them."""
+    entry_id, reason, state, account, path, size, sha256, removed_at = found[:8]
+    written, message_row, message, links, note = found[8:]
+    return Entry(
+        id=entry_id,
+        reason=Reason(reason),
+        state=state,
+        account=account,
+        path=path,
+        size=size,
+        sha256=sha256,
+        removed_at=removed_at,
+        written=bool(written),
+        message_row=message_row,
+        message=json.loads(message) if message is not None else None,
+        links=tuple(json.loads(links)) if links is not None else (),
+        note=json.loads(note) if note is not None else None,
+    )
+
+
+def entries(vault_db: sqlite3.Connection) -> list[Entry]:
+    """List every entry, oldest first.
+
+    Args:
+        vault_db: ``vault.db``.
+
+    Returns:
+        The entries.
+    """
+    return [
+        _entry(found)
+        for found in vault_db.execute(
+            f"SELECT {_COLUMNS} FROM bin ORDER BY removed_at, id"  # noqa: S608 - a constant
+        )
+    ]
+
+
+def entry(vault_db: sqlite3.Connection, entry_id: int) -> Entry | None:
+    """Read one entry.
+
+    Args:
+        vault_db: ``vault.db``.
+        entry_id: Its id.
+
+    Returns:
+        The entry, or None when the bin has none of that id.
+    """
+    found = vault_db.execute(
+        f"SELECT {_COLUMNS} FROM bin WHERE id = ?",  # noqa: S608 - a constant
+        (entry_id,),
+    ).fetchone()
+    return _entry(found) if found is not None else None
+
+
+def _read(vault_db: sqlite3.Connection, entry_id: int) -> Entry:
+    """Read an entry this module has just made or changed.
+
+    Raises:
+        BinError: If it isn't there, as only another process could have done.
+    """
+    found = entry(vault_db, entry_id)
+    if found is None:
+        raise BinError(f"vault bin entry {entry_id} went while it was being moved")
+    return found
+
+
+def _cutoff(older_than: timedelta, now: datetime | None) -> int:
+    """The latest time an entry may have come in to be purged, in Unix seconds.
+
+    Raises:
+        ValueError: If ``older_than`` is negative.
+    """
+    if older_than < timedelta(0):
+        raise ValueError(f"a retention can't be negative: {older_than}")
+    return int(((now or _now()) - older_than).timestamp())
+
+
+def due(vault_db: sqlite3.Connection, *, older_than: timedelta, now: datetime | None = None) -> int:
+    """Count the entries a purge would delete now, and those a crash left mid-move.
+
+    Args:
+        vault_db: ``vault.db``.
+        older_than: The retention period.
+        now: The time; the current time when None.
+
+    Returns:
+        How many there are: none means a purge has nothing to do.
+    """
+    (count,) = vault_db.execute(
+        "SELECT (SELECT count(*) FROM bin WHERE state = 'held' AND removed_at <= ?) "
+        "+ (SELECT count(*) FROM bin WHERE state IS NOT 'held')",
+        (_cutoff(older_than, now),),
+    ).fetchone()
+    return count
+
+
+def _message_row(vault_db: sqlite3.Connection, parts: tuple[str, ...]) -> int | None:
+    """Find the ``messages`` row that records the file at a path, if one does.
+
+    Only a file under ``Maildir/`` has one: its account's folder, by the folder's directory,
+    and its file name.
+    """
+    if parts[0] != MAILDIR or len(parts) < 5:
+        return None
+    found = vault_db.execute(
+        "SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id "
+        "WHERE f.account = ? AND f.path = ? AND m.file_name = ?",
+        (parts[1], "/".join(parts[2:-2]), parts[-1]),
+    ).fetchone()
+    return found[0] if found is not None else None
+
+
+def _new_entry(vault: Vault, vault_db: sqlite3.Connection, values: Mapping[str, object]) -> int:
+    """Record a new entry, as moving, under an id whose directory isn't in ``.bin/``.
+
+    AUTOINCREMENT gives no id twice, but a ``vault.db`` made again, as by ``rebuild-index``
+    after the old one was lost, starts again at 1, while ``.bin/`` may hold the old one's
+    directories: an id whose directory is there is passed over.
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``.
+        values: The entry's columns.
+
+    Returns:
+        Its id.
+    """
+    columns = ", ".join(values)
+    marks = ", ".join(f":{name}" for name in values)
+    with transaction(vault_db):
+        while True:
+            cursor = vault_db.execute(
+                f"INSERT INTO bin ({columns}) VALUES ({marks})",  # noqa: S608 - our own names
+                dict(values),
+            )
+            entry_id = cursor.lastrowid
+            if entry_id is None:
+                raise sqlite3.DatabaseError("an INSERT made no row")
+            if not os.path.lexists(vault.root / BIN / str(entry_id)):
+                return entry_id
+            logger.warning("Passed over vault bin id %d: its directory is there already", entry_id)
+            vault_db.execute("DELETE FROM bin WHERE id = ?", (entry_id,))
+
+
+def _forget(vault: Vault, vault_db: sqlite3.Connection, entry: Entry) -> None:
+    """Take back an entry whose file never moved: drop its row, and the directories made for it."""
+    with transaction(vault_db):
+        vault_db.execute("DELETE FROM bin WHERE id = ?", (entry.id,))
+    _prune(vault, entry)
+
+
+def _end_put(vault_db: sqlite3.Connection, entry: Entry) -> None:
+    """End a move into the bin: the file's row, if it had one, leaves ``messages`` with it.
+
+    The row is read in the same transaction that deletes it, with the ids of the journal's items
+    that link it (D2), which the delete unlinks, so the entry holds the row exactly as it last
+    was.
+    """
+    with transaction(vault_db):
+        message = links = None
+        if entry.message_row is not None:
+            cursor = vault_db.execute("SELECT * FROM messages WHERE id = ?", (entry.message_row,))
+            found = cursor.fetchone()
+            if found is not None:
+                names = [column[0] for column in cursor.description]
+                message = json.dumps(dict(zip(names, found, strict=True)), sort_keys=True)
+                links = json.dumps(
+                    [
+                        item
+                        for (item,) in vault_db.execute(
+                            "SELECT id FROM job_items WHERE message = ? ORDER BY id",
+                            (entry.message_row,),
+                        )
+                    ]
+                )
+                vault_db.execute("DELETE FROM messages WHERE id = ?", (entry.message_row,))
+        vault_db.execute(
+            "UPDATE bin SET state = 'held', message = ?, links = ? WHERE id = ?",
+            (message, links, entry.id),
+        )
+
+
+def _end_restore(vault_db: sqlite3.Connection, entry: Entry) -> int | None:
+    """End a restore: the file's row goes back into ``messages``, and the entry leaves the bin.
+
+    The row keeps its old id while no row has taken it; the journal's items that linked it, and
+    link nothing else since, link it again.
+
+    Returns:
+        The row's id, or None for a file that had none.
+
+    Raises:
+        sqlite3.IntegrityError: If ``vault.db`` records the message again; nothing changes.
+    """
+    with transaction(vault_db):
+        row_id = None
+        if entry.message is not None:
+            known = {column[1] for column in vault_db.execute("PRAGMA table_info(messages)")}
+            values = {name: value for name, value in entry.message.items() if name in known}
+            taken = vault_db.execute(
+                "SELECT 1 FROM messages WHERE id = ?", (values.get("id"),)
+            ).fetchone()
+            if taken is not None:
+                del values["id"]
+            columns = ", ".join(f'"{name}"' for name in values)
+            marks = ", ".join("?" for _ in values)
+            cursor = vault_db.execute(
+                f"INSERT INTO messages ({columns}) VALUES ({marks})",  # noqa: S608 - its columns
+                tuple(values.values()),
+            )
+            row_id = cursor.lastrowid
+            vault_db.execute(
+                "UPDATE job_items SET message = ? WHERE message IS NULL "
+                "AND id IN (SELECT value FROM json_each(?))",
+                (row_id, json.dumps(list(entry.links))),
+            )
+        vault_db.execute("DELETE FROM bin WHERE id = ?", (entry.id,))
+    return row_id
+
+
+def _conflict(vault_db: sqlite3.Connection, entry: Entry) -> str | None:
+    """Say why the vault can't take an entry back as it was, if it can't.
+
+    Returns:
+        Why, or None when nothing stands in the way.
+    """
+    message = entry.message
+    again = "your vault holds this message again, as after it was archived again"
+    if message is not None:
+        folder = vault_db.execute(
+            "SELECT account, path FROM folders WHERE id = ?", (message.get("folder_id"),)
+        ).fetchone()
+        parts = _parts(entry.path)
+        if folder is None or (MAILDIR, folder[0], *folder[1].split("/")) != parts[:-2]:
+            return "vault.db no longer records its folder's directory as it did"
+        if vault_db.execute(
+            "SELECT 1 FROM messages WHERE folder_id = ? AND (file_name = ? "
+            "OR (uidvalidity = ? AND uid = ?))",
+            (
+                message.get("folder_id"),
+                message.get("file_name"),
+                message.get("uidvalidity"),
+                message.get("uid"),
+            ),
+        ).fetchone():
+            return again
+        if (
+            message.get("gm_msgid") is not None
+            and vault_db.execute(
+                "SELECT 1 FROM messages WHERE account = ? AND gm_msgid = ?",
+                (message.get("account"), message.get("gm_msgid")),
+            ).fetchone()
+        ):
+            return again
+    # The bytes as they came in, and those its row says the server sent, which differ only for
+    # a file that changed on disk before it was removed.
+    recorded = message.get("sha256") if message is not None else None
+    if (
+        entry.account is not None
+        and vault_db.execute(
+            "SELECT 1 FROM messages WHERE account = ? AND sha256 IN (?, ?) "
+            "AND missing_since IS NULL",
+            (entry.account, entry.sha256, recorded),
+        ).fetchone()
+    ):
+        return (
+            "your vault holds the same bytes again, in another file, and it keeps one file for "
+            "the same bytes"
+        )
+    return None
+
+
+# --- Into the bin -----------------------------------------------------------------------------
+
+
+def remove(
+    vault: Vault, vault_db: sqlite3.Connection, message_row: int, *, now: datetime | None = None
+) -> Entry:
+    """Remove a vault file from the vault, to the bin, with the row that records it.
+
+    The file is removed for every copy it stands for (D2): the journal's items that linked its
+    row link nothing until it is restored.
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``.
+        message_row: The file's row in ``messages``.
+        now: When it is removed; the current time when None.
+
+    Returns:
+        Its entry.
+
+    Raises:
+        BinError: If the row isn't there, its file is missing, or it can't be moved; the vault
+            is then as it was.
+        VaultGone: If the vault's directory or marker is gone.
+        OSError: If the file can't be read or moved.
+    """
+    recover(vault, vault_db)
+    found = vault_db.execute(
+        "SELECT m.account, f.path, m.file_name, m.missing_since FROM messages m "
+        "JOIN folders f ON f.id = m.folder_id WHERE m.id = ?",
+        (message_row,),
+    ).fetchone()
+    if found is None:
+        raise BinError(f"vault.db has no message {message_row}, so nothing was removed")
+    account, folder_path, file_name, missing_since = found
+    path = "/".join((MAILDIR, account, *folder_path.split("/"), "cur", file_name))
+    if missing_since is not None:
+        raise BinError(f"{path} is missing, as rebuild-index found, so nothing was removed")
+    return _move_in(vault, vault_db, _parts(path), Reason.REMOVED, message_row, None, now)
+
+
+def put(
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    path: Path | str,
+    reason: Reason,
+    *,
+    note: Mapping[str, object] | None = None,
+    now: datetime | None = None,
+) -> Entry:
+    """Move a file of the vault into the bin, as a draft's superseded revision goes (#20).
+
+    The ``messages`` row that records the file, if one does, goes with it, as :func:`remove`
+    takes it.
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``.
+        path: The file: absolute, inside the vault, or relative to it, such as
+            ``Local/work/Drafts/cur/L0123456789abcdef:2,D.eml``.
+        reason: Why it goes.
+        note: What to record about it, as JSON.
+        now: When it goes; the current time when None.
+
+    Returns:
+        Its entry.
+
+    Raises:
+        BinError: If it isn't a message file in the vault, or can't be moved; the vault is
+            then as it was.
+        VaultGone: If the vault's directory or marker is gone.
+        OSError: If the file can't be read or moved.
+    """
+    recover(vault, vault_db)
+    parts = _parts(_relative(vault, path))
+    return _move_in(vault, vault_db, parts, reason, _message_row(vault_db, parts), note, now)
+
+
+def _move_in(
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    parts: tuple[str, ...],
+    reason: Reason,
+    message_row: int | None,
+    note: Mapping[str, object] | None,
+    now: datetime | None,
+) -> Entry:
+    """Move a file into the bin, in two transactions around the rename (module docstring)."""
+    check_vault_present(vault.root)
+    source = vault.root / Path(*parts)
+    try:
+        _check_levels(vault.root, parts[:-1])
+        found = _regular_file(source)
+    except FileNotFoundError:
+        found = None
+    if found is None:
+        raise BinError(f"{source} isn't there, so nothing was removed")
+    values = {
+        "reason": str(reason),
+        "account": _account(parts),
+        "path": "/".join(parts),
+        "size": found.st_size,
+        "sha256": sha256_file(source),
+        "removed_at": int((now or _now()).timestamp()),
+        "message_row": message_row,
+        "note": json.dumps(dict(note), sort_keys=True) if note is not None else None,
+    }
+    made = _read(vault_db, _new_entry(vault, vault_db, values))
+    target = _in_bin(vault, made)
+    try:
+        _make_directories(target.parent, vault.root)
+        if os.path.lexists(target):  # Its directory is new; checked all the same.
+            raise BinError(f"{target} is taken, so nothing was removed")
+        os.rename(source, target)
+    except BaseException as error:
+        _settle_now(vault, vault_db, made)
+        if isinstance(error, OSError) and error.errno == errno.EXDEV:
+            raise BinError(
+                f"{source} is on another disk than the vault's .bin/, so it can't be moved "
+                "there; nothing was removed"
+            ) from None
+        raise
+    fsync_directory(source.parent)
+    fsync_directory(target.parent)
+    _end_put(vault_db, made)
+    held = _read(vault_db, made.id)
+    logger.info("Moved a vault file into the bin as entry %d (%s)", held.id, held.reason)
+    return held
+
+
+def _settle_now(vault: Vault, vault_db: sqlite3.Connection, made: Entry) -> None:
+    """Finish or undo a move that an error cut short, by where its file is, as :func:`recover`
+    would: the rename may have happened just before the error. A failure to do so is logged,
+    and left to the next bin operation."""
+    try:
+        _settle(vault, vault_db, made)
+    except Exception:
+        logger.exception("Couldn't settle vault bin entry %d; the next bin operation will", made.id)
+
+
+def put_bytes(
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    data: bytes,
+    *,
+    path: str,
+    reason: Reason = Reason.DELETED,
+    note: Mapping[str, object] | None = None,
+    now: datetime | None = None,
+) -> Entry:
+    """Keep a copy of bytes the vault doesn't hold in the bin, as plain-deleted mail's (#9).
+
+    The file is written below its entry's directory, flushed to the disk, and read back before
+    the entry is held: a copy that reads back other bytes, or whose writing a crash cuts
+    short, never becomes an entry.
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``.
+        data: The bytes, exactly as the server sent them.
+        path: Where the file would be in the vault, relative to it, and where restoring puts
+            it, such as ``Maildir/work/INBOX/cur/1700000001-5:2,S.eml``.
+        reason: Why it is kept.
+        note: What to record about it, as JSON, such as its folder and UID.
+        now: When it is kept; the current time when None.
+
+    Returns:
+        Its entry.
+
+    Raises:
+        BinError: If the path isn't a message file's, or the copy reads back other bytes;
+            nothing is then kept.
+        VaultGone: If the vault's directory or marker is gone.
+        OSError: If the copy can't be written.
+    """
+    recover(vault, vault_db)
+    check_vault_present(vault.root)
+    parts = _parts(path)
+    digest = hashlib.sha256(data).hexdigest()
+    values = {
+        "reason": str(reason),
+        "account": _account(parts),
+        "path": "/".join(parts),
+        "size": len(data),
+        "sha256": digest,
+        "removed_at": int((now or _now()).timestamp()),
+        "written": 1,
+        "note": json.dumps(dict(note), sort_keys=True) if note is not None else None,
+    }
+    made = _read(vault_db, _new_entry(vault, vault_db, values))
+    target = _in_bin(vault, made)
+    try:
+        _make_directories(target.parent, vault.root)
+        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(descriptor, "wb") as file:
+            file.write(data)
+            file.flush()
+            full_fsync(file.fileno())
+        fsync_directory(target.parent)
+        if sha256_file(target) != digest:
+            raise BinError(f"{target} reads back other bytes than were written; nothing was kept")
+    except BaseException:
+        try:
+            _discard(vault, vault_db, made)
+        except Exception:
+            logger.exception(
+                "Couldn't clear vault bin entry %d; the next bin operation will", made.id
+            )
+        raise
+    with transaction(vault_db):
+        vault_db.execute("UPDATE bin SET state = 'held' WHERE id = ?", (made.id,))
+    return _read(vault_db, made.id)
+
+
+def _discard(vault: Vault, vault_db: sqlite3.Connection, made: Entry) -> None:
+    """Clear a copy whose writing didn't finish: its file, if any, and its entry."""
+    _delete(vault, made)
+    _forget(vault, vault_db, made)
+
+
+# --- Out of the bin ---------------------------------------------------------------------------
+
+
+def restore(vault: Vault, vault_db: sqlite3.Connection, entry_id: int) -> Restored:
+    """Put an entry's file back at its path in the vault, and its row back in ``vault.db``.
+
+    The bytes are the same file's, moved back, so they are those that came in; the row is the
+    one that went out, under its old id while that is free, with the journal's links to it.
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``.
+        entry_id: The entry.
+
+    Returns:
+        What it put back.
+
+    Raises:
+        BinError: If the bin has no such entry, its file isn't in the bin, or the vault holds
+            the message again (module docstring); nothing then changes.
+        VaultGone: If the vault's directory or marker is gone.
+        OSError: If the file can't be moved.
+    """
+    recover(vault, vault_db)
+    check_vault_present(vault.root)
+    found = entry(vault_db, entry_id)
+    if found is None:
+        raise BinError(f"the vault bin has no entry {entry_id}")
+    if found.state != HELD:
+        raise BinError(
+            f"entry {entry_id} was being moved when mail-archive stopped, and its file is in "
+            "neither place or both: see mail-archive doctor"
+        )
+    source, target = _in_bin(vault, found), _at_home(vault, found)
+    try:
+        _check_levels(vault.root, (BIN, str(found.id), *_parts(found.path)[:-1]))
+        there = _regular_file(source)
+    except FileNotFoundError:
+        there = None
+    if there is None:
+        raise BinError(f"entry {entry_id}'s file isn't in the vault bin: {source}")
+    if os.path.lexists(target):
+        raise BinError(f"a file is at its path again, so it wasn't restored: {target}")
+    why = _conflict(vault_db, found)
+    if why is not None:
+        raise BinError(f"entry {entry_id} wasn't restored: {why}")
+    with transaction(vault_db):
+        vault_db.execute("UPDATE bin SET state = 'restoring' WHERE id = ?", (found.id,))
+    restoring = dataclasses.replace(found, state=RESTORING)
+    try:
+        _make_directories(target.parent, vault.root)
+        if os.path.lexists(target):
+            raise BinError(f"a file is at its path again, so it wasn't restored: {target}")
+        os.rename(source, target)
+    except BaseException:
+        _settle_now(vault, vault_db, restoring)
+        raise
+    fsync_directory(target.parent)
+    fsync_directory(source.parent)
+    row = _put_back(vault, vault_db, found)
+    _prune(vault, found)
+    logger.info("Restored vault bin entry %d", found.id)
+    return Restored(found, row)
+
+
+def _put_back(vault: Vault, vault_db: sqlite3.Connection, found: Entry) -> int | None:
+    """End a restore whose file is back, or move the file to the bin again if its row can't be.
+
+    Raises:
+        BinError: If ``vault.db`` records the message again after all.
+    """
+    try:
+        return _end_restore(vault_db, found)
+    except sqlite3.IntegrityError:
+        os.rename(_at_home(vault, found), _in_bin(vault, found))
+        with transaction(vault_db):
+            vault_db.execute("UPDATE bin SET state = 'held' WHERE id = ?", (found.id,))
+        raise BinError(
+            f"entry {found.id} wasn't restored: vault.db records the message again"
+        ) from None
+
+
+# --- Recovering from a crash ------------------------------------------------------------------
+
+
+def recover(vault: Vault, vault_db: sqlite3.Connection) -> list[Entry]:
+    """Finish or undo the moves a crash left between their two transactions.
+
+    By where each file is: a move into the bin whose file is in the bin is finished, and one
+    whose file is still in the vault is undone; a restore whose file is back is finished, and
+    one whose file is still in the bin is undone; a purge is finished, since its entry was due.
+    A copy :func:`put_bytes` was writing is kept if it reads back whole, and else cleared. An
+    entry whose file is in both places, or a restore's file at its path with other bytes, is
+    left as it is, for ``doctor`` to report, as is one whose file can't be reached.
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``.
+
+    Returns:
+        The entries it finished or undid, as they were.
+    """
+    settled = []
+    for found in [
+        _entry(row)
+        for row in vault_db.execute(
+            f"SELECT {_COLUMNS} FROM bin WHERE state IS NOT 'held' ORDER BY id"  # noqa: S608
+        )
+    ]:
+        try:
+            done = _settle(vault, vault_db, found)
+        except (OSError, BinError) as error:
+            logger.warning("Vault bin entry %d stays unsettled: %s", found.id, error)
+            continue
+        if done:
+            settled.append(found)
+    return settled
+
+
+def _settle(vault: Vault, vault_db: sqlite3.Connection, found: Entry) -> bool:
+    """Finish or undo one entry's move, as :func:`recover` says.
+
+    Returns:
+        Whether it did.
+    """
+    in_bin = os.path.lexists(_in_bin(vault, found))
+    at_home = os.path.lexists(_at_home(vault, found))
+    if found.state == PURGING:
+        try:
+            _delete(vault, found)
+        except OSError:  # Held again, for the next purge to try and report.
+            with transaction(vault_db):
+                vault_db.execute("UPDATE bin SET state = 'held' WHERE id = ?", (found.id,))
+            raise
+        with transaction(vault_db):
+            vault_db.execute("DELETE FROM bin WHERE id = ?", (found.id,))
+        _prune(vault, found)
+    elif found.state == MOVING and found.written:
+        if in_bin and sha256_file(_in_bin(vault, found)) == found.sha256:
+            with transaction(vault_db):
+                vault_db.execute("UPDATE bin SET state = 'held' WHERE id = ?", (found.id,))
+        else:
+            _discard(vault, vault_db, found)
+    elif found.state == MOVING and in_bin and not at_home:
+        _end_put(vault_db, found)
+    elif found.state == MOVING and not in_bin:
+        _forget(vault, vault_db, found)
+    elif found.state == RESTORING and at_home and not in_bin:
+        if sha256_file(_at_home(vault, found)) != found.sha256:
+            logger.warning("Vault bin entry %d: the file at its path has other bytes", found.id)
+            return False
+        try:
+            _end_restore(vault_db, found)
+        except sqlite3.IntegrityError:
+            logger.warning("Vault bin entry %d: vault.db records its file again", found.id)
+            return False
+        _prune(vault, found)
+    elif found.state == RESTORING and not at_home:
+        with transaction(vault_db):
+            vault_db.execute("UPDATE bin SET state = 'held' WHERE id = ?", (found.id,))
+    else:
+        logger.warning("Vault bin entry %d is in the bin and at its path both", found.id)
+        return False
+    logger.info("Settled vault bin entry %d, left %s by a crash", found.id, found.state)
+    return True
+
+
+# --- Purging ----------------------------------------------------------------------------------
+
+
+def purge(
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    *,
+    older_than: timedelta,
+    now: datetime | None = None,
+    deadline: float | None = None,
+    stop: threading.Event | None = None,
+) -> PurgeReport:
+    """Delete the entries that have waited for the retention period, oldest first.
+
+    An entry is due once it has waited ``older_than``: one removed 30 days ago to the second is
+    due under a 30-day retention, and one removed a second later isn't. Each is marked purging,
+    its file deleted (:func:`_delete`), and its row dropped, so a crash in between is finished
+    by :func:`recover`.
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``.
+        older_than: The retention period; ``timedelta(0)`` purges every entry.
+        now: The time; the current time when None.
+        deadline: A :func:`time.monotonic` time after which it starts no other entry.
+        stop: Set to ask it to start no other entry.
+
+    Returns:
+        What it did.
+
+    Raises:
+        ValueError: If ``older_than`` is negative.
+        VaultGone: If the vault's directory or marker is gone.
+    """
+    cutoff = _cutoff(older_than, now)
+    recover(vault, vault_db)
+    check_vault_present(vault.root)
+    report = PurgeReport()
+    found = [
+        _entry(row)
+        for row in vault_db.execute(
+            f"SELECT {_COLUMNS} FROM bin WHERE state = 'held' AND removed_at <= ? "  # noqa: S608
+            "ORDER BY removed_at, id",
+            (cutoff,),
+        )
+    ]
+    for index, each in enumerate(found):
+        if (deadline is not None and time.monotonic() >= deadline) or (
+            stop is not None and stop.is_set()
+        ):
+            report.left = len(found) - index
+            break
+        with transaction(vault_db):
+            vault_db.execute("UPDATE bin SET state = 'purging' WHERE id = ?", (each.id,))
+        try:
+            _delete(vault, each)
+        except (OSError, BinError) as error:
+            with transaction(vault_db):
+                vault_db.execute("UPDATE bin SET state = 'held' WHERE id = ?", (each.id,))
+            why = error.strerror if isinstance(error, OSError) else None
+            report.failed.append((each, why or str(error)))
+            continue
+        with transaction(vault_db):
+            vault_db.execute("DELETE FROM bin WHERE id = ?", (each.id,))
+        _prune(vault, each)
+        report.purged.append(each)
+    if report.purged:
+        logger.info("Purged %d vault bin entries", len(report.purged))
+    return report
+
+
+@contextlib.contextmanager
+def _directories(vault: Vault, names: tuple[str, ...]) -> Iterator[list[int]]:
+    """Open ``.bin/`` and the directories below it a level at a time, never following a link.
+
+    Yields:
+        The descriptors: ``.bin/``'s, then each level's, the last the deepest.
+
+    Raises:
+        FileNotFoundError: If a level isn't there.
+        OSError: If a level is a symbolic link (``ELOOP``), or not a directory.
+    """
+    opened: list[int] = []
+    try:
+        root = os.open(vault.root, os.O_RDONLY | os.O_DIRECTORY)  # The vault's may be a link.
+        try:
+            opened.append(os.open(BIN, _DIRECTORY, dir_fd=root))
+        finally:
+            os.close(root)
+        for name in names:
+            opened.append(os.open(name, _DIRECTORY, dir_fd=opened[-1]))
+        yield opened
+    finally:
+        for descriptor in reversed(opened):
+            os.close(descriptor)
+
+
+def _delete(vault: Vault, entry: Entry) -> None:
+    """Delete an entry's file from the bin: the only delete call for a vault file (D9, 5).
+
+    The file is reached from ``.bin/`` a directory at a time, by the entry's id and path, each
+    level opened without following a symbolic link, and only a regular file is deleted, so
+    nothing outside ``.bin/<id>/`` can be. A file that isn't there is taken as deleted.
+
+    Args:
+        vault: The vault.
+        entry: The entry.
+
+    Raises:
+        OSError: If it can't be deleted, or something other than a regular file is there.
+    """
+    names = (str(entry.id), *_parts(entry.path))
+    try:
+        with _directories(vault, names[:-1]) as opened:
+            directory = opened[-1]
+            try:
+                mode = os.stat(names[-1], dir_fd=directory, follow_symlinks=False).st_mode
+            except FileNotFoundError:
+                return
+            if not stat.S_ISREG(mode):
+                raise OSError(errno.EPERM, "not a regular file, so the purge leaves it")
+            os.unlink(names[-1], dir_fd=directory)  # The one delete call (D9, invariant 5).
+            full_fsync(directory)
+    except FileNotFoundError:
+        return
+
+
+def _prune(vault: Vault, entry: Entry) -> None:
+    """Remove the directories below ``.bin/`` that an entry's file leaves empty, deepest first,
+    up to and including ``.bin/<id>/``; a directory that holds anything stays."""
+    names = (str(entry.id), *_parts(entry.path)[:-1])
+    try:
+        with _directories(vault, names) as opened:
+            for depth in range(len(names) - 1, -1, -1):
+                try:
+                    os.rmdir(names[depth], dir_fd=opened[depth])
+                except OSError:
+                    break
+            full_fsync(opened[0])
+    except OSError as error:
+        logger.debug("Left vault bin entry %d's directories: %s", entry.id, error)
+
+
+# --- Reading ----------------------------------------------------------------------------------
+
+
+def check(vault: Vault, vault_db: sqlite3.Connection) -> BinCheck:
+    """Check the bin's entries against its files, for ``doctor``: it only reads.
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``.
+
+    Returns:
+        What it found.
+    """
+    report = BinCheck(entries=entries(vault_db))
+    named = set()
+    for each in report.entries:
+        named.add(each.location)
+        if each.state != HELD:
+            report.unsettled.append(each)
+            continue
+        try:
+            path = _in_bin(vault, each)
+            _check_levels(vault.root, (BIN, str(each.id), *_parts(each.path)[:-1]))
+            there = _regular_file(path)
+        except FileNotFoundError, BinError:
+            there = None
+        if there is None:
+            report.missing.append(each)
+        elif sha256_file(path) != each.sha256:
+            report.changed.append(each)
+    top = vault.root / BIN
+    if top.is_dir() and not top.is_symlink():
+        for walked, directories, files in os.walk(top):
+            directories[:] = sorted(name for name in directories if not name.startswith("."))
+            for name in sorted(files):
+                relative = (Path(walked) / name).relative_to(vault.root).as_posix()
+                if not name.startswith(".") and relative not in named:
+                    report.strays.append(relative)
+    return report
+
+
+def describe(vault: Vault, entry: Entry) -> tuple[str | None, str | None]:
+    """Read who an entry's message is from and its subject, from its headers in the bin.
+
+    Args:
+        vault: The vault.
+        entry: The entry.
+
+    Returns:
+        Its ``From`` and ``Subject``, decoded, each None when it has none or can't be read.
+        Untrusted text (D20).
+    """
+    try:
+        descriptor = os.open(_in_bin(vault, entry), os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(descriptor, "rb") as file:
+            head = file.read(_HEAD_BYTES)
+    except OSError, BinError:
+        return None, None
+    end = _HEADER_END.search(head)
+    if end is not None:
+        head = head[: end.end()]
+    try:
+        headers = email.parser.BytesHeaderParser(policy=policy.default).parsebytes(head)
+        sender, subject = headers.get("from"), headers.get("subject")
+        return (
+            str(sender) if sender is not None else None,
+            str(subject) if subject is not None else None,
+        )
+    except Exception:  # A header the parser can't take says nothing it can show.
+        return None, None

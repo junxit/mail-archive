@@ -3,12 +3,13 @@
 With no command it opens the TUI. The commands work without it, for scripts and quick changes.
 Exit codes: 0 on success, 1 on an error, 2 on a usage error, and 130 when interrupted. For
 ``sync`` and ``archive`` (docs/PLAN.md §8), 2 means they finished but something failed; for
-``doctor``, that it found a problem; and for ``rebuild-index``, that it left a file out, a
+``doctor``, that it found a problem; for ``rebuild-index``, that it left a file out, a
 record's file is missing or changed, or the vault holds mail of an id the config neither lists
-nor has retired. ``search`` exits 0 whether or not anything matches, and 2 when the query can't
-be read. A ``--demo`` run that SIGTERM or SIGHUP stops ends by that signal once its demo is
-removed, as it would without the demo, so a shell reports 143 or 129; so does the TUI, demo or
-not, once it has restored the terminal.
+nor has retired; and for ``bin purge``, that an entry due couldn't be deleted. ``search``
+exits 0 whether or not anything matches, and 2 when the query can't be read. A ``--demo`` run
+that SIGTERM or SIGHUP stops ends by that signal once its demo is removed, as it would without
+the demo, so a shell reports 143 or 129; so does the TUI, demo or not, once it has restored the
+terminal.
 
 Every string from a server or from mail, folder names, vault paths, subjects, senders and error
 messages included, is printed through ``safe_line()``, which keeps it to one line
@@ -38,6 +39,9 @@ Typical usage example:
     mail-archive search 'from:ines "lunch on friday" -is:read'
     mail-archive doctor
     mail-archive rebuild-index
+    mail-archive bin list            # what was removed from the vault, oldest first
+    mail-archive bin restore 12
+    mail-archive bin purge --older-than 7
 """
 
 import argparse
@@ -52,7 +56,7 @@ import sqlite3
 import sys
 import unicodedata
 from collections.abc import Callable, Iterator, Sequence
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Literal, TextIO
 
@@ -61,6 +65,7 @@ from mail_archive.autodetect import Found, Internet, Lookups, asked, describe, d
 from mail_archive.backends import Backends
 from mail_archive.config import (
     DEFAULT_PORTS,
+    MAX_BIN_RETENTION_DAYS,
     PRESETS,
     TLS_MODES,
     Account,
@@ -78,6 +83,8 @@ from mail_archive.config import (
     retirement_conflict,
     unused_color,
 )
+from mail_archive.core import bin as vault_bin
+from mail_archive.core.bin import REASON_WORDS, BinCheck, BinError, Entry
 from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError, is_corrupt, read_transaction
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.imap import ImapError, ImapSession
@@ -118,6 +125,7 @@ from mail_archive.core.sync import (
 )
 from mail_archive.core.text import safe_line
 from mail_archive.core.vault import (
+    BIN,
     DB_FILE,
     MARKER,
     MOVE_ASIDE,
@@ -370,8 +378,9 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Re-read every file in the vault, and check it against vault.db: report files that "
             "are missing, whose bytes have changed, or that vault.db doesn't know, and folder "
-            "directories renamed since. Nothing changes. Exits 0 when it finds no problem, and "
-            "2 when it finds one."
+            "directories renamed since. The vault bin, .bin/, is left out of that, and listed "
+            "after it, with any of its files that are missing, changed or not in vault.db. "
+            "Nothing changes. Exits 0 when it finds no problem, and 2 when it finds one."
         ),
     )
     check.set_defaults(handler=_doctor)
@@ -392,6 +401,58 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     rebuild.set_defaults(handler=_rebuild_index)
+
+    bin_command = commands.add_parser(
+        "bin",
+        help="list, restore or purge what was removed from the vault",
+        description=(
+            "The vault bin, .bin/ in the vault, holds what leaves the vault: mail removed from "
+            "it, superseded draft revisions, and copies of deleted mail. Each waits there for "
+            "bin_retention_days (30 by default), then the TUI purges it as it starts."
+        ),
+    )
+    bin_actions = bin_command.add_subparsers(
+        dest="action", metavar="ACTION", title="actions", required=True
+    )
+    bin_list = bin_actions.add_parser(
+        "list",
+        help="list what the vault bin holds",
+        description=(
+            "List what the vault bin holds, oldest first: each entry's id, when it was removed, "
+            "why, its size, when it may be purged, its sender and subject, and the path it had "
+            "in the vault. Nothing changes."
+        ),
+    )
+    bin_list.set_defaults(handler=_bin_list)
+    bin_restore = bin_actions.add_parser(
+        "restore",
+        help="put an entry back where it was in the vault",
+        description=(
+            "Put an entry of the vault bin back where it was in the vault, byte for byte, with "
+            "its record, and its links to the folders it was archived from. It refuses, and "
+            "changes nothing, while the vault holds the message again, as after it was "
+            "archived again."
+        ),
+    )
+    bin_restore.add_argument("id", type=_entry_id, help="the entry's id, as bin list shows it")
+    bin_restore.set_defaults(handler=_bin_restore)
+    bin_purge = bin_actions.add_parser(
+        "purge",
+        help="delete what has waited long enough",
+        description=(
+            "Delete for good the entries of the vault bin removed at least D days ago: "
+            "bin_retention_days in the config file (30 by default) unless --older-than says. "
+            "--older-than 0 empties the bin. Exits 0 when it deleted every entry due, and 2 "
+            "when one couldn't be deleted."
+        ),
+    )
+    bin_purge.add_argument(
+        "--older-than",
+        metavar="D",
+        type=_days,
+        help="purge the entries removed at least D days ago (default: bin_retention_days)",
+    )
+    bin_purge.set_defaults(handler=_bin_purge)
     return parser
 
 
@@ -411,6 +472,22 @@ def _day(text: str) -> datetime:
     except ValueError:
         raise argparse.ArgumentTypeError(f"{text!r} isn't a day written YYYY-MM-DD") from None
     return datetime.combine(day, time()).astimezone()
+
+
+def _entry_id(text: str) -> int:
+    """Read a vault bin entry's id, as ``bin list`` shows it."""
+    if not text.isascii() or not text.isdigit() or int(text) < 1:
+        raise argparse.ArgumentTypeError(f"{text!r} isn't an entry id, such as 12")
+    return int(text)
+
+
+def _days(text: str) -> int:
+    """Read a number of days, from 0."""
+    if not text.isascii() or not text.isdigit() or int(text) > MAX_BIN_RETENTION_DAYS:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} isn't a number of days from 0 to {MAX_BIN_RETENTION_DAYS:,}"
+        )
+    return int(text)
 
 
 def _demo_size(text: str) -> int:
@@ -524,7 +601,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except _UsageError as error:
         print(f"mail-archive: error: {error}", file=sys.stderr)
         return 2
-    except (VaultError, VaultBusy) as error:
+    except (VaultError, VaultBusy, BinError) as error:
         print(f"mail-archive: error: {safe_line(str(error))}", file=sys.stderr)
         return 1
     except (ConfigError, CredentialError, OSError, DemoBuildError) as error:
@@ -1584,6 +1661,7 @@ def _doctor(args: argparse.Namespace, backends: Backends) -> int:
         finally:
             if progress is not None:
                 progress.clear()
+        binned = vault_bin.check(vault, vault_db)
     print(f"Checked {_count(report.files, 'file')} in {vault.root}, {_size(report.bytes)}.")
     for what, paths in (
         ("missing", report.missing),
@@ -1603,16 +1681,120 @@ def _doctor(args: argparse.Namespace, backends: Backends) -> int:
             "next archive of their folders removes them, unless cur/ holds a file of the same "
             "name"
         )
-    if not report.problems:
+    _report_bin(binned)
+    if not report.problems and not binned.problems:
         print("No problems found.")
         return 0
-    noun = "problem" if report.problems == 1 else "problems"
-    renamed = f", {len(report.renamed):,} renamed" if report.renamed else ""
-    print(
-        f"Found {report.problems:,} {noun}: {len(report.missing):,} missing, "
-        f"{len(report.changed):,} changed, {len(report.orphans):,} not in vault.db{renamed}."
-    )
+    if report.problems:
+        noun = "problem" if report.problems == 1 else "problems"
+        renamed = f", {len(report.renamed):,} renamed" if report.renamed else ""
+        print(
+            f"Found {report.problems:,} {noun}: {len(report.missing):,} missing, "
+            f"{len(report.changed):,} changed, {len(report.orphans):,} not in vault.db{renamed}."
+        )
+    if binned.problems:
+        noun = "problem" if binned.problems == 1 else "problems"
+        print(
+            f"Found {binned.problems:,} {noun} in the vault bin: {len(binned.missing):,} "
+            f"missing, {len(binned.changed):,} changed, {len(binned.strays):,} not in vault.db."
+        )
     return 2
+
+
+#: How many of the vault bin's entries doctor lists, the oldest first.
+_MAX_BIN_LISTED = 20
+
+
+def _report_bin(binned: BinCheck) -> None:
+    """Say what the vault bin holds, apart from the vault's own files, and what is wrong in it;
+    nothing for an empty bin."""
+    if not binned.entries and not binned.strays:
+        return
+    held = _entries(len(binned.entries))
+    print(f"The vault bin holds {held}, {_size(binned.bytes)}, left out of the check above:")
+    for entry in binned.entries[:_MAX_BIN_LISTED]:
+        print(f"  {_bin_line(entry)}")
+    if len(binned.entries) > _MAX_BIN_LISTED:
+        more = len(binned.entries) - _MAX_BIN_LISTED
+        print(f"  and {more:,} more: mail-archive bin list shows them all")
+    for what, found in (("missing from the bin", binned.missing), ("changed", binned.changed)):
+        for entry in found:
+            print(f"  {what}: entry {entry.id}, {safe_line(entry.location)}")
+    for entry in binned.unsettled:
+        print(
+            f"  being moved when mail-archive stopped: entry {entry.id}, "
+            f"{safe_line(entry.location)}; the next bin command finishes or undoes the move"
+        )
+    for found in binned.strays:
+        print(f"  not in vault.db: {safe_line(found)}")
+
+
+def _entries(count: int) -> str:
+    """Say how many entries there are, such as ``1 entry`` or ``3 entries``."""
+    return f"{count:,} entry" if count == 1 else f"{count:,} entries"
+
+
+def _bin_line(entry: Entry) -> str:
+    """One entry, on one line: its id, when it was removed, why, and its path in the vault."""
+    removed = datetime.fromtimestamp(entry.removed_at).astimezone().strftime("%Y-%m-%d %H:%M")
+    return f"{entry.id}  {removed}  {REASON_WORDS[entry.reason]}: {safe_line(entry.path)}"
+
+
+def _bin_list(args: argparse.Namespace, backends: Backends) -> int:
+    config = _load(backends)
+    vault = open_vault(config.vault)
+    retention = timedelta(days=config.bin_retention_days)
+    with _vault_db(vault) as vault_db:
+        listed = vault_bin.entries(vault_db)
+    if not listed:
+        print(f"The vault bin, {vault.root / BIN}, is empty.")
+        return 0
+    for entry in listed:
+        sender, subject = vault_bin.describe(vault, entry)
+        after = entry.purge_after(retention).astimezone().strftime("%Y-%m-%d")
+        moving = "" if entry.state == vault_bin.HELD else ", being moved when mail-archive stopped"
+        print(f"{_bin_line(entry)}")
+        print(f"    {_size(entry.size)}, purged after {after}{moving}")
+        if sender is not None or subject is not None:
+            who = safe_line(sender) if sender is not None else "(no sender)"
+            what = safe_line(subject) if subject is not None else "(no subject)"
+            print(f"    {who}: {what}")
+    total = sum(entry.size for entry in listed)
+    print(
+        f"{_entries(len(listed)).capitalize()}, {_size(total)}, kept for "
+        f"{_count(config.bin_retention_days, 'day')} each; mail-archive bin restore ID puts one "
+        "back."
+    )
+    return 0
+
+
+def _bin_restore(args: argparse.Namespace, backends: Backends) -> int:
+    vault = open_vault(_load(backends).vault)
+    with vault_lock(backends.data_dir / LOCK_DIR, vault), _vault_db(vault) as vault_db:
+        restored = vault_bin.restore(vault, vault_db, args.id)
+    print(f"Restored entry {args.id} to {safe_line(restored.entry.path)}.")
+    return 0
+
+
+def _bin_purge(args: argparse.Namespace, backends: Backends) -> int:
+    config = _load(backends)
+    vault = open_vault(config.vault)
+    days = config.bin_retention_days if args.older_than is None else args.older_than
+    with vault_lock(backends.data_dir / LOCK_DIR, vault), _vault_db(vault) as vault_db:
+        report = vault_bin.purge(vault, vault_db, older_than=timedelta(days=days))
+    for entry, why in report.failed:
+        print(f"  couldn't purge entry {entry.id}, {safe_line(entry.location)}: {safe_line(why)}")
+    age = f"{_count(days, 'day')} ago or more"
+    if report.purged:
+        which = f": those removed {age}" if days else ""
+        print(
+            f"Purged {_entries(len(report.purged))} from the vault bin, "
+            f"{_size(report.bytes)}{which}."
+        )
+    elif not report.failed:
+        held = f"holds nothing removed {age}" if days else "is empty"
+        print(f"Nothing to purge: the vault bin {held}.")
+    return 2 if report.failed else 0
 
 
 def _rebuild_index(args: argparse.Namespace, backends: Backends) -> int:

@@ -1,0 +1,697 @@
+"""The vault bin (#33): removing vault files to it, restoring them, purging them, and settling
+the moves a crash cut short. Every message comes from ``tests.messages``; none is real mail."""
+
+import json
+import os
+import sqlite3
+import threading
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from mail_archive.core import bin as vault_bin
+from mail_archive.core.bin import HELD, MOVING, PURGING, RESTORING, BinError, Reason
+from mail_archive.core.db import CACHE, connect, transaction
+from mail_archive.core.vault import (
+    BIN,
+    LOCAL,
+    MAILDIR,
+    MARKER,
+    Vault,
+    doctor,
+    open_vault,
+    rebuild_index,
+)
+from mail_archive.demo.fake_server import FakeImapServer
+from tests.archiving import archive, sync
+from tests.messages import note
+
+WHEN = datetime(2026, 9, 24, 7, 30, tzinfo=UTC)
+
+#: The time the tests' purges run at.
+NOW = datetime(2026, 11, 16, 12, 0, tzinfo=UTC)
+
+RETENTION = timedelta(days=30)
+
+
+class Crash(BaseException):
+    """The process dying at a point a test picks: nothing after it runs, no handler included."""
+
+
+def crash(*args: object, **options: object) -> None:
+    """Die here."""
+    raise Crash
+
+
+@pytest.fixture
+def cache(tmp_path: Path) -> Iterator[sqlite3.Connection]:
+    """An empty header cache.
+
+    Yields:
+        Its connection.
+    """
+    connection = connect(tmp_path / "cache.db", CACHE)
+    yield connection
+    connection.close()
+
+
+@pytest.fixture
+def vault(tmp_path: Path) -> Vault:
+    """A new, empty vault.
+
+    Returns:
+        The vault.
+    """
+    return open_vault(tmp_path / "vault", create=True)
+
+
+@pytest.fixture
+def vault_db(vault: Vault) -> Iterator[sqlite3.Connection]:
+    """The vault's vault.db.
+
+    Yields:
+        Its connection.
+    """
+    connection = vault.open_db()
+    yield connection
+    connection.close()
+
+
+@pytest.fixture
+def server() -> FakeImapServer:
+    """A plain IMAP server with three notes in INBOX, and an Archive folder.
+
+    Returns:
+        The server.
+    """
+    server = FakeImapServer()
+    server.add_folder("Archive")
+    server.add_folder("Trash", special_use="\\Trash")
+    for number in range(3):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    return server
+
+
+@pytest.fixture
+def archived(
+    server: FakeImapServer, cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> FakeImapServer:
+    """The server, synced and archived: three vault files, one per note.
+
+    Returns:
+        The server.
+    """
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    return server
+
+
+def rows(vault_db: sqlite3.Connection, sql: str, *args: object) -> list[tuple]:
+    """Read rows of vault.db."""
+    return vault_db.execute(sql, args).fetchall()
+
+
+def message_rows(vault_db: sqlite3.Connection) -> list[int]:
+    """Every messages row's id, in order."""
+    return [row for (row,) in rows(vault_db, "SELECT id FROM messages ORDER BY id")]
+
+
+def file_of(vault: Vault, vault_db: sqlite3.Connection, message_row: int) -> Path:
+    """The vault file a messages row records."""
+    ((account, path, name),) = rows(
+        vault_db,
+        "SELECT m.account, f.path, m.file_name FROM messages m "
+        "JOIN folders f ON f.id = m.folder_id WHERE m.id = ?",
+        message_row,
+    )
+    return vault.root / MAILDIR / account / path / "cur" / name
+
+
+def links(vault_db: sqlite3.Connection) -> list[tuple]:
+    """Each journal item, with the vault copy it links."""
+    return rows(vault_db, "SELECT id, folder, uid, message FROM job_items ORDER BY id")
+
+
+# --- Removing and restoring -------------------------------------------------------------------
+
+
+def test_removing_then_restoring_gives_back_the_same_bytes_and_row(
+    archived: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A removed file waits in the bin under its path in the vault, and its row leaves
+    messages with it; restoring it puts back the same bytes, the same row under its id, and
+    the journal's link to it (acceptance criterion 1)."""
+    row = message_rows(vault_db)[0]
+    path = file_of(vault, vault_db, row)
+    data = path.read_bytes()
+    before = rows(vault_db, "SELECT * FROM messages WHERE id = ?", row)
+    journal = links(vault_db)
+
+    entry = vault_bin.remove(vault, vault_db, row, now=NOW)
+
+    assert not path.exists()
+    assert entry.state == HELD and entry.reason is Reason.REMOVED
+    assert entry.path == path.relative_to(vault.root).as_posix()
+    assert entry.location == f"{BIN}/{entry.id}/{entry.path}"
+    assert (vault.root / entry.location).read_bytes() == data
+    assert (entry.size, entry.removed_at) == (len(data), int(NOW.timestamp()))
+    assert rows(vault_db, "SELECT * FROM messages WHERE id = ?", row) == []
+    assert all(message != row for *_, message in links(vault_db))
+    assert entry.message is not None and entry.message["id"] == row
+    assert entry.links == tuple(item for item, *_, message in journal if message == row)
+    assert doctor(vault, vault_db).problems == 0
+
+    restored = vault_bin.restore(vault, vault_db, entry.id)
+
+    assert restored.message_row == row
+    assert path.read_bytes() == data
+    assert rows(vault_db, "SELECT * FROM messages WHERE id = ?", row) == before
+    assert links(vault_db) == journal
+    assert vault_bin.entries(vault_db) == []
+    assert not (vault.root / BIN / str(entry.id)).exists()
+    assert doctor(vault, vault_db).problems == 0
+
+
+def test_a_file_that_holds_several_copies_is_removed_and_restored_for_all_of_them(
+    server: FakeImapServer, cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A file that holds the same bytes for a copy in another folder (D2) leaves the vault for
+    both: the journal's items link nothing while it is in the bin, and link it again once it
+    is restored."""
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    server.add_message("Archive", note(0), internal_date=WHEN + timedelta(days=1))
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    ((row,),) = rows(
+        vault_db, "SELECT message FROM job_items WHERE folder = 'Archive' AND state = 'done'"
+    )
+    linked = [item for item, folder, _, message in links(vault_db) if message == row]
+    assert len(linked) == 2
+
+    entry = vault_bin.remove(vault, vault_db, row, now=NOW)
+
+    assert entry.links == tuple(linked)
+    assert rows(vault_db, "SELECT count(*) FROM job_items WHERE message = ?", row) == [(0,)]
+
+    vault_bin.restore(vault, vault_db, entry.id)
+
+    assert [item for item, *_, message in links(vault_db) if message == row] == linked
+
+
+def test_a_row_whose_id_was_taken_meanwhile_comes_back_under_a_new_one(
+    archived: FakeImapServer,
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A message archived while the newest row was in the bin may take its id; restoring then
+    gives the row a new one, every other column as it was, and links the journal to it."""
+    row = message_rows(vault_db)[-1]
+    before = rows(vault_db, "SELECT * FROM messages WHERE id = ?", row)
+    entry = vault_bin.remove(vault, vault_db, row, now=NOW)
+    archived.expunge("INBOX", [3])  # Else the next archive takes it again.
+    archived.add_message("INBOX", note(7), internal_date=WHEN)
+    sync(archived, cache)
+    archive(archived, cache, vault, vault_db)
+    assert message_rows(vault_db)[-1] == row  # Taken by the new message.
+
+    restored = vault_bin.restore(vault, vault_db, entry.id)
+
+    assert restored.message_row is not None and restored.message_row != row
+    (after,) = rows(vault_db, "SELECT * FROM messages WHERE id = ?", restored.message_row)
+    assert after[1:] == before[0][1:]
+    assert [item for item, *_, message in links(vault_db) if message == restored.message_row] == [
+        *entry.links
+    ]
+
+
+def test_restoring_is_refused_while_the_vault_holds_the_message_again(
+    archived: FakeImapServer,
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """Mail archived again after it was removed is in the vault again: restoring refuses, and
+    changes nothing, the entry still in the bin and the new file as it was."""
+    row = message_rows(vault_db)[0]
+    path = file_of(vault, vault_db, row)
+    entry = vault_bin.remove(vault, vault_db, row, now=NOW)
+    sync(archived, cache)
+    archive(archived, cache, vault, vault_db)
+    assert path.exists()
+    before = rows(vault_db, "SELECT * FROM messages")
+
+    with pytest.raises(BinError, match="again"):
+        vault_bin.restore(vault, vault_db, entry.id)
+
+    assert vault_bin.entries(vault_db) == [entry]
+    assert (vault.root / entry.location).is_file()
+    assert rows(vault_db, "SELECT * FROM messages") == before
+
+
+def test_restoring_is_refused_while_another_file_holds_the_same_bytes(
+    archived: FakeImapServer,
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """The vault holds one file for the same bytes (D2): once another folder's copy has been
+    archived to a file of its own, the removed file can't come back beside it."""
+    row = message_rows(vault_db)[0]
+    data = file_of(vault, vault_db, row).read_bytes()
+    entry = vault_bin.remove(vault, vault_db, row, now=NOW)
+    archived.add_message("Archive", data, internal_date=WHEN)
+    archived.expunge("INBOX", [1])
+    sync(archived, cache)
+    archive(archived, cache, vault, vault_db)
+
+    with pytest.raises(BinError, match="same bytes"):
+        vault_bin.restore(vault, vault_db, entry.id)
+
+    assert vault_bin.entries(vault_db) == [entry]
+
+
+def test_restoring_an_entry_that_isnt_there_is_refused(
+    vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """An id the bin doesn't have is named."""
+    with pytest.raises(BinError, match="no entry 7"):
+        vault_bin.restore(vault, vault_db, 7)
+
+
+def test_a_draft_revision_moves_in_and_out_with_no_record(
+    vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """put() takes any message file of the vault, such as a superseded draft revision (#20),
+    by its absolute path, with no row in messages."""
+    draft = vault.root / LOCAL / "work" / "Drafts" / "cur" / "L0123456789abcdef:2,D.eml"
+    draft.parent.mkdir(parents=True)
+    draft.write_bytes(note(5))
+
+    entry = vault_bin.put(vault, vault_db, draft, Reason.DRAFT, note={"draft": "x1", "rev": 2})
+
+    assert not draft.exists()
+    assert (entry.reason, entry.account, entry.message_row) == (Reason.DRAFT, "work", None)
+    assert entry.note == {"draft": "x1", "rev": 2}
+
+    assert vault_bin.restore(vault, vault_db, entry.id).message_row is None
+    assert draft.read_bytes() == note(5)
+
+
+def test_put_bytes_keeps_a_copy_that_restoring_puts_at_its_path(
+    vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A deleted message's bytes (#9) are written into the bin, read back, and kept as an entry
+    of their own, which restoring puts at the path it was given."""
+    path = "Maildir/work/INBOX/cur/1700000001-9:2,S.eml"
+
+    entry = vault_bin.put_bytes(
+        vault, vault_db, note(9), path=path, note={"folder": "INBOX", "uid": 9}, now=NOW
+    )
+
+    assert entry.written and entry.reason is Reason.DELETED and entry.state == HELD
+    assert entry.note == {"folder": "INBOX", "uid": 9}
+    assert (vault.root / entry.location).read_bytes() == note(9)
+
+    vault_bin.restore(vault, vault_db, entry.id)
+
+    assert (vault.root / path).read_bytes() == note(9)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "vault.db",
+        MARKER,
+        "Maildir/work/INBOX/cur",
+        "Maildir/work/INBOX/new/1-1:2,.eml",
+        "Maildir/../vault.db/cur/x",
+        "Maildir/work/./INBOX/cur/1-1:2,.eml",
+        f"{BIN}/1/Maildir/work/INBOX/cur/1-1:2,.eml",
+        "Maildir//work/cur/1-1:2,.eml",
+    ],
+)
+def test_only_a_message_file_of_the_vault_goes_into_the_bin(
+    path: str, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """vault.db, the marker, a directory, a file outside a folder's cur/, a path that climbs
+    out of the vault or names the bin are all refused, and nothing moves."""
+    with pytest.raises(BinError, match="isn't the path of a message file"):
+        vault_bin.put(vault, vault_db, path, Reason.REMOVED)
+    with pytest.raises(BinError, match="isn't the path of a message file"):
+        vault_bin.put_bytes(vault, vault_db, b"x", path=path)
+    assert vault_bin.entries(vault_db) == []
+    assert (vault.root / "vault.db").is_file() and (vault.root / MARKER).is_file()
+
+
+def test_nothing_moves_through_a_symbolic_link(
+    tmp_path: Path, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A folder directory, or a file, that is a symbolic link isn't the vault's: nothing is
+    moved through it, or out of the place it points to, and a path outside the vault is
+    refused."""
+    outside = tmp_path / "outside" / "cur"
+    outside.mkdir(parents=True)
+    (outside / "1-1:2,.eml").write_bytes(note(1))
+    account = vault.root / MAILDIR / "work"
+    account.mkdir(parents=True)
+    (account / "Linked").symlink_to(outside.parent)
+    (account / "INBOX" / "cur").mkdir(parents=True)
+    (account / "INBOX" / "cur" / "2-2:2,.eml").symlink_to(outside / "1-1:2,.eml")
+
+    for path in ("Maildir/work/Linked/cur/1-1:2,.eml", "Maildir/work/INBOX/cur/2-2:2,.eml"):
+        with pytest.raises(BinError, match="symbolic link|isn't a regular file"):
+            vault_bin.put(vault, vault_db, path, Reason.REMOVED)
+    with pytest.raises(BinError, match="isn't in the vault"):
+        vault_bin.put(vault, vault_db, outside / "1-1:2,.eml", Reason.REMOVED)
+    assert (outside / "1-1:2,.eml").read_bytes() == note(1)
+    assert vault_bin.entries(vault_db) == []
+
+
+def test_an_id_whose_directory_a_lost_vault_db_left_is_passed_over(
+    archived: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A vault.db made again starts its ids at 1, while .bin/ may hold the old one's: an id
+    whose directory is there is never given, and that directory is left as it is."""
+    stale = vault.root / BIN / "1" / "kept.txt"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("left by an earlier vault.db")
+
+    entry = vault_bin.remove(vault, vault_db, message_rows(vault_db)[0], now=NOW)
+
+    assert entry.id == 2
+    assert stale.read_text() == "left by an earlier vault.db"
+
+
+# --- Purging ----------------------------------------------------------------------------------
+
+
+def test_a_purge_deletes_only_the_entries_that_have_waited_the_retention_period(
+    archived: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """An entry removed 30 days ago to the second is due under a 30-day retention, an older
+    one too, oldest first, and one removed a second later isn't (acceptance criterion 2)."""
+    young, due, old = (
+        vault_bin.remove(vault, vault_db, row, now=NOW - age)
+        for row, age in zip(
+            message_rows(vault_db),
+            (RETENTION - timedelta(seconds=1), RETENTION, RETENTION + timedelta(days=15)),
+            strict=True,
+        )
+    )
+    assert vault_bin.due(vault_db, older_than=RETENTION, now=NOW) == 2
+
+    report = vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW)
+
+    assert [entry.id for entry in report.purged] == [old.id, due.id]
+    assert report.bytes == old.size + due.size and not report.failed and report.left == 0
+    assert vault_bin.entries(vault_db) == [young]
+    assert (vault.root / young.location).is_file()
+    assert sorted(path.name for path in (vault.root / BIN).iterdir()) == [str(young.id)]
+    assert vault_bin.due(vault_db, older_than=RETENTION, now=NOW) == 0
+
+
+def test_a_purge_stops_at_its_deadline_and_leaves_the_rest(
+    archived: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A deadline already passed, or a stop asked for, starts no entry: they wait for the next
+    purge, counted as left."""
+    for row in message_rows(vault_db):
+        vault_bin.remove(vault, vault_db, row, now=NOW - RETENTION)
+    stop = threading.Event()
+    stop.set()
+
+    late = vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW, deadline=0.0)
+    stopped = vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW, stop=stop)
+
+    assert (late.purged, late.left) == ([], 3)
+    assert (stopped.purged, stopped.left) == ([], 3)
+    assert len(vault_bin.entries(vault_db)) == 3
+
+
+def test_a_negative_retention_is_refused(vault: Vault, vault_db: sqlite3.Connection) -> None:
+    """A purge never reaches into the future."""
+    with pytest.raises(ValueError, match="negative"):
+        vault_bin.purge(vault, vault_db, older_than=timedelta(days=-1))
+
+
+def test_a_purge_never_deletes_anything_outside_the_bin(
+    tmp_path: Path, archived: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """Tripwires: an entry whose file is a symbolic link to a file outside the vault, one whose
+    directory in the bin is a link to a directory outside it, and one whose recorded path climbs
+    out, are each left as they are, and reported; every tripwire keeps its bytes, and the vault's
+    own files theirs (acceptance criterion 2)."""
+    files = message_rows(vault_db)
+    kept = file_of(vault, vault_db, files[0])
+    linked, through = (
+        vault_bin.remove(vault, vault_db, row, now=NOW - RETENTION) for row in files[1:]
+    )
+    climbing = vault_bin.put_bytes(
+        vault, vault_db, note(6), path="Maildir/work/INBOX/cur/9-9:2,.eml", now=NOW - RETENTION
+    )
+    outside = tmp_path / "outside"
+    tripwires = {}
+    for entry in (linked, through):
+        wire = outside / str(entry.id) / entry.path
+        wire.parent.mkdir(parents=True)
+        wire.write_bytes(b"tripwire " + str(entry.id).encode())
+        tripwires[wire] = wire.read_bytes()
+    in_bin = vault.root / linked.location
+    in_bin.unlink()
+    in_bin.symlink_to(outside / str(linked.id) / linked.path)
+    top = vault.root / BIN / str(through.id) / MAILDIR
+    os.rename(top, tmp_path / "moved-aside")
+    top.symlink_to(outside / str(through.id) / MAILDIR)
+    with transaction(vault_db):
+        vault_db.execute(
+            "UPDATE bin SET path = ? WHERE id = ?",
+            (f"Maildir/../../../outside/{linked.id}/{linked.path}", climbing.id),
+        )
+    unharmed = {path: path.read_bytes() for path in (kept, vault.root / MARKER, *tripwires)}
+
+    report = vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW)
+
+    assert report.purged == []
+    assert sorted(entry.id for entry, _ in report.failed) == sorted(
+        entry.id for entry in (linked, through, climbing)
+    )
+    for path, data in unharmed.items():
+        assert path.read_bytes() == data, f"{path} changed"
+    assert (vault.root / linked.location).is_symlink()
+    assert (vault.root / BIN / str(climbing.id) / climbing.path).read_bytes() == note(6)
+    assert {entry.state for entry in vault_bin.entries(vault_db)} == {HELD}
+
+
+def test_a_purge_never_follows_a_bin_that_is_a_link(
+    tmp_path: Path, archived: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """.bin/ itself a symbolic link to a directory elsewhere: nothing there is deleted."""
+    entry = vault_bin.remove(vault, vault_db, message_rows(vault_db)[0], now=NOW - RETENTION)
+    elsewhere = tmp_path / "elsewhere"
+    os.rename(vault.root / BIN, elsewhere)
+    (vault.root / BIN).symlink_to(elsewhere)
+
+    report = vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW)
+
+    assert [failed.id for failed, _ in report.failed] == [entry.id]
+    assert (elsewhere / str(entry.id) / entry.path).is_file()
+
+
+# --- Settling what a crash cut short ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("where", ["before-the-rename", "after-the-rename"])
+def test_a_removal_a_crash_cut_short_is_undone_or_finished(
+    where: str,
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """Between its two transactions, a removal is marked moving: the next bin operation undoes
+    it while the file is still in the vault, and finishes it once the file is in the bin."""
+    row = message_rows(vault_db)[0]
+    path = file_of(vault, vault_db, row)
+    data, before = path.read_bytes(), rows(vault_db, "SELECT * FROM messages")
+    with monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "_settle_now", lambda *args: None)  # Dead: nothing settles.
+        point = "_make_directories" if where == "before-the-rename" else "fsync_directory"
+        patch.setattr(vault_bin, point, crash)
+        with pytest.raises(Crash):
+            vault_bin.remove(vault, vault_db, row, now=NOW)
+    (cut,) = vault_bin.entries(vault_db)
+    assert cut.state == MOVING
+
+    assert vault_bin.recover(vault, vault_db) == [cut]
+
+    if where == "before-the-rename":
+        assert vault_bin.entries(vault_db) == []
+        assert path.read_bytes() == data
+        assert rows(vault_db, "SELECT * FROM messages") == before
+    else:
+        (held,) = vault_bin.entries(vault_db)
+        assert held.state == HELD and held.message is not None and held.message["id"] == row
+        assert (vault.root / held.location).read_bytes() == data
+        assert rows(vault_db, "SELECT * FROM messages WHERE id = ?", row) == []
+    assert doctor(vault, vault_db).problems == 0
+
+
+@pytest.mark.parametrize("where", ["before-the-rename", "after-the-rename"])
+def test_a_restore_a_crash_cut_short_is_undone_or_finished(
+    where: str,
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """Between its two transactions, a restore is marked restoring: the next bin operation
+    holds the entry again while its file is in the bin, and finishes once it is back."""
+    row = message_rows(vault_db)[0]
+    path = file_of(vault, vault_db, row)
+    data, before = path.read_bytes(), rows(vault_db, "SELECT * FROM messages")
+    entry = vault_bin.remove(vault, vault_db, row, now=NOW)
+    with monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "_settle_now", lambda *args: None)
+        point = "_make_directories" if where == "before-the-rename" else "_put_back"
+        patch.setattr(vault_bin, point, crash)
+        with pytest.raises(Crash):
+            vault_bin.restore(vault, vault_db, entry.id)
+    assert vault_bin.entries(vault_db)[0].state == RESTORING
+
+    vault_bin.recover(vault, vault_db)
+
+    if where == "before-the-rename":
+        assert vault_bin.entries(vault_db) == [entry]
+        assert (vault.root / entry.location).read_bytes() == data
+    else:
+        assert vault_bin.entries(vault_db) == []
+        assert path.read_bytes() == data
+        assert rows(vault_db, "SELECT * FROM messages") == before
+    assert doctor(vault, vault_db).problems == 0
+
+
+def test_a_purge_a_crash_cut_short_is_finished(
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """An entry marked purging was due: the next bin operation deletes it."""
+    entry = vault_bin.remove(vault, vault_db, message_rows(vault_db)[0], now=NOW - RETENTION)
+    with monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "_delete", crash)
+        with pytest.raises(Crash):
+            vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW)
+    assert vault_bin.entries(vault_db)[0].state == PURGING
+
+    vault_bin.recover(vault, vault_db)
+
+    assert vault_bin.entries(vault_db) == []
+    assert not (vault.root / BIN / str(entry.id)).exists()
+
+
+@pytest.mark.parametrize("whole", [True, False], ids=["whole", "cut-short"])
+def test_a_copy_a_crash_cut_short_is_kept_only_when_whole(
+    whole: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A copy put_bytes was writing becomes an entry if it reads back whole, and is cleared
+    if not: the bytes it was given are gone with the process that had them."""
+    data = note(4)
+    with monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "_discard", lambda *args: None)
+        patch.setattr(vault_bin, "fsync_directory", crash)
+        with pytest.raises(Crash):
+            vault_bin.put_bytes(vault, vault_db, data, path="Maildir/work/INBOX/cur/1-4:2,.eml")
+    (cut,) = vault_bin.entries(vault_db)
+    if not whole:
+        (vault.root / cut.location).write_bytes(data[:10])
+
+    vault_bin.recover(vault, vault_db)
+
+    if whole:
+        assert [entry.state for entry in vault_bin.entries(vault_db)] == [HELD]
+        assert (vault.root / cut.location).read_bytes() == data
+    else:
+        assert vault_bin.entries(vault_db) == []
+        assert not (vault.root / BIN / str(cut.id)).exists()
+
+
+# --- doctor and rebuild-index -----------------------------------------------------------------
+
+
+def test_doctor_leaves_the_bin_out_and_check_lists_it(
+    archived: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """doctor's check is of the vault's files: a removed file isn't an orphan, nor its row
+    missing. check() lists the bin's entries, and the bin's own problems apart: a file gone
+    from it, one changed, and one no entry names (acceptance criterion 4)."""
+    first, second, third = (
+        vault_bin.remove(vault, vault_db, row, now=NOW) for row in message_rows(vault_db)
+    )
+
+    assert doctor(vault, vault_db).problems == 0
+    clean = vault_bin.check(vault, vault_db)
+    assert (clean.entries, clean.problems) == ([first, second, third], 0)
+    assert clean.bytes == first.size + second.size + third.size
+
+    (vault.root / first.location).unlink()
+    (vault.root / second.location).write_bytes(b"changed")
+    stray = vault.root / BIN / "99" / "stray.eml"
+    stray.parent.mkdir()
+    stray.write_bytes(note(8))
+    (vault.root / BIN / ".DS_Store").write_bytes(b"Finder's own")
+
+    found = vault_bin.check(vault, vault_db)
+
+    assert (found.missing, found.changed) == ([first], [second])
+    assert found.strays == [f"{BIN}/99/stray.eml"]
+    assert found.problems == 3
+    assert doctor(vault, vault_db).problems == 0
+
+
+def test_rebuild_index_leaves_the_bin_alone(
+    archived: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """rebuild-index reads the vault's folders: a file in the bin gets no row, and its entry
+    stays as it was."""
+    entry = vault_bin.remove(vault, vault_db, message_rows(vault_db)[0], now=NOW)
+    before = rows(vault_db, "SELECT * FROM messages")
+
+    report = rebuild_index(vault, vault_db)
+
+    assert report.added == 0 and not report.skipped
+    assert rows(vault_db, "SELECT * FROM messages") == before
+    assert vault_bin.entries(vault_db) == [entry]
+
+
+def test_describe_reads_the_sender_and_subject_from_the_bin(
+    archived: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """bin list names each entry's message by its headers, read from its file in the bin."""
+    entry = vault_bin.remove(vault, vault_db, message_rows(vault_db)[0], now=NOW)
+    data = (vault.root / entry.location).read_bytes()
+    head = data.split(b"\r\n\r\n")[0].decode()
+    sender = next(line for line in head.splitlines() if line.startswith("From: "))[6:]
+    subject = next(line for line in head.splitlines() if line.startswith("Subject: "))[9:]
+
+    assert vault_bin.describe(vault, entry) == (sender, subject)
+    (vault.root / entry.location).unlink()
+    assert vault_bin.describe(vault, entry) == (None, None)
+
+
+def test_an_entrys_record_is_plain_json(
+    archived: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """vault.db keeps an entry's row and links as JSON, readable without mail-archive."""
+    row = message_rows(vault_db)[0]
+    entry = vault_bin.remove(vault, vault_db, row, now=NOW)
+    ((message, linked),) = rows(vault_db, "SELECT message, links FROM bin WHERE id = ?", entry.id)
+    assert json.loads(message)["id"] == row
+    assert tuple(json.loads(linked)) == entry.links
