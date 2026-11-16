@@ -16,7 +16,7 @@ from textual.widgets import Button, Input
 
 from mail_archive.core import listing
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
-from mail_archive.core.listing import Folder, Unified
+from mail_archive.core.listing import SERVER, Folder, Unified
 from mail_archive.core.state import attach_vault
 from mail_archive.core.vault import open_vault
 from mail_archive.demo.mailbox import DemoMailbox
@@ -121,7 +121,50 @@ async def test_a_retired_accounts_inbox_is_in_all_inboxes_from_the_vault_alone(
         await settle(pilot)
         assert messages.current is not None and messages.current.account == "work"
         assert marks(messages, work[0] + 1)[work[0]] is not None  # The muted mark.
+        await pilot.press("h", "h")  # From the reader, the list, then the sidebar.
+        await settle(pilot)
+        assert isinstance(app.focused, Sidebar)  # e on All Inboxes: never the retired INBOX.
+        asked = app._archive_requests()
+        assert isinstance(asked, list) and [each.account.id for each in asked] == ["personal"]
     assert "work" not in retired.opened
+
+
+async def test_e_in_all_inboxes_archives_each_inbox_and_each_message_in_its_account(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """e with the sidebar's cursor on All Inboxes asks to archive each account's INBOX; in its
+    list, a message is archived in its own account."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await pilot.press("g", "a", "h")
+        await settle(pilot)
+        node = app.query_one(Sidebar).cursor_node
+        assert node is not None and isinstance(node.data, AllInboxes)
+        asked = app._archive_requests()
+        assert isinstance(asked, list)
+        assert [(each.account.id, each.folder, each.view is not None) for each in asked] == [
+            ("personal", None, True),  # Gmail's INBOX is a view of All Mail (D2).
+            ("work", "INBOX", False),
+        ]
+        await pilot.press("l")
+        messages = app.query_one(MessageList)
+        for account in ("work", "personal"):
+            on_server = [
+                (index, row)
+                for index in range(messages.rows)
+                if (row := messages.row_at(index)) is not None
+                and row.account == account
+                and any(kind == SERVER for kind, _ in row.keys)
+            ]
+            assert on_server, f"no row of {account} on the server among those read"
+            index, row = on_server[0]
+            messages.move_to(index)
+            await settle(pilot)
+            asked = app._archive_requests()
+            ids = tuple(sorted(row_id for kind, row_id in row.keys if kind == SERVER))
+            assert isinstance(asked, list)
+            assert [(each.account.id, each.ids) for each in asked] == [(account, ids)]
 
 
 async def test_each_account_comes_back_to_the_folder_left_in_it(demo_mailbox: DemoMailbox) -> None:
