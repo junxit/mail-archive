@@ -22,6 +22,7 @@ from mail_archive.core.live import (
     FolderSynced,
     LiveEvent,
     Offline,
+    Refused,
     Watching,
 )
 from mail_archive.core.sync import LOCK_DIR, SyncAlreadyRunning, account_lock, sync_account
@@ -319,15 +320,10 @@ def test_mail_gone_asks_for_a_sweep(server: FakeImapServer, tmp_path: Path) -> N
         assert subjects(tmp_path) == []
 
 
-@pytest.mark.parametrize(
-    "error",
-    [ImapLoginError("the server refused the login"), RuntimeError("no password in the keychain")],
-    ids=["refused", "no-password"],
-)
-def test_a_login_that_cant_succeed_ends_the_watching(tmp_path: Path, error: Exception) -> None:
-    """A refused login, or a password that can't be had, ends the watching, saying why, rather
-    than trying again: a server may lock an account that keeps failing to log in."""
+def test_a_password_that_cant_be_had_ends_the_watching(tmp_path: Path) -> None:
+    """A password that can't be had ends the watching, saying why, rather than trying again."""
     tries = 0
+    error = RuntimeError("no password in the keychain")
 
     def open_session() -> ImapSession:
         nonlocal tries
@@ -339,6 +335,43 @@ def test_a_login_that_cant_succeed_ends_the_watching(tmp_path: Path, error: Exce
         assert ended.reason == str(error)
         time.sleep(0.2)
     assert tries == 1
+
+
+def test_after_a_refused_login_the_watcher_waits_for_a_sweeps_login(
+    server: FakeImapServer, tmp_path: Path
+) -> None:
+    """A refused login doesn't end the watching, but the watcher never logs in again on its own,
+    since a server may lock an account that keeps failing to (#112): it says why, and waits. A
+    sweep whose own login is refused leaves it waiting; once a sweep's login works, the watcher
+    takes that connection, with no login of its own, and new mail is synced as it arrives."""
+    refusals = 0
+    logins: list[ImapSession] = []
+
+    def refused() -> ImapSession:
+        nonlocal refusals
+        refusals += 1
+        raise ImapLoginError("the server refused the login")
+
+    def works() -> ImapSession:
+        logins.append(server.connect())
+        return logins[-1]
+
+    with watching(refused, tmp_path, max_backoff=0.05) as (watcher, events):
+        assert events.wait_for(Refused) == [Refused(ACCOUNT, "the server refused the login")]
+        time.sleep(0.3)  # Several of the longest waits before reconnecting.
+        assert refusals == 1 and events.of(Watching) == [] and events.of(Ended) == []
+        with pytest.raises(ImapLoginError), watcher.lend():  # The watcher's own way: refused.
+            pass
+        time.sleep(0.2)
+        assert refusals == 2 and events.of(Watching) == []
+        with closing(connect(tmp_path / CACHE_FILE, CACHE)) as cache, watcher.lend(works) as lent:
+            assert sync_account(lent, cache, ACCOUNT).swept
+        events.wait_for(Watching)
+        server.add_message("INBOX", note(2))
+        until(lambda: subjects(tmp_path) == ["Note 1", "Note 2"], "the new mail")
+        assert watcher._session is logins[0]
+    assert (refusals, len(logins)) == (2, 1)
+    assert events.of(Ended) == [Ended(ACCOUNT, None)]
 
 
 def test_without_idle_watching_ends_but_sweeps_still_borrow(tmp_path: Path) -> None:

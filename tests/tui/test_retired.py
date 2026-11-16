@@ -224,7 +224,8 @@ async def test_nothing_archives_syncs_watches_or_logs_in_to_a_retired_account(
         assert "Nothing to archive from work: it's retired." in said
         assert "Nothing to archive: your vault holds it already." in said
         assert "archive" not in app.jobs
-        names = {worker.name for worker in app.workers}
+        assert app.live is not None
+        names = {thread.name for thread in app.live.threads()}  # Each watcher's own (#112).
         assert "live:personal" in names and "live:work" not in names
         assert "personal" in retired.opened  # Sync and live updates tried the configured one.
     assert "work" not in retired.opened

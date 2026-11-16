@@ -1,16 +1,21 @@
 """Live updates in the TUI (#13): new mail shows up in the open list without a key, after a
 dropped connection too, a stalled server never stalls the screen, and the periodic sync and the
 sweep after mail leaves run on their own, for an account added while the app runs too (#30).
+An account whose login was refused is passed over until ctrl+r or a new password, and the
+watchers' threads are their own, so that jobs and opening mail always have one (#112).
 
 Each test builds a small demo of its own, whose in-memory servers it changes as another client
 would, and runs the app with live updates on and short timings.
 """
 
 import asyncio
+import dataclasses
+import logging
 import sqlite3
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from functools import partial
 from pathlib import Path
@@ -18,19 +23,27 @@ from pathlib import Path
 import pytest
 from textual.pilot import Pilot
 
-from mail_archive.config import Account, remove_account
+from mail_archive.backends import Backends
+from mail_archive.config import Account, add_account, make_account, remove_account
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
-from mail_archive.core.imap import ImapCommandError
+from mail_archive.core.imap import ImapCommandError, ImapLoginError, ImapSession
+from mail_archive.core.listing import SERVER
+from mail_archive.core.live import Watching
+from mail_archive.core.opening import Origin
+from mail_archive.core.state import Place
 from mail_archive.core.sync import LOCK_DIR
 from mail_archive.demo import MIN_SIZE
+from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui import configuring
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.configuring import NewAccount
 from mail_archive.tui.widgets.message_list import MessageList
+from mail_archive.tui.widgets.reader import ReaderPane
 from mail_archive.tui.widgets.status_bar import StatusBar
 from mail_archive.tui.work import Job
 from tests.conftest import DEMO_SEED
+from tests.core.test_logins import candidates
 from tests.messages import note
 from tests.tui.helpers import SIZE, app_on, screen_text, settle
 
@@ -47,17 +60,20 @@ def demo(tmp_path: Path) -> DemoMailbox:
     return built
 
 
-def live_app(demo: DemoMailbox, *, sync_seconds: float = 3600.0) -> MailArchiveApp:
+def live_app(
+    demo: DemoMailbox, *, sync_seconds: float = 3600.0, backends: Backends | None = None
+) -> MailArchiveApp:
     """The app on a demo, with live updates and short timings.
 
     Args:
         demo: The demo.
         sync_seconds: How often the periodic sync runs; by default, not during a test.
+        backends: Other backends to use, such as ones whose logins a test stands in.
 
     Returns:
         The app, not yet running.
     """
-    app = app_on(demo, live=True)
+    app = app_on(demo, backends=backends, live=True)
     app.sync_seconds = sync_seconds
     assert app.live is not None
     app.live.first_backoff = 0.3
@@ -271,6 +287,254 @@ async def test_the_first_account_added_starts_the_periodic_sync(demo: DemoMailbo
         cache_path = demo.backends.data_dir / CACHE_FILE
         await until(lambda: "Note 904" in subjects(cache_path, "work", "Archive"), "a sync")
         await until(lambda: app.query_one(StatusBar).live == "live", "the account watched")
+
+
+# --- A refused login (#112) ----------------------------------------------------------------------
+
+#: The password work's server refuses, the one it takes once the user has changed it, and every
+#: other account's. None is real.
+REFUSED = "refused-" + "Vb3nQ8"  # noqa: S105
+CHANGED = "changed-" + "Hd6pX1"  # noqa: S105
+TAKEN = "taken-" + "Rm2cW7"  # noqa: S105
+
+#: What the note of work's refused login says.
+WORK_REFUSED = (
+    "Work: imap.fennick.test:993 refused the login: [AUTHENTICATIONFAILED] Authentication "
+    "failed. Syncs on their own pass it over until its password changes; ctrl+r tries again."
+)
+
+
+class Logins:
+    """The run's reading of passwords and logging in, as a test stands them in: each account's
+    password is the test's to change, as in the keychain, and the servers refuse
+    :data:`REFUSED`, as a provider does once the password was changed elsewhere.
+
+    Attributes:
+        passwords: Each account's password, by id; :data:`TAKEN` for one not there.
+        refused: The passwords the servers refuse.
+    """
+
+    def __init__(self, demo: DemoMailbox, *, refused: str) -> None:
+        """Stand in for a demo's logins, with one account's password refused.
+
+        Args:
+            demo: The demo, whose servers the logins reach.
+            refused: The account whose password is :data:`REFUSED`.
+        """
+        self.demo = demo
+        self.passwords = {refused: REFUSED}
+        self.refused = {REFUSED}
+        self._lock = threading.Lock()
+        self._tried: list[tuple[str, str]] = []
+
+    def backends(self) -> Backends:
+        """The demo's backends, with these logins."""
+        return dataclasses.replace(
+            self.demo.backends, open_session=self.open_session, read_password=self.read
+        )
+
+    def read(self, account: Account) -> str:
+        """Read an account's password, as from the keychain."""
+        return self.passwords.get(account.id, TAKEN)
+
+    def open_session(self, account: Account, *, password: str | None = None) -> ImapSession:
+        """Log in with a password, the account's own by default, or refuse it."""
+        password = self.read(account) if password is None else password
+        with self._lock:
+            self._tried.append((account.id, password))
+        if password in self.refused:
+            raise ImapLoginError(
+                f"{account.host}:{account.port} refused the login: [AUTHENTICATIONFAILED] "
+                "Authentication failed."
+            )
+        return self.demo.servers[account.id].connect()
+
+    def tried(self, account: str) -> list[str]:
+        """The passwords each login to an account was tried with, oldest first."""
+        with self._lock:
+            return [password for one, password in self._tried if one == account]
+
+
+def refusals(app: MailArchiveApp) -> list[str]:
+    """What the notifications have said of refused logins."""
+    return [text for text in notes(app) if "refused the login" in text]
+
+
+async def refused(app: MailArchiveApp) -> StatusBar:
+    """Wait until the status bar says work's login was refused, and the first sync has ended.
+
+    Returns:
+        The status bar.
+    """
+    status = app.query_one(StatusBar)
+    await until(lambda: status.live == "Work: login refused", "work's refusal in the status bar")
+    await until(lambda: "sync" not in app.jobs, "the first sync")
+    return status
+
+
+async def test_after_a_refused_login_no_automatic_sync_logs_in_again(demo: DemoMailbox) -> None:
+    """Once work's server refuses its login, no automatic sync logs in to it again, period after
+    period, while personal syncs as before; the refusal is said once, saying that ctrl+r tries
+    again (#112)."""
+    logins = Logins(demo, refused="work")
+    app = live_app(demo, sync_seconds=0.3, backends=logins.backends())
+    async with app.run_test(size=SIZE) as pilot:
+        await refused(app)
+        personal = demo.servers["personal"]
+        trash = "[Gmail]/Trash"  # Only a sweep looks there.
+        sweeps = personal.calls.count("status", folder=trash)
+        await until(
+            lambda: personal.calls.count("status", folder=trash) >= sweeps + 3,
+            "three periodic syncs of personal",
+        )
+        await until(lambda: "sync" not in app.jobs, "the last of them")
+        await pilot.pause()
+        assert logins.tried("work") == [REFUSED]
+        assert app.query_one(StatusBar).live == "Work: login refused"
+        assert refusals(app) == [WORK_REFUSED]
+
+
+async def test_ctrl_r_tries_a_refused_login_again(demo: DemoMailbox) -> None:
+    """While work is passed over, the status bar names it, and the key hints still fit at 120
+    columns. ctrl+r logs in to it again: refused, it stays passed over, and is said again;
+    taken, as once the provider lets the account in, the refusal ends, and work is watched
+    again on the connection ctrl+r's sync made: new mail comes in without a key (#112)."""
+    logins = Logins(demo, refused="work")
+    app = live_app(demo, backends=logins.backends())
+    async with app.run_test(size=SIZE) as pilot:
+        status = await refused(app)
+        await settle(pilot)
+        assert status.live_warning
+        assert shown(app, "Work: login refused") == 1 and shown(app, "q quit") == 1
+        await pilot.press("ctrl+r")
+        await until(lambda: "sync" not in app.jobs, "ctrl+r's sync")
+        await pilot.pause()
+        assert logins.tried("work") == [REFUSED, REFUSED]
+        assert status.live == "Work: login refused"
+        assert refusals(app) == [WORK_REFUSED, WORK_REFUSED]
+        logins.refused.clear()
+        await pilot.press("ctrl+r")
+        await until(lambda: status.live == "live", "work watched again")
+        demo.servers["work"].add_message("INBOX", note(905))
+        cache_path = demo.backends.data_dir / CACHE_FILE
+        await until(lambda: "Note 905" in subjects(cache_path, "work", "INBOX"), "work's new mail")
+        assert logins.tried("work") == [REFUSED, REFUSED, REFUSED]
+        assert len(refusals(app)) == 2
+
+
+async def test_a_changed_password_is_tried_and_neither_reaches_the_log(
+    demo: DemoMailbox, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Once work's password changes, the next periodic sync logs in with the new one, which
+    the server takes, and work is watched again; no log record holds either password, or a
+    digest of either, keyed or not (D16)."""
+    caplog.set_level(logging.DEBUG)
+    logins = Logins(demo, refused="work")
+    app = live_app(demo, sync_seconds=0.3, backends=logins.backends())
+    async with app.run_test(size=SIZE):
+        status = await refused(app)
+        logins.passwords["work"] = CHANGED
+        await until(lambda: status.live == "live", "work watched again")
+        assert logins.tried("work") == [REFUSED, CHANGED]
+    assert app.live is not None
+    shown = candidates(app.live._refused, REFUSED) + candidates(app.live._refused, CHANGED)
+    assert caplog.records
+    for record in caplog.records:
+        logged = f"{record.getMessage()} {record.args!r} {record.exc_text}"
+        assert not [text for text in shown if text in logged], record.getMessage()
+
+
+def extra_accounts(demo: DemoMailbox, count: int) -> None:
+    """Add accounts to a demo's config file, each with a server of its own and a note in INBOX.
+
+    Args:
+        demo: The demo.
+        count: How many.
+    """
+    backends = demo.backends
+    for number in range(count):
+        account = make_account(
+            {"id": f"extra-{number}", "email": f"r{number}@example.test", "host": "imap.test"}
+        )
+        add_account(
+            account, backends.config_path, default_vault=backends.default_vault, required=True
+        )
+        demo.servers[account.id] = server = FakeImapServer()
+        server.add_message("INBOX", note(910 + number))
+
+
+async def test_watchers_leave_the_pool_its_threads_however_many_accounts(
+    demo: DemoMailbox,
+) -> None:
+    """With the event loop's pool of thread workers cut to 5 threads, as on 1 vCPU, and 6
+    accounts watched, a sync, an archive and opening a message each start and finish: each
+    watcher runs on a thread of its own (#112)."""
+    extra_accounts(demo, 4)
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=5))
+    app = live_app(demo)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await started(pilot, app)
+        assert app.live is not None and len(app.live.threads()) == 6
+        await pilot.press("ctrl+r")
+        await until(lambda: "sync" not in app.jobs, "ctrl+r's sync")
+        assert "Synced extra-3: nothing changed." in notes(app)
+        messages, reader = app.query_one(MessageList), app.query_one(ReaderPane)
+        index = next(
+            n
+            for n in range(messages.rows)
+            if (row := messages.row_at(n)) is not None
+            and row.messages == 1
+            and row.kind == SERVER
+            and row.state.place is Place.SERVER_ONLY
+        )
+        wanted = messages.row_at(index)
+        assert wanted is not None
+        messages.move_to(index)
+
+        def opened() -> bool:  # The same message, though a refresh may have read its row again.
+            row = reader.row
+            return row is not None and (row.kind, row.id) == (wanted.kind, wanted.id)
+
+        await until(lambda: opened() and reader.loaded is not None, "the message opened")
+        assert reader.loaded is not None
+        assert reader.loaded.opened.origin is Origin.SERVER  # Fetched on a thread worker.
+        await pilot.press("e")
+        await until(lambda: "archive" not in app.jobs, "the archive")
+        assert any(text.startswith("Archived 1 message from Personal") for text in notes(app))
+
+
+async def test_quitting_ends_every_watchers_thread_within_a_second(demo: DemoMailbox) -> None:
+    """Quitting ends each watcher's thread within a second of the key: the one in IDLE, and the
+    one that waits for a login, its own refused (#112)."""
+    logins = Logins(demo, refused="work")
+    app = live_app(demo, backends=logins.backends())
+    async with app.run_test(size=SIZE) as pilot:
+        await refused(app)
+        assert app.live is not None
+        live = app.live
+        await until(lambda: isinstance(live._states.get("personal"), Watching), "personal's IDLE")
+        threads = live.threads()
+        assert [thread.is_alive() for thread in threads] == [True, True]
+        pressed = time.monotonic()
+        await pilot.press("q")
+    for thread in threads:
+        thread.join(max(0.0, pressed + 1 - time.monotonic()))
+    assert [thread.is_alive() for thread in threads] == [False, False]
+
+
+async def test_a_run_returns_only_once_every_watcher_has_ended(demo: DemoMailbox) -> None:
+    """A run of the app, as ``mail-archive`` makes, returns only once each watcher's thread has
+    ended, as the pool of thread workers waited for them before (#112): nothing they do, such
+    as a line in the log, comes after it."""
+    app = live_app(demo)
+
+    async def quit_once_live(pilot: Pilot[None]) -> None:
+        await started(pilot, app)
+        await pilot.press("q")
+
+    await app.run_async(headless=True, size=SIZE, auto_pilot=quit_once_live)
+    assert app.live is not None and len(app.live.threads()) == 2
+    assert [thread.is_alive() for thread in app.live.threads()] == [False, False]
 
 
 def subjects(cache_path: Path, account: str, folder: str) -> list[str]:

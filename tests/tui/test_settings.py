@@ -37,7 +37,7 @@ from mail_archive.core.imap import ImapLoginError
 from mail_archive.core.logs import LOG_FILE, configure_logging
 from mail_archive.core.state import Place
 from mail_archive.core.sync import LOCK_DIR
-from mail_archive.credentials import Keychain, store_password
+from mail_archive.credentials import Keychain, get_password, store_password
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui import configuring
 from mail_archive.tui.app import MailArchiveApp
@@ -86,6 +86,7 @@ def own_backends(**changes: object) -> Backends:
         config_required=False,
         data_dir=data_dir(),
         open_session=open_session,
+        read_password=get_password,
         describe_server=describe_server,
         passwords=Keychain(),
     )

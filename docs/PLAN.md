@@ -200,6 +200,8 @@ mail-archive/
 │   │   ├── identity.py         message identity; Message-ID and address normalization
 │   │   ├── text.py             safe_text() and safe_line(): the sanitizer for untrusted text (D20)
 │   │   ├── sync.py             folder sync, complete account sweeps, the per-account lock
+│   │   ├── live.py             a watcher per account: IDLE between the sweeps that borrow it
+│   │   ├── logins.py           refused logins, not tried again on their own; a keyed digest
 │   │   ├── locks.py            lock files: sync's per account, and the vault's
 │   │   ├── vault.py            file and folder names, atomic write, verify, doctor, rebuild-index
 │   │   ├── state.py            per-message state derivation
@@ -227,6 +229,8 @@ mail-archive/
 │       ├── app.py              App, key chords, SIGTERM and SIGHUP
 │       ├── hangup.py           the terminal going away without a SIGHUP, watched on a thread
 │       │                       of its own with poll(), which ends the app as a SIGHUP does
+│       ├── live.py             live updates: each watcher on a thread of its own, the periodic
+│       │                       sync, and which accounts' logins were refused
 │       ├── keys.py             the key table: every action, its keys, [keys] overrides
 │       ├── commands.py         the command palette's provider: every action
 │       ├── data.py             reads of cache.db and vault.db, on a thread worker of their own;
@@ -654,13 +658,24 @@ each folder in an account:
    UIDVALIDITY, UIDNEXT, EXISTS or HIGHESTMODSEQ other than the folder's row in the cache, so a
    quiet sweep costs the watcher no `LIST` or `STATUS` (D15). An `IDLE` is re-issued every 29
    minutes. A dropped connection is tried again after 1 second, then a wait that doubles up to 5
-   minutes, and starts over once an `IDLE` ends as it should; a refused login, or a server
-   without `IDLE`, ends the watching, and the periodic sync carries on. Every `sync_minutes` (5 by
-   default), and once as it starts, the TUI sweeps every account, as `ctrl+r` does, quietly, on
-   the same connection. Both yield to another sync's lock: the sweep leaves that account to it,
-   and the watcher tries again 10 seconds later. A folder sync that finds mail gone leaves the
-   account `dirty`, so "only copy" is hidden until a complete sweep (D9, invariant 3); a sweep of
-   that account follows 10 seconds later.
+   minutes, and starts over once an `IDLE` ends as it should; a password that can't be had, or a
+   server without `IDLE`, ends the watching, and the periodic sync carries on. Every
+   `sync_minutes` (5 by default), and once as it starts, the TUI sweeps every account, as
+   `ctrl+r` does, quietly, on the same connection. Both yield to another sync's lock: the sweep
+   leaves that account to it, and the watcher tries again 10 seconds later. A folder sync that
+   finds mail gone leaves the account `dirty`, so "only copy" is hidden until a complete sweep
+   (D9, invariant 3); a sweep of that account follows 10 seconds later.
+
+   **A refused login (#112)** isn't tried again on its own, since a provider may lock an account
+   that fails to log in again and again. Every login a watcher or a sweep makes goes through
+   `core/logins.py`, which reads the password first, from the keychain or the `password_cmd`,
+   logging in to nothing. Once the server refuses one, the watcher waits, and the automatic
+   sweeps pass the account over, until the password read is another than the one refused, or
+   `ctrl+r`, whose sweep tries it anyway; once a sweep's login works, the watcher takes its
+   connection and watches again. Of the refused password, only a digest is kept, HMAC-SHA256
+   with a key each run draws at random, in memory (D16). The refusal is said once, saying that
+   `ctrl+r` tries again, and the status bar names the account while it is passed over. Opening
+   mail is the user's, not a sync, so it logs in as before.
 
 **Conversations (#10).** `core/conversations.py` threads mail with the JWZ algorithm, written
 from its published description (jwz.org/doc/threading.html, which RFC 5256 restates), over each
@@ -867,16 +882,20 @@ message from a label folder only removes the label, so the mail stays in All Mai
 - **Two IMAP connections per account.** IMAPClient is synchronous. A background connection handles
   sync and IDLE; a foreground connection handles opening messages and changing flags. Opening mail
   never waits behind a sync, in line with MailVault's rule that a lagging click is a defect. The
-  background connection belongs to the account's watcher (`core/live.py`, §5.5 step 8), on a
-  thread worker of its own; a sweep borrows it, and the watcher ends its `IDLE` within a second
-  to hand it over, so sync and IDLE never need a second one. Every network call has a timeout
+  background connection belongs to the account's watcher (`core/live.py`, §5.5 step 9), on a
+  thread of its own rather than a Textual thread worker (#112): the workers share the event
+  loop's pool, CPUs plus 4 threads, so a few watchers on a small machine would leave none for a
+  sync, an archive or opening mail. A sweep borrows the connection, and the watcher ends its
+  `IDLE` within a second to hand it over, so sync and IDLE never need a second one. The app's
+  run waits for the watchers' threads as it ends. Every network call has a timeout
   (30 seconds), and an `IDLE` only waits a second at a time for a reply to begin, so a server
   that stops answering ends the session rather than hang it, and the app's exit closes a watcher's
   connection within the second.
 - **The UI thread never touches the network or the disk.** Network and disk writes run in Textual
-  thread workers. The TUI's reads of SQLite run on a data thread of its own (`tui/data.py`, one
-  thread worker with one connection), since an attached `vault.db`, in rollback-journal mode, can
-  make a reader wait on a writer's commit; the UI thread only renders.
+  thread workers, and the watchers' on their threads (above). The TUI's reads of SQLite run on a
+  data thread of its own (`tui/data.py`, one thread worker with one connection), since an
+  attached `vault.db`, in rollback-journal mode, can make a reader wait on a writer's commit; the
+  UI thread only renders.
 - **One sync per account at a time, across processes.** A `filelock` stops the TUI and the
   background service from colliding. The TUI notices writes from other processes by polling
   `PRAGMA data_version`.

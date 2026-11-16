@@ -570,6 +570,7 @@ def _backends(args: argparse.Namespace) -> Iterator[Backends]:
             config_required=False,
             data_dir=data_dir(),
             open_session=open_session,
+            read_password=get_password,
             describe_server=describe_server,
             passwords=Keychain(),
             lookups=Internet(),
