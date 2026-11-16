@@ -94,7 +94,8 @@ def test_bin_list_shows_each_entry_and_its_message(
 
     lines = capsys.readouterr().out.splitlines()
     removed = datetime.fromtimestamp(old.removed_at).astimezone().strftime("%Y-%m-%d %H:%M")
-    after = (datetime.fromtimestamp(old.removed_at) + timedelta(days=30)).strftime("%Y-%m-%d")
+    due = datetime.fromtimestamp(old.removed_at, UTC) + timedelta(days=30)
+    after = due.astimezone().strftime("%Y-%m-%d")
     assert lines[0] == f"{old.id}  {removed}  removed from the vault: {old.path}"
     assert lines[1] == f"    {old.size} bytes, purged after {after}"
     assert lines[2] == "    Ines Moreau <ines@example.com>: Note 0"
