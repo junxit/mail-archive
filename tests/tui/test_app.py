@@ -527,6 +527,7 @@ async def test_no_accounts_says_how_to_add_one(tmp_path: Path) -> None:
         config_required=False,
         data_dir=tmp_path / "data",
         open_session=no_session,  # type: ignore[arg-type]
+        read_password=no_session,  # type: ignore[arg-type]
         describe_server=str,  # type: ignore[arg-type]
         passwords=MemoryPasswords(),
     )

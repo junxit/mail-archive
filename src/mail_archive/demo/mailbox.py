@@ -207,6 +207,19 @@ def describe_server(account: Account) -> str:
     return f"the demo's in-memory server for {account.host}"
 
 
+def _no_password(account: Account) -> str:
+    """Read a demo account's password: there is none, since the in-memory servers ask for none,
+    so nothing reads the keychain or runs a ``password_cmd``.
+
+    Args:
+        account: The account.
+
+    Returns:
+        The empty string.
+    """
+    return ""
+
+
 def account_sizes(size: int) -> dict[str, int]:
     """Share a demo size between the accounts.
 
@@ -256,6 +269,7 @@ class DemoMailbox:
             config_required=True,
             data_dir=root / DATA_DIR,
             open_session=self._open_session,
+            read_password=_no_password,
             describe_server=describe_server,
             passwords=MemoryPasswords(),
             # Its vault is a throwaway one in this directory, so whichever disk that is on

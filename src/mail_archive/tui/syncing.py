@@ -8,7 +8,9 @@ account to it, whose writes reach the screen through the app's poll of ``data_ve
 With live updates (#13, :mod:`~mail_archive.tui.live`), the sweep borrows the account's
 background connection from its watcher, which holds the lock as it lends it; without, it opens a
 connection of its own (:func:`locked_session`). An automatic sync, the periodic one, is quiet:
-it says nothing when all goes well, nor that another sync holds an account.
+it says nothing when all goes well, nor that another sync holds an account. Live updates also
+pass over an account whose login its server refused (#112), and say so themselves, so the sync
+says nothing of it either.
 
 After a complete sweep, still holding the lock and the session, it does what the sync command
 does (:func:`mail_archive.cli._after_sweep`), in the same order: it marks the rows of folders
@@ -34,6 +36,7 @@ from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.imap import ImapError, ImapSession
 from mail_archive.core.links import Linked, LinkProgress, link_by_bytes, mark_renumbered
+from mail_archive.core.logins import LoginRefused
 from mail_archive.core.state import ServerGone, attach_vault, record_server_gone
 from mail_archive.core.sync import (
     LOCK_DIR,
@@ -60,17 +63,22 @@ class _Stopped(Exception):
 
 
 #: Where a sync gets an account's session: a context manager that holds the account's sync
-#: lock, and raises :class:`~mail_archive.core.sync.SyncAlreadyRunning` if another sync holds it.
+#: lock, and raises :class:`~mail_archive.core.sync.SyncAlreadyRunning` if another sync holds it,
+#: or :class:`~mail_archive.core.logins.LoginRefused` if the login is refused, as it has said.
 type Sessions = Callable[[Account], AbstractContextManager[ImapSession]]
 
 
 @contextmanager
-def locked_session(backends: Backends, account: Account) -> Iterator[ImapSession]:
+def locked_session(
+    backends: Backends, account: Account, *, log_in: Callable[[], ImapSession] | None = None
+) -> Iterator[ImapSession]:
     """Take an account's sync lock, then open a session of its own, to be logged out after.
 
     Args:
         backends: What the run works on.
         account: The account.
+        log_in: How to log in; by default with the account's own password, as
+            :attr:`~mail_archive.backends.Backends.open_session` does.
 
     Yields:
         The session.
@@ -81,7 +89,8 @@ def locked_session(backends: Backends, account: Account) -> Iterator[ImapSession
         CredentialError: If the password can't be had.
     """
     with account_lock(backends.data_dir / LOCK_DIR, account.id):
-        with backends.open_session(account) as session:
+        opened = backends.open_session(account) if log_in is None else log_in()
+        with opened as session:
             yield session
 
 
@@ -136,6 +145,8 @@ def sync(
                         "it finds shows here as it goes.",
                         "warning",
                     )
+                continue
+            except LoginRefused:  # Said where it was refused (#112), once.
                 continue
             except (ImapError, CredentialError) as error:
                 reporter.note(f"Couldn't sync {name}: {error}", "error")

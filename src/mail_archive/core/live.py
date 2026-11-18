@@ -23,9 +23,16 @@ the sweep's one per folder (D15).
 **Timing.** An ``IDLE`` is re-issued every :data:`IDLE_SECONDS`, 29 minutes, as RFC 2177 asks,
 since a server may log out a client that has been idle for 30. A connection that drops, or can't
 be made, is tried again after a wait that doubles from :data:`FIRST_BACKOFF` up to
-:data:`MAX_BACKOFF`, and starts over once an ``IDLE`` has ended as it should. A refused login, a
-password that can't be had, or a server without ``IDLE``, ends the watching instead: trying again
-wouldn't help, and a server may lock an account that fails to log in again and again.
+:data:`MAX_BACKOFF`, and starts over once an ``IDLE`` has ended as it should. A password that
+can't be had, or a server without ``IDLE``, ends the watching instead: trying again wouldn't
+help.
+
+**A refused login (#112)** doesn't end it, but the watcher never logs in again on its own, since
+a server may lock an account that fails to log in again and again. It reports :class:`Refused`
+and waits, until a sweep that borrows the connection logs in: then it takes that connection and
+watches again. Which logins a sweep tries is the caller's to say, through the ``open_session``
+it gives :meth:`AccountWatcher.lend`, as :class:`~mail_archive.core.logins.RefusedLogins`
+decides.
 
 **Locking.** The watcher's folder sync holds the account's sync lock
 (:func:`~mail_archive.core.sync.account_lock`), and yields to any other sync that holds it, in
@@ -60,7 +67,13 @@ from pathlib import Path
 
 from mail_archive.core.db import CACHE, CACHE_FILE
 from mail_archive.core.db import connect as connect_database
-from mail_archive.core.imap import ImapCommandError, ImapConnectionError, ImapError, ImapSession
+from mail_archive.core.imap import (
+    ImapCommandError,
+    ImapConnectionError,
+    ImapError,
+    ImapLoginError,
+    ImapSession,
+)
 from mail_archive.core.models import SelectInfo
 from mail_archive.core.sync import (
     LOCK_DIR,
@@ -115,6 +128,20 @@ class Offline:
 
 
 @dataclass(frozen=True, slots=True)
+class Refused:
+    """The server refused the login, now or before: the watcher waits, logging in no more on
+    its own, until a sweep that borrows the connection logs in (#112).
+
+    Attributes:
+        account: The account id.
+        reason: Why. Untrusted text, since it can quote the server.
+    """
+
+    account: str
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
 class FolderSynced:
     """The watcher synced the folder it watches.
 
@@ -136,7 +163,8 @@ class Ended:
 
     Attributes:
         account: The account id.
-        reason: Why it can't go on, such as a refused login; None when it was asked to stop.
+        reason: Why it can't go on, such as a server without ``IDLE``; None when it was asked
+            to stop.
             Untrusted text.
     """
 
@@ -145,7 +173,7 @@ class Ended:
 
 
 #: What a watcher reports.
-type LiveEvent = Watching | Offline | FolderSynced | Ended
+type LiveEvent = Watching | Offline | Refused | FolderSynced | Ended
 
 
 class _Stopping(Exception):
@@ -228,12 +256,16 @@ class AccountWatcher:
             session.abort()
 
     @contextmanager
-    def lend(self) -> Iterator[ImapSession]:
+    def lend(self, open_session: Callable[[], ImapSession] | None = None) -> Iterator[ImapSession]:
         """Lend the background connection to a sweep, with the account's sync lock held.
 
         It waits for the watcher to end its ``IDLE``, or its folder sync, then takes the lock,
-        and opens a connection if there is none, as when the last one dropped. Once the block
-        ends, the watcher takes the connection back; if it has ended, the connection is closed.
+        and opens a connection if there is none, as when the last one dropped, or the server
+        refused the watcher's login. Once the block ends, the watcher takes the connection
+        back; if it has ended, the connection is closed.
+
+        Args:
+            open_session: How this sweep logs in, if it must; by default as the watcher does.
 
         Yields:
             The session, which only the block may use.
@@ -258,7 +290,7 @@ class AccountWatcher:
         try:
             with account_lock(self._lock_dir, self.account):
                 if session is None:
-                    session = self._connect()
+                    session = self._connect(open_session)
                 yield session
         finally:
             with self._condition:
@@ -308,7 +340,6 @@ class AccountWatcher:
         Raises:
             _Stopping: When asked to stop.
             _CantWatch: If the server can't be watched.
-            ImapError: If the server refuses the login.
         """
         backoff = 0.0
         due = True  # Sync the folder first: mail may have come while nothing watched it.
@@ -317,6 +348,7 @@ class AccountWatcher:
         while True:
             session, lent = self._take()
             after_sweep = after_sweep or lent
+            wait: float | None = backoff  # Before connecting again; None until a sweep has.
             try:
                 if session is None:
                     session = self._connect()
@@ -343,13 +375,23 @@ class AccountWatcher:
                 changed = session.idle(seconds, interrupt=self._wanted)
                 backoff = 0.0
                 due = due or changed
+            except ImapLoginError as error:
+                # Refused, now or before. Logging in again from here could lock the account, so
+                # the watcher waits for a sweep's login, whose connection it then takes.
+                if self._stopping:
+                    raise _Stopping from None
+                wait = None
+                self._watching = False
+                reason = str(error)
+                logger.info("watching %s waits for a login: %s", self.account, safe_line(reason))
+                self._report(Refused(self.account, reason))
             except (ImapConnectionError, ImapCommandError) as error:
                 # Gone, timed out, or a refused EXAMINE or IDLE: start over on a new connection.
                 if self._stopping:
                     raise _Stopping from None
                 _close(session)
                 session = None
-                backoff = min(max(backoff * 2, self._first_backoff), self._max_backoff)
+                backoff = wait = min(max(backoff * 2, self._first_backoff), self._max_backoff)
                 due = True
                 self._watching = False
                 logger.info("watching %s: %s", self.account, safe_line(str(error)))
@@ -357,7 +399,7 @@ class AccountWatcher:
             finally:
                 self._give_back(session)
             if session is None:
-                self._pause(backoff)
+                self._pause(wait)
 
     def _take(self) -> tuple[ImapSession | None, bool]:
         """Take the connection, once no sweep holds it or waits for it.
@@ -397,11 +439,11 @@ class AccountWatcher:
         """
         return self._stopping or self._waiting > 0
 
-    def _pause(self, seconds: float) -> None:
+    def _pause(self, seconds: float | None) -> None:
         """Wait before reconnecting, unless stopped, or a sweep opened a connection meanwhile.
 
         Args:
-            seconds: How long.
+            seconds: How long; None to wait until one of those.
         """
         with self._condition:
             self._condition.wait_for(
@@ -409,8 +451,11 @@ class AccountWatcher:
                 timeout=seconds,
             )
 
-    def _connect(self) -> ImapSession:
+    def _connect(self, open_session: Callable[[], ImapSession] | None = None) -> ImapSession:
         """Open a connection, for this watcher or a sweep that borrows it.
+
+        Args:
+            open_session: How to log in; by default as the watcher does.
 
         Returns:
             The session, which :meth:`stop` can now abort.
@@ -419,7 +464,7 @@ class AccountWatcher:
             ImapError: If the server can't be reached or refuses the login.
             Exception: Whatever else opening a session raises.
         """
-        session = self._open_session()
+        session = (open_session or self._open_session)()
         with self._condition:
             stopping = self._stopping
             if not stopping:
