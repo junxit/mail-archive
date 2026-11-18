@@ -7,8 +7,10 @@ into the On Demand cache, as the reader would have; then an archive job of 5,000
 starts through core, on a thread of its own with its own session and ``vault.db`` connection,
 as the TUI's archive will run (#29). While it runs, messages are opened as the reader opens
 them: found on a connection to the cache with ``vault.db`` attached, as the TUI's data thread
-does, then read from the vault file or the cache and laid out. Each open is timed, from the
-lookup to the laid-out message.
+does, then read from the vault file or the cache and laid out, and the first time, indexed for
+search on that connection, as the data thread indexes what the reader opens (#113). Each open
+is timed, from the lookup to the laid-out and indexed message: the next one's lookup waits
+behind that indexing on the data thread.
 """
 
 import statistics
@@ -24,7 +26,7 @@ from mail_archive.core.db import CACHE, connect
 from mail_archive.core.jobs import ArchiveResult, run_archive, start_archive
 from mail_archive.core.listing import SERVER, VAULT
 from mail_archive.core.mime import render
-from mail_archive.core.opening import Foreground, Origin, locate, open_message
+from mail_archive.core.opening import Foreground, Origin, index_opened, locate, open_message
 from mail_archive.core.state import VAULT_SCHEMA, attach_vault
 from mail_archive.core.vault import open_vault
 from mail_archive.demo.generator import AccountShape
@@ -106,6 +108,7 @@ def test_an_archived_or_cached_message_opens_in_under_100_ms_while_an_archive_ru
                 assert where is not None
                 opened = open_message(where, maildir=vault.maildir, bodies=bodies, fetch=None)
                 render(opened.raw)
+                index_opened(cache, where, opened.raw)  # Only the first open of each indexes.
                 elapsed = time.perf_counter() - start
                 if job.is_alive():  # Only what was opened while the job ran counts.
                     timings[name].append(elapsed)

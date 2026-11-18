@@ -10,9 +10,11 @@ import hashlib
 import json
 import re
 import sqlite3
+import threading
+import time
 import unicodedata
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta, timezone
@@ -22,7 +24,7 @@ import pytest
 
 from mail_archive.core import search as search_module
 from mail_archive.core.conversations import parent_ids
-from mail_archive.core.db import CACHE, connect, transaction
+from mail_archive.core.db import BUSY_TIMEOUT, CACHE, connect, transaction
 from mail_archive.core.imap import parse_header_fields
 from mail_archive.core.links import link_by_bytes
 from mail_archive.core.search import (
@@ -834,6 +836,178 @@ def test_index_body_stores_what_any_reader_gives(cache: sqlite3.Connection) -> N
     assert index_body(cache, ACCOUNT, BodyKey(identity="mid:1:<odd@example.com>"), document)
     stored = cache.execute("SELECT subject, from_name, recipients FROM bodies").fetchone()
     assert stored == (f"odd {replacement} subject", replacement, f"to {replacement}")
+
+
+# --- Indexing that never holds up the reader (#113) ----------------------------------------------
+
+
+def matches(cache: sqlite3.Connection, word: str) -> int:
+    """Count the bodies the index finds a word in."""
+    return cache.execute(
+        "SELECT count(*) FROM body_index WHERE body_index MATCH ?", (f'"{word}"',)
+    ).fetchone()[0]
+
+
+class FailingIndex(sqlite3.Connection):
+    """A connection whose writes to the body index fail, as a full disk would make them fail.
+
+    Attributes:
+        error: What such a write raises: KeyboardInterrupt for Ctrl-C landing just then.
+    """
+
+    error: type[BaseException] = sqlite3.OperationalError
+
+    def execute(self, sql: str, *args: object) -> sqlite3.Cursor:
+        """Run a statement, unless it writes the body index.
+
+        Args:
+            sql: The statement.
+            *args: Its parameters.
+
+        Returns:
+            The cursor.
+
+        Raises:
+            BaseException: :attr:`error`, for a write to the body index.
+        """
+        if sql.startswith("INSERT INTO body_index"):
+            raise self.error("between a body's statements")
+        return super().execute(sql, *args)
+
+
+@pytest.mark.parametrize("error", [sqlite3.OperationalError, KeyboardInterrupt])
+def test_a_body_and_its_index_row_are_written_together_or_not_at_all(
+    tmp_path: Path, error: type[BaseException]
+) -> None:
+    """An error between a body's statements, once its row is written and before its index row
+    is, Ctrl-C included, leaves neither, and no transaction open on the connection, which has
+    vault.db attached as the TUI's data thread's has. Indexing again so leaves the body indexed
+    before as it was (#113)."""
+    path = tmp_path / "cache.db"
+    connect(path, CACHE).close()
+    key = BodyKey(identity="mid:1:<weekly@example.com>")
+
+    def index_failing(document: Document) -> None:
+        with closing(sqlite3.connect(path, autocommit=True, factory=FailingIndex)) as failing:
+            failing.error = error  # type: ignore[attr-defined]
+            with attach_vault(failing, None):
+                with pytest.raises(error):
+                    index_body(failing, ACCOUNT, key, document, source=BodyText.HTML)
+                assert not failing.in_transaction
+
+    index_failing(Document(subject="Weekly", body="first words"))
+    with closing(connect(path, CACHE)) as cache:
+        assert cache.execute("SELECT count(*) FROM bodies").fetchone() == (0,)
+        assert matches(cache, "first") == 0
+        assert index_body(cache, ACCOUNT, key, Document(subject="Weekly", body="first words"))
+    index_failing(Document(subject="Monthly", body="second words"))
+    with closing(connect(path, CACHE)) as cache:
+        assert cache.execute("SELECT subject, source FROM bodies").fetchall() == [
+            ("Weekly", BodyText.PLAIN)
+        ]
+        assert (matches(cache, "first"), matches(cache, "second")) == (1, 0)
+
+
+def test_indexing_waits_for_another_writer_of_cache_db_then_indexes(
+    cache: sqlite3.Connection, tmp_path: Path
+) -> None:
+    """While another connection writes cache.db, as a sync does, indexing an opened message,
+    on a connection with vault.db attached, waits for that commit, then indexes, rather than
+    failing (#113)."""
+    writing = threading.Event()
+
+    def write() -> None:
+        with closing(connect(tmp_path / "cache.db", CACHE)) as other, transaction(other):
+            other.execute("INSERT INTO ui_state (key, value) VALUES ('scope', 'server')")
+            writing.set()
+            time.sleep(0.3)
+
+    writer = threading.Thread(target=write)
+    writer.start()
+    try:
+        assert writing.wait(BUSY_TIMEOUT)
+        start = time.monotonic()
+        indexed = index_body(
+            cache,
+            ACCOUNT,
+            BodyKey(identity="mid:2:<report@example.com>"),
+            Document(subject="Report", body="quarterly figures"),
+            source=BodyText.HTML,
+        )
+        waited = time.monotonic() - start
+    finally:
+        writer.join()
+    assert indexed
+    assert 0.1 < waited < BUSY_TIMEOUT / 2
+    assert matches(cache, "quarterly") == 1
+
+
+def test_indexing_the_vault_never_waits_for_another_writer_of_vault_db(
+    box: Mailbox, tmp_path: Path
+) -> None:
+    """While another connection holds vault.db's write lock, as an archive's planning does,
+    index_vault indexes at once: its transactions lock cache.db alone (#113).
+
+    It runs on a connection that attached vault.db as it opened, as the TUI's indexing job and
+    the command line's do. Not on box.cache: sqlite3 keeps the BEGIN IMMEDIATE that its sync
+    ran before vault.db was attached, which locks only what was attached then, and so would
+    never wait here, fix or no fix."""
+    with (
+        closing(connect(tmp_path / "cache.db", CACHE)) as cache,
+        attach_vault(cache, box.vault),
+        closing(sqlite3.connect(box.vault.db_path, autocommit=True)) as writer,
+    ):
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            start = time.monotonic()
+            result = index_vault(cache, box.vault)
+            waited = time.monotonic() - start
+        finally:
+            writer.execute("ROLLBACK")
+    assert waited < BUSY_TIMEOUT / 10
+    assert (result.indexed, result.failed) == (3, [])
+
+
+def test_a_batch_is_written_each_time_its_body_text_adds_up(box: Mailbox, tmp_path: Path) -> None:
+    """A batch's bodies are written once it has read them, or before it reads on, each time
+    their text reaches batch_text: so that a batch of long mail holds cache.db's write lock a
+    little at a time, not for a second, while an opened message's indexing waits for it
+    (#113)."""
+
+    def written(source: BodyText) -> int:
+        with closing(connect(tmp_path / "cache.db", CACHE)) as other:
+            return other.execute(
+                "SELECT count(*) FROM bodies WHERE source = ?", (int(source),)
+            ).fetchone()[0]
+
+    def noting(seen: list[int], source: BodyText) -> Callable[[bytes], Document]:
+        def reader(raw: bytes) -> Document:
+            seen.append(written(source))  # What was committed before this file was read.
+            return read_document(raw)
+
+        return reader
+
+    whole: list[int] = []
+    piecemeal: list[int] = []
+    with attach_vault(box.cache, box.vault):
+        first = index_vault(box.cache, box.vault, reader=noting(whole, BodyText.PLAIN))
+        again = index_vault(
+            box.cache,
+            box.vault,
+            source=BodyText.HTML,
+            reader=noting(piecemeal, BodyText.HTML),
+            batch_text=1,
+        )
+    assert (first.indexed, again.indexed) == (3, 3)
+    assert whole == [0, 0, 0]
+    assert piecemeal == [0, 1, 2]
+
+
+@pytest.mark.parametrize("limits", [{"batch_size": 0}, {"batch_text": 0}])
+def test_a_batch_reads_and_writes_something(box: Mailbox, limits: dict[str, int]) -> None:
+    """A batch of no files, or one written each time it has read no text at all, is refused."""
+    with attach_vault(box.cache, box.vault), pytest.raises(ValueError, match="at least one"):
+        index_vault(box.cache, box.vault, **limits)  # type: ignore[arg-type]
 
 
 # --- Messages built to break a reader ------------------------------------------------------------
