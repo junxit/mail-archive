@@ -20,14 +20,21 @@ from mail_archive.core.db import CACHE, connect, transaction
 from mail_archive.core.search import search
 from mail_archive.core.state import Place, attach_vault
 from mail_archive.core.vault import Vault
+from mail_archive.demo.generator import DEFAULT_END, AccountShape, account_spec
 from tests.bench.search_corpus import GONE, SIZE, build_corpus
 
 pytestmark = pytest.mark.bench
 
+#: "Me" in from:me, to:me and is:needs-reply (#12): the corpus owner's address.
+ME = (account_spec(AccountShape.IMAP).owner_address,)
+
+#: The time a time ago counts back from, as in after:30d: the corpus's end, whatever today is.
+NOW = DEFAULT_END
+
 #: A mix of what people search for: words, parts of words, accents, senders, recipients,
 #: phrases, operators with words, negation, filters alone, and a term too short for the index;
 #: then what reads the most rows: each state alone, common trigrams, and filters that match
-#: much of the mail.
+#: much of the mail; then #12's me, needs reply and a time ago.
 QUERIES = (
     "brisket",
     "isket",
@@ -56,6 +63,12 @@ QUERIES = (
     "-the",
     "-is:read",
     "has:attachment",
+    "from:me",
+    "to:me",
+    "is:needs-reply",
+    "is:needs-reply after:30d",
+    "to:me has:attachment",
+    "before:1y",
 )
 
 #: How many times each query runs warm, after a warm-up; and cold.
@@ -69,8 +82,9 @@ TARGET = 0.050
 #: and so read every row, or far more rows than the page they find. A rare term of two letters
 #: is too short for the trigram index, so every row's headers are tested for it; a common word
 #: with a filter that matches little, here the smallest folder, reads rows of every folder to
-#: find the few in it.
-SLOW_QUERIES = ("zz", "the in:drafts")
+#: find the few in it; and so does #12's to:me with it, finding none, since mail in Drafts is
+#: mine.
+SLOW_QUERIES = ("zz", "the in:drafts", "to:me in:drafts")
 
 #: Their own bound, for p95 and for each one's median, as the mix's target is: about twice the
 #: slowest median measured, ``zz``'s on the vault-heavy corpus, which took 157 ms in CI's bench
@@ -117,11 +131,11 @@ def warm(cache: sqlite3.Connection, queries: tuple[str, ...]) -> dict[str, list[
     """
     timings: dict[str, list[float]] = {}
     for query in queries:
-        search(cache, query)  # The first run reads its pages from the disk.
+        search(cache, query, me=ME, now=NOW)  # The first run reads its pages from the disk.
         runs = timings[query] = []
         for _ in range(RUNS):
             start = time.perf_counter()
-            search(cache, query)
+            search(cache, query, me=ME, now=NOW)
             runs.append(time.perf_counter() - start)
     return timings
 
@@ -149,7 +163,7 @@ def cold(
                 with transaction(vault_db):
                     vault_db.execute("UPDATE messages SET archived_at = archived_at WHERE id = 1")
                 start = time.perf_counter()
-                search(cache, query)
+                search(cache, query, me=ME, now=NOW)
                 runs.append(time.perf_counter() - start)
     finally:
         vault_db.close()
