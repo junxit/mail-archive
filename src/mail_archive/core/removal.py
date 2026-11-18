@@ -25,23 +25,29 @@ file removes it for all of them, and the confirmation says how many.
   says the server may empty.
 
 Another file of the account with the same bytes, as a vault from before #90 may hold, keeps the
-message, so then no copy is the last.
+message, so then no copy is the last; but only a file on the disk, of the length its row
+records, and none that a move to or from the vault bin names while that move hasn't ended, as
+one a crash or an error cut short, whose file may be in the bin already.
 
 Nothing here imports Textual or writes: it reads the header cache with ``vault.db`` attached
-(:func:`~mail_archive.core.state.attach_vault`). Folder names are untrusted text (D20).
+(:func:`~mail_archive.core.state.attach_vault`), and looks on the disk for those other files.
+Folder names are untrusted text (D20).
 
 Typical usage example:
 
     with attach_vault(cache, vault):
-        plan = plan_removal(cache, VAULT, row_id)
+        plan = plan_removal(cache, VAULT, row_id, vault.root)
     if plan is not None and plan.asks_twice:
         ...  # say it is, or may be, the last copy, and ask again
 """
 
 import json
+import os
 import sqlite3
+import stat
 from dataclasses import dataclass
 from enum import IntEnum
+from pathlib import Path
 
 from mail_archive.core.db import read_transaction
 from mail_archive.core.listing import SERVER, VAULT
@@ -68,6 +74,21 @@ UNION
 SELECT v.id FROM {VAULT_SCHEMA}.messages v
 WHERE :message_id IS NOT NULL AND v.account = :account AND v.message_id = :message_id
     AND v.identity IS NULL AND v.size = :size AND v.missing_since IS NULL
+"""  # noqa: S608 - built from constants
+
+#: The account's other vault files that may hold a removal's bytes, each with where it is and
+#: its length: of the same sha256, not marked missing, and not the row of a move to or from the
+#: vault bin that hasn't ended, whose file may be in the bin already. A crash or an error leaves
+#: such a move for the next bin operation to finish, so its row keeps nothing.
+_TWINS = f"""
+SELECT vf.path, v.file_name, v.size FROM {VAULT_SCHEMA}.messages v
+    JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id
+WHERE v.account = :account AND v.sha256 IN (SELECT value FROM json_each(:sha256))
+    AND v.missing_since IS NULL AND v.id NOT IN (SELECT value FROM json_each(:rows))
+    AND v.id NOT IN (
+        SELECT b.message_row FROM {VAULT_SCHEMA}.bin b
+        WHERE b.state IS NOT 'held' AND b.message_row IS NOT NULL
+    )
 """  # noqa: S608 - built from constants
 
 
@@ -112,7 +133,8 @@ class RemovalPlan:
         loss: Whether it is, or may be, the last copy.
         in_trash: Whether its only server copies are in the server's Trash.
         kept: Whether another file of the account holds the same bytes, which keeps the
-            message in the vault.
+            message in the vault: one on the disk, which no unended move to or from the vault
+            bin names.
     """
 
     account: str
@@ -132,7 +154,9 @@ class RemovalPlan:
         return self.loss is not Loss.NONE and not self.kept
 
 
-def plan_removal(cache: sqlite3.Connection, kind: int, row_id: int) -> RemovalPlan | None:
+def plan_removal(
+    cache: sqlite3.Connection, kind: int, row_id: int, vault_root: Path
+) -> RemovalPlan | None:
     """Work out what removing a row's message from the vault would take.
 
     Args:
@@ -140,6 +164,8 @@ def plan_removal(cache: sqlite3.Connection, kind: int, row_id: int) -> RemovalPl
         kind: :data:`~mail_archive.core.listing.SERVER` or
             :data:`~mail_archive.core.listing.VAULT`.
         row_id: The row.
+        vault_root: The directory of the vault whose ``vault.db`` is attached, where another
+            file with the same bytes is looked for.
 
     Returns:
         The plan, or None when the row is gone.
@@ -188,16 +214,31 @@ def plan_removal(cache: sqlite3.Connection, kind: int, row_id: int) -> RemovalPl
         if retired and loss is not Loss.LAST:
             loss = Loss.RETIRED
         in_trash = any(state.detail is Detail.SERVER_COPY_IN_TRASH for state in states)
-        kept = (
-            cache.execute(
-                f"SELECT 1 FROM {VAULT_SCHEMA}.messages "  # noqa: S608 - a constant
-                "WHERE account = ? AND sha256 IN (SELECT value FROM json_each(?)) "
-                "AND missing_since IS NULL AND id NOT IN (SELECT value FROM json_each(?))",
-                (account, json.dumps([file.sha256 for file in files]), json.dumps(rows)),
-            ).fetchone()
-            is not None
+        twins = cache.execute(
+            _TWINS,
+            {
+                "account": account,
+                "sha256": json.dumps([file.sha256 for file in files]),
+                "rows": json.dumps(rows),
+            },
+        ).fetchall()
+        kept = any(
+            _on_disk(vault_root / MAILDIR / account / path / "cur" / name, size)
+            for path, name, size in twins
         )
     return RemovalPlan(account, files, loss, in_trash and loss is Loss.NONE, kept)
+
+
+def _on_disk(path: Path, size: int) -> bool:
+    """Whether a vault file is on the disk: a regular file there, of the length its row records.
+
+    A file that can't be looked at counts as not there, so it keeps nothing.
+    """
+    try:
+        found = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(found.st_mode) and found.st_size == size
 
 
 def _loss(place: Place, detail: Detail) -> Loss:

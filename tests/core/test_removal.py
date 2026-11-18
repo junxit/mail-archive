@@ -1,6 +1,7 @@
 """What removing a message from the vault takes (#33): its files, the folders they hold it for,
 and whether it is, or may be, the last copy, which takes a second confirmation."""
 
+import shutil
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
@@ -9,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from mail_archive.core import bin as vault_bin
 from mail_archive.core.db import CACHE, CACHE_FILE, transaction
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.listing import SERVER, VAULT
@@ -21,11 +23,12 @@ from mail_archive.core.state import (
     server_row_states,
     vault_row_states,
 )
-from mail_archive.core.vault import Vault, open_vault, retire_account
+from mail_archive.core.vault import MAILDIR, Vault, open_vault, retire_account
 from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.demo.mailbox import DemoMailbox
 from tests.archiving import archive, sync
 from tests.conftest import copy_demo
+from tests.core.test_bin import Crash, crash
 from tests.messages import note
 
 WHEN = datetime(2026, 9, 24, 7, 30, tzinfo=UTC)
@@ -70,7 +73,7 @@ def test_only_copy_is_the_last_copy(demo: DemoMailbox) -> None:
     asks twice. Its file holds it for the folder it was archived from."""
     with opened(demo) as cache:
         row = vault_copies(cache, "work")[Place.ONLY_COPY, Detail.NONE][0]
-        plan = plan_removal(cache, VAULT, row)
+        plan = plan_removal(cache, VAULT, row, demo.vault_root)
         ((name,),) = cache.execute(
             f"SELECT f.name FROM {VAULT_SCHEMA}.messages m "  # noqa: S608
             f"JOIN {VAULT_SCHEMA}.folders f ON f.id = m.folder_id WHERE m.id = ?",
@@ -88,7 +91,7 @@ def test_a_copy_the_server_has_too_asks_once(demo: DemoMailbox) -> None:
     file: one confirmation."""
     with opened(demo) as cache:
         row = vault_copies(cache, "work")[Place.IN_VAULT, Detail.NONE][0]
-        plan = plan_removal(cache, VAULT, row)
+        plan = plan_removal(cache, VAULT, row, demo.vault_root)
 
     assert plan is not None and (plan.loss, plan.asks_twice, plan.in_trash) == (
         Loss.NONE,
@@ -105,8 +108,8 @@ def test_a_server_row_in_the_vault_takes_every_file_state_counts_for_it(demo: De
         states = server_row_states(cache, ids)
         archived = next(row for row in ids if states[row].place is Place.IN_VAULT)
         server_only = next(row for row in ids if states[row].place is Place.SERVER_ONLY)
-        plan = plan_removal(cache, SERVER, archived)
-        nothing = plan_removal(cache, SERVER, server_only)
+        plan = plan_removal(cache, SERVER, archived, demo.vault_root)
+        nothing = plan_removal(cache, SERVER, server_only, demo.vault_root)
 
     assert plan is not None and plan.files and plan.loss is Loss.NONE
     assert nothing is not None and nothing.files == ()
@@ -115,10 +118,10 @@ def test_a_server_row_in_the_vault_takes_every_file_state_counts_for_it(demo: De
 def test_a_row_that_is_gone_has_no_plan(demo: DemoMailbox) -> None:
     """A row gone since the list read it gives no plan; a kind that is neither is refused."""
     with opened(demo) as cache:
-        assert plan_removal(cache, VAULT, 10**9) is None
-        assert plan_removal(cache, SERVER, 10**9) is None
+        assert plan_removal(cache, VAULT, 10**9, demo.vault_root) is None
+        assert plan_removal(cache, SERVER, 10**9, demo.vault_root) is None
         with pytest.raises(ValueError, match="SERVER or VAULT"):
-            plan_removal(cache, 7, 1)
+            plan_removal(cache, 7, 1, demo.vault_root)
 
 
 def test_a_retired_accounts_server_copy_counts_as_unknown(demo: DemoMailbox) -> None:
@@ -128,8 +131,10 @@ def test_a_retired_accounts_server_copy_counts_as_unknown(demo: DemoMailbox) -> 
     retire_account(demo.vault_root, "work", host="imap.fennick.test", username="robin")
     with opened(demo) as cache:
         copies = vault_copies(cache, "work")
-        on_server = plan_removal(cache, VAULT, copies[Place.IN_VAULT, Detail.NONE][0])
-        only = plan_removal(cache, VAULT, copies[Place.ONLY_COPY, Detail.NONE][0])
+        on_server = plan_removal(
+            cache, VAULT, copies[Place.IN_VAULT, Detail.NONE][0], demo.vault_root
+        )
+        only = plan_removal(cache, VAULT, copies[Place.ONLY_COPY, Detail.NONE][0], demo.vault_root)
 
     assert on_server is not None and (on_server.loss, on_server.asks_twice) == (Loss.RETIRED, True)
     assert only is not None and only.loss is Loss.LAST
@@ -144,30 +149,102 @@ def test_a_server_copy_unknown_may_be_the_last_copy(demo: DemoMailbox) -> None:
     with closing(connect_database(path, CACHE)) as cache, transaction(cache):
         cache.execute("UPDATE accounts SET dirty = 1 WHERE id = 'work'")
     with opened(demo) as cache:
-        plan = plan_removal(cache, VAULT, row)
+        plan = plan_removal(cache, VAULT, row, demo.vault_root)
 
     assert plan is not None and (plan.loss, plan.asks_twice) == (Loss.UNKNOWN, True)
+
+
+def twin_of(vault: Vault, row: int) -> tuple[int, Path]:
+    """Give a vault row's file a twin, as a vault from before #90 may hold one: a second file of
+    the same bytes in its folder, under the numbers of a UIDVALIDITY since, with a row of its own.
+
+    Returns:
+        The twin's row, and its file.
+    """
+    with closing(vault.open_db()) as vault_db:
+        account, path, name, uidvalidity, uid = vault_db.execute(
+            "SELECT m.account, f.path, m.file_name, m.uidvalidity, m.uid FROM messages m "
+            "JOIN folders f ON f.id = m.folder_id WHERE m.id = ?",
+            (row,),
+        ).fetchone()
+        folder = vault.root / MAILDIR / account / path / "cur"
+        twin = folder / f"{uidvalidity + 1}-{uid}:2,S.eml"
+        shutil.copyfile(folder / name, twin)
+        with transaction(vault_db):
+            made = vault_db.execute(
+                "INSERT INTO messages (account, folder_id, uidvalidity, uid, message_id, "
+                "identity, rfc822_size, size, sha256, file_name, internal_date, archived_at) "
+                "SELECT account, folder_id, uidvalidity + 1, uid, message_id, identity, "
+                "rfc822_size, size, sha256, ?, internal_date, archived_at FROM messages "
+                "WHERE id = ?",
+                (twin.name, row),
+            ).lastrowid
+    assert made is not None
+    return made, twin
 
 
 def test_another_file_with_the_same_bytes_keeps_the_message(demo: DemoMailbox) -> None:
     """A vault from before #90 may hold a second file of the same bytes: the message stays in the
     vault, so removing the one isn't removing the last copy."""
-    vault = open_vault(demo.vault_root)
     with opened(demo) as cache:
         row = vault_copies(cache, "work")[Place.ONLY_COPY, Detail.NONE][0]
-    with closing(vault.open_db()) as vault_db, transaction(vault_db):
-        vault_db.execute(
-            "INSERT INTO messages (account, folder_id, uidvalidity, uid, message_id, identity, "
-            "rfc822_size, size, sha256, file_name, internal_date, archived_at) "
-            "SELECT account, folder_id, uidvalidity + 1, uid, message_id, identity, rfc822_size, "
-            "size, sha256, 'twin:2,.eml', internal_date, archived_at FROM messages WHERE id = ?",
-            (row,),
-        )
+    twin_of(open_vault(demo.vault_root), row)
     with opened(demo) as cache:
-        plan = plan_removal(cache, VAULT, row)
+        plan = plan_removal(cache, VAULT, row, demo.vault_root)
 
     assert plan is not None and plan.loss is Loss.LAST
     assert (plan.kept, plan.asks_twice) == (True, False)
+
+
+@pytest.mark.parametrize("left", ["gone", "shorter"])
+def test_a_file_with_the_same_bytes_keeps_nothing_once_it_isnt_whole_on_the_disk(
+    left: str, demo: DemoMailbox
+) -> None:
+    """The other file keeps the message only while it is on the disk, as long as its row says:
+    once it is gone, or shorter, as a file deleted or cut short by hand is, the vault's copy is
+    the last again, and its removal asks twice."""
+    with opened(demo) as cache:
+        row = vault_copies(cache, "work")[Place.ONLY_COPY, Detail.NONE][0]
+    _, twin = twin_of(open_vault(demo.vault_root), row)
+    if left == "gone":
+        twin.unlink()
+    else:
+        twin.write_bytes(twin.read_bytes()[:-1])
+    with opened(demo) as cache:
+        plan = plan_removal(cache, VAULT, row, demo.vault_root)
+
+    assert plan is not None
+    assert (plan.loss, plan.kept, plan.asks_twice) == (Loss.LAST, False, True)
+
+
+def test_a_file_with_the_same_bytes_keeps_nothing_while_a_move_to_the_bin_names_it(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A removal a crash cut short leaves its file in the vault or in the bin, with its row,
+    until the next bin operation settles it: meanwhile the file keeps nothing, even while it is
+    still in the vault, and once the move is undone it keeps the message again."""
+    with opened(demo) as cache:
+        row = vault_copies(cache, "work")[Place.ONLY_COPY, Detail.NONE][0]
+    vault = open_vault(demo.vault_root)
+    twin, path = twin_of(vault, row)
+    with closing(vault.open_db()) as vault_db:
+        with monkeypatch.context() as patch:
+            patch.setattr(vault_bin, "_settle_now", lambda *args: None)  # Dead: nothing settles.
+            patch.setattr(vault_bin, "_make_directories", crash)  # Before the rename.
+            with pytest.raises(Crash):
+                vault_bin.remove(vault, vault_db, twin)
+        assert path.is_file() and [entry.state for entry in vault_bin.entries(vault_db)] == [
+            vault_bin.MOVING
+        ]
+        with opened(demo) as cache:
+            cut_short = plan_removal(cache, VAULT, row, demo.vault_root)
+
+        vault_bin.recover(vault, vault_db)
+
+    with opened(demo) as cache:
+        undone = plan_removal(cache, VAULT, row, demo.vault_root)
+    assert cut_short is not None and (cut_short.kept, cut_short.asks_twice) == (False, True)
+    assert undone is not None and (undone.kept, undone.asks_twice) == (True, False)
 
 
 # --- On a server of the tests' own ------------------------------------------------------------
@@ -227,8 +304,8 @@ def test_a_file_that_holds_two_folders_copies_says_so(
         sync(server, cache)
         archive(server, cache, vault, vault_db)
     with attach_vault(cache, vault):
-        from_inbox = plan_removal(cache, SERVER, server_row(cache, "INBOX"))
-        from_archive = plan_removal(cache, SERVER, server_row(cache, "Archive"))
+        from_inbox = plan_removal(cache, SERVER, server_row(cache, "INBOX"), vault.root)
+        from_archive = plan_removal(cache, SERVER, server_row(cache, "Archive"), vault.root)
 
     assert from_inbox is not None and from_archive is not None
     assert from_inbox.files == from_archive.files and len(from_inbox.files) == 1
@@ -247,7 +324,7 @@ def test_a_server_copy_only_in_trash_is_said(cache: sqlite3.Connection, vault: V
     server.expunge("INBOX", [1])
     sync(server, cache)
     with attach_vault(cache, vault):
-        plan = plan_removal(cache, VAULT, row)
+        plan = plan_removal(cache, VAULT, row, vault.root)
 
     assert plan is not None
     assert (plan.loss, plan.in_trash, plan.asks_twice) == (Loss.NONE, True, False)

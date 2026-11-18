@@ -1,26 +1,42 @@
 """Remove from vault in the TUI (#33): ``R`` asks first, and twice for the last copy, then moves
 the message's files to the vault bin as a job; and the app purges the bin as it starts."""
 
+import errno
+import os
 from collections.abc import Callable
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from textual.pilot import Pilot
 
 from mail_archive.config import remove_account
 from mail_archive.core import bin as vault_bin
+from mail_archive.core.db import CACHE, CACHE_FILE
+from mail_archive.core.db import connect as connect_database
 from mail_archive.core.listing import SERVER, VAULT, Row, Scope
-from mail_archive.core.removal import Loss, RemovalPlan, VaultFile
-from mail_archive.core.state import MessageState, Place
+from mail_archive.core.removal import Loss, RemovalPlan, VaultFile, plan_removal
+from mail_archive.core.state import (
+    VAULT_SCHEMA,
+    Detail,
+    MessageState,
+    Place,
+    attach_vault,
+    vault_row_states,
+)
 from mail_archive.core.sync import LOCK_DIR
-from mail_archive.core.vault import BIN, open_vault, vault_lock
+from mail_archive.core.vault import BIN, MAILDIR, open_vault, vault_lock
 from mail_archive.demo.mailbox import DemoMailbox
+from mail_archive.tui import removing
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.removing import Removal, last_copy
 from mail_archive.tui.screens.removal import ConfirmLastCopy, ConfirmRemoval
 from mail_archive.tui.widgets.message_list import MessageList
-from tests.tui.helpers import SIZE, app_on, screen_text, settle
-from tests.tui.test_actions import notes, until
+from mail_archive.tui.work import Job, Reporter
+from tests.core.test_bin import Crash, crash
+from tests.core.test_removal import twin_of
+from tests.tui.helpers import SIZE, app_on, config_of, screen_text, settle
+from tests.tui.test_actions import Recorder, notes, until
 from tests.tui.test_retired import open_in_sidebar
 
 
@@ -299,3 +315,154 @@ def test_the_last_copys_question(
         await asked(pilot, app, ConfirmLastCopy)
 
     assert snap_compare(app_on(demo_mailbox), terminal_size=SIZE, run_before=ask_twice)
+
+
+# --- The job's check, under the vault's lock --------------------------------------------------
+
+#: What a removal whose plan changed for the worse since its question says.
+CHANGED = (
+    "Nothing was removed: what removing it takes changed since you were asked, as after a sync; "
+    "ask again"
+)
+
+
+def input_output_error(*args: object, **options: object) -> None:
+    """Fail as a disk that can't be written does."""
+    raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+
+def work_rows(demo: DemoMailbox, place: Place) -> list[int]:
+    """The work account's vault rows in a state, with no detail."""
+    vault = open_vault(demo.vault_root)
+    with (
+        closing(connect_database(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache,
+        attach_vault(cache, vault),
+    ):
+        ids = [
+            row
+            for (row,) in cache.execute(
+                f"SELECT id FROM {VAULT_SCHEMA}.messages WHERE account = 'work' ORDER BY id"  # noqa: S608
+            )
+        ]
+        states = vault_row_states(cache, ids)
+    return [row for row in ids if (states[row].place, states[row].detail) == (place, Detail.NONE)]
+
+
+def plan_of(demo: DemoMailbox, kind: int, row: int) -> RemovalPlan:
+    """What removing a row's message takes, read as the question reads it."""
+    vault = open_vault(demo.vault_root)
+    with (
+        closing(connect_database(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache,
+        attach_vault(cache, vault),
+    ):
+        plan = plan_removal(cache, kind, row, vault.root)
+    assert plan is not None
+    return plan
+
+
+def add_twin(demo: DemoMailbox, row: int) -> int:
+    """Give a vault row's file a twin of the same bytes, with a row of its own (#90).
+
+    Returns:
+        The twin's row.
+    """
+    made, _ = twin_of(open_vault(demo.vault_root), row)
+    return made
+
+
+def in_vault(demo: DemoMailbox, row: int) -> bool:
+    """Whether vault.db records a row, with its file in the vault."""
+    vault = open_vault(demo.vault_root)
+    with closing(vault.open_db()) as vault_db:
+        found = vault_db.execute(
+            "SELECT m.account, f.path, m.file_name FROM messages m "
+            "JOIN folders f ON f.id = m.folder_id WHERE m.id = ?",
+            (row,),
+        ).fetchone()
+    if found is None:
+        return False
+    account, path, name = found
+    return (vault.root / MAILDIR / account / path / "cur" / name).is_file()
+
+
+def confirmed(kind: int, row: int, plan: RemovalPlan) -> Removal:
+    """A removal said yes to, of a row, as the question read it."""
+    shown = Row(
+        kind=kind,
+        id=row,
+        internal_date=None,
+        date=None,
+        from_name="Ines Moreau",
+        from_address="ines@example.com",
+        subject="Lunch on Friday",
+        unread=False,
+        starred=False,
+        attachment=False,
+        state=MessageState(Place.IN_VAULT),
+    )
+    return Removal(shown, plan, 30, "Work")
+
+
+def run_removal(demo: DemoMailbox, removal: Removal) -> list[tuple[str, str]]:
+    """Run a removal's job on its own, as the app runs it on a thread worker.
+
+    Returns:
+        What it said, each with its severity.
+    """
+    recorder = Recorder()
+    reporter = Reporter(recorder, Job("remove", "Removing from your vault"))  # type: ignore[arg-type]
+    removing.remove(reporter, demo.backends, config_of(demo.backends), removal)
+    return recorder.notes
+
+
+@pytest.mark.parametrize("stop", ["killed", "EIO"])
+def test_a_twin_whose_removal_stopped_short_keeps_nothing(
+    stop: str, demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two files of the same bytes, as a vault from before #90 may hold, keep each other's
+    message, so removing either asks once. Once the twin's removal stops with its file in the
+    bin and its row still in vault.db, killed or by an I/O error, the twin keeps nothing: the
+    question about the other names it the last copy, and a job a question read before then
+    confirmed removes nothing, though it finishes the twin's removal (D9)."""
+    only = work_rows(demo_mailbox, Place.ONLY_COPY)[0]
+    twin = add_twin(demo_mailbox, only)
+    asked_before = plan_of(demo_mailbox, VAULT, only)
+    assert (asked_before.loss, asked_before.kept, asked_before.asks_twice) == (
+        Loss.LAST,
+        True,
+        False,
+    )
+    of_the_twin = confirmed(VAULT, twin, plan_of(demo_mailbox, VAULT, twin))
+    with monkeypatch.context() as patch:
+        if stop == "killed":
+            patch.setattr(vault_bin, "_end_put", crash)
+            with pytest.raises(Crash):
+                run_removal(demo_mailbox, of_the_twin)
+        else:
+            patch.setattr(vault_bin, "fsync_directory", input_output_error)
+            assert run_removal(demo_mailbox, of_the_twin) == [
+                (
+                    "Can't remove it from your vault: the vault can't be changed: "
+                    f"{os.strerror(errno.EIO)}",
+                    "error",
+                )
+            ]
+    (cut,) = entries(demo_mailbox)
+    assert (cut.state, cut.message_row) == (vault_bin.MOVING, twin)
+
+    asked_after = plan_of(demo_mailbox, VAULT, only)
+    assert (asked_after.loss, asked_after.kept, asked_after.asks_twice) == (
+        Loss.LAST,
+        False,
+        True,
+    )
+
+    assert run_removal(demo_mailbox, confirmed(VAULT, only, asked_before)) == [(CHANGED, "warning")]
+    (finished,) = entries(demo_mailbox)
+    assert (finished.state, finished.message_row) == (vault_bin.HELD, twin)
+    assert in_vault(demo_mailbox, only)
+
+    said = run_removal(demo_mailbox, confirmed(VAULT, only, asked_after))
+    assert [severity for _, severity in said] == ["information"]
+    assert said[0][0].startswith("Removed from your vault: Lunch on Friday.")
+    assert [entry.message_row for entry in entries(demo_mailbox)] == [twin, only]

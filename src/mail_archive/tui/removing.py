@@ -6,9 +6,11 @@ message the reader shows. The app reads what that takes on its data thread
 (:func:`~mail_archive.core.removal.plan_removal`): the vault files that hold the message, the
 folders each holds it for, and whether it is, or may be, the last copy. It asks
 (:mod:`~mail_archive.tui.screens.removal`), and asks again for the last copy, then runs
-:func:`remove` as a job on a thread worker (D6). Under the vault's lock, the job reads the plan
-again, and moves the files to the vault bin (:func:`mail_archive.core.bin.remove`) only while it
-is as confirmed: a sync that took the server's copy away meanwhile can't make a removal
+:func:`remove` as a job on a thread worker (D6). Under the vault's lock, the job first finishes
+or undoes the moves to or from the vault bin that a crash or an error cut short
+(:func:`mail_archive.core.bin.recover`), then reads the plan again, and moves the files to the
+vault bin (:func:`mail_archive.core.bin.remove`) only while it is as confirmed: a sync that took
+the server's copy away meanwhile, or the end of another file's removal, can't make a removal
 confirmed once take what has become the last copy. Nothing changes on a server.
 
 **The purge at startup** (:func:`purge_at_start`) runs on a thread worker once the app has
@@ -145,8 +147,11 @@ def _remove(backends: Backends, config: Config, removal: Removal) -> list[vault_
         vault_lock(backends.data_dir / LOCK_DIR, vault),
         closing(vault.open_db()) as vault_db,
     ):
+        # Settle first what a crash or an error left mid-move, so that the plan is read again
+        # with each file where it is: a twin whose removal that finishes keeps nothing.
+        vault_bin.recover(vault, vault_db)
         with attach_vault(cache, vault):
-            now = plan_removal(cache, row.kind, row.id)
+            now = plan_removal(cache, row.kind, row.id, vault.root)
         if now is None or now.files != removal.plan.files or _worse(now, removal.plan):
             raise _Changed
         return [vault_bin.remove(vault, vault_db, file.row) for file in now.files]

@@ -1194,7 +1194,7 @@ class MailArchiveApp(App[None]):
     async def _ask_removal(self, row: Row) -> None:
         """Read what removing a message takes, on the data thread, then ask."""
         try:
-            plan = await self.data.call(plan_removal, row.kind, row.id)
+            plan = await self.data.call(plan_removal, row.kind, row.id, self.config.vault)
         except asyncio.CancelledError:
             raise
         except Exception as error:  # Shown as a notification, never as a traceback.
