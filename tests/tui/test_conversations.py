@@ -30,6 +30,7 @@ from mail_archive.tui.widgets.body import FoldView
 from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.widgets.reader import ReaderPane
 from mail_archive.tui.widgets.thread import MessageCard, ThreadView
+from tests.archiving import archive
 from tests.messages import crlf
 from tests.tui.helpers import NOW, SIZE, app_on, screen_text, settle
 from tests.tui.test_actions import notes, until
@@ -407,6 +408,61 @@ async def test_the_thread_view_keeps_its_cards_from_one_conversation_to_the_next
             assert all(card.display and card.filled for card in view.cards)
             assert not any(card.display for card in mounted[row.messages :])
         assert longest > 2
+
+
+@pytest.mark.parametrize("synced", ["before-the-start", "with-ctrl-r"])
+async def test_with_a_new_cache_db_an_archived_conversation_shows_once_after_a_sync(
+    tmp_path: Path, synced: str
+) -> None:
+    """The made mailbox, archived whole, its conversation then gone from the server, and
+    cache.db deleted: the start's indexing reads the copies' files, and once a sync has swept
+    the account, before the start or with ctrl+r after it, INBOX lists the conversation once,
+    with every message, Sent's too; the thread view shows them all, and every row's count in
+    the list is what the thread view shows (#103)."""
+    server = garden_server()
+    backends = made_backends(tmp_path / "garden", server)
+    path = backends.data_dir / CACHE_FILE
+    vault = open_vault(backends.default_vault, create=True, check_mounts=False)
+    with closing(connect(path, CACHE)) as cache, closing(vault.open_db()) as vault_db:
+        done = archive(server, cache, vault, vault_db, "work")
+        assert done is not None and done.total == LENGTH + 2
+        placed = cache.execute(
+            "SELECT f.name, s.uid FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+            "WHERE s.message_id LIKE '<garden-%'"
+        ).fetchall()
+    for folder in ("INBOX", "Sent"):  # The two messages on their own stay.
+        server.expunge(folder, [uid for name, uid in placed if name == folder])
+    for each in backends.data_dir.glob(f"{CACHE_FILE}*"):
+        each.unlink()  # Disposable (D8).
+    if synced == "before-the-start":
+        with closing(connect(path, CACHE)) as cache, server.connect() as session:
+            assert sync_account(session, cache, "work").swept
+    app = app_of(backends)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await until(pilot, lambda: app._indexed and "index" not in app.jobs, "the indexing")
+        messages = app.query_one(MessageList)
+        if synced == "with-ctrl-r":
+            await settle(pilot, seconds=30)
+            assert messages.rows > 3  # Each copy on its own, until a sync.
+            await pilot.press("ctrl+r")
+            await until(pilot, lambda: "sync" not in app.jobs, "the sync")
+        await settle(pilot, seconds=30)
+        assert messages.rows == 3
+        row = messages.current
+        assert row is not None and row.messages == LENGTH and row.kind == listing.VAULT
+        reader = app.query_one(ReaderPane)
+        assert reader.in_conversation and len(reader.members) == LENGTH
+        shown = reader.query_one(ThreadView).rows
+        assert len(shown) == LENGTH and {each.place for each in shown} == {"INBOX", "Sent"}
+        for index in range(messages.rows):
+            messages.move_to(index)
+            await settle(pilot, seconds=30)
+            row = messages.current
+            assert row is not None
+            if row.messages > 1:
+                assert len(reader.members) == len(reader.query_one(ThreadView).rows)
+                assert len(reader.members) == row.messages
+        assert not any("thread" in note for note in notes(app))
 
 
 def test_the_made_conversation_is_one_thread(tmp_path: Path) -> None:

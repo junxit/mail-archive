@@ -27,7 +27,7 @@ from pathlib import Path
 
 from mail_archive.backends import Backends
 from mail_archive.config import Account, Config, ConfigError, load_config
-from mail_archive.core import listing
+from mail_archive.core import conversations, listing
 from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.imap import ImapError
@@ -345,9 +345,31 @@ def _index(
             "warning",
         )
         return
+    if not reporter.stopping:
+        _thread(cache)
     if result.failed:
         reporter.note(
             f"Couldn't read {count(len(result.failed), 'file')} in the vault to index for "
             "search; the log says which.",
             "warning",
+        )
+
+
+def _thread(cache: sqlite3.Connection) -> None:
+    """Thread the vault copies just indexed into their conversations (#103), so that mail the
+    header cache has no row for joins them without waiting for a sync: on the cache alone,
+    with ``vault.db`` no longer attached, so that its lock isn't taken.
+
+    A failure only leaves them to the next sync, which threads them as it threads its own rows.
+    It is logged by its kind alone, since what it says could quote a message.
+
+    Args:
+        cache: The header cache.
+    """
+    try:
+        conversations.update_indexed(cache)
+    except Exception as error:
+        logger.warning(
+            "couldn't thread the archived mail into conversations (%s); the next sync tries again",
+            type(error).__name__,
         )
