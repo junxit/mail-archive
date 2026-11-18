@@ -559,7 +559,7 @@ Every term must match. A term matches inside words, and ignores case and accents
 | `from:me`, `to:me` | From, or to (To or Cc), one of your addresses: each account's `email` in the config file |
 | `has:attachment` | Mail with an attachment |
 | `is:unread`, `is:read`, `is:starred` | Its flags; for mail only in your vault, the flags in its file's name |
-| `is:needs-reply` | Mail to you, not from you, with no later message from you in its conversation: your reply in Sent counts, archived or not, and so does one since deleted, but never a draft |
+| `is:needs-reply` | Mail to you, not from you, outside Junk and Trash, with no later message from you in its conversation: your reply in Sent counts, archived or not, and so does one since deleted, but never a draft |
 | `state:server`, `state:vault`, `state:only`, `state:backup` | Where it lives (above). `-state:server` is everything in your vault |
 | `in:FOLDER` | A folder, by name in any case. `inbox`, `sent`, `drafts`, `trash`, `junk` or `spam`, `archive` and `all` also name the folder of that use, and on Gmail a label: `in:inbox`, `in:receipts` |
 | `after:YYYY-MM-DD`, `before:YYYY-MM-DD` | By the day the server received it, in your time zone; `after:` includes its day, `before:` doesn't |

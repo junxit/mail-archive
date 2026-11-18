@@ -289,6 +289,53 @@ def test_a_gmail_draft_is_no_reply(gmail: Mailbox) -> None:
     assert subjects(gmail, "is:needs-reply") == []
 
 
+PRIZE = "You won a prize"
+DELETED = "Deleted unread"
+EMPTIED = "Emptied from Trash"
+
+
+def test_mail_in_junk_or_trash_needs_no_reply(box: Mailbox) -> None:
+    """Mail to me in a \\Junk or \\Trash folder needs no reply, on the server or only in the
+    vault, archived from Trash before Trash was emptied; -is:needs-reply has it."""
+    server = box.server
+    server.add_folder("Junk", special_use="\\Junk")
+    later = WHEN + timedelta(hours=6)
+    server.add_message(
+        "Junk", mail(PRIZE, "win@example.biz", TOBIAS, "w1@x.biz"), internal_date=later
+    )
+    server.add_message("Trash", mail(DELETED, RENEE, TOBIAS, "d1@example.net"), internal_date=later)
+    emptied = server.add_message(
+        "Trash", mail(EMPTIED, RENEE, TOBIAS, "e1@example.net"), internal_date=later
+    )
+    box.sync()
+    box.archive(folder="Trash")
+    server.expunge("Trash", [emptied])
+    box.sync()
+    assert {("server", PRIZE), ("server", DELETED), ("vault", EMPTIED)} <= set(found(box, "to:me"))
+    assert found(box, "is:needs-reply") == [
+        ("server", PLANS),
+        ("server", FOLLOW_UP),
+        ("vault", OLD),
+    ]
+    assert {PRIZE, DELETED, EMPTIED} <= set(subjects(box, "-is:needs-reply"))
+
+
+def test_gmail_spam_and_trash_need_no_reply(gmail: Mailbox) -> None:
+    """On Gmail, mail to me in [Gmail]/Spam or [Gmail]/Trash needs no reply; in All Mail it
+    does."""
+    server = gmail.server
+    server.add_message("INBOX", mail(LUNCH, RENEE, TOBIAS, "l1@example.net"), internal_date=WHEN)
+    server.add_message(
+        "[Gmail]/Spam", mail(PRIZE, "win@example.biz", TOBIAS, "w1@x.biz"), internal_date=WHEN
+    )
+    server.add_message(
+        "[Gmail]/Trash", mail(DELETED, RENEE, TOBIAS, "d1@example.net"), internal_date=WHEN
+    )
+    gmail.sync()
+    assert set(subjects(gmail, "to:me")) == {LUNCH, PRIZE, DELETED}
+    assert subjects(gmail, "is:needs-reply") == [LUNCH]
+
+
 def test_after_the_cache_is_lost_vault_mail_is_matched_by_its_own_headers(box: Mailbox) -> None:
     """With cache.db new, mail only in the vault has no cache row: to:me and from:me read its
     file's headers. Its conversation is unknown, so the question I answered needs a reply until

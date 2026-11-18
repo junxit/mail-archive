@@ -20,9 +20,9 @@ characters matches, inside a word too, ignoring case and accents, so "isket" fin
 - ``from:me`` and ``to:me``: from, or to, one of my addresses, which :func:`search` is given
   (``me``): each account's address from the config, and from #18 its identities';
 - ``has:attachment``; ``is:unread``, ``is:read``, ``is:starred``;
-- ``is:needs-reply``: mail to me, not from me, with no later message from me in its
-  conversation (#10), wherever that is, Sent included, on the server or not, a draft not
-  counting;
+- ``is:needs-reply``: mail to me, not from me, outside Junk and Trash, with no later message
+  from me in its conversation (#10), wherever that is, Sent included, on the server or not, a
+  draft not counting;
 - ``state:server``, ``state:vault``, ``state:only``, ``state:backup`` (decisions D10);
 - ``in:FOLDER``: a folder's name, any case; ``inbox``, ``sent``, ``drafts``, ``trash``,
   ``junk`` or ``spam``, ``archive`` and ``all`` also name the folder of that special use, and on
@@ -239,8 +239,8 @@ class MeTerm:
 
 @dataclass(frozen=True, slots=True)
 class NeedsReplyTerm:
-    """``is:needs-reply`` (#12): mail to me, not from me, with no later message from me in its
-    conversation (#10).
+    """``is:needs-reply`` (#12): mail to me, not from me, outside Junk and Trash, with no later
+    message from me in its conversation (#10).
 
     Attributes:
         negated: Whether it leaves out what it matches.
@@ -2020,10 +2020,12 @@ class _Plan:
         return server, vault
 
     def _needs_reply(self) -> tuple[str, str]:
-        """Match ``is:needs-reply``: to me, not from me, and no message of its conversation
-        (#10) from me is later, by INTERNALDATE.
+        """Match ``is:needs-reply``: to me, not from me, not in a ``\\Junk`` or ``\\Trash``
+        folder, and no message of its conversation (#10) from me is later, by INTERNALDATE.
 
-        The conversation is the row's thread: a vault row's, that of its server copies
+        Its folder is the server row's, or the one a vault row was archived from, as the header
+        cache lists it: on Gmail too, whose Spam and Trash are folders of their own. The
+        conversation is the row's thread: a vault row's, that of its server copies
         (:data:`~mail_archive.core.conversations.VAULT_THREAD`). Its messages are every row of
         the thread in the header cache, present or not, so a reply that has left the server,
         archived or not, still counts. A draft never does, kept or discarded: a row with the
@@ -2037,6 +2039,12 @@ class _Plan:
         to_server, to_vault = self._to_me()
         from_server, from_vault = self._from_me()
         mine = self._me()
+        self.folders = True
+        junk, trash = self._param("\\Junk"), self._param("\\Trash")
+
+        def kept(folder: str) -> str:
+            return f"NOT ifnull({folder}.special_use IN ({junk}, {trash}), 0)"
+
         flag = self._param(json.dumps("\\Draft"))  # As the cache's JSON lists spell it.
         drafts, label = self._param("\\Drafts"), self._param("\\Draft")
         draft = (
@@ -2054,8 +2062,10 @@ class _Plan:
             )
 
         return (
-            f"({to_server} AND NOT {from_server} AND NOT {replied('s.thread', 's.internal_date')})",
-            f"({to_vault} AND NOT {from_vault} AND NOT {replied(VAULT_THREAD, _VAULT_DATE)})",
+            f"({to_server} AND NOT {from_server} AND {kept('f')} "
+            f"AND NOT {replied('s.thread', 's.internal_date')})",
+            f"({to_vault} AND NOT {from_vault} AND {kept('g')} "
+            f"AND NOT {replied(VAULT_THREAD, _VAULT_DATE)})",
         )
 
     def _indexed(self, fts: str) -> tuple[str, str]:
