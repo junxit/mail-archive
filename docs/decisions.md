@@ -87,9 +87,13 @@ name or logo.
 `<vault>/.bin/` holds three kinds of file, each kept for 30 days by default (configurable) and
 then purged:
 
-- files removed from the vault on request, under their original relative path;
+- files removed from the vault on request, each in a directory of its own, under its original
+  relative path (`.bin/<id>/<path>`), so a path removed twice never collides;
 - superseded draft revisions;
 - copies of plain-deleted mail that was cached but never archived (the deleted-mail bin, D9).
+
+Changed 2026-11-18, for #33, as the owner approved. A removed file used to wait directly under its
+original relative path.
 
 **Flags over time**
 
@@ -186,7 +190,12 @@ the trigram tokenizer, `hashlib` and `tomllib`.
 
 - **One process.** `mail_archive.core` never imports Textual. The TUI and the command line both
   drive it.
-- **No network or disk work on the UI thread.** That work runs in Textual thread workers.
+- **No network or disk work on the UI thread.** That work runs in Textual thread workers, except
+  a live-updates watcher: it holds an account's background connection for the whole run, so it
+  runs on a thread of its own and never takes a worker that a sync, an archive or opening mail
+  needs.
+  - Changed 2026-11-18, for #112, as the owner approved. Watchers used to run in thread workers
+    too, and enough accounts could use up the pool (#101).
 - **Two IMAP connections per account.** A background connection handles sync and IDLE. A
   foreground connection opens messages and changes flags, so a sync never delays a click.
 
