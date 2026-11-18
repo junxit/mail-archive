@@ -1,0 +1,1 @@
+- Changed: D2 keeps each file removed from the vault in a directory of its own in .bin/, and D6 lets live-updates watchers run on threads of their own (#33, #112)
