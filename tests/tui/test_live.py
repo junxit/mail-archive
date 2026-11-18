@@ -460,6 +460,38 @@ async def test_ctrl_r_tries_a_refused_login_again(demo: DemoMailbox) -> None:
         assert len(refusals(app)) == 2
 
 
+@pytest.mark.parametrize(
+    ("name", "said"),
+    [
+        ("Forward Email", "Forward Ema…: login refused"),  # The preset's name, a cell too long.
+        ("メールのアーカイブ", "メールのア …: login refused"),  # Two cells each; a space for half.
+    ],
+)
+async def test_a_long_names_refusal_leaves_the_key_hints_their_room(
+    demo: DemoMailbox, name: str, said: str
+) -> None:
+    """However long the name of an account whose login was refused, the status bar's note of
+    it shortens the name, counting the cells each character takes, so that the key hints still
+    fit at 120 columns (#112)."""
+    backends = demo.backends
+    account = make_account(
+        {"id": "forward", "name": name, "email": "me@forward.test", "host": "imap.forward.test"}
+    )
+    add_account(account, backends.config_path, default_vault=backends.default_vault, required=True)
+    demo.servers[account.id] = FakeImapServer()
+    logins = Logins(demo, refused="forward")
+    app = live_app(demo, backends=logins.backends())
+    async with app.run_test(size=SIZE) as pilot:
+        status = app.query_one(StatusBar)
+        await until(
+            lambda: (status.live or "").endswith(": login refused"), "forward's refusal shown"
+        )
+        await until(lambda: "sync" not in app.jobs, "the first sync")
+        await settle(pilot)
+        assert shown(app, "q quit") == 1, f"no key hints beside {status.live!r}"
+        assert status.live == said and shown(app, said) == 1
+
+
 async def test_a_changed_password_is_tried_and_neither_reaches_the_log(
     demo: DemoMailbox, caplog: pytest.LogCaptureFixture
 ) -> None:

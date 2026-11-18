@@ -39,6 +39,7 @@ from contextlib import AbstractContextManager
 from functools import partial
 from typing import TYPE_CHECKING
 
+from rich.cells import cell_len
 from textual.css.query import NoMatches
 from textual.message import Message
 from textual.timer import Timer
@@ -61,7 +62,7 @@ from mail_archive.core.live import (
 from mail_archive.core.logins import Refusal, RefusedLogins
 from mail_archive.tui import syncing
 from mail_archive.tui.keys import display
-from mail_archive.tui.text import one_line
+from mail_archive.tui.text import fit, one_line
 from mail_archive.tui.widgets.status_bar import StatusBar
 from mail_archive.tui.work import Job, JobNote
 
@@ -73,6 +74,12 @@ SWEEP_DELAY = 10.0
 
 #: How long the notification of a refused login stays, in seconds.
 REFUSED_TIMEOUT = 15.0
+
+#: The most cells the status bar's note of a refused login takes, its account's name shortened
+#: to fit, so that the default key hints still fit beside it at 120 columns: of the bar's 118
+#: inside its padding, the legend takes 62, the gap before the note 3 and the hints 25, which
+#: need one more to show (#112).
+LIVE_CELLS = 27
 
 #: How long, at most, the app's run waits for the watchers' threads once a signal, or the
 #: terminal going away, has ended it, in seconds (#112). A watcher in ``IDLE`` ends within a
@@ -385,7 +392,7 @@ class LiveUpdates:
         # Short, so the key hints still fit at 120 columns.
         if refused:  # First: only the user can mend it.
             said = refused[0] if len(refused) == 1 else f"{len(refused)} accounts"
-            status.set_live(f"{said}: login refused", warning=True)
+            status.set_live(_fitted(said, ": login refused"), warning=True)
         elif offline:
             said = offline[0] if len(offline) == 1 else f"{len(offline)} accounts"
             status.set_live(f"{said} offline", warning=True)
@@ -393,6 +400,22 @@ class LiveUpdates:
             status.set_live("live")
         else:
             status.set_live(None)
+
+
+def _fitted(name: str, rest: str) -> str:
+    """A note for the status bar's live text: an account's name, then the rest, the name cut
+    with an ellipsis if need be, as the list cuts text, so that the whole takes
+    :data:`LIVE_CELLS` cells at most.
+
+    Args:
+        name: The name, safe to draw.
+        rest: What follows it, such as ``": login refused"``.
+
+    Returns:
+        The text.
+    """
+    room = LIVE_CELLS - cell_len(rest)
+    return (fit(name, room) if cell_len(name) > room else name) + rest
 
 
 def _open_with(open_session: SessionOpener, account: Account, password: str) -> ImapSession:
