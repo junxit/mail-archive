@@ -442,12 +442,16 @@ def entry(vault_db: sqlite3.Connection, entry_id: int) -> Entry | None:
         entry_id: Its id.
 
     Returns:
-        The entry, or None when the bin has none of that id.
+        The entry, or None when the bin has none of that id, as for one too large for
+        ``vault.db`` to hold.
     """
-    found = vault_db.execute(
-        f"SELECT {_COLUMNS} FROM bin WHERE id = ?",  # noqa: S608 - a constant
-        (entry_id,),
-    ).fetchone()
+    try:
+        found = vault_db.execute(
+            f"SELECT {_COLUMNS} FROM bin WHERE id = ?",  # noqa: S608 - a constant
+            (entry_id,),
+        ).fetchone()
+    except OverflowError:  # More than 64 bits: no row has it.
+        return None
     return _entry(found) if found is not None else None
 
 

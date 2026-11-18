@@ -152,10 +152,14 @@ def test_bin_restore_puts_an_entry_back(
 def test_bin_restore_names_an_id_the_bin_lacks_and_exits_1(
     work: FakeImapServer, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """An unknown id is an error; one that isn't a number is a usage error."""
+    """An unknown id is an error, as is one too large for vault.db to hold; one that isn't a
+    number is a usage error."""
     capsys.readouterr()
     assert main(["bin", "restore", "9"]) == 1
     assert capsys.readouterr().err == "mail-archive: error: the vault bin has no entry 9\n"
+    huge = str(2**63)
+    assert main(["bin", "restore", huge]) == 1
+    assert capsys.readouterr().err == f"mail-archive: error: the vault bin has no entry {huge}\n"
     with pytest.raises(SystemExit) as usage:
         main(["bin", "restore", "x"])
     assert usage.value.code == 2
