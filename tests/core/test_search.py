@@ -21,7 +21,9 @@ from pathlib import Path
 import pytest
 
 from mail_archive.core import search as search_module
+from mail_archive.core.conversations import parent_ids
 from mail_archive.core.db import CACHE, connect, transaction
+from mail_archive.core.imap import parse_header_fields
 from mail_archive.core.links import link_by_bytes
 from mail_archive.core.search import (
     MAX_BODY_TEXT,
@@ -618,11 +620,36 @@ def test_a_document_holds_the_headers_and_the_plain_text() -> None:
         date=int(datetime(2026, 9, 24, 8, 48, tzinfo=UTC).timestamp()),
         has_attachment=False,
         body="They do a slow-smoked brisket on Fridays. Shall we?\n",
+        message_id="<lunch@example.com>",
     )
     invoice = read_document(INVOICE)
     assert invoice.has_attachment
     assert invoice.body == "Your invoice is attached."  # Not the HTML part (#8 adds it).
     assert read_document(NEWSLETTER).subject == MENU  # Folded, and encoded.
+
+
+def test_a_documents_threading_headers_are_read_as_sync_reads_a_header_rows() -> None:
+    """A message's first Message-ID field, normalized as a vault copy's identity reads it, and
+    its first In-Reply-To and References fields, unfolded, as sync keeps a header row's: what
+    threads mail the header cache has no row for (#103). Without them, there are none."""
+    raw = crlf(
+        "Message-ID: < reply@example.com >\n"
+        "Message-ID: <second@example.com>\n"
+        "References: <start@example.com>\n <middle@example.com>\n"
+        "References: <other@example.com>\n"
+        "In-Reply-To: Ines's message of Monday <middle@example.com>\n"
+        "Subject: Re: Plans\n\nYes.\n"
+    )
+    document = read_document(raw)
+    assert document.message_id == "<reply@example.com>"
+    assert document.references == parse_header_fields(raw)["references"]
+    assert document.in_reply_to == "Ines's message of Monday <middle@example.com>"
+    assert parent_ids(document.references, document.in_reply_to) == (
+        "<start@example.com>",
+        "<middle@example.com>",
+    )
+    bare = read_document(crlf("Subject: Plans\n\nYes.\n"))
+    assert (bare.message_id, bare.in_reply_to, bare.references) == (None, None, None)
 
 
 def test_a_body_is_cut_to_the_most_the_index_takes() -> None:
@@ -644,6 +671,9 @@ def test_every_generated_message_can_be_read(shape: AccountShape) -> None:
             document.from_address,
             document.body,
             *document.recipients,
+            document.message_id,
+            document.in_reply_to,
+            document.references,
         ):
             if text is not None:
                 text.encode("utf-8")
