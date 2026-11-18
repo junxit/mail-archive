@@ -35,6 +35,13 @@ worker: the status bar shows its progress and the cancel key, and notifications 
 did, or why it couldn't. ``/`` opens the search box; a search runs on the data thread, and
 its results fill the list in place of the folder until ``Esc``.
 
+**Indexing at the start (#94).** Once the first folder is open, the app indexes the vault files
+not indexed yet, as ``mail-archive search`` does before it searches, as a job of its own
+(:func:`~mail_archive.tui.archiving.index`), so the list answers while it runs. A vault copy
+takes its sender and subject from its indexed body when the header cache has no row for it, as
+after ``rebuild-index`` or with a new ``cache.db``: each batch shows at the next look for
+changes. With nothing to index, it reads no vault file, and the screen isn't read again.
+
 **Refresh.** Every :data:`POLL_SECONDS`, the data thread looks at ``PRAGMA data_version``
 (:meth:`~mail_archive.tui.data.MailData.changed`); when another connection has written, as
 another process's sync or one of the app's own jobs, :meth:`MailArchiveApp.refresh_mail`
@@ -250,6 +257,7 @@ class MailArchiveApp(App[None]):
         now: Callable[[], datetime] | None = None,
         tz: tzinfo | None = None,
         live: bool = True,
+        index: bool = True,
     ) -> None:
         """Create the app.
 
@@ -260,6 +268,9 @@ class MailArchiveApp(App[None]):
             tz: The zone dates are shown in; None for the local one (D18).
             live: Watch for new mail and sync now and then, without a key (#13). Tests that
                 need a still mailbox turn it off.
+            index: Index the vault files not indexed yet once the first folder is open (#94).
+                Tests that count indexing's reads, or need the bodies as the demo left them,
+                turn it off.
         """
         super().__init__()
         self.backends = backends
@@ -283,6 +294,7 @@ class MailArchiveApp(App[None]):
         self.live = LiveUpdates(self) if live else None
         self._search: _Search | None = None
         self._scope_picked = False  # Whether z or a click has picked a scope since the start.
+        self._index_at_start = index
         self._indexed = False
         self._polling = False
         self._poll_error: str | None = None
@@ -416,8 +428,8 @@ class MailArchiveApp(App[None]):
     # --- Opening folders ----------------------------------------------------------------
 
     async def _start(self) -> None:
-        """Read the accounts' folders and the scope the app was left in, fill the sidebar, and
-        open the first INBOX in that scope."""
+        """Read the accounts' folders and the scope the app was left in, fill the sidebar, open
+        the first INBOX in that scope, then index what isn't indexed yet (#94)."""
         messages = self.query_one(MessageList)
         messages.show(None, self.scope, note="Loading…")
         try:
@@ -443,6 +455,8 @@ class MailArchiveApp(App[None]):
             self.open_folder(first)
         else:
             messages.show(None, self.scope, note=self._no_folder())
+        if self._index_at_start:
+            self._start_index()
 
     async def _read_accounts(self) -> list[AccountFolders]:
         """Read the sidebar's accounts on the data thread: the config file's, each with its
@@ -1211,7 +1225,8 @@ class MailArchiveApp(App[None]):
     def on_job_ended(self, message: JobEnded) -> None:
         """Take a job that ended off the status bar, and read the screen's mail again, unless
         the job changes no mail: then save the look again if it changed meanwhile, or tell the
-        add-account screen that its test or add has ended."""
+        add-account screen that its test or add has ended. After indexing, it reads again only
+        if a database changed, so a start with nothing to index reads nothing twice (D15)."""
         job = message.job
         if self.jobs.get(job.kind) is job:
             del self.jobs[job.kind]
@@ -1226,7 +1241,9 @@ class MailArchiveApp(App[None]):
             screen = self._open_screen(AddAccountScreen)
             if screen is not None:
                 screen.job_ended()
-        if job.kind not in _NOT_MAIL:
+        if job.kind == "index":
+            self.run_worker(self._refresh_if_changed(), group="indexed", exit_on_error=False)
+        elif job.kind not in _NOT_MAIL:
             self.refresh_mail()
         if self.live is not None:
             self.live.job_ended(job)
@@ -1387,9 +1404,16 @@ class MailArchiveApp(App[None]):
         self._show_search(search)
         messages.focus()
         self._run_search(search, keep=False)
-        if not self._indexed and "index" not in self.jobs:
-            body = partial(archiving.index, backends=self.backends, vault_root=self.config.vault)
-            self.start_job(Job("index", "Indexing for search"), body)
+        self._start_index()
+
+    def _start_index(self) -> None:
+        """Index the vault files not indexed yet, as a job, unless indexing runs already or has
+        run to its end since the start: at the start (#94), and at a search after none had, or
+        once ``ctrl+x`` stopped an archive's or the start's."""
+        if self._indexed or "index" in self.jobs:
+            return
+        body = partial(archiving.index, backends=self.backends, vault_root=self.config.vault)
+        self.start_job(Job("index", "Indexing for search"), body)
 
     def _run_search(self, search: _Search, *, keep: bool) -> None:
         """Run a search on the data thread."""
@@ -1472,6 +1496,16 @@ class MailArchiveApp(App[None]):
         finally:
             self._polling = False
         self._poll_error = None
+        if changed:
+            self.refresh_mail()
+
+    async def _refresh_if_changed(self) -> None:
+        """Read again what the screen shows if another connection has written since the last
+        look, as a poll does, but at once and whether or not a poll is under way."""
+        try:
+            changed = await self.data.call(self.data.changed)
+        except Exception:  # The next poll says why.
+            return
         if changed:
             self.refresh_mail()
 

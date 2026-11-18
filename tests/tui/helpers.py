@@ -38,6 +38,7 @@ def app_on(
     backends: Backends | None = None,
     live: bool = False,
     theme: str | None = None,
+    index: bool = False,
 ) -> MailArchiveApp:
     """Make the app on a demo mailbox, as ``mail-archive --demo`` does, with a fixed clock and
     UTC dates.
@@ -48,6 +49,9 @@ def app_on(
         live: Run live updates (#13), which ``mail-archive --demo`` does. Off by default, so
             that what a test shows doesn't change under it, unless it changes the mail itself.
         theme: A theme to start in, as if the config file named it; None for the file's.
+        index: Index the vault files not indexed yet at the start (#94), which ``mail-archive
+            --demo`` does. Off by default, as the demo archives without indexing: so that the
+            tests of indexing, searching and opening find the bodies as the demo left them.
 
     Returns:
         The app, not yet running.
@@ -56,7 +60,7 @@ def app_on(
     config = config_of(chosen)
     if theme is not None:
         config = dataclasses.replace(config, theme=theme)
-    return MailArchiveApp(chosen, config, now=lambda: NOW, tz=UTC, live=live)
+    return MailArchiveApp(chosen, config, now=lambda: NOW, tz=UTC, live=live, index=index)
 
 
 def add_keys(demo: DemoMailbox, lines: str) -> None:

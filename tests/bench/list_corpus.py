@@ -6,10 +6,12 @@ one INBOX on a plain IMAP fake server, since ``--demo-size`` sets the whole demo
 demo folder holds 100,000 (orchestrator's call of 2026-11-08 on #7's criterion). It is synced
 into a header cache as sync does. Three messages in ten are archived: their vault rows are
 written straight into ``vault.db``, as the archive job would record them, without their files,
-as the search benchmark's corpus does, since the list never reads a file. One in six of those
-then leaves the server, so the next complete sweep makes it only copy, which ``vault.db``
-records as the CLI's sync does. The folder then lists 100,000 rows in the All scope: about
-95,000 server rows, a third of them in the vault, and 5,000 only copies.
+as the search benchmark's corpus does, since the list never reads a file. Their bodies are
+indexed through :func:`~mail_archive.core.search.index_body`, as the TUI's start indexes them
+(#94), so a start finds nothing to index, as with any warm cache. One in six of those then
+leaves the server, so the next complete sweep makes it only copy, which ``vault.db`` records as
+the CLI's sync does. The folder then lists 100,000 rows in the All scope: about 95,000 server
+rows, a third of them in the vault, and 5,000 only copies.
 
 It is a run's whole world, like the demo's: a config file naming the vault and the account, an
 app data dir with the cache, and the vault, in one directory.
@@ -23,6 +25,8 @@ from pathlib import Path
 from mail_archive.backends import Backends
 from mail_archive.core.db import CACHE, CACHE_FILE, connect, transaction
 from mail_archive.core.imap import ImapConnectionError
+from mail_archive.core.mime import read_document
+from mail_archive.core.search import BodyKey, BodyText, index_body
 from mail_archive.core.state import attach_vault, record_server_gone
 from mail_archive.core.sync import sync_account
 from mail_archive.core.vault import message_file_name, open_vault, vault_folder, vault_identity
@@ -113,6 +117,18 @@ def build_corpus(root: Path, *, size: int = SIZE, seed: int = 2026) -> Corpus:
                             internal_date,
                         ),
                     )
+            with transaction(cache):
+                for uid, raw in archived:
+                    uidvalidity, message_id, rfc822_size, _ = rows[uid]
+                    key = BodyKey.of(
+                        identity=vault_identity(None, message_id, rfc822_size),
+                        folder=FOLDER,
+                        uidvalidity=uidvalidity,
+                        uid=uid,
+                    )
+                    if key is None:
+                        raise AssertionError(f"UID {uid} has no body key")
+                    index_body(cache, ACCOUNT, key, read_document(raw), source=BodyText.HTML)
             leaving = [uid for number, (uid, _) in enumerate(archived) if number % 6 == 0]
             server.expunge(FOLDER, leaving)
             with server.connect() as session:

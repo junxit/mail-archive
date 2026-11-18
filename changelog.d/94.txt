@@ -1,0 +1,6 @@
+- Added: once its first folder shows, the TUI indexes the archived mail not indexed yet, on a job's thread, as `mail-archive search` does before it searches (#94)
+- Fixed: a vault copy the header cache has no row for, as after `rebuild-index` or with a new `cache.db`, shows its sender and subject in the TUI, not "(no sender)" (#94)
+- Changed: when indexing ends, the TUI reads the screen's mail again only if a database changed, so a start with nothing to index reads nothing twice (#94)
+- Added: `MailArchiveApp(index=...)`, on by default, which the TUI's tests turn off unless they test the indexing at the start (#94)
+- Changed: the list benchmark's corpus has its archived mail's bodies indexed, as a warm cache has, and its warm start checks that it reads no vault file (#94)
+- Changed: README.md and docs/PLAN.md §6.1 say how the TUI indexes as it opens (#94)

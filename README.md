@@ -238,9 +238,13 @@ The TUI:
   stays, and `e` again archives the rest. Nothing on the server changes.
 - **Search** (`/`) opens a box above the list; `enter` runs the query, with the syntax of
   `mail-archive search` (below), over every account, and the newest 400 messages that match
-  fill the list. `esc` gives the folder back. The first search indexes the archived mail that
-  isn't indexed yet, so that its bodies can be found; once `ctrl+x` has stopped an archive or
-  that indexing, the next search does the rest.
+  fill the list. `esc` gives the folder back.
+- **Indexing as it opens.** Once the first folder shows, the TUI indexes the archived mail that
+  isn't indexed yet, as `mail-archive search` does, while you read: so that its bodies can be
+  found, and every copy in your vault shows its sender and subject, even one the header cache
+  doesn't know, as after `rebuild-index` or with a new `cache.db`, before a sync. It reads only
+  vault files, and none when everything is indexed. Once `ctrl+x` has stopped an archive's
+  indexing or this, the next search does the rest.
 - **Sync** (`ctrl+r`) brings every account up to date, as `mail-archive sync` does. While
   another `mail-archive` syncs an account, the TUI says so and leaves that account to it.
 - **New mail comes in on its own.** While the TUI is open, it waits on each account's INBOX,
@@ -777,10 +781,10 @@ Logs go to the `logs/` folder of the app data directory:
 | `locks/vault-<id>.lock` | One empty file per vault, which `archive`, `doctor` and `rebuild-index` lock while they run |
 
 The cache is disposable. Deleting `cache.db` loses nothing but time: the next sync fetches every
-header again, and the next archive or search indexes the vault's mail again; the TUI opens in
-All until you pick another scope. It never holds message bodies, only the search index of their
-words, and it isn't the vault. Deleting `bodies/` loses nothing either: the reader fetches that
-mail again when it is opened.
+header again, and the TUI as it opens, or the next archive or search, indexes the vault's mail
+again; the TUI opens in All until you pick another scope. It never holds message bodies, only
+the search index of their words, and it isn't the vault. Deleting `bodies/` loses nothing
+either: the reader fetches that mail again when it is opened.
 
 ### The vault
 
