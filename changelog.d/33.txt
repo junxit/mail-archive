@@ -3,6 +3,6 @@
 - Added: removing a file that holds a message for several folders removes it for all of them, and the question says how many (#33)
 - Added: `mail-archive bin list`, `bin restore ID` and `bin purge [--older-than D]`; restoring brings back the same bytes, record and links (#33)
 - Added: `bin_retention_days` config key, 30 by default; the TUI purges what has waited that long as it starts, for 5 seconds at most (#33)
-- Added: vault migration 0006, the `bin` table; a move into or out of the bin that a crash cuts short is finished or undone by the next one (#33)
+- Added: vault migration 0007, the `bin` table; a move into or out of the bin that a crash cuts short is finished or undone by the next one (#33)
 - Added: `core/bin.py` API for #9 and #20: `put`, `put_bytes`, `restore`, `purge`; only its purge deletes a vault file, and only below `.bin/` (#33)
 - Changed: `doctor` lists the vault bin's entries after its check, which leaves `.bin/` out, with any bin file missing, changed or unrecorded (#33)

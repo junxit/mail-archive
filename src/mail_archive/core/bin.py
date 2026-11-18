@@ -13,7 +13,7 @@ kinds of file wait there (D2, "The vault bin"), each an :class:`Entry` with its 
 had in the vault: ``Maildir/work/INBOX/cur/1700000001-5:2,S.eml`` waits as
 ``.bin/12/Maildir/work/INBOX/cur/1700000001-5:2,S.eml``. Ids are never given twice, so a path
 removed twice, as mail archived again after it was removed, makes two entries that never meet.
-Each entry is a row of ``vault.db``'s ``bin`` table (vault migration 0006): its reason, its
+Each entry is a row of ``vault.db``'s ``bin`` table (vault migration 0007): its reason, its
 path, the size and sha256 of its bytes as they came in, when they came in, and the
 ``messages`` row that recorded the file, with the ids of the ``job_items`` that linked that row.
 A file that holds the same bytes for several copies (D2, "Copies with the same bytes") is one
