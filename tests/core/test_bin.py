@@ -1,6 +1,7 @@
 """The vault bin (#33): removing vault files to it, restoring them, purging them, and settling
 the moves a crash cut short. Every message comes from ``tests.messages``; none is real mail."""
 
+import errno
 import json
 import os
 import sqlite3
@@ -622,6 +623,107 @@ def test_a_purge_a_crash_cut_short_is_finished(
 
     assert vault_bin.entries(vault_db) == []
     assert not (vault.root / BIN / str(entry.id)).exists()
+
+
+def unreadable(monkeypatch: pytest.MonkeyPatch, directory: Path, code: int) -> None:
+    """Make nothing in a directory possible to look at, as a folder this user may not search
+    (EACCES) or a failing disk (EIO) does: lstat() of anything in it fails so."""
+    lstat = os.lstat
+
+    def failing(path: str | Path, *args: object, **options: object) -> os.stat_result:
+        if Path(os.fsdecode(path)).is_relative_to(directory):
+            raise OSError(code, os.strerror(code), os.fsdecode(path))
+        return lstat(path, *args, **options)
+
+    monkeypatch.setattr(vault_bin.os, "lstat", failing)
+
+
+@pytest.mark.parametrize("code", [errno.EACCES, errno.EIO], ids=["EACCES", "EIO"])
+@pytest.mark.parametrize("move", ["removal", "restore"])
+def test_a_move_whose_file_cant_be_looked_at_is_left_as_it_is(
+    move: str,
+    code: int,
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """Only a name found missing is taken as nothing there. While the place a crash left a
+    move's file can't be looked at, the move is neither finished nor undone, and the purge leaves
+    its entry alone; once it can be, the next bin operation settles it by where the file is."""
+    row = message_rows(vault_db)[0]
+    path = file_of(vault, vault_db, row)
+    data, before = path.read_bytes(), rows(vault_db, "SELECT * FROM messages")
+    with monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "_settle_now", lambda *args: None)  # Dead: nothing settles.
+        if move == "removal":
+            patch.setattr(vault_bin, "fsync_directory", crash)  # After the rename.
+            with pytest.raises(Crash):
+                vault_bin.remove(vault, vault_db, row, now=NOW - RETENTION)
+        else:
+            entry = vault_bin.remove(vault, vault_db, row, now=NOW - RETENTION)
+            patch.setattr(vault_bin, "_put_back", crash)  # After the rename.
+            with pytest.raises(Crash):
+                vault_bin.restore(vault, vault_db, entry.id)
+    (cut,) = vault_bin.entries(vault_db)
+    where = vault.root / BIN / str(cut.id) if move == "removal" else path.parent
+    with monkeypatch.context() as patch:
+        unreadable(patch, where, code)
+        assert vault_bin.recover(vault, vault_db) == []
+        report = vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW)
+    assert report.purged == [] and vault_bin.entries(vault_db) == [cut]
+
+    assert vault_bin.recover(vault, vault_db) == [cut]
+
+    if move == "removal":
+        (held,) = vault_bin.entries(vault_db)
+        assert held.state == HELD and (vault.root / held.location).read_bytes() == data
+        assert rows(vault_db, "SELECT * FROM messages WHERE id = ?", row) == []
+    else:
+        assert vault_bin.entries(vault_db) == []
+        assert path.read_bytes() == data
+        assert rows(vault_db, "SELECT * FROM messages") == before
+    assert doctor(vault, vault_db).problems == 0
+
+
+@pytest.mark.parametrize("move", ["purge", "copy"])
+def test_a_move_settled_by_the_bin_alone_needs_nothing_of_the_vaults_folder(
+    move: str,
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A purge, and a copy put_bytes was writing, are settled by what is in the bin alone: one a
+    crash cut short is finished while the folder its path names in the vault can't be looked
+    at."""
+    row = message_rows(vault_db)[0]
+    folder = file_of(vault, vault_db, row).parent
+    with monkeypatch.context() as patch:
+        if move == "purge":
+            entry = vault_bin.remove(vault, vault_db, row, now=NOW - RETENTION)
+            patch.setattr(vault_bin, "_delete", crash)
+            with pytest.raises(Crash):
+                vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW)
+        else:
+            patch.setattr(vault_bin, "_discard", lambda *args: None)
+            patch.setattr(vault_bin, "fsync_directory", crash)
+            with pytest.raises(Crash):
+                vault_bin.put_bytes(
+                    vault, vault_db, note(4), path=f"{folder.relative_to(vault.root)}/1-4:2,.eml"
+                )
+    (cut,) = vault_bin.entries(vault_db)
+
+    with monkeypatch.context() as patch:
+        unreadable(patch, folder, errno.EACCES)
+        assert vault_bin.recover(vault, vault_db) == [cut]
+
+    if move == "purge":
+        assert vault_bin.entries(vault_db) == []
+        assert not (vault.root / BIN / str(entry.id)).exists()
+    else:
+        assert [each.state for each in vault_bin.entries(vault_db)] == [HELD]
+        assert (vault.root / cut.location).read_bytes() == note(4)
 
 
 @pytest.mark.parametrize("whole", [True, False], ids=["whole", "cut-short"])

@@ -338,6 +338,30 @@ def _check_levels(root: Path, parts: tuple[str, ...]) -> None:
             raise BinError(f"{current} is {what}, so nothing is moved through it")
 
 
+def _exists(path: Path) -> bool:
+    """Say whether anything is at a path, without following a symbolic link.
+
+    Only a name found missing (``ENOENT``, ``ENOTDIR``) is taken as nothing there. A path that
+    can't be looked at, as in a folder this user may not search (``EACCES``) or on a failing disk
+    (``EIO``), raises, so that no move is finished or undone, and no name taken as free, on a
+    guess.
+
+    Args:
+        path: The path.
+
+    Returns:
+        Whether something is there.
+
+    Raises:
+        OSError: If the path can't be looked at.
+    """
+    try:
+        os.lstat(path)
+    except FileNotFoundError, NotADirectoryError:
+        return False
+    return True
+
+
 def _regular_file(path: Path) -> os.stat_result | None:
     """Look at a file without following a symbolic link.
 
@@ -524,7 +548,7 @@ def _new_entry(vault: Vault, vault_db: sqlite3.Connection, values: Mapping[str, 
             entry_id = cursor.lastrowid
             if entry_id is None:
                 raise sqlite3.DatabaseError("an INSERT made no row")
-            if not os.path.lexists(vault.root / BIN / str(entry_id)):
+            if not _exists(vault.root / BIN / str(entry_id)):
                 return entry_id
             logger.warning("Passed over vault bin id %d: its directory is there already", entry_id)
             vault_db.execute("DELETE FROM bin WHERE id = ?", (entry_id,))
@@ -772,7 +796,7 @@ def _move_in(
     target = _in_bin(vault, made)
     try:
         _make_directories(target.parent, vault.root)
-        if os.path.lexists(target):  # Its directory is new; checked all the same.
+        if _exists(target):  # Its directory is new; checked all the same.
             raise BinError(f"{target} is taken, so nothing was removed")
         os.rename(source, target)
     except BaseException as error:
@@ -922,7 +946,7 @@ def restore(vault: Vault, vault_db: sqlite3.Connection, entry_id: int) -> Restor
         there = None
     if there is None:
         raise BinError(f"entry {entry_id}'s file isn't in the vault bin: {source}")
-    if os.path.lexists(target):
+    if _exists(target):
         raise BinError(f"a file is at its path again, so it wasn't restored: {target}")
     why = _conflict(vault_db, found)
     if why is not None:
@@ -932,7 +956,7 @@ def restore(vault: Vault, vault_db: sqlite3.Connection, entry_id: int) -> Restor
     restoring = dataclasses.replace(found, state=RESTORING)
     try:
         _make_directories(target.parent, vault.root)
-        if os.path.lexists(target):
+        if _exists(target):
             raise BinError(f"a file is at its path again, so it wasn't restored: {target}")
         os.rename(source, target)
     except BaseException:
@@ -1003,11 +1027,17 @@ def recover(vault: Vault, vault_db: sqlite3.Connection) -> list[Entry]:
 def _settle(vault: Vault, vault_db: sqlite3.Connection, found: Entry) -> bool:
     """Finish or undo one entry's move, as :func:`recover` says.
 
+    Where its file is is looked at only where that decides, and only a name found missing
+    counts as nothing there (:func:`_exists`). A purge, and a copy :func:`put_bytes` was
+    writing, are settled by what is in the bin alone.
+
     Returns:
         Whether it did.
+
+    Raises:
+        OSError: If where its file is can't be looked at, or it can't be moved or deleted; the
+            entry is then left for the next bin operation.
     """
-    in_bin = os.path.lexists(_in_bin(vault, found))
-    at_home = os.path.lexists(_at_home(vault, found))
     if found.state == PURGING:
         try:
             _delete(vault, found)
@@ -1019,31 +1049,35 @@ def _settle(vault: Vault, vault_db: sqlite3.Connection, found: Entry) -> bool:
             vault_db.execute("DELETE FROM bin WHERE id = ?", (found.id,))
         _prune(vault, found)
     elif found.state == MOVING and found.written:
+        in_bin = _exists(_in_bin(vault, found))
         if in_bin and sha256_file(_in_bin(vault, found)) == found.sha256:
             with transaction(vault_db):
                 vault_db.execute("UPDATE bin SET state = 'held' WHERE id = ?", (found.id,))
         else:
             _discard(vault, vault_db, found)
-    elif found.state == MOVING and in_bin and not at_home:
-        _end_put(vault_db, found)
-    elif found.state == MOVING and not in_bin:
-        _forget(vault, vault_db, found)
-    elif found.state == RESTORING and at_home and not in_bin:
-        if sha256_file(_at_home(vault, found)) != found.sha256:
-            logger.warning("Vault bin entry %d: the file at its path has other bytes", found.id)
-            return False
-        try:
-            _end_restore(vault_db, found)
-        except sqlite3.IntegrityError:
-            logger.warning("Vault bin entry %d: vault.db records its file again", found.id)
-            return False
-        _prune(vault, found)
-    elif found.state == RESTORING and not at_home:
-        with transaction(vault_db):
-            vault_db.execute("UPDATE bin SET state = 'held' WHERE id = ?", (found.id,))
     else:
-        logger.warning("Vault bin entry %d is in the bin and at its path both", found.id)
-        return False
+        in_bin = _exists(_in_bin(vault, found))
+        at_home = _exists(_at_home(vault, found))
+        if found.state == MOVING and in_bin and not at_home:
+            _end_put(vault_db, found)
+        elif found.state == MOVING and not in_bin:
+            _forget(vault, vault_db, found)
+        elif found.state == RESTORING and at_home and not in_bin:
+            if sha256_file(_at_home(vault, found)) != found.sha256:
+                logger.warning("Vault bin entry %d: the file at its path has other bytes", found.id)
+                return False
+            try:
+                _end_restore(vault_db, found)
+            except sqlite3.IntegrityError:
+                logger.warning("Vault bin entry %d: vault.db records its file again", found.id)
+                return False
+            _prune(vault, found)
+        elif found.state == RESTORING and not at_home:
+            with transaction(vault_db):
+                vault_db.execute("UPDATE bin SET state = 'held' WHERE id = ?", (found.id,))
+        else:
+            logger.warning("Vault bin entry %d is in the bin and at its path both", found.id)
+            return False
     logger.info("Settled vault bin entry %d, left %s by a crash", found.id, found.state)
     return True
 
