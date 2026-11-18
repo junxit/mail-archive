@@ -21,7 +21,8 @@ characters matches, inside a word too, ignoring case and accents, so "isket" fin
   (``me``): each account's address from the config, and from #18 its identities';
 - ``has:attachment``; ``is:unread``, ``is:read``, ``is:starred``;
 - ``is:needs-reply``: mail to me, not from me, with no later message from me in its
-  conversation (#10), wherever that is, Sent included, on the server or not;
+  conversation (#10), wherever that is, Sent included, on the server or not, a draft not
+  counting;
 - ``state:server``, ``state:vault``, ``state:only``, ``state:backup`` (decisions D10);
 - ``in:FOLDER``: a folder's name, any case; ``inbox``, ``sent``, ``drafts``, ``trash``,
   ``junk`` or ``spam``, ``archive`` and ``all`` also name the folder of that special use, and on
@@ -2025,7 +2026,10 @@ class _Plan:
         The conversation is the row's thread: a vault row's, that of its server copies
         (:data:`~mail_archive.core.conversations.VAULT_THREAD`). Its messages are every row of
         the thread in the header cache, present or not, so a reply that has left the server,
-        archived or not, still counts. A row without a thread yet has no later message.
+        archived or not, still counts. A draft never does, kept or discarded: a row with the
+        ``\\Draft`` flag, in a ``\\Drafts`` folder, or on Gmail, where a draft is in All Mail
+        with its conversation's X-GM-THRID, under the ``\\Draft`` label. A row without a
+        thread yet has no later message.
 
         Returns:
             The two conditions.
@@ -2033,12 +2037,20 @@ class _Plan:
         to_server, to_vault = self._to_me()
         from_server, from_vault = self._from_me()
         mine = self._me()
+        flag = self._param(json.dumps("\\Draft"))  # As the cache's JSON lists spell it.
+        drafts, label = self._param("\\Drafts"), self._param("\\Draft")
+        draft = (
+            f"(ifnull(instr(r.flags, {flag}) > 0, 0) "  # noqa: S608 - placeholders
+            f"OR r.folder_id IN (SELECT id FROM folders WHERE special_use = {drafts}) "
+            f"OR EXISTS (SELECT 1 FROM json_each(iif(json_valid(r.labels), r.labels, '[]')) "
+            f"WHERE value = {label}))"
+        )
 
         def replied(thread: str, when: str) -> str:
             return (
                 "EXISTS (SELECT 1 FROM server_messages r "  # noqa: S608
                 f"WHERE r.thread = {thread} AND r.internal_date > {when} "
-                f"AND r.from_address IN {mine})"
+                f"AND r.from_address IN {mine} AND NOT {draft})"
             )
 
         return (

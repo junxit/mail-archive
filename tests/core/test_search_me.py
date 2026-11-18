@@ -208,6 +208,87 @@ def test_a_reply_that_left_the_server_still_counts(box: Mailbox) -> None:
     assert QUESTION not in subjects(box, "is:needs-reply")
 
 
+LUNCH = "Lunch?"
+
+
+def lunch_reply(message_id: str) -> bytes:
+    """A reply of mine to Renee's lunch question, l1@example.net."""
+    return mail(f"Re: {LUNCH}", TOBIAS, RENEE, message_id, refs=("l1@example.net",))
+
+
+def test_a_draft_is_no_reply(box: Mailbox) -> None:
+    """A reply I haven't sent doesn't answer: one in Drafts without the \\Draft flag, one
+    discarded from there, which sync keeps as a row no longer present, and one with the flag
+    in Trash, as a client that discards to Trash leaves it. The reply I then send does."""
+    server = box.server
+    server.add_folder("Drafts", special_use="\\Drafts")
+    hour = timedelta(hours=1)
+    question = mail(LUNCH, RENEE, TOBIAS, "l1@example.net")
+    server.add_message("INBOX", question, internal_date=WHEN + 6 * hour)
+    later = WHEN + 7 * hour
+    server.add_message("Drafts", lunch_reply("l2@x.org"), internal_date=later)
+    discarded = server.add_message(
+        "Drafts", lunch_reply("l3@x.org"), flags={"\\Draft"}, internal_date=later
+    )
+    server.add_message("Trash", lunch_reply("l4@x.org"), flags={"\\Draft"}, internal_date=later)
+    box.sync()
+    server.expunge("Drafts", [discarded])
+    box.sync()
+    rows = box.cache.execute(
+        "SELECT present, thread FROM server_messages WHERE subject IN (?, ?)",
+        (LUNCH, f"Re: {LUNCH}"),
+    ).fetchall()
+    assert sorted(present for present, _ in rows) == [0, 1, 1, 1]
+    assert len({thread for _, thread in rows}) == 1
+    assert subjects(box, "is:needs-reply") == [LUNCH, PLANS, FOLLOW_UP, OLD]
+
+    server.add_message("Sent", lunch_reply("l5@x.org"), internal_date=WHEN + 8 * hour)
+    box.sync()
+    assert subjects(box, "is:needs-reply") == [PLANS, FOLLOW_UP, OLD]
+
+
+@pytest.fixture
+def gmail(tmp_path: Path) -> Iterator[Mailbox]:
+    """A Gmail account with nothing in it.
+
+    Yields:
+        The mailbox.
+    """
+    mailbox = Mailbox(tmp_path, gmail=True)
+    yield mailbox
+    mailbox.close()
+
+
+def test_a_gmail_draft_is_no_reply(gmail: Mailbox) -> None:
+    """On Gmail a draft is in All Mail, under the \\Draft label and its conversation's
+    X-GM-THRID, even without the \\Draft flag: it doesn't answer; the reply I send does."""
+    conversation = 4242
+    hour = timedelta(hours=1)
+    question = mail(LUNCH, RENEE, TOBIAS, "l1@example.net")
+    gmail.server.add_message("INBOX", question, internal_date=WHEN, gm_thrid=conversation)
+    gmail.server.add_message(
+        "[Gmail]/Drafts",
+        lunch_reply("l2@x.org"),
+        internal_date=WHEN + hour,
+        gm_thrid=conversation,
+    )
+    gmail.sync()
+    draft = gmail.cache.execute(
+        "SELECT labels, flags FROM server_messages WHERE subject = ?", (f"Re: {LUNCH}",)
+    ).fetchone()
+    assert draft == ('["\\\\Draft"]', "[]")
+    assert subjects(gmail, "is:needs-reply") == [LUNCH]
+
+    gmail.server.add_message(
+        "[Gmail]/Sent Mail",
+        lunch_reply("l3@x.org"),
+        internal_date=WHEN + 2 * hour,
+        gm_thrid=conversation,
+    )
+    gmail.sync()
+    assert subjects(gmail, "is:needs-reply") == []
+
+
 def test_after_the_cache_is_lost_vault_mail_is_matched_by_its_own_headers(box: Mailbox) -> None:
     """With cache.db new, mail only in the vault has no cache row: to:me and from:me read its
     file's headers. Its conversation is unknown, so the question I answered needs a reply until
