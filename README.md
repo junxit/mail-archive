@@ -814,7 +814,8 @@ Logs go to the `logs/` folder of the app data directory:
 
 The cache is disposable. Deleting `cache.db` loses nothing but time: the next sync fetches every
 header again, and the TUI as it opens, or the next archive or search, indexes the vault's mail
-again; the TUI opens in All until you pick another scope. It never holds message bodies, only
+again, which puts mail only in your vault back in its conversations once a sync has swept the
+account; the TUI opens in All until you pick another scope. It never holds message bodies, only
 the search index of their words, and it isn't the vault. Deleting `bodies/` loses nothing
 either: the reader fetches that mail again when it is opened.
 

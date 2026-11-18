@@ -1,0 +1,6 @@
+- Added: with a new `cache.db`, archived mail that left the server before it was made shows in its conversation, threaded by its own file's headers (#103)
+- Added: cache migration 0008 keeps each vault file's Message-ID, In-Reply-To and References, and its thread, in `bodies`, for mail only in the vault (#103)
+- Changed: migration 0008 drops the bodies indexed for mail only in the vault, which hold no such headers, so that the next indexing reads their files again (#103)
+- Changed: the TUI threads the archived mail it has just indexed, with no sync, once the account has had a complete sweep (#103)
+- Changed: `is:needs-reply` counts a later reply on the server in the conversation of mail only in the vault, once it is threaded (#103)
+- Changed: docs/PLAN.md §5.5 says how mail only in the vault is threaded, and README.md that a new `cache.db` gets its conversations back (#103)
