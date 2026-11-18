@@ -49,7 +49,23 @@ that names an ID those messages name, until no other thread does (``thread_menti
 table of IDs, kept). JWZ takes no account of messages that share no ID, so that gives the same
 threads as recomputing the account, which :func:`rethread` does.
 
-Nothing here imports Textual (D6). Subjects are untrusted text (D20); nothing here shows them.
+**Mail only in the vault** (#103). A vault copy whose message the header cache has no row for,
+by identity or provenance, as one that left the server before this ``cache.db`` was made, is
+threaded by the Message-ID, References and In-Reply-To of its own file, which its row of
+``bodies`` keeps once indexing has read it (migration 0008), so ``cache.db`` stays disposable
+(D8). That row is threaded with the account's other messages, and carries its thread: copies
+with one Message-ID are one message, as are a copy and the header cache's rows whose message
+has its Message-ID, so that JWZ never takes a copy for a duplicate of mail it is a copy of. The
+first update once indexing has read it threads it, after a sync's folder or the TUI's indexing
+(:func:`update_indexed`), but only once the account has had a complete sweep (``_SWEPT``):
+until then the header cache can't tell it from a copy of mail in a folder not synced yet. A
+copy's thread is its server copies', else its own row's (:data:`VAULT_THREAD`). Once a sync
+writes a row of its message, that row is threaded in the copy's place, and the thread it leaves
+is worked out again without it. A Gmail conversation isn't JWZ's, so on Gmail such copies
+thread with one another, and with the rows Gmail gives no X-GM-THRID.
+
+Nothing here imports Textual (D6). Subjects and headers are untrusted text (D20); nothing here
+shows them.
 
 Typical usage example:
 
@@ -82,17 +98,81 @@ _BRACKETED = re.compile(r"<([^<>]*)>")
 #: A reply's prefix on a subject: ``Re:``, ``RE[5]:``, ``Re: Re[4]: Re:``, in any letter case.
 _REPLY = re.compile(r"\s*re(?:\s*\[\d+\])?\s*:", re.IGNORECASE)
 
-#: The thread of a vault row ``v``, with its folder ``vf``: that of a server row that is its copy,
-#: by identity, else by provenance, as state matches them (docs/PLAN.md §5.4); NULL when the
-#: header cache has none that is threaded, as for mail that left the server before this cache.db
-#: was made. Every row of a message has the message's thread, so whichever is found agrees.
-VAULT_THREAD = """coalesce(
+
+def server_copies_thread(v: str = "v", vf: str = "vf") -> str:
+    """Build the thread of a vault row by its server copies: that of a header cache row that is
+    its copy, by identity, else by provenance, as state matches them (docs/PLAN.md §5.4). Every
+    row of a message has the message's thread, so whichever is found agrees.
+
+    Args:
+        v: The vault row's alias.
+        vf: Its folder's alias.
+
+    Returns:
+        An SQL expression over ``v`` and ``vf``: NULL when the header cache has no such row that
+        is threaded, as for mail that left the server before this cache.db was made.
+    """
+    return f"""coalesce(
     (SELECT o.thread FROM server_messages o
-        WHERE v.identity IS NOT NULL AND o.account = v.account AND o.identity = v.identity
+        WHERE {v}.identity IS NOT NULL AND o.account = {v}.account AND o.identity = {v}.identity
             AND o.thread IS NOT NULL LIMIT 1),
     (SELECT o.thread FROM folders g JOIN server_messages o
-            ON o.folder_id = g.id AND o.uidvalidity = v.uidvalidity AND o.uid = v.uid
-        WHERE g.account = vf.account AND g.name = vf.name AND o.thread IS NOT NULL LIMIT 1)
+            ON o.folder_id = g.id AND o.uidvalidity = {v}.uidvalidity AND o.uid = {v}.uid
+        WHERE g.account = {vf}.account AND g.name = {vf}.name AND o.thread IS NOT NULL LIMIT 1)
+)"""  # noqa: S608 - built from constants
+
+
+def own_thread(v: str = "v", vf: str = "vf") -> str:
+    """Build the thread of a vault row by its own file (#103): that of its row of ``bodies``,
+    by its key (:class:`~mail_archive.core.search.BodyKey`), which one lookup of the key's own
+    index finds.
+
+    Args:
+        v: The vault row's alias.
+        vf: Its folder's alias.
+
+    Returns:
+        An SQL expression over ``v`` and ``vf``: NULL until its body is indexed and threaded,
+        and for a copy whose message the header cache has rows for.
+    """
+    where = f"ob.account = {v}.account AND"
+    return f"""CASE
+    WHEN {v}.identity IS NOT NULL THEN (
+        SELECT ob.thread FROM bodies ob WHERE {where} ob.identity = {v}.identity
+    )
+    WHEN {vf}.name IS NOT NULL AND {v}.uid IS NOT NULL THEN (
+        SELECT ob.thread FROM bodies ob WHERE {where} ob.folder = {vf}.name
+            AND ob.uidvalidity = {v}.uidvalidity AND ob.uid = {v}.uid
+    )
+    ELSE (SELECT ob.thread FROM bodies ob WHERE {where} ob.sha256 = {v}.sha256)
+END"""  # noqa: S608 - built from constants
+
+
+#: The thread of a vault row ``v``, with its folder ``vf``: its server copies'
+#: (:func:`server_copies_thread`), else its own file's (:func:`own_thread`), as for mail that
+#: left the server before this cache.db was made (#103); NULL while it has neither.
+VAULT_THREAD = f"coalesce({server_copies_thread()}, {own_thread()})"
+
+#: That a row ``b`` of ``bodies`` is a copy of a message the header cache has rows for, threaded
+#: or not: by identity, or by where it was fetched from, the ways :func:`server_copies_thread`
+#: finds a vault copy's rows. Its vault copies are in those rows' thread, and it is never
+#: threaded itself, so that JWZ never sees its message twice.
+_COVERED = """(EXISTS (
+    SELECT 1 FROM server_messages s
+    WHERE b.identity IS NOT NULL AND s.account = b.account AND s.identity = b.identity
+) OR EXISTS (
+    SELECT 1 FROM folders g JOIN server_messages s
+        ON s.folder_id = g.id AND s.uidvalidity = b.uidvalidity AND s.uid = b.uid
+    WHERE b.folder IS NOT NULL AND g.account = b.account AND g.name = b.folder
+))"""
+
+#: That the account of a row ``b`` of ``bodies`` has had a complete sweep, in some sync: from
+#: then on the header cache has a row of every message its server had, gone since or not, so a
+#: vault copy it has none for is mail only in the vault. Before it, as with a new cache.db, a
+#: copy whose message is in a folder not synced yet looks the same, so the copies wait for it,
+#: rather than be threaded alone, then again once that folder is synced. Nothing clears it.
+_SWEPT = """EXISTS (
+    SELECT 1 FROM accounts a WHERE a.id = b.account AND a.last_complete_sweep IS NOT NULL
 )"""
 
 
@@ -484,7 +564,7 @@ class ThreadKey:
 
 
 class _Row(NamedTuple):
-    """What threading reads of a header cache row."""
+    """What threading reads of a header cache row, or of a vault copy's row of ``bodies``."""
 
     id: int
     identity: str | None
@@ -497,6 +577,8 @@ class _Row(NamedTuple):
     date: int | None
     unreadable: bool
     thread: int | None
+    #: A row of ``bodies``: vault copies threaded by their own file's headers (#103).
+    body: bool = False
 
 
 _COLUMNS = (
@@ -511,14 +593,61 @@ def _read_rows(cache: sqlite3.Connection, where: str, *params: object) -> list[_
     return [_Row(*row[:9], bool(row[9]), row[10]) for row in cache.execute(statement, params)]
 
 
+def _read_bodies(cache: sqlite3.Connection, where: str, *params: object) -> list[tuple[_Row, bool]]:
+    """Read the rows of ``bodies``, ``b``, that meet a condition, as rows to thread.
+
+    Returns:
+        Each, with whether it is a copy of a message the header cache has rows for
+        (:data:`_COVERED`), which isn't threaded on its own.
+    """
+    statement = f"""
+        SELECT b.id, b.identity, b.message_id, b.in_reply_to, b.refs, b.subject, b.date,
+            b.thread, {_COVERED}
+        FROM bodies b WHERE {where} ORDER BY b.id
+        """  # noqa: S608 - built from constants
+    found = []
+    for each in cache.execute(statement, params):
+        row_id, identity, message_id, in_reply_to, refs, subject, date, thread, covered = each
+        row = _Row(
+            id=row_id,
+            identity=identity,
+            message_id=message_id,
+            gm_thrid=None,
+            in_reply_to=in_reply_to,
+            refs=refs,
+            subject=subject,
+            internal_date=None,  # A body's date is its Date header's, the sender's claim (D18).
+            date=date,
+            unreadable=False,
+            thread=thread,
+            body=True,
+        )
+        found.append((row, bool(covered)))
+    return found
+
+
 def _json(values: Iterable[int] | Iterable[str]) -> str:
     """Write values as a JSON array, for ``json_each()``."""
     return json.dumps(sorted(set(values)))
 
 
 def _key(row: _Row) -> str:
-    """What JWZ knows a row's message by: its identity, which its copies share, else the row."""
+    """What JWZ knows a row's message by: its identity, which its copies share, else the row.
+
+    Vault copies with one Message-ID are one message, whatever their identities, as a copy
+    under a key that changed since its body was indexed, after ``rebuild-index``, is.
+    """
+    if row.body:
+        if row.message_id is not None:
+            return f"msgid:{row.message_id}"
+        return row.identity if row.identity is not None else f"body:{row.id}"
     return row.identity if row.identity is not None else f"row:{row.id}"
+
+
+def _best(group: Sequence[_Row]) -> _Row:
+    """The row of a message whose headers thread it: a header row says what a minimal row
+    can't, its References and its subject."""
+    return next((row for row in group if not row.unreadable), group[0])
 
 
 def _date(rows: Iterable[_Row]) -> int | None:
@@ -535,16 +664,35 @@ def _messages(rows: Iterable[_Row]) -> tuple[list[Message], dict[str, list[_Row]
     """Make one message to thread of each identity among some rows, and one of each row that
     has none.
 
+    Vault copies threaded by their own files (#103) are one message for each Message-ID, and
+    are the message of the header cache's rows that hold it, when some rows do: JWZ would take
+    them for a duplicate, which, dated by its Date header before the rows' INTERNALDATE, would
+    take the message's replies from it. They join the message that JWZ takes first, the one it
+    would give the ID to.
+
     Returns:
         The messages, and each one's rows by its key.
     """
     groups: dict[str, list[_Row]] = {}
     for row in rows:
         groups.setdefault(_key(row), []).append(row)
+    holders: dict[str, tuple[tuple[bool, int, str], str]] = {}
+    for key, group in groups.items():
+        held = _best(group)
+        if not held.body and held.message_id is not None:
+            date = _date(group)
+            order = (date is None, date or 0, key)
+            first = holders.get(held.message_id)
+            if first is None or order < first[0]:
+                holders[held.message_id] = (order, key)
+    for key in [key for key, group in groups.items() if group[0].body]:
+        message_id = groups[key][0].message_id
+        holder = holders.get(message_id) if message_id is not None else None
+        if holder is not None:
+            groups[holder[1]] += groups.pop(key)
     messages = []
     for key, group in groups.items():
-        # A header row says what a minimal row can't: its References and its subject.
-        best = next((row for row in group if not row.unreadable), group[0])
+        best = _best(group)
         message = Message(
             key=key,
             message_id=best.message_id,
@@ -563,15 +711,19 @@ class Threaded:
     Attributes:
         rows: How many rows it gave a thread, or another one.
         threads: How many threads it worked out with JWZ, the ones it recomputed included.
+        copies: How many vault copies' rows of ``bodies`` it gave a thread, another one, or
+            none, as their messages' rows came (#103).
     """
 
     rows: int = 0
     threads: int = 0
+    copies: int = 0
 
 
 def update(cache: sqlite3.Connection, account: str) -> Threaded:
-    """Thread the rows of an account that have no thread yet, recomputing only the threads they
-    touch, in one transaction (the module docstring says how).
+    """Thread the rows of an account that have no thread yet, and the vault copies indexed
+    since the last update once the account has had a complete sweep, recomputing only the
+    threads they touch, in one transaction (the module docstring says how).
 
     Args:
         cache: The header cache, in autocommit mode with no transaction open.
@@ -582,12 +734,46 @@ def update(cache: sqlite3.Connection, account: str) -> Threaded:
     """
     with transaction(cache):
         done = _update(cache, account)
-    if done.rows:
+    if done.rows or done.copies:
         logger.debug(
-            "threaded %d rows of %s into conversations, %d of them worked out again",
+            "threaded %d rows of %s, and %d of its archived messages, into conversations; "
+            "%d worked out again",
             done.rows,
             account,
+            done.copies,
             done.threads,
+        )
+    return done
+
+
+def update_indexed(cache: sqlite3.Connection) -> Threaded:
+    """Thread the vault copies indexed since the last update, for every account that has any,
+    as :func:`update` does, an account a transaction: what the TUI does once it has indexed
+    the vault, so that mail only in the vault joins its conversations without a sync (#103).
+
+    An account that hasn't had a complete sweep yet, as with a new ``cache.db`` before its
+    first sync ends, is left alone, at no cost: its copies wait for that sweep, whose update
+    threads them as it threads its own rows (:data:`_SWEPT`). A retired account's never comes
+    (D7).
+
+    Args:
+        cache: The header cache, in autocommit mode with no transaction open.
+
+    Returns:
+        What it did, over every account.
+    """
+    accounts = [
+        account
+        for (account,) in cache.execute(
+            "SELECT a.id FROM accounts a WHERE a.last_complete_sweep IS NOT NULL AND EXISTS ("
+            "SELECT 1 FROM bodies b WHERE b.account = a.id AND b.to_thread = 1) ORDER BY a.id"
+        )
+    ]
+    done = Threaded()
+    for account in accounts:
+        each = update(cache, account)
+        done = Threaded(
+            done.rows + each.rows, done.threads + each.threads, done.copies + each.copies
         )
     return done
 
@@ -595,22 +781,33 @@ def update(cache: sqlite3.Connection, account: str) -> Threaded:
 def _update(cache: sqlite3.Connection, account: str) -> Threaded:
     """Do what :func:`update` says, in its transaction."""
     unthreaded = _read_rows(cache, "account = ? AND thread IS NULL", account)
-    if not unthreaded:
+    indexed = _read_bodies(cache, f"b.account = ? AND b.to_thread = 1 AND {_SWEPT}", account)
+    if not unthreaded and not indexed:
         return Threaded()
     changed = _by_gmail(cache, account, [row for row in unthreaded if row.gm_thrid is not None])
+    # The vault copies that the new rows are copies of are in the rows' threads now, so the
+    # threads they leave are worked out again without them.
+    leaving = _leave(cache, unthreaded)
+    # The copies indexed since: those whose messages the header cache has rows for are in the
+    # rows' threads; the rest are threaded with the new rows.
+    copies = [row for row, covered in indexed if not covered]
+    waited = [row.id for row, covered in indexed if covered]
+    if waited:
+        cache.execute(
+            "UPDATE bodies SET to_thread = 0 WHERE id IN (SELECT value FROM json_each(?))",
+            (_json(waited),),
+        )
     rest = [row for row in unthreaded if row.gm_thrid is None]
-    if not rest:
-        return Threaded(changed)
     threads = _copies(cache, account, rest)
     moved = [row for row in rest if row.id in threads]
-    changed += _write_rows(cache, [(threads[row.id], row.id) for row in moved])
-    left = [row for row in rest if row.id not in threads]
-    if not left:
+    changed += _write_rows(cache, [(threads[row.id], row) for row in moved])[0]
+    left = [*(row for row in rest if row.id not in threads), *copies]
+    if not left and not leaving:
         return Threaded(changed)
     # Every thread that names an ID the new rows name, and every thread that names an ID those
     # threads' messages name, until no other thread does: JWZ's result for them depends on
     # nothing else.
-    seeds = _threads_of_identities(cache, account, left)
+    seeds = _threads_of_identities(cache, account, left) | set(leaving.values())
     messages, _ = _messages(left)
     involved = seeds | _naming(cache, account, _ids_of(messages))
     members: list[_Row] = []
@@ -622,15 +819,17 @@ def _update(cache: sqlite3.Connection, account: str) -> Threaded:
             "thread IN (SELECT value FROM json_each(?)) AND gm_thrid IS NULL",
             _json(fresh),
         )
+        loaded += _threaded_copies(cache, "b.thread IN (SELECT value FROM json_each(?))", fresh)
         members += loaded
         involved |= _naming(cache, account, _ids_of(_messages(loaded)[0]))
     result = _rethread(cache, account, [*members, *left], seen)
-    return Threaded(changed + result.rows, result.threads)
+    return Threaded(changed + result.rows, result.threads, result.copies + len(leaving))
 
 
 def rethread(cache: sqlite3.Connection, account: str) -> Threaded:
-    """Thread every row of an account again, in one transaction, keeping thread ids where JWZ
-    finds the same threads: what :func:`update` saves a sync from doing.
+    """Thread every row of an account again, and every vault copy that its own file threads
+    once the account has had a complete sweep, in one transaction, keeping thread ids where
+    JWZ finds the same threads: what :func:`update` saves a sync from doing.
 
     Args:
         cache: The header cache, in autocommit mode with no transaction open.
@@ -643,19 +842,95 @@ def rethread(cache: sqlite3.Connection, account: str) -> Threaded:
         rows = _read_rows(cache, "account = ?", account)
         changed = _by_gmail(cache, account, [row for row in rows if row.gm_thrid is not None])
         others = [row for row in rows if row.gm_thrid is None]
+        # Before the account's first complete sweep, its copies wait, as they do for update().
+        bodies = _read_bodies(cache, f"b.account = ? AND {_SWEPT}", account)
+        # The copies whose messages the header cache has rows for are in the rows' threads.
+        covered = [row for row, covered in bodies if covered]
+        if covered:
+            cache.execute(
+                "UPDATE bodies SET thread = NULL, to_thread = 0 "
+                "WHERE id IN (SELECT value FROM json_each(?)) "
+                "AND (thread IS NOT NULL OR to_thread = 1)",
+                (_json(row.id for row in covered),),
+            )
         known = {
             thread_id
             for (thread_id,) in cache.execute(
                 "SELECT id FROM threads WHERE account = ? AND gm_thrid IS NULL", (account,)
             )
         }
-        result = _rethread(cache, account, others, known)
+        copies = [row for row, covered in bodies if not covered]
+        result = _rethread(cache, account, [*others, *copies], known)
         cache.execute(
-            "DELETE FROM threads WHERE account = ? AND NOT EXISTS ("
-            "SELECT 1 FROM server_messages WHERE thread = threads.id)",
+            "DELETE FROM threads WHERE account = ? "
+            "AND NOT EXISTS (SELECT 1 FROM server_messages WHERE thread = threads.id) "
+            "AND NOT EXISTS (SELECT 1 FROM bodies WHERE thread = threads.id)",
             (account,),
         )
-        return Threaded(changed + result.rows, result.threads)
+        left = sum(row.thread is not None for row in covered)
+        return Threaded(changed + result.rows, result.threads, result.copies + left)
+
+
+def _leave(cache: sqlite3.Connection, rows: Sequence[_Row]) -> dict[int, int]:
+    """Take the vault copies that some new rows are copies of out of their threads, by
+    identity or provenance: from now on they are in the rows' threads (:data:`VAULT_THREAD`),
+    and JWZ must never see their message twice.
+
+    Args:
+        cache: The header cache, in a transaction.
+        rows: The new rows.
+
+    Returns:
+        The thread each copy's row of ``bodies`` leaves, by its id.
+    """
+    if not rows:
+        return {}
+    found = dict(
+        cache.execute(
+            """
+            SELECT b.id, b.thread FROM server_messages s
+                JOIN bodies b ON b.account = s.account AND b.identity = s.identity
+            WHERE s.id IN (SELECT value FROM json_each(:rows)) AND b.thread IS NOT NULL
+            UNION
+            SELECT b.id, b.thread FROM server_messages s JOIN folders g ON g.id = s.folder_id
+                JOIN bodies b ON b.account = g.account AND b.folder = g.name
+                    AND b.uidvalidity = s.uidvalidity AND b.uid = s.uid
+            WHERE s.id IN (SELECT value FROM json_each(:rows)) AND b.thread IS NOT NULL
+            """,
+            {"rows": _json(row.id for row in rows)},
+        ).fetchall()
+    )
+    if found:
+        cache.execute(
+            "UPDATE bodies SET thread = NULL WHERE id IN (SELECT value FROM json_each(?))",
+            (_json(found),),
+        )
+    return found
+
+
+def _threaded_copies(cache: sqlite3.Connection, where: str, threads: Iterable[int]) -> list[_Row]:
+    """Read the vault copies' rows of ``bodies`` in some threads, to thread them again.
+
+    One whose message the header cache has rows for, which :func:`_leave` takes out of its
+    thread as those rows are threaded, is taken out now, should one have stayed: JWZ must
+    never see a message twice.
+
+    Args:
+        cache: The header cache, in a transaction.
+        where: The condition on ``b`` that picks them, with one parameter.
+        threads: The threads, its parameter.
+
+    Returns:
+        The rows of the copies the header cache has no rows for.
+    """
+    found = _read_bodies(cache, where, _json(threads))
+    stale = [row.id for row, covered in found if covered]
+    if stale:
+        cache.execute(
+            "UPDATE bodies SET thread = NULL WHERE id IN (SELECT value FROM json_each(?))",
+            (_json(stale),),
+        )
+    return [row for row, covered in found if not covered]
 
 
 def _ids_of(messages: Iterable[Message]) -> set[str]:
@@ -686,8 +961,9 @@ def _naming(cache: sqlite3.Connection, account: str, ids: Iterable[str]) -> set[
 def _threads_of_identities(
     cache: sqlite3.Connection, account: str, rows: Sequence[_Row]
 ) -> set[int]:
-    """The threads of the messages that some rows are copies of, by identity."""
-    identities = [row.identity for row in rows if row.identity is not None]
+    """The threads of the messages that some rows are copies of, by identity: a vault copy's
+    row of ``bodies`` has no other rows of its identity, or it wouldn't be threaded."""
+    identities = [row.identity for row in rows if row.identity is not None and not row.body]
     if not identities:
         return set()
     return {
@@ -748,7 +1024,7 @@ def _by_gmail(cache: sqlite3.Connection, account: str, rows: Sequence[_Row]) -> 
     for row in rows:
         if row.gm_thrid is not None:
             by_thrid.setdefault(row.gm_thrid, []).append(row)
-    assigned: list[tuple[int, int]] = []
+    assigned: list[tuple[int, _Row]] = []
     for thrid, group in by_thrid.items():
         started = _date(group)
         found = cache.execute(
@@ -763,19 +1039,24 @@ def _by_gmail(cache: sqlite3.Connection, account: str, rows: Sequence[_Row]) -> 
             thread_id, before = found
             if started is not None and (before is None or started < before):
                 cache.execute("UPDATE threads SET started = ? WHERE id = ?", (started, thread_id))
-        assigned += [(thread_id, row.id) for row in group if row.thread != thread_id]
-    return _write_rows(cache, assigned)
+        assigned += [(thread_id, row) for row in group if row.thread != thread_id]
+    return _write_rows(cache, assigned)[0]
 
 
-def _write_rows(cache: sqlite3.Connection, assigned: Sequence[tuple[int, int]]) -> int:
-    """Give rows their threads: each ``(thread, row id)``.
+def _write_rows(cache: sqlite3.Connection, assigned: Sequence[tuple[int, _Row]]) -> tuple[int, int]:
+    """Give rows their threads, each ``(thread, row)``: header cache rows, and vault copies'
+    rows of ``bodies``, which are then threaded (``to_thread``).
 
     Returns:
-        How many rows changed.
+        How many header cache rows changed, and how many vault copies' rows did.
     """
-    if assigned:
-        cache.executemany("UPDATE server_messages SET thread = ? WHERE id = ?", assigned)
-    return len(assigned)
+    rows = [(thread_id, row.id) for thread_id, row in assigned if not row.body]
+    copies = [(thread_id, row.id) for thread_id, row in assigned if row.body]
+    if rows:
+        cache.executemany("UPDATE server_messages SET thread = ? WHERE id = ?", rows)
+    if copies:
+        cache.executemany("UPDATE bodies SET thread = ?, to_thread = 0 WHERE id = ?", copies)
+    return len(rows), len(copies)
 
 
 def _rethread(
@@ -783,12 +1064,13 @@ def _rethread(
 ) -> Threaded:
     """Thread rows with JWZ, and write what it finds, keeping ids where it can.
 
-    The rows are every row of the threads in ``before``, and any rows without a thread. Each
-    thread JWZ finds takes the id of the oldest of the threads its messages had, by their
-    ``started``, that no older thread found took first; failing that, of the oldest that named
-    one of its messages' own Message-IDs, as a message threaded again alone, after its headers
-    were read again, takes its own thread back; or a new one. The ids it leaves are removed,
-    and every thread's IDs are written again.
+    The rows are every row of the threads in ``before``, the header cache's and vault copies'
+    rows of ``bodies`` alike, and any rows without a thread. Each thread JWZ finds takes the
+    id of the oldest of the threads its messages had, by their ``started``, that no older
+    thread found took first; failing that, of the oldest that named one of its messages' own
+    Message-IDs, as a message threaded again alone, after its headers were read again, takes
+    its own thread back; or a new one. The ids it leaves are removed, and every thread's IDs
+    are written again.
 
     Args:
         cache: The header cache, in a transaction.
@@ -848,7 +1130,7 @@ def _rethread(
         if had:
             chosen[number] = oldest(had)
             claimed.add(chosen[number])
-    assigned: list[tuple[int, int]] = []
+    assigned: list[tuple[int, _Row]] = []
     mentions: list[tuple[str, str, int]] = []
     for number, found in enumerate(threads):
         if number in chosen:
@@ -861,13 +1143,13 @@ def _rethread(
             ).fetchone()
             claimed.add(thread_id)
         assigned += [
-            (thread_id, row.id)
+            (thread_id, row)
             for message in found.messages
             for row in groups[message.key]
             if row.thread != thread_id
         ]
         mentions += [(account, message_id, thread_id) for message_id in sorted(found.ids)]
-    changed = _write_rows(cache, assigned)
+    changed, copies = _write_rows(cache, assigned)
     left = sorted(set(started) - claimed)
     if left:
         cache.execute(
@@ -881,7 +1163,7 @@ def _rethread(
     cache.executemany(
         "INSERT INTO thread_mentions (account, message_id, thread) VALUES (?, ?, ?)", mentions
     )
-    return Threaded(changed, len(threads))
+    return Threaded(changed, len(threads), copies)
 
 
 def thread_of(cache: sqlite3.Connection, row_id: int) -> ThreadKey | None:

@@ -2056,10 +2056,11 @@ class _Plan:
 
         Its folder is the server row's, or the one a vault row was archived from, as the header
         cache lists it: on Gmail too, whose Spam and Trash are folders of their own. The
-        conversation is the row's thread: a vault row's, that of its server copies
-        (:data:`~mail_archive.core.conversations.VAULT_THREAD`). Its messages are every row of
-        the thread in the header cache, present or not, so a reply that has left the server,
-        archived or not, still counts. A draft never does, kept or discarded: a row with the
+        conversation is the row's thread: a vault row's, that of its server copies, else its
+        own file's (:data:`~mail_archive.core.conversations.VAULT_THREAD`, #103). Its messages
+        are every row of the thread in the header cache, present or not, so a reply that has
+        left the server, archived or not, still counts, though not one the header cache has
+        no row for, only in the vault. A draft never does, kept or discarded: a row with the
         ``\\Draft`` flag, in a ``\\Drafts`` folder, or on Gmail, where a draft is in All Mail
         with its conversation's X-GM-THRID, under the ``\\Draft`` label. A row without a
         thread yet has no later message.

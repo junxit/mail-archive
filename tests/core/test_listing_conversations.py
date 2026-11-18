@@ -1,5 +1,6 @@
 """The message list's conversations (#10): each conversation once in a folder, at its newest row,
-with every message of it, across the account's folders, against the demo mailbox.
+with every message of it, across the account's folders, against the demo mailbox; and with a
+new cache.db, by the vault copies' own files (#103).
 
 Pages are checked against the folder's rows worked out the slow way, as the list's own tests
 do (:func:`tests.core.test_listing.reference`), then grouped in Python by thread.
@@ -13,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from mail_archive.core.conversations import update_indexed
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
 from mail_archive.core.listing import (
     SERVER,
@@ -29,11 +31,14 @@ from mail_archive.core.listing import (
     page,
     size,
 )
+from mail_archive.core.mime import read_document
+from mail_archive.core.search import BodyKey, BodyText, index_vault
 from mail_archive.core.state import Detail, Place, attach_vault, vault_row_states
 from mail_archive.core.sync import sync_account
 from mail_archive.core.vault import open_vault
 from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.demo.mailbox import DemoMailbox
+from tests.archiving import archive
 from tests.core.test_listing import reference
 from tests.messages import crlf
 
@@ -64,10 +69,10 @@ def sources(cache: sqlite3.Connection) -> list[Source]:
 
 def vault_thread(cache: sqlite3.Connection, vault_id: int) -> int | None:
     """A vault copy's thread, the slow way: a threaded server row of its message, by identity,
-    else by provenance."""
-    account, identity, folder, uidvalidity, uid = cache.execute(
-        "SELECT v.account, v.identity, vf.name, v.uidvalidity, v.uid FROM vault.messages v "
-        "JOIN vault.folders vf ON vf.id = v.folder_id WHERE v.id = ?",
+    else by provenance; else its own file's, through its row of bodies, by its key (#103)."""
+    account, identity, folder, uidvalidity, uid, sha256 = cache.execute(
+        "SELECT v.account, v.identity, vf.name, v.uidvalidity, v.uid, v.sha256 "
+        "FROM vault.messages v JOIN vault.folders vf ON vf.id = v.folder_id WHERE v.id = ?",
         (vault_id,),
     ).fetchone()
     if identity is not None:
@@ -83,6 +88,17 @@ def vault_thread(cache: sqlite3.Connection, vault_id: int) -> int | None:
         "WHERE g.account = ? AND g.name = ? AND s.uidvalidity = ? AND s.uid = ? "
         "AND s.thread IS NOT NULL",
         (account, folder, uidvalidity, uid),
+    ).fetchone()
+    if found is not None:
+        return found[0]
+    key = BodyKey.of(
+        identity=identity, folder=folder, uidvalidity=uidvalidity, uid=uid, sha256=sha256
+    )
+    assert key is not None
+    condition, params = key.condition("b")
+    found = cache.execute(
+        f"SELECT b.thread FROM bodies b WHERE b.account = ? AND {condition}",  # noqa: S608
+        (account, *params),
     ).fetchone()
     return None if found is None else found[0]
 
@@ -306,6 +322,94 @@ def test_a_reply_filed_in_sent_shows_in_its_conversation_in_inbox(tmp_path: Path
             assert conversation(cache, rows[0].thread) == shown
             assert size(cache, inbox, Scope.ALL, conversations=True) == Size(2, 2)
             assert size(cache, inbox, Scope.ALL) == Size(3, 3)
+
+
+@pytest.mark.parametrize("index_first", [True, False], ids=["indexed-first", "synced-first"])
+def test_with_a_new_cache_db_archived_conversations_show_once_with_every_message(
+    tmp_path: Path, index_first: bool
+) -> None:
+    """Conversations archived, then gone from the server, show once in each folder, with every
+    message, once cache.db is new: their copies are threaded by their own files' headers, which
+    indexing reads before the sync or after it; and a reply only in the vault is in the
+    conversation of the mail still on the server. Every folder and scope agrees with the slow
+    way, and the rows the thread view shows are each row's messages (#103)."""
+    server = FakeImapServer()
+    server.add_folder("Sent", special_use="\\Sent")
+    when = datetime(2026, 9, 21, 8, 0, tzinfo=UTC)
+    placed = {
+        "dana": ("INBOX", note("dana"), when),
+        "tobias": ("Sent", note("tobias", "dana"), when + timedelta(hours=1)),
+        "priya": ("INBOX", note("priya", "dana", "tobias"), when + timedelta(2)),
+        "sam": ("INBOX", note("sam", subject="Other"), when + timedelta(1)),
+        "kim": ("INBOX", note("kim", subject="Lunch"), when + timedelta(3)),
+        "lee": ("INBOX", note("lee", "kim", subject="Re: Lunch"), when + timedelta(4)),
+    }
+    uids = {
+        name: server.add_message(folder, raw, internal_date=date)
+        for name, (folder, raw, date) in placed.items()
+    }
+    vault = open_vault(tmp_path / "vault", create=True)
+    path = tmp_path / CACHE_FILE
+    with closing(connect(path, CACHE)) as cache, closing(vault.open_db()) as vault_db:
+        with server.connect() as session:
+            assert sync_account(session, cache, "work").swept
+        done = archive(server, cache, vault, vault_db, "work")
+        assert done is not None and done.total == len(placed)
+    for name in ("dana", "tobias", "priya", "lee"):
+        server.expunge(placed[name][0], [uids[name]])
+    for each in tmp_path.glob(f"{CACHE_FILE}*"):
+        each.unlink()  # Disposable (D8).
+
+    with closing(connect(path, CACHE)) as cache:
+
+        def index() -> None:
+            with attach_vault(cache, vault):
+                found = index_vault(cache, vault, source=BodyText.HTML, reader=read_document)
+            assert found.indexed == len(placed)
+            update_indexed(cache)  # As the TUI does once it has indexed.
+
+        if index_first:
+            index()
+        with server.connect() as session:
+            assert sync_account(session, cache, "work").swept
+        if not index_first:
+            index()
+        with attach_vault(cache, vault):
+            inbox, sent = (
+                folder.source
+                for name in ("INBOX", "Sent")
+                for folder in account_folders(cache, "work")
+                if folder.name == name and folder.source is not None
+            )
+            rows = page(cache, inbox, Scope.ALL, conversations=True)
+            assert [(row.kind, row.subject, row.messages) for row in rows] == [
+                (SERVER, "Lunch", 2),
+                (VAULT, "Plans for Friday", 3),
+                (SERVER, "Other", 1),
+            ]
+            lunch, plans = (conversation_rows(cache, row.members) for row in rows[:2])
+            assert [(row.kind, row.from_address) for row in lunch] == [
+                (SERVER, "kim@example.com"),
+                (VAULT, "lee@example.com"),
+            ]
+            assert [(row.kind, row.from_address, row.place) for row in plans] == [
+                (VAULT, "dana@example.com", "INBOX"),
+                (VAULT, "tobias@example.com", "Sent"),
+                (VAULT, "priya@example.com", "INBOX"),
+            ]
+            assert rows[1].thread is not None and conversation(cache, rows[1].thread) == plans
+            assert size(cache, inbox, Scope.ALL, conversations=True) == Size(3, 3)
+            (in_sent,) = page(cache, sent, Scope.ALL, conversations=True)
+            assert (in_sent.thread, in_sent.messages) == (rows[1].thread, 3)
+            for source in (inbox, sent):
+                for scope in Scope:
+                    found = forward(cache, source, scope, 2)
+                    assert [row.edge for row in found] == grouped(cache, source, scope)
+                    for row in found:
+                        assert row.thread is not None
+                        shown = conversation_rows(cache, row.members)
+                        assert len(shown) == row.messages
+                        assert keys_of(cache, shown) == members_of(cache, row.thread)
 
 
 def test_folders_not_grouped_list_every_row_as_before(

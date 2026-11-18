@@ -1,5 +1,5 @@
 """Conversations (#10): the JWZ algorithm, as table tests, and the threads sync keeps in the header
-cache.
+cache, vault copies' threads by their own files included (#103).
 
 The tables cover what the ticket names: missing parents, reference cycles, duplicate Message-IDs
 and messages arriving out of order, beside replies, pruning and the subject fallback. A thread
@@ -7,6 +7,7 @@ is written as a nested tuple, ``(key, children...)``, with None for the stand-in
 replies whose parent never arrived.
 """
 
+import hashlib
 import itertools
 import logging
 import random
@@ -23,6 +24,7 @@ from mail_archive.core.conversations import (
     Message,
     Node,
     Thread,
+    Threaded,
     ThreadKey,
     base_subject,
     parent_ids,
@@ -30,11 +32,15 @@ from mail_archive.core.conversations import (
     thread,
     thread_of,
     update,
+    update_indexed,
 )
 from mail_archive.core.db import CACHE, connect
+from mail_archive.core.identity import message_identity
+from mail_archive.core.search import BodyKey, index_body, read_document
 from mail_archive.core.sync import sync_account
+from mail_archive.core.vault import message_id_of
 from mail_archive.demo.fake_server import FakeImapServer
-from mail_archive.demo.generator import AccountShape, generate
+from mail_archive.demo.generator import AccountShape, GeneratedMessage, generate
 from tests.messages import crlf
 
 ACCOUNT = "work"
@@ -530,7 +536,8 @@ def test_a_row_whose_headers_are_read_again_is_threaded_again(cache: sqlite3.Con
 
 
 def test_an_update_with_nothing_new_does_nothing(cache: sqlite3.Connection) -> None:
-    """With every row threaded, an update reads one index and writes nothing."""
+    """With every row threaded and no vault copy waiting, an update reads two indexes and
+    writes nothing."""
     server = plain_server()
     deliver(server, "INBOX", note("start"), 0)
     sync(server, cache)
@@ -561,15 +568,8 @@ def test_threading_that_fails_never_fails_the_sync(
     assert unthreaded == 1
 
 
-def test_threading_as_mail_arrives_gives_what_threading_it_all_at_once_does(
-    cache: sqlite3.Connection,
-) -> None:
-    """The demo generator's mail, conversations across folders, duplicate Message-IDs and all,
-    delivered in a shuffled order over several syncs: each sync threads only what it touches,
-    and the threads are those that threading all of it at once finds, with the same ids."""
-    messages = list(generate(AccountShape.IMAP, seed=3, size=400))
-    r = random.Random(10)  # noqa: S311 - test data
-    r.shuffle(messages)
+def server_for(messages: Sequence[GeneratedMessage]) -> FakeImapServer:
+    """A plain IMAP server with every folder the generator's messages are in, and none yet."""
     server = FakeImapServer(delimiter=".")
     folders = sorted({message.folder for message in messages} - {"INBOX"})
     for folder in folders:
@@ -580,6 +580,19 @@ def test_threading_as_mail_arrives_gives_what_threading_it_all_at_once_does(
     for folder in folders:
         if "." in folder:
             server.add_folder(folder)
+    return server
+
+
+def test_threading_as_mail_arrives_gives_what_threading_it_all_at_once_does(
+    cache: sqlite3.Connection,
+) -> None:
+    """The demo generator's mail, conversations across folders, duplicate Message-IDs and all,
+    delivered in a shuffled order over several syncs: each sync threads only what it touches,
+    and the threads are those that threading all of it at once finds, with the same ids."""
+    messages = list(generate(AccountShape.IMAP, seed=3, size=400))
+    r = random.Random(10)  # noqa: S311 - test data
+    r.shuffle(messages)
+    server = server_for(messages)
     start = 0
     while start < len(messages):
         batch = messages[start : start + r.randint(20, 90)]
@@ -602,3 +615,230 @@ def test_threading_as_mail_arrives_gives_what_threading_it_all_at_once_does(
 
     assert again.rows == 0  # Every row keeps its thread id.
     assert partition(cache) == before
+
+
+# --- Mail only in the vault (#103) --------------------------------------------------------------
+
+
+def archived(cache: sqlite3.Connection, raw: bytes, *, identity: str | None = None) -> None:
+    """Index a message's bytes as indexing indexes a vault file: a vault copy, which the header
+    cache may have no row for, as when its message left the server before this cache.db was
+    made. It is keyed by its identity, as the server's rows of it are, else by its bytes."""
+    if identity is None:
+        identity = message_identity(gm_msgid=None, message_id=message_id_of(raw), size=len(raw))
+    sha256 = hashlib.sha256(raw).hexdigest()
+    key = BodyKey.of(identity=identity, folder=None, uidvalidity=None, uid=None, sha256=sha256)
+    assert key is not None
+    index_body(cache, ACCOUNT, key, read_document(raw))
+
+
+def copy_threads(cache: sqlite3.Connection) -> dict[str, int | None]:
+    """Each vault copy's thread by its own file, by its Message-ID's name: None for one in the
+    thread of its message's rows in the header cache. None is left waiting to be threaded."""
+    found: dict[str, int | None] = {}
+    for message_id, thread_id, waiting in cache.execute(
+        "SELECT message_id, thread, to_thread FROM bodies ORDER BY id"
+    ):
+        assert not waiting, message_id
+        found[message_id.removeprefix("<").split("@")[0]] = thread_id
+    return found
+
+
+def everything(cache: sqlite3.Connection) -> set[frozenset[tuple[str, int]]]:
+    """The account's rows, and the vault copies threaded by their own files, grouped by thread."""
+    groups: dict[int | None, set[tuple[str, int]]] = {}
+    for row_id, thread_id in cache.execute("SELECT id, thread FROM server_messages"):
+        groups.setdefault(thread_id, set()).add(("row", row_id))
+    for body_id, thread_id in cache.execute(
+        "SELECT id, thread FROM bodies WHERE thread IS NOT NULL"
+    ):
+        groups.setdefault(thread_id, set()).add(("copy", body_id))
+    return {frozenset(group) for group in groups.values()}
+
+
+def test_a_vault_copy_the_header_cache_has_no_row_for_joins_its_conversation(
+    cache: sqlite3.Connection,
+) -> None:
+    """A reply only in the vault, which left the server before this cache.db was made, is
+    threaded by its own file's headers into the conversation of the mail still on the server,
+    which it joins: the answer to it names it alone. Mail of another conversation stays apart,
+    and a sync with nothing new changes no thread (#103)."""
+    server = plain_server()
+    deliver(server, "INBOX", note("start"), 0)
+    deliver(server, "INBOX", note("answer", in_reply_to="reply"), 20)
+    deliver(server, "INBOX", note("other", subject="Something else"), 3)
+    archived(cache, note("reply", references=["start"]))
+    archived(cache, note("aside", subject="Other plans"))
+
+    sync(server, cache)
+
+    found = threads_by_message(cache)
+    copies = copy_threads(cache)
+    assert copies["reply"] == found["start"] == found["answer"] is not None
+    assert len({copies["aside"], found["start"], found["other"]}) == 3
+    assert None not in copies.values()
+    sync(server, cache)
+    assert (threads_by_message(cache), copy_threads(cache)) == (found, copies)
+
+
+def test_a_conversation_only_in_the_vault_is_one_thread_once_its_account_is_swept(
+    cache: sqlite3.Connection,
+) -> None:
+    """With a new cache.db, an archived conversation whose mail all left the server is one
+    thread, by its files' headers. Threading what indexing read waits for the account's first
+    complete sweep, which threads it, and not for a sync of one folder, which can't tell its
+    copies from those of mail in other folders; after it, a copy indexed later joins its
+    conversation with no sync (#103)."""
+    archived(cache, note("question"))
+    archived(cache, note("answer", references=["question"]))
+    archived(cache, note("thanks", references=["question", "answer"]))
+    archived(cache, note("aside", subject="Other plans"))
+    server = plain_server()
+
+    assert update_indexed(cache) == Threaded()  # The cache doesn't know the account yet.
+    with server.connect() as session:
+        assert not sync_account(session, cache, ACCOUNT, folder="INBOX").swept
+    assert update_indexed(cache) == Threaded()
+    (waiting,) = cache.execute("SELECT count(*) FROM bodies WHERE to_thread = 1").fetchone()
+    assert waiting == 4
+
+    sync(server, cache)
+
+    copies = copy_threads(cache)
+    assert copies["question"] == copies["answer"] == copies["thanks"] is not None
+    assert copies["aside"] not in (None, copies["question"])
+    archived(cache, note("later", references=["question", "answer", "thanks"]))
+    assert update_indexed(cache).copies == 1
+    assert copy_threads(cache) == {**copies, "later": copies["question"]}
+    assert update_indexed(cache) == Threaded()
+
+
+def test_a_copy_of_mail_the_header_cache_has_a_row_for_is_in_that_rows_thread(
+    cache: sqlite3.Connection,
+) -> None:
+    """A copy whose message the header cache has a row for, gone from the server or not, is in
+    that row's thread, and isn't threaded itself, so that JWZ never sees its message twice."""
+    server = plain_server()
+    start = note("start")
+    uid = deliver(server, "INBOX", start, 0)
+    deliver(server, "INBOX", note("reply", references=["start"]), 5)
+    sync(server, cache)
+    server.expunge("INBOX", [uid])
+    sync(server, cache)  # Its row stays, no longer present.
+    archived(cache, start)
+
+    assert update(cache, ACCOUNT) == Threaded()
+
+    assert copy_threads(cache) == {"start": None}
+
+
+def test_a_copy_whose_message_the_header_cache_gets_a_row_for_leaves_its_thread(
+    cache: sqlite3.Connection,
+) -> None:
+    """Once a sync writes a row of a copy's message, as when it is back on the server, the row
+    is threaded in the copy's place, which leaves the thread; and the thread keeps its id, in a
+    conversation and alone (#103)."""
+    server = plain_server()
+    deliver(server, "INBOX", note("answer", references=["start"]), 20)
+    start, alone = note("start"), note("alone", subject="Other plans")
+    archived(cache, start)
+    archived(cache, alone)
+    sync(server, cache)
+    before = copy_threads(cache)
+    assert before["start"] == threads_by_message(cache)["answer"]
+
+    deliver(server, "Archive", start, 0)
+    deliver(server, "Archive", alone, 1)
+    sync(server, cache)
+
+    assert copy_threads(cache) == {"start": None, "alone": None}
+    found = threads_by_message(cache)
+    assert found["start"] == found["answer"] == before["start"]
+    assert found["alone"] == before["alone"]
+    (threads,) = cache.execute("SELECT count(*) FROM threads").fetchone()
+    assert threads == 2
+
+
+def test_a_copy_is_one_message_with_the_rows_that_hold_its_message_id(
+    cache: sqlite3.Connection,
+) -> None:
+    """A copy the header cache has no row of by identity, though rows hold its Message-ID, as
+    when the server reports another size for its message, is one message with them: dated by
+    its Date header, before their INTERNALDATE, it would take their replies from them (#103)."""
+    server = plain_server()
+    deliver(server, "INBOX", note("start"), 60)
+    deliver(server, "INBOX", note("reply", references=["start"]), 70)
+    archived(cache, note("start", subject="Plans for Friday, as first sent"))
+
+    sync(server, cache)
+
+    found = threads_by_message(cache)
+    assert copy_threads(cache)["start"] == found["start"] == found["reply"] is not None
+    (threads,) = cache.execute("SELECT count(*) FROM threads").fetchone()
+    assert threads == 1
+
+
+def test_on_gmail_copies_only_in_the_vault_thread_by_their_files(
+    cache: sqlite3.Connection,
+) -> None:
+    """On Gmail, whose X-GM-THRID threads the server's mail, copies the header cache has no row
+    for are threaded by their files' headers all the same (#103)."""
+    server = FakeImapServer(gmail=True)
+    deliver(server, "INBOX", note("first"), 0, gm_thrid=7)
+    archived(cache, note("question"), identity="gm:101")
+    archived(cache, note("answer", references=["question"]), identity="gm:102")
+
+    sync(server, cache)
+
+    copies = copy_threads(cache)
+    assert copies["question"] == copies["answer"] is not None
+
+
+def test_threading_vault_copies_as_they_come_gives_what_threading_it_all_at_once_does(
+    cache: sqlite3.Connection,
+) -> None:
+    """The demo generator's mail, shuffled, over several syncs: a third of it only in the vault,
+    indexed before each sync, some of that back on the server later, and some both. Each sync
+    threads only what it touches, the copies indexed since included, and threading it all at
+    once finds the same threads, with the same ids, the copies' too (#103)."""
+    messages = list(generate(AccountShape.IMAP, seed=5, size=400))
+    r = random.Random(12)  # noqa: S311 - test data
+    r.shuffle(messages)
+    server = server_for(messages)
+    held: list[GeneratedMessage] = []  # Only in the vault, so far.
+
+    def place(message: GeneratedMessage) -> None:
+        server.add_message(
+            message.folder, message.raw, flags=message.flags, internal_date=message.internal_date
+        )
+
+    start = 0
+    while start < len(messages):
+        batch = messages[start : start + r.randint(20, 90)]
+        start += len(batch)
+        for message in batch:
+            chance = r.random()
+            if chance < 0.4:
+                archived(cache, message.raw)
+            if chance < 0.3:
+                held.append(message)
+            else:
+                place(message)
+        for _ in range(min(len(held), r.randint(0, 4))):
+            place(held.pop(r.randrange(len(held))))  # Back on the server.
+        sync(server, cache)
+
+    before = everything(cache)
+    (waiting,) = cache.execute("SELECT count(*) FROM bodies WHERE to_thread = 1").fetchone()
+    assert waiting == 0
+    (unthreaded,) = cache.execute(
+        "SELECT count(*) FROM server_messages WHERE thread IS NULL"
+    ).fetchone()
+    assert unthreaded == 0
+    mixed = [group for group in before if {kind for kind, _ in group} == {"row", "copy"}]
+    assert mixed  # Conversations of mail on the server and mail only in the vault.
+
+    again = rethread(cache, ACCOUNT)
+
+    assert (again.rows, again.copies) == (0, 0)  # Every row and copy keeps its thread id.
+    assert everything(cache) == before
