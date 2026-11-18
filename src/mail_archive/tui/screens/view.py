@@ -10,8 +10,9 @@ The write runs on a thread worker (D6), through ``vault.db``'s own connection
 (:mod:`mail_archive.core.views`), since views are vault data (D19). With no vault yet, saving
 makes one, as the first archive would, so a view is never kept anywhere else.
 
-The name and the query are shown by Textual's ``Input``, as plain text; what the form says is
-drawn as Rich ``Text`` (D20).
+The name and the query are shown by Textual's ``Input``, as plain text, through ``one_line()``:
+a vault from elsewhere can hold controls in them (D20). A field saved as shown keeps what
+``vault.db`` holds, not that safe copy. What the form says is drawn as Rich ``Text``.
 """
 
 import sqlite3
@@ -154,6 +155,7 @@ class ViewScreen(ModalScreen[ViewSaved | None]):
         self.view = view
         self._vault_root = vault_root
         self._check_mounts = check_mounts
+        self._name = view.name if view is not None else ""
         self._query = view.query if view is not None else query
         self._writing = False
         self._deleting = False
@@ -169,11 +171,11 @@ class ViewScreen(ModalScreen[ViewSaved | None]):
             form.border_title = "Save a view" if self.view is None else "Edit the view"
             with Horizontal(classes="row"):
                 yield Static("Name", classes="label")
-                name = self.view.name if self.view is not None else ""
+                name = one_line(self._name)
                 yield Input(name, compact=True, max_length=MAX_NAME, id="view-name")
             with Horizontal(classes="row"):
                 yield Static("Query", classes="label")
-                yield Input(self._query, compact=True, id="view-query")
+                yield Input(one_line(self._query), compact=True, id="view-query")
             hint = "As in search: from:me, to:me, is:needs-reply, after:30d, has:attachment"
             yield Static(Text(hint), id="view-hint")
             with Horizontal(id="view-buttons"):
@@ -204,8 +206,8 @@ class ViewScreen(ModalScreen[ViewSaved | None]):
 
     async def _save(self) -> None:
         """Save what the form says, once it reads."""
-        name = self.query_one("#view-name", Input).value
-        query = self.query_one("#view-query", Input).value
+        name = self._typed("#view-name", self._name)
+        query = self._typed("#view-query", self._query)
         try:
             check_view(name, query)
         except ViewError as error:
@@ -213,6 +215,12 @@ class ViewScreen(ModalScreen[ViewSaved | None]):
             return
         write = partial(save_view, self._vault_root, self._check_mounts, self.view, name, query)
         await self._write(write)
+
+    def _typed(self, field: str, given: str) -> str:
+        """Read a field: what was typed, or, where it is as shown, what it was given, never its
+        safe copy, so that saving changes nothing the user didn't."""
+        value = self.query_one(field, Input).value
+        return given if value == one_line(given) else value
 
     async def _delete(self) -> None:
         """Ask again; on the second press, delete the view."""

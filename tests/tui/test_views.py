@@ -15,7 +15,7 @@ from rich.segment import Segment
 from textual.widgets import Button, Input
 
 from mail_archive.core import listing
-from mail_archive.core.db import CACHE, CACHE_FILE, connect
+from mail_archive.core.db import CACHE, CACHE_FILE, connect, transaction
 from mail_archive.core.listing import SERVER, Folder, Unified
 from mail_archive.core.state import attach_vault
 from mail_archive.core.vault import open_vault
@@ -346,3 +346,37 @@ async def test_a_view_that_cant_be_saved_says_why_and_saves_nothing(
         await settle(pilot)
         assert not isinstance(app.screen, ViewScreen)
         assert [view.name for view in app._views] == ["Needs reply", "Starred", "Attachments"]
+
+
+async def test_a_view_from_elsewhere_is_edited_safely_and_kept_as_stored(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """A vault.db from elsewhere can hold controls in a view's name and query (D20): the form
+    shows both without them, and a field saved as shown keeps what vault.db holds."""
+    controls = (chr(0x1B), chr(0x202E), chr(0x2066))
+    escape, override, isolate = controls
+    name = f"Odd{escape}[31m{override} one"
+    query = f'subject:"{isolate}gift{override}" from:me'
+    with closing(open_vault(demo_mailbox.vault_root).open_db()) as vault_db:
+        with transaction(vault_db):
+            vault_db.execute("INSERT INTO views (name, query) VALUES (?, ?)", (name, query))
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        sidebar = app.query_one(Sidebar)
+        await pilot.press("h")
+        sidebar.move_cursor(sidebar._view_nodes[view_named(app, name)])
+        await settle(pilot)
+        await pilot.press("E")
+        await settle(pilot)
+        screen = app.screen
+        assert isinstance(screen, ViewScreen)
+        fields = screen.query_one("#view-name", Input), screen.query_one("#view-query", Input)
+        assert [field.value for field in fields] == ["Odd[31m one", 'subject:"gift" from:me']
+        assert not [line for line in screen_text(app) if any(c in line for c in controls)]
+        fields[0].value = "Odd one"
+        await pilot.press("enter", "enter")
+        await until(pilot, lambda: not isinstance(app.screen, ViewScreen), "the form to close")
+    with closing(open_vault(demo_mailbox.vault_root).open_db()) as vault_db:
+        saved = vault_db.execute("SELECT name, query FROM views ORDER BY id DESC").fetchone()
+    assert saved == ("Odd one", query)
