@@ -1,6 +1,7 @@
 """Benchmarks for the message list (#7): a page of a 100,000-message folder renders in under
 16 ms (D15), memory doesn't grow with the folder however far the list scrolls, and with a warm
-cache the main screen is painted in under a second (D15).
+cache the main screen is painted in under a second (D15). And for Explorer (#11), which browses
+the same folder: its year level shows in under 100 ms.
 
 CI's bench job runs them (``uv run pytest -m bench``), over the corpus that
 :mod:`tests.bench.list_corpus` builds: one folder of 100,000 generated messages.
@@ -9,7 +10,12 @@ A page renders as the list shows one it lacks: it is read, by keyset after the p
 through :func:`mail_archive.core.listing.page`, with its rows' states, and each of its rows'
 two lines is drawn as the list draws it. Each timing is of one page, warm. The list shows each
 conversation once (#10), so its pages are read that way, each row with its conversation's
-messages, and so are the ungrouped pages that Explorer and saved views will read.
+messages, and so are the ungrouped pages that Explorer's groups and saved views read.
+
+Explorer's year level shows as the tree shows a level: its groups are counted, with their emails
+and unread (:func:`mail_archive.core.explorer.groups`), and drawn; how many of each are in the
+vault follows (:func:`mail_archive.core.explorer.in_vault`), as the List's header follows its
+rows, and is reported.
 """
 
 import asyncio
@@ -24,15 +30,18 @@ from datetime import UTC
 from pathlib import Path
 
 import pytest
+from textual import events
 
 from mail_archive.config import load_config
-from mail_archive.core import listing
+from mail_archive.core import explorer, listing
 from mail_archive.core import search as search_module
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
+from mail_archive.core.explorer import Mode
 from mail_archive.core.listing import Scope
 from mail_archive.core.state import Place, attach_vault
 from mail_archive.core.vault import open_vault
 from mail_archive.tui.app import MailArchiveApp
+from mail_archive.tui.widgets.explorer import ExplorerTree, counts_text, label_of
 from mail_archive.tui.widgets.message_list import MAX_PAGES, PAGE_ROWS, MessageList
 from tests.bench.list_corpus import SIZE, Corpus, build_corpus
 from tests.tui.helpers import NOW, settle
@@ -45,6 +54,12 @@ PAGE_TARGET = 0.016
 
 #: D15's target for startup with a warm cache.
 STARTUP_TARGET = 1.0
+
+#: #11's target for Explorer's year level of a 100,000-message folder.
+YEAR_LEVEL_TARGET = 0.100
+
+#: How many times the year level is timed in each scope, warm.
+YEAR_RUNS = 20
 
 #: How much memory may grow while the list scrolls from a tenth of the way down to the end:
 #: a few pages' worth, whatever the folder holds.
@@ -269,6 +284,69 @@ async def test_with_a_warm_cache_the_main_screen_is_painted_in_under_a_second(
     for name, runs in timings.items():
         assert max(runs) < STARTUP_TARGET, name
     assert reads == []
+
+
+async def test_a_100000_message_folder_shows_its_explorer_year_level_in_under_100_ms(
+    corpus: Corpus, cache: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """In each scope, Explorer's year level of the 100,000-message folder is counted and drawn
+    in under 100 ms at the median and at p95, warm: its groups with their emails and unread, as
+    the tree shows a level. How many of each are in the vault, which follows, is reported, and
+    so is the TUI's time from `v` to the years on the screen, which adds the key, the layout
+    and the data thread's queue to the reading, as the page benchmark's timings don't."""
+    (source,) = [
+        folder.source for folder in listing.account_folders(cache, "work") if folder.source
+    ]
+    timings: dict[str, list[float]] = {}
+    copies: dict[str, list[float]] = {}
+    for scope in Scope:
+        explorer.groups(cache, source, scope, Mode.DATE, tz=UTC)  # Warm.
+        runs = timings[f"{scope} scope, year level"] = []
+        for _ in range(YEAR_RUNS):
+            start = time.perf_counter()
+            years = explorer.groups(cache, source, scope, Mode.DATE, tz=UTC)
+            drawn = [f"{label_of(group)} {counts_text(group)}" for group in years]
+            runs.append(time.perf_counter() - start)
+        assert len(drawn) >= 4, scope  # The corpus spans four years.
+        assert (
+            sum(group.counts.emails for group in years) == listing.size(cache, source, scope).rows
+        )
+        counted = copies[f"{scope} scope, its vault copies"] = []
+        for _ in range(3):
+            start = time.perf_counter()
+            explorer.in_vault(cache, source, scope, Mode.DATE, tz=UTC)
+            counted.append(time.perf_counter() - start)
+    shown: list[float] = []
+    app = app_on(corpus)
+    async with app.run_test(size=SCREEN) as pilot:
+        await settle(pilot, seconds=60)
+        tree = app.query_one(ExplorerTree)
+        for run in range(6):
+            # As Pilot presses a key, but waiting only for the years, not for the app to be
+            # idle, which it is only once their vault copies are counted too.
+            event = events.Key("v", "v")
+            event.set_sender(app)
+            started = time.perf_counter()
+            app.post_message(event)
+            while tree.lines < 4 or not tree.display:
+                assert time.perf_counter() - started < 10, "the year level never showed"
+                await asyncio.sleep(0.001)
+            if run:  # The first warms the tree's widgets.
+                shown.append(time.perf_counter() - started)
+            await settle(pilot, seconds=60)
+            await pilot.press("v")
+            await settle(pilot, seconds=60)
+    reported = {**copies, "the TUI, from v to the year level": shown}
+    with capsys.disabled():
+        print(f"\n  Explorer's year level of the {SIZE:,}-message folder:")
+        for name, runs in {**timings, **reported}.items():
+            print(
+                f"    {name:<40} median {statistics.median(runs) * 1000:6.1f} ms, "
+                f"p95 {p95(runs) * 1000:6.1f} ms, slowest {max(runs) * 1000:6.1f} ms"
+            )
+    for name, runs in timings.items():
+        assert statistics.median(runs) < YEAR_LEVEL_TARGET, name
+        assert p95(runs) < YEAR_LEVEL_TARGET, name
 
 
 def test_the_corpus_is_one_folder_with_every_state(cache: sqlite3.Connection) -> None:

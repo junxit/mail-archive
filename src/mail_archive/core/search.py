@@ -67,7 +67,7 @@ import logging
 import re
 import sqlite3
 import unicodedata
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from email import policy
@@ -1581,6 +1581,22 @@ class SearchResults:
     more: bool
 
 
+@dataclass(frozen=True, slots=True)
+class Restriction:
+    """Only some of the mail a search reads, such as one folder's, or an Explorer group's (#11):
+    what each side's rows must meet besides the query's terms.
+
+    Attributes:
+        server: The condition on a header cache row ``s``; ``0`` for none.
+        vault: The condition on a vault row ``v``, in its folder ``vf``; ``0`` for none.
+        params: Their named parameters, whose names none of a search's own statements use.
+    """
+
+    server: str
+    vault: str
+    params: Mapping[str, object] = field(default_factory=dict)
+
+
 def search(
     cache: sqlite3.Connection,
     query: Query | str,
@@ -1592,6 +1608,7 @@ def search(
     tz: tzinfo | None = None,
     me: Iterable[str] = (),
     now: datetime | None = None,
+    within: Restriction | None = None,
 ) -> SearchResults:
     """Find the messages that match a query, newest first.
 
@@ -1619,6 +1636,8 @@ def search(
             :func:`~mail_archive.core.identity.normalize_address` writes it. With none, they
             match nothing.
         now: The time a time ago counts back from, such as ``after:30d``'s; None for now.
+        within: Only the mail that also meets this, such as one folder's or an Explorer
+            group's (:func:`mail_archive.core.listing.restriction`); None for all of it.
 
     Returns:
         A page of hits.
@@ -1636,7 +1655,16 @@ def search(
     today = (moment.astimezone(tz) if tz is not None else moment.astimezone()).date()
     with read_transaction(cache):
         (backups,) = cache.execute(f"SELECT {ANY_BACKED_UP}").fetchone()
-        plan = _Plan(query, account, tz, backups=bool(backups), me=me, today=today, retired=retired)
+        plan = _Plan(
+            query,
+            account,
+            tz,
+            backups=bool(backups),
+            me=me,
+            today=today,
+            retired=retired,
+            within=within,
+        )
         try:
             matches = plan.look_up(cache)
             server = _side(cache, plan, "server", wanted, None, matches)
@@ -1795,6 +1823,7 @@ class _Plan:
         me: Iterable[str] = (),
         today: date | None = None,
         retired: Iterable[str] = (),
+        within: Restriction | None = None,
     ) -> None:
         """Plan a query.
 
@@ -1808,6 +1837,8 @@ class _Plan:
             today: The day a time ago counts back from, in ``tz``; None for today, there.
             retired: The retired accounts, as :func:`search` says; with none, no statement
                 changes.
+            within: Only the mail that also meets this, or None. A side it rules out whole
+                (``0``) is not read at all.
         """
         self.params: dict[str, object] = {"account": account}
         self.lookups: list[str] = []  # Each lookup's FTS5 expression, by number.
@@ -1850,6 +1881,10 @@ class _Plan:
                 server, vault = f"NOT ({server})", f"NOT ({vault})"
             self.server.append(server)
             self.vault.append(vault)
+        if within is not None:
+            for conditions, condition in ((self.server, within.server), (self.vault, within.vault)):
+                conditions.append(condition if condition == _NEVER else f"({condition})")
+            self.params.update(within.params)
 
     def look_up(self, cache: sqlite3.Connection) -> int:
         """Look up each of the query's words in the indexes, into this search's temp tables.

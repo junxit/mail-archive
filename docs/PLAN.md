@@ -210,9 +210,12 @@ mail-archive/
 │   │   ├── removal.py          what removing a message takes: its files, and if it is the last copy
 │   │   ├── state.py            per-message state derivation
 │   │   ├── listing.py          the message list's pages, by keyset, per scope; sidebar folders;
-│   │   │                       several folders as one, such as All Inboxes
+│   │   │                       several folders as one, such as All Inboxes; some of a folder's
+│   │   │                       rows, such as an Explorer group's
+│   │   ├── explorer.py         Explorer's groups by date, sender or conversation, counted in
+│   │   │                       set-based SQL, and each group's rows
 │   │   ├── ui_state.py         the TUI's state on this machine, in cache.db: the scope switch,
-│   │   │                       each account's last folder (D19)
+│   │   │                       each account's last folder, Explorer's place in each folder (D19)
 │   │   ├── views.py            saved views: named queries, kept in vault.db
 │   │   ├── links.py            linking archived mail to the server's rows by its bytes, after a sweep
 │   │   ├── jobs.py             the job journal; journaled archive, delete, archive and delete
@@ -249,10 +252,11 @@ mail-archive/
 │       ├── theme.py            dark and light themes, state colors, glyph sets
 │       ├── widgets/            sidebar, message_list (virtual), list_header, search_box,
 │       │                       reader, body (its folds, which the thread and chat views
-│       │                       share), thread (the thread view), status_bar
+│       │                       share), thread (the thread view), explorer (Explorer's bar and
+│       │                       its tree, virtual), status_bar
 │       └── screens/            help, links, source, attachments, settings, add_account, view
 │                               (a saved view's form), removal, bin (the vault bin); later bulk,
-│                               explorer, compose, chat, insights
+│                               compose, chat, insights
 └── tests/  core/  demo/  contract/  integration/  tui/  bench/
 ```
 
@@ -1204,6 +1208,7 @@ MailVault's defaults are kept wherever a terminal can deliver them. All keys can
 | Switch pane, sync now, quit | click | `tab`/`h`/`l`, `ctrl+r`, `q` | 1 |
 | *TUI addition:* stop the archive or sync that runs | none | `ctrl+x` | 1 |
 | *TUI additions:* All Inboxes; save a view, edit or delete one | none listed | `g a`; `N`, `E` | 2 |
+| *TUI additions, in Explorer:* up a level; browse by; date groups to days; search the folder | none listed | `Backspace`; `b`; `d`; `S` | 2 |
 
 Keys are scoped to the focused pane. In the reader, `space` and `Enter` toggle folds; in the
 list, `space` selects.
@@ -1233,6 +1238,38 @@ README.md lists the names.
 │ x select group   Enter open   Backspace up   v back to List │
 └─────────────────────────────────────────────────────────────┘
 ```
+
+**Explorer (#11)** (`v`, `core/explorer.py`, `widgets/explorer.py`) takes the list's place in its
+pane, with the reader hidden beside it, and browses the open folder in the scope as the List lists
+it, each message on its own: the server's rows the scope shows and, in All, the vault copies the
+server has no present copy of. A group is a view over the header cache and `vault.db`: Explorer
+makes no mailbox, moves no file, and changes nothing on the server.
+
+- **Groupings** (`b`): by Date, years, then months, and with `d` days, by INTERNALDATE in the local
+  time zone (D18), newest first, mail without one in a group of its own last; by Sender, domains,
+  what follows an address's last `@`, then addresses, as `normalize_address()` wrote them (#3),
+  the most mail first; by Conversation (#10), newest first, a message without a thread yet, and
+  each of a retired account's (D7), on its own, as the List shows them.
+- **Counts** come from set-based SQL, never from loading a level's rows: a statement per side, by
+  ranges of the folder's index by date for dates. Each group's emails and unread come first; then
+  how many of its server rows have a vault copy, by the List's own test (`SERVER_IN_VAULT`),
+  which costs several times more and fills in when it comes, as the List's header follows its
+  rows. A vault copy is in the vault. So a group counts the List's rows in it, in the same scope.
+- **A group's rows** are the folder's `Source` kept to the group (`Source.within`), whose rows
+  the List shows each on its own, never gathered into conversations, which reach past the group.
+  `Enter` on a month, a day, an address or a conversation lists them in the tree's place, with
+  the reader beside them; on a year or a domain, it shows its groups below it. `Backspace` goes
+  up a level, and from a group's messages back to the tree.
+- **Search and select.** `/` searches inside the group under the cursor, or whose messages show,
+  and `S` the whole folder, in the List too: the search's rows kept to the group's or the
+  folder's (`listing.restriction()`). `x` selects groups, and `e` archives the selected ones, or
+  the cursor's: the server rows the List lists in each, read on the data thread, through the
+  List's archive by row ids (#29). In the Vault scope every row is a copy already.
+- **Where it was left** (D19): for each account and folder, whether it shows Explorer, the mode,
+  the date detail, the cursor's group, and whether that group's messages show, kept in
+  `ui_state` as `explorer:<account id>:<folder>`, in JSON, on the data thread as the cursor
+  moves, unless it moves again first. A folder opens as it was left there: at the nearest group
+  still there, else the top; a place that can't be read opens the List, and nothing is said.
 
 Bulk operations is two steps: pick the range, then review it. Delete actions need a typed confirmation.
 
