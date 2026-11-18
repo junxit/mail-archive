@@ -956,6 +956,12 @@ message from a label folder only removes the label, so the mail stays in All Mai
   `PRAGMA data_version`.
 - **Journal modes.** `vault.db` uses rollback-journal mode rather than WAL, so a vault on a network
   or external drive stays safe. `cache.db` is local and uses WAL.
+- **Writes to `cache.db` alone lock it alone.** The data thread's writes, the UI state (#106)
+  and the search index of each message the reader opens (#113), take `cache.db`'s write lock
+  alone, never the attached `vault.db`'s, so an archive or `rebuild-index` writing `vault.db`
+  holds up neither them nor the list's reads behind them. `index_vault()`'s batches lock
+  `cache.db` alone too, and write each time 64K characters of body text add up, so an opened
+  message's indexing waits on one for milliseconds, not seconds.
 
 ## 6. TUI design
 

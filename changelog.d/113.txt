@@ -1,0 +1,6 @@
+- Fixed: indexing an opened message locks cache.db alone, so neither it nor the list waits up to 10 s while an archive writes vault.db (#113)
+- Changed: `index_vault()` locks cache.db alone, and writes each 64K characters of body text as they add up, so it holds the lock briefly (#113)
+- Added: `cache_transaction()` in core/db.py, a write transaction that locks cache.db alone on a connection with vault.db attached (#113)
+- Added: Pilot tests open, index and search mail, and step the list, while another connection holds vault.db's write lock (#113)
+- Changed: the reader benchmark indexes each message the first time it opens it, as the TUI does, so its 100 ms bound covers that indexing (#113)
+- Changed: docs/PLAN.md §5.7 says which locks the data thread's writes and `index_vault()`'s batches take (#113)
