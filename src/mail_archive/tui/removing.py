@@ -127,10 +127,18 @@ def remove(reporter: Reporter, backends: Backends, config: Config, removal: Remo
     except (DatabaseError, sqlite3.Error) as error:
         reporter.note(f"{_CANT} a database can't be used: {error}", "error")
     else:
-        ids = " and ".join(str(entry.id) for entry in entries)
+        days = count(removal.days, "day")
+        if len(entries) == 1:
+            waits = f"It waits in the vault bin for {days}"
+        else:  # Each file holds the message: restoring one puts it back (D2).
+            ids = [str(entry.id) for entry in entries]
+            waits = (
+                f"Its {len(entries)} files wait in the vault bin for {days}, as entries "
+                f"{', '.join(ids[:-1])} and {ids[-1]}"
+            )
         reporter.note(
-            f"Removed from your vault: {subject(removal.row.subject)}. It waits in the vault bin "
-            f"for {count(removal.days, 'day')}; mail-archive bin restore {ids} puts it back."
+            f"Removed from your vault: {subject(removal.row.subject)}. {waits}; mail-archive "
+            f"bin restore {entries[0].id} puts it back."
         )
 
 

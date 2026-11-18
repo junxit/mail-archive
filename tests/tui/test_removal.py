@@ -22,6 +22,7 @@ from mail_archive.core.state import (
     MessageState,
     Place,
     attach_vault,
+    server_row_states,
     vault_row_states,
 )
 from mail_archive.core.sync import LOCK_DIR
@@ -466,3 +467,39 @@ def test_a_twin_whose_removal_stopped_short_keeps_nothing(
     assert [severity for _, severity in said] == ["information"]
     assert said[0][0].startswith("Removed from your vault: Lunch on Friday.")
     assert [entry.message_row for entry in entries(demo_mailbox)] == [twin, only]
+
+
+def test_a_removal_of_two_files_names_a_restore_that_works_as_written(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """A server row whose message a vault from before #90 holds in two files takes both; the
+    note names both entries, and a command that puts the message back as written."""
+    vault = open_vault(demo_mailbox.vault_root)
+    with (
+        closing(connect_database(demo_mailbox.backends.data_dir / CACHE_FILE, CACHE)) as cache,
+        attach_vault(cache, vault),
+    ):
+        ids = [
+            row
+            for (row,) in cache.execute(
+                "SELECT id FROM server_messages WHERE account = 'work' AND present = 1 ORDER BY id"
+            )
+        ]
+        states = server_row_states(cache, ids)
+    row = next(row for row in ids if states[row].place is Place.IN_VAULT)
+    (file,) = plan_of(demo_mailbox, SERVER, row).files
+    add_twin(demo_mailbox, file.row)
+    plan = plan_of(demo_mailbox, SERVER, row)
+    assert len(plan.files) == 2
+
+    ((said, severity),) = run_removal(demo_mailbox, confirmed(SERVER, row, plan))
+
+    first, second = entries(demo_mailbox)
+    assert severity == "information"
+    assert said == (
+        "Removed from your vault: Lunch on Friday. Its 2 files wait in the vault bin for 30 days, "
+        f"as entries {first.id} and {second.id}; mail-archive bin restore {first.id} puts it back."
+    )
+    with closing(vault.open_db()) as vault_db:
+        vault_bin.restore(vault, vault_db, first.id)
+    assert plan_of(demo_mailbox, SERVER, row).files
