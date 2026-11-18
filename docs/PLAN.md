@@ -672,10 +672,13 @@ each folder in an account:
    logging in to nothing. Once the server refuses one, the watcher waits, and the automatic
    sweeps pass the account over, until the password read is another than the one refused, or
    `ctrl+r`, whose sweep tries it anyway; once a sweep's login works, the watcher takes its
-   connection and watches again. Of the refused password, only a digest is kept, HMAC-SHA256
-   with a key each run draws at random, in memory (D16). The refusal is said once, saying that
-   `ctrl+r` tries again, and the status bar names the account while it is passed over. Opening
-   mail is the user's, not a sync, so it logs in as before.
+   connection and watches again. A failure that the server says is only for now, RFC 5530's
+   `[UNAVAILABLE]`, as when its check of logins is down, isn't a refusal: nothing is recorded,
+   the sweep says so as it does any error, and the next sweep logs in again, which the watcher
+   waits for. Of the refused password, only a digest is kept, HMAC-SHA256 with a key each run
+   draws at random, in memory (D16). The refusal is said once, saying that `ctrl+r` tries again,
+   and the status bar names the account while it is passed over. Opening mail is the user's, not
+   a sync, so it logs in as before.
 
 **Conversations (#10).** `core/conversations.py` threads mail with the JWZ algorithm, written
 from its published description (jwz.org/doc/threading.html, which RFC 5256 restates), over each

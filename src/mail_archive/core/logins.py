@@ -8,7 +8,9 @@ unless the server refused that same password before: then it raises :class:`Logi
 without logging in, unless it is asked to try ``again``, as ``ctrl+r`` does. Reading the
 password, from the keychain or a ``password_cmd``, logs in to nothing, so telling that it has
 changed costs no login. A login the server refuses is recorded; one that works ends the
-account's refusal.
+account's refusal. A failure that the server says is only for now, with RFC 5530's
+``[UNAVAILABLE]``, as when its check of logins is down, hasn't refused the password: it is
+raised as it is, and nothing is recorded, so the next login tries again.
 
 **What is kept (D16).** For each account whose login was refused, a digest of the password
 refused, and nothing else: HMAC-SHA256, keyed with random bytes that each
@@ -30,6 +32,7 @@ Typical usage example, on a worker thread:
 
 import hmac
 import logging
+import re
 import secrets
 import threading
 from collections.abc import Callable
@@ -40,6 +43,10 @@ from mail_archive.core.text import safe_line
 
 #: How many random bytes key each run's digests.
 KEY_BYTES = 32
+
+#: RFC 5530's response code for a failure only for now, as when the server's check of logins is
+#: down: a login it fails isn't refused. Like IMAP's other atoms, the code ignores case.
+UNAVAILABLE = re.compile(r"\[UNAVAILABLE\]", re.IGNORECASE)
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +139,8 @@ class RefusedLogins:
         Raises:
             LoginRefused: If the server refuses the login, or, unless ``again``, refused the
                 same password before, so that nothing logged in.
+            ImapLoginError: If the server fails the login only for now (:data:`UNAVAILABLE`),
+                which isn't recorded, so the next login tries again.
             Exception: Whatever reading the password raises, such as a ``CredentialError``,
                 and whatever else logging in does.
         """
@@ -149,6 +158,11 @@ class RefusedLogins:
                 session = open_session(password)
             except ImapLoginError as error:
                 reason = str(error)
+                if UNAVAILABLE.search(reason):
+                    # Not the password: the server can't check logins just now. Nothing is
+                    # recorded, so the automatic syncs go on trying, as they would offline.
+                    logger.info("logging in to %s failed for now: %s", account, safe_line(reason))
+                    raise
                 with self._lock:
                     self._digests[account] = digest
                 logger.info(

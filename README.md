@@ -278,6 +278,8 @@ The TUI:
   logins isn't given more. Each still reads the password, from the keychain or the
   `password_cmd`, logging in to nothing, and logs in once it differs from the one refused.
   `ctrl+r` tries the account again at once. Once a login works, the account is watched again.
+  A server that says the failure is only for now (`[UNAVAILABLE]`), as when its check of
+  logins is down, hasn't refused the login: syncs on their own go on trying it.
   Of the refused password, the TUI keeps only a keyed digest, in memory, while it runs.
 - **Up to date.** Every two seconds the TUI looks for changes another process made, such as a
   `mail-archive sync` in another terminal, and shows them, the cursor staying on its message.

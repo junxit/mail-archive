@@ -313,6 +313,11 @@ WORK_REFUSED = (
     "failed. Syncs on their own pass it over until its password changes; ctrl+r tries again."
 )
 
+#: What a server says as it refuses a password, and as it fails a login only for now, as Dovecot
+#: does when its check of logins is down (RFC 5530).
+AUTHENTICATION_FAILED = "[AUTHENTICATIONFAILED] Authentication failed."
+UNAVAILABLE = "[UNAVAILABLE] Temporary authentication failure."
+
 
 class Logins:
     """The run's reading of passwords and logging in, as a test stands them in: each account's
@@ -322,6 +327,8 @@ class Logins:
     Attributes:
         passwords: Each account's password, by id; :data:`TAKEN` for one not there.
         refused: The passwords the servers refuse.
+        unavailable: Whether the servers fail those logins only for now instead, as when their
+            check of logins is down (RFC 5530's ``[UNAVAILABLE]``).
     """
 
     def __init__(self, demo: DemoMailbox, *, refused: str) -> None:
@@ -334,6 +341,7 @@ class Logins:
         self.demo = demo
         self.passwords = {refused: REFUSED}
         self.refused = {REFUSED}
+        self.unavailable = False
         self._lock = threading.Lock()
         self._tried: list[tuple[str, str]] = []
 
@@ -353,10 +361,8 @@ class Logins:
         with self._lock:
             self._tried.append((account.id, password))
         if password in self.refused:
-            raise ImapLoginError(
-                f"{account.host}:{account.port} refused the login: [AUTHENTICATIONFAILED] "
-                "Authentication failed."
-            )
+            said = UNAVAILABLE if self.unavailable else AUTHENTICATION_FAILED
+            raise ImapLoginError(f"{account.host}:{account.port} refused the login: {said}")
         return self.demo.servers[account.id].connect()
 
     def tried(self, account: str) -> list[str]:
@@ -402,6 +408,26 @@ async def test_after_a_refused_login_no_automatic_sync_logs_in_again(demo: DemoM
         assert logins.tried("work") == [REFUSED]
         assert app.query_one(StatusBar).live == "Work: login refused"
         assert refusals(app) == [WORK_REFUSED]
+
+
+async def test_a_login_failed_only_for_now_is_tried_again_on_its_own(demo: DemoMailbox) -> None:
+    """A server that fails work's login only for now, saying [UNAVAILABLE] as its check of
+    logins is down, hasn't refused it: each periodic sync logs in again, the sync says so once,
+    nothing says the login was refused, and once a login works, work is watched again with no
+    key (#112)."""
+    logins = Logins(demo, refused="work")
+    logins.unavailable = True
+    app = live_app(demo, sync_seconds=0.3, backends=logins.backends())
+    async with app.run_test(size=SIZE) as pilot:
+        status = app.query_one(StatusBar)
+        await until(lambda: len(logins.tried("work")) >= 4, "work's logins tried again")
+        assert app.live is not None and "work" not in app.live._refused
+        assert status.live != "Work: login refused"
+        logins.refused.clear()  # The server checks logins again.
+        await until(lambda: status.live == "live", "work watched again")
+        await pilot.pause()
+        said = f"Couldn't sync Work: imap.fennick.test:993 refused the login: {UNAVAILABLE}"
+        assert refusals(app) == [said]
 
 
 async def test_ctrl_r_tries_a_refused_login_again(demo: DemoMailbox) -> None:

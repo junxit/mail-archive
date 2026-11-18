@@ -20,17 +20,25 @@ TAKEN = "taken-" + "Lw4tK9"  # noqa: S105
 
 
 class Server:
-    """A server that refuses one password and takes any other, counting logins."""
+    """A server that refuses one password and takes any other, counting logins.
+
+    Attributes:
+        unavailable: What it says as it fails every login only for now, as when its check of
+            logins is down; None while it checks them.
+    """
 
     def __init__(self) -> None:
         """Take every password but :data:`REFUSED`."""
         self.fake = FakeImapServer()
         self.logins: list[str] = []
         self.refuses = {REFUSED}
+        self.unavailable: str | None = None
 
     def open_session(self, password: str) -> ImapSession:
         """Log in with a password, or refuse it, as a server would."""
         self.logins.append(password)
+        if self.unavailable is not None:
+            raise ImapLoginError(f"imap.example.test refused the login: {self.unavailable}")
         if password in self.refuses:
             raise ImapLoginError("imap.example.test refused the login: [AUTHENTICATIONFAILED] no")
         return self.fake.connect()
@@ -77,6 +85,38 @@ def test_again_tries_the_refused_password() -> None:
         pass
     assert "work" not in refused
     assert [change.reason is None for change in changes] == [False, False, True]
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "[UNAVAILABLE] Temporary authentication failure.",  # Dovecot's.
+        "[unavailable] User's backend down for maintenance",  # RFC 5530's, in lower case.
+    ],
+)
+def test_a_failure_only_for_now_isnt_a_refusal(said: str) -> None:
+    """A server that can't check logins just now, and says so with RFC 5530's [UNAVAILABLE],
+    hasn't refused the password: its error goes through as it is, nothing is recorded or
+    reported, and the next login tries the same password again. Nor does it end a refusal that
+    was recorded before (#112)."""
+    changes: list[Refusal] = []
+    refused, server = RefusedLogins(changes.append), Server()
+    server.unavailable = said
+    for _ in range(2):
+        with pytest.raises(ImapLoginError, match=r"(?i)\[UNAVAILABLE\]") as error:
+            refused.log_in("work", reading(TAKEN), server.open_session)
+        assert type(error.value) is ImapLoginError  # Not LoginRefused: nothing to pass over.
+    assert server.logins == [TAKEN, TAKEN] and "work" not in refused and changes == []
+    server.unavailable = None
+    with refused.log_in("work", reading(TAKEN), server.open_session):
+        pass
+    with pytest.raises(LoginRefused):
+        refused.log_in("work", reading(REFUSED), server.open_session)
+    server.unavailable = said
+    with pytest.raises(ImapLoginError) as error:
+        refused.log_in("work", reading(REFUSED), server.open_session, again=True)
+    assert type(error.value) is ImapLoginError and "work" in refused
+    assert [change.reason is None for change in changes] == [False]
 
 
 def test_one_accounts_refusal_leaves_the_others_alone() -> None:
