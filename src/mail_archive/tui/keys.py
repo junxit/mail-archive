@@ -70,20 +70,11 @@ ACTIONS: tuple[Action, ...] = (
     Action("page_up", (("pageup",),), "A page up", "List"),
     Action("first_message", (("home",),), "First message", "List"),
     Action("last_message", (("end",),), "Last message", "List"),
-    Action("select", (("x",), ("space",)), "Select or deselect", "List, Explorer"),
-    Action("open_message", (("enter",),), "Read the message, or open the group", "List, Explorer"),
-    Action(
-        "expand_thread",
-        (("right",),),
-        "Show a conversation's messages, or groups",
-        "List, Explorer",
-    ),
-    Action(
-        "collapse_thread",
-        (("left",),),
-        "Hide a conversation's messages, or groups",
-        "List, Explorer",
-    ),
+    # In the list's pane: Explorer's groups (#11) show there too.
+    Action("select", (("x",), ("space",)), "Select or deselect a message or a group", "List"),
+    Action("open_message", (("enter",),), "Read the message, or open the group", "List"),
+    Action("expand_thread", (("right",),), "Show a conversation's messages, or groups", "List"),
+    Action("collapse_thread", (("left",),), "Hide a conversation's messages, or groups", "List"),
     Action(
         "toggle_folds",
         (("enter",), ("space",)),
