@@ -72,6 +72,7 @@ from typing import Literal
 from mail_archive.core.conversations import VAULT_THREAD
 from mail_archive.core.db import read_transaction, transaction
 from mail_archive.core.identity import normalize_address
+from mail_archive.core.imap import parse_header_fields
 from mail_archive.core.state import (
     ANY_BACKED_UP,
     SERVER_BACKED_UP,
@@ -87,7 +88,7 @@ from mail_archive.core.state import (
     vault_row_states,
 )
 from mail_archive.core.text import replace_surrogates, safe_line
-from mail_archive.core.vault import Vault, read_file
+from mail_archive.core.vault import Vault, message_id_of, read_file
 
 logger = logging.getLogger(__name__)
 
@@ -639,6 +640,10 @@ MAX_BODY_TEXT = 256 * 1024
 #: deeper, which no person writes, and reading them part by part would exhaust the stack.
 MAX_PART_DEPTH = 100
 
+#: The blank line that ends a message's header, so that its fields are read from the header
+#: alone, never by splitting a big message's every line.
+_HEADER_END = re.compile(rb"\r?\n\r?\n")
+
 
 @dataclass(frozen=True, slots=True)
 class Document:
@@ -656,6 +661,12 @@ class Document:
         has_attachment: Whether a part is an attachment, by the rule sync applies to
             ``BODYSTRUCTURE``.
         body: The text to search, at most :data:`MAX_BODY_TEXT` characters.
+        message_id: The first Message-ID field, normalized, as a vault copy's identity reads
+            it (:func:`~mail_archive.core.vault.message_id_of`), or None.
+        in_reply_to: The first In-Reply-To field, unfolded, or None.
+        references: The first References field, unfolded, or None. With ``message_id`` and
+            ``in_reply_to``, what threads mail the header cache has no row for (#103), as sync
+            reads a header row's.
     """
 
     subject: str | None = None
@@ -665,6 +676,9 @@ class Document:
     date: int | None = None
     has_attachment: bool = False
     body: str = ""
+    message_id: str | None = None
+    in_reply_to: str | None = None
+    references: str | None = None
 
 
 def read_document(raw: bytes, *, html: Callable[[str], str] | None = None) -> Document:
@@ -712,6 +726,11 @@ def read_document(raw: bytes, *, html: Callable[[str], str] | None = None) -> Do
             continue
         texts.append(text)
         length += len(text)
+    # Read from the header's bytes, as sync reads a header row's, so that both thread alike
+    # (#103).
+    end = _HEADER_END.search(raw)
+    header = raw if end is None else raw[: end.end()]
+    fields = parse_header_fields(header)
     return Document(
         subject=_header(message, "subject"),
         from_name=None if sender is None else sender[0],
@@ -720,6 +739,9 @@ def read_document(raw: bytes, *, html: Callable[[str], str] | None = None) -> Do
         date=_date_header(message),
         has_attachment=any(_is_attachment(part) for part in parts),
         body=replace_surrogates("\n".join(texts)[:MAX_BODY_TEXT]),
+        message_id=message_id_of(header),
+        in_reply_to=fields.get("in-reply-to") or None,
+        references=fields.get("references") or None,
     )
 
 
@@ -1006,6 +1028,9 @@ def _storable(document: Document) -> Document:
         from_address=clean(document.from_address),
         recipients=tuple(replace_surrogates(one) for one in document.recipients),
         body=replace_surrogates(document.body[:MAX_BODY_TEXT]),
+        message_id=clean(document.message_id),
+        in_reply_to=clean(document.in_reply_to),
+        references=clean(document.references),
     )
 
 
@@ -1047,19 +1072,25 @@ def _store_body(
         document.date,
         int(document.has_attachment),
         now,
+        document.message_id,
+        document.in_reply_to,
+        document.references,
     )
     if row is None:
+        # A new body waits for conversations.update() to thread it (to_thread, #103).
         body_id = cache.execute(
             "INSERT INTO bodies (account, identity, folder, uidvalidity, uid, sha256, source, "
-            "subject, from_name, from_address, recipients, date, has_attachment, indexed_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "subject, from_name, from_address, recipients, date, has_attachment, indexed_at, "
+            "message_id, in_reply_to, refs) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+            "?, ?)",
             (account, key.identity, key.folder, key.uidvalidity, key.uid, key.sha256, *values),
         ).lastrowid
     else:
         body_id = row[0]
         cache.execute(
             "UPDATE bodies SET source = ?, subject = ?, from_name = ?, from_address = ?, "
-            "recipients = ?, date = ?, has_attachment = ?, indexed_at = ? WHERE id = ?",
+            "recipients = ?, date = ?, has_attachment = ?, indexed_at = ?, message_id = ?, "
+            "in_reply_to = ?, refs = ? WHERE id = ?",
             (*values, body_id),
         )
         cache.execute("DELETE FROM body_index WHERE rowid = ?", (body_id,))
@@ -2025,10 +2056,11 @@ class _Plan:
 
         Its folder is the server row's, or the one a vault row was archived from, as the header
         cache lists it: on Gmail too, whose Spam and Trash are folders of their own. The
-        conversation is the row's thread: a vault row's, that of its server copies
-        (:data:`~mail_archive.core.conversations.VAULT_THREAD`). Its messages are every row of
-        the thread in the header cache, present or not, so a reply that has left the server,
-        archived or not, still counts. A draft never does, kept or discarded: a row with the
+        conversation is the row's thread: a vault row's, that of its server copies, else its
+        own file's (:data:`~mail_archive.core.conversations.VAULT_THREAD`, #103). Its messages
+        are every row of the thread in the header cache, present or not, so a reply that has
+        left the server, archived or not, still counts, though not one the header cache has
+        no row for, only in the vault. A draft never does, kept or discarded: a row with the
         ``\\Draft`` flag, in a ``\\Drafts`` folder, or on Gmail, where a draft is in All Mail
         with its conversation's X-GM-THRID, under the ``\\Draft`` label. A row without a
         thread yet has no later message.

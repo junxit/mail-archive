@@ -634,6 +634,54 @@ def test_the_ui_state_migration_makes_its_table_and_keeps_every_row(
     assert_consistent(blank)
 
 
+#: A row of bodies, indexed from a message's bytes: id, identity, folder, UIDVALIDITY, UID and
+#: sha256, one key of the three.
+BODY_ROW = (
+    "INSERT INTO bodies (id, account, identity, folder, uidvalidity, uid, sha256, source, "
+    "subject, has_attachment, indexed_at) VALUES (?, 'work', ?, ?, ?, ?, ?, 2, 'Plans', 0, 1)"
+)
+
+
+def test_the_vault_threads_migration_drops_only_bodies_no_cache_row_is_a_copy_of(
+    blank: sqlite3.Connection,
+) -> None:
+    """0008 gives bodies threading headers, a thread and a mark for the next update, all empty
+    for the bodies it keeps: those of mail a header cache row is a copy of, by identity or by
+    the folder, UIDVALIDITY and UID it came from. The others, of mail only in the vault, hold
+    no threading headers, so it deletes them, their search index rows too, for the next indexing
+    to read their files again (#103). Its Down section keeps every row it kept."""
+    migrations = load_migrations(CACHE)
+    migrate(blank, migrations, 7)
+    blank.execute("INSERT INTO accounts (id, last_complete_sweep) VALUES ('work', 1)")
+    blank.execute(FOLDER, (1, "INBOX", 7))
+    blank.execute(HEADER_ROW, (10, 1, 1))
+    blank.execute(BODY_ROW, (20, "mid:5:<a@example.com>", None, None, None, None))
+    blank.execute(BODY_ROW, (21, None, "INBOX", 7, 1, None))
+    blank.execute(BODY_ROW, (22, "mid:9:<gone@example.com>", None, None, None, None))
+    blank.execute(BODY_ROW, (23, None, "INBOX", 7, 2, None))
+    blank.execute(BODY_ROW, (24, None, None, None, None, "ab" * 32))
+    for body_id in range(20, 25):
+        blank.execute(
+            "INSERT INTO body_index (rowid, subject, body) VALUES (?, 'Plans', 'Brisket')",
+            (body_id,),
+        )
+    kept = blank.execute("SELECT * FROM bodies WHERE id IN (20, 21) ORDER BY id").fetchall()
+
+    migrate(blank, migrations, 8)
+
+    assert blank.execute("SELECT * FROM bodies ORDER BY id").fetchall() == [
+        (*row, None, None, None, None, 0) for row in kept
+    ]
+    found = blank.execute("SELECT rowid FROM body_index WHERE body_index MATCH 'brisket'")
+    assert [rowid for (rowid,) in found] == [20, 21]
+    assert_consistent(blank)
+
+    migrate(blank, migrations, 7)
+
+    assert blank.execute("SELECT * FROM bodies ORDER BY id").fetchall() == kept
+    assert_consistent(blank)
+
+
 def test_opening_again_changes_nothing(tmp_path: Path) -> None:
     """A migrated database is left alone, with no write lock taken."""
     connect(tmp_path / "cache.db", CACHE).close()

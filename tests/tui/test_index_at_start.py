@@ -432,6 +432,25 @@ async def test_a_vault_file_that_cant_be_read_stops_neither_the_tui_nor_the_rest
     assert sorted(row_id for _, _, row_id in unnamed) == sorted(row[0] for row in picked)
 
 
+def test_threading_what_the_indexing_read_that_fails_is_only_logged(
+    demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Should threading the copies just indexed fail (#103), the indexing stands and says
+    nothing, and the log says why by its kind alone, never quoting a message: the copies wait
+    for the next sync, which threads them."""
+    new_cache(demo_mailbox)
+
+    def broken(cache: object) -> object:
+        raise KeyError("<secret-plans@example.com>")
+
+    monkeypatch.setattr(archiving.conversations, "update_indexed", broken)
+    with caplog.at_level(logging.WARNING, logger="mail_archive"):
+        index_all(demo_mailbox)
+    assert "couldn't thread the archived mail into conversations (KeyError)" in caplog.text
+    assert "secret" not in caplog.text
+    assert copies(demo_mailbox)[1] == []  # Indexed all the same.
+
+
 async def test_a_sender_or_subject_with_control_characters_is_drawn_safely(
     demo_mailbox: DemoMailbox,
 ) -> None:

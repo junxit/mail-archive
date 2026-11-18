@@ -702,9 +702,16 @@ JWZ splits keeps it for the part with its oldest message. No id is given twice: 
 thread that a join removes, the newest's too, names no later one. A row whose headers are written
 again, as the daily retry writes them, is threaded again, and gets its thread back. Explorer
 (#11), saved views (#12), compose (#19) and the chat view (#22) key on the thread id with its
-account (`ThreadKey`). Mail only in the vault is threaded only while the header cache has its
-rows: with a new `cache.db`, a message that left the server before it was made shows as a
-conversation of its own.
+account (`ThreadKey`). Mail only in the vault (#103), which the header cache has no row for, as
+a message that left the server before this `cache.db` was made, is threaded by its own file's
+Message-ID, References and In-Reply-To, which indexing (§6.1) keeps in its row of `bodies`
+(migration 0008), so `cache.db` stays disposable (D8). That row is threaded with the account's
+other messages, by the update after a sync's folder or after the TUI's indexing, once the
+account has had a complete sweep: until then, a copy of mail in a folder not synced yet looks
+the same. A vault copy's thread is its server copies', else its own row's, so the list, a row's
+messages and the thread view count it in its conversation; once a sync writes a row of its
+message, that row takes the copy's place. On Gmail, such copies thread with one another by
+JWZ, apart from Gmail's own conversations.
 
 **Complete account sweeps.** Only a complete sweep of the account can produce the "only copy"
 state ([D9](decisions.md#d9-safety-invariants), invariant 3). A sweep is complete when, in one

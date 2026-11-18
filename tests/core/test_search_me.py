@@ -338,8 +338,9 @@ def test_gmail_spam_and_trash_need_no_reply(gmail: Mailbox) -> None:
 
 def test_after_the_cache_is_lost_vault_mail_is_matched_by_its_own_headers(box: Mailbox) -> None:
     """With cache.db new, mail only in the vault has no cache row: to:me and from:me read its
-    file's headers. Its conversation is unknown, so the question I answered needs a reply until
-    a sync sees my reply's thread again, which it can't: that question left the server."""
+    file's headers. Its conversation is unknown until a sync threads what indexing read of its
+    file (#103), so until then the question I answered needs a reply, and after it, it doesn't:
+    my reply, still on the server, is in its conversation."""
     with transaction(box.cache):
         box.cache.execute("DELETE FROM accounts")  # Every cached row goes with it.
     box.sync()
@@ -347,3 +348,8 @@ def test_after_the_cache_is_lost_vault_mail_is_matched_by_its_own_headers(box: M
     assert ("vault", OLD) in found(box, "to:me")
     assert subjects(box, "from:me") == [TO_SELF, MY_REPLY, MY_OLD_REPLY]
     assert subjects(box, "is:needs-reply") == [PLANS, FOLLOW_UP, ANSWERED, OLD]
+
+    box.sync()
+
+    assert subjects(box, "is:needs-reply") == [PLANS, FOLLOW_UP, OLD]
+    assert ANSWERED in subjects(box, "-is:needs-reply")
