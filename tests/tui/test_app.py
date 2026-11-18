@@ -2,6 +2,7 @@
 header, driven with Textual's Pilot against the demo mailbox."""
 
 import dataclasses
+import gc
 import os
 import re
 import signal
@@ -618,6 +619,25 @@ def test_the_app_keeps_its_backends_and_config(demo_mailbox: DemoMailbox) -> Non
     assert app.backends is demo_mailbox.backends
     assert app.data.data_dir == demo_mailbox.backends.data_dir
     assert app.data.vault_root == app.config.vault == demo_mailbox.vault_root
+
+
+async def test_the_app_freezes_its_widgets_for_the_collector_and_none_of_the_mail(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """Once its panes are laid out, the app freezes what is left, so that the garbage
+    collector's full collections skip it (#115): its widgets, but nothing it reads from the
+    mail, such as the list's rows, which can become garbage that a frozen collector would
+    never free. As it ends, it unfreezes them all."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        assert gc.get_freeze_count() > 0
+        walked = {id(each) for each in gc.get_objects()}  # What the collector doesn't skip.
+        messages = app.query_one(MessageList)
+        row = messages.current
+        assert id(messages) not in walked and id(app.query_one(ReaderPane)) not in walked
+        assert row is not None and gc.is_tracked(row) and id(row) in walked
+    assert gc.get_freeze_count() == 0
 
 
 def test_the_key_table_lists_each_action_once() -> None:

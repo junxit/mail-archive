@@ -923,6 +923,15 @@ message from a label folder only removes the label, so the mail stays in All Mai
   data thread of its own (`tui/data.py`, one thread worker with one connection), since an
   attached `vault.db`, in rollback-journal mode, can make a reader wait on a writer's commit; the
   UI thread only renders.
+- **Garbage collection (#115).** A full collection walks every object the collector tracks, and
+  its pause falls on the UI thread, in whatever callback is running. Once the TUI's panes are
+  laid out, before any mail is read, the app collects and then freezes what is left
+  (`gc.freeze()`): the modules, the stylesheet and the widgets, which live as long as it does,
+  so that no later collection walks them; it unfreezes them as it ends. Nothing read from the
+  mail is frozen, since it can become garbage that the collector would never free. What a full
+  collection still walks is mostly the thread view's cards, about 2,400 objects each, Textual's
+  own state for their widgets. `tests/bench/test_gc_bench.py` times the full collections in
+  CI's bench job.
 - **One sync per account at a time, across processes.** A `filelock` stops the TUI and the
   background service from colliding. The TUI notices writes from other processes by polling
   `PRAGMA data_version`.

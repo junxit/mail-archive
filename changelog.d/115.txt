@@ -1,0 +1,4 @@
+- Changed: once its panes are laid out, the TUI freezes its modules, stylesheet and widgets, so the UI thread's full garbage collections skip them (#115)
+- Added: a benchmark times the UI thread's full collections at the start, in a 100-message conversation, read through or not, and after it, in a process of its own (#115)
+- Added: a benchmark checks that opening and leaving 50 conversations grows memory by under 2 MiB, so nothing from the mail is frozen (#115)
+- Changed: docs/PLAN.md §5.7 says what the TUI freezes for the garbage collector, and why nothing read from the mail is (#115)

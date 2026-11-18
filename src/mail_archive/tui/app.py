@@ -89,6 +89,13 @@ the config file by a job (:mod:`~mail_archive.tui.configuring`), and the account
 add-account screen (:mod:`~mail_archive.tui.screens.add_account`), whose connection test and
 add run as jobs too.
 
+**Garbage collection (#115).** A full collection walks every object the collector tracks, and
+its pause falls on the UI thread, in whatever callback is running. Once the panes are laid out,
+before any mail is read, the app collects and then freezes what is left (:func:`gc.freeze`):
+the modules, the stylesheet and the widgets, which live as long as the app does, so that no
+later collection walks them; it unfreezes them as it ends. Nothing read from the mail is
+frozen, since it can become garbage, which a frozen collector would never free.
+
 **Seams for what follows.** #9's server writes run as jobs, with
 :meth:`MailArchiveApp.start_job`, and refresh through the same path. The add-account screen's
 Look up (#34) is a job of the same kind as its test and add, whose progress and result go to
@@ -97,6 +104,7 @@ the screen that asked.
 
 import asyncio
 import dataclasses
+import gc
 import logging
 import signal
 import sys
@@ -339,6 +347,7 @@ class MailArchiveApp(App[None]):
         self._taken: dict[int, Any] = {}
         self._unsaved_look: dict[str, str] = {}
         self._mounted = False
+        self._frozen = False  # Whether the garbage collector skips what the app started with.
         # Every key is the key table's, Textual's own command palette key included.
         self._bindings = BindingsMap(self._key_bindings())
         for theme in THEMES.values():
@@ -408,8 +417,9 @@ class MailArchiveApp(App[None]):
         yield StatusBar(glyphs=self.glyphs, id="status")
 
     def on_mount(self) -> None:
-        """Lay the panes out for the terminal, start reading the mail, and say what the config
-        couldn't apply."""
+        """Lay the panes out for the terminal, set aside from the garbage collector what lives
+        as long as the app does, start reading the mail, and say what the config couldn't
+        apply."""
         self.query_one("#sidebar-pane").border_title = "Accounts"
         self.query_one(StatusBar).set_hints(self._hints())
         # A new theme's colors are set only once the handler that picked it has returned, as
@@ -418,6 +428,7 @@ class MailArchiveApp(App[None]):
         self._mounted = True
         self._fit(self.size.width)
         self._lay_out()
+        self._freeze()
         for warning in (*self.config.warnings, *self.keys.warnings):
             self.notify(one_line(warning), severity="warning", markup=False, timeout=10)
         self.run_worker(
@@ -427,8 +438,9 @@ class MailArchiveApp(App[None]):
 
     def on_unmount(self) -> None:
         """Stop the jobs, at their next step, and the data thread, so that nothing keeps the
-        app waiting as it ends; and log out of the foreground connections on a thread of their
-        own, which a slow server can't hold up."""
+        app waiting as it ends; log out of the foreground connections on a thread of their
+        own, which a slow server can't hold up; and give back to the garbage collector what
+        :meth:`_freeze` set aside, which the app no longer holds."""
         for job in self.jobs.values():
             job.stop()
         self._purge.stop()
@@ -438,6 +450,21 @@ class MailArchiveApp(App[None]):
         threading.Thread(
             target=self.foreground.close, name="foreground-logout", daemon=True
         ).start()
+        if self._frozen:
+            self._frozen = False
+            gc.unfreeze()
+
+    def _freeze(self) -> None:
+        """Collect the garbage, then freeze what is left, so that no later collection walks it
+        (#115). Each full collection walks every object it tracks, and its pause falls on the
+        UI thread: what is left now is what lives as long as the app does, the modules, the
+        stylesheet and the widgets laid out, whose walk was about half of a full collection's
+        time with a long conversation open. Nothing read from the mail is frozen, since it can
+        become garbage, which the collector would then never free: the mail is read after
+        this."""
+        gc.collect()
+        gc.freeze()
+        self._frozen = True
 
     def _open_session(self, account_id: str) -> ImapSession:
         """Open a read-only session on an account's server, for the foreground connection.
