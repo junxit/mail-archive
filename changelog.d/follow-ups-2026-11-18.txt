@@ -1,0 +1,1 @@
+- Added: 14 follow-ups to the roadmap, #124 to #137: the vault bin, live updates' logins, the search bench, the TUI, conversations and views (follow-ups-2026-11-18)
