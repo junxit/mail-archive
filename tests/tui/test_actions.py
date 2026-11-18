@@ -29,7 +29,7 @@ from mail_archive.core import vault as vault_module
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
 from mail_archive.core.imap import ImapConnectionError
 from mail_archive.core.jobs import JobState
-from mail_archive.core.listing import SERVER, VAULT, Folder, Row
+from mail_archive.core.listing import SERVER, VAULT, Folder, Row, Scope
 from mail_archive.core.search import BodyText
 from mail_archive.core.state import Place
 from mail_archive.core.sync import LOCK_DIR, account_lock
@@ -783,9 +783,22 @@ async def test_no_handler_blocks_the_ui_thread_for_more_than_50_ms(
                 await pilot.press("ctrl+x")
                 await until(pilot, lambda: not app.jobs, "the jobs")
                 await settle(pilot)
-                # R on the list's message (#33), yes to its question and, for the last copy, to
-                # the second; or, for mail that isn't in the vault, the note that says so.
-                app.query_one(MessageList).focus()
+                # R on a message in the vault (#33), the Vault scope's first row of one message:
+                # yes to its question and, for the last copy, to the second; then the job, which
+                # removes it.
+                for _ in range(3):
+                    if app.scope is Scope.VAULT:
+                        break
+                    await pilot.press("z")
+                    await settle(pilot)
+                messages = app.query_one(MessageList)
+                messages.focus()
+                for index in range(messages.rows):
+                    messages.move_to(index)
+                    await settle(pilot)
+                    current = messages.current
+                    if current is not None and current.messages == 1:
+                        break
                 said = len(notes(app))
                 await pilot.press("R")
                 for _ in range(2):
@@ -799,6 +812,7 @@ async def test_no_handler_blocks_the_ui_thread_for_more_than_50_ms(
                         await pilot.press("enter")
                 await until(pilot, lambda: "remove" not in app.jobs, "the removal")
                 await settle(pilot)
+                assert any(note.startswith("Removed from your vault: ") for note in notes(app))
                 await pilot.press("question_mark", "escape", "tab", "tab", "tab", "h", "j", "k")
                 await settle(pilot)
                 # All Inboxes, then two saved views from the top of the sidebar (#12).
