@@ -10,6 +10,7 @@ would, and runs the app with live updates on and short timings.
 
 import asyncio
 import dataclasses
+import inspect
 import logging
 import sqlite3
 import threading
@@ -19,14 +20,23 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from functools import partial
 from pathlib import Path
+from types import FrameType
+from typing import NoReturn
 
 import pytest
 from textual.pilot import Pilot
 
+from mail_archive import cli
 from mail_archive.backends import Backends
 from mail_archive.config import Account, add_account, make_account, remove_account
+from mail_archive.core import imap_adapter
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
-from mail_archive.core.imap import ImapCommandError, ImapLoginError, ImapSession
+from mail_archive.core.imap import (
+    ImapCommandError,
+    ImapConnectionError,
+    ImapLoginError,
+    ImapSession,
+)
 from mail_archive.core.listing import SERVER
 from mail_archive.core.live import Watching
 from mail_archive.core.opening import Origin
@@ -442,6 +452,54 @@ async def test_a_changed_password_is_tried_and_neither_reaches_the_log(
     for record in caplog.records:
         logged = f"{record.getMessage()} {record.args!r} {record.exc_text}"
         assert not [text for text in shown if text in logged], record.getMessage()
+
+
+def frames_of(error: BaseException) -> list[FrameType]:
+    """Every frame that the traceback of an error, or of an error it chains, keeps."""
+    frames: list[FrameType] = []
+    seen: set[int] = set()
+    errors: list[BaseException | None] = [error]
+    while errors:
+        one = errors.pop()
+        if one is None or id(one) in seen:
+            continue
+        seen.add(id(one))
+        traceback = one.__traceback__
+        while traceback is not None:
+            frames.append(traceback.tb_frame)
+            traceback = traceback.tb_next
+        errors += [one.__cause__, one.__context__]
+    return frames
+
+
+def test_no_frame_of_a_failed_background_login_holds_the_password(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A watcher's or a sweep's login that fails, as it does offline, leaves the password in no
+    frame that its traceback keeps, through the run's own session opener: a crash screen that
+    shows local variables, as Textual's does, can't show it (D16)."""
+
+    def unreachable(*args: object, **options: object) -> NoReturn:
+        raise ConnectionRefusedError(61, "Connection refused")  # Offline, with no network.
+
+    monkeypatch.setattr(imap_adapter, "GuardedIMAPClient", unreachable)
+    backends = dataclasses.replace(
+        demo.backends, open_session=cli.open_session, read_password=lambda account: TAKEN
+    )
+    app = live_app(demo, backends=backends)
+    assert app.live is not None
+    (work,) = [one for one in app.config.accounts if one.id == "work"]
+    with pytest.raises(ImapConnectionError, match="couldn't connect") as error:
+        app.live._log_in(work)  # As the watcher, or a sweep, logs in.
+    here = inspect.currentframe()  # This test's own, whose locals hold the password to look for.
+    frames = [frame for frame in frames_of(error.value) if frame is not here]
+    names = {frame.f_code.co_name for frame in frames}
+    assert {"log_in", "_open_with", "open_session", "connect"} <= names
+    shown = candidates(app.live._refused, TAKEN)
+    for frame in frames:
+        for name, value in frame.f_locals.items():
+            held = [text for text in shown if text in repr(value)]
+            assert not held, f"{frame.f_code.co_name}() holds it in {name}"
 
 
 def extra_accounts(demo: DemoMailbox, count: int) -> None:

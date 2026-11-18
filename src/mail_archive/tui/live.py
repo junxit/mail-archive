@@ -377,6 +377,10 @@ class LiveUpdates:
 def _open_with(open_session: SessionOpener, account: Account, password: str) -> ImapSession:
     """Log in to an account's server with the password read for it, read-only.
 
+    However the login ends, the password leaves this frame, which the traceback of a failed
+    login keeps, as when the server can't be reached: a crash screen that shows local
+    variables, as Textual's does, can't show it (D16).
+
     Args:
         open_session: The run's session opener.
         account: The account.
@@ -385,4 +389,7 @@ def _open_with(open_session: SessionOpener, account: Account, password: str) -> 
     Returns:
         The session.
     """
-    return open_session(account, password=password)
+    try:
+        return open_session(account, password=password)
+    finally:
+        del password  # Out of tracebacks that show local variables (D16).

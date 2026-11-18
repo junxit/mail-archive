@@ -18,12 +18,14 @@ disk or the log, or shown in a repr, and digests are compared with
 
 Typical usage example, on a worker thread:
 
+    def open_session(password: str) -> ImapSession:
+        try:
+            return backends.open_session(account, password=password)
+        finally:
+            del password  # Out of the frame that a failed login's traceback keeps.
+
     refused = RefusedLogins(report)
-    session = refused.log_in(
-        account.id,
-        partial(backends.read_password, account),
-        lambda password: backends.open_session(account, password=password),
-    )
+    session = refused.log_in(account.id, partial(backends.read_password, account), open_session)
 """
 
 import hmac
@@ -120,7 +122,8 @@ class RefusedLogins:
         Args:
             account: The account id.
             read_password: Reads the account's password, logging in to nothing.
-            open_session: Logs in with a password.
+            open_session: Logs in with a password, which it deletes from its frame however
+                the login ends, as this does, so that no traceback holds it.
             again: Log in even with the password the server refused, as ``ctrl+r`` does.
 
         Returns:
