@@ -113,6 +113,11 @@ class Backends:
             used in a ``with`` block (:class:`SessionOpener`). It raises ``ImapError`` if the
             server can't be reached or refuses the login, and ``CredentialError`` if the
             password can't be had. Given a password, it logs in with that one instead.
+        read_password: Reads an account's own password, from the keychain or its
+            ``password_cmd``, as ``open_session`` does before it logs in, but logging in to
+            nothing. It raises ``CredentialError`` if the password can't be had. Live updates
+            read it to tell whether a password the server refused has changed, and log in with
+            what it read (#112).
         describe_server: Says what ``open_session`` logs in to for an account, for messages:
             what follows "logged in to" in "work: logged in to imap.example.com:993 with
             TLS.", which is the account's server, port and TLS, or the demo's in-memory server.
@@ -136,6 +141,7 @@ class Backends:
     config_required: bool
     data_dir: Path
     open_session: SessionOpener
+    read_password: Callable[[Account], str]
     describe_server: Callable[[Account], str]
     passwords: PasswordStore
     check_mounts: bool = True

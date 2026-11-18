@@ -57,8 +57,10 @@ then opened the same way, one after another, the current one first; ``right`` an
 show and hide them in the list, and ``j`` and ``k`` step through them in the reader.
 
 **Live updates (#13).** :mod:`~mail_archive.tui.live` watches each account's INBOX with IDLE,
-refreshing as new mail is synced, and syncs every account every ``sync_minutes``, with
-:meth:`MailArchiveApp.start_sync`, the job ``ctrl+r`` starts too.
+on a thread of its own per account, refreshing as new mail is synced, and syncs every account
+every ``sync_minutes``, with :meth:`MailArchiveApp.start_sync`, the job ``ctrl+r`` starts too.
+The run waits for the watchers' threads to end as it ends: for as long as they take after
+``q``, and a few seconds at most after a signal, or the terminal going away.
 
 **Retired accounts (#92).** After the config file's accounts, the sidebar lists each retired
 one whose mail the vault holds (D7), marked retired, with the folders the vault holds its mail
@@ -140,7 +142,7 @@ from mail_archive.tui.configuring import AccountAdded, LoginTested, ServersFound
 from mail_archive.tui.data import DataUnavailable, MailData
 from mail_archive.tui.hangup import HangupWatch
 from mail_archive.tui.keys import BY_NAME, CHORD_TIMEOUT, KeyTable, display
-from mail_archive.tui.live import LIVE_GROUP, LiveChanged, LiveUpdates
+from mail_archive.tui.live import LiveChanged, LiveUpdates
 from mail_archive.tui.screens.add_account import AddAccountScreen
 from mail_archive.tui.screens.help import HelpScreen
 from mail_archive.tui.screens.settings import SettingsScreen
@@ -1311,12 +1313,13 @@ class MailArchiveApp(App[None]):
         """
         if "sync" in self.jobs or not accounts:
             return False
+        live = self.live
         body = partial(
             syncing.sync,
             backends=self.backends,
             vault_root=self.config.vault,
             accounts=accounts,
-            sessions=None if self.live is None else self.live.sessions,
+            sessions=None if live is None else partial(live.sessions, automatic=automatic),
             quiet=automatic,
         )
         self.start_job(Job("sync", "Syncing", automatic=automatic), body)
@@ -1860,6 +1863,12 @@ class MailArchiveApp(App[None]):
         """Run the app, with SIGTERM and SIGHUP asking it to exit, as does the terminal going
         away without a SIGHUP, and the signals' handlers given back once it has stopped.
 
+        It returns once the live updates' watchers have ended too, on threads of their own
+        (#112), as the event loop's pool of thread workers waits for its threads: so nothing
+        they do, such as a log line, comes after the run. Once a signal, or the terminal going
+        away, has ended the app, it waits for them :attr:`LiveUpdates.signal_wait` seconds at
+        most, since the process should end: one held up by a keychain prompt doesn't keep it.
+
         Args:
             **options: As for ``App.run_async``.
         """
@@ -1873,6 +1882,11 @@ class MailArchiveApp(App[None]):
             if watch is not None:
                 watch.stop()
             self._give_back_signals()
+            if self.live is not None:
+                self.live.stop()  # As the app unmounted, unless it ended before that.
+                wait = None if self.signalled is None else self.live.signal_wait
+                if left := self.live.join(wait):
+                    logger.info("the app ends with %d of its watchers still running", len(left))
 
     def _take_signals(self) -> None:
         """Have SIGTERM and SIGHUP ask the app to exit, keeping their handlers to give back.
@@ -1952,11 +1966,7 @@ class MailArchiveApp(App[None]):
             return False
         if self.query_one(ReaderPane).placing:
             return False
-        return not any(
-            worker.is_running
-            for worker in self.workers
-            if worker.name != "mail-data" and worker.group != LIVE_GROUP
-        )
+        return not any(worker.is_running for worker in self.workers if worker.name != "mail-data")
 
 
 def _found(cache: Any, query: Query, tz: tzinfo | None, me: frozenset[str], now: datetime) -> Found:

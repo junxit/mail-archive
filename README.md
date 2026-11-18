@@ -271,7 +271,16 @@ The TUI:
   what went wrong, and only once. The status bar says `live` while every account is watched, and
   names an account that is offline while the TUI reconnects to it, which it does on its own,
   after a wait that grows to 5 minutes. A server without IDLE gets a notification, and its new
-  mail comes with each sync; a refused login stops the watching until the TUI starts again.
+  mail comes with each sync.
+- **A refused login isn't tried again on its own.** When a server refuses an account's login, a
+  notification says so once, and the status bar names the account. Syncs on their own then pass
+  the account over without logging in, so that a provider that locks accounts after failed
+  logins isn't given more. Each still reads the password, from the keychain or the
+  `password_cmd`, logging in to nothing, and logs in once it differs from the one refused.
+  `ctrl+r` tries the account again at once. Once a login works, the account is watched again.
+  A server that says the failure is only for now (`[UNAVAILABLE]`), as when its check of
+  logins is down, hasn't refused the login: syncs on their own go on trying it.
+  Of the refused password, the TUI keeps only a keyed digest, in memory, while it runs.
 - **Up to date.** Every two seconds the TUI looks for changes another process made, such as a
   `mail-archive sync` in another terminal, and shows them, the cursor staying on its message.
 - **Never waits.** Syncing, archiving, searching and reading the disk run beside the screen,
