@@ -12,7 +12,7 @@ from textual.pilot import Pilot
 
 from mail_archive.config import remove_account
 from mail_archive.core import bin as vault_bin
-from mail_archive.core.db import CACHE, CACHE_FILE
+from mail_archive.core.db import CACHE, CACHE_FILE, transaction
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.listing import SERVER, VAULT, Row, Scope
 from mail_archive.core.removal import Loss, RemovalPlan, VaultFile, plan_removal
@@ -503,3 +503,46 @@ def test_a_removal_of_two_files_names_a_restore_that_works_as_written(
     with closing(vault.open_db()) as vault_db:
         vault_bin.restore(vault, vault_db, first.id)
     assert plan_of(demo_mailbox, SERVER, row).files
+
+
+def test_a_job_whose_message_left_the_server_since_the_question_removes_nothing(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """A sync that finds the server's copies gone between the question and the job makes the
+    vault's copy the last: the job, confirmed by one question, removes nothing, and says to ask
+    again."""
+    row = work_rows(demo_mailbox, Place.IN_VAULT)[0]
+    asked = plan_of(demo_mailbox, VAULT, row)
+    assert (asked.loss, asked.asks_twice) == (Loss.NONE, False)
+    with closing(open_vault(demo_mailbox.vault_root).open_db()) as vault_db:
+        (message_id,) = vault_db.execute(
+            "SELECT message_id FROM messages WHERE id = ?", (row,)
+        ).fetchone()
+    with closing(connect_database(demo_mailbox.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        with transaction(cache):
+            gone = cache.execute(
+                "UPDATE server_messages SET present = 0 WHERE account = 'work' AND message_id = ?",
+                (message_id,),
+            ).rowcount
+    assert gone and plan_of(demo_mailbox, VAULT, row).asks_twice
+
+    assert run_removal(demo_mailbox, confirmed(VAULT, row, asked)) == [(CHANGED, "warning")]
+    assert entries(demo_mailbox) == [] and in_vault(demo_mailbox, row)
+
+
+def test_two_files_each_kept_by_the_other_are_never_both_removed_on_one_question(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """Two files of the same bytes, each asked about once, as from two sessions, each kept by
+    the other: the first job removes its file, and the second, which would take the last copy,
+    removes nothing."""
+    only = work_rows(demo_mailbox, Place.ONLY_COPY)[0]
+    twin = add_twin(demo_mailbox, only)
+    of_only, of_twin = plan_of(demo_mailbox, VAULT, only), plan_of(demo_mailbox, VAULT, twin)
+    assert not of_only.asks_twice and not of_twin.asks_twice
+
+    ((said, _),) = run_removal(demo_mailbox, confirmed(VAULT, twin, of_twin))
+    assert said.startswith("Removed from your vault: ")
+    assert run_removal(demo_mailbox, confirmed(VAULT, only, of_only)) == [(CHANGED, "warning")]
+    assert in_vault(demo_mailbox, only)
+    assert [entry.message_row for entry in entries(demo_mailbox)] == [twin]
