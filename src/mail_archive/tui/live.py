@@ -34,6 +34,7 @@
 """
 
 import threading
+import time
 from contextlib import AbstractContextManager
 from functools import partial
 from typing import TYPE_CHECKING
@@ -73,6 +74,12 @@ SWEEP_DELAY = 10.0
 #: How long the notification of a refused login stays, in seconds.
 REFUSED_TIMEOUT = 15.0
 
+#: How long, at most, the app's run waits for the watchers' threads once a signal, or the
+#: terminal going away, has ended it, in seconds (#112). A watcher in ``IDLE`` ends within a
+#: second, but one held up reading a password, as by a keychain prompt nobody answers, would
+#: hold the process up as long; the threads are daemon threads, which an exit doesn't wait for.
+SIGNAL_WAIT = 5.0
+
 
 class LiveChanged(Message):
     """A watcher, or a login, has something to report.
@@ -104,6 +111,8 @@ class LiveUpdates:
         first_backoff: The first wait before a watcher reconnects.
         max_backoff: The longest wait before a watcher reconnects.
         sweep_delay: How long after mail leaves its sweep starts.
+        signal_wait: How long, at most, the app's run waits for the watchers' threads once a
+            signal, or the terminal going away, has ended it (:data:`SIGNAL_WAIT`).
     """
 
     def __init__(self, app: MailArchiveApp) -> None:
@@ -118,6 +127,7 @@ class LiveUpdates:
         self.first_backoff = FIRST_BACKOFF
         self.max_backoff = MAX_BACKOFF
         self.sweep_delay = SWEEP_DELAY
+        self.signal_wait = SIGNAL_WAIT
         self._watchers: dict[str, AccountWatcher] = {}
         self._threads: dict[str, threading.Thread] = {}  # Each watcher's own.
         self._stopped = False
@@ -175,11 +185,22 @@ class LiveUpdates:
         for watcher in self._watchers.values():
             watcher.stop()
 
-    def join(self) -> None:
+    def join(self, timeout: float | None = None) -> list[threading.Thread]:
         """Wait for every watcher's thread to end, as each does within a second of
-        :meth:`stop` while it waits in ``IDLE``."""
+        :meth:`stop` while it waits in ``IDLE``.
+
+        Args:
+            timeout: How long to wait for them all, at most, in seconds; None to wait as long as
+                they take.
+
+        Returns:
+            The threads still running when the time ran out: daemon threads, which an exit
+            doesn't wait for.
+        """
+        deadline = None if timeout is None else time.monotonic() + timeout
         for thread in list(self._threads.values()):
-            thread.join()
+            thread.join(None if deadline is None else max(0.0, deadline - time.monotonic()))
+        return [thread for thread in self._threads.values() if thread.is_alive()]
 
     def threads(self) -> list[threading.Thread]:
         """The watchers' threads, in the order they started.

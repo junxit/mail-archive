@@ -12,6 +12,7 @@ import asyncio
 import dataclasses
 import inspect
 import logging
+import signal
 import sqlite3
 import threading
 import time
@@ -42,6 +43,7 @@ from mail_archive.core.live import Watching
 from mail_archive.core.opening import Origin
 from mail_archive.core.state import Place
 from mail_archive.core.sync import LOCK_DIR
+from mail_archive.credentials import CredentialError
 from mail_archive.demo import MIN_SIZE
 from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.demo.mailbox import DemoMailbox
@@ -618,6 +620,72 @@ async def test_a_run_returns_only_once_every_watcher_has_ended(demo: DemoMailbox
 
     await app.run_async(headless=True, size=SIZE, auto_pilot=quit_once_live)
     assert app.live is not None and len(app.live.threads()) == 2
+    assert [thread.is_alive() for thread in app.live.threads()] == [False, False]
+
+
+class Prompt:
+    """Reading work's password, as a keychain prompt does: work's watcher waits in it until the
+    test answers it, and a sweep's, on a thread of the pool, is dismissed at once, so that the
+    watcher is the one that waits, whichever logs in first.
+
+    Attributes:
+        reached: Set once work's watcher waits in the prompt.
+        answered: Set to answer it.
+    """
+
+    def __init__(self) -> None:
+        """Make the prompt, unanswered."""
+        self.reached = threading.Event()
+        self.answered = threading.Event()
+
+    def read(self, account: Account) -> str:
+        """Read an account's password: the demo's, but for work's, as above."""
+        if account.id != "work":
+            return ""
+        if not threading.current_thread().name.startswith("live:"):
+            raise CredentialError("the keychain prompt for work's password was dismissed")
+        self.reached.set()
+        self.answered.wait(30)
+        return ""
+
+
+@pytest.mark.parametrize("how", ["q", "hangup"])
+async def test_a_signal_waits_for_the_watchers_only_so_long(demo: DemoMailbox, how: str) -> None:
+    """q waits for every watcher's thread, one held up in a keychain prompt too, so that
+    nothing it logs comes after the run; a signal, or the terminal going away (#93), waits
+    signal_wait seconds at most, so that the prompt doesn't keep the process (#112)."""
+    prompt = Prompt()
+    backends = dataclasses.replace(demo.backends, read_password=prompt.read)
+    app = live_app(demo, backends=backends)
+    assert app.live is not None
+    app.live.signal_wait = 0.5
+    ended = 0.0
+
+    async def end_while_work_waits(pilot: Pilot[None]) -> None:
+        nonlocal ended
+        await until(prompt.reached.is_set, "work's watcher in the prompt")
+        ended = time.monotonic()
+        if how == "q":
+            threading.Timer(1.5, prompt.answered.set).start()
+            await pilot.press("q")
+        else:
+            app._on_hangup()  # As the watch calls it, once the terminal has gone.
+
+    try:
+        await app.run_async(headless=True, size=SIZE, auto_pilot=end_while_work_waits)
+        took = time.monotonic() - ended
+        (work,) = [thread for thread in app.live.threads() if thread.name == "live:work"]
+        if how == "q":
+            assert took >= 1.5 and not work.is_alive()
+            assert app.signalled is None
+        else:
+            assert took < 3, f"the run took {took:.1f} s to end"
+            assert work.is_alive()  # Still in the prompt, on a daemon thread.
+            assert app.signalled == signal.SIGHUP
+    finally:
+        prompt.answered.set()
+    for thread in app.live.threads():
+        thread.join(5)
     assert [thread.is_alive() for thread in app.live.threads()] == [False, False]
 
 

@@ -59,7 +59,8 @@ show and hide them in the list, and ``j`` and ``k`` step through them in the rea
 **Live updates (#13).** :mod:`~mail_archive.tui.live` watches each account's INBOX with IDLE,
 on a thread of its own per account, refreshing as new mail is synced, and syncs every account
 every ``sync_minutes``, with :meth:`MailArchiveApp.start_sync`, the job ``ctrl+r`` starts too.
-The run waits for the watchers' threads to end as it ends.
+The run waits for the watchers' threads to end as it ends: for as long as they take after
+``q``, and a few seconds at most after a signal, or the terminal going away.
 
 **Retired accounts (#92).** After the config file's accounts, the sidebar lists each retired
 one whose mail the vault holds (D7), marked retired, with the folders the vault holds its mail
@@ -1864,7 +1865,9 @@ class MailArchiveApp(App[None]):
 
         It returns once the live updates' watchers have ended too, on threads of their own
         (#112), as the event loop's pool of thread workers waits for its threads: so nothing
-        they do, such as a log line, comes after the run.
+        they do, such as a log line, comes after the run. Once a signal, or the terminal going
+        away, has ended the app, it waits for them :attr:`LiveUpdates.signal_wait` seconds at
+        most, since the process should end: one held up by a keychain prompt doesn't keep it.
 
         Args:
             **options: As for ``App.run_async``.
@@ -1881,7 +1884,9 @@ class MailArchiveApp(App[None]):
             self._give_back_signals()
             if self.live is not None:
                 self.live.stop()  # As the app unmounted, unless it ended before that.
-                self.live.join()
+                wait = None if self.signalled is None else self.live.signal_wait
+                if left := self.live.join(wait):
+                    logger.info("the app ends with %d of its watchers still running", len(left))
 
     def _take_signals(self) -> None:
         """Have SIGTERM and SIGHUP ask the app to exit, keeping their handlers to give back.

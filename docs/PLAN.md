@@ -890,10 +890,13 @@ message from a label folder only removes the label, so the mail stays in All Mai
   loop's pool, CPUs plus 4 threads, so a few watchers on a small machine would leave none for a
   sync, an archive or opening mail. A sweep borrows the connection, and the watcher ends its
   `IDLE` within a second to hand it over, so sync and IDLE never need a second one. The app's
-  run waits for the watchers' threads as it ends. Every network call has a timeout
-  (30 seconds), and an `IDLE` only waits a second at a time for a reply to begin, so a server
-  that stops answering ends the session rather than hang it, and the app's exit closes a watcher's
-  connection within the second.
+  run waits for the watchers' threads as it ends: after `q`, as long as they take, so nothing
+  they log comes after it; after a signal, or the terminal going away, 5 seconds at most, so a
+  watcher held up by a keychain prompt doesn't keep the process (they are daemon threads, which
+  its exit doesn't wait for). Every network call has a timeout (30 seconds), and an `IDLE` only
+  waits a second at a time for a reply to begin, so a server that stops answering ends the
+  session rather than hang it, and the app's exit closes a watcher's connection within the
+  second.
 - **The UI thread never touches the network or the disk.** Network and disk writes run in Textual
   thread workers, and the watchers' on their threads (above). The TUI's reads of SQLite run on a
   data thread of its own (`tui/data.py`, one thread worker with one connection), since an
