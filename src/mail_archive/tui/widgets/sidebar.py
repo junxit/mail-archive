@@ -1,10 +1,16 @@
-"""The sidebar: each account, with its color and unread count, its folder tree, and the scope
-switch (docs/PLAN.md §6.1). After the config file's accounts come the retired ones whose mail
-the vault holds (D7), each marked retired, with the folders the vault holds its mail from.
+"""The sidebar: the saved views, All Inboxes, each account, with its color and unread count,
+its folder tree, and the scope switch (docs/PLAN.md §6.1). After the config file's accounts
+come the retired ones whose mail the vault holds (D7), each marked retired, with the folders the
+vault holds its mail from.
 
-Folder names come from the server or the vault, so every label is built as Rich ``Text`` from
-:func:`~mail_archive.tui.text.one_line`, never as markup (D20): :class:`Sidebar` reads a plain
-string label as text, too.
+**Views and All Inboxes (#12).** Under Views, each saved view by name, in the order made; then
+All Inboxes, every account's INBOX in one list (:class:`AllInboxes`), with their unread mail
+added up. Moving the cursor onto either opens it, as onto a folder; onto an account's own row,
+that account's last folder, which the app keeps.
+
+Folder names come from the server or the vault, and view names from the vault, so every label
+is built as Rich ``Text`` from :func:`~mail_archive.tui.text.one_line`, never as markup (D20):
+:class:`Sidebar` reads a plain string label as text, too.
 """
 
 from collections.abc import Sequence
@@ -20,15 +26,19 @@ from textual.widgets import Tree
 from textual.widgets.tree import TreeNode
 
 from mail_archive.config import Account
-from mail_archive.core.listing import Folder, Scope
+from mail_archive.core.listing import Folder, Scope, Unified
 from mail_archive.core.vault import RetiredAccount
+from mail_archive.core.views import View
 from mail_archive.tui.text import one_line
 
 #: What the account's own row is called in the tree when it has no folders yet.
 NOT_SYNCED = "not synced yet: run mail-archive sync"
 
-#: What a node holds: its folder, its account, or None for a level with no folder of its own.
-type NodeData = Folder | Account | RetiredAccount | None
+#: What All Inboxes is called.
+ALL_INBOXES = "All Inboxes"
+
+#: What the views' level is called.
+VIEWS = "Views"
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,14 +79,63 @@ class AccountFolders:
         """The account's unread count: its INBOX's."""
         return next((folder.unread for folder in self.folders if folder.is_inbox), 0)
 
+    @property
+    def inbox(self) -> Folder | None:
+        """The account's INBOX, if it holds mail."""
+        return next((f for f in self.folders if f.is_inbox and f.source is not None), None)
+
+
+@dataclass(frozen=True, slots=True)
+class AllInboxes:
+    """All Inboxes (#12): each account's INBOX, a retired one's too, in one list.
+
+    Attributes:
+        inboxes: The INBOXes, in the sidebar's order of their accounts.
+    """
+
+    inboxes: tuple[Folder, ...]
+
+    @property
+    def source(self) -> Unified:
+        """What the list reads: the INBOXes' rows, merged newest first."""
+        return Unified(tuple(f.source for f in self.inboxes if f.source is not None))
+
+    @property
+    def unread(self) -> int:
+        """Their unread mail, added up."""
+        return sum(folder.unread for folder in self.inboxes)
+
+    def inbox_of(self, account: str | None) -> Folder | None:
+        """An account's INBOX among them."""
+        return next((folder for folder in self.inboxes if folder.account == account), None)
+
+
+def all_inboxes(accounts: Sequence[AccountFolders]) -> AllInboxes | None:
+    """All Inboxes of the sidebar's accounts.
+
+    Args:
+        accounts: The accounts, in the sidebar's order.
+
+    Returns:
+        Their INBOXes; None when none holds mail yet.
+    """
+    inboxes = tuple(entry.inbox for entry in accounts if entry.inbox is not None)
+    return AllInboxes(inboxes) if inboxes else None
+
+
+#: What a node holds: its folder, its account, All Inboxes, a view, or None for a level with no
+#: folder of its own.
+type NodeData = Folder | Account | RetiredAccount | AllInboxes | View | None
+
 
 class Sidebar(Tree[NodeData]):
-    """The accounts and their folder trees.
+    """The views, All Inboxes, and the accounts with their folder trees.
 
     Each node's data is its :class:`~mail_archive.core.listing.Folder`, its account's
     :class:`~mail_archive.config.Account`, a retired account's
-    :class:`~mail_archive.core.vault.RetiredAccount`, or None for a level that holds no folder
-    of its own. Moving the cursor onto a folder opens it.
+    :class:`~mail_archive.core.vault.RetiredAccount`, :class:`AllInboxes`, a
+    :class:`~mail_archive.core.views.View`, or None for a level that holds no folder of its own.
+    Moving the cursor onto a folder, All Inboxes, a view or an account opens it.
     """
 
     DEFAULT_CSS = """
@@ -101,6 +160,54 @@ class Sidebar(Tree[NodeData]):
             super().__init__()
             self.folder = folder
 
+    class InboxesOpened(Message):
+        """The cursor moved onto All Inboxes.
+
+        Attributes:
+            inboxes: All Inboxes.
+        """
+
+        def __init__(self, inboxes: AllInboxes) -> None:
+            """Make the message.
+
+            Args:
+                inboxes: All Inboxes.
+            """
+            super().__init__()
+            self.inboxes = inboxes
+
+    class ViewOpened(Message):
+        """The cursor moved onto a saved view.
+
+        Attributes:
+            view: The view.
+        """
+
+        def __init__(self, view: View) -> None:
+            """Make the message.
+
+            Args:
+                view: The view.
+            """
+            super().__init__()
+            self.view = view
+
+    class AccountOpened(Message):
+        """The cursor moved onto an account's own row.
+
+        Attributes:
+            account: The account's id.
+        """
+
+        def __init__(self, account: str) -> None:
+            """Make the message.
+
+            Args:
+                account: The account's id.
+            """
+            super().__init__()
+            self.account = account
+
     def __init__(self, **options: object) -> None:
         """Make an empty sidebar, which :meth:`fill` fills.
 
@@ -112,7 +219,9 @@ class Sidebar(Tree[NodeData]):
         self.guide_depth = 2
         self._folder_nodes: dict[tuple[str, str], TreeNode[NodeData]] = {}
         self._account_nodes: dict[str, TreeNode[NodeData]] = {}
-        self._shape: list[tuple[str, bool, tuple[str, ...]]] = []
+        self._view_nodes: dict[int, TreeNode[NodeData]] = {}
+        self._inboxes_node: TreeNode[NodeData] | None = None
+        self._shape: _Shape = ([], [], False)
 
     def process_label(self, label: str | Text) -> Text:
         """Take a label as plain text, never as markup (D20).
@@ -126,17 +235,28 @@ class Sidebar(Tree[NodeData]):
         text = Text(label) if isinstance(label, str) else label
         return text.split()[0] if text.plain else text
 
-    def fill(self, accounts: Sequence[AccountFolders]) -> None:
-        """Show the accounts and their folders, replacing what was shown.
+    def fill(self, accounts: Sequence[AccountFolders], views: Sequence[View] = ()) -> None:
+        """Show the views, All Inboxes, and the accounts and their folders, replacing what was
+        shown.
 
         Args:
             accounts: Each account with its folders, in the config file's order, then the
                 retired ones.
+            views: The saved views, in the order made.
         """
         self.clear()
         self._folder_nodes.clear()
         self._account_nodes.clear()
-        self._shape = _shape(accounts)
+        self._view_nodes.clear()
+        self._shape = _shape(accounts, views)
+        if views:
+            level = self.root.add(_level_label(VIEWS), None, expand=True)
+            for view in views:
+                self._view_nodes[view.id] = level.add_leaf(_view_label(view), view)
+        inboxes = all_inboxes(accounts)
+        self._inboxes_node = None
+        if inboxes is not None:
+            self._inboxes_node = self.root.add_leaf(_inboxes_label(inboxes), inboxes)
         if not accounts:
             self.root.add_leaf(Text("No accounts yet: add one with mail-archive account add"))
         for entry in accounts:
@@ -166,17 +286,26 @@ class Sidebar(Tree[NodeData]):
         for node in self._folder_nodes.values():
             node.allow_expand = bool(node.children)
 
-    def update(self, accounts: Sequence[AccountFolders]) -> None:
+    def update(self, accounts: Sequence[AccountFolders], views: Sequence[View] = ()) -> None:
         """Show the accounts' folders as read again, as after a sync: their unread counts in
-        place, so the cursor and the folds stay; or, when folders came or went, afresh.
+        place, so the cursor and the folds stay; or, when folders or views came, went or
+        changed, afresh.
 
         Args:
             accounts: Each account with its folders, in the config file's order, then the
                 retired ones.
+            views: The saved views, in the order made.
         """
-        if _shape(accounts) != self._shape:
-            self.fill(accounts)
+        if _shape(accounts, views) != self._shape:
+            self.fill(accounts, views)
             return
+        inboxes = all_inboxes(accounts)
+        node = self._inboxes_node
+        if node is not None and inboxes is not None and node.data != inboxes:
+            node.data = inboxes
+            node.set_label(_inboxes_label(inboxes))
+        for view in views:  # The same names, but perhaps another query.
+            self._view_nodes[view.id].data = view
         for entry in accounts:
             account = self._account_nodes[entry.id]
             label = _account_label(entry)
@@ -199,33 +328,82 @@ class Sidebar(Tree[NodeData]):
         if node is not None:
             self.call_after_refresh(self._move_to, node)
 
+    def show_inboxes(self) -> None:
+        """Move the cursor onto All Inboxes, open already, as :meth:`show_folder` does."""
+        if self._inboxes_node is not None:
+            self.call_after_refresh(self._move_to, self._inboxes_node)
+
+    def show_view(self, view: View) -> None:
+        """Move the cursor onto a view, open already, as :meth:`show_folder` does."""
+        node = self._view_nodes.get(view.id)
+        if node is not None:
+            self.call_after_refresh(self._move_to, node)
+
+    @property
+    def view(self) -> View | None:
+        """The view under the cursor, if it is on one."""
+        node = self.cursor_node
+        return node.data if node is not None and isinstance(node.data, View) else None
+
+    def on_account(self, account: str) -> bool:
+        """Whether the cursor is on an account's own row, which opens the account's last
+        folder and stays: the app then leaves it there as it reads the folder again.
+
+        Args:
+            account: The account's id.
+
+        Returns:
+            Whether it is.
+        """
+        node = self.cursor_node
+        data = node.data if node is not None else None
+        if isinstance(data, RetiredAccount):
+            return data.account == account
+        return isinstance(data, Account) and data.id == account
+
     def _move_to(self, node: TreeNode[NodeData]) -> None:
         """Move the cursor onto a node, unless it is there already."""
         if self.cursor_node is not node:
             self.move_cursor(node)
 
     def on_tree_node_highlighted(self, event: Tree.NodeHighlighted[NodeData]) -> None:
-        """Open a folder as the cursor lands on it."""
+        """Open a folder, All Inboxes, a view or an account as the cursor lands on it."""
         event.stop()
-        data = event.node.data
-        if isinstance(data, Folder) and data.source is not None:
-            self.post_message(self.Opened(data))
+        self._open(event.node.data)
 
     def on_tree_node_selected(self, event: Tree.NodeSelected[NodeData]) -> None:
-        """Choosing a folder, with Enter or a click, opens it too."""
+        """Choosing one, with Enter or a click, opens it too."""
         event.stop()
-        data = event.node.data
-        if isinstance(data, Folder) and data.source is not None:
-            self.post_message(self.Opened(data))
+        self._open(event.node.data)
+
+    def _open(self, data: NodeData) -> None:
+        """Say that what a node holds is to open."""
+        if isinstance(data, Folder):
+            if data.source is not None:
+                self.post_message(self.Opened(data))
+        elif isinstance(data, AllInboxes):
+            self.post_message(self.InboxesOpened(data))
+        elif isinstance(data, View):
+            self.post_message(self.ViewOpened(data))
+        elif isinstance(data, Account):
+            self.post_message(self.AccountOpened(data.id))
+        elif isinstance(data, RetiredAccount):
+            self.post_message(self.AccountOpened(data.account))
 
 
-def _shape(accounts: Sequence[AccountFolders]) -> list[tuple[str, bool, tuple[str, ...]]]:
-    """What the tree's nodes are: each account, retired or not, with its folders' names in
-    order."""
-    return [
+#: What the tree's nodes are: each account, retired or not, with its folders' names in order;
+#: each view's id and name; and whether All Inboxes shows.
+type _Shape = tuple[list[tuple[str, bool, tuple[str, ...]]], list[tuple[int, str]], bool]
+
+
+def _shape(accounts: Sequence[AccountFolders], views: Sequence[View]) -> _Shape:
+    """Describe the tree's nodes, so that a change to them fills it afresh."""
+    folders = [
         (entry.id, entry.retired, tuple(folder.name for folder in entry.folders))
         for entry in accounts
     ]
+    named = [(view.id, view.name) for view in views]
+    return folders, named, all_inboxes(accounts) is not None
 
 
 def _account_label(entry: AccountFolders) -> Text:
@@ -256,6 +434,19 @@ def _folder_label(folder: Folder) -> Text:
 def _level_label(name: str) -> Text:
     """Label a level of the tree that holds no folder of its own."""
     return Text(one_line(name), style="dim")
+
+
+def _inboxes_label(inboxes: AllInboxes) -> Text:
+    """Label All Inboxes: its name, and the INBOXes' unread mail."""
+    label = Text(ALL_INBOXES, style="bold")
+    if inboxes.unread:
+        label.append(f"  {inboxes.unread:,}", style="dim")
+    return label
+
+
+def _view_label(view: View) -> Text:
+    """Label a saved view: its name, from the vault, as plain text (D20)."""
+    return Text(one_line(view.name))
 
 
 class ScopeSwitch(Widget):

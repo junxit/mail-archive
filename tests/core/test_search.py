@@ -36,8 +36,11 @@ from mail_archive.core.search import (
     FlagTerm,
     FolderTerm,
     IndexProgress,
+    MeTerm,
+    NeedsReplyTerm,
     Query,
     QueryError,
+    RelativeDateTerm,
     StateTerm,
     TextTerm,
     index_body,
@@ -97,15 +100,30 @@ def test_words_and_phrases_match_anywhere() -> None:
         ("State:Only", StateTerm("only")),
         ("has:Attachment", AttachmentTerm()),
         ('is:"read"', FlagTerm("read")),
+        ("from:me", MeTerm(Field.FROM)),
+        ("to:me", MeTerm(Field.TO)),
+        ("TO:Me", MeTerm(Field.TO)),
+        ("from:meg", TextTerm(Field.FROM, "meg")),
+        ("subject:me", TextTerm(Field.SUBJECT, "me")),
+        ("is:needs-reply", NeedsReplyTerm()),
+        ("is:Needs-Reply", NeedsReplyTerm()),
+        ("after:30d", RelativeDateTerm(False, 30, "d")),
+        ("before:7d", RelativeDateTerm(True, 7, "d")),
+        ("after:2W", RelativeDateTerm(False, 2, "w")),
+        ("after:6m", RelativeDateTerm(False, 6, "m")),
+        ("before:1y", RelativeDateTerm(True, 1, "y")),
+        ("after:0d", RelativeDateTerm(False, 0, "d")),
     ],
 )
 def test_each_operator(text: str, term: object) -> None:
-    """Every operator of PLAN §4, with names and choices in any case, and quoted values."""
+    """Every operator of PLAN §4, with names and choices in any case, and quoted values; and
+    #12's values: me, is:needs-reply and a time ago."""
     assert terms(text) == (term,)
 
 
 def test_every_operator_is_tested() -> None:
-    """The operators are the ones above; #12 adds more."""
+    """The operators are the ones above; #12 gave from:, to:, is:, before: and after: more
+    values, not more operators."""
     assert set(OPERATORS) == {
         "from",
         "to",
@@ -130,6 +148,9 @@ def test_every_operator_is_tested() -> None:
         ("-has:attachment", AttachmentTerm(negated=True)),
         ("-in:trash", FolderTerm("trash", negated=True)),
         ("-after:2026-01-01", DateTerm(False, date(2026, 1, 1), negated=True)),
+        ("-from:me", MeTerm(Field.FROM, negated=True)),
+        ("-is:needs-reply", NeedsReplyTerm(negated=True)),
+        ("-before:7d", RelativeDateTerm(True, 7, "d", negated=True)),
         ("--x", TextTerm(Field.ANY, "-x", negated=True)),
         ("--", TextTerm(Field.ANY, "-", negated=True)),
     ],
@@ -166,12 +187,17 @@ def test_a_colon_after_anything_but_letters_is_text() -> None:
         ("re:lunch", "there's no operator re: (at character 1)", 0),
         ("foo:bar", 'put it in quotes: "foo:bar"', 0),
         ("is:unred", 'is: can\'t be "unred"; it takes is:unread, is:read, is:starred', 0),
+        ("is:needs", "is:starred, is:needs-reply", 0),
         ("state:archived", "it takes state:server, state:vault, state:only, state:backup", 0),
         ("has:pdf", 'has: can\'t be "pdf"; it takes has:attachment', 0),
         ("before:yesterday", "before: needs a day written YYYY-MM-DD, such as before:2026-0", 0),
         ("after:2026-02-30", 'not "2026-02-30"', 0),
         ("after:2026-1-5", 'not "2026-1-5"', 0),
         ("after:26-01-05", 'not "26-01-05"', 0),
+        ("after:30", "or a time ago in days, weeks, months or years, such as after:30d", 0),
+        ("after:30h", 'not "30h"', 0),
+        ("before:-7d", 'not "-7d"', 0),
+        ("after:1234567d", 'not "1234567d"', 0),
         ('re:"lunch"', "there's no operator re: (at character 1)", 0),
         ('re:"lunch"', 'put it in quotes: "re:lunch"', 0),
         ('x foo:"a b"', 'put it in quotes: "foo:a b"', 2),
@@ -364,6 +390,52 @@ def test_dates_are_the_days_the_server_received_mail_in_the_local_time_zone(box:
     west = timezone(timedelta(hours=-10))
     assert subjects(box, "after:2026-09-24 before:2026-09-25", tz=west) == [NOTES]
     assert subjects(box, "-after:2026-09-24", tz=UTC) == [MENU, INVOICE_SUBJECT]
+
+
+def test_a_time_ago_is_the_day_that_long_before_today(box: Mailbox) -> None:
+    """after:2d and before:2d are the day two days before the search's today, in its time
+    zone, taken as a day written out is (#12); they move on with the clock."""
+    now = DAY + timedelta(days=2)  # 2026-09-26, 07:30 UTC.
+    for ago, day in (("2d", "2026-09-24"), ("3d", "2026-09-23"), ("1w", "2026-09-19")):
+        for operator in ("after", "before", "-after"):
+            assert subjects(box, f"{operator}:{ago}", tz=UTC, now=now) == subjects(
+                box, f"{operator}:{day}", tz=UTC
+            ), (operator, ago)
+    assert subjects(box, "after:0d", tz=UTC, now=now) == [ODD]  # Today: the 26th.
+    assert subjects(box, "after:1d before:0d", tz=UTC, now=now) == [NOTES]
+    assert subjects(box, "after:0d", tz=UTC, now=now + timedelta(days=1)) == []
+    # Days start in the search's time zone: ten hours west of Greenwich, the 25th starts at
+    # 10:00 UTC, after the notes came in.
+    west = timezone(timedelta(hours=-10))
+    noon = datetime(2026, 9, 26, 12, 0, tzinfo=UTC)
+    assert subjects(box, "after:1d", tz=UTC, now=noon) == [ODD, NOTES]
+    assert subjects(box, "after:1d", tz=west, now=noon) == [ODD]
+    assert subjects(box, "after:1m", tz=UTC, now=now) == subjects(box, "after:2026-08-26", tz=UTC)
+    assert subjects(box, "after:1y", tz=UTC, now=now) == subjects(box, "-zzzzqq")
+    assert subjects(box, "before:999999y", tz=UTC, now=now) == []
+
+
+@pytest.mark.parametrize(
+    ("today", "count", "unit", "day"),
+    [
+        (date(2026, 9, 26), 30, "d", date(2026, 8, 27)),
+        (date(2026, 9, 26), 2, "w", date(2026, 9, 12)),
+        (date(2026, 3, 31), 1, "m", date(2026, 2, 28)),
+        (date(2024, 3, 31), 1, "m", date(2024, 2, 29)),
+        (date(2026, 1, 15), 13, "m", date(2024, 12, 15)),
+        (date(2024, 2, 29), 1, "y", date(2023, 2, 28)),
+        (date(2026, 9, 26), 0, "y", date(2026, 9, 26)),
+        (date(2026, 9, 26), 999999, "d", date.min),
+        (date(2026, 9, 26), 3000, "y", date.min),
+        (date(2026, 9, 26), 999999, "m", date.min),
+    ],
+)
+def test_months_and_years_ago_go_by_the_calendar(
+    today: date, count: int, unit: str, day: date
+) -> None:
+    """A month ago is the same day last month, or its last day; past the first day Python
+    holds, the first day."""
+    assert search_module._ago(today, count, unit) == day
 
 
 def test_states_in_a_query(box: Mailbox) -> None:

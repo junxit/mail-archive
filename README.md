@@ -160,16 +160,33 @@ uv run python -m mail_archive
 
 The TUI:
 
-- **Three panes.** On the left, each account with its color and its INBOX's unread count, its
-  folders with theirs, and under them the scope switch. In the middle, the open folder's mail,
-  newest first, two lines a message: where it lives (the glyphs under Search, below), the backup
-  dot, the sender, a star, the date, then the subject and `@` for an attachment. Above it, the
-  folder's counts: "57 emails · in your vault 10/57", with a bar, its only copies, and, when its
-  states may be out of date, how old they are ("as of 9:14 AM"). On the right, the reader (below).
-  A demo run says `DEMO` at the top.
+- **Three panes.** On the left, your saved views, All Inboxes, then each account with its color
+  and its INBOX's unread count, its folders with theirs, and under them the scope switch. In the
+  middle, the open folder's mail, newest first, two lines a message: where it lives (the glyphs
+  under Search, below), the backup dot, the sender, a star, the date, then the subject and `@`
+  for an attachment. Above it, the folder's counts: "57 emails · in your vault 10/57", with a
+  bar, its only copies, and, when its states may be out of date, how old they are
+  ("as of 9:14 AM"). On the right, the reader (below). A demo run says `DEMO` at the top.
 - **What it shows** is what the last sync and archive saved, the TUI's or `mail-archive`'s. On
   Gmail, INBOX, Sent, Drafts, Important, Starred and your labels list All Mail's mail by its
   labels, as Gmail does.
+- **All Inboxes** (`g a`, or in the sidebar) lists every account's INBOX as one, newest first,
+  each message where it lives and marked under that with its account's color (a muted one for a
+  retired account). Its counts add the inboxes' up. Search results and saved views mark their
+  messages the same way.
+- **Where you left it.** The TUI opens in the last folder you opened: All Inboxes and saved views
+  aren't kept, so after them it opens the folder before them. Moving the sidebar's cursor onto
+  an account's own row opens the folder you last used in that account, the cursor staying on the
+  row. Both are kept in `cache.db` on this machine; with none kept, the TUI opens the first
+  INBOX.
+- **Saved views** are named searches, listed under Views in the sidebar: the cursor on one
+  shows what its query finds now, as a search does, and it runs again as mail comes in. You
+  start with Needs reply (`is:needs-reply after:30d`), Starred (`is:starred`) and Attachments
+  (`has:attachment`). `N` saves a new one, from the search shown or a query you type; `E` renames
+  or changes the one shown or under the sidebar's cursor, or deletes it, once you press Delete
+  twice. Views are kept in the vault's `vault.db`, so they come along when the vault is copied
+  to another machine; saving one before your first archive makes the vault, as that archive
+  would.
 - **Retired accounts**, which `account remove` took out while your vault held their mail (see
   Account ids never change, below), come after the others, marked `retired`, with the folders
   your vault holds their mail from. That mail opens from the vault: nothing logs in to their
@@ -294,9 +311,12 @@ The TUI:
 | `esc` | Clear the selection; with none, close the search. Below 100 columns, go back from the reader to the list | `clear` |
 | `e` | Archive the message or the selection; in the sidebar, the folder or account | `archive` |
 | `/` | Search all your mail | `search` |
+| `N` | Save a view: the search shown, or a new query | `new_view` |
+| `E` | Edit or delete the view shown or under the sidebar's cursor | `edit_view` |
 | `ctrl+r` | Sync every account now | `sync` |
 | `ctrl+x` | Stop the archive or sync that is running | `cancel` |
-| `g i`, `g s`, `g d` | Go to the account's Inbox, Sent or Drafts: `g`, then the second key within a second; the status bar shows the `g` meanwhile | `go_to_inbox`, `go_to_sent`, `go_to_drafts` |
+| `g i`, `g s`, `g d` | Go to the account's Inbox, Sent or Drafts: `g`, then the second key within a second; the status bar shows the `g` meanwhile. In All Inboxes, the account of the message under the cursor | `go_to_inbox`, `go_to_sent`, `go_to_drafts` |
+| `g a` | Go to All Inboxes | `all_inboxes` |
 | `z` | Scope: All, Server, Vault | `scope` |
 | `tab`, `shift+tab`, `h`, `l` | The next or previous pane; the pane to the left or right | `next_pane`, `previous_pane`, `left_pane`, `right_pane` |
 | `\` | Show or hide the sidebar | `toggle_sidebar` |
@@ -536,11 +556,14 @@ Every term must match. A term matches inside words, and ignores case and accents
 |---|---|
 | `word`, `"a phrase"` | Anywhere: the subject, the sender's and recipients' names and addresses, and the body of archived mail |
 | `from:x`, `to:x`, `subject:x` | In that field; `to:` covers Cc too. The value can be a quoted phrase: `from:"Ines Moreau"` |
+| `from:me`, `to:me` | From, or to (To or Cc), one of your addresses: each account's `email` in the config file |
 | `has:attachment` | Mail with an attachment |
 | `is:unread`, `is:read`, `is:starred` | Its flags; for mail only in your vault, the flags in its file's name |
+| `is:needs-reply` | Mail to you, not from you, outside Junk and Trash, with no later message from you in its conversation: your reply in Sent counts, archived or not, and so does one since deleted, but never a draft |
 | `state:server`, `state:vault`, `state:only`, `state:backup` | Where it lives (above). `-state:server` is everything in your vault |
 | `in:FOLDER` | A folder, by name in any case. `inbox`, `sent`, `drafts`, `trash`, `junk` or `spam`, `archive` and `all` also name the folder of that use, and on Gmail a label: `in:inbox`, `in:receipts` |
 | `after:YYYY-MM-DD`, `before:YYYY-MM-DD` | By the day the server received it, in your time zone; `after:` includes its day, `before:` doesn't |
+| `after:30d`, `before:2w`, `after:6m`, `before:1y` | The same, by the day that many days, weeks, months or years before today: `after:0d` is today |
 | `-term` | Leaves out what the term matches |
 
 - **Quote the query in the shell** when it holds spaces or quotes, as above. Otherwise the shell's
@@ -775,7 +798,7 @@ Logs go to the `logs/` folder of the app data directory:
 
 | Path | What it holds |
 |---|---|
-| `cache.db` | Each account's folders and the headers of their messages: senders, subjects, dates, flags and Gmail labels; only the size and Message-ID of a message whose headers can't be read. The sha256 of each message sync fetched to match archived mail by its bytes, so it never fetches one twice. The search index over them and over the text of archived mail, with the headers of each archived file. The index takes about four times the text it holds: for generated mail, about 70 MiB for the bodies of 30,000 archived messages and 20 MiB for the headers of 50,000; long real mail takes more. The TUI's state on this machine: the scope switch as you left it. SQLite, in WAL mode |
+| `cache.db` | Each account's folders and the headers of their messages: senders, subjects, dates, flags and Gmail labels; only the size and Message-ID of a message whose headers can't be read. The sha256 of each message sync fetched to match archived mail by its bytes, so it never fetches one twice. The search index over them and over the text of archived mail, with the headers of each archived file. The index takes about four times the text it holds: for generated mail, about 70 MiB for the bodies of 30,000 archived messages and 20 MiB for the headers of 50,000; long real mail takes more. The TUI's state on this machine: the scope switch, and the folder you last used in each account, as you left them. SQLite, in WAL mode |
 | `bodies/` | The On Demand cache: each message the reader fetched from a server, one file each, named by a hash, readable by you alone. The least recently read go first once it holds `body_cache_mb` (500 MB by default). It is never a vault copy: mail only here is server only |
 | `locks/<account>.lock` | One empty file per account, which a running sync locks so that no second sync of that account starts |
 | `locks/vault-<id>.lock` | One empty file per vault, which `archive`, `doctor` and `rebuild-index` lock while they run |
@@ -843,10 +866,11 @@ can be on an external drive. Unlike the header cache, it is not disposable.
 - **`vault.db`** records where each file came from (account, folder, UIDVALIDITY, UID, and on
   Gmail the message's id and labels), its checksum and when it was archived, and when a complete
   sweep found its message gone from the server (`server_gone_at`); the ids of accounts removed
-  while their mail is here (see Account ids never change, below); and the journal of every
-  archive, written before it starts, so an interrupted one can be finished. It uses a rollback
-  journal rather than WAL, so it stays safe on an external or network drive. A column for the
-  backup drive's verified copy, `backed_up_at`, waits for the backup mirror of a later version.
+  while their mail is here (see Account ids never change, below); your saved views; and the
+  journal of every archive, written before it starts, so an interrupted one can be finished. It
+  uses a rollback journal rather than WAL, so it stays safe on an external or network drive. A
+  column for the backup drive's verified copy, `backed_up_at`, waits for the backup mirror of a
+  later version.
 - **External drives.** The vault is made only in a directory that is new or empty, and only when
   the directory above it exists. So if the vault is on a drive that isn't connected, archive says
   so instead of quietly making a new vault on your internal disk. What macOS or Linux puts in a
@@ -1070,7 +1094,7 @@ mail-archive/
 │   │   ├── jobs.py      the job journal, and the archive job
 │   │   ├── links.py     after a sweep, links archived mail to the server's by its bytes
 │   │   ├── live.py      live updates: IDLE on each account's background connection, which sweeps borrow
-│   │   ├── listing.py   the TUI's message list: a folder's mail a page at a time, by scope, or a search's
+│   │   ├── listing.py   the TUI's message list: a folder's mail, or All Inboxes', a page at a time, by scope, or a search's
 │   │   ├── locks.py     lock files that keep two runs of the same work apart
 │   │   ├── logs.py      log files and address hashing
 │   │   ├── migrations/  the databases' schemas, as numbered SQL files: cache/ and vault/
@@ -1081,7 +1105,8 @@ mail-archive/
 │   │   ├── state.py     where each message lives: server only, in your vault, only copy, backup
 │   │   ├── sync.py      sync: the header cache, complete sweeps and the per-account lock
 │   │   ├── text.py      safe_text() and safe_line(), which make mail and server text safe to print
-│   │   └── vault.py     the vault: file and folder names, safe writes, doctor, rebuild-index
+│   │   ├── vault.py     the vault: file and folder names, safe writes, doctor, rebuild-index
+│   │   └── views.py     saved views: named searches, kept in vault.db
 │   ├── demo/
 │   │   ├── fake_server.py  an in-memory IMAP server, for tests and --demo
 │   │   ├── generator.py    synthetic mail for the tests, benchmarks and demo mailbox
@@ -1104,7 +1129,8 @@ mail-archive/
 │       ├── widgets/     the sidebar, the search box, the message list and its header, the
 │       │                reader and a message's body with its folds, the status bar
 │       └── screens/     the keys screen (?), the settings (,) and the add-account form; a
-│                        message's links, its source, and saving an attachment
+│                        message's links, its source, and saving an attachment; and the form
+│                        that saves a view (N, E)
 ├── tests/               pytest suite: core/, demo/, tui/, the IMAP contract suite in contract/, the benchmarks in bench/, and the Dovecot harness in integration/
 ├── docs/                design and decisions
 ├── .github/             CI workflow and Dependabot configuration

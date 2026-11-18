@@ -55,6 +55,23 @@ def test_each_entry_has_a_key_of_its_own(cache: sqlite3.Connection) -> None:
     assert ui_state.get(cache, "last_folder:retired") is None
 
 
+def test_each_accounts_last_folder_and_the_last_account_are_read_back(
+    cache: sqlite3.Connection,
+) -> None:
+    """Keeping a folder keeps it as its account's last, and its account as the one last used;
+    nothing kept reads as none (#12)."""
+    assert ui_state.last_folders(cache) == (None, {})
+    ui_state.keep_folder(cache, "work", "Receipts/2026")
+    ui_state.keep_folder(cache, "personal", "[Gmail]/Sent Mail")
+    ui_state.keep_folder(cache, "work", "INBOX")
+    ui_state.keep_scope(cache, Scope.VAULT)
+    assert ui_state.last_folders(cache) == (
+        "work",
+        {"work": "INBOX", "personal": "[Gmail]/Sent Mail"},
+    )
+    assert ui_state.saved_scope(cache) is Scope.VAULT
+
+
 def test_a_table_that_cant_be_read_raises_for_the_caller(cache: sqlite3.Connection) -> None:
     """Reading or keeping fails with sqlite3's error, which the TUI logs and doesn't show."""
     cache.execute("DROP TABLE ui_state")
@@ -62,4 +79,8 @@ def test_a_table_that_cant_be_read_raises_for_the_caller(cache: sqlite3.Connecti
         ui_state.saved_scope(cache)
     with pytest.raises(sqlite3.OperationalError):
         ui_state.keep_scope(cache, Scope.VAULT)
+    with pytest.raises(sqlite3.OperationalError):
+        ui_state.last_folders(cache)
+    with pytest.raises(sqlite3.OperationalError):
+        ui_state.keep_folder(cache, "work", "INBOX")
     assert not cache.in_transaction

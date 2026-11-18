@@ -62,6 +62,7 @@ from tomlkit.toml_document import TOMLDocument
 
 from mail_archive.core.db import DatabaseError
 from mail_archive.core.files import write_atomically
+from mail_archive.core.identity import normalize_address
 from mail_archive.core.text import safe_line
 from mail_archive.core.vault import (
     DB_FILE,
@@ -245,6 +246,18 @@ class Config:
     def body_cache_bytes(self) -> int:
         """The On Demand cache's limit, in bytes."""
         return self.body_cache_mb * 1000 * 1000
+
+    @property
+    def addresses(self) -> frozenset[str]:
+        """My addresses: what search's ``from:me``, ``to:me`` and ``is:needs-reply`` take as
+        me (#12). Each account's address, as
+        :func:`~mail_archive.core.identity.normalize_address` writes it; #18 adds each
+        identity's here."""
+        return frozenset(
+            address
+            for address in (normalize_address(account.email) for account in self.accounts)
+            if address is not None
+        )
 
 
 @dataclass(frozen=True, kw_only=True)

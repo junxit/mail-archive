@@ -49,8 +49,15 @@ list uses it only when no neighbouring page is at hand.
 agree. **Text** in a row (senders, subjects, folder names) is untrusted (D20): the TUI renders it
 through ``safe_line()``, as Rich ``Text``.
 
+**Unified lists** (:class:`Unified`, #12) list folders of several accounts as one, such as
+All Inboxes, each account's INBOX: a query across them, never a copy. Each folder's sides are
+read as on their own, and merged in the list's order, so a page costs about what it does for
+one folder of each, and each row keeps its own state and says its account
+(:attr:`Row.account`).
+
 **Search results** (:func:`found`) are a search's hits read as rows, which the TUI's list shows
-in place of a folder's (#29); :func:`rows` reads any rows by their places.
+in place of a folder's (#29); :func:`rows` reads any rows by their places. A saved view (#12)
+is a search.
 
 **Conversations (#10).** With ``conversations``, a folder lists each conversation once, at its
 newest row there in the scope, which carries the conversation's messages
@@ -80,7 +87,7 @@ import re
 import sqlite3
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
-from datetime import tzinfo
+from datetime import datetime, tzinfo
 from enum import StrEnum
 from typing import NamedTuple
 
@@ -163,6 +170,22 @@ class Source:
     retired: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class Unified:
+    """Folders listed as one, in the list's order across them: All Inboxes (#12), each
+    account's INBOX.
+
+    Each folder gives the rows it lists on its own, in the scope: its conversations once each,
+    or, for a retired account's (D7), each message on its own. An account's conversations
+    stay in its account, so each account has one folder here at most.
+
+    Attributes:
+        sources: The folders, an account each.
+    """
+
+    sources: tuple[Source, ...]
+
+
 @dataclass(frozen=True, slots=True, order=True)
 class Edge:
     """A row's place in the list's order.
@@ -208,6 +231,8 @@ class Row:
             None). Untrusted text (D20).
         place: The folder a conversation's message is in, which may be another than the
             list's, as :func:`conversation_rows` reads it; else None. Untrusted text.
+        account: Its account's id, which a unified list's rows each show (#12); None for a
+            row made by hand.
     """
 
     kind: int
@@ -225,6 +250,7 @@ class Row:
     members: tuple[Edge, ...] = ()
     senders: tuple[tuple[str | None, str | None], ...] = ()
     place: str | None = None
+    account: str | None = None
 
     @property
     def edge(self) -> Edge:
@@ -577,6 +603,21 @@ def _grouped(source: Source, conversations: bool) -> bool:
     return conversations and not source.retired
 
 
+def _sources(listed: Source | Unified) -> tuple[Source, ...]:
+    """The folders a list reads: a folder, or each of a unified list's."""
+    return listed.sources if isinstance(listed, Unified) else (listed,)
+
+
+def _listed_sides(listed: Source | Unified, scope: Scope, conversations: bool) -> list[_Side]:
+    """The sides a folder, or a unified list, reads in a scope: each folder's, server first,
+    with its conversations once each unless its account is retired."""
+    return [
+        side
+        for source in _sources(listed)
+        for side in _sides(source, scope, conversations=_grouped(source, conversations))
+    ]
+
+
 # --- Keyset pages -------------------------------------------------------------------------------
 
 
@@ -749,6 +790,29 @@ def _merge_before(
     return nearest[::-1]
 
 
+#: A named parameter in a side's SQL, such as ``:server_folder``.
+_PARAMETER = re.compile(r":([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _numbered(side: _Side, number: int) -> _Side:
+    """Give a side's parameters names of its own, ending in its number, so that the sides of a
+    unified list, whose folders' parameters share names, can be read in one statement."""
+
+    def rename(sql: str) -> str:
+        return _PARAMETER.sub(
+            lambda found: f":{found[1]}_{number}" if found[1] in side.params else found[0], sql
+        )
+
+    return _Side(
+        side.kind,
+        rename(side.rows),
+        rename(side.where),
+        {f"{name}_{number}": value for name, value in side.params.items()},
+        rename(side.leader),
+        None if side.key is None else rename(side.key),
+    )
+
+
 def _at(
     cache: sqlite3.Connection, sides: Sequence[_Side], size: Size, offset: int, limit: int
 ) -> list[Edge]:
@@ -759,12 +823,13 @@ def _at(
     """
     if not sides:
         return []
+    merged = [_numbered(side, number) for number, side in enumerate(sides)]
     if offset < size.dated:
         parts = [
             f"SELECT {side.kind} AS kind, {side.alias}.id AS id, "  # noqa: S608 - constants
             f"{side.alias}.internal_date AS date FROM {side.rows} "
             f"WHERE {side.where} AND {side.alias}.internal_date IS NOT NULL AND {side.leader}"
-            for side in sides
+            for side in merged
         ]
         order = "date DESC, kind ASC, id DESC"
         skip = offset
@@ -773,12 +838,12 @@ def _at(
             f"SELECT {side.kind} AS kind, {side.alias}.id AS id, NULL AS date "  # noqa: S608
             f"FROM {side.rows} WHERE {side.where} AND {side.alias}.internal_date IS NULL "
             f"AND {side.leader}"
-            for side in sides
+            for side in merged
         ]
         order = "kind ASC, id DESC"
         skip = offset - size.dated
     params: dict[str, object] = {}
-    for side in sides:
+    for side in merged:
         params.update(side.params)
     statement = (
         " UNION ALL ".join(parts) + f" ORDER BY {order} LIMIT :limit OFFSET :offset"  # noqa: S608
@@ -792,7 +857,7 @@ def _at(
 
 def page(
     cache: sqlite3.Connection,
-    source: Source,
+    source: Source | Unified,
     scope: Scope,
     *,
     after: Edge | None = None,
@@ -810,7 +875,7 @@ def page(
     Args:
         cache: The header cache, with ``vault.db`` attached
             (:func:`~mail_archive.core.state.attach_vault`).
-        source: The folder.
+        source: The folder, or a unified list of folders (#12).
         scope: Which of its rows.
         after: Read the rows after this edge.
         before: Read the rows before this edge: the page that ends just before it.
@@ -833,8 +898,7 @@ def page(
         raise ValueError("a page starts after an edge, ends before one, or is at an offset")
     if limit < 1 or (offset is not None and offset < 0):
         raise ValueError(f"no page with limit {limit} and offset {offset}")
-    conversations = _grouped(source, conversations)
-    sides = _sides(source, scope, conversations=conversations)
+    sides = _listed_sides(source, scope, conversations)
     with read_transaction(cache):
         if before is not None:
             edges = _merge_before(cache, sides, before, limit)
@@ -849,7 +913,7 @@ def page(
 
 def last_page(
     cache: sqlite3.Connection,
-    source: Source,
+    source: Source | Unified,
     scope: Scope,
     *,
     limit: int = PAGE,
@@ -859,7 +923,7 @@ def last_page(
 
     Args:
         cache: The header cache, with ``vault.db`` attached.
-        source: The folder.
+        source: The folder, or a unified list of folders.
         scope: Which of its rows.
         limit: The most rows.
         conversations: List each conversation once, as :func:`page` does.
@@ -867,21 +931,24 @@ def last_page(
     Returns:
         The rows, in order.
     """
-    conversations = _grouped(source, conversations)
-    sides = _sides(source, scope, conversations=conversations)
+    sides = _listed_sides(source, scope, conversations)
     with read_transaction(cache):
         found = _rows(cache, _merge_before(cache, sides, None, limit))
         return _with_conversations(cache, found, source) if conversations else found
 
 
 def size(
-    cache: sqlite3.Connection, source: Source, scope: Scope, *, conversations: bool = False
+    cache: sqlite3.Connection,
+    source: Source | Unified,
+    scope: Scope,
+    *,
+    conversations: bool = False,
 ) -> Size:
     """Count a folder's rows in a scope, the list's length.
 
     Args:
         cache: The header cache, with ``vault.db`` attached.
-        source: The folder.
+        source: The folder, or a unified list of folders.
         scope: Which of its rows.
         conversations: Count each conversation once, as :func:`page` lists them.
 
@@ -889,7 +956,7 @@ def size(
         How many rows it lists, and how many of them are dated.
     """
     with read_transaction(cache):
-        return _size(cache, _sides(source, scope, conversations=_grouped(source, conversations)))
+        return _size(cache, _listed_sides(source, scope, conversations))
 
 
 def _size(cache: sqlite3.Connection, sides: Sequence[_Side]) -> Size:
@@ -946,6 +1013,7 @@ class _Fields(NamedTuple):
     unread: bool
     starred: bool
     attachment: bool
+    account: str
 
 
 def _flags(flags: str | None) -> tuple[bool, bool]:
@@ -995,31 +1063,35 @@ def _rows(cache: sqlite3.Connection, edges: Sequence[Edge]) -> list[Row]:
         statement = f"""
             SELECT s.id, s.internal_date, coalesce(s.from_name, b.from_name),
                 coalesce(s.from_address, b.from_address), coalesce(s.subject, b.subject),
-                s.flags, coalesce(s.has_attachment, b.has_attachment, 0)
+                s.flags, coalesce(s.has_attachment, b.has_attachment, 0), s.account
             FROM server_messages s
                 LEFT JOIN bodies b ON s.unreadable_headers = 1 AND {_SERVER_BODY}
             WHERE s.id IN (SELECT value FROM json_each(?))
             """  # noqa: S608 - built from constants
-        for row_id, date, name, address, subject, flags, attachment in cache.execute(
+        for row_id, date, name, address, subject, flags, attachment, account in cache.execute(
             statement, (json.dumps(server_ids),)
         ):
             unread, starred = _flags(flags)
-            fields = _Fields(date, name, address, subject, unread, starred, bool(attachment))
+            fields = _Fields(
+                date, name, address, subject, unread, starred, bool(attachment), account
+            )
             found[SERVER, row_id] = fields
     if vault_ids:
         statement = f"""
             SELECT v.id, coalesce(v.internal_date, o.internal_date, b.date),
                 coalesce(b.from_name, o.from_name), coalesce(b.from_address, o.from_address),
                 coalesce(b.subject, o.subject), v.file_name,
-                coalesce(b.has_attachment, o.has_attachment, 0)
+                coalesce(b.has_attachment, o.has_attachment, 0), v.account
             FROM {VAULT_SCHEMA}.messages v {_VAULT_JOINS}
             WHERE v.id IN (SELECT value FROM json_each(?))
             """  # noqa: S608 - built from constants
-        for row_id, date, name, address, subject, file_name, attachment in cache.execute(
+        for row_id, date, name, address, subject, file_name, attachment, account in cache.execute(
             statement, (json.dumps(vault_ids),)
         ):
             unread, starred = _file_flags(file_name)
-            fields = _Fields(date, name, address, subject, unread, starred, bool(attachment))
+            fields = _Fields(
+                date, name, address, subject, unread, starred, bool(attachment), account
+            )
             found[VAULT, row_id] = fields
     states = {(SERVER, key): state for key, state in server_row_states(cache, server_ids).items()}
     states |= {(VAULT, key): state for key, state in vault_row_states(cache, vault_ids).items()}
@@ -1030,7 +1102,8 @@ def _rows(cache: sqlite3.Connection, edges: Sequence[Edge]) -> list[Row]:
         state = states.get(key)
         if fields is None or state is None:
             continue
-        rows.append(Row(edge.kind, edge.id, edge.date, *fields, state=state))
+        *shown, account = fields
+        rows.append(Row(edge.kind, edge.id, edge.date, *shown, state=state, account=account))
     return rows
 
 
@@ -1142,11 +1215,17 @@ def _conversations(
     return result
 
 
-def _with_conversations(cache: sqlite3.Connection, found: list[Row], source: Source) -> list[Row]:
-    """Give each row its conversation: its thread, the thread's messages and their senders."""
+def _with_conversations(
+    cache: sqlite3.Connection, found: list[Row], listed: Source | Unified
+) -> list[Row]:
+    """Give each row its conversation: its thread, the thread's messages and their senders; but
+    a retired account's rows, which stand for one message each (D7). Each folder's own copy of
+    a message stands for it."""
+    folders = {source.account: source for source in _sources(listed) if not source.retired}
+    grouped = [row for row in found if row.account in folders]
     threads: dict[tuple[int, int], int] = {}
-    server_ids = [row.id for row in found if row.kind == SERVER]
-    vault_ids = [row.id for row in found if row.kind == VAULT]
+    server_ids = [row.id for row in grouped if row.kind == SERVER]
+    vault_ids = [row.id for row in grouped if row.kind == VAULT]
     if server_ids:
         for row_id, thread in cache.execute(
             "SELECT id, thread FROM server_messages "
@@ -1163,7 +1242,14 @@ def _with_conversations(cache: sqlite3.Connection, found: list[Row], source: Sou
         for row_id, thread in cache.execute(statement, (json.dumps(vault_ids),)):
             if thread is not None:
                 threads[VAULT, row_id] = thread
-    members = _conversations(cache, threads.values(), source.server_folder)
+    by_account: dict[str, list[int]] = {}
+    for row in grouped:
+        thread = threads.get((row.kind, row.id))
+        if thread is not None and row.account is not None:
+            by_account.setdefault(row.account, []).append(thread)
+    members: dict[int, _Members] = {}
+    for account, ids in by_account.items():
+        members |= _conversations(cache, ids, folders[account].server_folder)
     shown = []
     for row in found:
         thread = threads.get((row.kind, row.id))
@@ -1268,9 +1354,11 @@ def found(
     account: str | None = None,
     limit: int = PAGE,
     tz: tzinfo | None = None,
+    me: Iterable[str] = (),
+    now: datetime | None = None,
 ) -> Found:
     """Run a search (:func:`~mail_archive.core.search.search`), and read its hits as the list's
-    rows, on one snapshot.
+    rows, on one snapshot. A saved view (#12) runs this way too.
 
     Args:
         cache: The header cache, with ``vault.db`` attached.
@@ -1278,6 +1366,8 @@ def found(
         account: Only this account's mail; None for every account's.
         limit: The most rows.
         tz: The time zone of ``before:`` and ``after:`` days; None for the local one.
+        me: My addresses, for ``from:me``, ``to:me`` and ``is:needs-reply``.
+        now: The time a time ago, such as ``after:30d``, counts back from; None for now.
 
     Returns:
         The rows, newest first, with where each is.
@@ -1286,7 +1376,7 @@ def found(
         QueryError: If the query can't be read.
     """
     with read_transaction(cache):
-        results = search(cache, query, account=account, limit=limit, tz=tz)
+        results = search(cache, query, account=account, limit=limit, tz=tz, me=me, now=now)
         places = {
             (SERVER if hit.kind == "server" else VAULT, hit.id): (hit.account, hit.folder)
             for hit in results.hits
@@ -1363,7 +1453,49 @@ def _people(names: str | None, addresses: str | None) -> tuple[tuple[str | None,
 # --- The header's counts ------------------------------------------------------------------------
 
 
-def header(cache: sqlite3.Connection, source: Source) -> Header:
+def header(cache: sqlite3.Connection, source: Source | Unified) -> Header:
+    """Count where a folder's mail lives, for the list's header: "in your vault 790/812"; or a
+    unified list's (#12), its folders' counts added up, on one snapshot.
+
+    A unified list's counts are as stale as its stalest folder's: they say "as of" the oldest
+    sync of them, and are stale when any folder's are, or any account's sweep doesn't stand.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached.
+        source: The folder, or the unified list.
+
+    Returns:
+        The counts, and the account's last sweep; a unified list's sweep is the first of its
+        accounts' that doesn't stand, else the oldest.
+    """
+    if not isinstance(source, Unified):
+        return _header(cache, source)
+    with read_transaction(cache):
+        headers = [_header(cache, each) for each in source.sources]
+    if not headers:
+        return Header(FolderCounts("", ""), None)
+    dates = [each.counts.as_of for each in headers if each.counts.as_of is not None]
+    counts = FolderCounts(
+        "",
+        "",
+        sum(each.counts.messages for each in headers),
+        sum(each.counts.in_vault for each in headers),
+        sum(each.counts.backed_up for each in headers),
+        sum(each.counts.only_copy for each in headers),
+        sum(each.counts.unconfirmed for each in headers),
+        min(dates) if dates else None,
+        any(each.stale for each in headers),
+    )
+    swept = [each.sweep for each in headers]
+    standing = [sweep for sweep in swept if sweep is not None and sweep.complete]
+    sweep = next(
+        (sweep for sweep in swept if sweep is None or not sweep.complete),
+        min(standing, key=lambda each: each.completed_at or 0) if standing else None,
+    )
+    return Header(counts, sweep)
+
+
+def _header(cache: sqlite3.Connection, source: Source) -> Header:
     """Count where a folder's mail lives, for the list's header: "in your vault 790/812".
 
     The counts are :func:`~mail_archive.core.state.folder_counts`'s, for one folder or Gmail
