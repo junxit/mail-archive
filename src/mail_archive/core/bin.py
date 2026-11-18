@@ -1197,6 +1197,10 @@ def _prune(vault: Vault, entry: Entry) -> None:
 def check(vault: Vault, vault_db: sqlite3.Connection) -> BinCheck:
     """Check the bin's entries against its files, for ``doctor``: it only reads.
 
+    A file under ``.bin/`` is an entry's when its path is the one the entry records, the two
+    compared composed, as a disk that lists names decomposed (HFS+, exFAT, FAT32) spells them
+    the other way.
+
     Args:
         vault: The vault.
         vault_db: ``vault.db``.
@@ -1207,7 +1211,7 @@ def check(vault: Vault, vault_db: sqlite3.Connection) -> BinCheck:
     report = BinCheck(entries=entries(vault_db))
     named = set()
     for each in report.entries:
-        named.add(each.location)
+        named.add(_composed(each.location))
         if each.state != HELD:
             report.unsettled.append(each)
             continue
@@ -1227,7 +1231,7 @@ def check(vault: Vault, vault_db: sqlite3.Connection) -> BinCheck:
             directories[:] = sorted(name for name in directories if not name.startswith("."))
             for name in sorted(files):
                 relative = (Path(walked) / name).relative_to(vault.root).as_posix()
-                if not name.startswith(".") and relative not in named:
+                if not name.startswith(".") and _composed(relative) not in named:
                     report.strays.append(relative)
     return report
 

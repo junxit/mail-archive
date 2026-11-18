@@ -686,6 +686,42 @@ def test_doctor_leaves_the_bin_out_and_check_lists_it(
     assert doctor(vault, vault_db).problems == 0
 
 
+def test_check_takes_a_file_a_disk_lists_decomposed_for_its_entrys(
+    monkeypatch: pytest.MonkeyPatch,
+    server: FakeImapServer,
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """HFS+, exFAT and FAT32 list a composed name decomposed, and find it by either spelling:
+    the file of an entry removed from a folder named so is its entry's, never a stray."""
+    name = "Entwürfe"
+    server.add_folder(name)
+    server.add_message(name, note(5), internal_date=WHEN)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    ((row,),) = rows(
+        vault_db,
+        "SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id WHERE f.name = ?",
+        name,
+    )
+    entry = vault_bin.remove(vault, vault_db, row, now=NOW)
+    walk = os.walk
+
+    def decomposing(top: Path) -> Iterator[tuple[str, list[str], list[str]]]:
+        """Walk as such a disk lists the names, decomposed."""
+        for walked, directories, files in walk(top):
+            below = unicodedata.normalize("NFD", Path(walked).relative_to(vault.root).as_posix())
+            spelled = [unicodedata.normalize("NFD", file) for file in files]
+            yield str(vault.root / below), directories, spelled
+
+    monkeypatch.setattr(vault_bin.os, "walk", decomposing)
+    found = vault_bin.check(vault, vault_db)
+
+    assert unicodedata.normalize("NFD", name) != name
+    assert (found.entries, found.missing, found.strays, found.problems) == ([entry], [], [], 0)
+
+
 def test_rebuild_index_leaves_the_bin_alone(
     archived: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
 ) -> None:
