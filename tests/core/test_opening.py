@@ -14,8 +14,14 @@ import pytest
 from mail_archive.core import listing
 from mail_archive.core.body_cache import BodyCache
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
-from mail_archive.core.imap import ImapCommandError, ImapConnectionError, ImapSession
+from mail_archive.core.imap import (
+    ImapCommandError,
+    ImapConnectionError,
+    ImapLoginError,
+    ImapSession,
+)
 from mail_archive.core.listing import SERVER, VAULT, Scope
+from mail_archive.core.logins import LoginRefused
 from mail_archive.core.opening import (
     Foreground,
     Origin,
@@ -369,6 +375,48 @@ def test_a_login_that_cant_be_made_says_why(server: FakeImapServer) -> None:
     with pytest.raises(Unavailable, match="can't log in: the keychain is locked") as caught:
         Foreground(no_password).fetch("work", "INBOX", 1, 1)
     assert not caught.value.offline
+
+
+def test_a_refused_login_is_unavailable_and_the_next_fetch_asks_again(
+    server: FakeImapServer,
+) -> None:
+    """A login the opener says was refused, now or with the same password before, leaves the
+    fetch Unavailable, refused and not offline, saying what the opener said, and keeps no
+    session, so the next fetch asks the opener again; a failure only for now is no refusal
+    (#125)."""
+    failures: list[Exception] = [
+        LoginRefused("imap.example.test refused the login: [AUTHENTICATIONFAILED] no", tried=True),
+        LoginRefused("the server refused this password before", tried=False),
+        ImapLoginError("imap.example.test refused the login: [UNAVAILABLE] try later"),
+    ]
+    asked: list[str] = []
+
+    def open_session(account: str) -> ImapSession:
+        asked.append(account)
+        if failures:
+            raise failures.pop(0)
+        return server.connect()
+
+    foreground = Foreground(open_session)
+    valid = uidvalidity(server)
+    said = []
+    for _ in range(3):
+        with pytest.raises(Unavailable) as caught:
+            foreground.fetch("work", "INBOX", valid, 1)
+        assert not caught.value.offline
+        said.append((caught.value.refused, str(caught.value)))
+    assert said == [
+        (True, "imap.example.test refused the login: [AUTHENTICATIONFAILED] no"),
+        (True, "the server refused this password before"),
+        (
+            False,
+            "the server refused the login: imap.example.test refused the login: [UNAVAILABLE] "
+            "try later",
+        ),
+    ]
+    assert foreground.fetch("work", "INBOX", valid, 1) == PLAIN
+    assert asked == ["work"] * 4
+    foreground.close()
 
 
 def test_a_fetch_no_longer_wanted_is_skipped(server: FakeImapServer) -> None:

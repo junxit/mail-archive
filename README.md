@@ -286,6 +286,10 @@ The TUI:
   logins isn't given more. Each still reads the password, from the keychain or the
   `password_cmd`, logging in to nothing, and logs in once it differs from the one refused.
   `ctrl+r` tries the account again at once. Once a login works, the account is watched again.
+  Opening mail doesn't log in with the refused password either: a message that is only on the
+  server says the login was refused and that `ctrl+r` tries again, while archived mail, and
+  mail the TUI keeps from an earlier fetch, open as ever. A login refused as you open a message
+  counts too: the syncs on their own pass the account over from then on.
   A server that says the failure is only for now (`[UNAVAILABLE]`), as when its check of
   logins is down, hasn't refused the login: syncs on their own go on trying it.
   Of the refused password, the TUI keeps only a keyed digest, in memory, while it runs.

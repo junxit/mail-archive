@@ -423,7 +423,7 @@ async def test_a_login_failed_only_for_now_is_tried_again_on_its_own(demo: DemoM
     async with app.run_test(size=SIZE) as pilot:
         status = app.query_one(StatusBar)
         await until(lambda: len(logins.tried("work")) >= 4, "work's logins tried again")
-        assert app.live is not None and "work" not in app.live._refused
+        assert "work" not in app.logins.refused
         assert status.live != "Work: login refused"
         logins.refused.clear()  # The server checks logins again.
         await until(lambda: status.live == "live", "work watched again")
@@ -506,8 +506,7 @@ async def test_a_changed_password_is_tried_and_neither_reaches_the_log(
         logins.passwords["work"] = CHANGED
         await until(lambda: status.live == "live", "work watched again")
         assert logins.tried("work") == [REFUSED, CHANGED]
-    assert app.live is not None
-    shown = candidates(app.live._refused, REFUSED) + candidates(app.live._refused, CHANGED)
+    shown = candidates(app.logins.refused, REFUSED) + candidates(app.logins.refused, CHANGED)
     assert caplog.records
     for record in caplog.records:
         logged = f"{record.getMessage()} {record.args!r} {record.exc_text}"
@@ -547,15 +546,14 @@ def test_no_frame_of_a_failed_background_login_holds_the_password(
         demo.backends, open_session=cli.open_session, read_password=lambda account: TAKEN
     )
     app = live_app(demo, backends=backends)
-    assert app.live is not None
     (work,) = [one for one in app.config.accounts if one.id == "work"]
     with pytest.raises(ImapConnectionError, match="couldn't connect") as error:
-        app.live._log_in(work)  # As the watcher, or a sweep, logs in.
+        app.logins.log_in(work)  # As the watcher, or a sweep, logs in.
     here = inspect.currentframe()  # This test's own, whose locals hold the password to look for.
     frames = [frame for frame in frames_of(error.value) if frame is not here]
     names = {frame.f_code.co_name for frame in frames}
     assert {"log_in", "_open_with", "open_session", "connect"} <= names
-    shown = candidates(app.live._refused, TAKEN)
+    shown = candidates(app.logins.refused, TAKEN)
     for frame in frames:
         for name, value in frame.f_locals.items():
             held = [text for text in shown if text in repr(value)]

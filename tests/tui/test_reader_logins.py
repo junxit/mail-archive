@@ -1,0 +1,376 @@
+"""The reader's logins for an account whose login a server refused (#125).
+
+Opening mail that is neither archived nor cached logs in through the same refused logins as the
+live updates' watchers and syncs (#112), the app's own: while the server's refusal of the
+password stands, it logs in to nothing, and the reader says the login was refused and which key
+tries again. A refusal of the reader's own login is recorded, and said once, as a sync's is, so
+the automatic syncs pass the account over too. ctrl+r's login, once it works, or a changed
+password ends the refusal; archived and cached mail open all the while, with no login.
+
+Each test builds a small demo of its own, and stands in for reading passwords and logging in
+with tests/tui/test_live.py's :class:`~tests.tui.test_live.Logins`, which counts the logins.
+"""
+
+import dataclasses
+import inspect
+import logging
+from contextlib import closing
+from pathlib import Path
+from typing import NoReturn
+
+import pytest
+
+from mail_archive import cli
+from mail_archive.core import imap_adapter, listing
+from mail_archive.core.db import CACHE, CACHE_FILE, connect
+from mail_archive.core.listing import Row, Scope
+from mail_archive.core.opening import Origin, Unavailable, locate
+from mail_archive.core.state import Place, attach_vault
+from mail_archive.core.vault import open_vault
+from mail_archive.demo import MIN_SIZE
+from mail_archive.demo.mailbox import DemoMailbox
+from mail_archive.tui.app import MailArchiveApp
+from mail_archive.tui.widgets.message_list import MessageList
+from mail_archive.tui.widgets.reader import ReaderPane
+from mail_archive.tui.widgets.status_bar import StatusBar
+from tests.conftest import DEMO_SEED
+from tests.core.test_logins import candidates
+from tests.messages import note
+from tests.tui.helpers import SIZE, app_on, settle
+from tests.tui.test_actions import to_folder
+from tests.tui.test_live import (
+    CHANGED,
+    REFUSED,
+    TAKEN,
+    WORK_REFUSED,
+    Logins,
+    frames_of,
+    live_app,
+    refusals,
+    started,
+    until,
+)
+from tests.tui.test_live import refused as work_refused
+from tests.tui.test_reader import reader_text
+
+#: What the reader says of a message of work's it can't open while work's login is refused.
+WORK_PROBLEM = (
+    "the server refused Work's login, so it isn't tried again until its password changes; "
+    "ctrl+r tries again"
+)
+
+
+@pytest.fixture
+def demo(tmp_path: Path) -> DemoMailbox:
+    """A small demo of the test's own, whose servers it may change.
+
+    Returns:
+        The demo, built.
+    """
+    built = DemoMailbox(tmp_path / "demo", size=MIN_SIZE, seed=DEMO_SEED)
+    built.build()
+    return built
+
+
+#: A list row's message, by the row's kind and id, which a sync that brings mail in, moving the
+#: rows down, leaves as they were.
+type Key = tuple[int, int]
+
+
+def alone(row: Row | None, place: Place) -> bool:
+    """Whether a list row is one message alone, in a place."""
+    return row is not None and row.messages == 1 and row.state.place is place
+
+
+def rows_shown(app: MailArchiveApp) -> list[Row | None]:
+    """The open folder's list rows, top to bottom."""
+    messages = app.query_one(MessageList)
+    return [messages.row_at(n) for n in range(messages.rows)]
+
+
+def listed(app: MailArchiveApp, place: Place) -> list[Key]:
+    """The messages that the open folder's list shows alone in a place, top to bottom, but the
+    one the reader shows, as the folder's first once it opens."""
+    shown = app.query_one(ReaderPane).row
+    skip = None if shown is None else (shown.kind, shown.id)
+    return [
+        (row.kind, row.id)
+        for row in rows_shown(app)
+        if row is not None and alone(row, place) and (row.kind, row.id) != skip
+    ]
+
+
+async def open_row(app: MailArchiveApp, key: Key) -> ReaderPane:
+    """Move the list's cursor to a message the reader hasn't shown yet, and wait until it has
+    opened it, or said why it can't.
+
+    Returns:
+        The reader.
+    """
+    reader = app.query_one(ReaderPane)
+    shown = reader.row
+    assert shown is None or (shown.kind, shown.id) != key, "the reader shows it already"
+    rows = rows_shown(app)
+    index = next(n for n, row in enumerate(rows) if row is not None and (row.kind, row.id) == key)
+    app.query_one(MessageList).move_to(index)
+
+    def done() -> bool:  # The same message, though a refresh may have read its row again.
+        row = reader.row
+        return (
+            row is not None
+            and (row.kind, row.id) == key
+            and (reader.loaded is not None or reader.problem is not None)
+        )
+
+    await until(done, "the reader")
+    return reader
+
+
+def says(app: MailArchiveApp) -> str:
+    """What the reader's pane shows, its words on one line, without its border."""
+    return " ".join(reader_text(app).replace("│", " ").split())
+
+
+def refused_here(reader: ReaderPane) -> bool:
+    """Whether the reader says that work's login was refused, and which key tries again."""
+    problem = reader.problem
+    return problem is not None and not problem.offline and problem.message == WORK_PROBLEM
+
+
+async def test_server_mail_logs_in_to_nothing_once_the_login_was_refused(
+    demo: DemoMailbox,
+) -> None:
+    """Once work's server has refused its login, opening three of work's messages that are only
+    on the server logs in to nothing, and the reader says the login was refused and which key
+    tries again; the refusal is still said once (#125)."""
+    logins = Logins(demo, refused="work")
+    app = live_app(demo, backends=logins.backends())
+    async with app.run_test(size=SIZE) as pilot:
+        await work_refused(app)
+        await to_folder(pilot, app, "work", "INBOX")
+        server_only = listed(app, Place.SERVER_ONLY)
+        assert len(server_only) >= 3
+        for key in server_only[:3]:
+            reader = await open_row(app, key)
+            assert refused_here(reader) and reader.loaded is None
+        await settle(pilot)
+        assert f"Can't open this message: {WORK_PROBLEM}." in says(app)
+        assert logins.tried("work") == [REFUSED]
+        assert refusals(app) == [WORK_REFUSED]
+
+
+async def test_a_refusal_of_the_readers_login_passes_the_account_over_and_is_said_once(
+    demo: DemoMailbox, caplog: pytest.LogCaptureFixture
+) -> None:
+    """When the reader's login is the one work's server refuses, as once the password was
+    changed elsewhere and the server ended the sessions it had let in, the refusal is recorded
+    and said once, as a sync's is: the status bar names work, and the next automatic sync passes
+    it over without logging in or saying it again. Once the keychain has the new password,
+    work's mail opens through one login. No log record holds either password, or a digest of
+    either, keyed or not (#125, D16)."""
+    caplog.set_level(logging.DEBUG)
+    logins = Logins(demo, refused="work")
+    logins.refused.clear()  # Work's server takes its password, until it is changed elsewhere.
+    app = live_app(demo, backends=logins.backends())
+    assert app.live is not None
+    app.live.first_backoff = 60.0  # The watcher, once dropped, waits: the reader logs in first.
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        status, server = app.query_one(StatusBar), demo.servers["work"]
+        logins.refused.add(REFUSED)  # Changed elsewhere: the keychain's is refused now,
+        server.fail("idle")  # and the server ends the sessions it let in:
+        server.add_message("INBOX", note(906))  # this ends the IDLE under way; the next drops.
+        await until(lambda: status.live == "Work offline", "work's connection gone")
+        before = len(logins.tried("work"))
+        await to_folder(pilot, app, "work", "INBOX")
+        server_only = listed(app, Place.SERVER_ONLY)
+        assert refused_here(await open_row(app, server_only[0]))
+        await until(lambda: status.live == "Work: login refused", "the refusal in the status bar")
+        assert logins.tried("work")[before:] == [REFUSED]  # The reader's, refused.
+        assert refusals(app) == [WORK_REFUSED]
+        assert app.start_sync(app.config.accounts, automatic=True)  # As every sync_minutes.
+        await until(lambda: "sync" not in app.jobs, "the automatic sync")
+        assert refused_here(await open_row(app, server_only[1]))
+        await pilot.pause()
+        assert logins.tried("work")[before:] == [REFUSED]
+        assert refusals(app) == [WORK_REFUSED] and status.live == "Work: login refused"
+        logins.passwords["work"] = CHANGED  # The keychain has the new password.
+        reader = await open_row(app, server_only[2])
+        assert reader.loaded is not None and reader.loaded.opened.origin is Origin.SERVER
+        assert logins.tried("work")[before:] == [REFUSED, CHANGED]
+        assert "work" not in app.logins.refused
+    shown = candidates(app.logins.refused, REFUSED) + candidates(app.logins.refused, CHANGED)
+    assert caplog.records
+    for record in caplog.records:
+        logged = f"{record.getMessage()} {record.args!r} {record.exc_text}"
+        assert not [text for text in shown if text in logged], record.getMessage()
+
+
+@pytest.mark.parametrize("how", ["ctrl+r", "password"])
+async def test_once_a_login_works_server_mail_opens_through_one_login(
+    demo: DemoMailbox, how: str
+) -> None:
+    """While work's login is refused, its server-only mail doesn't open. Once ctrl+r's login
+    works, as once the provider lets the account in again, or once the password changes, it
+    opens through one new login, the reader's own, which the next message opens through too
+    (#125)."""
+    logins = Logins(demo, refused="work")
+    app = live_app(demo, backends=logins.backends())
+    async with app.run_test(size=SIZE) as pilot:
+        status = await work_refused(app)
+        await to_folder(pilot, app, "work", "INBOX")
+        first, second, third = listed(app, Place.SERVER_ONLY)[:3]
+        assert refused_here(await open_row(app, first))
+        if how == "ctrl+r":
+            logins.refused.clear()  # The provider lets the account in again.
+            await pilot.press("ctrl+r")
+            await until(lambda: status.live == "live", "work watched again")
+            await until(lambda: "sync" not in app.jobs, "ctrl+r's sync")
+        else:
+            logins.passwords["work"] = CHANGED
+        tried = logins.tried("work")
+        assert tried == ([REFUSED, REFUSED] if how == "ctrl+r" else [REFUSED])
+        for key in (second, third):
+            reader = await open_row(app, key)
+            assert reader.loaded is not None and reader.loaded.opened.origin is Origin.SERVER
+        assert logins.tried("work") == [*tried, logins.passwords["work"]]
+
+
+def cache_one(demo: DemoMailbox, app: MailArchiveApp) -> Key:
+    """Put a message of work's INBOX that is only on the server in the app's On Demand cache,
+    as an earlier open would have, reading it from the server as another client would.
+
+    Returns:
+        Its row's kind and id.
+    """
+    with closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        with attach_vault(cache, open_vault(demo.vault_root)):
+            folders = listing.account_folders(cache, "work")
+            (inbox,) = [one for one in folders if one.name == "INBOX"]
+            assert inbox.source is not None
+            rows = listing.page(cache, inbox.source, Scope.ALL, limit=1000, conversations=True)
+            row = next(one for one in rows if alone(one, Place.SERVER_ONLY))
+            where = locate(cache, row.kind, row.id)
+    assert where is not None and where.folder is not None and where.uid is not None
+    assert where.uidvalidity is not None
+    with demo.servers["work"].connect() as session:
+        assert session.examine(where.folder).uidvalidity == where.uidvalidity
+        (message,) = session.fetch_messages([where.uid])
+    assert app.bodies.put("work", where.folder, where.uidvalidity, where.uid, message.data)
+    return row.kind, row.id
+
+
+async def test_archived_and_cached_mail_still_opens_for_a_refused_account(
+    demo: DemoMailbox,
+) -> None:
+    """While work's login is refused, a message of work's in the vault opens from its file, and
+    one in the On Demand cache from there, each with no login (#125)."""
+    logins = Logins(demo, refused="work")
+    app = live_app(demo, backends=logins.backends())
+    cached = cache_one(demo, app)
+    async with app.run_test(size=SIZE) as pilot:
+        await work_refused(app)
+        await to_folder(pilot, app, "work", "INBOX")
+        archived = listed(app, Place.IN_VAULT)[0]
+        for key, origin in ((archived, Origin.VAULT), (cached, Origin.CACHE)):
+            reader = await open_row(app, key)
+            assert reader.loaded is not None and reader.loaded.opened.origin is origin
+        assert logins.tried("work") == [REFUSED]
+
+
+async def test_ctrl_r_tries_the_login_beside_a_watchers_connection_that_outlived_it(
+    demo: DemoMailbox,
+) -> None:
+    """When the reader's login is refused while work's watcher still has the connection it made
+    before the password changed elsewhere, as on a server that keeps the sessions it let in,
+    the automatic syncs go on borrowing that connection, which logs in to nothing; ctrl+r tries
+    the login itself, beside it: refused, it is said again and work isn't swept; once it works,
+    the refusal ends, and work's server mail opens (#125)."""
+    logins = Logins(demo, refused="work")
+    logins.refused.clear()
+    app = live_app(demo, backends=logins.backends())
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        status = app.query_one(StatusBar)
+        logins.refused.add(REFUSED)  # Changed elsewhere; the watcher's session goes on.
+        await to_folder(pilot, app, "work", "INBOX")
+        first, second = listed(app, Place.SERVER_ONLY)[:2]
+        assert refused_here(await open_row(app, first))
+        await until(lambda: status.live == "Work: login refused", "the refusal in the status bar")
+        tried = len(logins.tried("work"))
+        server = demo.servers["work"]
+        sweeps = server.calls.count("status", folder="Archive")  # Only a sweep looks there.
+        assert app.start_sync(app.config.accounts, automatic=True)
+        await until(lambda: "sync" not in app.jobs, "the automatic sync")
+        assert server.calls.count("status", folder="Archive") == sweeps + 1
+        assert len(logins.tried("work")) == tried  # On the watcher's connection.
+        await pilot.press("ctrl+r")
+        await until(lambda: "sync" not in app.jobs, "ctrl+r's sync")
+        assert len(logins.tried("work")) == tried + 1
+        assert server.calls.count("status", folder="Archive") == sweeps + 1
+        assert refusals(app) == [WORK_REFUSED, WORK_REFUSED]
+        logins.refused.clear()  # The provider lets the account in again.
+        await pilot.press("ctrl+r")
+        await until(lambda: status.live == "live", "the refusal over")
+        await until(lambda: "sync" not in app.jobs, "ctrl+r's sync")
+        assert server.calls.count("status", folder="Archive") == sweeps + 2
+        reader = await open_row(app, second)
+        assert reader.loaded is not None and reader.loaded.opened.origin is Origin.SERVER
+        assert len(logins.tried("work")) == tried + 3  # ctrl+r's two tries, then the reader's.
+        assert len(refusals(app)) == 2
+
+
+async def test_without_live_updates_ctrl_r_tries_the_readers_refused_login(
+    demo: DemoMailbox,
+) -> None:
+    """A run without live updates logs the reader in through the same refused logins: its
+    refusal is said once, the next message logs in to nothing, and ctrl+r's sync tries the login
+    again; once that works, the reader's mail opens (#125)."""
+    logins = Logins(demo, refused="work")
+    app = app_on(demo, backends=logins.backends())
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await to_folder(pilot, app, "work", "INBOX")
+        first, second = listed(app, Place.SERVER_ONLY)[:2]
+        for key in (first, second):
+            assert refused_here(await open_row(app, key))
+        assert logins.tried("work") == [REFUSED]
+        assert refusals(app) == [WORK_REFUSED]
+        logins.refused.clear()  # The provider lets the account in again.
+        await pilot.press("ctrl+r")
+        await until(lambda: "sync" not in app.jobs, "ctrl+r's sync")
+        assert logins.tried("work") == [REFUSED, REFUSED] and "work" not in app.logins.refused
+        reader = await open_row(app, first)
+        assert reader.loaded is not None and reader.loaded.opened.origin is Origin.SERVER
+        assert logins.tried("work") == [REFUSED, REFUSED, REFUSED]
+        assert refusals(app) == [WORK_REFUSED]
+
+
+def test_no_frame_of_a_failed_reader_login_holds_the_password(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A login of the reader's that fails, as it does offline, leaves the password in no frame
+    that its traceback keeps, from the foreground connection's fetch down through the run's own
+    session opener: a crash screen that shows local variables, as Textual's does, can't show it
+    (D16, #125)."""
+
+    def unreachable(*args: object, **options: object) -> NoReturn:
+        raise ConnectionRefusedError(61, "Connection refused")  # Offline, with no network.
+
+    monkeypatch.setattr(imap_adapter, "GuardedIMAPClient", unreachable)
+    backends = dataclasses.replace(
+        demo.backends, open_session=cli.open_session, read_password=lambda account: TAKEN
+    )
+    app = app_on(demo, backends=backends)
+    with pytest.raises(Unavailable) as error:
+        app.foreground.fetch("work", "INBOX", 1, 1)  # As the reader fetches, on its worker.
+    assert error.value.offline and not error.value.refused
+    here = inspect.currentframe()  # This test's own, whose locals hold the password to look for.
+    frames = [frame for frame in frames_of(error.value) if frame is not here]
+    names = {frame.f_code.co_name for frame in frames}
+    assert {"fetch", "_attempt", "_open_session", "log_in", "_open_with", "connect"} <= names
+    shown = candidates(app.logins.refused, TAKEN)
+    for frame in frames:
+        for name, value in frame.f_locals.items():
+            held = [text for text in shown if text in repr(value)]
+            assert not held, f"{frame.f_code.co_name}() holds it in {name}"

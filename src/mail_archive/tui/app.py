@@ -56,6 +56,8 @@ view, the cursor staying on its message; or the search, run again. A job's end r
 thread (:func:`~mail_archive.core.opening.locate`), then reads it on a thread worker, from its
 vault file, the On Demand cache, or the server through :attr:`MailArchiveApp.foreground`, a
 connection per account apart from sync's (D6), and indexes it for search on the data thread.
+That connection logs in through :attr:`MailArchiveApp.logins`, as the syncs do, so never with a
+password the account's server refused before (#125).
 A conversation's row (#10) opens the thread view: its messages are read on the data thread,
 then opened the same way, one after another, the current one first; ``right`` and ``left``
 show and hide them in the list, and ``j`` and ``k`` step through them in the reader.
@@ -135,6 +137,7 @@ from mail_archive.core.body_cache import BODIES_DIR, BodyCache
 from mail_archive.core.imap import ImapSession
 from mail_archive.core.jobs import BATCH_SIZE
 from mail_archive.core.listing import SERVER, Folder, Found, Row, Scope
+from mail_archive.core.logins import Refusal
 from mail_archive.core.mime import render
 from mail_archive.core.opening import (
     Foreground,
@@ -156,7 +159,7 @@ from mail_archive.tui.configuring import AccountAdded, LoginTested, ServersFound
 from mail_archive.tui.data import DataUnavailable, MailData
 from mail_archive.tui.hangup import HangupWatch
 from mail_archive.tui.keys import BY_NAME, CHORD_TIMEOUT, KeyTable, display
-from mail_archive.tui.live import LiveChanged, LiveUpdates
+from mail_archive.tui.live import LiveChanged, LiveUpdates, Logins
 from mail_archive.tui.screens.add_account import AddAccountScreen
 from mail_archive.tui.screens.help import HelpScreen
 from mail_archive.tui.screens.removal import ConfirmLastCopy, ConfirmRemoval
@@ -244,6 +247,10 @@ class MailArchiveApp(App[None]):
         config: The run's config, read before the app starts.
         keys: The keys in effect.
         data: The header cache and the vault, read on a thread of their own.
+        logins: How the app logs in to its accounts' servers, the reader's connections, the
+            watchers and the syncs alike, so that a password a server refused isn't tried
+            again on its own (#112, #125). The app's, made first, since a run without live
+            updates opens mail and syncs too.
         foreground: The foreground IMAP connections, which fetch the mail the reader opens.
         bodies: The On Demand cache, ``bodies/`` in the app data dir, which keeps that mail.
         glyphs: The glyph set.
@@ -314,6 +321,7 @@ class MailArchiveApp(App[None]):
         self.config = config
         self.keys = KeyTable.from_config(config.keys)
         self.data = MailData(backends.data_dir, config.vault, check_mounts=backends.check_mounts)
+        self.logins = Logins(self)  # Before the foreground and the live updates, which use it.
         self.foreground = Foreground(self._open_session)
         self.bodies = BodyCache(backends.data_dir / BODIES_DIR, limit=config.body_cache_bytes)
         self.glyphs = GLYPH_SETS[config.glyphs]
@@ -472,15 +480,18 @@ class MailArchiveApp(App[None]):
         self._frozen = True
 
     def _open_session(self, account_id: str) -> ImapSession:
-        """Open a read-only session on an account's server, for the foreground connection.
+        """Open a read-only session on an account's server, for the foreground connection, on
+        its thread worker: through :attr:`logins`, so not with a password the server refused
+        before (#125).
 
         Raises:
             LookupError: If the config no longer lists the account.
+            LoginRefused: If the server refuses the login, now or before, as said then.
         """
         account = self._account(account_id)
         if account is None:
             raise LookupError(f"the config doesn't list the account {account_id!r}")
-        return self.backends.open_session(account)
+        return self.logins.log_in(account)
 
     def _hints(self) -> list[tuple[str, str]]:
         """The status bar's key hints, with the keys in effect."""
@@ -954,6 +965,8 @@ class MailArchiveApp(App[None]):
         except Unavailable as error:
             if not listed and error.offline:  # Only on a server that nothing reads.
                 return Problem("its account isn't in the config file, so its server isn't read")
+            if error.refused:  # Now, or before: then nothing logged in (#125).
+                return Problem(self.logins.problem(where.account))
             return Problem(str(error), offline=error.offline)
         try:
             rendered = render(opened.raw, prefer_html=self.config.prefer_html)
@@ -1409,7 +1422,9 @@ class MailArchiveApp(App[None]):
     def start_sync(self, accounts: Sequence[Account], *, automatic: bool = False) -> bool:
         """Sync some accounts, as a job, unless a sync is running already.
 
-        With live updates, each sweep borrows its account's background connection.
+        With live updates, each sweep borrows its account's background connection. Either way,
+        it logs in through :attr:`logins`, so a refused login ``ctrl+r`` tries again ends the
+        reader's refusal too (#125).
 
         Args:
             accounts: The accounts, in the config's order.
@@ -1421,13 +1436,13 @@ class MailArchiveApp(App[None]):
         """
         if "sync" in self.jobs or not accounts:
             return False
-        live = self.live
+        lending = self.logins if self.live is None else self.live
         body = partial(
             syncing.sync,
             backends=self.backends,
             vault_root=self.config.vault,
             accounts=accounts,
-            sessions=None if live is None else partial(live.sessions, automatic=automatic),
+            sessions=partial(lending.sessions, automatic=automatic),
             quiet=automatic,
         )
         self.start_job(Job("sync", "Syncing", automatic=automatic), body)
@@ -1513,7 +1528,10 @@ class MailArchiveApp(App[None]):
             self.live.job_ended(job)
 
     def on_live_changed(self, message: LiveChanged) -> None:
-        """Take in what an account's watcher reports (#13)."""
+        """Take in what an account's watcher reports (#13), or what a login changed (#112),
+        which is said with live updates or without (#125)."""
+        if isinstance(message.event, Refusal):
+            self.logins.changed(message.event)
         if self.live is not None:
             self.live.changed(message.event)
 

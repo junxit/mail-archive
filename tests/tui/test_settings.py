@@ -492,9 +492,10 @@ async def test_the_connection_test_logs_in_with_the_typed_password_and_saves_not
     assert refused == "Can't log in: [AUTHENTICATIONFAILED] Invalid[31m credentials"
     assert not any(SECRET in line for line in shown)
     # The typed password goes to the test's two logins only; the reader's own logins, for the
-    # message the main screen shows, take the account's own password (None here).
+    # message the main screen shows, take the account's own password, as read for it (#125).
     assert [login for login in given if login[0] == "new"] == [("new", SECRET), ("new", SECRET)]
-    assert all(password is None for account_id, password in given if account_id != "new")
+    own = {account.id: backends.read_password(account) for account in app.config.accounts}
+    assert all(password == own[account_id] for account_id, password in given if account_id != "new")
     assert backends.config_path.read_text() == before
     assert memory_keyring.passwords == {}
 

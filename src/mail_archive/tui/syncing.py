@@ -8,9 +8,9 @@ account to it, whose writes reach the screen through the app's poll of ``data_ve
 With live updates (#13, :mod:`~mail_archive.tui.live`), the sweep borrows the account's
 background connection from its watcher, which holds the lock as it lends it; without, it opens a
 connection of its own (:func:`locked_session`). An automatic sync, the periodic one, is quiet:
-it says nothing when all goes well, nor that another sync holds an account. Live updates also
-pass over an account whose login its server refused (#112), and say so themselves, so the sync
-says nothing of it either.
+it says nothing when all goes well, nor that another sync holds an account. The TUI's logins,
+with live updates or without, also pass over an account whose login its server refused (#112,
+#125), and say so themselves, so the sync says nothing of it either.
 
 After a complete sweep, still holding the lock and the session, it does what the sync command
 does (:func:`mail_archive.cli._after_sweep`), in the same order: it marks the rows of folders
