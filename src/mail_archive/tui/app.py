@@ -2100,7 +2100,8 @@ class MailArchiveApp(App[None]):
             except Exception as error:
                 logger.warning("Explorer's place couldn't be kept: %s", type(error).__name__)
 
-        self.run_worker(keep(), group="ui-state", exit_on_error=False)
+        # The function, not a coroutine of it: one the app ends before starting isn't left.
+        self.run_worker(keep, group="ui-state", exit_on_error=False)
 
     def _exploring(self) -> bool:
         """Whether the list's pane shows Explorer: the open folder's, while no search shows."""
@@ -2341,10 +2342,9 @@ class MailArchiveApp(App[None]):
             else count(len(chosen), "group")
         )
         self._archiving_groups = True
+        chosen_withins = [each for each in withins if each is not None]
         self.run_worker(
-            self._archive_chosen(
-                folder.source, account, [each for each in withins if each is not None], names
-            ),
+            partial(self._archive_chosen, folder.source, account, chosen_withins, names),
             group="archive-groups",
             exit_on_error=False,
         )
