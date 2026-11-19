@@ -1413,6 +1413,18 @@ _SERVER_BODY_ID = (
     f"coalesce((SELECT b.id FROM bodies b WHERE {_SERVER_BODY}), (SELECT b.id {_LINKED_BODY}))"  # noqa: S608 - constants
 )
 
+#: has:attachment of a server row "s": its own flag, else its body's, as for a row whose headers
+#: sync couldn't read, which has no flag.
+_SERVER_ATTACHMENT = (
+    "coalesce(s.has_attachment, "  # noqa: S608 - a constant
+    f"(SELECT b.has_attachment FROM bodies b WHERE b.id = {_SERVER_BODY_ID})) = 1"
+)
+
+#: The same of a row with an INTERNALDATE, which only a header row has, whose flag is never NULL
+#: (cache migration 0002). A side read in date order tests it in these words, so that SQLite
+#: reads the present rows with an attachment through their own index by date (0009).
+_DATED_ATTACHMENT = "s.has_attachment = 1"
+
 #: The header cache's row "o" of a vault row where it was archived from, if the cache has one,
 #: in its folder "g".
 _VAULT_CACHE_ROW = """LEFT JOIN folders g ON g.account = vf.account AND g.name = vf.name
@@ -1426,6 +1438,13 @@ _VAULT_JOINS = f"{_VAULT_FOLDER}\n{_VAULT_BODY}\n{_VAULT_CACHE_ROW}"
 #: A vault row's date, by which it sorts: its INTERNALDATE, else the cache row's, else its Date
 #: header (D18).
 _VAULT_DATE = "coalesce(v.internal_date, o.internal_date, b.date)"
+
+#: has:attachment of a vault row: its body's flag, else its cache row's. A body's flag is never
+#: NULL, so the first of the two terms, which the second implies, rules out a row whose body has
+#: no attachment as soon as the body is read, before its cache row is.
+_VAULT_ATTACHMENT = (
+    "ifnull(b.has_attachment, 1) = 1 AND coalesce(b.has_attachment, o.has_attachment) = 1"
+)
 
 #: That the vault row has no present server copy, in two terms, so that SQLite tests the
 #: cheaper one first, with one probe, and the other only once the row has passed the query's
@@ -1691,6 +1710,13 @@ class _Plan:
       in either.
     - **Each lookup is done once a search**, into the temp tables ``search_h<n>``, the header
       cache's rows that match, and ``search_b<n>``, the bodies that match (:meth:`look_up`).
+    - **has:attachment** makes the server side read its dated rows through the index of the
+      present rows with an attachment (cache migration 0009), its window their newest, so a
+      common word with it reads about as many rows as have an attachment. On the vault side, a
+      row whose body has no attachment is ruled out as soon as its body is read
+      (:data:`_VAULT_ATTACHMENT`), and a side that starts from the words' matches starts from
+      the bodies with an attachment among them (:data:`_LEAD_BODIES_WITH_ATTACHMENT`), each
+      match's body read first.
     - **The vault side** keeps the vault rows the server has no present copy of
       (:data:`_VAULT_NOT_ON_SERVER`); one with a present copy shows as that copy's server row.
     """
@@ -1727,6 +1753,10 @@ class _Plan:
         self._mine: str | None = None  # My addresses' parameter, once a term needs it.
         self.folders = False  # Whether a term reads the server row's folder, "f".
         self.bodies = False  # Whether a term reads the vault row's body, "b".
+        # Whether every row the query finds has an attachment: has:attachment, not negated.
+        self.attachment = any(
+            isinstance(term, AttachmentTerm) and not term.negated for term in query.terms
+        )
         # The words that must appear: a test of each row a side reads in date order, and the
         # CTEs that give their matches, which a side can start from.
         self.member: tuple[str, str] | None = None
@@ -1836,10 +1866,13 @@ class _Plan:
             # SQLite reads the present rows through their index by date, which gives the order,
             # so the statement stops at a page: the dated rows, or those without a date. It
             # isn't forced: without the index, as in a cache an earlier build made, the
-            # statement reads every row instead, and is slow.
+            # statement reads every row instead, and is slow. With has:attachment, the dated
+            # rows are read through the index of those with an attachment, also unforced.
             prefix = ""
             rows = "server_messages s"
             dates.insert(0, f"s.internal_date IS {'NOT ' if how == 'walk' else ''}NULL")
+            if how == "walk":
+                terms = [term.replace(_SERVER_ATTACHMENT, _DATED_ATTACHMENT) for term in terms]
         folders = "CROSS JOIN folders f ON f.id = s.folder_id" if self.folders else ""
         conditions = " AND ".join(["1", *dates, *terms])
         statement = f"""
@@ -1878,6 +1911,13 @@ class _Plan:
                 rows = f"v0 CROSS JOIN {VAULT_SCHEMA}.messages v ON v.id = v0.id"
                 body = "LEFT JOIN bodies b ON b.id = v0.body"  # Found with the row (_LEAD_VAULT).
                 joins = f"{_VAULT_FOLDER}\n{body}\n{_VAULT_CACHE_ROW}"
+                if self.attachment:
+                    # From the bodies with an attachment; and each match's body first, so that
+                    # one without, as a row found by its cache row can have, is ruled out
+                    # before the vault row is read (_VAULT_ATTACHMENT).
+                    prefix = f"WITH {_LEAD_BODIES_WITH_ATTACHMENT}, {_LEAD_VAULT}"
+                    rows = f"v0 {body}\nCROSS JOIN {VAULT_SCHEMA}.messages v ON v.id = v0.id"
+                    joins = f"{_VAULT_FOLDER}\n{_VAULT_CACHE_ROW}"
             else:
                 rows = f"{VAULT_SCHEMA}.messages AS v"  # Through messages_undated.
                 dates = ["v.internal_date IS NULL"]
@@ -1906,12 +1946,15 @@ class _Plan:
         Returns:
             The statement, giving that row's date and id, or no row when the side holds no
             more dated rows than the window; and its parameters. The index by date alone
-            answers it. The rows without an INTERNALDATE are no part of a window.
+            answers it. The rows without an INTERNALDATE are no part of a window. With
+            has:attachment, the server side's window holds the newest rows with an attachment,
+            which the side then reads, through their own index (cache migration 0009).
         """
         if side == "server":
+            attachment = "AND has_attachment = 1 " if self.attachment else ""
             sql = (
-                "SELECT internal_date, id FROM server_messages "
-                "WHERE present = 1 AND internal_date IS NOT NULL "
+                "SELECT internal_date, id FROM server_messages "  # noqa: S608 - constants
+                f"WHERE present = 1 AND internal_date IS NOT NULL {attachment}"
                 "ORDER BY internal_date DESC, id LIMIT 1 OFFSET :skip"
             )
             return sql, {"skip": budget - 1}
@@ -1960,11 +2003,7 @@ class _Plan:
                 return self._state(state)
             case AttachmentTerm():
                 self.bodies = True
-                return (
-                    "coalesce(s.has_attachment, "  # noqa: S608 - a constant
-                    f"(SELECT b.has_attachment FROM bodies b WHERE b.id = {_SERVER_BODY_ID})) = 1",
-                    "coalesce(b.has_attachment, o.has_attachment) = 1",
-                )
+                return _SERVER_ATTACHMENT, _VAULT_ATTACHMENT
             case FolderTerm(name=name):
                 return self._folder(name)
             case DateTerm(before=before, day=day):
@@ -2259,6 +2298,21 @@ class _Plan:
 _LEAD_BODIES = """d0 AS MATERIALIZED (
     SELECT b.id, b.account, b.identity, b.folder, b.uidvalidity, b.uid, b.sha256
     FROM temp.search_b0 CROSS JOIN bodies b ON b.id = search_b0.id
+)"""
+
+#: The same for a vault side whose query holds has:attachment: those with an attachment. A
+#: vault row starts from two matches at most (_LEAD_VAULT): its key's body (BodyKey.of), and
+#: one keyed by its bytes, which a row with another key can have too. A row whose only match
+#: has no attachment never shows, but one with both takes the one with the larger id, which
+#: needn't say what the other does. So while any body keyed by bytes matches, every match is
+#: kept; the scan for one reads only those bodies, through their index (bodies_by_sha256).
+_LEAD_BODIES_WITH_ATTACHMENT = """d0 AS MATERIALIZED (
+    SELECT b.id, b.account, b.identity, b.folder, b.uidvalidity, b.uid, b.sha256
+    FROM temp.search_b0 CROSS JOIN bodies b ON b.id = search_b0.id
+    WHERE b.has_attachment = 1 OR EXISTS (
+        SELECT 1 FROM bodies k CROSS JOIN temp.search_b0 m ON m.id = k.id
+        WHERE k.sha256 IS NOT NULL
+    )
 )"""
 
 #: The vault rows whose body matches, by their keys (BodyKey.of), each with where it was
