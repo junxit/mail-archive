@@ -91,10 +91,11 @@ add run as jobs too.
 
 **Garbage collection (#115).** A full collection walks every object the collector tracks, and
 its pause falls on the UI thread, in whatever callback is running. Once the panes are laid out,
-before any mail is read, the app collects and then freezes what is left (:func:`gc.freeze`):
-the modules, the stylesheet and the widgets, which live as long as the app does, so that no
-later collection walks them; it unfreezes them as it ends. Nothing read from the mail is
-frozen, since it can become garbage, which a frozen collector would never free.
+before any mail is read, the app collects the young generations, which hold the start's
+garbage, then freezes what is left (:func:`gc.freeze`): the modules, the stylesheet and the
+widgets, which live as long as the app does, so that no later collection walks them; it
+unfreezes them as it ends. Nothing read from the mail is frozen, since it can become garbage,
+which a frozen collector would never free.
 
 **Seams for what follows.** #9's server writes run as jobs, with
 :meth:`MailArchiveApp.start_job`, and refresh through the same path. The add-account screen's
@@ -461,8 +462,12 @@ class MailArchiveApp(App[None]):
         stylesheet and the widgets laid out, whose walk was about half of a full collection's
         time with a long conversation open. Nothing read from the mail is frozen, since it can
         become garbage, which the collector would then never free: the mail is read after
-        this."""
-        gc.collect()
+        this.
+
+        The collection is of the young generations: they hold the start's garbage, all but a
+        couple of objects of it, and walking them takes a tenth of a full collection's time,
+        on the way to the first screen."""
+        gc.collect(1)
         gc.freeze()
         self._frozen = True
 

@@ -38,13 +38,13 @@ pytestmark = pytest.mark.bench
 TICKETS = ("start", "open", "left")
 
 #: The longest a full collection may take at #115's moments, by the median of those timed
-#: there, in the UI thread's own CPU time: about 7 ms on an Apple Silicon Mac when #115 added
-#: it, and 19 ms before.
-TARGET = 0.050
+#: there, in the UI thread's own CPU time: when #115 added it, about 6 ms on an Apple Silicon
+#: Mac and 7 ms on CI's runners, against 19 and 24 ms before.
+TARGET = 0.015
 
 #: The longest it may take once the long conversation has been read through, which makes the
-#: most cards: about 15 ms on that Mac, and 30 ms before.
-READ_TARGET = 0.120
+#: most cards: about 13 ms on that Mac and 17 ms on CI's runners, against 30 and 44 ms before.
+READ_TARGET = 0.035
 
 #: How much memory may grow while 50 conversations open and close: the list's bound.
 GROWTH_LIMIT = 2 * 1024 * 1024
@@ -95,13 +95,13 @@ def longest(found: dict[str, Any], among: tuple[str, ...] | None = None) -> tupl
     return medians[name], name
 
 
-async def test_the_ui_threads_full_collections_take_under_50_ms(
+async def test_the_ui_threads_full_collections_take_under_15_ms(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """At the start, with a 100-message conversation open, and once the list has moved on from
-    it, a full collection on the UI thread takes under 50 ms; once the conversation has been
-    read through, and the list has moved on again, under 120 ms. What they took as before
-    #115, with nothing frozen, is printed beside them."""
+    it, a full collection on the UI thread takes under 15 ms; once the conversation has been
+    read through, and the list has moved on again, under 35 ms. What they took as before #115,
+    with nothing frozen, is printed beside them."""
     tuned = await timed_apart(tmp_path / "tuned")
     untuned = await timed_apart(tmp_path / "untuned", "--untuned")
     with capsys.disabled():
