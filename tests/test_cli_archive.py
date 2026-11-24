@@ -31,6 +31,7 @@ from mail_archive.config import (
     make_account,
     remove_account,
 )
+from mail_archive.core import bin as vault_bin
 from mail_archive.core import vault as vault_module
 from mail_archive.core.db import DatabaseError
 from mail_archive.core.imap import ImapCommandError, ImapSession
@@ -558,6 +559,49 @@ def test_an_archive_with_nothing_matching_says_so(
     assert capsys.readouterr().out == (
         "Nothing to archive from work: the vault already holds the 1 message that matches.\n"
     )
+
+
+def test_an_archive_leaves_mail_removed_from_the_vault_alone_and_says_so(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Mail the user removed from the vault isn't saved again while the server has it (#124):
+    the archive writes no file for it and says how many it skipped, for the account and for
+    the folder. Archiving the message itself saves it again."""
+    assert main(["archive", "--account", "work"]) == 0
+    vault = open_vault(vault_root())
+    with closing(vault.open_db()) as vault_db:
+        ((row,),) = vault_db.execute(
+            "SELECT id FROM messages WHERE file_name = ?", ("1700000001-2:2,.eml",)
+        ).fetchall()
+        vault_bin.remove(vault, vault_db, row)
+    kept = cur_files()
+    assert len(kept) == 2
+    capsys.readouterr()
+
+    assert main(["archive", "--account", "work"]) == 0
+
+    assert capsys.readouterr().out.splitlines() == [
+        "Nothing to archive from work.",
+        "  Skipped 1 message you removed from your vault, which the server still has; archiving "
+        "the message itself saves it again.",
+    ]
+    assert main(["archive", "--account", "work", "--folder", "INBOX"]) == 0
+    assert "Skipped 1 message you removed from your vault" in capsys.readouterr().out
+    assert cur_files() == kept
+
+    work.add_message("INBOX", note(2), internal_date=WHEN)
+    assert main(["sync"]) == 0
+    capsys.readouterr()
+
+    assert main(["archive", "--account", "work"]) == 0
+
+    out = capsys.readouterr().out.splitlines()
+    assert out[0].endswith("1 message, 450 bytes")
+    assert out[1] == (
+        "  Skipped 1 message you removed from your vault, which the server still has; archiving "
+        "the message itself saves it again."
+    )
+    assert len(cur_files()) == 3 and "work/INBOX/cur/1700000001-2:2,.eml" not in cur_files()
 
 
 def test_a_job_with_nothing_left_is_finished_without_logging_in(

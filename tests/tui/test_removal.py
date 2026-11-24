@@ -104,6 +104,9 @@ async def test_a_copy_the_server_has_too_is_removed_after_one_question(
         shown = text(app)
         assert "Remove this message from your vault?" in shown
         assert "Nothing changes on the server." in shown
+        assert (  # The archive leaves it alone from then on (#124).
+            "Archives of its folders then skip it, until you archive the message itself." in shown
+        )
         await pilot.press("enter")
         await until(pilot, lambda: "remove" not in app.jobs, "the removal")
         await settle(pilot)
@@ -239,12 +242,26 @@ def test_the_question_says_how_many_folders_a_file_holds() -> None:
     three = ConfirmRemoval(removal("INBOX", "Archive", "Receipts"))._what_happens().plain
     many = ConfirmRemoval(removal(*(f"F{n}" for n in range(7)), files=2))._what_happens().plain
 
-    assert "folders" not in one and "Nothing changes on the server." in one
+    assert "Your vault keeps" not in one and "Nothing changes on the server." in one
     assert "Your vault keeps this file for 3 folders, INBOX, Archive and Receipts: it leaves " in (
         three
     )
     assert "Its 2 files go to the vault bin, where they wait 30 days" in many
     assert "these files for 7 folders, F0, F1, F2, F3, F4 and 2 more:" in many
+
+
+def test_the_question_says_that_archives_of_its_folders_skip_it() -> None:
+    """The question says that archives of its folders skip the message from then on, until it
+    is archived by hand (#124); for the last copy, which no server has, it doesn't, since no
+    archive could take it anyway."""
+    kept = ConfirmRemoval(removal("INBOX"))._what_happens().plain
+    unknown = ConfirmRemoval(removal("INBOX", loss=Loss.UNKNOWN))._what_happens().plain
+    last = ConfirmRemoval(removal("INBOX", loss=Loss.LAST))._what_happens().plain
+
+    skipped = "Archives of its folders then skip it, until you archive the message itself."
+    assert skipped in kept
+    assert skipped in unknown
+    assert "skip it" not in last
 
 
 def test_the_second_question_says_why_it_may_be_the_last_copy() -> None:
@@ -297,6 +314,68 @@ async def test_the_purge_waits_for_the_next_start_while_the_vault_is_in_use(
             assert not any("vault bin" in note for note in notes(app))
     assert len(entries(demo_mailbox)) == 1
     assert (demo_mailbox.vault_root / BIN).is_dir()
+
+
+async def test_an_archive_of_its_folder_skips_a_message_removed_from_the_vault(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """``R`` on a copy the server still has, then ``e`` on its folder: the archive writes no
+    file for it and says it skipped one, until ``e`` on the message itself saves it again
+    (#124)."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await open_in_sidebar(pilot, app, "work", "INBOX")
+        await pilot.press("e")  # Archive the folder first, so only the removal is left to do.
+        await until(pilot, lambda: "archive" not in app.jobs, "the folder's archive")
+        await settle(pilot)
+        await pilot.press("l")
+        await to_row(
+            pilot, app, lambda row: row.kind == SERVER and row.state.place is Place.IN_VAULT
+        )
+        await pilot.press("R")
+        await asked(pilot, app, ConfirmRemoval)
+        await pilot.press("enter")
+        await until(pilot, lambda: "remove" not in app.jobs, "the removal")
+        await settle(pilot)
+        files = vault_file_count(demo_mailbox)
+
+        await pilot.press("h")
+        await pilot.press("e")
+        await until(pilot, lambda: "archive" not in app.jobs, "the archive that skips it")
+        await settle(pilot)
+
+        assert any("Skipped 1 message you removed from your vault" in note for note in notes(app))
+        assert vault_file_count(demo_mailbox) == files
+        await pilot.press("l")
+        await to_row(
+            pilot, app, lambda row: row.kind == SERVER and row.state.place is Place.SERVER_ONLY
+        )
+        await pilot.press("e")  # By hand, on the message itself: it comes back.
+        await until(pilot, lambda: "archive" not in app.jobs, "the archive by hand")
+        await settle(pilot)
+        assert any(note.startswith("Archived 1 message from ") for note in notes(app))
+    assert vault_file_count(demo_mailbox) == files + 1
+
+
+def test_the_removals_question(
+    demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool]
+) -> None:
+    """The first question, over the main screen, for a copy the server has too: where the file
+    goes, that nothing changes on the server, and that archives of its folders skip it from
+    then on (#124)."""
+
+    async def ask(pilot: Pilot[None]) -> None:
+        app = pilot.app
+        assert isinstance(app, MailArchiveApp)
+        await settle(pilot)
+        await to_row(
+            pilot, app, lambda row: row.kind == SERVER and row.state.place is Place.IN_VAULT
+        )
+        await pilot.press("R")
+        await asked(pilot, app, ConfirmRemoval)
+
+    assert snap_compare(app_on(demo_mailbox), terminal_size=SIZE, run_before=ask)
 
 
 def test_the_last_copys_question(

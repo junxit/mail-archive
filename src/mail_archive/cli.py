@@ -307,8 +307,10 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Save the messages that the last sync found on the server to the vault, each as a "
             ".eml file holding exactly the bytes the server sent, checked by re-reading it. "
-            "Mail already in the vault is left alone, and nothing on the server changes. On "
-            "Gmail, each message is saved once, from All Mail, with its labels. An interrupted "
+            "Mail already in the vault is left alone, and nothing on the server changes. Mail "
+            "you removed from your vault is left alone too, and counted, while the server still "
+            "has it. On Gmail, each message is saved once, from All Mail, with its labels. "
+            "An interrupted "
             "archive carries on where it stopped when run again. Exits 0 when everything was "
             "saved, 2 when it finished but something failed, 1 when nothing could be saved, "
             "and 130 when interrupted."
@@ -1232,7 +1234,12 @@ def _archive(args: argparse.Namespace, backends: Backends) -> int:
             )
             selected = args.folder is not None or args.after is not None or args.before is not None
             if plan.job is None:
-                print(_nothing_to_archive(account.id, plan.matched, selected=selected))
+                print(
+                    _nothing_to_archive(
+                        account.id, plan.matched, selected=selected, removed=plan.removed
+                    )
+                )
+                _report_removed(plan.removed)
                 _report_filled(plan.filled)
                 return 0
             noun = "message" if plan.pending == 1 else "messages"
@@ -1240,6 +1247,7 @@ def _archive(args: argparse.Namespace, backends: Backends) -> int:
                 f"Archiving {account.id} ({account.host}) into {vault.root}: "
                 f"{plan.pending:,} {noun}, {_size(plan.pending_bytes)}"
             )
+            _report_removed(plan.removed)
             _report_filled(plan.filled)
             if plan.resumed:
                 print(f"  Carrying on with archive job {plan.job.id}, which a run didn't finish.")
@@ -1502,8 +1510,12 @@ def _hit_row(hit: Hit) -> tuple[str, str, str, str, str, str]:
     )
 
 
-def _nothing_to_archive(account: str, matched: int, *, selected: bool) -> str:
-    """Say why an archive found nothing to do: no mail matched, or the vault holds it all."""
+def _nothing_to_archive(account: str, matched: int, *, selected: bool, removed: int = 0) -> str:
+    """Say why an archive found nothing to do: no mail matched, the vault holds what matched, or
+    what matched is mail removed from the vault, which :func:`_report_removed` then explains
+    (#124)."""
+    if removed:
+        return f"Nothing to archive from {account}."  # _report_removed() says what it skipped.
     if not matched:
         what = "no mail that matches" if selected else "no mail there"
         return f"Nothing to archive from {account}: the last sync found {what}."
@@ -1514,6 +1526,16 @@ def _nothing_to_archive(account: str, matched: int, *, selected: bool) -> str:
         )
     noun = "message that matches" if matched == 1 else "messages that match"
     return f"Nothing to archive from {account}: the vault already holds the {matched:,} {noun}."
+
+
+def _report_removed(removed: int) -> None:
+    """Say how much mail an archive left out because it was removed from the vault (#124)."""
+    if removed:
+        noun = "message" if removed == 1 else "messages"
+        print(
+            f"  Skipped {removed:,} {noun} you removed from your vault, which the server still "
+            "has; archiving the message itself saves it again."
+        )
 
 
 def _report_filled(filled: int) -> None:

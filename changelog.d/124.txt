@@ -1,0 +1,7 @@
+- Added: each removal from the vault records every server copy its file stood for, in vault.db, in the transaction that makes the bin entry (#124)
+- Added: vault migration 0008, the `removed_mail` table; its records outlive the bin's purge of the entry (#124)
+- Changed: an archive of a folder, of an account or of a date range skips mail removed from the vault while the server has it, and says how many (#124)
+- Changed: a job a crash left active has its pending items for removed mail skipped as the next archive rolls it forward (#124)
+- Changed: archiving the message itself, or a selection that holds it, saves it again and drops the records of its removal, as `bin restore` does (#124)
+- Changed: the removal's question says that archives of its folders then skip the message, until it is archived by hand (#124)
+- Added: `start_archive(by_hand=...)`, so a Gmail label folder's archive, which names its rows by id, still counts as a folder's (#124)

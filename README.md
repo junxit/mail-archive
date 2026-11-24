@@ -269,8 +269,9 @@ The TUI:
   bin (see The vault bin, below), once you confirm; for the last copy, which no server holds
   any more or may not, it asks a second time, and says so. A file that holds the message for
   several folders leaves the vault for all of them, and the question says how many. Nothing on
-  the server changes. As it starts, the TUI purges from the bin what has waited
-  `bin_retention_days`.
+  the server changes. Archives of its folders then skip the message, as the question says, until
+  you archive the message itself (see Mail you removed from your vault, below). As it starts, the
+  TUI purges from the bin what has waited `bin_retention_days`.
 - **New mail comes in on its own.** While the TUI is open, it waits on each account's INBOX,
   All Mail on Gmail, with IMAP IDLE, and new mail shows in the list within seconds, no key
   needed. As it starts, and then every `sync_minutes` (5 by default, see The config file,
@@ -484,6 +485,9 @@ saved, and 130 when interrupted.
   archiving the same account twice saves only what is new. A file in the vault is never
   overwritten, renamed or deleted, even when the server renumbers a folder (a UIDVALIDITY
   change).
+- **Mail you removed from your vault is left alone** while the server still has it: the archive
+  writes no file for it and says how many it skipped. Archiving the message itself saves it again
+  (see Mail you removed from your vault, below).
 - **One file for the same bytes.** A message whose exact bytes a file of the account already
   holds, in any folder, gets no second file, as when another client moves or copies archived
   mail to another folder. It counts as archived, linked in `vault.db` to that file, which stays
@@ -680,13 +684,30 @@ uv run mail-archive bin purge --older-than 7
 
 - `bin restore` refuses, and changes nothing, while the vault holds the message again, as after
   it was archived again: the vault keeps one file for the same bytes.
-- Removing mail from the vault doesn't stop the next archive of its folder from saving it
-  again, while the server still has it.
 - The TUI purges the bin as it starts, for a few seconds at most, and says what it deleted;
   while another command uses the vault, it waits for the next start. `bin purge` exits with 0
   when it deleted every entry due, and 2 when one couldn't be, which it names.
 - Only the purge deletes a file of the vault's, and only below `.bin/`: it never follows a
   symbolic link there, and leaves anything else alone.
+
+### Mail you removed from your vault
+
+Each removal is recorded in the vault's `vault.db`, so that no archive saves the mail again
+behind your back while the server still has it:
+
+- An archive of a folder, of an account or of a date range, from the TUI or with
+  `mail-archive archive`, leaves it alone: it writes no file for it, and says how many messages
+  it skipped so.
+- **Archiving the message itself brings it back**: `e` on the message, or on rows you picked, in
+  the TUI saves it again, byte for byte, and forgets the removal, so archives of its folders take
+  it again from then on. `mail-archive bin restore` forgets the removal too, since the file is
+  back in the vault.
+- A file that held the message for several folders is recorded for every copy it stood for, and
+  one archive by hand brings all of them back.
+- The record outlives the purge of the file from the bin, so mail removed long ago isn't saved
+  again either. It lives in `vault.db`, so it comes along when the vault is copied or moved; a
+  `vault.db` that was lost and rebuilt from the files has no record of past removals, since the
+  files can't give them back.
 
 ---
 
