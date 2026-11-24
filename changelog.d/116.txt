@@ -1,0 +1,7 @@
+- Changed: a retired account's search hits are its vault copies alone, each once; its mail never archived, which nothing can open, doesn't show (#116)
+- Changed: a retired account's folders list each conversation once, from its vault copies alone, which its count and the thread view take too (#116)
+- Changed: `core.search.search()` and `core.listing.found()` take the retired ids, from the TUI's sidebar and, for the command, from `vault.db` (#116)
+- Changed: `core.conversations.update()` and `update_indexed()` take them too, and thread such copies by their own files with no sweep to wait for (#116)
+- Fixed: with a new `cache.db`, a retired account's copies thread into conversations, which they never did, no complete sweep of one ever coming (#116)
+- Fixed: `state:vault` and `state:only` name the state a vault hit shows, so a retired account's copy the server still has, as on Gmail, reads right (#116)
+- Changed: README.md and docs/PLAN.md §6.1 say how a retired account is searched, and how its folders list conversations (#116)

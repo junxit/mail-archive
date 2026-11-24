@@ -45,6 +45,12 @@ carries its state (:mod:`mail_archive.core.state`), and they come newest first b
 a vault copy without one by its cache row's, else by its Date header (D18), and a message with
 no date at all, such as one whose headers sync couldn't read, last.
 
+**A retired account** (D7, #116) is found through its vault copies alone, each once: nothing
+reads its server, so its mail that has no copy can't be opened, and its header cache rows, which
+retiring it leaves as they were, are no part of a search. This module never reads the config
+file, so the caller names the retired ids (:func:`search`'s ``retired``); an id the file lists
+again is not one of them, and searches as any other account does.
+
 Typical usage example:
 
     with attach_vault(cache, vault):
@@ -81,8 +87,8 @@ from mail_archive.core.state import (
     VAULT_ON_SERVER_BY_IDENTITY,
     VAULT_ON_SERVER_BY_JOURNAL,
     VAULT_ON_SERVER_BY_MESSAGE_ID,
-    VAULT_ONLY_COPY,
     VAULT_SCHEMA,
+    VAULT_SHOWS_ONLY_COPY,
     MessageState,
     server_row_states,
     vault_row_states,
@@ -1476,15 +1482,34 @@ _VAULT_ATTACHMENT = (
     "ifnull(b.has_attachment, 1) = 1 AND coalesce(b.has_attachment, o.has_attachment) = 1"
 )
 
-#: That the vault row has no present server copy, in two terms, so that SQLite tests the
-#: cheaper one first, with one probe, and the other only once the row has passed the query's
-#: own terms. The second finds the copy where the vault row was archived from in the cache row
-#: the statement has joined, rather than looking it up again.
-_VAULT_NOT_ON_SERVER = (
-    f"NOT {VAULT_ON_SERVER_BY_IDENTITY}",
-    f"NOT (ifnull(o.present = 1, 0) OR {VAULT_ON_SERVER_BY_JOURNAL} "
-    f"OR {VAULT_ON_SERVER_BY_MESSAGE_ID})",
-)
+
+def _vault_not_on_server(retired: str | None) -> tuple[str, str]:
+    """Build what a vault row must meet for the vault side to keep it: that the server has no
+    present copy of it, in two terms, so that SQLite tests the cheaper one first, with one
+    probe, and the other only once the row has passed the query's own terms. The second finds
+    the copy where the vault row was archived from in the cache row the statement has joined,
+    rather than looking it up again.
+
+    Args:
+        retired: An SQL expression that is true for a retired account's row (D7), whose
+            server rows show nowhere, so that every copy of it is the vault side's; None when
+            no account is retired, which leaves the terms as they were.
+
+    Returns:
+        The two terms.
+    """
+    terms = (
+        f"NOT {VAULT_ON_SERVER_BY_IDENTITY}",
+        f"NOT (ifnull(o.present = 1, 0) OR {VAULT_ON_SERVER_BY_JOURNAL} "
+        f"OR {VAULT_ON_SERVER_BY_MESSAGE_ID})",
+    )
+    if retired is None:
+        return terms
+    return (f"({retired} OR {terms[0]})", f"({retired} OR {terms[1]})")
+
+
+#: That the vault row has no present server copy, with no account retired.
+_VAULT_NOT_ON_SERVER = _vault_not_on_server(None)
 
 #: The condition of a side that a term rules out whole, as ``state:only`` does the server side,
 #: which is then not read at all.
@@ -1561,6 +1586,7 @@ def search(
     query: Query | str,
     *,
     account: str | None = None,
+    retired: Iterable[str] = (),
     limit: int = 50,
     offset: int = 0,
     tz: tzinfo | None = None,
@@ -1580,6 +1606,11 @@ def search(
             (:func:`~mail_archive.core.state.attach_vault`).
         query: The query, parsed or as typed.
         account: Only this account's mail; None for every account's.
+        retired: The accounts the config file no longer lists, which the vault records as
+            retired (D7): their hits are their vault copies alone, each once, since nothing
+            reads their servers. This module doesn't read the config, so the caller, which
+            knows what the file lists, says which ids these are; an id the file lists again
+            isn't one of them, and searches as any other account does.
         limit: The most hits to return.
         offset: How many to pass over first, for the next page.
         tz: The time zone that ``before:`` and ``after:`` days are in; None for the local one.
@@ -1605,7 +1636,7 @@ def search(
     today = (moment.astimezone(tz) if tz is not None else moment.astimezone()).date()
     with read_transaction(cache):
         (backups,) = cache.execute(f"SELECT {ANY_BACKED_UP}").fetchone()
-        plan = _Plan(query, account, tz, backups=bool(backups), me=me, today=today)
+        plan = _Plan(query, account, tz, backups=bool(backups), me=me, today=today, retired=retired)
         try:
             matches = plan.look_up(cache)
             server = _side(cache, plan, "server", wanted, None, matches)
@@ -1749,6 +1780,9 @@ class _Plan:
       match's body read first.
     - **The vault side** keeps the vault rows the server has no present copy of
       (:data:`_VAULT_NOT_ON_SERVER`); one with a present copy shows as that copy's server row.
+    - **A retired account** (D7) has no server side at all, and every copy of it is the vault
+      side's: nothing reads its server, so its header cache rows, which retiring it leaves as
+      they were, show nowhere, and its archived mail shows once, as its copy.
     """
 
     def __init__(
@@ -1760,6 +1794,7 @@ class _Plan:
         backups: bool,
         me: Iterable[str] = (),
         today: date | None = None,
+        retired: Iterable[str] = (),
     ) -> None:
         """Plan a query.
 
@@ -1771,6 +1806,8 @@ class _Plan:
                 ``state:backup`` matches nothing, and reads no row.
             me: My addresses, normalized.
             today: The day a time ago counts back from, in ``tz``; None for today, there.
+            retired: The retired accounts, as :func:`search` says; with none, no statement
+                changes.
         """
         self.params: dict[str, object] = {"account": account}
         self.lookups: list[str] = []  # Each lookup's FTS5 expression, by number.
@@ -1787,6 +1824,16 @@ class _Plan:
         self.attachment = any(
             isinstance(term, AttachmentTerm) and not term.negated for term in query.terms
         )
+        self.retired = sorted(set(retired))
+        # The retired ids' parameter; None while no account is retired, when no statement reads
+        # them and every one is what it was.
+        self._retired_param: str | None = None
+        if self.retired:
+            self._retired_param = self._param(json.dumps(self.retired))
+            if account is not None and account in self.retired:
+                self.server.append(_NEVER)  # Its server side isn't read at all.
+            else:
+                self.server.append(f"NOT {self._is_retired('s')}")
         # The words that must appear: a test of each row a side reads in date order, and the
         # CTEs that give their matches, which a side can start from.
         self.member: tuple[str, str] | None = None
@@ -1937,7 +1984,12 @@ class _Plan:
             if how == "lead":
                 # Every match, by its date; within bounds, which compare INTERNALDATEs, only the
                 # dated ones, since an undated read gives the rest.
-                prefix = f"WITH {_LEAD_BODIES}, {_LEAD_VAULT}"
+                lead = (
+                    _LEAD_VAULT
+                    if self._retired_param is None
+                    else _lead_vault(self._is_retired("o"))
+                )
+                prefix = f"WITH {_LEAD_BODIES}, {lead}"
                 rows = f"v0 CROSS JOIN {VAULT_SCHEMA}.messages v ON v.id = v0.id"
                 body = "LEFT JOIN bodies b ON b.id = v0.body"  # Found with the row (_LEAD_VAULT).
                 joins = f"{_VAULT_FOLDER}\n{body}\n{_VAULT_CACHE_ROW}"
@@ -1945,13 +1997,19 @@ class _Plan:
                     # From the bodies with an attachment; and each match's body first, so that
                     # one without, as a row found by its cache row can have, is ruled out
                     # before the vault row is read (_VAULT_ATTACHMENT).
-                    prefix = f"WITH {_LEAD_BODIES_WITH_ATTACHMENT}, {_LEAD_VAULT}"
+                    prefix = f"WITH {_LEAD_BODIES_WITH_ATTACHMENT}, {lead}"
                     rows = f"v0 {body}\nCROSS JOIN {VAULT_SCHEMA}.messages v ON v.id = v0.id"
                     joins = f"{_VAULT_FOLDER}\n{_VAULT_CACHE_ROW}"
             else:
                 rows = f"{VAULT_SCHEMA}.messages AS v"  # Through messages_undated.
                 dates = ["v.internal_date IS NULL"]
             dates.append(f"(:floor IS NULL OR {_VAULT_DATE} > :floor)")
+        # A retired account's server rows show nowhere, so every copy of it is this side's (D7).
+        kept = (
+            _VAULT_NOT_ON_SERVER
+            if self._retired_param is None
+            else _vault_not_on_server(self._is_retired("v"))
+        )
         conditions = " AND ".join(["1", *terms])
         statement = f"""
             {prefix}
@@ -1959,7 +2017,7 @@ class _Plan:
             FROM {rows} {joins}
             WHERE {" AND ".join(dates)} AND v.missing_since IS NULL
                 AND (:account IS NULL OR v.account = :account)
-                AND {_VAULT_NOT_ON_SERVER[0]} AND {conditions} AND {_VAULT_NOT_ON_SERVER[1]}
+                AND {kept[0]} AND {conditions} AND {kept[1]}
             ORDER BY 1 DESC, v.id
             LIMIT :wanted
         """  # noqa: S608 - built from constant fragments; every value is a parameter
@@ -2008,6 +2066,18 @@ class _Plan:
         name = f"p{len(self.params)}"
         self.params[name] = value
         return f":{name}"
+
+    def _is_retired(self, alias: str) -> str:
+        """Write that a row's account is retired (D7).
+
+        Args:
+            alias: The row's alias, which has an ``account`` column.
+
+        Returns:
+            The condition, which only a plan with a retired account asks for.
+        """
+        ids = self._retired_param
+        return f"{alias}.account IN (SELECT value FROM json_each({ids}))"  # noqa: S608
 
     def _term(self, term: Term) -> tuple[str, str]:
         """Write what one term lets through, before any negation.
@@ -2267,22 +2337,29 @@ class _Plan:
     def _state(self, state: str) -> tuple[str, str]:
         """Match ``state:``.
 
+        Each condition is the state the row shows
+        (:func:`~mail_archive.core.state.message_state`), so that a filter never disagrees
+        with the glyph beside the hit. A vault row is only copy (⊘) when the server has no
+        copy of its message at all and the evidence says it is absent
+        (:data:`~mail_archive.core.state.VAULT_SHOWS_ONLY_COPY`), and in your vault (▣)
+        otherwise; it is never server only (☁), whether it is on the server or not. A retired
+        account's copy can be on the server (D7), which is why the whole rule is tested here
+        rather than the evidence alone (#116).
+
         Args:
             state: ``server``, ``vault``, ``only`` or ``backup``.
 
         Returns:
-            The two conditions. A server row is never only copy; a vault row the server has no
-            copy of is never server only; and while no copy is on the backup drive, nothing is
-            on it.
+            The two conditions. While no copy is on the backup drive, nothing is on it.
         """
         self.folders = True  # SERVER_IN_VAULT matches by the folder's name.
         match state:
             case "server":
                 return f"NOT {SERVER_IN_VAULT}", _NEVER
             case "vault":
-                return SERVER_IN_VAULT, f"NOT {VAULT_ONLY_COPY}"
+                return SERVER_IN_VAULT, f"NOT {VAULT_SHOWS_ONLY_COPY}"
             case "only":
-                return _NEVER, VAULT_ONLY_COPY
+                return _NEVER, VAULT_SHOWS_ONLY_COPY
             case _ if not self.backups:
                 return _NEVER, _NEVER
             case _:
@@ -2391,12 +2468,26 @@ _LEAD_SERVER = f"""s0 AS MATERIALIZED (
         AND NOT EXISTS (SELECT 1 FROM bodies b WHERE {_SERVER_BODY})
 )"""  # noqa: S608 - built from constants
 
-#: The vault rows whose body matches, by its key (BodyKey.of), or whose header row where they
-#: were archived from, no longer present, does: none dated before the statement's floor. Each
-#: comes with its body's row, so that the statement needn't find it by its key again: the one
-#: that matched, else, for a row found by its header row, the one its key finds, if any. Rows of
-#: the same bytes have the same body, so a row found more than one way may take any of them.
-_LEAD_VAULT = f"""v0 AS MATERIALIZED (
+
+def _lead_vault(retired: str | None) -> str:
+    """Build the CTE of the vault rows whose body matches, by its key (BodyKey.of), or whose
+    header row where they were archived from, no longer present, does: none dated before the
+    statement's floor. Each comes with its body's row, so that the statement needn't find it
+    by its key again: the one that matched, else, for a row found by its header row, the one
+    its key finds, if any. Rows of the same bytes have the same body, so a row found more than
+    one way may take any of them.
+
+    Args:
+        retired: An SQL expression over the header row ``o`` that is true for a retired
+            account's (D7), whose rows show nowhere, so that a copy of one is read through its
+            header row whether that row is present or not; None when no account is retired,
+            which leaves the CTE as it was.
+
+    Returns:
+        The CTE.
+    """
+    gone = "o.present = 0" if retired is None else f"(o.present = 0 OR {retired})"
+    return f"""v0 AS MATERIALIZED (
     SELECT id, max(body) AS body FROM (
         SELECT v.id, v.internal_date, d0.id AS body FROM d0
             CROSS JOIN {VAULT_SCHEMA}.messages v
@@ -2430,11 +2521,15 @@ _LEAD_VAULT = f"""v0 AS MATERIALIZED (
                 ON vf.account = g.account AND vf.name = g.name
             CROSS JOIN {VAULT_SCHEMA}.messages v ON v.folder_id = vf.id
                 AND v.uidvalidity = o.uidvalidity AND v.uid = o.uid
-        WHERE o.present = 0
+        WHERE {gone}
     )
     WHERE :floor IS NULL OR internal_date IS NULL OR internal_date > :floor
     GROUP BY id
 )"""  # noqa: S608 - built from constants
+
+
+#: The vault rows a lead starts from, with no account retired.
+_LEAD_VAULT = _lead_vault(None)
 
 
 def _ago(today: date, count: int, unit: str) -> date:

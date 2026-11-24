@@ -64,6 +64,13 @@ writes a row of its message, that row is threaded in the copy's place, and the t
 is worked out again without it. A Gmail conversation isn't JWZ's, so on Gmail such copies
 thread with one another, and with the rows Gmail gives no X-GM-THRID.
 
+**A retired account** (D7, #116) waits for no sweep: nothing syncs it, so none will ever come,
+and with a new ``cache.db``, which has no row of its mail at all, its copies would never thread.
+:func:`update` and :func:`update_indexed` take which ids are retired, since this module never
+reads the config file, and thread such an account's copies by their own files right away. An id
+the file lists again is threaded as any other account's, and once a sync writes rows of its
+mail, those rows take the copies' place, as they do for any copy.
+
 Nothing here imports Textual (D6). Subjects and headers are untrusted text (D20); nothing here
 shows them.
 
@@ -720,7 +727,7 @@ class Threaded:
     copies: int = 0
 
 
-def update(cache: sqlite3.Connection, account: str) -> Threaded:
+def update(cache: sqlite3.Connection, account: str, *, retired: bool = False) -> Threaded:
     """Thread the rows of an account that have no thread yet, and the vault copies indexed
     since the last update once the account has had a complete sweep, recomputing only the
     threads they touch, in one transaction (the module docstring says how).
@@ -728,12 +735,16 @@ def update(cache: sqlite3.Connection, account: str) -> Threaded:
     Args:
         cache: The header cache, in autocommit mode with no transaction open.
         account: The account id.
+        retired: The account is retired (D7): no sweep of it will ever come, and nothing will
+            sync it, so its copies are threaded by their own files without waiting for one
+            (``_SWEPT``). The caller, which knows what the config file lists, says so; an id
+            the file lists again is threaded as any other account's.
 
     Returns:
         What it did.
     """
     with transaction(cache):
-        done = _update(cache, account)
+        done = _update(cache, account, retired=retired)
     if done.rows or done.copies:
         logger.debug(
             "threaded %d rows of %s, and %d of its archived messages, into conversations; "
@@ -746,44 +757,57 @@ def update(cache: sqlite3.Connection, account: str) -> Threaded:
     return done
 
 
-def update_indexed(cache: sqlite3.Connection) -> Threaded:
+def update_indexed(cache: sqlite3.Connection, *, retired: Iterable[str] = ()) -> Threaded:
     """Thread the vault copies indexed since the last update, for every account that has any,
     as :func:`update` does, an account a transaction: what the TUI does once it has indexed
     the vault, so that mail only in the vault joins its conversations without a sync (#103).
 
     An account that hasn't had a complete sweep yet, as with a new ``cache.db`` before its
     first sync ends, is left alone, at no cost: its copies wait for that sweep, whose update
-    threads them as it threads its own rows (:data:`_SWEPT`). A retired account's never comes
-    (D7).
+    threads them as it threads its own rows (:data:`_SWEPT`). A retired account's sweep never
+    comes, so its copies are threaded here and now (D7, #116).
 
     Args:
         cache: The header cache, in autocommit mode with no transaction open.
+        retired: The retired accounts, as :func:`update` says.
 
     Returns:
         What it did, over every account.
     """
+    listed = sorted(set(retired))
     accounts = [
         account
         for (account,) in cache.execute(
-            "SELECT a.id FROM accounts a WHERE a.last_complete_sweep IS NOT NULL AND EXISTS ("
-            "SELECT 1 FROM bodies b WHERE b.account = a.id AND b.to_thread = 1) ORDER BY a.id"
+            "SELECT DISTINCT b.account FROM bodies b WHERE b.to_thread = 1 AND ("
+            "b.account IN (SELECT value FROM json_each(?)) OR EXISTS ("
+            "SELECT 1 FROM accounts a "
+            "WHERE a.id = b.account AND a.last_complete_sweep IS NOT NULL)) "
+            "ORDER BY b.account",
+            (_json(listed),),
         )
     ]
     done = Threaded()
     for account in accounts:
-        each = update(cache, account)
+        each = update(cache, account, retired=account in listed)
         done = Threaded(
             done.rows + each.rows, done.threads + each.threads, done.copies + each.copies
         )
     return done
 
 
-def _update(cache: sqlite3.Connection, account: str) -> Threaded:
+def _update(cache: sqlite3.Connection, account: str, *, retired: bool = False) -> Threaded:
     """Do what :func:`update` says, in its transaction."""
     unthreaded = _read_rows(cache, "account = ? AND thread IS NULL", account)
-    indexed = _read_bodies(cache, f"b.account = ? AND b.to_thread = 1 AND {_SWEPT}", account)
+    swept = "1" if retired else _SWEPT  # A retired account's sweep never comes (D7).
+    indexed = _read_bodies(cache, f"b.account = ? AND b.to_thread = 1 AND {swept}", account)
     if not unthreaded and not indexed:
         return Threaded()
+    if retired:
+        # A thread belongs to an account, and a retired one has no row of its own while the
+        # cache has none of its mail either, as with a new cache.db: nothing syncs it to write
+        # one, as sync does for every other account. It records no sweep, so its copies read
+        # as they did (state.VAULT_SWEPT).
+        cache.execute("INSERT INTO accounts (id) VALUES (?) ON CONFLICT DO NOTHING", (account,))
     changed = _by_gmail(cache, account, [row for row in unthreaded if row.gm_thrid is not None])
     # The vault copies that the new rows are copies of are in the rows' threads now, so the
     # threads they leave are worked out again without them.

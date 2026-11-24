@@ -76,7 +76,9 @@ The run waits for the watchers' threads to end as it ends: for as long as they t
 one whose mail the vault holds (D7), marked retired, with the folders the vault holds its mail
 from (:func:`~mail_archive.core.listing.retired_folders`). Its mail opens from the vault alone:
 nothing logs in to its server, syncs it, watches it or archives it, since all of those take the
-config file's accounts.
+config file's accounts. A search and the indexing's threading read its vault copies alone, by
+the ids :meth:`MailArchiveApp._retired` gives them (#116), so a hit of its that has no copy
+never shows, and its folders list conversations as the other accounts' do.
 
 **All Inboxes, views and the last folder (#12).** All Inboxes (``g a``) lists every account's
 INBOX as one, each row marked in its account's color. A saved view, under Views in the
@@ -607,6 +609,12 @@ class MailArchiveApp(App[None]):
             if retired.account not in listed:
                 entries.append(AccountFolders(retired, folders))
         return entries
+
+    def _retired(self) -> frozenset[str]:
+        """The sidebar's retired accounts, by id: the vault's retired ids less any the config
+        file lists (D7), as :meth:`_read_accounts` reads them. A search and the threading of
+        archived mail read them so (#116)."""
+        return frozenset(entry.id for entry in self._accounts if entry.retired)
 
     def _no_folder(self) -> str:
         """What the list says while no account has a folder: how to add one, or to sync."""
@@ -1786,7 +1794,12 @@ class MailArchiveApp(App[None]):
         after none had, or once ``ctrl+x`` stopped an archive's or the start's."""
         if self._indexed or "index" in self.jobs:
             return
-        body = partial(archiving.index, backends=self.backends, vault_root=self.config.vault)
+        body = partial(
+            archiving.index,
+            backends=self.backends,
+            vault_root=self.config.vault,
+            retired=self._retired(),
+        )
         self.start_job(Job("index", "Indexing for search"), body)
 
     def open_view(self, view: View) -> None:
@@ -1823,7 +1836,7 @@ class MailArchiveApp(App[None]):
         messages = self.query_one(MessageList)
         me, now = self.config.addresses, self._now()
         try:
-            found = await self.data.call(_found, search.query, self._tz, me, now)
+            found = await self.data.call(_found, search.query, self._tz, me, now, self._retired())
         except Exception as error:  # Shown in the list and a notification, never a traceback.
             if self._search is search:
                 why = one_line(f"Can't search: {error}")
@@ -2187,6 +2200,13 @@ class MailArchiveApp(App[None]):
         return not any(worker.is_running for worker in self.workers if worker.name != "mail-data")
 
 
-def _found(cache: Any, query: Query, tz: tzinfo | None, me: frozenset[str], now: datetime) -> Found:
+def _found(
+    cache: Any,
+    query: Query,
+    tz: tzinfo | None,
+    me: frozenset[str],
+    now: datetime,
+    retired: frozenset[str],
+) -> Found:
     """Run a search on the data thread, for the list: :func:`mail_archive.core.listing.found`."""
-    return listing.found(cache, query, limit=SEARCH_LIMIT, tz=tz, me=me, now=now)
+    return listing.found(cache, query, retired=retired, limit=SEARCH_LIMIT, tz=tz, me=me, now=now)

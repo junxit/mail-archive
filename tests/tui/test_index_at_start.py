@@ -32,6 +32,7 @@ from mail_archive.core import listing
 from mail_archive.core import search as search_module
 from mail_archive.core.db import CACHE, CACHE_FILE, VAULT, connect
 from mail_archive.core.imap import ImapConnectionError
+from mail_archive.core.listing import VAULT as VAULT_ROW
 from mail_archive.core.listing import Scope
 from mail_archive.core.search import IndexResult
 from mail_archive.core.state import attach_vault
@@ -325,6 +326,32 @@ async def test_the_start_shows_each_vault_copys_sender_and_subject_with_no_searc
     assert vault_files(demo_mailbox) == before
 
 
+async def test_the_start_threads_a_retired_accounts_copies_by_their_own_files(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """With a retired account and a new ``cache.db``, which holds no row of its mail at all,
+    the start's indexing threads its copies by their own files, waiting for no complete sweep,
+    since none will ever come (#116): its INBOX then lists its conversations, of its copies
+    alone, and nothing logs in to its server (D7)."""
+    retired_with_a_new_cache(demo_mailbox)
+    backends, opened = recorded(demo_mailbox)
+    app = app_on(demo_mailbox, backends=backends, index=True)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        assert app._indexed and not app.jobs  # The start's indexing ran to its end.
+        await pilot.press("h")
+        await open_in_sidebar(pilot, app, "work", "INBOX")
+        await settle(pilot)
+        messages = app.query_one(MessageList)
+        rows = [messages.row_at(index) for index in range(messages.rows)]
+        assert rows and all(row is not None and row.kind == VAULT_ROW for row in rows)
+        assert max(row.messages for row in rows if row is not None) > 1
+        assert all(
+            edge.kind == VAULT_ROW for row in rows if row is not None for edge in row.members
+        )
+    assert opened == []
+
+
 async def test_the_first_folder_shows_and_keys_answer_before_the_index_is_done(
     demo_mailbox: DemoMailbox, reads: Reads
 ) -> None:
@@ -440,7 +467,7 @@ def test_threading_what_the_indexing_read_that_fails_is_only_logged(
     for the next sync, which threads them."""
     new_cache(demo_mailbox)
 
-    def broken(cache: object) -> object:
+    def broken(cache: object, **options: object) -> object:
         raise KeyError("<secret-plans@example.com>")
 
     monkeypatch.setattr(archiving.conversations, "update_indexed", broken)

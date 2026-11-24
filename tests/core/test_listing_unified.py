@@ -140,12 +140,12 @@ def test_the_header_adds_up_the_inboxes(cache: sqlite3.Connection, inboxes: Unif
     assert header(cache, Unified(())).counts.messages == 0
 
 
-def test_a_retired_accounts_inbox_lists_its_copies_one_message_each(
+def test_a_retired_accounts_inbox_lists_its_copies_alone(
     demo_mailbox: DemoMailbox, tmp_path: Path
 ) -> None:
-    """With an account retired (D7), All Inboxes takes its INBOX as the vault holds it: every
-    copy in All and Vault, each message on its own, and none in Server; the other account's
-    rows keep their conversations."""
+    """With an account retired (D7), All Inboxes takes its INBOX as the vault holds it: its
+    vault copies in All and Vault, its conversations once each, from those copies alone
+    (#116), and nothing in Server; the other account's rows keep their conversations."""
     demo = copy_demo(demo_mailbox, tmp_path / "demo")
     retire_account(demo.vault_root, "work", host="imap.fennick.test", username="robin")
     path = demo.backends.data_dir / CACHE_FILE
@@ -159,10 +159,14 @@ def test_a_retired_accounts_inbox_lists_its_copies_one_message_each(
                 rows = page(cache, unified, scope, limit=EVERY, conversations=True)
                 assert rows == merged(cache, unified, scope, conversations=True)
                 work = [row for row in rows if row.account == "work"]
-                assert all(row.kind == VAULT and not row.members for row in work)
+                assert all(row.kind == VAULT for row in work)
+                assert all(all(edge.kind == VAULT for edge in row.members) for row in work)
                 if scope is Scope.SERVER:
                     assert work == []
                 else:
-                    assert len(work) == len(page(cache, retired, Scope.VAULT, limit=EVERY))
+                    assert len(work) == len(
+                        page(cache, retired, Scope.VAULT, limit=EVERY, conversations=True)
+                    )
             personal = page(cache, unified, Scope.ALL, limit=EVERY, conversations=True)
             assert any(row.members for row in personal if row.account == "personal")
+            assert any(row.members for row in personal if row.account == "work")

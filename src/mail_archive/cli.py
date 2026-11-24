@@ -1355,13 +1355,20 @@ def _search(args: argparse.Namespace, backends: Backends) -> int:
     archived_accounts(config.vault, strict=True, check_mounts=mounts)
     marked = (config.vault / MARKER).is_file()
     vault = open_vault(config.vault, check_mounts=mounts) if marked else None
+    # A retired id the config file lists again searches as any other account does (D7, #116).
+    retired = retired_accounts(config.vault).keys() - {account.id for account in config.accounts}
     with contextlib.closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
         with attach_vault(cache, vault):
             if vault is not None:
                 _index_before_searching(cache, vault)
             with read_transaction(cache):  # The sweeps the hits' states were worked out from.
                 results = search(
-                    cache, query, account=args.account, limit=limit, me=config.addresses
+                    cache,
+                    query,
+                    account=args.account,
+                    retired=retired,
+                    limit=limit,
+                    me=config.addresses,
                 )
                 known = sweeps(cache)
     _print_hits(results, known, limit)

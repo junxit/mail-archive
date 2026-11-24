@@ -54,14 +54,14 @@ from mail_archive.core.search import (
     search,
     stale_bodies,
 )
-from mail_archive.core.state import attach_vault
+from mail_archive.core.state import attach_vault, vault_row_states
 from mail_archive.core.sync import sync_account
 from mail_archive.core.vault import MAILDIR
 from mail_archive.demo.generator import BROKEN_CASES, AccountShape, generate
 from tests.archiving import generated_server
 from tests.core.test_jobs import Unreadable
 from tests.core.test_state import ACCOUNT, Mailbox, report_other_sizes
-from tests.messages import INVOICE, NEWSLETTER, crlf
+from tests.messages import INVOICE, NEWSLETTER, PLAIN, crlf
 
 # --- The query language -------------------------------------------------------------------------
 
@@ -1559,6 +1559,61 @@ def test_a_copy_not_indexed_yet_has_an_attachment_as_its_cache_row_says(
         box.close()
 
 
+# --- A retired account is searched through its vault copies alone (#116) -------------------------
+
+
+@pytest.mark.parametrize("way", list(WAYS), ids=str)
+def test_a_retired_accounts_hits_come_from_its_vault_copies_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, way: str
+) -> None:
+    """A retired account's hits are its vault copies, each once, in the state its folder shows,
+    and none of its server rows: archived mail the server still has shows as its copy, in your
+    vault, and mail never archived, which nothing can open, doesn't show at all. The same
+    searches with no id retired find the server's rows instead. Every way of reading a side
+    agrees (D7)."""
+    rare, window, lead_cost = WAYS[way]
+    monkeypatch.setattr(search_module, "_RARE", rare)
+    monkeypatch.setattr(search_module, "_WINDOW", window)
+    monkeypatch.setattr(search_module, "_LEAD_COST", lead_cost)
+    box = Mailbox(tmp_path)
+    try:
+        box.add("INBOX", INVOICE)  # Archived, and still on the server.
+        left = box.add("INBOX", PLAIN)  # Archived, then gone from the server.
+        box.add("Archive", NEWSLETTER)  # Never archived: on the server only.
+        assert box.sync().swept
+        box.archive(folder="INBOX")
+        box.server.expunge("INBOX", [left])
+        assert box.sync().swept
+        box.record_gone()
+
+        def hits(query: str, **options: object) -> list[tuple[str, str, str, str]]:
+            with attach_vault(box.cache, box.vault):
+                index_vault(box.cache, box.vault)
+                found = search(box.cache, query, **options).hits
+            return [(hit.kind, hit.folder, hit.subject or "", hit.state.glyph) for hit in found]
+
+        retired = [ACCOUNT]
+        assert hits("invoice") == [("server", "INBOX", INVOICE_SUBJECT, "▣")]
+        assert hits("invoice", retired=retired) == [("vault", "INBOX", INVOICE_SUBJECT, "▣")]
+        assert hits("lunch") == [("vault", "INBOX", "Lunch on Friday?", "⊘")]
+        assert hits("lunch", retired=retired) == [("vault", "INBOX", "Lunch on Friday?", "⊘")]
+        assert hits("menu") == [("server", "Archive", MENU, "☁")]
+        assert hits("menu", retired=retired) == []
+        # Its server side isn't read at all, so state:server finds nothing of it.
+        assert hits("state:server") == [("server", "Archive", MENU, "☁")]
+        assert hits("state:server", retired=retired) == []
+        assert hits("state:vault", retired=retired) == [("vault", "INBOX", INVOICE_SUBJECT, "▣")]
+        assert hits("state:only", retired=retired) == [("vault", "INBOX", "Lunch on Friday?", "⊘")]
+        # An account of its own, and one the config lists again, which is no longer retired.
+        assert hits("invoice", account=ACCOUNT, retired=retired) == [
+            ("vault", "INBOX", INVOICE_SUBJECT, "▣")
+        ]
+        assert hits("menu", account=ACCOUNT, retired=retired) == []
+        assert hits("menu", retired=["other"]) == [("server", "Archive", MENU, "☁")]
+    finally:
+        box.close()
+
+
 def test_a_copy_whose_two_bodies_disagree_shows_by_the_one_it_takes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1602,3 +1657,76 @@ def test_a_copy_whose_two_bodies_disagree_shows_by_the_one_it_takes(
                 assert found == expected, way
     finally:
         box.close()
+
+
+def test_a_retired_accounts_copy_is_found_by_its_cache_row_alone(tmp_path: Path) -> None:
+    """A word only the header cache's row holds, as of a message whose bytes no indexing has
+    read yet, still finds a retired account's copy, through the row it was archived from,
+    present or not (D7)."""
+    box = Mailbox(tmp_path)
+    try:
+        box.add("INBOX", INVOICE)
+        assert box.sync().swept
+        box.archive()
+        with transaction(box.cache):  # As before its file is indexed, its headers alone known.
+            box.cache.execute("UPDATE server_messages SET subject = 'periwinkle ledger'")
+        with attach_vault(box.cache, box.vault):
+            found = search(box.cache, "periwinkle", retired=[ACCOUNT]).hits
+            (alone,) = found
+            assert (alone.kind, alone.folder, alone.state.glyph) == ("vault", "INBOX", "▣")
+            assert [hit.kind for hit in search(box.cache, "periwinkle").hits] == ["server"]
+    finally:
+        box.close()
+
+
+def test_a_retired_gmail_accounts_state_filters_agree_with_what_its_hits_show(
+    tmp_path: Path,
+) -> None:
+    """Every ``state:`` term lists exactly the copies whose shown state it names, for a retired
+    account on Gmail, where an archive reads All Mail and leaves the mail there: such a copy is
+    in your vault (▣) though the vault side gives it, so ``state:vault`` lists it and
+    ``state:only`` doesn't; one the server has nowhere any more is only copy (⊘), the other way
+    round. A copy is never server only (☁), on the server or not, and mail the account never
+    archived doesn't show at all. The states are ``vault_row_states()``', which the list's rows
+    carry too, so no term can disagree with the glyph beside a hit (#116)."""
+    gmail = Mailbox(tmp_path, gmail=True)
+    try:
+        gmail.add("[Gmail]/All Mail", INVOICE, gm_msgid=101)
+        left = gmail.add("[Gmail]/All Mail", LUNCH, gm_msgid=102)
+        gmail.add("[Gmail]/All Mail", NEWSLETTER, gm_msgid=103)  # Never archived.
+        assert gmail.sync().swept
+        archived = [
+            row_id
+            for (row_id,) in gmail.cache.execute(
+                "SELECT id FROM server_messages WHERE subject IN (?, ?)",
+                (INVOICE_SUBJECT, LUNCH_SUBJECT),
+            )
+        ]
+        assert len(archived) == 2
+        gmail.archive(ids=archived)
+        gmail.server.expunge("[Gmail]/All Mail", [left])  # Gmail's delete: to Trash.
+        with gmail.server.connect() as session:
+            session.examine("[Gmail]/Trash")
+            (in_trash,) = session.search_all_uids()
+        gmail.server.expunge("[Gmail]/Trash", [in_trash])  # Trash emptied: gone for good.
+        assert gmail.sync().swept
+        with attach_vault(gmail.cache, gmail.vault):
+            index_vault(gmail.cache, gmail.vault)
+            copies = [row for (row,) in gmail.cache.execute("SELECT id FROM vault.messages")]
+            shown = vault_row_states(gmail.cache, copies)
+            assert {state.glyph for state in shown.values()} == {"▣", "⊘"}  # One of each.
+
+            def hits(query: str) -> set[tuple[str, str, int]]:
+                return {
+                    (hit.kind, hit.state.glyph, hit.id)
+                    for hit in search(gmail.cache, query, retired=[ACCOUNT]).hits
+                }
+
+            every = {("vault", state.glyph, row) for row, state in shown.items()}
+            assert hits("example") == every  # Its copies alone: the newsletter has none.
+            for glyph, term in (("▣", "state:vault"), ("⊘", "state:only"), ("☁", "state:server")):
+                wanted = {found for found in every if found[1] == glyph}
+                assert hits(term) == wanted, term
+                assert hits(f"example {term}") == wanted, term
+    finally:
+        gmail.close()

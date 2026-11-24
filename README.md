@@ -195,7 +195,9 @@ The TUI:
   servers, syncs them or archives them, and the Server scope lists nothing for them. Where it
   lives is as of their last sync, which the folder's counts say: on the server too where that
   sync found it, only copy where a complete sweep found it gone, and "server copy unknown"
-  where neither is known.
+  where neither is known. A search finds their mail in your vault, and only that: their mail
+  that was never archived has no copy to open, so it doesn't show. Adding an account again
+  under a retired id brings its server's mail back to the list and to search.
 - **Conversations.** A folder lists each conversation once, at its newest message there: who
   wrote it, and how many messages it holds, such as `Sam Lee, Priya Nair (5) ▸`. Its messages
   come from every folder of the account, so your reply filed in Sent is part of the
@@ -205,7 +207,7 @@ The TUI:
   Message-ID, References and In-Reply-To, as Netscape and Evolution do (the JWZ algorithm),
   and on Gmail from Gmail's own conversations. Mail without References doesn't join another by
   its subject. A conversation keeps its place, and its messages, from one sync to the next.
-  A retired account's folders list each message on its own.
+  A retired account's folders list conversations too, of the mail your vault holds from it.
 - **The reader** shows the message under the cursor: where it lives, with a hint such as
   `e archive` while it's only on the server, and where the copy shown came from; its From, To,
   Cc, Date (the sender's own, in your time zone) and Subject; then its text, its numbered links
@@ -605,6 +607,10 @@ Every term must match. A term matches inside words, and ignores case and accents
 
 - **Quote the query in the shell** when it holds spaces or quotes, as above. Otherwise the shell's
   words are joined with spaces, so `mail-archive search from:ines -is:read` works too.
+- **Retired accounts** (see Account ids never change, below) are searched through your vault
+  alone: their archived mail is found, and nothing else of theirs, since nothing logs in to a
+  server the config file no longer names. Adding an account again under a retired id brings its
+  server's mail back to search.
 - **Short terms.** A term of one or two characters is too short for the index: it matches
   subjects, names and addresses, but not bodies.
 - **Bodies.** The text of archived mail is searched, its HTML parts converted to text included,
