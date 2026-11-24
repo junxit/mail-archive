@@ -16,11 +16,16 @@ lock (D6), and the screen and the list then read again
 (:meth:`~mail_archive.tui.app.MailArchiveApp.restore_from_bin`,
 :meth:`~mail_archive.tui.app.MailArchiveApp.purge_bin`).
 
-Nothing here deletes: only the purge does, through
-:func:`mail_archive.core.bin.purge`, below ``.bin/`` (D9, invariant 5).
+Only ``p`` and ``P`` ask to delete, through :func:`mail_archive.tui.removing.purge`. A restore
+can delete too, not of its own doing: every bin operation first finishes what a crash left
+mid-move, which deletes the file of an entry whose purge was cut short
+(:mod:`mail_archive.tui.removing`). So ``Enter`` is refused on an entry a crash left mid-move,
+whose row says so: what putting it back would do isn't what the question would ask (#147). Every
+delete is below ``.bin/`` (D9, invariant 5).
 
-Paths, senders and subjects are untrusted text: each goes through
-:func:`~mail_archive.tui.text.one_line` and is drawn as Rich ``Text``, never as markup (D20).
+Paths, senders and subjects are untrusted text: each goes through :func:`short`, which makes it
+safe (D20) and keeps it to one line of bounded width, and is drawn as Rich ``Text``, never as
+markup. A file's headers run to 64 KB, so the width, not their length, bounds the layout.
 """
 
 from datetime import tzinfo
@@ -37,13 +42,31 @@ from textual.widgets.option_list import Option
 from mail_archive.core.bin import HELD, REASON_WORDS
 from mail_archive.tui.removing import BinContents, BinItem
 from mail_archive.tui.screens import Confirmation
-from mail_archive.tui.text import NO_SENDER, count, day, full_date, one_line, size, subject
+from mail_archive.tui.text import (
+    NO_SENDER,
+    NO_SUBJECT,
+    count,
+    day,
+    fit,
+    full_date,
+    one_line,
+    size,
+)
 
 if TYPE_CHECKING:
     from mail_archive.tui.app import MailArchiveApp
 
 #: The keys the screen answers to, in the line below the list.
 _KEYS = "enter put it back · p purge what is due · P purge the whole bin · esc close"
+
+#: The most cells of a sender or a subject the rows and the questions draw. Those come from a
+#: file's headers, which :func:`~mail_archive.core.bin.describe` reads up to 64 KB of, so the
+#: layout must be bounded by this rather than by the headers' length (D15).
+TEXT_CELLS = 60
+
+#: The most cells of a vault path they draw. A path is longer than a subject is worth, and it
+#: names the entry, so it gets more room; its levels are untrusted all the same (D20).
+PATH_CELLS = 90
 
 _BOX_CSS = """
 {name} {{ align: center middle; }}
@@ -70,6 +93,27 @@ def _entries(number: int) -> str:
     return f"{number:,} entry" if number == 1 else f"{number:,} entries"
 
 
+def short(text: str | None, width: int, missing: str = "") -> str:
+    """Draw one untrusted field of an entry on one line, no wider than a width in cells.
+
+    It is cut by characters first, so that a header of megabytes is never measured, then made
+    safe (D20), then cut to the width with an ellipsis, as the list cuts its columns
+    (:func:`~mail_archive.tui.text.fit`, which pads too; the padding is dropped). So no
+    sender, subject or path can grow the screen's layout, however long it is.
+
+    Args:
+        text: The field, or None.
+        width: The cells it may take at most.
+        missing: What to say when it has none.
+
+    Returns:
+        The field, safe to draw and no wider than ``width``; ``missing`` when it is empty.
+    """
+    kept = (text or "")[: width * 8]  # Cut first: the rest is never measured or drawn.
+    shown = one_line(kept).strip()
+    return fit(shown, width).rstrip() if shown else missing
+
+
 def _message(item: BinItem) -> Text:
     """An entry's message, for a confirmation: its subject, then who it is from.
 
@@ -77,10 +121,10 @@ def _message(item: BinItem) -> Text:
         item: The entry, as the screen listed it.
 
     Returns:
-        Its subject and sender, safe to draw (D20).
+        Its subject and sender, each on one short line, safe to draw (D20).
     """
-    text = Text(subject(item.subject), style="bold")
-    who = one_line(item.sender).strip()
+    text = Text(short(item.subject, TEXT_CELLS, NO_SUBJECT), style="bold")
+    who = short(item.sender, TEXT_CELLS)
     if who:
         text.append(f"\nfrom {who}")
     return text
@@ -188,9 +232,10 @@ class BinScreen(ModalScreen[None]):
             style="dim",
         )
         text.append("\n    ")
-        text.append(one_line(entry.path))
+        text.append(short(entry.path, PATH_CELLS))
         text.append("\n    ")
-        text.append(f"{one_line(item.sender).strip() or NO_SENDER}: {subject(item.subject)}")
+        who = short(item.sender, TEXT_CELLS, NO_SENDER)
+        text.append(f"{who}: {short(item.subject, TEXT_CELLS, NO_SUBJECT)}")
         return text
 
     def _total(self) -> Text:
@@ -209,9 +254,28 @@ class BinScreen(ModalScreen[None]):
         return Text(said)
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        """Ask about putting the chosen entry back."""
+        """Ask about putting the chosen entry back, unless a crash left it mid-move.
+
+        The entry is looked up by the row's id, not by its place in the list: a read of the bin
+        that finished between the key and this can have made the list shorter.
+        """
         event.stop()
-        item = self.contents.items[event.option_index]
+        item = next(
+            (each for each in self.contents.items if str(each.entry.id) == event.option_id), None
+        )
+        if item is None:  # Its row is gone, as after a purge: the list has been read again.
+            return
+        if item.entry.state != HELD:
+            # core.bin.restore settles the move first, which can finish a purge the crash cut
+            # short, or the restore itself, so what it would do isn't what this asks (#147).
+            self.app.notify(
+                f"Entry {item.entry.id} was being moved when mail-archive stopped, so it can't "
+                f"be put back from here: mail-archive doctor reports it, and mail-archive bin "
+                f"restore {item.entry.id} settles the move first.",
+                severity="warning",
+                markup=False,
+            )
+            return
         self.app.push_screen(ConfirmRestore(item), callback=partial(self._restore_said, item))
 
     def _restore_said(self, item: BinItem, yes: bool | None) -> None:
@@ -241,7 +305,7 @@ class BinScreen(ModalScreen[None]):
             self.app.notify(f"Nothing to purge: the vault bin {held}.", markup=False)
             return
         self.app.push_screen(
-            ConfirmPurge(going, days=contents.days, everything=everything),
+            ConfirmPurge(going, days=contents.days, everything=everything, beyond=contents.more),
             callback=partial(self._purge_said, everything),
         )
 
@@ -298,7 +362,7 @@ class ConfirmRestore(Confirmation[bool]):
         entry = self.item.entry
         text = Text(f"Entry {entry.id} leaves the vault bin, and its file goes back, byte for ")
         text.append("byte, with its record, to:\n    ")
-        text.append(one_line(entry.path))
+        text.append(short(entry.path, PATH_CELLS))
         text.append("\nNothing changes on the server.")
         return text
 
@@ -320,6 +384,8 @@ class ConfirmPurge(Confirmation[bool]):
         going: How many entries the purge would delete.
         days: ``bin_retention_days``, how long the bin keeps a file.
         everything: Whether it purges the whole bin, rather than what is due.
+        beyond: How many entries the screen's list leaves out, which a purge reaches all the
+            same: the list keeps the newest, and a purge takes the oldest first.
     """
 
     DEFAULT_CSS = _BOX_CSS.format(name="ConfirmPurge", border="$error")
@@ -330,19 +396,23 @@ class ConfirmPurge(Confirmation[bool]):
         Binding("enter", "purge", "Purge", show=False),
     ]
 
-    def __init__(self, going: int, *, days: int, everything: bool, **options: Any) -> None:
+    def __init__(
+        self, going: int, *, days: int, everything: bool, beyond: int = 0, **options: Any
+    ) -> None:
         """Make the question.
 
         Args:
             going: How many entries it would delete; at least one.
             days: How long the bin keeps a file.
             everything: Whether it purges the whole bin.
+            beyond: How many entries the list leaves out.
             **options: Textual's screen options.
         """
         super().__init__(**options)
         self.going = going
         self.days = days
         self.everything = everything
+        self.beyond = beyond
 
     def compose(self) -> Any:
         """Lay out what goes, that it is gone for good, and the keys.
@@ -364,16 +434,25 @@ class ConfirmPurge(Confirmation[bool]):
         return Text(f"Purging {which} deletes {_entries(self.going)} for good.")
 
     def _what_happens(self) -> Text:
-        """Which entries go, and that nothing puts them back."""
-        going = (
+        """Which entries go, that the list doesn't show them all, and that nothing puts them
+        back."""
+        lines = [
             "Every entry goes, however recently it was removed."
             if self.everything
             else f"The entries that have waited {count(self.days, 'day')} go; the rest stay."
+        ]
+        if self.beyond:
+            # The list keeps the newest; a purge takes the oldest first, so most of what goes
+            # here is mail the screen never listed.
+            lines.append(
+                f"It reaches the whole bin, the {self.beyond:,} older entries this screen "
+                "doesn't list included; mail-archive bin list shows them all."
+            )
+        lines.append(
+            "Their files are deleted from the vault bin, and nothing puts them back: not this "
+            "screen, and not mail-archive bin restore."
         )
-        return Text(
-            f"{going}\nTheir files are deleted from the vault bin, and nothing puts them back: "
-            "not this screen, and not mail-archive bin restore."
-        )
+        return Text("\n".join(lines))
 
     def action_purge(self) -> None:
         """Say yes, unless the box has only just been drawn, when Enter was typed, or held,

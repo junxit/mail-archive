@@ -278,9 +278,11 @@ The TUI:
   purge date, its path in the vault, and its sender and subject; then what the bin holds in all.
   `enter` puts the entry under the cursor back where it was, byte for byte, and `p` and `P`
   purge what has waited `bin_retention_days` or the whole bin, each after a question. A purge
-  deletes for good: nothing puts those files back. Nothing on the server changes. While another
-  `mail-archive` command is using the vault, the screen changes nothing and says so. Past 200
-  entries the newest are listed and the rest counted; `mail-archive bin list` shows them all.
+  deletes for good: nothing puts those files back, and it reaches the whole bin, which its
+  question says. Nothing on the server changes. While another `mail-archive` command is using
+  the vault, the screen changes nothing and says so. Past 200 entries the newest are listed and
+  the rest counted; `mail-archive bin list` shows them all. An entry a crash left half-moved is
+  listed, marked, and not put back from here (see The vault bin, below).
 - **New mail comes in on its own.** While the TUI is open, it waits on each account's INBOX,
   All Mail on Gmail, with IMAP IDLE, and new mail shows in the list within seconds, no key
   needed. As it starts, and then every `sync_minutes` (5 by default, see The config file,
@@ -705,10 +707,14 @@ uv run mail-archive bin purge --older-than 7
   while another command uses the vault, it waits for the next start. `bin purge` exits with 0
   when it deleted every entry due, and 2 when one couldn't be, which it names.
 - Only the purge deletes a file of the vault's, and only below `.bin/`: it never follows a
-  symbolic link there, and leaves anything else alone. The TUI's bin screen reaches it only
-  through `p` and `P`, after their questions.
+  symbolic link there, and leaves anything else alone. On the bin screen, only `p` and `P` ask
+  to purge, each after its question.
 - An entry a crash or an error left half-moved says so, in `bin list` and on the bin screen; the
-  next `bin restore`, `bin purge` or change from the screen finishes or undoes the move.
+  next `bin restore` or `bin purge`, and the bin screen's `p` and `P`, finishes or undoes the
+  move first. Finishing a purge that was cut short deletes that entry's file, so a `bin restore`
+  of another entry can delete too. The bin screen won't put a half-moved entry back, since what
+  that would do isn't what it would ask; `mail-archive doctor` lists such an entry, and
+  `mail-archive bin restore ID` settles its move.
 
 ### Mail you removed from your vault
 

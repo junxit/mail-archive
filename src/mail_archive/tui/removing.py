@@ -18,9 +18,16 @@ confirmed once take what has become the last copy. Nothing changes on a server.
 lock and settling nothing, so an entry a crash left mid-move shows as it is, as ``bin list``
 shows it. :func:`restore` puts the entry under the cursor back, and :func:`purge` deletes what
 is due or the whole bin, each a job of its own on a thread worker, under the vault's lock, after
-the screen's confirmation. Only :func:`purge` deletes, through
-:func:`mail_archive.core.bin.purge`, which is the only code that deletes a vault file, and only
-below ``.bin/`` (D9, invariant 5).
+the screen's confirmation.
+
+**What deletes.** :func:`purge` is the only one here that deletes on purpose, through
+:func:`mail_archive.core.bin.purge`. It isn't the only one that deletes: every operation of
+``core.bin`` first finishes the moves a crash left mid-move
+(:func:`mail_archive.core.bin.recover`), and finishing a purge that was cut short deletes that
+entry's file, so :func:`restore` and :func:`remove` can delete as well. The screen refuses
+``Enter`` on an entry a crash left mid-move for that reason; #147 is to make the recovery say
+what it did. Every delete is below ``.bin/``, through the one call in ``core.bin`` (D9,
+invariant 5).
 
 **The purge at startup** (:func:`purge_at_start`) runs on a thread worker once the app has
 started. It deletes the vault bin's entries that have waited ``bin_retention_days``, oldest
@@ -345,7 +352,12 @@ def restore(reporter: Reporter, backends: Backends, config: Config, item: BinIte
     """Put a bin entry's file and record back in the vault, once confirmed: a job's body.
 
     Every error it can expect becomes a notification that gives the reason, as does a refusal,
-    such as the vault holding the message again. Nothing is deleted here.
+    such as the vault holding the message again.
+
+    It deletes nothing of its own. :func:`mail_archive.core.bin.restore` first finishes what a
+    crash left mid-move, though, and finishing a purge that was cut short deletes that entry's
+    file (module docstring); the bin screen refuses ``Enter`` on such an entry, so this is
+    reached only when another command left one mid-move since the screen read the bin.
 
     Args:
         reporter: The job's reporter.
@@ -415,19 +427,28 @@ def purge(reporter: Reporter, backends: Backends, config: Config, *, everything:
     except (DatabaseError, sqlite3.Error) as error:
         reporter.note(f"{_CANT_PURGE} a database can't be used: {error}", "error")
         return
+    # A purge starts no other entry once its job is asked to stop, as ctrl+x and the app's exit
+    # ask: what it had reached is deleted, and the rest stay (PurgeReport.left).
+    stayed = (
+        f" {count(report.left, 'file')} stay, to be purged another time." if report.left else ""
+    )
     if report.purged:
         which = (
             "the whole bin"
             if everything
             else f"removed from your vault {count(days, 'day')} ago or more"
         )
-        left = f"; {count(report.left, 'file')} left for the next purge" if report.left else ""
         reporter.note(
             f"Purged {count(len(report.purged), 'file')} from the vault bin, "
-            f"{size(report.bytes)}: {which}{left}. They are gone for good."
+            f"{size(report.bytes)}: {which}. They are gone for good.{stayed}"
+        )
+    elif report.left:
+        reporter.note(
+            f"Nothing was purged: the purge was stopped before its first file.{stayed}", "warning"
         )
     elif not report.failed:
-        # Reached only when the bin changed since the screen read it, which it checked first.
+        # Nothing was due: the screen asks only once something is, so the bin has changed since
+        # it read it.
         held = (
             "holds nothing a purge can take"
             if everything

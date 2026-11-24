@@ -8,7 +8,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from rich.cells import cell_len
 from textual.pilot import Pilot
+from textual.widgets import OptionList
 
 from mail_archive.core import bin as vault_bin
 from mail_archive.core.db import transaction
@@ -19,6 +21,7 @@ from mail_archive.core.vault import BIN, MAILDIR, Vault, open_vault, vault_lock
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui import removing
 from mail_archive.tui.app import MailArchiveApp
+from mail_archive.tui.screens import bin as screen_bin
 from mail_archive.tui.screens.bin import BinScreen, ConfirmPurge, ConfirmRestore
 from mail_archive.tui.screens.removal import ConfirmRemoval
 from mail_archive.tui.text import size
@@ -121,6 +124,43 @@ async def worked(pilot: Pilot[None], app: MailArchiveApp) -> None:
     await settle(pilot)
 
 
+def item_of(
+    *, path: str | None = None, sender: str | None = None, subject: str | None = None
+) -> removing.BinItem:
+    """One entry of the bin, for the tests that draw a row without a vault."""
+    entry = vault_bin.Entry(
+        id=7,
+        reason=vault_bin.Reason.REMOVED,
+        state=vault_bin.HELD,
+        account="work",
+        path=path or f"{MAILDIR}/work/INBOX/cur/1-7:2,S.eml",
+        size=1234,
+        sha256="ab" * 32,
+        removed_at=int(REMOVED[0].timestamp()),
+    )
+    return removing.BinItem(
+        entry, sender=sender, subject=subject, purge_after=entry.removed_at + 30 * 86_400
+    )
+
+
+def contents(*items: removing.BinItem, more: int = 0) -> removing.BinContents:
+    """What the bin holds, for the tests that draw the screen without a vault.
+
+    Args:
+        *items: The entries it lists.
+        more: How many entries it holds beyond them.
+    """
+    return removing.BinContents(
+        items=items,
+        entries=len(items) + more,
+        bytes=sum(item.entry.size for item in items),
+        due=len(items),
+        everything=len(items) + more,
+        days=30,
+        where=Path("/v/.bin"),
+    )
+
+
 def run_job(
     demo: DemoMailbox, body: Callable[..., None], **options: object
 ) -> list[tuple[str, str]]:
@@ -203,6 +243,35 @@ async def test_an_entry_a_crash_left_mid_move_says_so(demo_mailbox: DemoMailbox)
     assert still.state == vault_bin.RESTORING
 
 
+@pytest.mark.parametrize("state", ["moving", "restoring", "purging"])
+async def test_enter_on_an_entry_a_crash_left_mid_move_asks_nothing(
+    state: str, demo_mailbox: DemoMailbox
+) -> None:
+    """``Enter`` on such an entry asks nothing and changes nothing: ``core.bin.restore`` would
+    settle the move first, which for a cut-short purge deletes the file, so the question's "its
+    file goes back, byte for byte" wouldn't be what happened (#147)."""
+    (entry,) = remove_rows(demo_mailbox, REMOVED[0])
+    with closing(vault_of(demo_mailbox).open_db()) as vault_db, transaction(vault_db):
+        vault_db.execute("UPDATE bin SET state = ? WHERE id = ?", (state, entry.id))
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await open_bin(pilot, app)
+        await pilot.press("enter")
+        await settle(pilot)
+        assert isinstance(app.screen, BinScreen)
+        assert not isinstance(app.screen, ConfirmRestore)
+        assert "bin" not in app.jobs
+        assert notes(app)[-1] == (
+            f"Entry {entry.id} was being moved when mail-archive stopped, so it can't be put "
+            f"back from here: mail-archive doctor reports it, and mail-archive bin restore "
+            f"{entry.id} settles the move first."
+        )
+    (still,) = entries(demo_mailbox)
+    assert still.state == state
+    assert (demo_mailbox.vault_root / entry.location).is_file()
+
+
 def test_the_screen_lists_the_newest_entries_and_counts_the_rest(
     demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -238,25 +307,13 @@ def test_the_purge_dates_are_the_entries_own(demo_mailbox: DemoMailbox) -> None:
 def test_the_screen_draws_a_hostile_path_sender_and_subject_as_safe_text() -> None:
     """A path, sender and subject holding control and bidirectional characters and line breaks
     reach the screen inert, each field on one line (acceptance criterion 6, D20)."""
-    entry = vault_bin.Entry(
-        id=7,
-        reason=vault_bin.Reason.REMOVED,
-        state=vault_bin.HELD,
-        account="work",
+    item = item_of(
         path=f"{MAILDIR}/work/INBOX/cur/evil{RLO}{ESC}[2J\nforged:2,S.eml",
-        size=1234,
-        sha256="ab" * 32,
-        removed_at=int(REMOVED[0].timestamp()),
-    )
-    item = removing.BinItem(
-        entry,
         sender=f"Mallory{RLO}{ESC}]0;owned{BEL} <m@example.com>",
         subject=f"red{ESC}[31m{LRI}\r\nforged",
-        purge_after=entry.removed_at + 30 * 86_400,
     )
-    contents = removing.BinContents((item,), 1, 1234, 1, 1, 30, Path("/v/.bin"))
 
-    lines = BinScreen(contents, tz=UTC)._entry(item).plain.split("\n")
+    lines = BinScreen(contents(item), tz=UTC)._entry(item).plain.split("\n")
 
     assert len(lines) == 4
     for line in lines:
@@ -265,6 +322,40 @@ def test_the_screen_draws_a_hostile_path_sender_and_subject_as_safe_text() -> No
     # command sequence are gone, and each line break has become a space.
     assert lines[2].endswith(f"{MAILDIR}/work/INBOX/cur/evil[2J forged:2,S.eml")
     assert lines[3].endswith("Mallory]0;owned <m@example.com>: red[31m forged")
+
+
+def test_a_header_of_any_length_cant_grow_the_screens_layout() -> None:
+    """``describe()`` reads up to 64 KB of a file's headers: the rows and the questions cut each
+    sender, subject and path to a bounded width, so neither the lines a row takes nor their
+    cells grow with the header's length."""
+    huge = item_of(
+        path=f"{MAILDIR}/work/" + "folder/" * 2_000 + "cur/1-7:2,S.eml",
+        sender="Theo " * 20_000,
+        subject="Catching up " * 10_000,
+    )
+    plain = item_of(sender="Theo <theo@example.test>", subject="Catching up")
+
+    rows = [BinScreen(contents(each), tz=UTC)._entry(each) for each in (huge, plain)]
+
+    # The widest a row can be: its indent, and either a path or a sender and a subject.
+    widest = 4 + max(screen_bin.PATH_CELLS, 2 * screen_bin.TEXT_CELLS + len(": "))
+    for row in rows:
+        lines = row.plain.split("\n")
+        assert len(lines) == 4
+        assert max(cell_len(line) for line in lines) <= widest
+    # The long one is cut, not wrapped: each field ends in the ellipsis at its own width.
+    huge_lines = rows[0].plain.split("\n")
+    assert cell_len(huge_lines[2].strip()) == screen_bin.PATH_CELLS
+    assert huge_lines[2].endswith("…")
+    assert cell_len(huge_lines[3].strip()) == 2 * screen_bin.TEXT_CELLS + 2  # "sender: subject"
+    assert huge_lines[3].count("…") == 2
+    # Both questions about it are bounded the same way.
+    asked = screen_bin._message(huge).plain.split("\n")
+    assert len(asked) == 2
+    assert max(cell_len(line) for line in asked) <= len("from ") + screen_bin.TEXT_CELLS
+    where = ConfirmRestore(huge)._what_happens().plain.split("\n")
+    assert len(where) == 3
+    assert cell_len(where[1].strip()) == screen_bin.PATH_CELLS and where[1].endswith("…")
 
 
 async def test_a_hostile_path_and_subject_never_reach_the_terminal(
@@ -389,6 +480,28 @@ def test_a_restore_of_an_entry_that_went_says_so(demo_mailbox: DemoMailbox) -> N
     assert said == [(f"Can't put it back: the vault bin has no entry {entry.id}", "error")]
 
 
+async def test_enter_on_a_row_the_list_has_dropped_asks_nothing(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """The handler looks the entry up by its row's id, not by its place: a read of the bin that
+    made the list shorter between the key and the handling asks nothing, rather than raising."""
+    (entry,) = remove_rows(demo_mailbox, REMOVED[0])
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        screen = await open_bin(pilot, app)
+        listed = screen.query_one(OptionList)
+        chosen = listed.get_option_at_index(0)
+        screen.show(contents())  # As a purge that emptied the bin would leave it.
+        screen.on_option_list_option_selected(
+            OptionList.OptionSelected(listed, chosen, 0)  # The key's message, held up until now.
+        )
+        await settle(pilot)
+        assert app.screen is screen
+        assert "bin" not in app.jobs
+    assert [each.id for each in entries(demo_mailbox)] == [entry.id]
+
+
 # --- Purging ----------------------------------------------------------------------------------
 
 
@@ -481,6 +594,65 @@ def test_a_purge_that_cant_delete_a_file_says_so_and_keeps_the_entry(
     assert "not a regular file" in said[0][0]
     assert [each.id for each in entries(demo_mailbox)] == [entry.id]
     assert waiting.is_dir()
+
+
+@pytest.mark.parametrize("deleting", [False, True])
+def test_a_stopped_purge_says_it_was_stopped_and_how_many_stay(
+    deleting: bool, demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``ctrl+x`` stops every running job, the purge included: it says so and counts what
+    stays, rather than claiming the bin held nothing that was due."""
+    made = remove_rows(demo_mailbox, *ages_ago(42, 41, 40))
+    recorder = Recorder()
+    job = Job("bin", "Purging the vault bin")
+    reporter = Reporter(recorder, job)  # type: ignore[arg-type]
+    if deleting:  # Stopped once it had deleted one file, as a press mid-purge does.
+        deleted = vault_bin._delete
+
+        def stop_after_one(*args: object, **options: object) -> None:
+            deleted(*args, **options)  # type: ignore[arg-type]
+            job.stop()
+
+        monkeypatch.setattr(vault_bin, "_delete", stop_after_one)
+    else:  # Stopped before its first file.
+        job.stop()
+
+    removing.purge(
+        reporter, demo_mailbox.backends, config_of(demo_mailbox.backends), everything=False
+    )
+
+    ((said, severity),) = recorder.notes
+    left = entries(demo_mailbox)
+    if deleting:
+        assert severity == "information"
+        assert said.startswith("Purged 1 file from the vault bin, ")
+        assert said.endswith("They are gone for good. 2 files stay, to be purged another time.")
+        assert len(left) == 2
+    else:
+        assert severity == "warning"
+        assert said == (
+            "Nothing was purged: the purge was stopped before its first file. 3 files stay, to "
+            "be purged another time."
+        )
+        assert [each.id for each in left] == [each.id for each in made]
+    for entry in left:
+        assert (demo_mailbox.vault_root / entry.location).is_file()
+
+
+def test_the_purges_question_says_it_reaches_past_what_the_list_shows() -> None:
+    """The list keeps the newest entries and a purge takes the oldest first, so past the cap
+    most of what goes was never listed: the question says so, and says nothing when the list
+    shows the whole bin."""
+    whole = ConfirmPurge(1, days=30, everything=False)._what_happens().plain
+    capped = ConfirmPurge(40, days=30, everything=False, beyond=180)._what_happens().plain
+    all_capped = ConfirmPurge(200, days=30, everything=True, beyond=180)._what_happens().plain
+
+    assert "doesn't list" not in whole
+    for said in (capped, all_capped):
+        assert (
+            "It reaches the whole bin, the 180 older entries this screen doesn't list included; "
+            "mail-archive bin list shows them all."
+        ) in said
 
 
 # --- Esc, and a vault another command holds ---------------------------------------------------
