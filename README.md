@@ -14,11 +14,12 @@ and reimplemented from scratch for the terminal in Python and [Textual](https://
 `mail-archive account`, keep a local cache of every message's headers in step with the server
 with `mail-archive sync`, save the mail to your vault as `.eml` files with
 `mail-archive archive`, search all of it offline, and see where each message lives, with
-`mail-archive search`, and check or rebuild the vault with `mail-archive doctor` and
-`mail-archive rebuild-index`. `mail-archive` opens the TUI: your accounts and folders, a
-message list that shows where each message lives, and a reader that opens archived mail
-offline, straight from the vault, and other mail from the server on demand, with its links,
-attachments and source; from it you can archive, search and sync. Add `--demo` to try any of
+`mail-archive search`, check or rebuild the vault with `mail-archive doctor` and
+`mail-archive rebuild-index`, and list, restore or purge what you removed from it with
+`mail-archive bin`. `mail-archive` opens the TUI: your accounts and folders, a message list that
+shows where each message lives, and a reader that opens archived mail offline, straight from the
+vault, and other mail from the server on demand, with its links, attachments and source; from
+it you can archive, search, sync, and remove mail from the vault. Add `--demo` to try any of
 it on a made-up mailbox, with no account. Phases 1–5 are planned as
 [GitHub milestones](https://github.com/junxit/mail-archive/milestones).
 
@@ -264,6 +265,12 @@ The TUI:
   indexing or this, the next search does the rest.
 - **Sync** (`ctrl+r`) brings every account up to date, as `mail-archive sync` does. While
   another `mail-archive` syncs an account, the TUI says so and leaves that account to it.
+- **Remove from vault** (`R`, in the reader or the list) moves the message's file to the vault
+  bin (see The vault bin, below), once you confirm; for the last copy, which no server holds
+  any more or may not, it asks a second time, and says so. A file that holds the message for
+  several folders leaves the vault for all of them, and the question says how many. Nothing on
+  the server changes. As it starts, the TUI purges from the bin what has waited
+  `bin_retention_days`.
 - **New mail comes in on its own.** While the TUI is open, it waits on each account's INBOX,
   All Mail on Gmail, with IMAP IDLE, and new mail shows in the list within seconds, no key
   needed. As it starts, and then every `sync_minutes` (5 by default, see The config file,
@@ -319,6 +326,7 @@ The TUI:
 | `V` | Show the raw source, in the reader or the list | `view_source` |
 | `esc` | Clear the selection; with none, close the search. Below 100 columns, go back from the reader to the list | `clear` |
 | `e` | Archive the message or the selection; in the sidebar, the folder or account | `archive` |
+| `R` | Remove the message from your vault, to the vault bin, once confirmed; twice for the last copy. In the reader or the list | `remove_from_vault` |
 | `/` | Search all your mail | `search` |
 | `N` | Save a view: the search shown, or a new query | `new_view` |
 | `E` | Edit or delete the view shown or under the sidebar's cursor | `edit_view` |
@@ -612,7 +620,9 @@ uv run mail-archive rebuild-index
 
 `doctor` exits with 0 when it finds no problem and 2 when it finds one; it lists each file by its
 path in the vault, and a folder directory renamed since in letter case. Files that an
-interrupted archive left in a folder's `tmp/` are mentioned, but aren't problems.
+interrupted archive left in a folder's `tmp/` are mentioned, but aren't problems. The vault bin
+is left out of the check, and listed after it, entry by entry (the first 20), with any of its
+files that are missing, changed or unknown to `vault.db`, which are problems of the bin's.
 
 `rebuild-index` re-derives each file's record from its name, its place and its bytes, and keeps
 what those can't tell from the record it had: when it was archived, its size and date on the
@@ -642,6 +652,41 @@ once, and fills in its record then.
 If `vault.db` can't be read at all ("file is not a database"), the commands say so: move it
 aside, such as by renaming it `vault.db.broken`, and keep it, since it may still hold records the
 files can't give back, then run `rebuild-index`.
+
+### The vault bin
+
+Nothing leaves the vault by accident. What leaves it waits in `.bin/` in the vault, for
+`bin_retention_days` (30 by default, see The config file, below), then is purged for good:
+
+- mail you remove from the vault (`R` in the TUI), with its record;
+- later, superseded draft revisions, and copies of deleted mail that was never archived.
+
+Each entry keeps the path it had in the vault, below a directory of its own:
+`.bin/12/Maildir/work/INBOX/cur/1700000001-5:2,S.eml`.
+
+```bash
+# What the bin holds, oldest first: each entry's id, when and why it was removed, its size,
+# when it may be purged, and who its message is from and its subject. Nothing changes
+uv run mail-archive bin list
+
+# Put an entry back where it was, byte for byte, with its record
+uv run mail-archive bin restore 12
+
+# Delete what was removed 30 days ago or more (bin_retention_days), or at least D days ago;
+# --older-than 0 empties the bin
+uv run mail-archive bin purge
+uv run mail-archive bin purge --older-than 7
+```
+
+- `bin restore` refuses, and changes nothing, while the vault holds the message again, as after
+  it was archived again: the vault keeps one file for the same bytes.
+- Removing mail from the vault doesn't stop the next archive of its folder from saving it
+  again, while the server still has it.
+- The TUI purges the bin as it starts, for a few seconds at most, and says what it deleted;
+  while another command uses the vault, it waits for the next start. `bin purge` exits with 0
+  when it deleted every entry due, and 2 when one couldn't be, which it names.
+- Only the purge deletes a file of the vault's, and only below `.bin/`: it never follows a
+  symbolic link there, and leaves anything else alone.
 
 ---
 
@@ -673,6 +718,7 @@ vault = "~/MailArchive"
 prefer_html = false      # the reader shows the plain text when a message has both
 body_cache_mb = 500      # how much fetched mail the On Demand cache keeps
 sync_minutes = 5         # how often the open TUI syncs every account
+bin_retention_days = 30  # how long the vault bin keeps what leaves the vault
 theme = "light"          # the TUI's settings (,) set these two
 glyphs = "ascii"
 thread_order = "oldest"  # a conversation's messages, oldest first
@@ -717,6 +763,7 @@ go_to_sent = "g t"       # a chord: g, then t within a second
 | `accounts[].username` | The IMAP login, with no control characters or line breaks | the email address |
 | `accounts[].password_cmd` | A command that prints the password (see Passwords) | none: the keychain |
 | `sync_minutes` | How often the open TUI syncs every account, in minutes, from 1 to 1,440. New INBOX mail comes sooner, through IDLE | 5 |
+| `bin_retention_days` | How many days the vault bin (`.bin/` in the vault) keeps what leaves the vault before it is purged, from 1 to 36,500 (see The vault bin) | 30 |
 | `keys.<action>` | The keys for a TUI action, which replace its own: one key, such as `"n"`, `"?"`, `"ctrl+r"`, `"escape"` or `"f5"`, or a chord of two with a space between, such as `"g t"`, with commas between several. A key you give is taken from any other action that had it, and a key that starts a chord can't also stand alone | the built-in keys |
 
 An unknown key is an error, so a misspelled setting is reported rather than ignored. Under

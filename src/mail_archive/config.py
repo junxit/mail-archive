@@ -1,5 +1,5 @@
-"""The config file: where the vault is, the TUI's look, the mail accounts, key overrides, and how
-often the TUI syncs.
+"""The config file: where the vault is, the TUI's look, the mail accounts, key overrides, how
+often the TUI syncs, and how long the vault bin keeps what leaves the vault.
 
 The file is TOML, at ``$XDG_CONFIG_HOME/mail-archive/config.toml``, else
 ``~/.config/mail-archive/config.toml``, on macOS as on Linux (D7). It never holds a secret: each
@@ -113,6 +113,7 @@ _SETTINGS = (
     "body_cache_mb",
     "sync_minutes",
     "thread_order",
+    "bin_retention_days",
 )
 
 type ThreadOrder = Literal["oldest", "newest"]
@@ -131,6 +132,12 @@ DEFAULT_SYNC_MINUTES = 5
 
 #: The most minutes ``sync_minutes`` may be: a day.
 MAX_SYNC_MINUTES = 1440
+
+#: How long the vault bin keeps what leaves the vault before it is purged, in days (D2).
+DEFAULT_BIN_RETENTION_DAYS = 30
+
+#: The most days ``bin_retention_days`` may be: a hundred years, past any vault's life.
+MAX_BIN_RETENTION_DAYS = 36500
 _REQUIRED_FIELDS = ("id", "email", "host")
 _ACCOUNT_ID = re.compile(r"[a-z0-9][a-z0-9-]*")
 _EMAIL = re.compile(r"[^@\s]+@[^@\s]+")
@@ -227,6 +234,8 @@ class Config:
             comes sooner, through IDLE (#13).
         thread_order: How a conversation's messages run in the thread view and the list's
             expanded conversation: ``oldest`` first, or ``newest`` first.
+        bin_retention_days: How many days the vault bin keeps a file before it is purged
+            (#33).
         warnings: Problems worth telling the user about that don't stop the app.
     """
 
@@ -240,6 +249,7 @@ class Config:
     body_cache_mb: int = DEFAULT_BODY_CACHE_MB
     sync_minutes: int = DEFAULT_SYNC_MINUTES
     thread_order: ThreadOrder = "oldest"
+    bin_retention_days: int = DEFAULT_BIN_RETENTION_DAYS
     warnings: tuple[str, ...] = ()
 
     @property
@@ -958,6 +968,9 @@ def _from_data(
         body_cache_mb=_body_cache_mb(data.get("body_cache_mb", DEFAULT_BODY_CACHE_MB), path),
         sync_minutes=_sync_minutes(data.get("sync_minutes", DEFAULT_SYNC_MINUTES), path),
         thread_order=_thread_order(data.get("thread_order", "oldest"), path),
+        bin_retention_days=_bin_retention_days(
+            data.get("bin_retention_days", DEFAULT_BIN_RETENTION_DAYS), path
+        ),
     )
 
 
@@ -1053,6 +1066,18 @@ def _sync_minutes(value: object, path: Path) -> int:
     if not 1 <= value <= MAX_SYNC_MINUTES:
         raise ConfigError(
             path, "sync_minutes", f"must be from 1 to {MAX_SYNC_MINUTES:,} minutes, not {value}"
+        )
+    return value
+
+
+def _bin_retention_days(value: object, path: Path) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(path, "bin_retention_days", f"must be a whole number, not {_kind(value)}")
+    if not 1 <= value <= MAX_BIN_RETENTION_DAYS:
+        raise ConfigError(
+            path,
+            "bin_retention_days",
+            f"must be from 1 to {MAX_BIN_RETENTION_DAYS:,} days, not {value:,}",
         )
     return value
 

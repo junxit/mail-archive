@@ -42,6 +42,10 @@ takes its sender and subject from its indexed body when the header cache has no 
 after ``rebuild-index`` or with a new ``cache.db``: each batch shows at the next look for
 changes. With nothing to index, it reads no vault file, and the screen isn't read again.
 
+**The vault bin (#33).** ``R`` removes the reader's message from the vault, to the vault bin,
+once confirmed, and twice for the last copy (:mod:`~mail_archive.tui.removing`); and the app
+purges the bin once it has started, for a few seconds at most, on a thread worker.
+
 **Refresh.** Every :data:`POLL_SECONDS`, the data thread looks at ``PRAGMA data_version``
 (:meth:`~mail_archive.tui.data.MailData.changed`); when another connection has written, as
 another process's sync or one of the app's own jobs, :meth:`MailArchiveApp.refresh_mail`
@@ -132,10 +136,11 @@ from mail_archive.core.opening import (
     locate,
     open_message,
 )
+from mail_archive.core.removal import plan_removal
 from mail_archive.core.search import Query, QueryError, parse_query
 from mail_archive.core.vault import MAILDIR, RetiredAccount
 from mail_archive.core.views import View
-from mail_archive.tui import archiving, configuring, syncing
+from mail_archive.tui import archiving, configuring, removing, syncing
 from mail_archive.tui.archiving import ArchiveRequest
 from mail_archive.tui.commands import ActionCommands
 from mail_archive.tui.configuring import AccountAdded, LoginTested, ServersFound
@@ -145,6 +150,7 @@ from mail_archive.tui.keys import BY_NAME, CHORD_TIMEOUT, KeyTable, display
 from mail_archive.tui.live import LiveChanged, LiveUpdates
 from mail_archive.tui.screens.add_account import AddAccountScreen
 from mail_archive.tui.screens.help import HelpScreen
+from mail_archive.tui.screens.removal import ConfirmLastCopy, ConfirmRemoval
 from mail_archive.tui.screens.settings import SettingsScreen
 from mail_archive.tui.screens.view import ViewSaved, ViewScreen
 from mail_archive.tui.text import NARROW, count, one_line
@@ -170,7 +176,9 @@ logger = logging.getLogger(__name__)
 SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 
 #: The reader's actions that work from the list too, on the message the reader shows (D11).
-_MESSAGE_ACTIONS = frozenset({"open_link", "list_links", "save_attachment", "view_source"})
+_MESSAGE_ACTIONS = frozenset(
+    {"open_link", "list_links", "save_attachment", "view_source", "remove_from_vault"}
+)
 
 #: The panes, left to right, as ``h``, ``l`` and ``tab`` move between them.
 PANES = ("sidebar", "messages", "reader")
@@ -312,6 +320,9 @@ class MailArchiveApp(App[None]):
         self.archive_batch_size = BATCH_SIZE
         self.jobs: dict[str, Job] = {}
         self.live = LiveUpdates(self) if live else None
+        # The vault bin's purge at startup (#33): not one of the jobs, as it neither shows nor
+        # changes the mail on the screen; its notes come as theirs do.
+        self._purge = Job("purge", "Purging the vault bin")
         self._search: _Search | None = None
         self._scope_picked = False  # Whether z or a click has picked a scope since the start.
         self._index_at_start = index
@@ -420,6 +431,7 @@ class MailArchiveApp(App[None]):
         own, which a slow server can't hold up."""
         for job in self.jobs.values():
             job.stop()
+        self._purge.stop()
         if self.live is not None:
             self.live.stop()
         self.data.stop()
@@ -484,6 +496,16 @@ class MailArchiveApp(App[None]):
             messages.show(None, self.scope, note=self._no_folder())
         if self._index_at_start:
             self._start_index()
+        self.run_worker(
+            partial(
+                removing.purge_at_start, Reporter(self, self._purge), self.backends, self.config
+            ),
+            thread=True,
+            name="bin-purge",
+            group="bin-purge",
+            description=self._purge.words,
+            exit_on_error=False,
+        )
 
     async def _left_in(self) -> str | None:
         """Read where the app was left, on the data thread (D6): each account's last folder,
@@ -1149,6 +1171,60 @@ class MailArchiveApp(App[None]):
     def action_view_source(self) -> None:
         """Show the message's raw source."""
         self.query_one(ReaderPane).view_source()
+
+    def action_remove_from_vault(self) -> None:
+        """Remove the reader's message from the vault, to the vault bin, once confirmed: twice
+        for the last copy (:mod:`~mail_archive.tui.removing`, #33)."""
+        if "remove" in self.jobs:
+            self._tell_running("A removal from your vault is running already")
+            return
+        asking = (ConfirmRemoval, ConfirmLastCopy)
+        if any(isinstance(screen, asking) for screen in self.screen_stack):
+            return
+        reader = self.query_one(ReaderPane)
+        row = reader.current if reader.in_conversation else reader.row
+        why = removing.refusal(row)
+        if why is not None or row is None:
+            self.notify(why or "", markup=False)
+            return
+        self.run_worker(
+            self._ask_removal(row), group="removal", exclusive=True, exit_on_error=False
+        )
+
+    async def _ask_removal(self, row: Row) -> None:
+        """Read what removing a message takes, on the data thread, then ask."""
+        try:
+            plan = await self.data.call(plan_removal, row.kind, row.id, self.config.vault)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # Shown as a notification, never as a traceback.
+            self.notify(one_line(f"Can't remove it: {error}"), severity="error", markup=False)
+            return
+        why = removing.nothing_to_remove(plan)
+        if why is not None or plan is None:
+            self.notify(why or "", markup=False)
+            return
+        account = self._account(plan.account)
+        name = self._account_name(account) if account is not None else one_line(plan.account)
+        removal = removing.Removal(row, plan, self.config.bin_retention_days, name)
+        self.push_screen(ConfirmRemoval(removal), callback=partial(self._removal_said, removal))
+
+    def _removal_said(self, removal: removing.Removal, yes: bool | None) -> None:
+        """Ask again for the last copy, or one that may be; else remove it, once said yes to."""
+        if yes and removal.plan.asks_twice:
+            self.push_screen(ConfirmLastCopy(removal), callback=partial(self._remove, removal))
+        elif yes:
+            self._remove(removal, True)
+
+    def _remove(self, removal: removing.Removal, yes: bool | None) -> None:
+        """Remove what was confirmed, as a job."""
+        if not yes:
+            return
+        if "remove" in self.jobs:
+            self._tell_running("A removal from your vault is running already")
+            return
+        body = partial(removing.remove, backends=self.backends, config=self.config, removal=removal)
+        self.start_job(Job("remove", "Removing from your vault"), body)
 
     def action_settings(self) -> None:
         """Show the settings: the files, the look and the accounts."""

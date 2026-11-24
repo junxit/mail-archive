@@ -782,7 +782,7 @@ async def test_at_80_columns_the_keys_screen_shows_each_name_in_keys_whole(
     for action in ACTIONS:
         assert re.search(rf"  {re.escape(action.name)} *│$", text, re.MULTILINE), action.name
     assert re.search(r"j, ↓ +Next message or folder +List, sidebar", text)
-    assert re.search(r"⏎, space +Show or hide quoted text …  Reader", text)
+    assert re.search(r"⏎, space +Show or hide quoted text…  Reader", text)
 
 
 async def test_the_layout_follows_the_terminals_width(demo_mailbox: DemoMailbox) -> None:

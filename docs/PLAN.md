@@ -204,6 +204,9 @@ mail-archive/
 │   │   ├── logins.py           refused logins, not tried again on their own; a keyed digest
 │   │   ├── locks.py            lock files: sync's per account, and the vault's
 │   │   ├── vault.py            file and folder names, atomic write, verify, doctor, rebuild-index
+│   │   ├── bin.py              the vault bin, .bin/: moves in and out, restore, recovery after a
+│   │   │                       crash, and the purge, the one code that deletes a vault file
+│   │   ├── removal.py          what removing a message takes: its files, and if it is the last copy
 │   │   ├── state.py            per-message state derivation
 │   │   ├── listing.py          the message list's pages, by keyset, per scope; sidebar folders;
 │   │   │                       several folders as one, such as All Inboxes
@@ -236,16 +239,17 @@ mail-archive/
 │       ├── data.py             reads of cache.db and vault.db, on a thread worker of their own;
 │       │                       the data_version poll that spots other processes' writes
 │       ├── work.py             jobs: network and disk work on thread workers, their progress,
-│       │                       notes and cancel; archiving.py, syncing.py and configuring.py
-│       │                       (the settings' saves, a new account's login test and add) use it
+│       │                       notes and cancel; archiving.py, syncing.py, configuring.py
+│       │                       (the settings' saves, a new account's login test and add) and
+│       │                       removing.py (remove from vault, the bin's purge at start) use it
 │       ├── text.py             one-line fields, dates, fitting text to cells
 │       ├── theme.py            dark and light themes, state colors, glyph sets
 │       ├── widgets/            sidebar, message_list (virtual), list_header, search_box,
 │       │                       reader, body (its folds, which the thread and chat views
 │       │                       share), thread (the thread view), status_bar
 │       └── screens/            help, links, source, attachments, settings, add_account, view
-│                               (a saved view's form); later bulk, explorer, compose, chat,
-│                               insights
+│                               (a saved view's form), removal; later bulk, explorer, compose,
+│                               chat, insights
 └── tests/  core/  demo/  contract/  integration/  tui/  bench/
 ```
 
@@ -255,10 +259,11 @@ mail-archive/
 ~/MailArchive/                        the vault: you choose it, and it can live on an external drive
 ├── .mail-archive-vault               marker: format version, vault id
 ├── vault.db                          custody: folder directories, provenance, server-gone dates,
-│                                     backup checks, retired accounts, job journal, tags, views
+│                                     backup checks, retired accounts, job journal, the bin's
+│                                     entries, tags, views
 ├── Maildir/<account>/<folder>/       cur/ new/ tmp/
 │   └── cur/<uidvalidity>-<uid>:2,<FLAGS>.eml
-└── .bin/                             anything removed from the vault, kept for N days
+└── .bin/<id>/<path in the vault>     anything removed from the vault, kept bin_retention_days (30)
 
 <data dir>/mail-archive/              ~/Library/Application Support on macOS, the XDG data dir on Linux
 ├── cache.db                          header cache, folder sync state, FTS5 indexes, threads, the
@@ -1117,6 +1122,7 @@ MailVault's defaults are kept wherever a terminal can deliver them. All keys can
 | Reply / reply all / forward / compose | `r` / `a` / `f` / `c` | same | 4 |
 | Snooze, privacy mode | `b`, `Cmd+Shift+P` | none (out of scope) | none |
 | *TUI additions:* archive & delete | menu | `D`, then the review screen | 3 |
+| *TUI addition:* remove from vault, to the vault bin | none listed | `R`, then one question, two for the last copy | 2 |
 | Bulk operations | menu | `B` | 3 |
 | List ↔ Explorer, scope All/Server/Vault | toggles | `v`, `z` | 1, 2 |
 | Open link N (or list them), save attachment, view source | click | `1`–`9` (`L` lists), `o`, `V` | 1 |
@@ -1368,7 +1374,7 @@ mail-archive archive-delete ... --dry-run                  Phase 3
 mail-archive jobs [resume|cancel ID]                       Phase 3
 mail-archive backup --to PATH                              Phase 3
 mail-archive export --mbox|--eml ...  /  import mbox|eml PATH              Phase 3
-mail-archive bin list|restore|purge                        Phase 2
+mail-archive bin list  /  restore ID  /  purge [--older-than D]
 mail-archive send FILE                                     Phase 4
 mail-archive search [--account A] [--limit N] QUERY
 mail-archive doctor  /  rebuild-index

@@ -148,6 +148,7 @@ def test_missing_file_gives_defaults() -> None:
     assert config.prefer_html is False
     assert (config.body_cache_mb, config.body_cache_bytes) == (500, 500_000_000)
     assert config.sync_minutes == 5
+    assert config.bin_retention_days == 30
     assert config.warnings == ()
 
 
@@ -220,6 +221,7 @@ vault = "~/Mail Vault"
 prefer_html = true
 body_cache_mb = 0
 sync_minutes = 15
+bin_retention_days = 7
 
 [[accounts]]
 id = "work-2"
@@ -256,6 +258,7 @@ quit = "ctrl+q"
     assert config.prefer_html is True
     assert config.body_cache_mb == 0
     assert config.sync_minutes == 15
+    assert config.bin_retention_days == 7
 
 
 def test_account_defaults() -> None:
@@ -338,6 +341,14 @@ ACCOUNT = '[[accounts]]\nid = "a"\nemail = "a@example.com"\nhost = "imap.example
         ('sync_minutes = "5"', "sync_minutes", "must be a whole number, not a string"),
         ("sync_minutes = 2.5", "sync_minutes", "must be a whole number, not a decimal number"),
         ("sync_minutes = true", "sync_minutes", "must be a whole number, not true or false"),
+        ("bin_retention_days = 0", "bin_retention_days", "must be from 1 to 36,500 days, not 0"),
+        (
+            "bin_retention_days = 36501",
+            "bin_retention_days",
+            "must be from 1 to 36,500 days, not 36,501",
+        ),
+        ('bin_retention_days = "30"', "bin_retention_days", "must be a whole number, not a string"),
+        ("bin_retention_days = false", "bin_retention_days", "must be a whole number, not true or"),
         ('theme = "solarized"', "theme", 'must be "dark" or "light", not \'solarized\''),
         ("theme = true", "theme", 'must be "dark" or "light", not true or false'),
         ('glyphs = "emoji"', "glyphs", 'must be "unicode", "nerd" or "ascii", not \'emoji\''),
