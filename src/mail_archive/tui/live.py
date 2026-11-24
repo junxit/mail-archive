@@ -24,16 +24,16 @@
   :attr:`LiveUpdates.sweep_delay` seconds later.
 - **A refused login (#112).** Every login a watcher or a sync makes goes through
   :class:`~mail_archive.core.logins.RefusedLogins`. Once a server refuses an account's login,
-  the automatic syncs pass the account over without logging in, until its password changes:
-  each reads the password, as a sync does, but logs in only with another one than the server
-  refused. ``ctrl+r`` tries the account again. The refusal is said once, in a notification that
-  says ``ctrl+r`` tries again; the watcher waits meanwhile, and watches again once a sweep's
-  login works.
+  the automatic syncs no longer log in to the account, until its password changes: each reads
+  the password, as a sync does, but logs in only with another one than the server refused, so
+  an account with no connection to borrow is passed over. ``ctrl+r`` tries the account again.
+  The refusal is said once, in a notification that says ``ctrl+r`` tries again; the watcher
+  waits meanwhile, and watches again once a sweep's login works.
 - **The reader's logins (#125)** go through the same one, the app's :class:`Logins`, which it
   holds rather than the live updates, as a run without them opens mail too. While an account's
   login is refused, opening mail that is neither archived nor cached logs in to nothing, and the
   reader says so, and which key tries again; a refusal of its login is recorded, and said, as a
-  sync's is, so the automatic syncs pass the account over too.
+  sync's is, so the automatic syncs don't log in to the account either.
 - **The status bar** says ``live`` while every account is watched, names an account whose login
   was refused, and else one that is offline while its watcher reconnects.
 """
@@ -191,7 +191,7 @@ class Logins:
         self._app.notify(
             one_line(
                 f"{_name(self._app, change.account)}: {change.reason.rstrip('. ')}. Syncs on "
-                f"their own pass it over until its password changes{_again(self._app)}."
+                f"their own won't log in to it until its password changes{_again(self._app)}."
             ),
             severity="error",
             markup=False,

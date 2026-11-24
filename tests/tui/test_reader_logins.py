@@ -4,8 +4,8 @@ Opening mail that is neither archived nor cached logs in through the same refuse
 live updates' watchers and syncs (#112), the app's own: while the server's refusal of the
 password stands, it logs in to nothing, and the reader says the login was refused and which key
 tries again. A refusal of the reader's own login is recorded, and said once, as a sync's is, so
-the automatic syncs pass the account over too. ctrl+r's login, once it works, or a changed
-password ends the refusal; archived and cached mail open all the while, with no login.
+the automatic syncs don't log in to the account either. ctrl+r's login, once it works, or a
+changed password ends the refusal; archived and cached mail open all the while, with no login.
 
 Each test builds a small demo of its own, and stands in for reading passwords and logging in
 with tests/tui/test_live.py's :class:`~tests.tui.test_live.Logins`, which counts the logins.

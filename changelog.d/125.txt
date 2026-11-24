@@ -1,6 +1,6 @@
 - Fixed: opening a message that is only on the server no longer logs in again with a password the account's server refused, which can get an account locked (#125)
 - Added: the reader says an account's login was refused and which key tries again; archived mail, and mail in the On Demand cache, still open (#125)
-- Fixed: a login refused as a message opens is recorded and said once, as a sync's is, so the automatic syncs pass that account over too (#125)
+- Fixed: a login refused as a message opens is recorded and said once, as a sync's is, so the automatic syncs don't log in to that account either (#125)
 - Fixed: `ctrl+r` tries a refused login even while the watcher keeps a connection from before, so a login that works lets mail open again (#125)
 - Changed: the app, not its live updates, holds the run's refused logins (`Logins` in `tui/live.py`), so a run without live updates shares them too (#125)
 - Changed: README.md and docs/PLAN.md (§5.2, §5.5 step 9 and §6.1) say that opening mail passes a refused login over too (#125)

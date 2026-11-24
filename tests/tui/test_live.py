@@ -312,7 +312,8 @@ TAKEN = "taken-" + "Rm2cW7"  # noqa: S105
 #: What the note of work's refused login says.
 WORK_REFUSED = (
     "Work: imap.fennick.test:993 refused the login: [AUTHENTICATIONFAILED] Authentication "
-    "failed. Syncs on their own pass it over until its password changes; ctrl+r tries again."
+    "failed. Syncs on their own won't log in to it until its password changes; ctrl+r tries "
+    "again."
 )
 
 #: What a server says as it refuses a password, and as it fails a login only for now, as Dovecot
