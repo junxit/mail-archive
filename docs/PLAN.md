@@ -527,6 +527,15 @@ Python's parser gives its headers alone.
   matches, a side starts from them instead; with more, it reads its newest 500 dated rows
   first, then reads on, or starts from the matches older than those, whichever should cost
   less at the pace it found them.
+- **has:attachment** has an index of its own on the server side, of the present rows with an
+  attachment by date (`migrations/cache/0009_attachment_dates.sql`), which the side reads in
+  date order instead, its window those rows' newest 500. Only a few in a hundred messages have
+  one, so a common word with has:attachment costs about as many rows as have an attachment,
+  not every match of the word (#127). A vault row has one as its body says, else its cache row:
+  a row whose body has none is ruled out as soon as its body is read, and a vault side that
+  starts from the words' matches starts from the bodies with an attachment among them, and
+  reads each match's body before anything else of it. While a body keyed by a file's bytes
+  matches, which a copy can take instead of its own key's, it starts from them all.
 - **Rows without an INTERNALDATE** are read on their own, and tested for the words as any row
   is. A server row whose headers sync couldn't read has no date, so it comes after every dated
   row. A vault copy without one is dated by its cache row, else by its Date header (D18), so

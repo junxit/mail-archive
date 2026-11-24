@@ -1,0 +1,5 @@
+- Added: cache migration 0009 indexes the present rows with an attachment by date, which the server side of a `has:attachment` search reads (#127)
+- Changed: on the vault side, `has:attachment` with words starts from the matching bodies that have an attachment, and tests each match's body first (#127)
+- Changed: `has:attachment report` takes about a third of the time it did over the bench's corpora, and every query of the mix finds what it found before (#127)
+- Added: the search bench checks that each query of its mix finds what reading every row in date order finds, and that D15's target and its slowest query stay (#127)
+- Changed: docs/PLAN.md §5.4 says how `has:attachment` is read on each side (#127)

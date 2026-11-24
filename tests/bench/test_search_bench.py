@@ -6,7 +6,8 @@ CI's bench job runs it (``uv run pytest -m bench``), over two corpora that
 :mod:`tests.bench.search_corpus` builds from the demo generator (#27): the usual one, and a
 vault-heavy one whose archived mail is mostly gone from the server, as after Phase 3 clears it.
 Each times its queries warm, and cold: the first search after another connection commits to
-both databases, as a sync and an archive do, which drops the pages a search had read.
+both databases, as a sync and an archive do, which drops the pages a search had read. And each
+query of the mix finds, over both, what reading every row in date order finds.
 """
 
 import sqlite3
@@ -16,6 +17,7 @@ from collections.abc import Iterator
 
 import pytest
 
+from mail_archive.core import search as search_module
 from mail_archive.core.db import CACHE, connect, transaction
 from mail_archive.core.search import search
 from mail_archive.core.state import Place, attach_vault
@@ -90,6 +92,9 @@ SLOW_QUERIES = ("zz", "the in:drafts", "to:me in:drafts")
 #: slowest median measured, ``zz``'s on the vault-heavy corpus, which took 157 ms in CI's bench
 #: job and 78 ms on an Apple Silicon Mac (2026-11-08).
 SLOW_TARGET = 0.320
+
+#: has:attachment of a vault row as one test: its body's flag, else its cache row's.
+PLAIN_VAULT_ATTACHMENT = "coalesce(b.has_attachment, o.has_attachment) = 1"
 
 
 @pytest.fixture(scope="module", params=list(GONE), ids=str)
@@ -244,3 +249,44 @@ def test_the_corpus_has_mail_in_each_state(
         "SELECT count(*) FROM vault.messages WHERE server_gone_at IS NOT NULL"
     ).fetchone()
     assert gone > (20_000 if name == "vault-heavy" else 500)
+
+
+def test_the_mix_holds_has_attachment_report_to_d15s_target() -> None:
+    """D15's 50 ms is still the mix's target, and has:attachment report, the mix's slowest
+    query in CI's bench job before #127, is still in the mix, held to it rather than to the
+    slow shapes' bound."""
+    assert TARGET == 0.050
+    assert "has:attachment report" in QUERIES
+    assert "has:attachment report" not in SLOW_QUERIES
+
+
+def test_each_query_finds_what_reading_every_row_finds(
+    corpus: tuple[sqlite3.Connection, sqlite3.Connection, Vault, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each query of the mix finds the same messages, in the same order, as the plainest way of
+    reading does: each side's every row newest first, through the index of every present row,
+    with has:attachment one test on each side, as before #127. Starting from the words'
+    matches, a window, the index of the rows with an attachment, and the order has:attachment
+    is tested in change how fast a search is, never what it finds."""
+    cache, _, _, _ = corpus
+
+    def found() -> dict[str, list[object]]:
+        pages: dict[str, list[object]] = {}
+        for query in QUERIES:
+            results = search(cache, query, me=ME, now=NOW)
+            pages[query] = [*((hit.kind, hit.id) for hit in results.hits), results.more]
+        return pages
+
+    searched = found()
+    monkeypatch.setattr(search_module, "_RARE", 0)  # Never from the words' matches,
+    monkeypatch.setattr(search_module, "_WINDOW", 10**9)  # and every row in date order.
+    # has:attachment as one test on each side: on the server side, the same for every row.
+    monkeypatch.setattr(search_module, "_DATED_ATTACHMENT", search_module._SERVER_ATTACHMENT)
+    monkeypatch.setattr(search_module, "_VAULT_ATTACHMENT", PLAIN_VAULT_ATTACHMENT)
+    cache.execute("BEGIN")  # Each search runs in it, and its end puts the index back.
+    try:
+        cache.execute("DROP INDEX server_messages_present_with_attachment_by_date")
+        assert found() == searched
+    finally:
+        cache.execute("ROLLBACK")

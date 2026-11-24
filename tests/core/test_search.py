@@ -1000,15 +1000,58 @@ def test_short_terms_never_match_the_lists_syntax(tmp_path: Path) -> None:
 
 def test_search_finds_the_same_without_its_indexes_by_date(box: Mailbox) -> None:
     """A database without the indexes search reads in date order, as a cache.db that this pull
-    request's first build made is at its schema version: searching is slower, never wrong."""
-    queries = ("cafe", "-zzzzqq", "state:vault", "is:unread", "lu")
+    request's first build made is at its schema version, and without #127's index of the
+    present rows with an attachment: searching is slower, never wrong."""
+    queries = ("cafe", "-zzzzqq", "state:vault", "is:unread", "lu", "has:attachment")
+    queries += ("has:attachment lu", "-has:attachment", "-has:attachment cafe")
     expected = {query: subjects(box, query) for query in queries}
+    assert expected["has:attachment lu"] == [INVOICE_SUBJECT]
     with transaction(box.cache):
         box.cache.execute("DROP INDEX server_messages_present_by_date")
+        box.cache.execute("DROP INDEX server_messages_present_with_attachment_by_date")
     with transaction(box.vault_db):
         box.vault_db.execute("DROP INDEX messages_by_date")
         box.vault_db.execute("DROP INDEX messages_undated")
     assert {query: subjects(box, query) for query in queries} == expected
+
+
+def test_has_attachment_reads_the_rows_with_an_attachment_through_their_index(
+    box: Mailbox,
+) -> None:
+    """With has:attachment, the server side reads its rows in date order, and finds the end of
+    its window, through the index of the present rows with an attachment (#127), so a common
+    word with it reads about as many rows as have an attachment, not every match of the word.
+    Negated, or without it, a search reads them through the index of every present row."""
+
+    def indexes(query: str) -> list[str]:
+        plan = search_module._Plan(parse_query(query), None, UTC, backups=False)
+        with attach_vault(box.cache, box.vault):
+            plan.look_up(box.cache)
+            try:
+                return [
+                    " ".join(
+                        detail
+                        for *_, detail in box.cache.execute(f"EXPLAIN QUERY PLAN {sql}", params)
+                        if " USING " in detail and "server_messages_present" in detail
+                    )
+                    for sql, params in (
+                        plan.statement("server", "walk", 50),
+                        plan.edge("server", 500, None),
+                    )
+                ]
+            finally:
+                plan.forget(box.cache)
+
+    with_attachment = "INDEX server_messages_present_with_attachment_by_date "
+    every_row = "INDEX server_messages_present_by_date "
+    for query in ("has:attachment", "has:attachment lunch", "is:unread has:attachment"):
+        walk, edge = indexes(query)
+        assert with_attachment in walk, query
+        assert with_attachment in edge, query
+    for query in ("-has:attachment", "-has:attachment lunch", "lunch"):
+        walk, edge = indexes(query)
+        assert every_row in walk, query
+        assert every_row in edge, query
 
 
 def test_a_query_sqlite_cant_take_is_refused() -> None:
@@ -1094,6 +1137,10 @@ def test_every_way_to_read_a_side_finds_the_same(
             f"{common[0]} state:only",
             f"{common[1]} state:only",
             f"{common[0][:3]} state:only",
+            "has:attachment",  # Through the index of the rows with an attachment (#127).
+            f"has:attachment {common[0][:3]}",
+            "has:attachment -state:server",
+            f"-has:attachment {common[1]}",
         ]
 
         def pages(query: str) -> list[list[tuple[str, int]]]:
@@ -1291,5 +1338,93 @@ def test_linked_mail_whose_headers_sync_couldnt_read_shows_its_copys(tmp_path: P
         with attach_vault(box.cache, box.vault):
             (hit,) = search(box.cache, "periwinkle").hits
         assert (hit.from_name, hit.subject) == ("Ines Moreau", "Paint for the shed")
+    finally:
+        box.close()
+
+
+def test_a_copy_not_indexed_yet_has_an_attachment_as_its_cache_row_says(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Until its file is indexed, a vault copy has an attachment as its cache row says, as its
+    words are found there. has:attachment tests a copy's body first (#127), and a copy without
+    one passes that test: an only copy of the invoice is found before anything is indexed, by
+    every way of reading a side, and the newsletter beside it isn't; -has:attachment finds the
+    newsletter alone. Once both files are indexed, their bodies say the same."""
+    box = Mailbox(tmp_path)
+    try:
+        uids = [box.add("INBOX", raw) for raw in (INVOICE, NEWSLETTER)]
+        box.sync()
+        box.archive()
+        box.server.expunge("INBOX", uids)
+        assert box.sync().swept
+        box.record_gone()
+        expected = {
+            "has:attachment": [("vault", INVOICE_SUBJECT)],
+            "has:attachment invoice": [("vault", INVOICE_SUBJECT)],
+            "-has:attachment": [("vault", MENU)],
+            "-has:attachment invoice": [],
+        }
+
+        def found() -> dict[str, list[tuple[str, str | None]]]:
+            return {
+                query: [(hit.kind, hit.subject) for hit in search(box.cache, query).hits]
+                for query in expected
+            }
+
+        with attach_vault(box.cache, box.vault):
+            assert box.cache.execute("SELECT count(*) FROM bodies").fetchone() == (0,)
+            for way, (rare, window, lead_cost) in WAYS.items():
+                monkeypatch.setattr(search_module, "_RARE", rare)
+                monkeypatch.setattr(search_module, "_WINDOW", window)
+                monkeypatch.setattr(search_module, "_LEAD_COST", lead_cost)
+                assert found() == expected, way
+            index_vault(box.cache, box.vault)
+            assert box.cache.execute("SELECT count(*) FROM bodies").fetchone() == (2,)
+            assert found() == expected
+    finally:
+        box.close()
+
+
+def test_a_copy_whose_two_bodies_disagree_shows_by_the_one_it_takes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A vault copy can match by two bodies: its key's, and one keyed by its bytes, which a copy
+    of the same bytes without a key of its own was indexed under. Should they disagree on an
+    attachment, as bodies two builds indexed could, has:attachment takes the body the copy takes
+    for any query, by every way of reading a side: starting from the words' matches, it doesn't
+    start from the bodies with an attachment alone while one keyed by bytes matches (#127)."""
+    box = Mailbox(tmp_path)
+    try:
+        uid = box.add("INBOX", LUNCH)
+        box.sync()
+        box.archive()
+        (sha256,) = box.vault_db.execute("SELECT sha256 FROM messages").fetchone()
+        claims = replace(read_document(LUNCH), has_attachment=True)
+        with attach_vault(box.cache, box.vault):
+            # First, so that the body under the copy's own key, indexed next, comes after it.
+            index_body(box.cache, ACCOUNT, BodyKey(sha256=sha256), claims)
+            index_vault(box.cache, box.vault)
+        bodies = box.cache.execute(
+            "SELECT identity IS NOT NULL, has_attachment FROM bodies ORDER BY id"
+        ).fetchall()
+        assert bodies == [(0, 1), (1, 0)]
+        box.server.expunge("INBOX", [uid])
+        assert box.sync().swept
+        box.record_gone()
+        expected = {
+            "has:attachment brisket": [],
+            "-has:attachment brisket": [("vault", LUNCH_SUBJECT)],
+            "brisket": [("vault", LUNCH_SUBJECT)],
+        }
+        with attach_vault(box.cache, box.vault):
+            for way, (rare, window, lead_cost) in WAYS.items():
+                monkeypatch.setattr(search_module, "_RARE", rare)
+                monkeypatch.setattr(search_module, "_WINDOW", window)
+                monkeypatch.setattr(search_module, "_LEAD_COST", lead_cost)
+                found = {
+                    query: [(hit.kind, hit.subject) for hit in search(box.cache, query).hits]
+                    for query in expected
+                }
+                assert found == expected, way
     finally:
         box.close()
