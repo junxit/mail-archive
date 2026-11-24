@@ -42,9 +42,13 @@ takes its sender and subject from its indexed body when the header cache has no 
 after ``rebuild-index`` or with a new ``cache.db``: each batch shows at the next look for
 changes. With nothing to index, it reads no vault file, and the screen isn't read again.
 
-**The vault bin (#33).** ``R`` removes the reader's message from the vault, to the vault bin,
-once confirmed, and twice for the last copy (:mod:`~mail_archive.tui.removing`); and the app
-purges the bin once it has started, for a few seconds at most, on a thread worker.
+**The vault bin (#33, #128).** ``R`` removes the reader's message from the vault, to the vault
+bin, once confirmed, and twice for the last copy (:mod:`~mail_archive.tui.removing`); and the
+app purges the bin once it has started, for a few seconds at most, on a thread worker. ``g b``
+shows what the bin holds (:mod:`~mail_archive.tui.screens.bin`), read on a thread worker:
+``Enter`` there puts the entry under the cursor back, and ``p`` and ``P`` purge what is due or
+the whole bin, each after a confirmation and as a job under the vault's lock, after which the
+screen and the list read again.
 
 **Refresh.** Every :data:`POLL_SECONDS`, the data thread looks at ``PRAGMA data_version``
 (:meth:`~mail_archive.tui.data.MailData.changed`); when another connection has written, as
@@ -161,6 +165,7 @@ from mail_archive.tui.hangup import HangupWatch
 from mail_archive.tui.keys import BY_NAME, CHORD_TIMEOUT, KeyTable, display
 from mail_archive.tui.live import LiveChanged, LiveUpdates, Logins
 from mail_archive.tui.screens.add_account import AddAccountScreen
+from mail_archive.tui.screens.bin import BinScreen
 from mail_archive.tui.screens.help import HelpScreen
 from mail_archive.tui.screens.removal import ConfirmLastCopy, ConfirmRemoval
 from mail_archive.tui.screens.settings import SettingsScreen
@@ -1251,7 +1256,13 @@ class MailArchiveApp(App[None]):
             return
         account = self._account(plan.account)
         name = self._account_name(account) if account is not None else one_line(plan.account)
-        removal = removing.Removal(row, plan, self.config.bin_retention_days, name)
+        removal = removing.Removal(
+            row,
+            plan,
+            self.config.bin_retention_days,
+            name,
+            bin_key=self.keys.shown("vault_bin"),
+        )
         self.push_screen(ConfirmRemoval(removal), callback=partial(self._removal_said, removal))
 
     def _removal_said(self, removal: removing.Removal, yes: bool | None) -> None:
@@ -1270,6 +1281,77 @@ class MailArchiveApp(App[None]):
             return
         body = partial(removing.remove, backends=self.backends, config=self.config, removal=removal)
         self.start_job(Job("remove", "Removing from your vault"), body)
+
+    def action_vault_bin(self) -> None:
+        """Show the vault bin, where an entry can be put back and the bin purged
+        (:mod:`~mail_archive.tui.screens.bin`, #128)."""
+        if self._open_screen(BinScreen) is not None:
+            return
+        self.run_worker(self._open_bin(), group="bin-read", exclusive=True, exit_on_error=False)
+
+    async def _open_bin(self) -> None:
+        """Read what the vault bin holds, then show it."""
+        contents = await self._read_bin()
+        if contents is not None and self._open_screen(BinScreen) is None:
+            self.push_screen(BinScreen(contents, tz=self._tz))
+
+    async def _read_bin(self) -> removing.BinContents | None:
+        """Read what the vault bin holds, on a thread worker (D6): it takes no lock, and
+        settles nothing a crash left mid-move.
+
+        Returns:
+            What it holds, or None when it couldn't be read, which a notification says.
+        """
+        worker = self.run_worker(
+            partial(removing.read_bin, self.backends, self.config),
+            thread=True,
+            group="bin-reading",
+            exit_on_error=False,
+        )
+        try:
+            return await worker.wait()
+        except WorkerFailed as failed:  # Said in a notification, never as a traceback.
+            error = failed.error
+            why = str(error) or type(error).__name__
+            self.notify(
+                one_line(f"Can't read the vault bin: {why}"), severity="error", markup=False
+            )
+            return None
+
+    def restore_from_bin(self, item: removing.BinItem) -> None:
+        """Put a vault bin entry's file and record back in the vault, as a job (#128).
+
+        Args:
+            item: The entry, as the bin screen listed it, once its restore was confirmed.
+        """
+        if "bin" in self.jobs:
+            self._tell_running("A vault bin job is running already")
+            return
+        body = partial(removing.restore, backends=self.backends, config=self.config, item=item)
+        self.start_job(Job("bin", "Putting it back"), body)
+
+    def purge_bin(self, *, everything: bool) -> None:
+        """Purge the vault bin, as a job (#128): the one thing in the TUI that deletes a vault
+        file, and only below ``.bin/`` (D9, invariant 5).
+
+        Args:
+            everything: Delete every entry, rather than those that have waited
+                ``bin_retention_days``, once that was confirmed.
+        """
+        if "bin" in self.jobs:
+            self._tell_running("A vault bin job is running already")
+            return
+        body = partial(
+            removing.purge, backends=self.backends, config=self.config, everything=everything
+        )
+        self.start_job(Job("bin", "Purging the vault bin"), body)
+
+    async def _show_bin_again(self, screen: BinScreen) -> None:
+        """Read the vault bin again, after a restore or a purge, and show it in the screen that
+        asked, while that is still the open one."""
+        contents = await self._read_bin()
+        if contents is not None and self._open_screen(BinScreen) is screen:
+            screen.show(contents)
 
     def action_settings(self) -> None:
         """Show the settings: the files, the look and the accounts."""
@@ -1505,7 +1587,8 @@ class MailArchiveApp(App[None]):
         """Take a job that ended off the status bar, and read the screen's mail again, unless
         the job changes no mail: then save the look again if it changed meanwhile, or tell the
         add-account screen that its test or add has ended. After indexing, it reads again only
-        if a database changed, so a start with nothing to index reads nothing twice (D15)."""
+        if a database changed, so a start with nothing to index reads nothing twice (D15). After
+        a restore or a purge, the open bin screen reads the bin again (#128)."""
         job = message.job
         if self.jobs.get(job.kind) is job:
             del self.jobs[job.kind]
@@ -1520,6 +1603,15 @@ class MailArchiveApp(App[None]):
             screen = self._open_screen(AddAccountScreen)
             if screen is not None:
                 screen.job_ended()
+        elif job.kind == "bin":
+            bin_screen = self._open_screen(BinScreen)
+            if bin_screen is not None:
+                self.run_worker(
+                    self._show_bin_again(bin_screen),
+                    group="bin-read",
+                    exclusive=True,
+                    exit_on_error=False,
+                )
         if job.kind == "index":
             self.run_worker(self._refresh_if_changed(), group="indexed", exit_on_error=False)
         elif job.kind not in _NOT_MAIL:

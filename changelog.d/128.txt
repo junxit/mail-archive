@@ -1,0 +1,5 @@
+- Added: a vault bin screen in the TUI, under `g b` and in the command palette: every entry, newest first, as `bin list` shows it (#128)
+- Added: `Enter` on the bin screen puts the entry under the cursor back, after a confirmation; a refusal says why and changes nothing (#128)
+- Added: `p` and `P` on the bin screen purge what is due or the whole bin, each after a confirmation that counts what goes (#128)
+- Added: `vault_bin` key action, rebindable under `[keys]`; the bin's reads, restores and purges run on thread workers, under the vault's lock (#128)
+- Changed: the note after `R` names the bin screen's key as well as `mail-archive bin restore` (#128)

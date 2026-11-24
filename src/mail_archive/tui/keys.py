@@ -92,6 +92,7 @@ ACTIONS: tuple[Action, ...] = (
     Action("clear", (("escape",),), "Clear the selection, or close the search"),
     Action("archive", (("e",),), "Archive the message, selection or folder"),
     Action("remove_from_vault", (("R",),), "Remove from vault, to the vault bin", "Reader, list"),
+    Action("vault_bin", (("g", "b"),), "The vault bin: put back, or purge"),
     Action("search", (("slash",),), "Search all your mail"),
     Action("new_view", (("N",),), "Save a view: the search, or a new query"),
     Action("edit_view", (("E",),), "Edit or delete a saved view"),

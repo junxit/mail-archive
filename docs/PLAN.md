@@ -243,15 +243,16 @@ mail-archive/
 │       ├── work.py             jobs: network and disk work on thread workers, their progress,
 │       │                       notes and cancel; archiving.py, syncing.py, configuring.py
 │       │                       (the settings' saves, a new account's login test and add) and
-│       │                       removing.py (remove from vault, the bin's purge at start) use it
+│       │                       removing.py (remove from vault, the bin screen's reads, restores
+│       │                       and purges, the bin's purge at start) use it
 │       ├── text.py             one-line fields, dates, fitting text to cells
 │       ├── theme.py            dark and light themes, state colors, glyph sets
 │       ├── widgets/            sidebar, message_list (virtual), list_header, search_box,
 │       │                       reader, body (its folds, which the thread and chat views
 │       │                       share), thread (the thread view), status_bar
 │       └── screens/            help, links, source, attachments, settings, add_account, view
-│                               (a saved view's form), removal; later bulk, explorer, compose,
-│                               chat, insights
+│                               (a saved view's form), removal, bin (the vault bin); later bulk,
+│                               explorer, compose, chat, insights
 └── tests/  core/  demo/  contract/  integration/  tui/  bench/
 ```
 
@@ -1181,6 +1182,7 @@ MailVault's defaults are kept wherever a terminal can deliver them. All keys can
 | Snooze, privacy mode | `b`, `Cmd+Shift+P` | none (out of scope) | none |
 | *TUI additions:* archive & delete | menu | `D`, then the review screen | 3 |
 | *TUI addition:* remove from vault, to the vault bin | none listed | `R`, then one question, two for the last copy | 2 |
+| *TUI addition:* the vault bin: put an entry back, purge | none listed | `g b`; `Enter`, `p` and `P` there, each with one question | 2 |
 | Bulk operations | menu | `B` | 3 |
 | List ↔ Explorer, scope All/Server/Vault | toggles | `v`, `z` | 1, 2 |
 | Open link N (or list them), save attachment, view source | click | `1`–`9` (`L` lists), `o`, `V` | 1 |
