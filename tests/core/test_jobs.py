@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 
+from mail_archive.core import bin as vault_bin
 from mail_archive.core import jobs as jobs_module
 from mail_archive.core import vault as vault_module
 from mail_archive.core.db import CACHE, connect
@@ -2673,3 +2674,168 @@ def test_the_lookup_of_bytes_in_any_folder_uses_its_index(vault_db: sqlite3.Conn
     )
     assert "USING INDEX messages_by_account_sha256 (account=? AND sha256=?)" in plan, plan
     assert "TEMP B-TREE" not in plan, plan
+
+
+# --- Mail removed from the vault (#124) -------------------------------------------------------
+
+
+def vault_row(vault_db: sqlite3.Connection, uid: int) -> int:
+    """The vault row of the copy with a UID."""
+    ((row,),) = rows(vault_db, "SELECT id FROM messages WHERE uid = ?", uid)
+    return row
+
+
+def cache_ids(cache: sqlite3.Connection) -> dict[int, int]:
+    """The header cache's row of each INBOX copy, by UID, as the TUI names them to archive."""
+    return dict(
+        cache.execute(
+            "SELECT m.uid, m.id FROM server_messages m JOIN folders f ON f.id = m.folder_id "
+            "WHERE f.name = 'INBOX'"
+        ).fetchall()
+    )
+
+
+def removal_records(vault_db: sqlite3.Connection) -> list[tuple]:
+    """Each record of mail removed from the vault: its folder's levels and UID."""
+    return rows(vault_db, "SELECT segments, uid FROM removed_mail ORDER BY id")
+
+
+def items_of(vault_db: sqlite3.Connection, job_id: int) -> list[tuple]:
+    """A job's items: each one's folder, UID and state."""
+    return rows(
+        vault_db, "SELECT folder, uid, state FROM job_items WHERE job_id = ? ORDER BY id", job_id
+    )
+
+
+@pytest.mark.parametrize(
+    "select",
+    [
+        {"folder": "INBOX"},
+        {},
+        {"after": WHEN - timedelta(days=1), "before": WHEN + timedelta(days=1)},
+    ],
+    ids=["folder", "account", "dates"],
+)
+def test_an_archive_doesnt_save_mail_removed_from_the_vault_again(
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    select: dict[str, object],
+) -> None:
+    """A folder's archive, an account's and a date range's leave the message the user removed
+    from the vault alone while the server has it: no file is written for it, and the plan says
+    how many were skipped so."""
+    server = plain_server(3)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    kept = [name for name in bases(vault) if not name.endswith("-2")]
+    assert len(kept) == 2
+    vault_bin.remove(vault, vault_db, vault_row(vault_db, 2))
+    assert len(removal_records(vault_db)) == 1
+
+    plan = start_archive(vault, vault_db, cache, ACCOUNT, **select)  # type: ignore[arg-type]
+
+    assert plan.job is None
+    assert (plan.matched, plan.removed) == (3, 1)
+    assert bases(vault) == kept
+    assert temporary_files(vault) == []
+
+
+def test_mail_removed_from_the_vault_is_skipped_once_the_bin_has_purged_its_entry(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """The record outlives the entry: once the bin has purged it, with nothing of the file
+    left, an archive of its folder still doesn't save the message again."""
+    server = plain_server(2)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    entry = vault_bin.remove(vault, vault_db, vault_row(vault_db, 1))
+    report = vault_bin.purge(vault, vault_db, older_than=timedelta(0))
+    assert [each.id for each in report.purged] == [entry.id]
+    assert vault_bin.entries(vault_db) == []
+
+    plan = start_archive(vault, vault_db, cache, ACCOUNT, folder="INBOX")
+
+    assert plan.job is None and plan.removed == 1
+    assert len(vault_files(vault)) == 1
+
+
+@pytest.mark.parametrize("names", ["itself", "a-selection"])
+def test_archiving_it_by_hand_saves_it_again_byte_for_byte_and_drops_the_record(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection, names: str
+) -> None:
+    """An archive that names the message by id, by itself or in a selection, saves it again,
+    with the same bytes; the record of its removal goes, so a folder's archive after that
+    treats it as any archived message."""
+    server = plain_server(3)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    ((path, data),) = [(name, raw) for name, raw in vault_files(vault).items() if "-2:2," in name]
+    vault_bin.remove(vault, vault_db, vault_row(vault_db, 2))
+    ids = cache_ids(cache)
+    chosen = [ids[2]] if names == "itself" else sorted(ids.values())
+
+    result = archive(server, cache, vault, vault_db, select={"ids": chosen})
+
+    assert result is not None and (result.archived, result.failed) == (1, 0)
+    assert vault_files(vault)[path] == data
+    assert removal_records(vault_db) == []
+
+    plan = start_archive(vault, vault_db, cache, ACCOUNT, folder="INBOX")
+
+    assert plan.job is None
+    assert (plan.matched, plan.removed) == (3, 0)
+    assert len(vault_files(vault)) == 3
+
+
+def test_an_archive_by_a_folders_rows_is_no_archive_by_hand(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A Gmail label folder's archive names its rows by id, since the folder is a view over All
+    Mail (D2), and is a folder's archive all the same: it skips the mail the user removed from
+    the vault, which an archive by hand of the same rows saves again."""
+    server = gmail_server()
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    ((row,),) = rows(vault_db, "SELECT id FROM messages WHERE gm_msgid = 101")
+    vault_bin.remove(vault, vault_db, row)
+    chosen = [
+        found for (found,) in cache.execute("SELECT id FROM server_messages WHERE gm_msgid = 101")
+    ]
+    assert chosen
+
+    as_folder = start_archive(vault, vault_db, cache, ACCOUNT, ids=chosen, by_hand=False)
+
+    assert as_folder.job is None and as_folder.removed == 1
+    assert len(removal_records(vault_db)) == 1
+
+    by_hand = start_archive(vault, vault_db, cache, ACCOUNT, ids=chosen)
+
+    assert by_hand.job is not None and (by_hand.pending, by_hand.removed) == (1, 0)
+    assert removal_records(vault_db) == []
+
+
+def test_an_item_journaled_before_a_removal_is_skipped_rather_than_archived_again(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A job a crash left active holds items journaled before the removal. Starting an archive
+    of the folder rolls them forward, so the removed message's item is skipped: resuming the
+    job can't save it again, and only the other message is archived."""
+    server = plain_server(2)
+    sync(server, cache)
+    first = start_archive(vault, vault_db, cache, ACCOUNT, folder="INBOX")
+    assert first.job is not None and first.pending == 2
+    archive(server, cache, vault, vault_db, select={"ids": [cache_ids(cache)[1]]})
+    vault_bin.remove(vault, vault_db, vault_row(vault_db, 1))
+
+    plan = start_archive(vault, vault_db, cache, ACCOUNT, folder="INBOX")
+
+    assert plan.job is not None and plan.job.id == first.job.id
+    assert (plan.pending, plan.removed) == (1, 1)
+    assert items_of(vault_db, first.job.id) == [("INBOX", 1, "skipped"), ("INBOX", 2, "pending")]
+
+    with server.connect() as session:
+        result = run_archive(session, vault, vault_db, plan)
+
+    assert (result.archived, result.failed) == (1, 0)
+    assert [name.endswith("-2") for name in bases(vault)] == [True]

@@ -6,8 +6,10 @@ progress in the status bar and what it did in notifications:
 
 1. Under the vault's lock, and only while the config file still lists the account, it journals
    the messages to archive (:func:`~mail_archive.core.jobs.start_archive`): those on the server
-   at the last sync, not in the vault yet. A Gmail view, such as INBOX or a label, is archived
-   by its rows' ids, since Gmail's mail is archived from All Mail (D2).
+   at the last sync, not in the vault yet, and not removed from it (#124). A Gmail view, such
+   as INBOX or a label, is archived by its rows' ids, since Gmail's mail is archived from All
+   Mail (D2), and is a folder's archive all the same, so it leaves removed mail alone; ``e``
+   on a message or a selection archives by hand, which saves removed mail again.
 2. It archives them through the read-only session
    (:func:`~mail_archive.core.jobs.run_archive`), which stops between batches once the job is
    asked to stop. A stopped job is cancelled; what it archived stays archived, and the next
@@ -168,11 +170,24 @@ def _plan(
     vault_db: sqlite3.Connection,
     request: ArchiveRequest,
 ) -> ArchivePlan:
-    """Journal a request's messages in an archive job."""
+    """Journal a request's messages in an archive job.
+
+    A Gmail label folder's archive names its rows by id, since the folder is a view over All
+    Mail (D2), and is still a folder's archive, not the user's own choice of messages: it
+    leaves the mail they removed from the vault alone (#124).
+    """
     ids: Collection[int] | None = request.ids
     if request.view is not None:
         ids = listing.server_ids(cache, request.view)
-    return start_archive(vault, vault_db, cache, request.account.id, folder=request.folder, ids=ids)
+    return start_archive(
+        vault,
+        vault_db,
+        cache,
+        request.account.id,
+        folder=request.folder,
+        ids=ids,
+        by_hand=request.ids is not None,
+    )
 
 
 def _run(
@@ -208,11 +223,28 @@ def _progress(label: str, done: int, total: int) -> str:
     return f"Archiving {label} {percent}% ({done:,}/{total:,})"
 
 
+def _left_out(plan: ArchivePlan) -> str:
+    """Say how much mail an archive left out because the user had removed it from the vault
+    (#124), as a sentence to add to its note; nothing when it left none out."""
+    if not plan.removed:
+        return ""
+    return (
+        f" Skipped {count(plan.removed, 'message')} you removed from your vault; archiving the "
+        "message itself saves it again."
+    )
+
+
 def _nothing(cache: sqlite3.Connection, request: ArchiveRequest, plan: ArchivePlan) -> str:
     """Say why a request found nothing to archive."""
-    if plan.matched:
-        held = count(plan.matched, "message")
-        return f"Nothing to archive from {request.label}: your vault holds its {held} already."
+    left_out = _left_out(plan)
+    if plan.matched > plan.removed:
+        held = count(plan.matched - plan.removed, "message")
+        return (
+            f"Nothing to archive from {request.label}: your vault holds its {held} "
+            f"already.{left_out}"
+        )
+    if plan.removed:
+        return f"Nothing to archive from {request.label}.{left_out}"
     if request.folder is not None and _gmail_but_not_all_mail(cache, request):
         return (
             f"Nothing to archive from {request.label}: on Gmail, mail is archived from All "
@@ -261,20 +293,24 @@ def _said(
         rest = "; the log has the rest" if len(result.problems) > 1 else ""
         extras.append(f"{folder}, UID {uid}: {reason}{rest}")
     tail = "".join(f"; {extra}" for extra in extras)
+    left_out = _left_out(plan)
     if result.error is not None:
         done = result.archived + result.already + result.skipped + result.failed
         return (
             f"Archive stopped after {done:,} of {plan.pending:,}: {result.error}. Archived "
-            f"{words}{tail}; archive again to carry on.",
+            f"{words}{tail}; archive again to carry on.{left_out}",
             "error",
         )
     if result.state is JobState.CANCELLED:
         return (
             f"Archive cancelled: archived {words}{tail}. The rest is still on the server only; "
-            "archive again to carry on.",
+            f"archive again to carry on.{left_out}",
             "warning",
         )
-    return f"Archived {words}{tail}.", "warning" if result.problems else "information"
+    return (
+        f"Archived {words}{tail}.{left_out}",
+        "warning" if result.problems else "information",
+    )
 
 
 def index(reporter: Reporter, backends: Backends, vault_root: Path) -> None:

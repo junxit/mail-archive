@@ -4,9 +4,11 @@ the second confirmation it takes.
 Both are :class:`~mail_archive.tui.screens.Confirmation` screens, so ``Enter`` says yes only once
 what they show can have been read; ``Esc`` and ``q`` say no. The first, :class:`ConfirmRemoval`,
 names the message, says that its file goes to the vault bin and for how long, how many folders a
-file that holds several copies holds it for (D2), and whether the server keeps a copy. The
-second, :class:`ConfirmLastCopy`, comes only when the message is, or may be, the last copy
-anywhere (:attr:`~mail_archive.core.removal.RemovalPlan.asks_twice`), and names it so.
+file that holds several copies holds it for (D2), whether the server keeps a copy, and that
+archives of its folders then skip it while the server has it, until the message itself is
+archived (#124). The second, :class:`ConfirmLastCopy`, comes only when the message is, or may
+be, the last copy anywhere (:attr:`~mail_archive.core.removal.RemovalPlan.asks_twice`), and
+names it so.
 
 Every string from mail or a server is drawn through ``one_line()`` as Rich ``Text``, never as
 markup (D20).
@@ -19,6 +21,7 @@ from textual.binding import Binding
 from textual.containers import Vertical
 from textual.widgets import Static
 
+from mail_archive.core.removal import Loss
 from mail_archive.tui.removing import Removal, last_copy
 from mail_archive.tui.screens import Confirmation
 from mail_archive.tui.text import count, mailbox, one_line, subject
@@ -121,6 +124,10 @@ class ConfirmRemoval(Confirmation[bool]):
             )
         elif not plan.asks_twice:
             lines.append("Nothing changes on the server.")
+        if plan.loss is not Loss.LAST:  # A server copy to skip, as far as the last sync knows.
+            lines.append(
+                "Archives of its folders then skip it, until you archive the message itself."
+            )
         if plan.kept:
             lines.append("Another file of your vault holds the same bytes, and stays.")
         if plan.asks_twice:

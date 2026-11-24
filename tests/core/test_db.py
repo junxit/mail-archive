@@ -511,6 +511,94 @@ def test_the_bytes_migration_indexes_an_existing_vault_db_and_keeps_every_row(
     assert_consistent(blank)
 
 
+def test_the_removed_mail_migration_round_trips_on_a_vault_db_with_bin_entries(
+    blank: sqlite3.Connection, tmp_path: Path
+) -> None:
+    """0008 applies to a vault.db at version 7 with mail, a journal and a bin entry in it, and
+    adds the table of what the user has removed from the vault (#124). Its Down section drops
+    that table, records and all, and keeps every other row; Up again leaves the schema as a new
+    vault.db has it."""
+    migrations = load_migrations(VAULT)
+    migrate(blank, migrations, 7)
+    blank.execute(
+        "INSERT INTO folders (id, account, segments, name, path, path_key) "
+        """VALUES (1, 'work', '["INBOX"]', 'INBOX', 'INBOX', 'inbox')"""
+    )
+    blank.execute(
+        "INSERT INTO messages (id, account, folder_id, uidvalidity, uid, size, sha256, "
+        "file_name, archived_at) VALUES (1, 'work', 1, 7, 1, 10, ?, '7-1:2,S.eml', 1)",
+        ("ab" * 32,),
+    )
+    blank.execute(
+        "INSERT INTO jobs (id, kind, account, params, created_at, updated_at) "
+        "VALUES (1, 'archive', 'work', '{}', 1, 1)"
+    )
+    blank.execute(
+        "INSERT INTO job_items (id, job_id, folder, uidvalidity, uid, size, state, message) "
+        "VALUES (1, 1, 'Archive', 9, 4, 10, 'done', 1)"
+    )
+    blank.execute(
+        "INSERT INTO bin (id, reason, state, account, path, size, sha256, removed_at, "
+        "message_row, message, links) VALUES (1, 'removed', 'held', 'work', ?, 10, ?, 1, 2, ?, ?)",
+        ("Maildir/work/INBOX/cur/7-2:2,S.eml", "cd" * 32, '{"id":2}', "[1]"),
+    )
+    tables = ("folders", "messages", "jobs", "job_items", "bin")
+
+    def contents() -> list[list[tuple]]:
+        return [blank.execute(f"SELECT * FROM {table}").fetchall() for table in tables]  # noqa: S608
+
+    def named() -> set[str]:
+        return {name for _, name, _ in schema(blank)}
+
+    before = contents()
+    assert "removed_mail" not in named()
+
+    migrate(blank, migrations, 8)
+
+    assert {"removed_mail", "removed_mail_by_account", "removed_mail_by_entry"} <= named()
+    columns = {row[1] for row in blank.execute("PRAGMA table_info(removed_mail)")}
+    assert columns == {
+        "id",
+        "entry",
+        "account",
+        "segments",
+        "uidvalidity",
+        "uid",
+        "gm_msgid",
+        "removed_at",
+    }
+    blank.execute(
+        "INSERT INTO removed_mail (entry, account, segments, uidvalidity, uid, gm_msgid, "
+        """removed_at) VALUES (1, 'work', '["INBOX"]', 7, 2, NULL, 1)"""
+    )
+    blank.execute(
+        "INSERT INTO removed_mail (entry, account, segments, uidvalidity, uid, gm_msgid, "
+        """removed_at) VALUES (1, 'work', '["Archive"]', 9, 4, 101, 1)"""
+    )
+    with pytest.raises(sqlite3.IntegrityError):  # STRICT: types are checked.
+        blank.execute(
+            "INSERT INTO removed_mail (entry, account, segments, uidvalidity, uid, removed_at) "
+            """VALUES (1, 'work', '["INBOX"]', 7, 'two', 1)"""
+        )
+    assert contents() == before
+    assert_consistent(blank)
+
+    migrate(blank, migrations, 7)
+
+    assert "removed_mail" not in named()
+    assert contents() == before
+    assert_consistent(blank)
+
+    migrate(blank, migrations, 8)
+
+    assert blank.execute("SELECT count(*) FROM removed_mail").fetchone() == (0,)
+    assert contents() == before
+    assert_consistent(blank)
+    migrate(blank, migrations)
+    with closing(connect(tmp_path / "new.db", VAULT)) as new:
+        assert schema(blank) == schema(new)
+
+
 def test_the_vault_uses_a_rollback_journal_and_full_syncs(tmp_path: Path) -> None:
     """vault.db is safe on an external drive, and a commit reaches the disk itself (D8)."""
     vault = connect(tmp_path / "vault.db", VAULT)

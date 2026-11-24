@@ -34,6 +34,15 @@ while the vault holds the message again: a file at its path, a row of its folder
 or its UIDVALIDITY and UID, on Gmail one with its X-GM-MSGID, or a file of the account with the
 same bytes, which D2 says the vault holds once.
 
+**What was removed** (#124). Removing a file from the vault also records each server copy it
+stood for, in ``vault.db``'s ``removed_mail`` (vault migration 0008), in the transaction that
+makes the entry: the copy its ``messages`` row named, and the ones the journal's items linked to
+that row. An archive of a folder, an account or a date range, and anything automatic, skips
+those copies while the server still has them, so mail the user took out of the vault isn't
+saved again (:func:`removed_mail`, used by :mod:`mail_archive.core.jobs`). The records outlive
+the purge of the entry, and go when the message comes back: an archive of the message itself, or
+of a selection that holds it, drops them (:func:`drop_removals`), as restoring the entry does.
+
 **Purging** (:func:`purge`) deletes the entries that have waited for the retention period its
 caller gives, ``bin_retention_days`` in the config (30 days by default), oldest first, and stops
 at a deadline, as the TUI's purge at startup asks, leaving the rest for next time.
@@ -72,7 +81,7 @@ import stat
 import threading
 import time
 import unicodedata
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email import policy
@@ -87,6 +96,7 @@ from mail_archive.core.vault import (
     Vault,
     _make_directories,
     check_vault_present,
+    folder_segments,
     fsync_directory,
     full_fsync,
     sha256_file,
@@ -570,7 +580,8 @@ def _end_put(vault_db: sqlite3.Connection, entry: Entry) -> None:
 
     The row is read in the same transaction that deletes it, with the ids of the journal's items
     that link it (D2), which the delete unlinks, so the entry holds the row exactly as it last
-    was.
+    was. A file removed from the vault records the server copies it stood for in the same
+    transaction (:func:`_record_removal`).
     """
     with transaction(vault_db):
         message = links = None
@@ -579,17 +590,19 @@ def _end_put(vault_db: sqlite3.Connection, entry: Entry) -> None:
             found = cursor.fetchone()
             if found is not None:
                 names = [column[0] for column in cursor.description]
-                message = json.dumps(dict(zip(names, found, strict=True)), sort_keys=True)
-                links = json.dumps(
-                    [
-                        item
-                        for (item,) in vault_db.execute(
-                            "SELECT id FROM job_items WHERE message = ? ORDER BY id",
-                            (entry.message_row,),
-                        )
-                    ]
-                )
+                values = dict(zip(names, found, strict=True))
+                message = json.dumps(values, sort_keys=True)
+                linked = [
+                    item
+                    for (item,) in vault_db.execute(
+                        "SELECT id FROM job_items WHERE message = ? ORDER BY id",
+                        (entry.message_row,),
+                    )
+                ]
+                links = json.dumps(linked)
                 vault_db.execute("DELETE FROM messages WHERE id = ?", (entry.message_row,))
+                if entry.reason == Reason.REMOVED:
+                    _record_removal(vault_db, entry, values, linked)
         vault_db.execute(
             "UPDATE bin SET state = 'held', message = ?, links = ? WHERE id = ?",
             (message, links, entry.id),
@@ -600,7 +613,8 @@ def _end_restore(vault_db: sqlite3.Connection, entry: Entry) -> int | None:
     """End a restore: the file's row goes back into ``messages``, and the entry leaves the bin.
 
     The row keeps its old id while no row has taken it; the journal's items that linked it, and
-    link nothing else since, link it again.
+    link nothing else since, link it again. The records of what the removal took out of the
+    vault go in the same transaction (#124): the message is in the vault again.
 
     Returns:
         The row's id, or None for a file that had none.
@@ -630,6 +644,7 @@ def _end_restore(vault_db: sqlite3.Connection, entry: Entry) -> int | None:
                 "AND id IN (SELECT value FROM json_each(?))",
                 (row_id, json.dumps(list(entry.links))),
             )
+        drop_removals(vault_db, (entry.id,))
         vault_db.execute("DELETE FROM bin WHERE id = ?", (entry.id,))
     return row_id
 
@@ -687,6 +702,176 @@ def _conflict(vault_db: sqlite3.Connection, entry: Entry) -> str | None:
             "the same bytes"
         )
     return None
+
+
+# --- What was removed from the vault ----------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class RemovedMail:
+    """The server copies of an account's mail the user has removed from the vault (#124).
+
+    An archive of a folder, an account or a date range, and anything automatic, skips these
+    while the server still has them, so that mail taken out of the vault isn't saved again. An
+    archive of the message itself, or of a selection that holds it, saves it again instead, and
+    drops its records (:func:`drop_removals`), as restoring its entry does.
+
+    Attributes:
+        by_copy: The removal each copy belongs to, by its folder's levels (:func:`_levels`), its
+            UIDVALIDITY and its UID.
+        by_gm_msgid: The removal each Gmail message belongs to, by its X-GM-MSGID, which
+            survives a UIDVALIDITY change.
+    """
+
+    by_copy: Mapping[tuple[str, int, int], int] = field(default_factory=dict)
+    by_gm_msgid: Mapping[int, int] = field(default_factory=dict)
+
+    def __bool__(self) -> bool:
+        """Whether the account has mail removed from the vault at all."""
+        return bool(self.by_copy or self.by_gm_msgid)
+
+    def removal(
+        self,
+        folder: str,
+        delimiter: str | None,
+        uidvalidity: int,
+        uid: int,
+        gm_msgid: int | None = None,
+    ) -> int | None:
+        """Say which removal took a server copy out of the vault, if one did.
+
+        Args:
+            folder: Its folder's name, as sync lists it.
+            delimiter: That folder's hierarchy delimiter.
+            uidvalidity: The folder's UIDVALIDITY.
+            uid: The message's UID.
+            gm_msgid: Its X-GM-MSGID on Gmail, else None.
+
+        Returns:
+            The id of the bin entry that removal made, which groups the copies it covered; or
+            None when the copy was never removed.
+        """
+        if gm_msgid is not None and gm_msgid in self.by_gm_msgid:
+            return self.by_gm_msgid[gm_msgid]
+        levels = _levels(folder, delimiter)
+        if levels is None:
+            return None
+        return self.by_copy.get((levels, uidvalidity, uid))
+
+
+def _levels(folder: str, delimiter: str | None) -> str | None:
+    """Key a server folder by its name's levels, as ``removed_mail`` records them.
+
+    The levels are composed (NFC), as :func:`_composed` composes a path, so that a folder a
+    disk spells decomposed is the same folder here.
+
+    Args:
+        folder: The folder's name.
+        delimiter: The server's hierarchy delimiter.
+
+    Returns:
+        The levels as JSON, or None for a name with an empty level, which no vault file can
+        have come from.
+    """
+    try:
+        segments = folder_segments(folder, delimiter)
+    except ValueError:
+        return None
+    return _composed(json.dumps(list(segments), ensure_ascii=False, separators=(",", ":")))
+
+
+def removed_mail(vault_db: sqlite3.Connection, account: str) -> RemovedMail:
+    """Read what the user has removed from an account's vault, for an archive's planning (#124).
+
+    Args:
+        vault_db: ``vault.db``.
+        account: The account id.
+
+    Returns:
+        Each server copy a removed file stood for, with the removal that took it out.
+    """
+    by_copy: dict[tuple[str, int, int], int] = {}
+    by_gm_msgid: dict[int, int] = {}
+    for entry_id, segments, uidvalidity, uid, gm_msgid in vault_db.execute(
+        "SELECT entry, segments, uidvalidity, uid, gm_msgid FROM removed_mail "
+        "WHERE account = ? ORDER BY id",
+        (account,),
+    ):
+        by_copy[(_composed(segments), uidvalidity, uid)] = entry_id
+        if gm_msgid is not None:
+            by_gm_msgid[gm_msgid] = entry_id
+    return RemovedMail(by_copy, by_gm_msgid)
+
+
+def drop_removals(vault_db: sqlite3.Connection, removals: Collection[int]) -> int:
+    """Drop the records of some removals, as mail archived by hand, or restored, needs (#124).
+
+    Every copy a removal covered goes, not only the one archived: the file stood for all of
+    them (D2, "Copies with the same bytes"), and the message is in the vault again.
+
+    Args:
+        vault_db: ``vault.db``, in the caller's transaction.
+        removals: The ids of the bin entries those removals made.
+
+    Returns:
+        How many records went.
+    """
+    if not removals:
+        return 0
+    return vault_db.execute(
+        "DELETE FROM removed_mail WHERE entry IN (SELECT value FROM json_each(?))",
+        (json.dumps(sorted(removals)),),
+    ).rowcount
+
+
+def _record_removal(
+    vault_db: sqlite3.Connection,
+    entry: Entry,
+    message: Mapping[str, object],
+    links: Collection[int],
+) -> None:
+    """Record the server copies a file removed from the vault stood for (#124).
+
+    They are the copy the file's ``messages`` row named, and the ones the journal's items
+    linked to that row (D2): one record each, under the entry the removal made, which groups
+    them. A file of mail with no server copy, such as an import or a local draft, records
+    nothing.
+
+    Args:
+        vault_db: ``vault.db``, in the transaction that makes the entry.
+        entry: The entry; its account and the time it came in go into each record.
+        message: The ``messages`` row as it last was, by column.
+        links: The ids of the ``job_items`` that linked that row.
+    """
+    if entry.account is None:
+        return  # Not a file of an account's Maildir, so no server has its copies.
+    copies: dict[tuple[str, int, int], int | None] = {}
+    uidvalidity, uid = message.get("uidvalidity"), message.get("uid")
+    if isinstance(uidvalidity, int) and isinstance(uid, int):
+        found = vault_db.execute(
+            "SELECT segments FROM folders WHERE id = ?", (message.get("folder_id"),)
+        ).fetchone()
+        if found is not None:
+            gm_msgid = message.get("gm_msgid")
+            copies[(_composed(found[0]), uidvalidity, uid)] = (
+                gm_msgid if isinstance(gm_msgid, int) else None
+            )
+    for folder, delimiter, item_uidvalidity, item_uid, item_gm_msgid in vault_db.execute(
+        "SELECT folder, delimiter, uidvalidity, uid, gm_msgid FROM job_items "
+        "WHERE id IN (SELECT value FROM json_each(?))",
+        (json.dumps(sorted(links)),),
+    ).fetchall():
+        levels = _levels(folder, delimiter)
+        if levels is not None:
+            copies[(levels, item_uidvalidity, item_uid)] = item_gm_msgid
+    vault_db.executemany(
+        "INSERT INTO removed_mail (entry, account, segments, uidvalidity, uid, gm_msgid, "
+        "removed_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            (entry.id, entry.account, segments, uidvalidity, uid, gm_msgid, entry.removed_at)
+            for (segments, uidvalidity, uid), gm_msgid in copies.items()
+        ],
+    )
 
 
 # --- Into the bin -----------------------------------------------------------------------------

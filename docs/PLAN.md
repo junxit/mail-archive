@@ -205,7 +205,8 @@ mail-archive/
 │   │   ├── locks.py            lock files: sync's per account, and the vault's
 │   │   ├── vault.py            file and folder names, atomic write, verify, doctor, rebuild-index
 │   │   ├── bin.py              the vault bin, .bin/: moves in and out, restore, recovery after a
-│   │   │                       crash, and the purge, the one code that deletes a vault file
+│   │   │                       crash, the purge, the one code that deletes a vault file, and
+│   │   │                       the record of what was removed, which archives skip
 │   │   ├── removal.py          what removing a message takes: its files, and if it is the last copy
 │   │   ├── state.py            per-message state derivation
 │   │   ├── listing.py          the message list's pages, by keyset, per scope; sidebar folders;
@@ -260,7 +261,7 @@ mail-archive/
 ├── .mail-archive-vault               marker: format version, vault id
 ├── vault.db                          custody: folder directories, provenance, server-gone dates,
 │                                     backup checks, retired accounts, job journal, the bin's
-│                                     entries, tags, views
+│                                     entries, what was removed from the vault, tags, views
 ├── Maildir/<account>/<folder>/       cur/ new/ tmp/
 │   └── cur/<uidvalidity>-<uid>:2,<FLAGS>.eml
 └── .bin/<id>/<path in the vault>     anything removed from the vault, kept bin_retention_days (30)
@@ -281,7 +282,8 @@ mail-archive/
 - **The vault holds only what cannot be re-derived.** `Maildir/` is the archive. `vault.db` holds
   each folder's directory, provenance (account, folder, UIDVALIDITY, UID, `X-GM-MSGID`, Message-ID,
   RFC822.SIZE, sha256, size, file name, `archived_at`, `server_gone_at`, and Gmail labels), the
-  retired accounts, the job journal, tags and saved views. It travels and is backed up with the
+  retired accounts, the job journal, what the user has removed from the vault (`removed_mail`,
+  below), tags and saved views. It travels and is backed up with the
   mail. `rebuild-index` reconstructs as much as it can from file names and contents alone,
   keeping what it can't re-derive from the rows it has, and the start of the next archive of
   the account, whatever it selects, fills in most of the rest from the header cache's row for
@@ -383,6 +385,15 @@ mail-archive/
   never its path or name, so the demo makes it, search opens it from the command line and in
   the TUI, and the TUI's archive and sync open it too, all without reading `/etc/fstab`. Every
   other vault is checked as above.
+- **What leaves the vault stays recorded.** A file removed from the vault waits in `.bin/<id>/`
+  under the path it had, with its `messages` row, as D2 says. The removal also records each
+  server copy that file stood for, in `vault.db`'s `removed_mail` (vault migration 0008, #124):
+  the account, the folder's levels, UIDVALIDITY, UID and `X-GM-MSGID`, under the id of the bin
+  entry, which groups the copies of one removal. No archive saves those copies again while the
+  server has them (§5.6), and the records outlive the purge of the entry, so mail removed long
+  ago isn't saved again either. They go when the message comes back: an archive that names its
+  messages by id saves it again and drops every record of that removal, as restoring the entry
+  does.
 - **`cache.db` is disposable.** A re-sync and re-index rebuild it, the same way gmail-archiver's
   index works.
 - **File names follow MailVault's style:** a Maildir info suffix, then `.eml`
@@ -828,7 +839,15 @@ logged with its UID and why, and quiet skips with their UIDs as a set, one line 
 message whose RFC822.SIZE disagrees with its bytes is fetched again first
 (§10); if the server refuses that fetch, or sends different bytes again, matching neither, only
 that message fails. Mail already in the vault, by provenance, on Gmail by `X-GM-MSGID`, or by
-a done item of an earlier job, isn't fetched. Bytes already anywhere in the account's vault
+a done item of an earlier job, isn't fetched. Nor is mail the user has removed from the vault,
+while the server still has it (#124): the selection skips the copies `removed_mail` records
+(§5.3) and says how many (`ArchivePlan.removed`), and a job a crash left active has its pending
+items for them skipped as it is rolled forward, so no archive of a folder, of an account or of a
+date range, and nothing automatic, writes a file for them. An archive that names its messages by
+id archives by hand, so it takes them: the records of their removals go first, every copy each
+removed file stood for, and the planning then treats them as any other mail. Skipped mail gets
+no file, and so no vault copy verified in the job, so #14's delete steps leave it on the server
+(invariant 1 below). Bytes already anywhere in the account's vault
 count as archived (#90): a fetched message whose sha256 is that of a file of the account, in
 any folder, gets no file, and its item is done with that file's row, which links its folder,
 UIDVALIDITY and UID to the copy, as after a UIDVALIDITY reset, another client's move or copy,

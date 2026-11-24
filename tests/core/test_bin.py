@@ -136,6 +136,31 @@ def links(vault_db: sqlite3.Connection) -> list[tuple]:
     return rows(vault_db, "SELECT id, folder, uid, message FROM job_items ORDER BY id")
 
 
+def records(vault_db: sqlite3.Connection) -> list[tuple]:
+    """Each record of mail removed from the vault (#124): its entry, folder, UID and X-GM-MSGID."""
+    return rows(
+        vault_db,
+        "SELECT entry, segments, uidvalidity, uid, gm_msgid FROM removed_mail ORDER BY id",
+    )
+
+
+def cached_id(cache: sqlite3.Connection, entry: vault_bin.Entry) -> int:
+    """The header cache's row of the server copy a bin entry's file stood for, as the TUI names
+    a message to archive it by hand (#124). Only for a folder at the top level."""
+    assert entry.message is not None
+    folder = entry.path.split("/")[2]  # Maildir/<account>/<folder>/cur/<file name>
+    ((row,),) = rows(
+        cache,
+        "SELECT m.id FROM server_messages m JOIN folders f ON f.id = m.folder_id "
+        "WHERE f.account = ? AND f.name = ? AND m.uidvalidity = ? AND m.uid = ?",
+        entry.account,
+        folder,
+        entry.message["uidvalidity"],
+        entry.message["uid"],
+    )
+    return row
+
+
 # --- Removing and restoring -------------------------------------------------------------------
 
 
@@ -203,6 +228,52 @@ def test_a_file_that_holds_several_copies_is_removed_and_restored_for_all_of_the
     assert [item for item, *_, message in links(vault_db) if message == row] == linked
 
 
+def test_removing_records_every_server_copy_the_file_stood_for(
+    server: FakeImapServer, cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A removal records each server copy its file stood for (#124), under the entry it made,
+    so that no archive of their folders saves them again; restoring drops every record."""
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    server.add_message("Archive", note(0), internal_date=WHEN + timedelta(days=1))
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    ((row,),) = rows(
+        vault_db, "SELECT message FROM job_items WHERE folder = 'Archive' AND state = 'done'"
+    )
+    assert records(vault_db) == []
+
+    entry = vault_bin.remove(vault, vault_db, row, now=NOW)
+
+    # Each copy under its own folder's UIDVALIDITY, which the fake server gives per folder.
+    folders = dict(rows(cache, "SELECT name, uidvalidity FROM folders WHERE account = 'work'"))
+    assert {found[:4] for found in records(vault_db)} == {
+        (entry.id, '["INBOX"]', folders["INBOX"], 1),
+        (entry.id, '["Archive"]', folders["Archive"], 1),
+    }
+    assert all(gm_msgid is None for *_, gm_msgid in records(vault_db))
+
+    vault_bin.restore(vault, vault_db, entry.id)
+
+    assert records(vault_db) == []
+
+
+def test_purging_an_entry_keeps_the_record_of_its_removal(
+    archived: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """The record outlives the bin's purge of the entry, so mail removed long ago still isn't
+    archived again (#124)."""
+    entry = vault_bin.remove(vault, vault_db, message_rows(vault_db)[0], now=NOW)
+    before = records(vault_db)
+    assert len(before) == 1
+
+    report = vault_bin.purge(vault, vault_db, older_than=timedelta(0), now=NOW)
+
+    assert [each.id for each in report.purged] == [entry.id]
+    assert vault_bin.entries(vault_db) == []
+    assert records(vault_db) == before
+
+
 def test_a_row_whose_id_was_taken_meanwhile_comes_back_under_a_new_one(
     archived: FakeImapServer,
     cache: sqlite3.Connection,
@@ -236,13 +307,13 @@ def test_restoring_is_refused_while_the_vault_holds_the_message_again(
     vault: Vault,
     vault_db: sqlite3.Connection,
 ) -> None:
-    """Mail archived again after it was removed is in the vault again: restoring refuses, and
+    """Mail archived by hand after it was removed is in the vault again: restoring refuses, and
     changes nothing, the entry still in the bin and the new file as it was."""
     row = message_rows(vault_db)[0]
     path = file_of(vault, vault_db, row)
     entry = vault_bin.remove(vault, vault_db, row, now=NOW)
     sync(archived, cache)
-    archive(archived, cache, vault, vault_db)
+    archive(archived, cache, vault, vault_db, select={"ids": [cached_id(cache, entry)]})
     assert path.exists()
     before = rows(vault_db, "SELECT * FROM messages")
 
@@ -308,6 +379,10 @@ def test_put_finds_the_record_of_a_folder_a_disk_spells_decomposed(
 
     assert entry.message_row == row
     assert rows(vault_db, "SELECT * FROM messages WHERE id = ?", row) == []
+    # The record keeps the folder's levels composed, as an archive's selection keys them (#124).
+    assert [segments for _, segments, *_ in records(vault_db)] == [
+        unicodedata.normalize("NFC", '["Café"]')
+    ]
     vault_bin.restore(vault, vault_db, entry.id)
     assert rows(vault_db, "SELECT * FROM messages WHERE id = ?", row) == before
     assert (vault.root / decomposed).read_bytes() == note(5)
@@ -327,6 +402,7 @@ def test_a_draft_revision_moves_in_and_out_with_no_record(
     assert not draft.exists()
     assert (entry.reason, entry.account, entry.message_row) == (Reason.DRAFT, "work", None)
     assert entry.note == {"draft": "x1", "rev": 2}
+    assert records(vault_db) == []  # No server copy to keep an archive from saving (#124).
 
     assert vault_bin.restore(vault, vault_db, entry.id).message_row is None
     assert draft.read_bytes() == note(5)

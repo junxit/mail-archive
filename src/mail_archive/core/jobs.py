@@ -23,7 +23,11 @@ done too.
    once: INBOX and labels are views of All Mail (D2). The same selection, asked for again,
    resumes the active job that has it, adding any messages that match since. A vault row that
    lacks what rebuild-index couldn't restore, such as RFC822.SIZE, is filled in from the header
-   cache's row for its message, with no fetch.
+   cache's row for its message, with no fetch. Mail the user has removed from the vault is left
+   out while the server still has it (#124): a selection of a folder, an account or a date
+   range, and so anything automatic, skips it and reports how many it skipped
+   (:attr:`ArchivePlan.removed`), while one that names its messages by id, as ``e`` on a
+   message or a selection does, saves it again and drops the record of its removal.
 2. :func:`run_archive` works through the pending items, folder by folder. It opens each folder
    with ``EXAMINE`` and skips the items whose UIDVALIDITY no longer matches, since their UIDs
    may now name other messages. Then, in batches of :data:`BATCH_SIZE` messages and at most
@@ -54,6 +58,11 @@ message that can't be written, that message. A full, read-only or failing disk, 
 whose directory or marker is gone, stops the run, with the job left active.
 
 It reads the server only through the read-only session, so it can't change it (D9, invariant 7).
+
+**For #14** (archive & delete) **and #31** (archive-everything): a job kind of its own plans
+through :func:`start_archive`'s selection, so it skips the mail the user has removed from the
+vault as a folder's archive does. Such mail gets no file, and so no vault copy verified in the
+job, and is never deleted from the server (D9, invariant 1).
 
 **For #14** (archive & delete): a job kind of its own, whose items go through the same archive
 steps to ``verified``, then through its delete steps to ``deleted`` and ``done``. An item that
@@ -94,6 +103,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 
+from mail_archive.core.bin import RemovedMail, drop_removals, removed_mail
 from mail_archive.core.db import transaction
 from mail_archive.core.imap import ImapCommandError, ImapConnectionError, ImapSession
 from mail_archive.core.models import RawMessage
@@ -232,6 +242,9 @@ class ArchivePlan:
         pending_bytes: Their total RFC822.SIZE.
         matched: How many messages in the header cache the selection matched, whether in the
             vault already or not.
+        removed: How many of those it left out because the user had removed them from the
+            vault and the server still has them (#124); always 0 for a selection that names
+            its messages by id, which saves them again.
         filled: How many vault rows it filled in from the header cache: what rebuild-index
             couldn't restore from the files, for messages already in the vault.
         server: What the header cache knows of the account's folders (:func:`server_folders`),
@@ -246,6 +259,7 @@ class ArchivePlan:
     pending: int = 0
     pending_bytes: int = 0
     matched: int = 0
+    removed: int = 0
     filled: int = 0
     server: ServerFolders | None = None
 
@@ -534,10 +548,12 @@ class _Selection:
     Attributes:
         matched: How many messages it matched, in the vault or not.
         candidates: The ones not in the vault, to archive.
+        removed: How many it left out because the user had removed them from the vault (#124).
     """
 
     matched: int = 0
     candidates: list[_Candidate] = field(default_factory=list)
+    removed: int = 0
 
 
 def start_archive(
@@ -550,6 +566,7 @@ def start_archive(
     after: datetime | None = None,
     before: datetime | None = None,
     ids: Collection[int] | None = None,
+    by_hand: bool | None = None,
     clock: Callable[[], datetime] = _now,
 ) -> ArchivePlan:
     """Pick the messages to archive, and journal them in an archive job before any is fetched.
@@ -558,6 +575,10 @@ def start_archive(
     sweeps, matching what is asked, and not yet in the vault. On Gmail that means All Mail
     only, once per X-GM-MSGID. If an active archive job of the account has the same selection,
     it is resumed, and messages that match since it began join it; otherwise a new job starts.
+
+    Mail the user has removed from the vault is left out while the server still has it (#124),
+    and :attr:`ArchivePlan.removed` says how much. An archive by hand takes it instead, and
+    the records of its removals go first, every copy each removed file stood for (D2).
 
     Before that, the account's active archive jobs are rolled forward (:func:`_roll_forward`),
     so that a job whose messages all reached the vault since, through other jobs, or left the
@@ -577,6 +598,10 @@ def start_archive(
         after: Only messages whose INTERNALDATE is at or after this (D18).
         before: Only messages whose INTERNALDATE is before this.
         ids: Only these rows of the header cache's ``server_messages``, as the TUI selects them.
+        by_hand: Whether this is the user's own choice of messages, which saves mail they had
+            removed from the vault again (#124). None means whatever ``ids`` says, as the
+            command line's selections do; a Gmail label folder's archive names its rows by id
+            and is still a folder's archive, so the TUI passes False for it.
         clock: Tells the time, for the journal.
 
     Returns:
@@ -599,8 +624,9 @@ def start_archive(
     if ids is not None:
         params["ids"] = sorted(set(ids))
     now = int(clock().timestamp())
+    chosen = ids is not None if by_hand is None else by_hand
     try:
-        return _start_archive(vault, vault_db, cache, account, params, now)
+        return _start_archive(vault, vault_db, cache, account, params, now, by_hand=chosen)
     except sqlite3.Error as error:
         _check_vault(vault, error)  # A pulled drive, rather than a broken vault.db.
         raise
@@ -613,6 +639,8 @@ def _start_archive(
     account: str,
     params: dict[str, object],
     now: int,
+    *,
+    by_hand: bool,
 ) -> ArchivePlan:
     """Do what :func:`start_archive` says, in one transaction.
 
@@ -623,6 +651,8 @@ def _start_archive(
         account: The account id.
         params: The selection.
         now: The time, in Unix seconds.
+        by_hand: Whether it is the user's own choice of messages, which takes back the removals
+            of the mail it names before anything else here leaves that mail out (#124).
 
     Returns:
         The plan.
@@ -630,9 +660,17 @@ def _start_archive(
     with transaction(vault_db):
         server = server_folders(vault_db, cache, account)
         archived = _Archived(vault_db, account, server)
-        _roll_forward(vault, vault_db, cache, account, archived, now)
+        removed = _take_back(cache, vault_db, account, params, by_hand=by_hand)
+        _roll_forward(vault, vault_db, cache, account, archived, removed, now)
         filled = _fill_from_cache(vault_db, cache, account, server)
-        selection = _select(cache, account, params, archived)
+        selection = _select(cache, account, params, archived, removed)
+        if selection.removed:
+            logger.info(
+                "%s of %s removed from the vault, and still on the server, isn't archived "
+                "again; archive the message itself to save it again",
+                _messages(selection.removed),
+                account,
+            )
         row = vault_db.execute(
             "SELECT id FROM jobs WHERE kind = ? AND account = ? AND params = ? AND state = ? "
             "ORDER BY id DESC LIMIT 1",
@@ -642,7 +680,11 @@ def _start_archive(
         if row is None:
             if not selection.candidates:
                 return ArchivePlan(
-                    job=None, matched=selection.matched, filled=filled, server=server
+                    job=None,
+                    matched=selection.matched,
+                    removed=selection.removed,
+                    filled=filled,
+                    server=server,
                 )
             job_id = vault_db.execute(
                 "INSERT INTO jobs (kind, account, params, created_at, updated_at) "
@@ -687,7 +729,13 @@ def _start_archive(
                 "UPDATE jobs SET state = ?, updated_at = ?, finished_at = ? WHERE id = ?",
                 (JobState.DONE, now, now, job_id),
             )
-            return ArchivePlan(job=None, matched=selection.matched, filled=filled, server=server)
+            return ArchivePlan(
+                job=None,
+                matched=selection.matched,
+                removed=selection.removed,
+                filled=filled,
+                server=server,
+            )
     return ArchivePlan(
         job=load_job(vault_db, job_id),
         resumed=resumed,
@@ -695,6 +743,7 @@ def _start_archive(
         pending=pending,
         pending_bytes=pending_bytes,
         matched=selection.matched,
+        removed=selection.removed,
         filled=filled,
         server=server,
     )
@@ -853,19 +902,76 @@ def _fill_from_cache(
     return filled
 
 
+def _take_back(
+    cache: sqlite3.Connection,
+    vault_db: sqlite3.Connection,
+    account: str,
+    params: dict[str, object],
+    *,
+    by_hand: bool,
+) -> RemovedMail:
+    """Read what the user has removed from an account's vault, less what an archive by hand of
+    its own takes back (#124).
+
+    An archive by hand saves the mail it names again, so the removals of that mail are no
+    longer recorded: every copy each removed file stood for (D2), not only the copy it names.
+    That goes first, before anything else in the planning leaves removed mail out, so that the
+    archive's selection and the jobs rolled forward see the same records.
+
+    Args:
+        cache: The header cache.
+        vault_db: ``vault.db``, in a transaction.
+        account: The account id.
+        params: The selection.
+        by_hand: Whether the selection is the user's own choice of messages.
+
+    Returns:
+        What is still recorded as removed from the account's vault.
+    """
+    removed = removed_mail(vault_db, account)
+    ids = params.get("ids")
+    if not by_hand or not ids or not removed:
+        return removed
+    rows = cache.execute(
+        "SELECT f.name, f.delimiter, m.uidvalidity, m.uid, m.gm_msgid FROM server_messages m "
+        "JOIN folders f ON f.id = m.folder_id "
+        "WHERE m.account = ? AND m.id IN (SELECT value FROM json_each(?))",
+        (account, json.dumps(ids)),
+    ).fetchall()
+    taken = {found for values in rows if (found := removed.removal(*values)) is not None}
+    if not taken:
+        return removed
+    records = drop_removals(vault_db, taken)
+    logger.info(
+        "%s of %s archived by hand after being removed from the vault: %d records of those "
+        "removals go, so an archive of the folders takes that mail again",
+        _messages(len(taken)),
+        account,
+        records,
+    )
+    return removed_mail(vault_db, account)
+
+
 def _select(
     cache: sqlite3.Connection,
     account: str,
     params: dict[str, object],
     archived: _Archived,
+    removed: RemovedMail,
 ) -> _Selection:
     """Find the cached messages that match a selection, and which of them aren't in the vault.
+
+    Mail the user has removed from the vault is left out, since the server still has it: the
+    cache lists only what the last sync found there (#124). An archive by hand has taken back
+    the removals of the mail it names already (:func:`_take_back`), so nothing of it is left
+    out here.
 
     Args:
         cache: The header cache.
         account: The account id.
         params: The selection.
         archived: What the vault holds of the account.
+        removed: What the user has removed from the account's vault.
 
     Returns:
         What it matched: the messages to archive, by folder and UID.
@@ -911,6 +1017,18 @@ def _select(
             if candidate.gm_msgid in gmail_ids:
                 continue  # Once per X-GM-MSGID, even within the selection.
             gmail_ids.add(candidate.gm_msgid)
+        if (
+            removed.removal(
+                candidate.folder,
+                candidate.delimiter,
+                candidate.uidvalidity,
+                candidate.uid,
+                candidate.gm_msgid,
+            )
+            is not None
+        ):
+            selection.removed += 1  # Removed from the vault, and still on the server (#124).
+            continue
         selection.candidates.append(candidate)
     return selection
 
@@ -921,6 +1039,7 @@ def _roll_forward(
     cache: sqlite3.Connection,
     account: str,
     archived: _Archived,
+    removed: RemovedMail,
     now: int,
 ) -> None:
     """Carry an account's active archive jobs forward to where the vault and the server are now.
@@ -935,7 +1054,11 @@ def _roll_forward(
       for it: it is done, recorded from that file, as its run would;
     - the same, with no such file: it is skipped, since no run could fetch it under its UID.
       A renumbered message is in the cache under its new UID, for any archive to take, so its
-      old item is skipped quietly.
+      old item is skipped quietly;
+    - the user has removed its message from the vault since it was journaled, and the server
+      still has it: it is skipped, since no archive saves it again while that stands (#124).
+      An archive by hand has taken back the removals of the mail it names before this
+      (:func:`_take_back`), so its own items stay pending for its run.
 
     So a job ends whatever selection is asked for next, and no file a crash left waits for
     the original one. An item whose message the cache shows on the server, or doesn't know,
@@ -947,6 +1070,7 @@ def _roll_forward(
         cache: The header cache.
         account: The account id.
         archived: What the vault holds of the account; rows recorded here join it.
+        removed: What the user has removed from the account's vault.
         now: The time, in Unix seconds.
 
     Raises:
@@ -980,7 +1104,12 @@ def _roll_forward(
             continue
         why = _left_server(cache, account, item)
         if why is None:
-            continue  # On the server, as far as the cache knows: its run fetches it.
+            # On the server, as far as the cache knows: its run fetches it, unless the user has
+            # removed it from the vault since it was journaled (#124).
+            if _was_removed(removed, item):
+                _end(vault_db, item, ItemState.SKIPPED, reason=_REMOVED)
+                skipped[(item.folder, _REMOVED)].append(item.uid)
+            continue
         stored = None
         folder_id = archived.folder(item.folder, item.delimiter)
         if folder_id is not None:
@@ -1011,17 +1140,36 @@ def _roll_forward(
         "AND NOT EXISTS (SELECT 1 FROM job_items WHERE job_id = jobs.id AND state = ?)",
         (JobState.DONE, now, now, ARCHIVE, account, JobState.ACTIVE, ItemState.PENDING),
     ).rowcount
-    count = sum(len(uids) for uids in skipped.values())
-    if found or recorded or count or finished:
+    gone = sum(len(uids) for (_, why), uids in skipped.items() if why != _REMOVED)
+    left_vault = sum(len(uids) for (_, why), uids in skipped.items() if why == _REMOVED)
+    if found or recorded or gone or left_vault or finished:
         logger.info(
             "rolled %s's archive jobs forward: %s found in the vault, %s recorded from files "
-            "an interrupted run wrote, %s skipped as gone from the server or renumbered, %s done",
+            "an interrupted run wrote, %s skipped as gone from the server or renumbered, %s "
+            "skipped as removed from the vault, %s done",
             account,
             _messages(found),
             _messages(recorded),
-            _messages(count),
+            _messages(gone),
+            _messages(left_vault),
             f"{finished} job" if finished == 1 else f"{finished} jobs",
         )
+
+
+def _was_removed(removed: RemovedMail, item: Item) -> bool:
+    """Whether the user has removed an item's message from the vault (#124).
+
+    Args:
+        removed: What the user has removed from the account's vault.
+        item: The item.
+
+    Returns:
+        Whether a removal covers its copy.
+    """
+    return (
+        removed.removal(item.folder, item.delimiter, item.uidvalidity, item.uid, item.gm_msgid)
+        is not None
+    )
 
 
 def _end(
@@ -1404,6 +1552,13 @@ class _Place:
 
 #: Why an item that left the server is skipped.
 _GONE = "it is no longer on the server"
+
+#: Why an item is skipped whose message the user removed from the vault while the server still
+#: has it (#124): no archive of its folder, its account or a date range saves it again.
+_REMOVED = (
+    "you removed it from your vault, and the server still has it, so an archive of its folder "
+    "doesn't save it again; archive the message itself to save it again"
+)
 
 #: Why an item that the server left out of a fetch's reply failed.
 _LEFT_OUT = (
