@@ -56,28 +56,29 @@ Read your mail, keep your mail, with nothing able to change a server. Exit crite
 | [#28](https://github.com/junxit/mail-archive/issues/28) | IMAPClient read-only adapter, wire guard and Dovecot harness | [#2](https://github.com/junxit/mail-archive/issues/2) | [#3](https://github.com/junxit/mail-archive/issues/3), [#44](https://github.com/junxit/mail-archive/issues/44), [#46](https://github.com/junxit/mail-archive/issues/46), [#47](https://github.com/junxit/mail-archive/issues/47) |
 | [#3](https://github.com/junxit/mail-archive/issues/3) | Sync engine | [#1](https://github.com/junxit/mail-archive/issues/1), [#2](https://github.com/junxit/mail-archive/issues/2), [#28](https://github.com/junxit/mail-archive/issues/28) | [#4](https://github.com/junxit/mail-archive/issues/4), [#56](https://github.com/junxit/mail-archive/issues/56), [#57](https://github.com/junxit/mail-archive/issues/57) |
 | [#44](https://github.com/junxit/mail-archive/issues/44) | Ban unguarded network I/O outside the IMAP guard | [#28](https://github.com/junxit/mail-archive/issues/28) | nothing yet |
-| [#46](https://github.com/junxit/mail-archive/issues/46) | Log in with non-ASCII passwords through AUTHENTICATE PLAIN | [#28](https://github.com/junxit/mail-archive/issues/28) | [#55](https://github.com/junxit/mail-archive/issues/55) |
+| [#46](https://github.com/junxit/mail-archive/issues/46) | Log in with non-ASCII passwords through AUTHENTICATE PLAIN | [#28](https://github.com/junxit/mail-archive/issues/28) | [#55](https://github.com/junxit/mail-archive/issues/55), [#167](https://github.com/junxit/mail-archive/issues/167) |
 | [#47](https://github.com/junxit/mail-archive/issues/47) | Let Dependabot update the Dovecot test image | [#28](https://github.com/junxit/mail-archive/issues/28) | nothing yet |
 | [#4](https://github.com/junxit/mail-archive/issues/4) | .eml vault: writer, archive job, doctor and rebuild-index | [#3](https://github.com/junxit/mail-archive/issues/3) | [#5](https://github.com/junxit/mail-archive/issues/5), [#6](https://github.com/junxit/mail-archive/issues/6), [#66](https://github.com/junxit/mail-archive/issues/66), [#68](https://github.com/junxit/mail-archive/issues/68) |
-| [#55](https://github.com/junxit/mail-archive/issues/55) | Login: honor LOGINDISABLED, keep password_cmd output intact and credentials out of tracebacks | [#46](https://github.com/junxit/mail-archive/issues/46) | [#71](https://github.com/junxit/mail-archive/issues/71) |
+| [#55](https://github.com/junxit/mail-archive/issues/55) | Login: honor LOGINDISABLED, keep password_cmd output intact and credentials out of tracebacks | [#46](https://github.com/junxit/mail-archive/issues/46) | [#71](https://github.com/junxit/mail-archive/issues/71), [#167](https://github.com/junxit/mail-archive/issues/167) |
 | [#56](https://github.com/junxit/mail-archive/issues/56) | Sync: count a message whose headers can't be read | [#3](https://github.com/junxit/mail-archive/issues/3) | [#62](https://github.com/junxit/mail-archive/issues/62), [#65](https://github.com/junxit/mail-archive/issues/65), [#68](https://github.com/junxit/mail-archive/issues/68) |
 | [#57](https://github.com/junxit/mail-archive/issues/57) | One-line fields: replace line breaks in subjects, names and folder names | [#3](https://github.com/junxit/mail-archive/issues/3) | [#62](https://github.com/junxit/mail-archive/issues/62) |
 | [#5](https://github.com/junxit/mail-archive/issues/5) | Demo mailbox mode | [#4](https://github.com/junxit/mail-archive/issues/4), [#27](https://github.com/junxit/mail-archive/issues/27) | [#7](https://github.com/junxit/mail-archive/issues/7), [#89](https://github.com/junxit/mail-archive/issues/89) |
-| [#6](https://github.com/junxit/mail-archive/issues/6) | Per-message state and search | [#4](https://github.com/junxit/mail-archive/issues/4), [#27](https://github.com/junxit/mail-archive/issues/27) | [#7](https://github.com/junxit/mail-archive/issues/7), [#78](https://github.com/junxit/mail-archive/issues/78), [#94](https://github.com/junxit/mail-archive/issues/94), [#127](https://github.com/junxit/mail-archive/issues/127) |
+| [#6](https://github.com/junxit/mail-archive/issues/6) | Per-message state and search | [#4](https://github.com/junxit/mail-archive/issues/4), [#27](https://github.com/junxit/mail-archive/issues/27) | [#7](https://github.com/junxit/mail-archive/issues/7), [#78](https://github.com/junxit/mail-archive/issues/78), [#94](https://github.com/junxit/mail-archive/issues/94), [#127](https://github.com/junxit/mail-archive/issues/127), [#158](https://github.com/junxit/mail-archive/issues/158), [#159](https://github.com/junxit/mail-archive/issues/159) |
 | [#62](https://github.com/junxit/mail-archive/issues/62) | Hardening: one-line log messages, unreadable replies in the session and bidi controls in generated mail | [#56](https://github.com/junxit/mail-archive/issues/56), [#57](https://github.com/junxit/mail-archive/issues/57) | [#71](https://github.com/junxit/mail-archive/issues/71) |
 | [#68](https://github.com/junxit/mail-archive/issues/68) | Sync: read a header row's Message-ID as the vault does | [#4](https://github.com/junxit/mail-archive/issues/4), [#56](https://github.com/junxit/mail-archive/issues/56) | nothing yet |
 | [#71](https://github.com/junxit/mail-archive/issues/71) | Login: a CAPABILITY reply imaplib can't read after LOGIN isn't a refused login | [#55](https://github.com/junxit/mail-archive/issues/55), [#62](https://github.com/junxit/mail-archive/issues/62) | nothing yet |
 | [#7](https://github.com/junxit/mail-archive/issues/7) | TUI: panes, message list and keys | [#5](https://github.com/junxit/mail-archive/issues/5), [#6](https://github.com/junxit/mail-archive/issues/6) | [#8](https://github.com/junxit/mail-archive/issues/8), [#29](https://github.com/junxit/mail-archive/issues/29), [#30](https://github.com/junxit/mail-archive/issues/30), [#91](https://github.com/junxit/mail-archive/issues/91), [#92](https://github.com/junxit/mail-archive/issues/92), [#93](https://github.com/junxit/mail-archive/issues/93), [#94](https://github.com/junxit/mail-archive/issues/94) |
 | [#29](https://github.com/junxit/mail-archive/issues/29) | TUI actions: archive, search and sync | [#7](https://github.com/junxit/mail-archive/issues/7) | [#9](https://github.com/junxit/mail-archive/issues/9), [#13](https://github.com/junxit/mail-archive/issues/13) |
 | [#30](https://github.com/junxit/mail-archive/issues/30) | TUI: settings, add-account, light theme, glyph sets and narrow layout | [#7](https://github.com/junxit/mail-archive/issues/7) | [#34](https://github.com/junxit/mail-archive/issues/34) |
-| [#8](https://github.com/junxit/mail-archive/issues/8) | Reader: MIME rendering, links and attachments | [#7](https://github.com/junxit/mail-archive/issues/7) | [#9](https://github.com/junxit/mail-archive/issues/9), [#10](https://github.com/junxit/mail-archive/issues/10), [#21](https://github.com/junxit/mail-archive/issues/21), [#33](https://github.com/junxit/mail-archive/issues/33), [#113](https://github.com/junxit/mail-archive/issues/113) |
+| [#8](https://github.com/junxit/mail-archive/issues/8) | Reader: MIME rendering, links and attachments | [#7](https://github.com/junxit/mail-archive/issues/7) | [#9](https://github.com/junxit/mail-archive/issues/9), [#10](https://github.com/junxit/mail-archive/issues/10), [#21](https://github.com/junxit/mail-archive/issues/21), [#33](https://github.com/junxit/mail-archive/issues/33), [#113](https://github.com/junxit/mail-archive/issues/113), [#165](https://github.com/junxit/mail-archive/issues/165) |
 
 ### Phase 2: Everyday client (P1)
 
-Another try at unreadable headers, a check that a new vault's drive is mounted, matching renumbered or moved mail by its bytes, follow-ups to the demo, the archive, search, its bench and the TUI, the vault bin and its follow-ups, server writes, conversations and their follow-ups, Explorer, unified inbox, views and their follow-ups, live updates and their follow-ups, and auto-detection. Exit criteria: [PLAN §7](PLAN.md#7-roadmap). Rows are in build order.
+Another try at unreadable headers, a check that a new vault's drive is mounted, matching renumbered or moved mail by its bytes, follow-ups to the demo, the archive, search, its bench and the TUI, the vault bin and its follow-ups, server writes, conversations and their follow-ups, Explorer and its follow-ups, unified inbox, views and their follow-ups, live updates, logins and their follow-ups, auto-detection, and follow-ups to the suite and the bench themselves. Exit criteria: [PLAN §7](PLAN.md#7-roadmap). Rows are in build order.
 
 | # | Ticket | Builds on | Unblocks |
 |---|---|---|---|
+| [#167](https://github.com/junxit/mail-archive/issues/167) | Tests: check AUTHENTICATE PLAIN keeps the password out of imaplib's command log | [#46](https://github.com/junxit/mail-archive/issues/46), [#55](https://github.com/junxit/mail-archive/issues/55) | nothing yet |
 | [#65](https://github.com/junxit/mail-archive/issues/65) | Sync: fetch a minimal row's headers again | [#56](https://github.com/junxit/mail-archive/issues/56) | [#136](https://github.com/junxit/mail-archive/issues/136) |
 | [#66](https://github.com/junxit/mail-archive/issues/66) | Vault: refuse to make a vault under an unmounted drive | [#4](https://github.com/junxit/mail-archive/issues/4) | [#89](https://github.com/junxit/mail-archive/issues/89) |
 | [#78](https://github.com/junxit/mail-archive/issues/78) | State: match archived mail without a Message-ID after a renumbering or a move | [#6](https://github.com/junxit/mail-archive/issues/6) | [#90](https://github.com/junxit/mail-archive/issues/90) |
@@ -87,32 +88,52 @@ Another try at unreadable headers, a check that a new vault's drive is mounted, 
 | [#92](https://github.com/junxit/mail-archive/issues/92) | TUI: list retired accounts' archived mail | [#7](https://github.com/junxit/mail-archive/issues/7) | [#116](https://github.com/junxit/mail-archive/issues/116) |
 | [#93](https://github.com/junxit/mail-archive/issues/93) | TUI: exit when the terminal goes away without a hangup | [#7](https://github.com/junxit/mail-archive/issues/7) | [#137](https://github.com/junxit/mail-archive/issues/137) |
 | [#94](https://github.com/junxit/mail-archive/issues/94) | TUI: show sender and subject for vault copies the cache doesn't know | [#6](https://github.com/junxit/mail-archive/issues/6), [#7](https://github.com/junxit/mail-archive/issues/7) | [#131](https://github.com/junxit/mail-archive/issues/131) |
-| [#113](https://github.com/junxit/mail-archive/issues/113) | Search: index opened mail without locking vault.db | [#8](https://github.com/junxit/mail-archive/issues/8) | nothing yet |
+| [#113](https://github.com/junxit/mail-archive/issues/113) | Search: index opened mail without locking vault.db | [#8](https://github.com/junxit/mail-archive/issues/8) | [#166](https://github.com/junxit/mail-archive/issues/166) |
 | [#127](https://github.com/junxit/mail-archive/issues/127) | Bench: steady the search bench's vault-heavy "has:attachment report" query | [#6](https://github.com/junxit/mail-archive/issues/6) | nothing yet |
 | [#131](https://github.com/junxit/mail-archive/issues/131) | TUI: retry a failed start-up index | [#94](https://github.com/junxit/mail-archive/issues/94) | nothing yet |
 | [#137](https://github.com/junxit/mail-archive/issues/137) | TUI: don't spin when standard input isn't a terminal | [#93](https://github.com/junxit/mail-archive/issues/93) | nothing yet |
-| [#33](https://github.com/junxit/mail-archive/issues/33) | Vault bin: remove from vault, restore and purge | [#8](https://github.com/junxit/mail-archive/issues/8) | [#9](https://github.com/junxit/mail-archive/issues/9), [#20](https://github.com/junxit/mail-archive/issues/20), [#124](https://github.com/junxit/mail-archive/issues/124), [#128](https://github.com/junxit/mail-archive/issues/128), [#129](https://github.com/junxit/mail-archive/issues/129), [#130](https://github.com/junxit/mail-archive/issues/130) |
+| [#33](https://github.com/junxit/mail-archive/issues/33) | Vault bin: remove from vault, restore and purge | [#8](https://github.com/junxit/mail-archive/issues/8) | [#9](https://github.com/junxit/mail-archive/issues/9), [#20](https://github.com/junxit/mail-archive/issues/20), [#124](https://github.com/junxit/mail-archive/issues/124), [#128](https://github.com/junxit/mail-archive/issues/128), [#129](https://github.com/junxit/mail-archive/issues/129), [#130](https://github.com/junxit/mail-archive/issues/130), [#147](https://github.com/junxit/mail-archive/issues/147), [#148](https://github.com/junxit/mail-archive/issues/148), [#149](https://github.com/junxit/mail-archive/issues/149), [#150](https://github.com/junxit/mail-archive/issues/150) |
 | [#9](https://github.com/junxit/mail-archive/issues/9) | Server writes: flags, move, delete, append and undo | [#8](https://github.com/junxit/mail-archive/issues/8), [#29](https://github.com/junxit/mail-archive/issues/29), [#33](https://github.com/junxit/mail-archive/issues/33) | [#14](https://github.com/junxit/mail-archive/issues/14), [#18](https://github.com/junxit/mail-archive/issues/18) |
 | [#124](https://github.com/junxit/mail-archive/issues/124) | Archive: skip mail removed from the vault | [#33](https://github.com/junxit/mail-archive/issues/33) | nothing yet |
 | [#128](https://github.com/junxit/mail-archive/issues/128) | TUI: a vault bin view | [#33](https://github.com/junxit/mail-archive/issues/33) | nothing yet |
 | [#129](https://github.com/junxit/mail-archive/issues/129) | Vault bin: remove a selection or a conversation at once | [#33](https://github.com/junxit/mail-archive/issues/33) | nothing yet |
 | [#130](https://github.com/junxit/mail-archive/issues/130) | Vault bin: keep bin entries usable after vault.db is lost | [#33](https://github.com/junxit/mail-archive/issues/33) | nothing yet |
-| [#10](https://github.com/junxit/mail-archive/issues/10) | Conversations: JWZ threading and thread view | [#8](https://github.com/junxit/mail-archive/issues/8) | [#11](https://github.com/junxit/mail-archive/issues/11), [#12](https://github.com/junxit/mail-archive/issues/12), [#19](https://github.com/junxit/mail-archive/issues/19), [#22](https://github.com/junxit/mail-archive/issues/22), [#103](https://github.com/junxit/mail-archive/issues/103), [#104](https://github.com/junxit/mail-archive/issues/104), [#114](https://github.com/junxit/mail-archive/issues/114), [#115](https://github.com/junxit/mail-archive/issues/115), [#116](https://github.com/junxit/mail-archive/issues/116), [#136](https://github.com/junxit/mail-archive/issues/136) |
-| [#11](https://github.com/junxit/mail-archive/issues/11) | Explorer: browse by date, sender and conversation | [#10](https://github.com/junxit/mail-archive/issues/10) | nothing yet |
-| [#12](https://github.com/junxit/mail-archive/issues/12) | Unified inbox, account colors and saved views | [#10](https://github.com/junxit/mail-archive/issues/10) | [#17](https://github.com/junxit/mail-archive/issues/17), [#23](https://github.com/junxit/mail-archive/issues/23), [#32](https://github.com/junxit/mail-archive/issues/32), [#132](https://github.com/junxit/mail-archive/issues/132), [#135](https://github.com/junxit/mail-archive/issues/135) |
-| [#103](https://github.com/junxit/mail-archive/issues/103) | Conversations: thread vault copies the header cache has no row for | [#10](https://github.com/junxit/mail-archive/issues/10) | nothing yet |
-| [#114](https://github.com/junxit/mail-archive/issues/114) | Conversations: build a long thread's cards lazily | [#10](https://github.com/junxit/mail-archive/issues/10) | [#133](https://github.com/junxit/mail-archive/issues/133), [#134](https://github.com/junxit/mail-archive/issues/134) |
-| [#115](https://github.com/junxit/mail-archive/issues/115) | TUI: shorten garbage-collection pauses on the UI thread | [#10](https://github.com/junxit/mail-archive/issues/10) | nothing yet |
+| [#147](https://github.com/junxit/mail-archive/issues/147) | Vault bin: finish a cut-short purge or removal, and say so | [#33](https://github.com/junxit/mail-archive/issues/33) | nothing yet |
+| [#148](https://github.com/junxit/mail-archive/issues/148) | Vault bin: flush each directory a restore or a recovery changes | [#33](https://github.com/junxit/mail-archive/issues/33) | nothing yet |
+| [#149](https://github.com/junxit/mail-archive/issues/149) | Vault bin: count an entry that can't be looked at as a problem | [#33](https://github.com/junxit/mail-archive/issues/33) | nothing yet |
+| [#150](https://github.com/junxit/mail-archive/issues/150) | Vault bin: compare twins by hash, not length alone | [#33](https://github.com/junxit/mail-archive/issues/33) | nothing yet |
+| [#10](https://github.com/junxit/mail-archive/issues/10) | Conversations: JWZ threading and thread view | [#8](https://github.com/junxit/mail-archive/issues/8) | [#11](https://github.com/junxit/mail-archive/issues/11), [#12](https://github.com/junxit/mail-archive/issues/12), [#19](https://github.com/junxit/mail-archive/issues/19), [#22](https://github.com/junxit/mail-archive/issues/22), [#103](https://github.com/junxit/mail-archive/issues/103), [#104](https://github.com/junxit/mail-archive/issues/104), [#114](https://github.com/junxit/mail-archive/issues/114), [#115](https://github.com/junxit/mail-archive/issues/115), [#116](https://github.com/junxit/mail-archive/issues/116), [#136](https://github.com/junxit/mail-archive/issues/136), [#157](https://github.com/junxit/mail-archive/issues/157), [#160](https://github.com/junxit/mail-archive/issues/160), [#165](https://github.com/junxit/mail-archive/issues/165) |
+| [#11](https://github.com/junxit/mail-archive/issues/11) | Explorer: browse by date, sender and conversation | [#10](https://github.com/junxit/mail-archive/issues/10) | [#161](https://github.com/junxit/mail-archive/issues/161), [#162](https://github.com/junxit/mail-archive/issues/162), [#163](https://github.com/junxit/mail-archive/issues/163) |
+| [#12](https://github.com/junxit/mail-archive/issues/12) | Unified inbox, account colors and saved views | [#10](https://github.com/junxit/mail-archive/issues/10) | [#17](https://github.com/junxit/mail-archive/issues/17), [#23](https://github.com/junxit/mail-archive/issues/23), [#32](https://github.com/junxit/mail-archive/issues/32), [#132](https://github.com/junxit/mail-archive/issues/132), [#135](https://github.com/junxit/mail-archive/issues/135), [#163](https://github.com/junxit/mail-archive/issues/163) |
+| [#161](https://github.com/junxit/mail-archive/issues/161) | Explorer: page a big level, and count in vault in its first read | [#11](https://github.com/junxit/mail-archive/issues/11) | nothing yet |
+| [#162](https://github.com/junxit/mail-archive/issues/162) | Explorer: a wide date span exceeds SQLite's 500-term compound SELECT | [#11](https://github.com/junxit/mail-archive/issues/11) | nothing yet |
+| [#163](https://github.com/junxit/mail-archive/issues/163) | Explorer: browse All Inboxes and a saved view | [#11](https://github.com/junxit/mail-archive/issues/11), [#12](https://github.com/junxit/mail-archive/issues/12) | nothing yet |
+| [#103](https://github.com/junxit/mail-archive/issues/103) | Conversations: thread vault copies the header cache has no row for | [#10](https://github.com/junxit/mail-archive/issues/10) | [#157](https://github.com/junxit/mail-archive/issues/157), [#158](https://github.com/junxit/mail-archive/issues/158), [#159](https://github.com/junxit/mail-archive/issues/159), [#160](https://github.com/junxit/mail-archive/issues/160) |
+| [#157](https://github.com/junxit/mail-archive/issues/157) | Conversations: thread Gmail vault-only copies by X-GM-THRID | [#10](https://github.com/junxit/mail-archive/issues/10), [#103](https://github.com/junxit/mail-archive/issues/103) | nothing yet |
+| [#158](https://github.com/junxit/mail-archive/issues/158) | Search: mail-archive search threads what it indexes | [#6](https://github.com/junxit/mail-archive/issues/6), [#103](https://github.com/junxit/mail-archive/issues/103) | nothing yet |
+| [#159](https://github.com/junxit/mail-archive/issues/159) | Search: is:needs-reply counts a reply that is only in the vault | [#6](https://github.com/junxit/mail-archive/issues/6), [#103](https://github.com/junxit/mail-archive/issues/103) | nothing yet |
+| [#160](https://github.com/junxit/mail-archive/issues/160) | Conversations: compute VAULT_THREAD once per row | [#10](https://github.com/junxit/mail-archive/issues/10), [#103](https://github.com/junxit/mail-archive/issues/103) | nothing yet |
+| [#114](https://github.com/junxit/mail-archive/issues/114) | Conversations: build a long thread's cards lazily | [#10](https://github.com/junxit/mail-archive/issues/10) | [#133](https://github.com/junxit/mail-archive/issues/133), [#134](https://github.com/junxit/mail-archive/issues/134), [#164](https://github.com/junxit/mail-archive/issues/164) |
+| [#115](https://github.com/junxit/mail-archive/issues/115) | TUI: shorten garbage-collection pauses on the UI thread | [#10](https://github.com/junxit/mail-archive/issues/10) | [#164](https://github.com/junxit/mail-archive/issues/164), [#166](https://github.com/junxit/mail-archive/issues/166) |
 | [#116](https://github.com/junxit/mail-archive/issues/116) | Retired accounts: search and threads from the vault alone | [#10](https://github.com/junxit/mail-archive/issues/10), [#92](https://github.com/junxit/mail-archive/issues/92) | nothing yet |
 | [#133](https://github.com/junxit/mail-archive/issues/133) | Conversations: bound a j/k step's UI-thread time, and keep a hidden card's folds | [#114](https://github.com/junxit/mail-archive/issues/114) | nothing yet |
 | [#134](https://github.com/junxit/mail-archive/issues/134) | Conversations: a scroll bar for the whole conversation | [#114](https://github.com/junxit/mail-archive/issues/114) | nothing yet |
+| [#164](https://github.com/junxit/mail-archive/issues/164) | Conversations: fewer widgets per card | [#114](https://github.com/junxit/mail-archive/issues/114), [#115](https://github.com/junxit/mail-archive/issues/115) | nothing yet |
 | [#136](https://github.com/junxit/mail-archive/issues/136) | Conversations: thread a minimal row by its own header | [#10](https://github.com/junxit/mail-archive/issues/10), [#65](https://github.com/junxit/mail-archive/issues/65) | nothing yet |
 | [#132](https://github.com/junxit/mail-archive/issues/132) | TUI: reopen All Inboxes or a view where the TUI was left | [#12](https://github.com/junxit/mail-archive/issues/12) | nothing yet |
 | [#135](https://github.com/junxit/mail-archive/issues/135) | Views: unique names ignoring case beyond ASCII | [#12](https://github.com/junxit/mail-archive/issues/12) | nothing yet |
-| [#13](https://github.com/junxit/mail-archive/issues/13) | Live updates: IDLE and periodic sync | [#29](https://github.com/junxit/mail-archive/issues/29) | [#25](https://github.com/junxit/mail-archive/issues/25), [#112](https://github.com/junxit/mail-archive/issues/112) |
-| [#112](https://github.com/junxit/mail-archive/issues/112) | Live updates: skip a refused login, own threads for watchers | [#13](https://github.com/junxit/mail-archive/issues/13) | [#125](https://github.com/junxit/mail-archive/issues/125), [#126](https://github.com/junxit/mail-archive/issues/126) |
-| [#125](https://github.com/junxit/mail-archive/issues/125) | Live updates: don't log in to open mail for an account whose login was refused | [#112](https://github.com/junxit/mail-archive/issues/112) | nothing yet |
+| [#165](https://github.com/junxit/mail-archive/issues/165) | Tests: steady the suite's flakes under load | [#8](https://github.com/junxit/mail-archive/issues/8), [#10](https://github.com/junxit/mail-archive/issues/10) | nothing yet |
+| [#166](https://github.com/junxit/mail-archive/issues/166) | Bench: measure the locks indexing and syncing take | [#113](https://github.com/junxit/mail-archive/issues/113), [#115](https://github.com/junxit/mail-archive/issues/115) | nothing yet |
+| [#13](https://github.com/junxit/mail-archive/issues/13) | Live updates: IDLE and periodic sync | [#29](https://github.com/junxit/mail-archive/issues/29) | [#25](https://github.com/junxit/mail-archive/issues/25), [#112](https://github.com/junxit/mail-archive/issues/112), [#151](https://github.com/junxit/mail-archive/issues/151) |
+| [#112](https://github.com/junxit/mail-archive/issues/112) | Live updates: skip a refused login, own threads for watchers | [#13](https://github.com/junxit/mail-archive/issues/13) | [#125](https://github.com/junxit/mail-archive/issues/125), [#126](https://github.com/junxit/mail-archive/issues/126), [#151](https://github.com/junxit/mail-archive/issues/151), [#152](https://github.com/junxit/mail-archive/issues/152), [#153](https://github.com/junxit/mail-archive/issues/153), [#154](https://github.com/junxit/mail-archive/issues/154), [#156](https://github.com/junxit/mail-archive/issues/156) |
+| [#125](https://github.com/junxit/mail-archive/issues/125) | Live updates: don't log in to open mail for an account whose login was refused | [#112](https://github.com/junxit/mail-archive/issues/112) | [#152](https://github.com/junxit/mail-archive/issues/152), [#155](https://github.com/junxit/mail-archive/issues/155), [#156](https://github.com/junxit/mail-archive/issues/156) |
 | [#126](https://github.com/junxit/mail-archive/issues/126) | Live updates: restart a watcher that ended for a missing password | [#112](https://github.com/junxit/mail-archive/issues/112) | nothing yet |
+| [#151](https://github.com/junxit/mail-archive/issues/151) | Archive: don't log in with a password the server refused | [#13](https://github.com/junxit/mail-archive/issues/13), [#112](https://github.com/junxit/mail-archive/issues/112) | nothing yet |
+| [#152](https://github.com/junxit/mail-archive/issues/152) | Logins: read an account's password once while its login is refused | [#112](https://github.com/junxit/mail-archive/issues/112), [#125](https://github.com/junxit/mail-archive/issues/125) | nothing yet |
+| [#153](https://github.com/junxit/mail-archive/issues/153) | Live updates: say a login our own code refused is ours | [#112](https://github.com/junxit/mail-archive/issues/112) | nothing yet |
+| [#154](https://github.com/junxit/mail-archive/issues/154) | Live updates: a status note while a server says `[UNAVAILABLE]` | [#112](https://github.com/junxit/mail-archive/issues/112) | nothing yet |
+| [#155](https://github.com/junxit/mail-archive/issues/155) | Reader: open the shown message again once a refusal ends | [#125](https://github.com/junxit/mail-archive/issues/125) | nothing yet |
+| [#156](https://github.com/junxit/mail-archive/issues/156) | Logins: avoid two refused logins at start-up | [#112](https://github.com/junxit/mail-archive/issues/112), [#125](https://github.com/junxit/mail-archive/issues/125) | nothing yet |
 | [#34](https://github.com/junxit/mail-archive/issues/34) | Server auto-detection | [#30](https://github.com/junxit/mail-archive/issues/30) | [#107](https://github.com/junxit/mail-archive/issues/107) |
 
 ### Phase 3: Clear the server safely (P1)
@@ -201,6 +222,10 @@ flowchart LR
         T128["128. Vault bin view"]
         T129["129. Remove a selection or a conversation"]
         T130["130. Bin entries after vault.db is lost"]
+        T147["147. Finish a cut-short purge or removal"]
+        T148["148. Flush the bin's restores and recoveries"]
+        T149["149. An entry that can't be looked at"]
+        T150["150. Twins compared by hash"]
         T10["10. Conversations"]
         T11["11. Explorer"]
         T12["12. Unified inbox and views"]
@@ -210,6 +235,12 @@ flowchart LR
         T112["112. Refused logins, watchers' threads"]
         T125["125. No login to open mail after a refusal"]
         T126["126. Watch again once the password is back"]
+        T151["151. No archive login after a refusal"]
+        T152["152. One password read while refused"]
+        T153["153. Our own refusals said as ours"]
+        T154["154. A note while a server is unavailable"]
+        T155["155. The reader opens again after a refusal"]
+        T156["156. One login in flight per account"]
         T34["34. Server auto-detection"]
         T103["103. Vault copies in their threads"]
         T114["114. Long threads' cards made lazily"]
@@ -218,6 +249,17 @@ flowchart LR
         T133["133. Bounded j and k steps, kept folds"]
         T134["134. Whole-conversation scroll bar"]
         T136["136. Minimal rows threaded by their header"]
+        T157["157. Gmail vault copies by X-GM-THRID"]
+        T158["158. The command line's search threads"]
+        T159["159. Vault-only replies end needs-reply"]
+        T160["160. A row's thread worked out once"]
+        T161["161. Explorer pages a big level"]
+        T162["162. Explorer's wide date spans"]
+        T163["163. Explorer browses views"]
+        T164["164. Fewer widgets per card"]
+        T165["165. Steadier tests under load"]
+        T166["166. Benches for the locks held"]
+        T167["167. No password in imaplib's log"]
     end
     subgraph Phase3["Phase 3: Clear the server safely"]
         T14["14. Archive and delete engine"]
@@ -277,10 +319,33 @@ flowchart LR
     T65 --> T136
     T12 --> T132
     T12 --> T135
+    T11 --> T161
+    T11 --> T162
+    T11 --> T163
+    T12 --> T163
+    T10 --> T157
+    T103 --> T157
+    T6 --> T158
+    T103 --> T158
+    T6 --> T159
+    T103 --> T159
+    T10 --> T160
+    T103 --> T160
+    T114 --> T164
+    T115 --> T164
     T29 --> T13
     T13 --> T112
     T112 --> T125
     T112 --> T126
+    T13 --> T151
+    T112 --> T151
+    T112 --> T152
+    T125 --> T152
+    T112 --> T153
+    T112 --> T154
+    T125 --> T155
+    T112 --> T156
+    T125 --> T156
     T9 --> T14
     T14 --> T15
     T15 --> T16
@@ -315,6 +380,10 @@ flowchart LR
     T33 --> T128
     T33 --> T129
     T33 --> T130
+    T33 --> T147
+    T33 --> T148
+    T33 --> T149
+    T33 --> T150
     T30 --> T34
     T18 --> T107
     T34 --> T107
@@ -330,6 +399,12 @@ flowchart LR
     T62 --> T71
     T56 --> T65
     T56 --> T68
+    T8 --> T165
+    T10 --> T165
+    T113 --> T166
+    T115 --> T166
+    T46 --> T167
+    T55 --> T167
 ```
 
 ## Order of work
@@ -358,10 +433,11 @@ login, builds on #55 and #62, so it can start once #62 is merged.
 | Lane | Order |
 |---|---|
 | Server writes and safe deletion | #33 → #9 (also needs #29) → #14 → #15 → #16; #14 → #31 |
-| The vault bin's follow-ups | #33 → #124, #128, #129 and #130 |
+| The vault bin's follow-ups | #33 → #124, #128, #129, #130, #147, #148, #149 and #150 |
 | Compose | #9 → #18 → #19 (also needs #10) → #20 (also needs #33) |
-| Conversations and views | #10 → #11, #12, #103, #114, #115, #116 (also needs #92) and #136 (also needs #65); #114 → #133 → #134, both after #115; #12 → #17, #23, #32, #132 and #135 |
-| Live updates | #13 (after #29) → #25 and #112; #112 → #125 and #126 |
+| Conversations and views | #10 → #11, #12, #103, #114, #115, #116 (also needs #92) and #136 (also needs #65); #114 → #133 → #134, both after #115; #164 after #114 and #115; #103 → #157 and #160 (also needing #10), and #158 and #159 (also needing #6); #12 → #17, #23, #32, #132 and #135 |
+| Explorer's follow-ups | #11 → #161 and #162; #163 after #11 and #12 |
+| Live updates and logins | #13 (after #29) → #25 and #112; #112 → #125, #126, #153, #154 and #151 (also needs #13); #125 → #155, and #152 and #156 (also needing #112) |
 | Account setup | #34, after #30 → #107 (also needs #18) |
 | Extras that need only Phase 1 or #10 | #21 after #8, #22 and #104 after #10 |
 | The rest of Phase 5 | #24 after #19, #26 after #18 |
@@ -398,6 +474,11 @@ which tries a failed start-up index again within the session, only on #94; and #
 the TUI from spinning on a standard input that isn't a terminal, only on #93. So each can start
 once that one ticket is merged.
 
+#165, which steadies the three tests that fail only under load, builds on #8 and #10; #166, which
+benches how long indexing and syncing hold their locks, on #113 and #115; and #167, which checks
+that `AUTHENTICATE PLAIN` leaves no password in imaplib's record, on #46 and #55, both Phase 1,
+so it can start at once.
+
 **Phases are milestones, not gates.** A ticket can start as soon as everything it builds on is
 merged. A phase is done only when its manual checks (below) pass.
 
@@ -409,10 +490,15 @@ merged. A phase is done only when its manual checks (below) pass.
   - #56 and #57 both change what `mail-archive sync` prints;
   - #103 and #116 both change how the list gathers vault copies into conversations;
   - #103 and #136 both add threading headers that the header cache's rows lack;
-  - #114, #115, #133 and #134 all change the thread view's cards, and are built in that order;
+  - #114, #115, #133, #134 and #164 all change the thread view's cards, and are built in that
+    order;
   - #124 and #129 both change what a removal from the vault does;
   - #128 and #130 both change what the vault bin lists;
-  - #125 and #126 both change how live updates log in.
+  - #125 and #126 both change how live updates log in;
+  - #147, #148, #149 and #150 all change `core/bin.py`'s recover and restore paths;
+  - #151, #152 and #156 all change how a login is made;
+  - #157, #158, #159 and #160 all change how vault copies are threaded or searched;
+  - #161, #162 and #163 all change Explorer's reads.
 
 ## How a step gets done
 
