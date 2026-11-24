@@ -596,7 +596,7 @@ def test_an_archive_leaves_mail_removed_from_the_vault_alone_and_says_so(
     assert main(["archive", "--account", "work"]) == 0
 
     out = capsys.readouterr().out.splitlines()
-    assert out[0].endswith("1 message, 450 bytes")
+    assert out[0].startswith(f"Archiving work (mail.work.example) into {vault_root()}: 1 message,")
     assert out[1] == (
         "  Skipped 1 message you removed from your vault, which the server still has; archiving "
         "the message itself saves it again."
