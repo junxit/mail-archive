@@ -175,6 +175,25 @@ def full_date(seconds: int | None, tz: tzinfo | None) -> str:
     return f"{weekday}, {month} {moment.day}, {moment.year}, {_time(moment)}"
 
 
+def day(seconds: int | None, tz: tzinfo | None) -> str:
+    """Show a date without a time, as the vault bin's purge dates are shown, such as
+    ``Dec 20, 2026``.
+
+    Args:
+        seconds: The date, in Unix seconds, or None.
+        tz: The zone to show it in; None for the local one.
+
+    Returns:
+        The date; empty for None, and :data:`NO_DATE` for one that can't be shown.
+    """
+    if seconds is None:
+        return ""
+    moment = _local(seconds, tz)
+    if moment is None:
+        return NO_DATE
+    return f"{_MONTHS[moment.month - 1]} {moment.day}, {moment.year}"
+
+
 def as_of(seconds: int | None, now: datetime, tz: tzinfo | None) -> str:
     """Say how old a folder's states are, for the list's header: "as of 9:14 AM" today, else
     "as of Sep 24", or "not synced yet".

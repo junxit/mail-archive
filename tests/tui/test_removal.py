@@ -480,7 +480,7 @@ def confirmed(kind: int, row: int, plan: RemovalPlan) -> Removal:
         attachment=False,
         state=MessageState(Place.IN_VAULT),
     )
-    return Removal(shown, plan, 30, "Work")
+    return Removal(shown, plan, 30, "Work", bin_key="g b")
 
 
 def run_removal(demo: DemoMailbox, removal: Removal) -> list[tuple[str, str]]:
@@ -577,7 +577,8 @@ def test_a_removal_of_two_files_names_a_restore_that_works_as_written(
     assert severity == "information"
     assert said == (
         "Removed from your vault: Lunch on Friday. Its 2 files wait in the vault bin for 30 days, "
-        f"as entries {first.id} and {second.id}; mail-archive bin restore {first.id} puts it back."
+        f"as entries {first.id} and {second.id}; g b shows the vault bin, and mail-archive bin "
+        f"restore {first.id} puts it back."
     )
     with closing(vault.open_db()) as vault_db:
         vault_bin.restore(vault, vault_db, first.id)
