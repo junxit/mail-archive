@@ -22,7 +22,7 @@ from textual.widgets import Button, Input, Select, Static
 
 from mail_archive import config as config_module
 from mail_archive.backends import Backends
-from mail_archive.cli import describe_server, main, open_session
+from mail_archive.cli import describe_server, main, open_session, open_writable_session
 from mail_archive.config import (
     Account,
     ConfigError,
@@ -87,6 +87,7 @@ def own_backends(**changes: object) -> Backends:
         config_required=False,
         data_dir=data_dir(),
         open_session=open_session,
+        open_writable_session=open_writable_session,
         read_password=get_password,
         describe_server=describe_server,
         passwords=Keychain(),

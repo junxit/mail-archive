@@ -10,7 +10,7 @@ Their strings come from a server or from mail, so they are untrusted: they go th
 sanitizer before they reach a terminal (docs/decisions.md, D20).
 """
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -134,7 +134,7 @@ class FolderStatus:
 
 @dataclass(frozen=True, slots=True)
 class SelectInfo:
-    """The folder that ``EXAMINE`` opened.
+    """The folder that ``EXAMINE``, or #9's read-write ``SELECT``, opened.
 
     Attributes:
         exists: How many messages the folder holds.
@@ -143,7 +143,9 @@ class SelectInfo:
         highest_modseq: HIGHESTMODSEQ, or None when the server lacks CONDSTORE or the folder
             keeps no mod-sequences (``NOMODSEQ``).
         read_only: Whether the server confirmed the folder is open read-only. ``EXAMINE``
-            always opens it that way, so this is always True.
+            always opens it that way, so this is True for every read-only session's reply, and
+            False for #9's read-write ``SELECT``, which refuses a folder the server answers
+            ``[READ-ONLY]`` (:meth:`~mail_archive.core.imap.WritableSession.select`).
     """
 
     exists: int
@@ -409,3 +411,69 @@ class RawMessage:
     def __post_init__(self) -> None:
         """Normalize the flags."""
         object.__setattr__(self, "flags", normalize_flags(self.flags))
+
+
+# --- What a write reports (#9) ------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class StoreResult:
+    """What a ``UID STORE`` of flags or Gmail labels reported.
+
+    Attributes:
+        modseqs: Each UID's new MODSEQ, from the ``FETCH`` replies a ``STORE`` draws even with
+            ``.SILENT`` under CONDSTORE (RFC 7162, section 3.1.3). Empty without CONDSTORE, and
+            for a UID the server left out.
+    """
+
+    modseqs: Mapping[int, int] = field(default_factory=dict)
+
+    @property
+    def highest_modseq(self) -> int | None:
+        """The greatest MODSEQ it reported, or None when it reported none."""
+        return max(self.modseqs.values()) if self.modseqs else None
+
+
+@dataclass(frozen=True, slots=True)
+class CopiedUids:
+    """A ``COPYUID``: where a copy or a move put the messages (RFC 4315, RFC 6851).
+
+    Attributes:
+        uidvalidity: The destination folder's UIDVALIDITY.
+        uids: Each source UID mapped to the UID it got there.
+    """
+
+    uidvalidity: int
+    uids: Mapping[int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class MoveResult:
+    """What moving messages out of the open folder did.
+
+    Attributes:
+        how: ``"move"`` for ``UID MOVE``, or ``"copy"`` for ``UID COPY`` plus
+            ``UID STORE \\Deleted`` and ``UID EXPUNGE``, the fallback for a server without
+            MOVE.
+        uids: The UIDs it was asked to move, ascending.
+        copied: The ``COPYUID`` the server sent, or None when it sent none, which is possible
+            for a ``UID MOVE`` on a server without UIDPLUS. Undo needs it, so a move without
+            one can't be undone.
+    """
+
+    how: str
+    uids: tuple[int, ...]
+    copied: CopiedUids | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AppendResult:
+    """What an ``APPEND`` reported.
+
+    Attributes:
+        uidvalidity: The folder's UIDVALIDITY, from ``APPENDUID``, or None without UIDPLUS.
+        uid: The UID the message got, from ``APPENDUID``, or None without UIDPLUS.
+    """
+
+    uidvalidity: int | None = None
+    uid: int | None = None

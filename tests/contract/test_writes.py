@@ -1,0 +1,243 @@
+"""The contract that every WritableSession implementation keeps (#9).
+
+These tests use only the :class:`~mail_archive.core.imap.WritableSession` protocol and the
+:class:`~tests.contract.servers.ContractServer` back door, so they run unchanged against every
+server in ``servers.SERVERS``: the fake one, the fake one without MOVE, and Dovecot in CI's
+integration job, which is what #9's first acceptance criterion asks for.
+
+What they check is the ticket's Scope: flag changes, moves and deletes round-trip, ``APPEND``
+returns the new UID, the ``UID COPY`` fallback stands in for a server without MOVE, and a
+server without UIDPLUS disables moves with a reason rather than send a plain ``EXPUNGE``
+(D9, invariant 2).
+"""
+
+from collections.abc import Iterator
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from mail_archive.core.imap import NO_UIDPLUS, ImapCommandError, WritableSession
+from mail_archive.core.models import FolderInfo
+from tests.contract.servers import ContractServer
+from tests.messages import PLAIN, note
+
+WHEN = datetime(2026, 9, 24, 9, 30, tzinfo=timezone(timedelta(hours=2)))
+
+
+@pytest.fixture
+def writer(server: ContractServer) -> Iterator[WritableSession]:
+    """Open a writable session on the test's server, and log out afterwards.
+
+    Args:
+        server: The test's server.
+
+    Yields:
+        The session.
+    """
+    with server.connect_writable() as opened:
+        yield opened
+
+
+def trash(session: WritableSession) -> str:
+    """Find the Trash folder by SPECIAL-USE, as a plain delete does (D9).
+
+    Args:
+        session: The session.
+
+    Returns:
+        Its name.
+    """
+    return next(folder.name for folder in session.list_folders() if folder.special_use == "\\Trash")
+
+
+def folder(session: WritableSession, name: str) -> FolderInfo:
+    """Find one folder in the list.
+
+    Args:
+        session: The session.
+        name: Its name.
+
+    Returns:
+        Its entry.
+    """
+    return next(entry for entry in session.list_folders() if entry.name == name)
+
+
+def flags_of(session: WritableSession, uid: int) -> frozenset[str]:
+    """Read one message's flags from the open folder.
+
+    Args:
+        session: The session.
+        uid: The message's UID.
+
+    Returns:
+        Its flags, or an empty set when the folder no longer holds it.
+    """
+    rows = session.fetch_flags([uid])
+    return rows[0].flags if rows else frozenset()
+
+
+def test_the_session_has_every_write_method(writer: WritableSession) -> None:
+    """It implements the whole WritableSession protocol, reads included."""
+    assert isinstance(writer, WritableSession)
+
+
+def test_select_opens_a_folder_read_write(writer: WritableSession) -> None:
+    """A read-write SELECT reports the folder, and says it isn't read-only."""
+    info = writer.select("INBOX")
+    assert info.read_only is False
+    assert info.uidvalidity > 0
+
+
+def test_a_write_without_a_folder_open_raises(writer: WritableSession) -> None:
+    """Writing with no folder open for writing raises, and sends nothing."""
+    with pytest.raises(ImapCommandError):
+        writer.store_flags([1], ["\\Seen"], add=True)
+    writer.examine("INBOX")  # Read-only: still no folder open for writing.
+    with pytest.raises(ImapCommandError):
+        writer.store_flags([1], ["\\Seen"], add=True)
+
+
+def test_flags_round_trip(server: ContractServer, writer: WritableSession) -> None:
+    """Flags added and taken away come back from the server, and nothing else changes."""
+    uid = server.append("INBOX", note(1), internal_date=WHEN)
+    writer.select("INBOX")
+    writer.store_flags([uid], ["\\Seen", "\\Flagged"], add=True)
+    assert {"\\Seen", "\\Flagged"} <= flags_of(writer, uid)
+    writer.store_flags([uid], ["\\Seen"], add=False)
+    found = flags_of(writer, uid)
+    assert "\\Seen" not in found
+    assert "\\Flagged" in found
+    assert writer.fetch_messages([uid])[0].data == note(1)
+
+
+def test_a_store_of_no_flags_sends_nothing(server: ContractServer, writer: WritableSession) -> None:
+    """Storing no flags changes nothing and reports nothing."""
+    uid = server.append("INBOX", note(1), internal_date=WHEN)
+    writer.select("INBOX")
+    assert writer.store_flags([uid], [], add=True).modseqs == {}
+    assert writer.store_flags([], ["\\Seen"], add=True).modseqs == {}
+    assert flags_of(writer, uid) == frozenset()
+
+
+def test_a_store_reports_modseqs_under_condstore(
+    server: ContractServer, writer: WritableSession
+) -> None:
+    """With CONDSTORE a STORE reports each message's new MODSEQ, even with .SILENT."""
+    uid = server.append("INBOX", note(1), internal_date=WHEN)
+    writer.select("INBOX")
+    result = writer.store_flags([uid], ["\\Seen"], add=True)
+    if "CONDSTORE" in writer.capabilities():
+        assert result.modseqs[uid] > 0
+        assert result.highest_modseq == result.modseqs[uid]
+    else:
+        assert result.modseqs == {}
+
+
+def test_a_move_round_trips(server: ContractServer, writer: WritableSession) -> None:
+    """A move takes the mail out of its folder and puts it in the other, bytes and all."""
+    uid = server.append("INBOX", PLAIN, internal_date=WHEN)
+    where = trash(writer)
+    writer.select("INBOX")
+    result = writer.move([uid], where)
+    assert result.how in ("move", "copy")
+    assert result.uids == (uid,)
+    assert writer.search_all_uids() == []
+    writer.select(where)
+    assert result.copied is not None  # Every server the suite runs has UIDPLUS.
+    moved = result.copied.uids[uid]
+    assert writer.search_uids([moved]) == [moved]
+    assert writer.fetch_messages([moved])[0].data == PLAIN
+
+
+def test_a_move_of_no_uids_sends_nothing(server: ContractServer, writer: WritableSession) -> None:
+    """Moving no messages does nothing, and leaves the folder's mail where it is."""
+    uid = server.append("INBOX", note(1), internal_date=WHEN)
+    writer.select("INBOX")
+    assert writer.move([], trash(writer)).uids == ()
+    assert writer.search_all_uids() == [uid]
+
+
+def test_a_move_without_move_uses_copy_and_uid_expunge(
+    server: ContractServer, writer: WritableSession
+) -> None:
+    """Without MOVE, a move copies, flags the original \\Deleted and expunges that UID alone."""
+    if "MOVE" in writer.capabilities():
+        pytest.skip("this server has MOVE, so the fallback isn't used")
+    uid = server.append("INBOX", PLAIN, internal_date=WHEN)
+    other = server.append("INBOX", note(2), internal_date=WHEN)
+    where = trash(writer)
+    writer.select("INBOX")
+    result = writer.move([uid], where)
+    assert result.how == "copy"
+    # The UID EXPUNGE named one UID, so the message beside it stays, whatever its flags.
+    assert writer.search_all_uids() == [other]
+
+
+def test_append_returns_the_new_uid(server: ContractServer, writer: WritableSession) -> None:
+    """APPEND adds the message, with its flags and date, and reports its UID under UIDPLUS."""
+    if not server.carries(PLAIN):
+        pytest.skip("this server's back door would rewrite the bytes")
+    result = writer.append("INBOX", PLAIN, flags=["\\Seen"], internal_date=WHEN)
+    assert "UIDPLUS" in writer.capabilities()
+    assert result.uid is not None
+    # The UIDVALIDITY it reports is the server's word for the folder as it was: Dovecot can
+    # name a different one than the next SELECT reports for a folder its APPEND created, so a
+    # caller checks it rather than assumes it (#18, #20, #31).
+    assert result.uidvalidity is not None
+    assert result.uidvalidity > 0
+    writer.select("INBOX")
+    assert writer.search_all_uids() == [result.uid]
+    assert flags_of(writer, result.uid) == frozenset({"\\Seen"})
+    rows = writer.fetch_headers([result.uid])
+    assert rows[0].internal_date == WHEN
+    assert writer.fetch_messages([result.uid])[0].data == PLAIN
+
+
+def test_append_leaves_the_open_folder_open(
+    server: ContractServer, writer: WritableSession
+) -> None:
+    """APPEND names its own folder, so the folder open for writing stays open."""
+    uid = server.append("INBOX", note(1), internal_date=WHEN)
+    writer.select("INBOX")
+    writer.append(trash(writer), PLAIN, internal_date=WHEN)
+    writer.store_flags([uid], ["\\Seen"], add=True)
+    assert flags_of(writer, uid) == frozenset({"\\Seen"})
+
+
+def test_append_refuses_bytes_a_server_would_rewrite(writer: WritableSession) -> None:
+    """A message holding a bare CR or LF, which isn't a valid message, never reaches a server."""
+    with pytest.raises(ValueError, match="bare CR or a bare LF"):
+        writer.append("INBOX", b"Subject: x\nno CRLF\n", internal_date=WHEN)
+    with pytest.raises(ValueError, match="needs a message"):
+        writer.append("INBOX", b"", internal_date=WHEN)
+
+
+def test_a_naive_internal_date_is_refused(writer: WritableSession) -> None:
+    """An INTERNALDATE without a time zone names no instant, so APPEND refuses it."""
+    with pytest.raises(ValueError, match="time zone"):
+        writer.append("INBOX", PLAIN, internal_date=datetime(2026, 1, 1))  # noqa: DTZ001
+
+
+def test_why_no_move_follows_the_capabilities(writer: WritableSession) -> None:
+    """A server with MOVE or UIDPLUS can move mail; without both, it says why it can't."""
+    if {"MOVE", "UIDPLUS"} & writer.capabilities():
+        assert writer.why_no_move() is None
+    else:
+        assert writer.why_no_move() == NO_UIDPLUS
+
+
+def test_a_store_of_a_flag_that_cant_be_sent_raises(writer: WritableSession) -> None:
+    """A flag holding a space, a quote or a bracket never goes on the wire."""
+    writer.select("INBOX")
+    for flag in ("two words", 'quote"', "brace{", "paren)", "", "\\"):
+        with pytest.raises(ValueError):
+            writer.store_flags([1], [flag], add=True)
+
+
+def test_gmail_labels_need_the_extension(writer: WritableSession) -> None:
+    """X-GM-LABELS works only where the server offers X-GM-EXT-1."""
+    writer.select("INBOX")
+    if "X-GM-EXT-1" not in writer.capabilities():
+        with pytest.raises(ImapCommandError):
+            writer.store_labels([1], ["Receipts"], add=True)

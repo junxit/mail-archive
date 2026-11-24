@@ -137,6 +137,14 @@ GUARDED_CLASSES: dict[tuple[str, str], str] = {
     ("core/imap_adapter.py", "_TLSConnection"): (
         "GuardedConnection comes first, so its send() is the one imaplib calls"
     ),
+    ("core/imap_adapter.py", "_WritablePlainConnection"): (
+        "#9's writable connection: _PlainConnection with WRITE_COMMANDS, so GuardedConnection "
+        "still comes first and its guard still refuses a plain EXPUNGE, CLOSE, and any STORE, "
+        "COPY or MOVE by sequence number (D9, invariant 2)"
+    ),
+    ("core/imap_adapter.py", "_WritableTLSConnection"): (
+        "#9's writable connection: _TLSConnection with WRITE_COMMANDS, guarded as above"
+    ),
 }
 
 #: The one write allowed: the module, the function, and the call. GuardedConnection.send passes

@@ -2879,6 +2879,162 @@ class FolderWriter:
         return Written(name, sha256, size, new=False)
 
 
+# --- Renaming for flags (D2) ------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Renamed:
+    """A vault file whose name now matches its message's flags (:func:`rename_for_flags`).
+
+    Attributes:
+        message_row: The ``messages`` row it belongs to.
+        was: The name the row recorded before.
+        now: The name it records now, which is the name on disk.
+        renamed: Whether a file was renamed. False when the name already matched, or when the
+            row was only brought back in step with a name a crash had left on disk.
+    """
+
+    message_row: int
+    was: str
+    now: str
+    renamed: bool
+
+
+def rename_for_flags(
+    vault: Vault, vault_db: sqlite3.Connection, message_row: int, flags: Iterable[str]
+) -> Renamed | None:
+    """Rename one vault file so its Maildir letters match a message's flags (D2).
+
+    This is the only place a vault file is renamed, whether the flags changed in the TUI or a
+    sync found a change made elsewhere, such as in webmail (#9). The bytes are never touched:
+    only the name's ``:2,<FLAGS>`` part changes, so the file's sha256 stays what ``vault.db``
+    records.
+
+    **Which file.** The row's own, and only that one. A file that holds the same bytes for
+    several copies keeps the flags of the folder it was first archived from, so a flag change
+    on another copy renames nothing (D2, "Copies with the same bytes"): the caller finds the
+    row whose folder, UIDVALIDITY and UID are the message's.
+
+    **Atomically, and recorded in the same step.** The rename is one ``os.rename`` within
+    ``cur/``, inside the transaction that records the new name, and it goes ahead only once the
+    new name is checked to be free, under :func:`vault_lock`, which the caller holds: so it
+    never replaces a file, and no file is ever deleted (D9, invariant 5). A crash between the
+    rename and the commit leaves the file under its new name and the row under the old one; the
+    next call repairs that, by recording the name it finds for the row's own message.
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``, with the caller holding the vault's lock.
+        message_row: The file's row in ``messages``.
+        flags: The message's IMAP flags now. Only the ones with a Maildir letter count
+            (:func:`flag_letters`).
+
+    Returns:
+        What it did, or None when there is no such row, the row's file is recorded missing, or
+        it has an ``L<hash>`` name that no server's flags govern.
+
+    Raises:
+        VaultGone: If the vault's directory or its marker is gone.
+        VaultError: If the row's file isn't there, or the name it needs is taken.
+        OSError: If the file can't be renamed.
+        sqlite3.Error: If ``vault.db`` can't be written.
+    """
+    found = vault_db.execute(
+        "SELECT m.account, f.path, m.file_name, m.missing_since FROM messages m "
+        "JOIN folders f ON f.id = m.folder_id WHERE m.id = ?",
+        (message_row,),
+    ).fetchone()
+    if found is None:
+        return None
+    account, folder_path, file_name, missing_since = found
+    if missing_since is not None:
+        return None
+    parsed = parse_file_name(file_name)
+    if parsed is None:
+        return None
+    check_vault_present(vault.root)
+    cur = vault.maildir.joinpath(account, *folder_path.split("/"), "cur")
+    wanted = f"{parsed.base}{SEPARATOR}2,{flag_letters(flags)}.eml"
+    # A crash can have left the file under a name the row doesn't record yet; the row's own
+    # message is the one whose base matches, so that name is what to rename, or to record.
+    on_disk = file_name if (cur / file_name).is_file() else _named(cur, parsed.base)
+    if on_disk is None:
+        raise VaultError(
+            f"{cur / file_name} isn't there, so its flags weren't written to its name; "
+            "mail-archive doctor says what the vault holds"
+        )
+    if on_disk == wanted:
+        if on_disk == file_name:
+            return Renamed(message_row, file_name, wanted, renamed=False)
+        _record_file_name(vault_db, message_row, file_name, wanted)
+        return Renamed(message_row, file_name, wanted, renamed=False)
+    with transaction(vault_db):
+        _record_file_name(vault_db, message_row, file_name, wanted, started=True)
+        if os.path.lexists(cur / wanted):
+            raise VaultError(
+                f"{cur / wanted} is taken, so {on_disk} wasn't renamed; mail-archive doctor "
+                "says what the vault holds"
+            )
+        os.rename(cur / on_disk, cur / wanted)
+    fsync_directory(cur)
+    logger.info("Renamed a vault file for its flags: %s is now %s", on_disk, wanted)
+    return Renamed(message_row, file_name, wanted, renamed=True)
+
+
+def _named(cur: Path, base: str) -> str | None:
+    """Find the file in ``cur/`` that a message's name base belongs to, under any flags.
+
+    Args:
+        cur: The folder's ``cur/``.
+        base: The name's :attr:`FileName.base`, such as ``1700000001-5``.
+
+    Returns:
+        The file's name, or None when no plain file there has that base.
+
+    Raises:
+        OSError: If ``cur/`` can't be read, other than not being there.
+    """
+    try:
+        entries = list(os.scandir(cur))
+    except FileNotFoundError, NotADirectoryError:
+        return None
+    for entry in entries:
+        if not entry.is_file(follow_symlinks=False):
+            continue
+        parsed = parse_file_name(entry.name)
+        if parsed is not None and parsed.base == base:
+            return entry.name
+    return None
+
+
+def _record_file_name(
+    vault_db: sqlite3.Connection, message_row: int, was: str, now: str, *, started: bool = False
+) -> None:
+    """Record a vault file's new name, failing rather than write it to the wrong row.
+
+    Args:
+        vault_db: ``vault.db``.
+        message_row: The row.
+        was: The name it records now, which must still be there.
+        now: The name to record.
+        started: Whether a transaction is open already.
+
+    Raises:
+        VaultError: If the row no longer records ``was``.
+        sqlite3.Error: If it can't be written.
+    """
+    with nullcontext() if started else transaction(vault_db):
+        cursor = vault_db.execute(
+            "UPDATE messages SET file_name = ? WHERE id = ? AND file_name = ?",
+            (now, message_row, was),
+        )
+        if cursor.rowcount != 1:
+            raise VaultError(
+                f"vault.db no longer records {was!r} for message {message_row}, so its name "
+                "was left as it is"
+            )
+
+
 # --- Scanning the files -----------------------------------------------------------------------
 
 

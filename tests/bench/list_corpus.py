@@ -152,6 +152,7 @@ def build_corpus(root: Path, *, size: int = SIZE, seed: int = 2026) -> Corpus:
         config_required=True,
         data_dir=data_dir,
         open_session=_no_session,  # type: ignore[arg-type]
+        open_writable_session=_no_session,  # type: ignore[arg-type]
         read_password=_no_session,  # type: ignore[arg-type]
         describe_server=str,  # type: ignore[arg-type]
         passwords=MemoryPasswords(),

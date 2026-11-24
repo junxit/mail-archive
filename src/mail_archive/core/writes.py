@@ -1,0 +1,1432 @@
+"""Server writes: flags, moves, plain deletes, appends, and the undo that reverses them (#9).
+
+Everything here goes through a :class:`~mail_archive.core.imap.WritableSession`, which only its
+own factory opens, so sync and archive can't reach one (D9, invariants 1 and 7). Every write
+names UIDs, and the wire guard refuses a plain ``EXPUNGE``, so no command here can remove a
+message the user didn't name (D9, invariant 2).
+
+**What each write does, in order.**
+
+- :func:`change_flags` opens the folder read-write, checks the UIDVALIDITY the caller read the
+  rows under, sends one ``UID STORE ±FLAGS.SILENT``, writes the new flags to the header cache,
+  and renames the vault file of each copy that has one
+  (:func:`~mail_archive.core.vault.rename_for_flags`, D2). The ``STORE``'s MODSEQ goes into the
+  folder's cached HIGHESTMODSEQ, but only when the cache was in step with the server before the
+  write, so the next sync asks ``CHANGEDSINCE`` for other clients' changes and not for its own.
+- :func:`move_messages` moves mail to another folder. On Gmail a folder other than All Mail,
+  Trash or Spam is a view over a label, so a move between two of those is a label change
+  (``±X-GM-LABELS``) rather than a move (D2); anything touching All Mail, Trash or Spam is a
+  real ``UID MOVE``.
+- :func:`plain_delete` is `#`: the user's explicit choice, which needs no vault copy (D9,
+  invariant 1). It moves the mail to the Trash folder SPECIAL-USE names, records it in the
+  deleted-mail bin (``vault.db``'s ``deleted_mail``, vault migration 0009) with the Trash UID
+  from ``COPYUID``, and puts a copy of the bytes in the vault bin
+  (:func:`mail_archive.core.bin.put_bytes`) when they were cached but never archived. It never
+  touches a vault file. :func:`delete_warning` is what its confirmation says when the message
+  isn't in the vault.
+- :func:`append_message` is ``APPEND``, which the outbox (#18), drafts (#20) and restore (#31)
+  need. It sends the caller's bytes as they are and reports the new UID under UIDPLUS.
+
+**Undo.** Each write returns an :class:`Undoable`, a few :class:`Reversal` records that say
+what to do to put the mail back. :func:`undo` applies them: it opens each folder read-write,
+checks that its UIDVALIDITY is still the one the write saw, and moves or re-flags the message.
+The stack (:class:`UndoStack`) is in memory and goes with the run: undo across restarts is out
+of scope, and a `#` that can't be undone is still written down in the deleted-mail bin.
+
+**What stops a write.** :class:`WriteRefused` says why, in words for the user: the server can't
+move mail, the folder was renumbered since the rows were read, the mail isn't on the server, or
+the server refused. It is never a traceback on the screen; the TUI shows it as a note.
+
+Nothing here imports Textual, and nothing runs on the UI thread (D6). The caller holds
+:func:`~mail_archive.core.vault.vault_lock` around any write that may touch the vault: a flag
+change with a vault copy, and a plain delete. Folder names, subjects and server messages are
+untrusted text (D20).
+
+Typical usage example:
+
+    copy = server_copy(cache, SERVER, row.id)
+    with vault_lock(lock_dir, vault), closing(vault.open_db()) as vault_db:
+        done = change_flags(session, cache, copy, add={"\\Seen"}, vault=vault, vault_db=vault_db)
+    stack.push(done.undo)
+"""
+
+import json
+import logging
+import sqlite3
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
+
+from mail_archive.core import bin as vault_bin
+from mail_archive.core.body_cache import BodyCache
+from mail_archive.core.db import transaction
+from mail_archive.core.imap import ImapCommandError, ImapError, WritableSession
+from mail_archive.core.listing import SERVER, VAULT
+from mail_archive.core.models import AppendResult, normalize_flags
+from mail_archive.core.state import VAULT_SCHEMA
+from mail_archive.core.vault import (
+    MAILDIR,
+    SEPARATOR,
+    Renamed,
+    Vault,
+    VaultError,
+    encode_segment,
+    find_vault_folder,
+    flag_letters,
+    folder_segments,
+    rename_for_flags,
+)
+
+logger = logging.getLogger(__name__)
+
+#: The Gmail folders a message lives in, rather than is labeled with (D2). A move that names
+#: one of them is a real ``UID MOVE``; a move between two label views is a label change.
+GMAIL_LOCATIONS = frozenset({"\\All", "\\Trash", "\\Junk"})
+
+#: What the confirmation of a plain delete says when the vault has no copy (D9, invariant 1).
+NOT_IN_VAULT = "This mail isn't in your vault, so deleting it keeps no copy of your own."
+
+#: What it says when the vault has one.
+IN_VAULT = "Your vault keeps its copy: deleting it takes it off the server only."
+
+
+class WriteRefused(Exception):
+    """A write didn't happen, and the message says why, for the user.
+
+    Nothing was changed on the server, in the header cache or in the vault, unless the message
+    says what was. It can quote a server, so it is untrusted text (D20).
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class MoveFolder:
+    """A folder a move or a delete names, as the sidebar knows it.
+
+    Attributes:
+        name: Its full name, as the server lists it. Untrusted text (D20).
+        delimiter: The server's hierarchy delimiter, or None.
+        special_use: Its SPECIAL-USE attribute, such as ``\\Trash``, or None.
+        label: On Gmail, the X-GM-LABELS label it is a view of
+            (:attr:`mail_archive.core.listing.Source.label`), or None.
+        flag: On Gmail's Starred, the flag it is a view of, or None.
+    """
+
+    name: str
+    delimiter: str | None = None
+    special_use: str | None = None
+    label: str | None = None
+    flag: str | None = None
+
+    @property
+    def location(self) -> bool:
+        """Whether a Gmail message lives in this folder, rather than being labeled with it."""
+        return self.special_use in GMAIL_LOCATIONS
+
+
+@dataclass(frozen=True, slots=True)
+class ServerCopy:
+    """One message on the server, as a list row names it, with what a write needs to record.
+
+    Attributes:
+        row: Its ``server_messages`` row in the header cache.
+        account: The account id.
+        folder: The folder it is in, as sync lists it. Untrusted text (D20).
+        delimiter: That folder's hierarchy delimiter, or None.
+        special_use: That folder's SPECIAL-USE attribute, or None.
+        uidvalidity: The UIDVALIDITY its UID belongs to.
+        uid: Its UID there.
+        flags: Its flags, as the last sync saw them.
+        labels: Its X-GM-LABELS on Gmail, else None.
+        message_id: Its normalized Message-ID, or None.
+        identity: Its identity, or None.
+        gm_msgid: Its X-GM-MSGID on Gmail, else None.
+        size: RFC822.SIZE as the server reported it.
+        internal_date: Its INTERNALDATE, in Unix seconds.
+        subject: Its subject. Untrusted text.
+        from_name: Its sender's name, or None. Untrusted text.
+        from_address: Its sender's address, or None. Untrusted text.
+        vault_row: The ``messages`` row whose file's flags follow this copy, or None. A file
+            that stands for several copies keeps the flags of the folder it was first archived
+            from, so only that folder's copy has a row here (D2).
+        in_vault: Whether the vault holds a copy of this message, by any of the rules state
+            counts copies by.
+    """
+
+    row: int
+    account: str
+    folder: str
+    delimiter: str | None
+    special_use: str | None
+    uidvalidity: int
+    uid: int
+    flags: frozenset[str]
+    labels: frozenset[str] | None
+    message_id: str | None
+    identity: str | None
+    gm_msgid: int | None
+    size: int | None
+    internal_date: int | None
+    subject: str | None
+    from_name: str | None
+    from_address: str | None
+    vault_row: int | None = None
+    in_vault: bool = False
+
+    @property
+    def source(self) -> MoveFolder:
+        """The folder it is in, for a move."""
+        return MoveFolder(self.folder, self.delimiter, self.special_use)
+
+
+@dataclass(frozen=True, slots=True)
+class Reversal:
+    """What :func:`undo` does to put one message back where it was.
+
+    Attributes:
+        account: The account id.
+        folder: The folder to open read-write: where the message is now.
+        uidvalidity: That folder's UIDVALIDITY as the write left it; undo refuses to run once
+            the server has renumbered the folder, since the UID would name another message.
+        uid: The message's UID there.
+        move_to: Where to move it back, or None to leave it where it is.
+        add_flags: Flags to add.
+        remove_flags: Flags to take away.
+        add_labels: Gmail labels to add.
+        remove_labels: Gmail labels to take away.
+        vault_row: The vault file whose name follows the flags, or None.
+        cache_row: The ``server_messages`` row to write the change to, or None.
+        present_again: Whether that row is to read as present again, as after a move or a
+            delete; a flag change never took it out of its folder.
+        deleted_row: The ``deleted_mail`` row to mark undone, or None.
+        bin_entry: The vault bin entry holding the deleted bytes, or None.
+    """
+
+    account: str
+    folder: str
+    uidvalidity: int
+    uid: int
+    move_to: str | None = None
+    add_flags: frozenset[str] = frozenset()
+    remove_flags: frozenset[str] = frozenset()
+    add_labels: frozenset[str] = frozenset()
+    remove_labels: frozenset[str] = frozenset()
+    vault_row: int | None = None
+    cache_row: int | None = None
+    present_again: bool = False
+    deleted_row: int | None = None
+    bin_entry: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Undoable:
+    """One write that ``u`` can reverse.
+
+    Attributes:
+        kind: ``"flags"``, ``"move"`` or ``"delete"``.
+        account: The account whose server the undo writes to.
+        words: What the write did, for a note: ``"Marked it read."``
+        undo_words: What undoing it does: ``"Marked it unread again."``
+        reversals: What to do, one per message. None of them means the write can't be undone,
+            and :attr:`why_not` says why.
+        why_not: Why it can't be undone, for the user, or None when it can.
+    """
+
+    kind: str
+    account: str
+    words: str
+    undo_words: str
+    reversals: tuple[Reversal, ...] = ()
+    why_not: str | None = None
+
+    @property
+    def undoable(self) -> bool:
+        """Whether ``u`` can reverse it."""
+        return bool(self.reversals) and self.why_not is None
+
+
+class UndoStack:
+    """The writes this run can undo, newest last. It lives in memory: undo across restarts is
+    out of scope (#9), and a plain delete is written down in the deleted-mail bin either way.
+
+    One thread uses it at a time, as the TUI's jobs do: a write pushes on its worker, and ``u``
+    pops on the worker it starts.
+
+    Attributes:
+        limit: How many writes it keeps; the oldest are dropped.
+    """
+
+    def __init__(self, limit: int = 100) -> None:
+        """Start an empty stack.
+
+        Args:
+            limit: How many writes to keep.
+
+        Raises:
+            ValueError: If ``limit`` is below 1.
+        """
+        if limit < 1:
+            raise ValueError(f"an undo stack keeps at least one write, not {limit}")
+        self.limit = limit
+        self._steps: list[Undoable] = []
+
+    def __len__(self) -> int:
+        """How many writes it holds."""
+        return len(self._steps)
+
+    @property
+    def last(self) -> Undoable | None:
+        """The newest write it holds, or None when it holds none."""
+        return self._steps[-1] if self._steps else None
+
+    def push(self, step: Undoable) -> None:
+        """Remember a write.
+
+        Args:
+            step: What was written.
+        """
+        self._steps.append(step)
+        del self._steps[: max(0, len(self._steps) - self.limit)]
+
+    def pop(self) -> Undoable | None:
+        """Take the newest write off the stack.
+
+        Returns:
+            It, or None when the stack is empty.
+        """
+        return self._steps.pop() if self._steps else None
+
+    def clear(self) -> None:
+        """Forget every write, as a sync that renumbered a folder makes undo unsafe."""
+        self._steps.clear()
+
+
+@dataclass(frozen=True, slots=True)
+class FlagsChanged:
+    """What :func:`change_flags` did.
+
+    Attributes:
+        uids: The UIDs it stored, ascending.
+        flags: Each UID's flags afterwards.
+        modseqs: The MODSEQs the ``STORE`` reported, empty without CONDSTORE.
+        renamed: The vault files it renamed (D2).
+        undo: How to reverse it.
+    """
+
+    uids: tuple[int, ...]
+    flags: Mapping[int, frozenset[str]]
+    modseqs: Mapping[int, int]
+    renamed: tuple[Renamed, ...]
+    undo: Undoable
+
+
+@dataclass(frozen=True, slots=True)
+class Moved:
+    """What :func:`move_messages` did.
+
+    Attributes:
+        uids: The UIDs it moved, ascending.
+        target: Where they went.
+        how: ``"move"`` for a ``UID MOVE``, ``"copy"`` for the fallback, ``"labels"`` for a
+            Gmail label change.
+        new_uids: Each UID's new UID in the target, from ``COPYUID``; empty when the server
+            sent none, and for a label change, where the UIDs don't change.
+        uidvalidity: The target's UIDVALIDITY, from the same ``COPYUID``; None when there was
+            none, so that it is set exactly when ``new_uids`` holds something.
+        undo: How to reverse it.
+    """
+
+    uids: tuple[int, ...]
+    target: str
+    how: str
+    new_uids: Mapping[int, int]
+    uidvalidity: int | None
+    undo: Undoable
+
+
+@dataclass(frozen=True, slots=True)
+class Deleted:
+    """What :func:`plain_delete` did.
+
+    Attributes:
+        uids: The UIDs it deleted, ascending.
+        trash: The Trash folder they went to.
+        rows: The ``deleted_mail`` rows it wrote, one per message.
+        kept: The vault bin entries it wrote for mail that was cached but never archived.
+        in_vault: How many of the messages the vault holds a copy of.
+        undo: How to reverse it.
+    """
+
+    uids: tuple[int, ...]
+    trash: str
+    rows: tuple[int, ...]
+    kept: tuple[int, ...] = ()
+    in_vault: int = 0
+    undo: Undoable = field(
+        default_factory=lambda: Undoable("delete", "", "", "", (), "nothing was deleted")
+    )
+
+
+def _now() -> datetime:
+    """Tell the time.
+
+    Returns:
+        The current time, in UTC.
+    """
+    return datetime.now(UTC)
+
+
+# --- Finding a row's message on the server ------------------------------------------------------
+
+#: The vault copies that count for a server row, as :mod:`mail_archive.core.state` counts them:
+#: by identity, by provenance, by the archive journal, and for a copy without an identity by
+#: Message-ID and size. Only the second says which file's flags follow this copy (D2).
+_COUNTS = (
+    f"""SELECT 1 FROM {VAULT_SCHEMA}.messages v
+    WHERE :identity IS NOT NULL AND v.account = :account AND v.identity = :identity
+        AND v.missing_since IS NULL LIMIT 1""",  # noqa: S608 - built from constants
+    f"""SELECT 1 FROM {VAULT_SCHEMA}.job_items i JOIN {VAULT_SCHEMA}.jobs j ON j.id = i.job_id
+        JOIN {VAULT_SCHEMA}.messages v ON v.id = i.message
+    WHERE i.folder = :folder AND i.uidvalidity = :uidvalidity AND i.uid = :uid
+        AND i.state = 'done' AND j.account = :account AND v.missing_since IS NULL LIMIT 1""",  # noqa: S608 - built from constants
+    f"""SELECT 1 FROM {VAULT_SCHEMA}.messages v
+    WHERE :message_id IS NOT NULL AND v.account = :account AND v.message_id = :message_id
+        AND v.identity IS NULL AND v.size = :size AND v.missing_since IS NULL LIMIT 1""",  # noqa: S608 - built from constants
+)
+
+#: The ``messages`` row whose file's flags follow a server copy: the copy's own provenance, and
+#: on Gmail the one file kept per X-GM-MSGID (D2).
+_OWN_FILE = f"""SELECT v.id FROM {VAULT_SCHEMA}.messages v
+    JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id
+WHERE vf.account = :account AND vf.name = :folder AND v.uidvalidity = :uidvalidity
+    AND v.uid = :uid AND v.missing_since IS NULL ORDER BY v.id LIMIT 1"""  # noqa: S608
+
+_GMAIL_FILE = f"""SELECT v.id FROM {VAULT_SCHEMA}.messages v
+WHERE :gm_msgid IS NOT NULL AND v.account = :account AND v.gm_msgid = :gm_msgid
+    AND v.missing_since IS NULL LIMIT 1"""  # noqa: S608
+
+
+def server_copy(cache: sqlite3.Connection, kind: int, row_id: int) -> ServerCopy | None:
+    """Find the message a list row stands for on the server, and what writing to it takes.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached
+            (:func:`~mail_archive.core.state.attach_vault`).
+        kind: :data:`~mail_archive.core.listing.SERVER` or
+            :data:`~mail_archive.core.listing.VAULT`.
+        row_id: The row.
+
+    Returns:
+        The copy, or None when the row is gone, or is a vault copy the server has no present
+        copy of: nothing on a server can then be changed for it.
+    """
+    if kind == VAULT:
+        found = cache.execute(
+            f"""SELECT s.id FROM {VAULT_SCHEMA}.messages v
+                JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id
+                JOIN folders f ON f.account = vf.account AND f.name = vf.name
+                JOIN server_messages s ON s.folder_id = f.id AND s.uidvalidity = v.uidvalidity
+                    AND s.uid = v.uid AND s.present = 1
+            WHERE v.id = ?""",  # noqa: S608 - built from constants
+            (row_id,),
+        ).fetchone()
+        if found is None:
+            return None
+        row_id, kind = found[0], SERVER
+    if kind != SERVER:
+        raise ValueError(f"a row is SERVER or VAULT, not {kind!r}")
+    found = cache.execute(
+        "SELECT s.id, s.account, f.name, f.delimiter, f.special_use, s.uidvalidity, s.uid, "
+        "s.flags, s.labels, s.message_id, s.identity, s.gm_msgid, s.size, s.internal_date, "
+        "s.subject, s.from_name, s.from_address "
+        "FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+        "WHERE s.id = ? AND s.present = 1",
+        (row_id,),
+    ).fetchone()
+    if found is None:
+        return None
+    copy = ServerCopy(
+        row=found[0],
+        account=found[1],
+        folder=found[2],
+        delimiter=found[3],
+        special_use=found[4],
+        uidvalidity=found[5],
+        uid=found[6],
+        flags=_flags(found[7]),
+        labels=None if found[8] is None else _flags(found[8]),
+        message_id=found[9],
+        identity=found[10],
+        gm_msgid=found[11],
+        size=found[12],
+        internal_date=found[13],
+        subject=found[14],
+        from_name=found[15],
+        from_address=found[16],
+    )
+    values = {
+        "account": copy.account,
+        "folder": copy.folder,
+        "uidvalidity": copy.uidvalidity,
+        "uid": copy.uid,
+        "identity": copy.identity,
+        "message_id": copy.message_id,
+        "gm_msgid": copy.gm_msgid,
+        "size": copy.size,
+    }
+    own = cache.execute(_GMAIL_FILE if copy.gm_msgid is not None else _OWN_FILE, values).fetchone()
+    in_vault = own is not None or any(
+        cache.execute(statement, values).fetchone() is not None for statement in _COUNTS
+    )
+    return replace(copy, vault_row=None if own is None else own[0], in_vault=in_vault)
+
+
+def _flags(value: str | None) -> frozenset[str]:
+    """Read a JSON array of flags or labels from the cache, never failing on bad JSON.
+
+    Args:
+        value: The column's value.
+
+    Returns:
+        The flags, normalized; empty for anything that can't be read.
+    """
+    try:
+        found = json.loads(value or "[]")
+    except ValueError:
+        return frozenset()
+    if not isinstance(found, list):
+        return frozenset()
+    return normalize_flags(str(flag) for flag in found)
+
+
+def delete_warning(in_vault: bool) -> str:
+    """Say what a plain delete's confirmation must say about the vault (D9, invariant 1).
+
+    Args:
+        in_vault: Whether the vault holds a copy of the message, as its row's state says.
+
+    Returns:
+        :data:`NOT_IN_VAULT` when the vault has no copy, else :data:`IN_VAULT`.
+    """
+    return IN_VAULT if in_vault else NOT_IN_VAULT
+
+
+# --- Flags --------------------------------------------------------------------------------------
+
+
+def change_flags(
+    session: WritableSession,
+    cache: sqlite3.Connection,
+    copies: Sequence[ServerCopy],
+    *,
+    add: Iterable[str] = (),
+    remove: Iterable[str] = (),
+    vault: Vault | None = None,
+    vault_db: sqlite3.Connection | None = None,
+) -> FlagsChanged:
+    """Add or take away flags on messages of one folder, and keep the vault's names in step.
+
+    Args:
+        session: A writable session on the account's server.
+        cache: The header cache, with ``vault.db`` attached.
+        copies: The messages, all of one account and folder, from :func:`server_copy`.
+        add: Flags to add, such as ``\\Seen``.
+        remove: Flags to take away.
+        vault: The vault, to rename the files of the copies that have one; None renames none.
+        vault_db: ``vault.db``, with the caller holding the vault's lock.
+
+    Returns:
+        What it did, and how to undo it.
+
+    Raises:
+        ValueError: If ``copies`` is empty, names more than one folder, or ``add`` and
+            ``remove`` share a flag or are both empty.
+        WriteRefused: If the server renumbered the folder since the rows were read, or it
+            refused the write. Nothing was changed.
+    """
+    folder, uids = _one_folder(copies)
+    added, removed = _one_change(add, remove)
+    account = copies[0].account
+    _open(session, folder, copies[0].uidvalidity)
+    stored: Mapping[int, int] = {}
+    try:
+        if added:
+            stored = dict(session.store_flags(uids, added, add=True).modseqs)
+        if removed:
+            stored = {**stored, **session.store_flags(uids, removed, add=False).modseqs}
+    except ImapError as error:
+        raise WriteRefused(f"the server refused the change: {error}") from None
+    now = {copy.uid: (copy.flags | added) - removed for copy in copies}
+    _write_flags(cache, copies, now, stored)
+    renamed = _rename(vault, vault_db, copies, now)
+    return FlagsChanged(
+        uids=uids,
+        flags=now,
+        modseqs=stored,
+        renamed=renamed,
+        undo=Undoable(
+            kind="flags",
+            account=account,
+            words=_flag_words(added, removed, len(uids)),
+            undo_words=_flag_words(removed, added, len(uids)),
+            reversals=tuple(
+                Reversal(
+                    account=account,
+                    folder=folder,
+                    uidvalidity=copy.uidvalidity,
+                    uid=copy.uid,
+                    add_flags=copy.flags & removed,
+                    remove_flags=added - copy.flags,
+                    vault_row=copy.vault_row,
+                    cache_row=copy.row,
+                )
+                for copy in copies
+            ),
+        ),
+    )
+
+
+def _flag_words(added: frozenset[str], removed: frozenset[str], count: int) -> str:
+    """Say what a flag change did, in words the TUI shows.
+
+    Args:
+        added: The flags added.
+        removed: The flags taken away.
+        count: How many messages.
+
+    Returns:
+        The words, such as ``"Marked read"``.
+    """
+    what = "it" if count == 1 else f"{count:,} messages"
+    if added == {"\\Seen"} and not removed:
+        return f"Marked {what} read"
+    if removed == {"\\Seen"} and not added:
+        return f"Marked {what} unread"
+    if added == {"\\Flagged"} and not removed:
+        return f"Starred {what}"
+    if removed == {"\\Flagged"} and not added:
+        return f"Unstarred {what}"
+    return f"Changed the flags of {what}"
+
+
+def _write_flags(
+    cache: sqlite3.Connection,
+    copies: Sequence[ServerCopy],
+    now: Mapping[int, frozenset[str]],
+    modseqs: Mapping[int, int],
+) -> None:
+    """Write new flags to the header cache, so the list shows them without waiting for a sync.
+
+    The folder's cached HIGHESTMODSEQ takes the ``STORE``'s greatest MODSEQ, but only while the
+    cache was in step with the server before the write: otherwise another client's change with
+    a smaller mod-sequence would be skipped by the next ``CHANGEDSINCE``.
+
+    Args:
+        cache: The header cache.
+        copies: The messages.
+        now: Each UID's flags afterwards.
+        modseqs: The MODSEQs the ``STORE`` reported.
+    """
+    rows = [
+        {"id": copy.row, "flags": json.dumps(sorted(now[copy.uid]))}
+        for copy in copies
+        if copy.uid in now
+    ]
+    highest = max(modseqs.values()) if modseqs else None
+    with transaction(cache):
+        cache.executemany("UPDATE server_messages SET flags = :flags WHERE id = :id", rows)
+        if highest is not None:
+            cache.execute(
+                "UPDATE folders SET highest_modseq = ? WHERE account = ? AND name = ? "
+                "AND highest_modseq IS NOT NULL AND highest_modseq < ? AND stale = 0",
+                (highest, copies[0].account, copies[0].folder, highest),
+            )
+
+
+def _rename(
+    vault: Vault | None,
+    vault_db: sqlite3.Connection | None,
+    copies: Sequence[ServerCopy],
+    now: Mapping[int, frozenset[str]],
+) -> tuple[Renamed, ...]:
+    """Rename each copy's vault file so its letters match its flags (D2).
+
+    A file that can't be renamed is logged and left: the flags are the server's, and the next
+    sync or ``doctor`` says so. The write itself has happened already.
+
+    Args:
+        vault: The vault, or None to rename nothing.
+        vault_db: ``vault.db``.
+        copies: The messages.
+        now: Each UID's flags afterwards.
+
+    Returns:
+        What was renamed.
+    """
+    if vault is None or vault_db is None:
+        return ()
+    done: list[Renamed] = []
+    for copy in copies:
+        if copy.vault_row is None or copy.uid not in now:
+            continue
+        try:
+            renamed = rename_for_flags(vault, vault_db, copy.vault_row, now[copy.uid])
+        except (VaultError, OSError, sqlite3.Error) as error:
+            logger.warning(
+                "couldn't rename the vault file of message %d for its flags: %s",
+                copy.vault_row,
+                error,
+            )
+            continue
+        if renamed is not None:
+            done.append(renamed)
+    return tuple(done)
+
+
+def flags_for_vault(
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    cache: sqlite3.Connection,
+    account: str,
+    changes: Iterable[tuple[str, int, int, Iterable[str]]],
+) -> tuple[Renamed, ...]:
+    """Rename vault files for flag changes a sync found, such as ones made in webmail (D2, #9).
+
+    The caller holds the vault's lock. A file that can't be renamed is logged and left, as in
+    a write's own rename.
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``.
+        cache: The header cache, with ``vault.db`` attached, which says which copy has a file.
+        account: The account id.
+        changes: ``(folder, uidvalidity, uid, flags)`` for each message whose flags changed.
+
+    Returns:
+        What was renamed.
+    """
+    done: list[Renamed] = []
+    for folder, uidvalidity, uid, flags in changes:
+        values = {
+            "account": account,
+            "folder": folder,
+            "uidvalidity": uidvalidity,
+            "uid": uid,
+            "gm_msgid": None,
+        }
+        own = cache.execute(_OWN_FILE, values).fetchone()
+        if own is None:
+            continue
+        try:
+            renamed = rename_for_flags(vault, vault_db, own[0], flags)
+        except (VaultError, OSError, sqlite3.Error) as error:
+            logger.warning("couldn't rename the vault file of message %d: %s", own[0], error)
+            continue
+        if renamed is not None:
+            done.append(renamed)
+    return tuple(done)
+
+
+# --- Moving -------------------------------------------------------------------------------------
+
+
+def move_messages(
+    session: WritableSession,
+    cache: sqlite3.Connection,
+    copies: Sequence[ServerCopy],
+    target: MoveFolder,
+    *,
+    source: MoveFolder | None = None,
+) -> Moved:
+    """Move messages of one folder into another, or change their Gmail labels (D2).
+
+    Args:
+        session: A writable session on the account's server.
+        cache: The header cache.
+        copies: The messages, all of one account and folder.
+        target: Where they go.
+        source: The folder they are in, when the caller knows its Gmail label; None takes the
+            name and SPECIAL-USE the copies carry.
+
+    Returns:
+        What it did, and how to undo it.
+
+    Raises:
+        ValueError: If ``copies`` is empty or names more than one folder.
+        WriteRefused: If the target is the folder they are in, the server can't move mail, it
+            renumbered the folder since the rows were read, or it refused the write.
+    """
+    folder, uids = _one_folder(copies)
+    here = source if source is not None else copies[0].source
+    if target.name == folder:
+        raise WriteRefused("that is the folder it is in already, so nothing was moved.")
+    gmail = "X-GM-EXT-1" in session.capabilities()
+    by_label = gmail and not here.location and not target.location
+    if not by_label and (why := session.why_no_move()) is not None:
+        raise WriteRefused(why)
+    _open(session, folder, copies[0].uidvalidity)
+    account = copies[0].account
+    words = f"Moved {'it' if len(uids) == 1 else f'{len(uids):,} messages'} to {target.name}"
+    back = f"Moved {'it' if len(uids) == 1 else 'them'} back to {folder}"
+    if by_label:
+        back_again = _relabel(session, uids, here, target)
+        _mark_moved(cache, copies, present=not _leaves(here, target))
+        return Moved(
+            uids=uids,
+            target=target.name,
+            how="labels",
+            new_uids={},
+            uidvalidity=None,
+            undo=Undoable(
+                kind="move",
+                account=account,
+                words=words,
+                undo_words=back,
+                # The labels were stored in the folder the rows are synced from, All Mail,
+                # where a Gmail message lives and keeps its UID (D2); the label views have
+                # UIDs of their own, which no reply named, so the undo works here.
+                reversals=tuple(
+                    Reversal(
+                        account=account,
+                        folder=folder,
+                        uidvalidity=copy.uidvalidity,
+                        uid=copy.uid,
+                        cache_row=copy.row,
+                        present_again=True,
+                        **back_again,
+                    )
+                    for copy in copies
+                ),
+            ),
+        )
+    try:
+        result = session.move(uids, target.name)
+    except ImapError as error:
+        raise WriteRefused(f"the server refused the move: {error}") from None
+    new_uids = dict(result.copied.uids) if result.copied is not None else {}
+    # Only the messages the move really moved leave the folder's list: on a server without
+    # MOVE, one its UID COPY didn't name is still where it was (D9, invariant 1).
+    moved = [copy for copy in copies if copy.uid in set(result.uids)]
+    _mark_moved(cache, moved, present=False)
+    reversals = (
+        tuple(
+            Reversal(
+                account=account,
+                folder=target.name,
+                uidvalidity=result.copied.uidvalidity,
+                uid=new_uids[copy.uid],
+                move_to=folder,
+                cache_row=copy.row,
+                present_again=True,
+            )
+            for copy in moved
+            if copy.uid in new_uids
+        )
+        if result.copied is not None
+        else ()
+    )
+    # Undo puts back all of it or none: a partial map would leave the user guessing.
+    whole = len(reversals) == len(moved) and len(moved) == len(copies)
+    return Moved(
+        uids=tuple(result.uids),
+        target=target.name,
+        how=result.how,
+        new_uids=new_uids,
+        uidvalidity=None if result.copied is None else result.copied.uidvalidity,
+        undo=Undoable(
+            kind="move",
+            account=account,
+            words=words,
+            undo_words=back,
+            reversals=reversals if whole else (),
+            why_not=None if whole and reversals else _NO_COPYUID,
+        ),
+    )
+
+
+#: Why a move or a delete can't be undone: the server said nothing about where the mail went.
+_NO_COPYUID = (
+    "the server didn't say which UIDs the mail got where it went, so there is nothing to put "
+    "back by UID; it is in the folder it was moved to"
+)
+
+
+def _relabel(
+    session: WritableSession, uids: tuple[int, ...], here: MoveFolder, target: MoveFolder
+) -> dict[str, frozenset[str]]:
+    """Move Gmail mail between two label views, with ``±X-GM-LABELS`` (D2).
+
+    The target's label goes on before the source's comes off, so the mail is never listed in
+    neither folder, not even for the moment between the two commands. Gmail's Starred folder
+    is a view of the ``\\Flagged`` flag rather than of a label, so it is moved into and out of
+    with a flag store.
+
+    Args:
+        session: The session, with the folder the rows are synced from open for writing.
+        uids: The UIDs.
+        here: The folder the mail is in.
+        target: Where it goes.
+
+    Returns:
+        What undo must do to put the labels and flags back: the reverse of what was stored,
+        as :class:`Reversal`'s keyword arguments.
+
+    Raises:
+        WriteRefused: If the server refused a store.
+    """
+    removed = frozenset({here.label} if here.label else ())
+    added = frozenset({target.label} if target.label else ())
+    flagged = frozenset({target.flag} if target.flag else ())
+    unflagged = frozenset({here.flag} if here.flag else ())
+    try:
+        if added:
+            session.store_labels(uids, added, add=True)
+        if flagged:
+            session.store_flags(uids, flagged, add=True)
+        if removed:
+            session.store_labels(uids, removed, add=False)
+        if unflagged:
+            session.store_flags(uids, unflagged, add=False)
+    except ImapError as error:
+        raise WriteRefused(f"the server refused the label change: {error}") from None
+    return {
+        "add_labels": removed,
+        "remove_labels": added,
+        "add_flags": unflagged,
+        "remove_flags": flagged,
+    }
+
+
+def _leaves(here: MoveFolder, target: MoveFolder) -> bool:
+    """Whether a Gmail label change takes the mail out of the folder it was listed in.
+
+    Args:
+        here: The folder it was in.
+        target: Where it goes.
+
+    Returns:
+        True when the label or flag that listed it there is taken away.
+    """
+    return bool(here.label or here.flag) and (here.label, here.flag) != (
+        target.label,
+        target.flag,
+    )
+
+
+def _mark_moved(cache: sqlite3.Connection, copies: Sequence[ServerCopy], *, present: bool) -> None:
+    """Take the moved messages out of the folder's list, or leave them in it.
+
+    Args:
+        cache: The header cache.
+        copies: The messages.
+        present: Whether the folder still lists them, as a Gmail label change that keeps the
+            source label does.
+    """
+    if present:
+        return
+    with transaction(cache):
+        cache.executemany(
+            "UPDATE server_messages SET present = 0 WHERE id = ?",
+            [(copy.row,) for copy in copies],
+        )
+
+
+# --- Plain delete -------------------------------------------------------------------------------
+
+
+def plain_delete(
+    session: WritableSession,
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    copies: Sequence[ServerCopy],
+    trash: MoveFolder,
+    *,
+    bodies: BodyCache | None = None,
+    now: datetime | None = None,
+) -> Deleted:
+    """Delete mail the user chose to delete: to Trash, and into the deleted-mail bin (D9).
+
+    No vault copy is needed, and no vault file is touched. The caller holds the vault's lock.
+
+    Args:
+        session: A writable session on the account's server.
+        cache: The header cache, with ``vault.db`` attached.
+        vault: The vault, for the deleted-mail bin's records and copies.
+        vault_db: ``vault.db``.
+        copies: The messages, all of one account and folder.
+        trash: The Trash folder, as SPECIAL-USE names it.
+        bodies: The On Demand cache, whose bytes are copied to the vault bin for mail that was
+            never archived; None copies none.
+        now: When it is deleted; the current time when None.
+
+    Returns:
+        What it did, and how to undo it.
+
+    Raises:
+        ValueError: If ``copies`` is empty or names more than one folder.
+        WriteRefused: If the mail is in Trash already, the server can't move mail, it
+            renumbered the folder since the rows were read, or it refused the move.
+    """
+    folder, _ = _one_folder(copies)
+    moment = now or _now()
+    when = int(moment.timestamp())
+    moved = move_messages(session, cache, copies, trash)
+    # Only what the move really moved is written down: on a server without MOVE, a message its
+    # UID COPY didn't name is still in its folder, so nothing says it was deleted.
+    gone = [copy for copy in copies if copy.uid in set(moved.uids)]
+    # Now that the mail has left the folder, so a move the server refuses leaves no entry
+    # behind. The bytes are in the On Demand cache, on this machine, so the move doesn't
+    # take them away.
+    kept = _keep_bytes(vault, vault_db, gone, bodies, now=moment)
+    rows = _record_deletes(vault_db, gone, trash, moved, kept, when)
+    reversals = tuple(
+        replace(
+            reversal,
+            deleted_row=rows.get(reversal.uid),
+            bin_entry=kept.get(_uid_of(gone, reversal)),
+        )
+        for reversal in moved.undo.reversals
+    )
+    count = "it" if len(gone) == 1 else f"{len(gone):,} messages"
+    return Deleted(
+        uids=tuple(moved.uids),
+        trash=trash.name,
+        rows=tuple(rows.values()),
+        kept=tuple(kept.values()),
+        in_vault=sum(1 for copy in gone if copy.in_vault),
+        undo=Undoable(
+            kind="delete",
+            account=copies[0].account,
+            words=f"Deleted {count}: it is in {trash.name}",
+            undo_words=f"Put {count} back in {folder}",
+            reversals=reversals,
+            why_not=moved.undo.why_not,
+        ),
+    )
+
+
+def _uid_of(copies: Sequence[ServerCopy], reversal: Reversal) -> int:
+    """Find the UID a reversal's message had before it was moved.
+
+    Args:
+        copies: The messages.
+        reversal: The reversal, whose UID is the one in Trash.
+
+    Returns:
+        The old UID, or 0 when none matches, which keeps the lookup harmless.
+    """
+    for copy in copies:
+        if copy.row == reversal.cache_row:
+            return copy.uid
+    return 0
+
+
+def _keep_bytes(
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    copies: Sequence[ServerCopy],
+    bodies: BodyCache | None,
+    *,
+    now: datetime,
+) -> dict[int, int]:
+    """Copy into the vault bin the bytes of mail that was cached but never archived (#33).
+
+    Mail already in the vault keeps its vault file, so nothing is copied for it. Bytes that
+    aren't cached can't be copied: the delete is the user's choice either way (D9).
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``.
+        copies: The messages.
+        bodies: The On Demand cache, or None.
+        now: When the entries are made.
+
+    Returns:
+        Each UID's vault bin entry, for those that got one.
+    """
+    if bodies is None:
+        return {}
+    kept: dict[int, int] = {}
+    for copy in copies:
+        if copy.in_vault:
+            continue
+        data = bodies.get(copy.account, copy.folder, copy.uidvalidity, copy.uid)
+        if data is None:
+            continue
+        path = _bin_path(vault, vault_db, copy)
+        try:
+            entry = vault_bin.put_bytes(
+                vault,
+                vault_db,
+                data,
+                path=path,
+                reason=vault_bin.Reason.DELETED,
+                note={
+                    "account": copy.account,
+                    "folder": copy.folder,
+                    "uidvalidity": copy.uidvalidity,
+                    "uid": copy.uid,
+                    "flags": sorted(copy.flags),
+                },
+                now=now,
+            )
+        except (vault_bin.BinError, VaultError, OSError, sqlite3.Error) as error:
+            logger.warning("couldn't keep a copy of deleted mail in the vault bin: %s", error)
+            continue
+        kept[copy.uid] = entry.id
+    return kept
+
+
+def _bin_path(vault: Vault, vault_db: sqlite3.Connection, copy: ServerCopy) -> str:
+    """Say where a deleted message's copy belongs in the vault, for its bin entry.
+
+    It is the path the message would have been archived to: the folder's recorded directory
+    where ``vault.db`` has one, else the directory its name encodes to (D2).
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``.
+        copy: The message.
+
+    Returns:
+        The path, relative to the vault, with ``/`` between levels.
+    """
+    folder_id = find_vault_folder(vault_db, copy.account, copy.folder, copy.delimiter)
+    path: str | None = None
+    if folder_id is not None:
+        found = vault_db.execute("SELECT path FROM folders WHERE id = ?", (folder_id,)).fetchone()
+        path = None if found is None else found[0]
+    if path is None:
+        try:
+            segments = folder_segments(copy.folder, copy.delimiter)
+        except ValueError:
+            segments = (copy.folder,)
+        path = "/".join(encode_segment(segment) for segment in segments)
+    name = f"{copy.uidvalidity}-{copy.uid}{SEPARATOR}2,{flag_letters(copy.flags)}.eml"
+    return "/".join((MAILDIR, copy.account, path, "cur", name))
+
+
+def _record_deletes(
+    vault_db: sqlite3.Connection,
+    copies: Sequence[ServerCopy],
+    trash: MoveFolder,
+    moved: Moved,
+    kept: Mapping[int, int],
+    when: int,
+) -> dict[int, int]:
+    """Write a deleted-mail row for each message, with the Trash UID from ``COPYUID``.
+
+    Args:
+        vault_db: ``vault.db``.
+        copies: The messages.
+        trash: The Trash folder.
+        moved: What the move did.
+        kept: Each UID's vault bin entry.
+        when: When they were deleted, in Unix seconds.
+
+    Returns:
+        Each UID's ``deleted_mail`` row.
+    """
+    rows: dict[int, int] = {}
+    with transaction(vault_db):
+        for copy in copies:
+            new_uid = moved.new_uids.get(copy.uid)
+            cursor = vault_db.execute(
+                """INSERT INTO deleted_mail (
+                    account, folder, uidvalidity, uid, message_id, identity, gm_msgid, flags,
+                    subject, from_name, from_address, internal_date, size, deleted_at,
+                    trash_folder, trash_uidvalidity, trash_uid, bin_entry, in_vault
+                ) VALUES (
+                    :account, :folder, :uidvalidity, :uid, :message_id, :identity, :gm_msgid,
+                    :flags, :subject, :from_name, :from_address, :internal_date, :size,
+                    :deleted_at, :trash_folder, :trash_uidvalidity, :trash_uid, :bin_entry,
+                    :in_vault
+                )""",
+                {
+                    "account": copy.account,
+                    "folder": copy.folder,
+                    "uidvalidity": copy.uidvalidity,
+                    "uid": copy.uid,
+                    "message_id": copy.message_id,
+                    "identity": copy.identity,
+                    "gm_msgid": copy.gm_msgid,
+                    "flags": json.dumps(sorted(copy.flags)),
+                    "subject": copy.subject,
+                    "from_name": copy.from_name,
+                    "from_address": copy.from_address,
+                    "internal_date": copy.internal_date,
+                    "size": copy.size,
+                    "deleted_at": when,
+                    "trash_folder": trash.name,
+                    "trash_uidvalidity": None if new_uid is None else moved.uidvalidity,
+                    "trash_uid": new_uid,
+                    "bin_entry": kept.get(copy.uid),
+                    "in_vault": int(copy.in_vault),
+                },
+            )
+            if cursor.lastrowid is not None:
+                rows[new_uid if new_uid is not None else copy.uid] = cursor.lastrowid
+    return rows
+
+
+# --- APPEND -------------------------------------------------------------------------------------
+
+
+def append_message(
+    session: WritableSession,
+    folder: str,
+    raw: bytes,
+    *,
+    flags: Iterable[str] = (),
+    internal_date: datetime | None = None,
+) -> AppendResult:
+    """Add a message to a server folder, for the outbox (#18), drafts (#20) and restore (#31).
+
+    The bytes go to the server as they are, so what it holds is what the caller passed.
+
+    Args:
+        session: A writable session on the account's server.
+        folder: The folder to add it to.
+        raw: The message's bytes, with CRLF line endings.
+        flags: The flags to give it.
+        internal_date: The INTERNALDATE to give it, which must have a time zone.
+
+    Returns:
+        The new UID, under UIDPLUS.
+
+    Raises:
+        ValueError: If the bytes or the date can't be sent.
+        WriteRefused: If the server refused the append.
+    """
+    try:
+        return session.append(folder, raw, flags=flags, internal_date=internal_date)
+    except ImapError as error:
+        raise WriteRefused(f"the server refused to add the message to {folder}: {error}") from None
+
+
+# --- Undo ---------------------------------------------------------------------------------------
+
+
+def undo(
+    session: WritableSession,
+    cache: sqlite3.Connection,
+    step: Undoable,
+    *,
+    vault: Vault | None = None,
+    vault_db: sqlite3.Connection | None = None,
+    now: datetime | None = None,
+) -> str:
+    """Reverse one write: the newest on the stack.
+
+    Each reversal opens its folder read-write and checks that its UIDVALIDITY is the one the
+    write saw: a folder the server renumbered since is refused, because the UID would name
+    another message.
+
+    Args:
+        session: A writable session on the account's server.
+        cache: The header cache.
+        step: What to reverse, from :meth:`UndoStack.pop`.
+        vault: The vault, to rename files a flag change renamed; None renames none.
+        vault_db: ``vault.db``, with the caller holding the vault's lock.
+        now: When it was undone; the current time when None.
+
+    Returns:
+        What it did, for a note.
+
+    Raises:
+        WriteRefused: If it can't be undone, or the server refused. Each reversal is all or
+            nothing; a later one that fails leaves the ones before it done, and says so.
+    """
+    if not step.undoable:
+        raise WriteRefused(step.why_not or "there is nothing to undo.")
+    done = 0
+    for reversal in step.reversals:
+        try:
+            _reverse(session, cache, reversal, vault, vault_db, now or _now())
+        except WriteRefused as error:
+            if done:
+                raise WriteRefused(f"{error} {done:,} of them were put back.") from None
+            raise
+        done += 1
+    return f"{step.undo_words}."
+
+
+def _reverse(
+    session: WritableSession,
+    cache: sqlite3.Connection,
+    reversal: Reversal,
+    vault: Vault | None,
+    vault_db: sqlite3.Connection | None,
+    now: datetime,
+) -> None:
+    """Apply one reversal.
+
+    Args:
+        session: The session.
+        cache: The header cache.
+        reversal: What to do.
+        vault: The vault, or None.
+        vault_db: ``vault.db``, or None.
+        now: When it was undone.
+
+    Raises:
+        WriteRefused: If the folder was renumbered, or the server refused.
+    """
+    _open(session, reversal.folder, reversal.uidvalidity)
+    try:
+        if reversal.add_labels:
+            session.store_labels([reversal.uid], reversal.add_labels, add=True)
+        if reversal.remove_labels:
+            session.store_labels([reversal.uid], reversal.remove_labels, add=False)
+        if reversal.add_flags:
+            session.store_flags([reversal.uid], reversal.add_flags, add=True)
+        if reversal.remove_flags:
+            session.store_flags([reversal.uid], reversal.remove_flags, add=False)
+        if reversal.move_to is not None:
+            session.move([reversal.uid], reversal.move_to)
+    except ImapError as error:
+        raise WriteRefused(f"the server refused to put it back: {error}") from None
+    _undo_records(cache, reversal, vault, vault_db, now)
+
+
+def _undo_records(
+    cache: sqlite3.Connection,
+    reversal: Reversal,
+    vault: Vault | None,
+    vault_db: sqlite3.Connection | None,
+    now: datetime,
+) -> None:
+    """Bring the cache, the vault's names and the deleted-mail bin back in step after an undo.
+
+    The flags go into the cache as a flag change writes them, so the list shows the undo at
+    once, and the vault file is renamed to the flags that are now the server's.
+
+    Args:
+        cache: The header cache.
+        reversal: What was undone.
+        vault: The vault, or None.
+        vault_db: ``vault.db``, or None.
+        now: When it was undone.
+    """
+    flags = _undo_flags(cache, reversal)
+    if reversal.cache_row is not None:
+        # The UID it has in the folder it is back in is the server's to give: a sync reads the
+        # row again. Until then the folder lists it, so the list doesn't lose it.
+        with transaction(cache):
+            if flags is not None:
+                cache.execute(
+                    "UPDATE server_messages SET flags = ? WHERE id = ?",
+                    (json.dumps(sorted(flags)), reversal.cache_row),
+                )
+            if reversal.present_again:
+                cache.execute(
+                    "UPDATE server_messages SET present = 1 WHERE id = ?", (reversal.cache_row,)
+                )
+    if vault is None or vault_db is None:
+        return
+    if reversal.vault_row is not None and flags is not None:
+        try:
+            rename_for_flags(vault, vault_db, reversal.vault_row, flags)
+        except (VaultError, OSError, sqlite3.Error) as error:
+            logger.warning("couldn't rename a vault file after an undo: %s", error)
+    if reversal.deleted_row is not None:
+        with transaction(vault_db):
+            vault_db.execute(
+                "UPDATE deleted_mail SET undone_at = ? WHERE id = ? AND undone_at IS NULL",
+                (int(now.timestamp()), reversal.deleted_row),
+            )
+
+
+def _undo_flags(cache: sqlite3.Connection, reversal: Reversal) -> frozenset[str] | None:
+    """The flags a message has once a reversal has put them back.
+
+    Args:
+        cache: The header cache.
+        reversal: What was undone.
+
+    Returns:
+        The cache's flags for the row, with the reversal's change applied; None when the
+        reversal changed no flags, or the cache no longer has the row.
+    """
+    if reversal.cache_row is None or not (reversal.add_flags or reversal.remove_flags):
+        return None
+    found = cache.execute(
+        "SELECT flags FROM server_messages WHERE id = ?", (reversal.cache_row,)
+    ).fetchone()
+    if found is None:
+        return None
+    return (_flags(found[0]) | reversal.add_flags) - reversal.remove_flags
+
+
+# --- Shared checks ------------------------------------------------------------------------------
+
+
+def _one_folder(copies: Sequence[ServerCopy]) -> tuple[str, tuple[int, ...]]:
+    """Check that some messages are all of one account, folder and UIDVALIDITY.
+
+    Args:
+        copies: The messages.
+
+    Returns:
+        Their folder, and their UIDs, ascending without repeats.
+
+    Raises:
+        ValueError: If there are none, or they aren't all of one folder.
+    """
+    if not copies:
+        raise ValueError("a write needs at least one message")
+    first = copies[0]
+    for copy in copies:
+        if (copy.account, copy.folder, copy.uidvalidity) != (
+            first.account,
+            first.folder,
+            first.uidvalidity,
+        ):
+            raise ValueError("a write works on one account's folder, under one UIDVALIDITY")
+    return first.folder, tuple(sorted({copy.uid for copy in copies}))
+
+
+def _one_change(add: Iterable[str], remove: Iterable[str]) -> tuple[frozenset[str], frozenset[str]]:
+    """Check a flag change.
+
+    Args:
+        add: The flags to add.
+        remove: The flags to take away.
+
+    Returns:
+        Them, normalized.
+
+    Raises:
+        ValueError: If both are empty, or a flag is in both.
+    """
+    added, removed = normalize_flags(add), normalize_flags(remove)
+    if not added and not removed:
+        raise ValueError("a flag change adds or takes away at least one flag")
+    if shared := added & removed:
+        raise ValueError(f"a flag change can't both add and take away {', '.join(sorted(shared))}")
+    return added, removed
+
+
+def _open(session: WritableSession, folder: str, uidvalidity: int) -> None:
+    """Open a folder read-write, and refuse to write once the server has renumbered it.
+
+    Args:
+        session: The session.
+        folder: The folder.
+        uidvalidity: The UIDVALIDITY the caller's UIDs belong to.
+
+    Raises:
+        WriteRefused: If the folder can't be opened read-write, or its UIDVALIDITY has
+            changed. Nothing is written.
+    """
+    try:
+        info = session.select(folder)
+    except ImapCommandError as error:
+        raise WriteRefused(f"the server wouldn't open {folder} for writing: {error}") from None
+    except ImapError as error:
+        raise WriteRefused(f"the server can't be reached: {error}") from None
+    if info.uidvalidity != uidvalidity:
+        raise WriteRefused(
+            f"the server renumbered {folder} since this mail was listed, so its UIDs may name "
+            "other messages now; sync, then try again."
+        )

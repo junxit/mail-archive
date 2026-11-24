@@ -114,6 +114,7 @@ _SETTINGS = (
     "sync_minutes",
     "thread_order",
     "bin_retention_days",
+    "mark_read_on_open",
 )
 
 type ThreadOrder = Literal["oldest", "newest"]
@@ -236,6 +237,9 @@ class Config:
             expanded conversation: ``oldest`` first, or ``newest`` first.
         bin_retention_days: How many days the vault bin keeps a file before it is purged
             (#33).
+        mark_read_on_open: Whether opening a message sets ``\\Seen`` on the server, as other
+            mail clients do (D21, #9). On by default; false leaves the server alone, and a
+            message read here stays unread there.
         warnings: Problems worth telling the user about that don't stop the app.
     """
 
@@ -250,6 +254,7 @@ class Config:
     sync_minutes: int = DEFAULT_SYNC_MINUTES
     thread_order: ThreadOrder = "oldest"
     bin_retention_days: int = DEFAULT_BIN_RETENTION_DAYS
+    mark_read_on_open: bool = True
     warnings: tuple[str, ...] = ()
 
     @property
@@ -971,6 +976,7 @@ def _from_data(
         bin_retention_days=_bin_retention_days(
             data.get("bin_retention_days", DEFAULT_BIN_RETENTION_DAYS), path
         ),
+        mark_read_on_open=_boolean(data.get("mark_read_on_open", True), path, "mark_read_on_open"),
     )
 
 
@@ -985,8 +991,13 @@ def _choice(value: object, path: Path, key: str) -> str:
 
 
 def _prefer_html(value: object, path: Path) -> bool:
+    return _boolean(value, path, "prefer_html")
+
+
+def _boolean(value: object, path: Path, key: str) -> bool:
+    """Check a setting that takes true or false."""
     if not isinstance(value, bool):
-        raise ConfigError(path, "prefer_html", f"must be true or false, not {_kind(value)}")
+        raise ConfigError(path, key, f"must be true or false, not {_kind(value)}")
     return value
 
 

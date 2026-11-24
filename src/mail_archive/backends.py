@@ -32,7 +32,7 @@ from typing import Protocol
 
 from mail_archive.autodetect import Lookups
 from mail_archive.config import Account
-from mail_archive.core.imap import ImapSession
+from mail_archive.core.imap import ImapSession, WritableSession
 
 
 class SessionOpener(Protocol):
@@ -54,6 +54,30 @@ class SessionOpener(Protocol):
         Raises:
             ImapError: If the server can't be reached or refuses the login.
             CredentialError: If the account's own password can't be had.
+        """
+        ...
+
+
+class WritableSessionOpener(Protocol):
+    """How a run logs in to change mail: :attr:`Backends.open_writable_session` (#9).
+
+    It is a factory of its own, apart from :class:`SessionOpener`, so that sync and archive,
+    which take an :class:`~mail_archive.core.imap.ImapSession`, can't open a session that
+    writes (docs/decisions.md, D9, invariants 1 and 7).
+    """
+
+    def __call__(self, account: Account) -> WritableSession:
+        """Log in to an account's server, with the writes the TUI's actions need.
+
+        Args:
+            account: The account.
+
+        Returns:
+            The session, to be used in a ``with`` block.
+
+        Raises:
+            ImapError: If the server can't be reached or refuses the login.
+            CredentialError: If the account's password can't be had.
         """
         ...
 
@@ -113,6 +137,9 @@ class Backends:
             used in a ``with`` block (:class:`SessionOpener`). It raises ``ImapError`` if the
             server can't be reached or refuses the login, and ``CredentialError`` if the
             password can't be had. Given a password, it logs in with that one instead.
+        open_writable_session: Logs in to an account's server with the writes the TUI's
+            actions need (:class:`WritableSessionOpener`, #9). It is a factory of its own, so
+            sync and archive can't reach it (D9): they take ``open_session``.
         read_password: Reads an account's own password, from the keychain or its
             ``password_cmd``, as ``open_session`` does before it logs in, but logging in to
             nothing. It raises ``CredentialError`` if the password can't be had. Live updates
@@ -141,6 +168,7 @@ class Backends:
     config_required: bool
     data_dir: Path
     open_session: SessionOpener
+    open_writable_session: WritableSessionOpener
     read_password: Callable[[Account], str]
     describe_server: Callable[[Account], str]
     passwords: PasswordStore

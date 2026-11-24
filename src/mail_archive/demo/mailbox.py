@@ -78,7 +78,7 @@ from mail_archive.config import COLORS, Account, load_config, make_account
 from mail_archive.core.db import CACHE, CACHE_FILE
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.files import write_atomically
-from mail_archive.core.imap import ImapConnectionError, ImapSession
+from mail_archive.core.imap import ImapConnectionError, ImapSession, WritableSession
 from mail_archive.core.jobs import ArchiveProgress, run_archive, start_archive
 from mail_archive.core.links import link_by_bytes
 from mail_archive.core.models import SPECIAL_USE
@@ -269,6 +269,7 @@ class DemoMailbox:
             config_required=True,
             data_dir=root / DATA_DIR,
             open_session=self._open_session,
+            open_writable_session=self._open_writable_session,
             read_password=_no_password,
             describe_server=describe_server,
             passwords=MemoryPasswords(),
@@ -434,6 +435,35 @@ class DemoMailbox:
             ImapConnectionError: If the demo has no server for the account, as for one added
                 during the run.
         """
+        return self._server(account).connect()
+
+    def _open_writable_session(self, account: Account) -> WritableSession:
+        """Open a session on an account's in-memory server that may also change mail (#9).
+
+        Args:
+            account: The account.
+
+        Returns:
+            The session.
+
+        Raises:
+            ImapConnectionError: If the demo has no server for the account.
+        """
+        return self._server(account).connect_writable()
+
+    def _server(self, account: Account) -> FakeImapServer:
+        """Find an account's in-memory server.
+
+        Args:
+            account: The account.
+
+        Returns:
+            Its server.
+
+        Raises:
+            ImapConnectionError: If the demo has no server for the account, as for one added
+                during the run.
+        """
         server = self.servers.get(account.id)
         if server is None:
             have = ", ".join(sorted(self.servers)) or "none yet"
@@ -441,7 +471,7 @@ class DemoMailbox:
                 f"the demo mailbox has no server for account {account.id!r}; the accounts it "
                 f"has servers for: {have}"
             )
-        return server.connect()
+        return server
 
 
 @contextmanager

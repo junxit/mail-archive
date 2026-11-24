@@ -111,7 +111,7 @@ import logging
 import re
 import sqlite3
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -363,6 +363,12 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+#: Called for each message whose flags a sync changed: the folder as the server lists it, its
+#: UIDVALIDITY, the message's UID, and its flags now. #9's writes use it to rename the vault
+#: files of the copies whose flags changed elsewhere, such as in webmail (D2).
+type FlagsChanged = Callable[[str, int, int, frozenset[str]], object]
+
+
 def sync_account(
     session: ImapSession,
     cache: sqlite3.Connection,
@@ -372,6 +378,7 @@ def sync_account(
     progress: Callable[[SyncEvent], object] | None = None,
     batch_size: int = DEFAULT_BATCH_SIZE,
     clock: Callable[[], datetime] = _now,
+    flags_changed: FlagsChanged | None = None,
 ) -> AccountResult:
     """Sync an account's folders into the header cache, and sweep the account if asked.
 
@@ -392,6 +399,10 @@ def sync_account(
         batch_size: How many header rows each ``UID FETCH`` asks for.
         clock: Tells the time, for the cache's timestamps, the hourly flags fetch and the daily
             retry of minimal rows.
+        flags_changed: Called, outside any transaction, for each message whose flags this sync
+            changed, before the next batch (:data:`FlagsChanged`). It costs one extra read per
+            batch of flags, and nothing when it is None. Gmail's labels don't count: a vault
+            file name holds flags alone (D2).
 
     Returns:
         What the sync did, folder by folder, and whether it completed an account sweep.
@@ -402,7 +413,9 @@ def sync_account(
     """
     if batch_size < 1:
         raise ValueError(f"the batch size must be at least 1, not {batch_size}")
-    return _AccountSync(session, cache, account, progress, batch_size, clock).run(folder)
+    return _AccountSync(session, cache, account, progress, batch_size, clock, flags_changed).run(
+        folder
+    )
 
 
 class _OutOfRange(ValueError):
@@ -673,6 +686,7 @@ class _AccountSync:
         progress: Callable[[SyncEvent], object] | None,
         batch_size: int,
         clock: Callable[[], datetime],
+        flags_changed: FlagsChanged | None = None,
     ) -> None:
         """Set up the run.
 
@@ -683,6 +697,7 @@ class _AccountSync:
             progress: The progress callback, if any.
             batch_size: Header rows per fetch.
             clock: The clock.
+            flags_changed: Called for each message whose flags this sync changed, if any.
         """
         self.session = session
         self.cache = cache
@@ -690,6 +705,7 @@ class _AccountSync:
         self.progress = progress
         self.batch_size = batch_size
         self.clock = clock
+        self.flags_changed = flags_changed
         self.gmail = False
         self.condstore = False
         # Whether the last LIST left out a folder and so made mail gone, which another must
@@ -1115,13 +1131,13 @@ class _AccountSync:
                 and select.highest_modseq != snapshot.highest_modseq
             ):
                 changes = self.session.fetch_changed_since(snapshot.highest_modseq)
-                result.changed += self._apply_flags(folder_id, uidvalidity, changes)
+                result.changed += self._apply_flags(folder_id, uidvalidity, name, changes)
         elif flags_due or folder_condstore:
             # Hourly without CONDSTORE; with it, once, when there's no mod-sequence to start from.
             # A minimal row's flags would never be stored, so they aren't asked for.
             for batch in _batches(sorted(known - gone - minimal), FLAGS_BATCH_SIZE):
                 rows = self.session.fetch_flags(batch)
-                result.changed += self._apply_flags(folder_id, uidvalidity, rows)
+                result.changed += self._apply_flags(folder_id, uidvalidity, name, rows)
             flags_swept = True
 
         if gone:
@@ -1520,7 +1536,9 @@ class _AccountSync:
             "unreadable_headers": 1,
         }
 
-    def _apply_flags(self, folder_id: int, uidvalidity: int, rows: Sequence[FlagRow]) -> int:
+    def _apply_flags(
+        self, folder_id: int, uidvalidity: int, name: str, rows: Sequence[FlagRow]
+    ) -> int:
         """Write flag rows to the cache, in one transaction.
 
         Rows for messages the cache doesn't have, such as mail that arrived after the search,
@@ -1529,6 +1547,7 @@ class _AccountSync:
         Args:
             folder_id: The folder's id in the cache.
             uidvalidity: The UIDVALIDITY the UIDs belong to.
+            name: The folder's name, for ``flags_changed``.
             rows: The flag rows.
 
         Returns:
@@ -1547,8 +1566,50 @@ class _AccountSync:
         ]
         if not values:
             return 0
+        # Only for a caller that asked: which messages' flags are about to change, so that the
+        # vault's file names can follow them (#9). It costs one SELECT per batch, and nothing
+        # for a caller that didn't ask.
+        changing = self._changing(folder_id, uidvalidity, values) if self.flags_changed else []
         with transaction(self.cache):
-            return self.cache.executemany(_UPDATE_FLAGS, values).rowcount
+            count = self.cache.executemany(_UPDATE_FLAGS, values).rowcount
+        if self.flags_changed is not None:
+            for uid, flags in changing:
+                self.flags_changed(name, uidvalidity, uid, flags)
+        return count
+
+    def _changing(
+        self, folder_id: int, uidvalidity: int, values: Sequence[Mapping[str, object]]
+    ) -> list[tuple[int, frozenset[str]]]:
+        """Find which of some messages' flags the write about to be made changes.
+
+        Only the flags count, not Gmail's labels: a file name holds flags alone (D2).
+
+        Args:
+            folder_id: The folder's id in the cache.
+            uidvalidity: The UIDVALIDITY the UIDs belong to.
+            values: The rows about to be written.
+
+        Returns:
+            ``(uid, flags)`` for each message whose flags differ, ascending by UID.
+        """
+        wanted = {int(value["uid"]): str(value["flags"]) for value in values}  # type: ignore[arg-type]
+        uids = sorted(wanted)
+        # The rows are read by the UID range the batch covers, which walks the index on
+        # (folder_id, uidvalidity, uid), rather than by a list of thousands of UIDs.
+        held = {
+            uid: flags
+            for uid, flags in self.cache.execute(
+                "SELECT uid, flags FROM server_messages WHERE folder_id = ? AND uidvalidity = ? "
+                "AND uid BETWEEN ? AND ? AND present = 1 AND unreadable_headers = 0",
+                (folder_id, uidvalidity, uids[0], uids[-1]),
+            )
+            if uid in wanted
+        }
+        return [
+            (uid, frozenset(json.loads(wanted[uid])))
+            for uid in sorted(held)
+            if held[uid] != wanted[uid]
+        ]
 
     def _snapshot(self, folder_id: int) -> _Snapshot:
         """Read what the cache holds for a folder.

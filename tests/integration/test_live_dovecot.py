@@ -17,12 +17,18 @@ import pytest
 
 from mail_archive.backends import Backends
 from mail_archive.config import Account, Config, make_account
-from mail_archive.core.imap import ImapSession
+from mail_archive.core.imap import ImapSession, WritableSession
 from mail_archive.demo.mailbox import MemoryPasswords
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.widgets.status_bar import StatusBar
-from tests.integration.harness import HOST, PASSWORD, DovecotContractServer, open_session
+from tests.integration.harness import (
+    HOST,
+    PASSWORD,
+    DovecotContractServer,
+    open_session,
+    open_writable_session,
+)
 from tests.messages import note
 from tests.tui.helpers import SIZE, screen_text
 
@@ -60,12 +66,16 @@ def app_on(dovecot: DovecotContractServer, root: Path) -> MailArchiveApp:
     def connect(account: Account, *, password: str | None = None) -> ImapSession:
         return open_session(dovecot.user, password=PASSWORD if password is None else password)
 
+    def connect_writable(account: Account) -> WritableSession:
+        return open_writable_session(dovecot.user)
+
     backends = Backends(
         config_path=root / "config.toml",
         default_vault=root / "vault",
         config_required=False,
         data_dir=root / "data",
         open_session=connect,
+        open_writable_session=connect_writable,
         read_password=lambda account: PASSWORD,
         describe_server=lambda account: f"{HOST}, as {dovecot.user}",
         passwords=MemoryPasswords(),
