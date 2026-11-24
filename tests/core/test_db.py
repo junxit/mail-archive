@@ -2,6 +2,7 @@
 
 import sqlite3
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
@@ -16,6 +17,7 @@ from mail_archive.core.db import (
     DatabaseError,
     Migration,
     Schema,
+    cache_transaction,
     connect,
     load_migrations,
     migrate,
@@ -894,6 +896,159 @@ def test_ctrl_c_just_after_begin_leaves_no_transaction_open(tmp_path: Path) -> N
             with transaction(connection):
                 pytest.fail("the block never runs")
         assert not connection.in_transaction
+    finally:
+        connection.close()
+
+
+@pytest.fixture
+def attached(tmp_path: Path) -> Iterator[sqlite3.Connection]:
+    """A connection to a cache.db with a vault.db attached, as the TUI's data thread has one.
+
+    Yields:
+        Its connection.
+    """
+    connect(tmp_path / "vault.db", VAULT).close()
+    connection = connect(tmp_path / "cache.db", CACHE)
+    connection.execute("ATTACH DATABASE ? AS vault", (str(tmp_path / "vault.db"),))
+    yield connection
+    connection.close()
+
+
+def lockable(path: Path) -> bool:
+    """Say whether another connection could take a database's write lock at once."""
+    with closing(sqlite3.connect(path, autocommit=True, timeout=0)) as other:
+        try:
+            other.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError:
+            return False
+        other.execute("ROLLBACK")
+        return True
+
+
+def kept(path: Path) -> list[tuple[str, str]]:
+    """Read a cache.db's ui_state rows, as another connection sees them."""
+    with closing(connect(path, CACHE)) as other:
+        return other.execute("SELECT key, value FROM ui_state ORDER BY key").fetchall()
+
+
+def test_a_cache_transaction_locks_cache_db_alone(
+    attached: sqlite3.Connection, tmp_path: Path
+) -> None:
+    """On a connection with vault.db attached, it holds cache.db's write lock from its start to
+    its commit, and never vault.db's, which another connection can take meanwhile (#113)."""
+    with cache_transaction(attached):
+        assert not lockable(tmp_path / "cache.db")
+        assert lockable(tmp_path / "vault.db")
+        attached.execute("INSERT INTO ui_state (key, value) VALUES ('scope', 'vault')")
+        assert lockable(tmp_path / "vault.db")
+    assert not attached.in_transaction
+    assert lockable(tmp_path / "cache.db")
+    assert kept(tmp_path / "cache.db") == [("scope", "vault")]
+
+
+def test_a_cache_transaction_never_waits_for_vault_db(
+    attached: sqlite3.Connection, tmp_path: Path
+) -> None:
+    """While another connection holds vault.db's write lock, as an archive's planning does, it
+    begins and commits at once, where BEGIN IMMEDIATE would wait out BUSY_TIMEOUT."""
+    with closing(sqlite3.connect(tmp_path / "vault.db", autocommit=True)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            start = time.monotonic()
+            with cache_transaction(attached):
+                attached.execute("INSERT INTO ui_state (key, value) VALUES ('scope', 'vault')")
+            assert time.monotonic() - start < BUSY_TIMEOUT / 10
+        finally:
+            writer.execute("ROLLBACK")
+    assert kept(tmp_path / "cache.db") == [("scope", "vault")]
+
+
+def test_a_cache_transaction_waits_for_another_writer_of_cache_db(
+    attached: sqlite3.Connection, tmp_path: Path
+) -> None:
+    """While another connection writes cache.db, as a sync does, it waits for that commit, then
+    runs, rather than failing at once as a transaction that began by reading would in WAL mode;
+    so what it reads includes the other's write."""
+    writing = threading.Event()
+
+    def write() -> None:
+        with closing(connect(tmp_path / "cache.db", CACHE)) as other, transaction(other):
+            other.execute("INSERT INTO ui_state (key, value) VALUES ('other', 'first')")
+            writing.set()
+            time.sleep(0.3)
+
+    writer = threading.Thread(target=write)
+    writer.start()
+    try:
+        assert writing.wait(BUSY_TIMEOUT)
+        with cache_transaction(attached):
+            seen = attached.execute("SELECT key FROM ui_state").fetchall()
+            attached.execute("INSERT INTO ui_state (key, value) VALUES ('scope', 'vault')")
+    finally:
+        writer.join()
+    assert seen == [("other",)]
+    assert kept(tmp_path / "cache.db") == [("other", "first"), ("scope", "vault")]
+
+
+@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
+def test_a_cache_transaction_rolls_back_on_any_exception(
+    attached: sqlite3.Connection, tmp_path: Path, error: type[BaseException]
+) -> None:
+    """An exception, Ctrl-C included, undoes the block's writes, passes on, and leaves cache.db
+    unlocked."""
+    with pytest.raises(error):
+        with cache_transaction(attached):
+            attached.execute("INSERT INTO ui_state (key, value) VALUES ('scope', 'vault')")
+            raise error
+    assert not attached.in_transaction
+    assert lockable(tmp_path / "cache.db")
+    assert kept(tmp_path / "cache.db") == []
+
+
+class InterruptedAfter(sqlite3.Connection):
+    """A connection where Ctrl-C lands just as one of its statements returns.
+
+    Attributes:
+        statements: How many statements run before it lands.
+    """
+
+    statements = 1
+
+    def execute(self, sql: str, *args: object) -> sqlite3.Cursor:
+        """Run a statement, then raise KeyboardInterrupt if it was the last before Ctrl-C.
+
+        Args:
+            sql: The statement.
+            *args: Its parameters.
+
+        Returns:
+            The cursor.
+
+        Raises:
+            KeyboardInterrupt: Just after the statement ``statements`` counts to.
+        """
+        cursor = super().execute(sql, *args)
+        self.statements -= 1
+        if self.statements == 0:
+            raise KeyboardInterrupt
+        return cursor
+
+
+@pytest.mark.parametrize("statements", [1, 2], ids=["after BEGIN", "after the lock's write"])
+def test_ctrl_c_as_a_cache_transaction_begins_leaves_no_transaction_open(
+    tmp_path: Path, statements: int
+) -> None:
+    """A connection that lives on, as the TUI's data thread's does, isn't left holding
+    cache.db's write lock, wherever Ctrl-C lands as the transaction begins."""
+    connect(tmp_path / "cache.db", CACHE).close()
+    connection = sqlite3.connect(tmp_path / "cache.db", autocommit=True, factory=InterruptedAfter)
+    try:
+        connection.statements = statements  # type: ignore[attr-defined]
+        with pytest.raises(KeyboardInterrupt):
+            with cache_transaction(connection):
+                pytest.fail("the block never runs")
+        assert not connection.in_transaction
+        assert lockable(tmp_path / "cache.db")
     finally:
         connection.close()
 

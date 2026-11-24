@@ -4,6 +4,7 @@ driven with Textual's Pilot against a copy of the demo mailbox each (tests/tui/c
 import asyncio
 import re
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
@@ -13,14 +14,15 @@ import pytest
 from textual.app import ComposeResult, RenderResult
 from textual.widgets import Input, Static
 
-from mail_archive.core import listing, mime
-from mail_archive.core.db import CACHE, CACHE_FILE, connect
+from mail_archive.core import listing, mime, opening
+from mail_archive.core.db import BUSY_TIMEOUT, CACHE, CACHE_FILE, connect
 from mail_archive.core.listing import Row
-from mail_archive.core.opening import Opened, Origin
+from mail_archive.core.opening import Opened, Origin, Where, locate
 from mail_archive.core.search import BodyText
 from mail_archive.core.state import Place, attach_vault
-from mail_archive.core.vault import open_vault
+from mail_archive.core.vault import DB_FILE, open_vault
 from mail_archive.demo.mailbox import DemoMailbox
+from mail_archive.tui import app as tui_app
 from mail_archive.tui import screens
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.keys import KeyTable
@@ -34,6 +36,7 @@ from mail_archive.tui.widgets.reader import Loaded, ReaderPane
 from tests.conftest import copy_demo
 from tests.messages import crlf
 from tests.tui.helpers import SIZE, app_on, screen_text, settle
+from tests.tui.test_actions import until
 from tests.tui.test_app import CONTROLS
 
 ESC = chr(0x1B)
@@ -557,6 +560,119 @@ async def test_opened_mail_is_indexed_with_its_html_text(demo_mailbox: DemoMailb
             "SELECT source FROM bodies WHERE identity = ?", (identity,)
         ).fetchone()
     assert source == BodyText.HTML
+
+
+@contextmanager
+def vault_db_locked(demo: DemoMailbox) -> Iterator[None]:
+    """Hold vault.db's write lock from another connection for a block, as an archive's planning
+    does, or a rebuild-index."""
+    with closing(sqlite3.connect(demo.vault_root / DB_FILE, autocommit=True)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        finally:
+            writer.execute("ROLLBACK")
+
+
+def unindexed(app: MailArchiveApp, demo: DemoMailbox) -> list[tuple[int, Row]]:
+    """List the open folder's archived messages that the list shows alone, but the one the
+    reader shows, whose bodies aren't indexed yet, each with its place in the list. The reader
+    opens them from their vault files."""
+    shown = app.query_one(ReaderPane).row
+    rows = rows_of(app, demo)
+    found = []
+    with demo_cache(demo) as cache:
+        for index, row in enumerate(rows):
+            if row.messages != 1 or (
+                shown is not None and (row.kind, row.id) == (shown.kind, shown.id)
+            ):
+                continue
+            where = locate(cache, row.kind, row.id)
+            if where is not None and where.vault_file is not None and not where.indexed:
+                found.append((index, row))
+    return found
+
+
+def indexed(demo: DemoMailbox, row: Row) -> bool:
+    """Whether a row's message is indexed for search, its HTML parts' text included."""
+    with demo_cache(demo) as cache:
+        where = locate(cache, row.kind, row.id)
+    return where is not None and where.indexed
+
+
+def showing(app: MailArchiveApp, row: Row) -> bool:
+    """Whether the reader shows a row's message, its body read."""
+    reader = app.query_one(ReaderPane)
+    return (
+        reader.row is not None
+        and (reader.row.kind, reader.row.id) == (row.kind, row.id)
+        and reader.loaded is not None
+    )
+
+
+def body_word(raw: bytes) -> str:
+    """Pick a word that a message's body holds, as the index reads it, and its headers don't."""
+    document = mime.read_document(raw)
+    fields = (document.subject, document.from_name, document.from_address, *document.recipients)
+    headers = " ".join(field for field in fields if field).casefold()
+    return next(word for word in re.findall(r"[a-z]{6,}", document.body) if word not in headers)
+
+
+async def test_opened_mail_is_indexed_at_once_while_another_connection_writes_vault_db(
+    demo_mailbox: DemoMailbox, tmp_path: Path
+) -> None:
+    """Indexing an opened message locks only cache.db, though the data thread's connection has
+    vault.db attached: while another connection holds vault.db's write lock, as an archive's
+    planning does, the message the reader opens is indexed at once, not after BUSY_TIMEOUT, and
+    a search then finds it by a word only its body holds (#113)."""
+    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    app = app_on(demo)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        (index, row), *_ = unindexed(app, demo)
+        with vault_db_locked(demo):
+            app.query_one(MessageList).move_to(index)
+            await until(
+                pilot, lambda: indexed(demo, row), "it to be indexed", seconds=BUSY_TIMEOUT / 4
+            )
+            loaded = app.query_one(ReaderPane).loaded
+            assert loaded is not None
+            await pilot.press("slash", *body_word(loaded.opened.raw), "enter")
+            await settle(pilot)
+            messages = app.query_one(MessageList)
+            assert any(
+                (hit := messages.row_at(n)) is not None and (hit.kind, hit.id) == (row.kind, row.id)
+                for n in range(messages.rows)
+            )
+
+
+async def test_the_list_answers_while_an_opened_message_is_indexed(
+    demo_mailbox: DemoMailbox, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Meanwhile, the list keeps answering: once the opened message's indexing has begun on the
+    data thread, moving the cursor shows the next message within a second, where that indexing
+    used to wait out BUSY_TIMEOUT for vault.db's write lock first (#113)."""
+    begun = threading.Event()
+
+    def index_opened(cache: sqlite3.Connection, where: Where, raw: bytes) -> bool:
+        begun.set()
+        return opening.index_opened(cache, where, raw)
+
+    monkeypatch.setattr(tui_app, "index_opened", index_opened)
+    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    app = app_on(demo)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        (first, opened), (second, after), *_ = unindexed(app, demo)
+        messages = app.query_one(MessageList)
+        with vault_db_locked(demo):
+            begun.clear()
+            messages.move_to(first)
+            await until(pilot, begun.is_set, "its indexing to begin", seconds=BUSY_TIMEOUT / 4)
+            messages.move_to(second)
+            await until(pilot, lambda: showing(app, after), "the next message", seconds=1.0)
+        await settle(pilot)
+    assert indexed(demo, opened)
 
 
 async def test_the_keys_work_from_the_list_too_but_not_the_sidebar(

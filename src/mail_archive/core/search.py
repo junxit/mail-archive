@@ -70,7 +70,7 @@ from enum import IntEnum, StrEnum
 from typing import Literal
 
 from mail_archive.core.conversations import VAULT_THREAD
-from mail_archive.core.db import read_transaction, transaction
+from mail_archive.core.db import cache_transaction, read_transaction
 from mail_archive.core.identity import normalize_address
 from mail_archive.core.imap import parse_header_fields
 from mail_archive.core.state import (
@@ -635,6 +635,14 @@ class BodyText(IntEnum):
 #: character, and no message written by a person runs this long.
 MAX_BODY_TEXT = 256 * 1024
 
+#: How much body text, in characters as stored, :func:`index_vault` gathers before it writes,
+#: even mid-batch. One transaction then writes less than this, plus one body of at most
+#: :data:`MAX_BODY_TEXT`, and holds ``cache.db``'s write lock for tens of milliseconds, where a
+#: batch of 100 long messages held it for seconds, while indexing an opened message waits for
+#: it (#113). On a mix of mail, four times as much doubled the longest hold, and saved 4% of
+#: the time indexing takes.
+BATCH_TEXT = 64 * 1024
+
 #: The deepest a MIME part is read, counting the message itself as level 0: as deep as Dovecot
 #: parses, and as the IMAP adapter reads a ``BODYSTRUCTURE``. A message can nest parts far
 #: deeper, which no person writes, and reading them part by part would exhaust the stack.
@@ -987,7 +995,9 @@ def index_body(
     surrogate on its own in any field, which SQLite can't store, becomes U+FFFD. A body indexed
     from a later source than ``source`` stands: a plain-text indexer never undoes an HTML one.
     It runs in the caller's transaction when one is open, so that many bodies can be indexed in
-    one, and else in one of its own.
+    one, and else in one of its own, which locks ``cache.db`` alone
+    (:func:`~mail_archive.core.db.cache_transaction`): an attached ``vault.db`` that another
+    connection is writing, as an archive does, never makes it wait.
 
     Args:
         cache: The header cache.
@@ -1004,7 +1014,7 @@ def index_body(
     now = int(clock().timestamp())
     if cache.in_transaction:
         return _store_body(cache, account, key, document, source, now)
-    with transaction(cache):
+    with cache_transaction(cache):
         return _store_body(cache, account, key, document, source, now)
 
 
@@ -1177,6 +1187,7 @@ def index_vault(
     reader: Callable[[bytes], Document] = read_document,
     progress: Callable[[IndexProgress], object] | None = None,
     batch_size: int = 100,
+    batch_text: int = BATCH_TEXT,
     clock: Callable[[], datetime] = _now,
 ) -> IndexResult:
     """Index the archived mail that isn't indexed yet, from its vault files.
@@ -1185,8 +1196,13 @@ def index_vault(
     ``source`` covers, is read and indexed (:func:`index_body`), once per key. A file
     rebuild-index found missing is passed over. One that can't be read, or whose contents the
     reader can't make out, is reported, logged by its path alone, and left for the next run;
-    the others are indexed all the same. Batches are written one transaction each, so Ctrl-C
-    keeps what was done.
+    the others are indexed all the same. Files are read in batches, and what a batch's files say
+    is written in one transaction once they are read, or sooner, each time their body text
+    reaches ``batch_text``: so that a transaction holds ``cache.db``'s write lock briefly, and
+    never while files are read, as indexing an opened message waits for it. Ctrl-C keeps what
+    was written. A transaction locks ``cache.db`` alone
+    (:func:`~mail_archive.core.db.cache_transaction`), never the attached ``vault.db``: an
+    archive writing ``vault.db`` and the indexing never wait for each other.
 
     Args:
         cache: The header cache, with ``vault.db`` attached
@@ -1198,17 +1214,21 @@ def index_vault(
             adds the text of HTML parts, so that what ``PLAIN`` indexed is indexed again.
         reader: Reads a file's bytes into what is indexed.
         progress: Called with an :class:`IndexProgress` after each batch.
-        batch_size: How many files one transaction indexes.
+        batch_size: How many files one batch reads.
+        batch_text: Once the body text a batch hasn't written reaches this many characters, as
+            stored (cut to :data:`MAX_BODY_TEXT`), it is written before the batch reads on.
         clock: Tells the time, for ``indexed_at``.
 
     Returns:
         What it did.
 
     Raises:
-        ValueError: If ``batch_size`` is below 1.
+        ValueError: If ``batch_size`` or ``batch_text`` is below 1.
     """
     if batch_size < 1:
         raise ValueError(f"a batch holds at least one file, not {batch_size}")
+    if batch_text < 1:
+        raise ValueError(f"a batch writes at least one character at a time, not {batch_text}")
     rows = cache.execute(
         f"""
         SELECT v.account, vf.path, v.file_name, v.identity, vf.name, v.uidvalidity, v.uid,
@@ -1228,9 +1248,17 @@ def index_vault(
         if key is not None:
             work.setdefault((owner, key), (f"{owner}/{path}", file_name))
     result = IndexResult()
+
+    def write(documents: list[tuple[str, BodyKey, Document]]) -> None:
+        now = int(clock().timestamp())
+        with cache_transaction(cache):
+            for owner, key, document in documents:
+                result.indexed += _store_body(cache, owner, key, document, source, now)
+
     items = list(work.items())
     for start in range(0, len(items), batch_size):
         documents = []
+        text = 0
         for (owner, key), (directory, file_name) in items[start : start + batch_size]:
             relative = f"{directory}/cur/{file_name}"
             try:
@@ -1249,10 +1277,12 @@ def index_vault(
                 result.failed.append((relative, why))
                 continue
             documents.append((owner, key, document))
-        now = int(clock().timestamp())
-        with transaction(cache):
-            for owner, key, document in documents:
-                result.indexed += _store_body(cache, owner, key, document, source, now)
+            text += min(len(document.body), MAX_BODY_TEXT)
+            if text >= batch_text:  # So that the lock is free while the next files are read.
+                write(documents)
+                documents, text = [], 0
+        if documents:
+            write(documents)
         if progress is not None:
             progress(IndexProgress(min(start + batch_size, len(items)), len(items)))
     if result.indexed or result.failed:

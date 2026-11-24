@@ -13,8 +13,10 @@ The app keeps two SQLite files (docs/decisions.md, D8):
 **Connections.** A connection belongs to the thread that opened it, which sqlite3 enforces.
 :class:`Database` hands each thread its own, opened on first use. Every connection gets a busy
 timeout, so a writer waits its turn instead of failing, and runs in autocommit mode: writes
-happen only inside :func:`transaction`, which takes the write lock up front. Reads that must
-agree with each other, statement after statement, go inside :func:`read_transaction`.
+happen only inside :func:`transaction`, which takes the write lock up front, or, for writes to
+``cache.db`` alone from a connection with ``vault.db`` attached, :func:`cache_transaction`,
+which takes only ``cache.db``'s. Reads that must agree with each other, statement after
+statement, go inside :func:`read_transaction`.
 
 **Migrations.** Each schema is a series of numbered SQL files in this package, at
 ``mail_archive/core/migrations/<schema>/NNNN_description.sql``. Each file has a ``-- Up``
@@ -194,6 +196,42 @@ def transaction(connection: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     """
     try:
         connection.execute("BEGIN IMMEDIATE")
+        yield connection
+        connection.execute("COMMIT")
+    except BaseException:
+        if connection.in_transaction:
+            with contextlib.suppress(sqlite3.Error):
+                connection.execute("ROLLBACK")
+        raise
+
+
+@contextmanager
+def cache_transaction(connection: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """Run a block as one write transaction that locks ``cache.db`` alone.
+
+    :func:`transaction`'s ``BEGIN IMMEDIATE`` takes the write lock of every database the
+    connection has attached: with ``vault.db`` attached
+    (:func:`~mail_archive.core.state.attach_vault`), as on the TUI's data thread, ``vault.db``'s
+    too, so the block would wait out another writer there, such as an archive, for up to
+    :data:`BUSY_TIMEOUT`, and hold that writer up in turn. This begins with a plain ``BEGIN``,
+    which locks nothing, then a write to ``cache.db`` that changes nothing, which takes its write
+    lock alone, waiting for it as ``BEGIN IMMEDIATE`` does. The write comes first because in WAL
+    mode a transaction that began by reading can't wait for the write lock: it fails at once
+    while another connection holds it. It commits and rolls back as :func:`transaction` does.
+
+    The block uses ``cache.db`` alone: a read of an attached ``vault.db`` would share-lock it to
+    the block's end, which holds up the commits of its writers.
+
+    Args:
+        connection: A connection to ``cache.db`` in autocommit mode, from :func:`connect`.
+
+    Yields:
+        The connection.
+    """
+    try:
+        connection.execute("BEGIN")
+        # Any of cache.db's tables would do: matching no row, it changes nothing.
+        connection.execute("DELETE FROM main.ui_state WHERE false")
         yield connection
         connection.execute("COMMIT")
     except BaseException:
