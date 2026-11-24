@@ -16,7 +16,7 @@ from textual.widgets import Button, Input
 
 from mail_archive.core import listing
 from mail_archive.core.db import CACHE, CACHE_FILE, connect, transaction
-from mail_archive.core.listing import SERVER, Folder, Unified
+from mail_archive.core.listing import SERVER, VAULT, Folder, Unified
 from mail_archive.core.state import attach_vault
 from mail_archive.core.vault import open_vault
 from mail_archive.demo.mailbox import DemoMailbox
@@ -95,8 +95,9 @@ async def test_all_inboxes_merges_every_inbox_and_marks_each_row_in_its_accounts
 async def test_a_retired_accounts_inbox_is_in_all_inboxes_from_the_vault_alone(
     retired: Retired,  # noqa: F811 - the fixture
 ) -> None:
-    """A retired account's INBOX is in All Inboxes as the vault holds it, one row a message,
-    marked muted; nothing logs in to its server, even as its mail opens (D7)."""
+    """A retired account's INBOX is in All Inboxes as its own folder lists it, its
+    conversations once each from its vault copies alone (#116), marked muted; nothing logs in
+    to its server, even as its mail opens (D7)."""
     app = retired.app()
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot)
@@ -116,7 +117,9 @@ async def test_a_retired_accounts_inbox_is_in_all_inboxes_from_the_vault_alone(
                 cache, Unified(sources), app.scope, limit=10_000, conversations=True
             )
         work = [index for index, row in enumerate(every) if row.account == "work"]
-        assert work and all(not every[index].members for index in work)
+        assert work and all(every[index].kind == VAULT for index in work)
+        assert any(every[index].members for index in work)
+        assert all(edge.kind == VAULT for index in work for edge in every[index].members)
         messages.move_to(work[0])
         await settle(pilot)
         assert messages.current is not None and messages.current.account == "work"

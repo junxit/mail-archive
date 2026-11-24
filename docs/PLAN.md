@@ -1053,14 +1053,27 @@ message from a label folder only removes the label, so the mail stays in All Mai
   found the message, only copy where its last complete sweep found it nowhere, and in your
   vault with "server copy unknown" where the cache can't tell, as with a new `cache.db`. A
   folder's header counts its copies, all in the vault, as of the account's last complete sweep,
-  which nothing brings up to date. Its folders list each message on its own, without
-  conversations (§5.5), whose messages include server rows.
+  which nothing brings up to date.
+  - **Its search hits and conversations come from those copies alone** (#116). A search finds
+    each of them once, in the state its folder shows, and none of its header cache rows, so
+    its mail that was never archived, which nothing can open, doesn't show: `search()` takes
+    the retired ids, since `core` never reads the config file, and the caller gives them (the
+    TUI from the sidebar's accounts, `mail-archive search` from `vault.db` less the file's).
+    Its folders list each conversation once, as any account's do, and the row's count, its
+    messages and the thread view take only its copies. A copy's thread is still its server
+    copies' (`VAULT_THREAD`, §5.5), so an existing `cache.db` threads them as it always did;
+    with a new one, which holds no row of its mail, they are threaded by their own files
+    (#103) without waiting for a complete sweep, since none will ever come, and the first row
+    its threads belong to is written then. An id the config file lists again searches and
+    threads as any other account's, and once a sync writes rows of its mail, those rows take
+    the copies' place.
 - **All Inboxes** (#12, `g a`), above the accounts in the sidebar with their INBOXes' unread
   mail added up, lists every account's INBOX as one (`Unified` in `core/listing.py`): each
   folder's sides are read as on their own and merged in the list's order, keyset pages,
   offsets and conversations included, so it is a query across the accounts, never a copy, and
   a page costs about one of each INBOX. A retired account's INBOX is in it as its own folder
-  lists it: from the vault alone, a row a message (D7). Each row keeps its own state and says
+  lists it: its conversations once each, from its vault copies alone (D7). Each row keeps its
+  own state and says
   its account (`Row.account`), which marks it under its state glyph in the account's color
   from the config (a retired account's, muted); a search's and a view's rows are marked the
   same way. Its header adds the INBOXes' counts up, as stale as the stalest. In it, `g i`,
@@ -1115,6 +1128,8 @@ message from a label folder only removes the label, so the mail stays in All Mai
   takes its sender and subject from its indexed body when the header cache has no row for it,
   as after `rebuild-index`, whose folders have no names until a sync confirms them, or with a
   new `cache.db`, a retired account's copies too (#92); each batch shows at the next refresh.
+  Once it is done it threads the copies it read into their conversations (#103), a retired
+  account's without waiting for a sweep (#116).
   It reads vault files only, connects to no server, and rewrites no vault file (D2, D9). A start
   with nothing to index reads no vault file, and reads nothing on the screen again (D15). A file
   that can't be read is passed over and logged by its path, one notification says how many, and

@@ -29,16 +29,18 @@ from mail_archive.core.listing import (
     conversation_rows,
     last_page,
     page,
+    retired_folders,
     size,
 )
 from mail_archive.core.mime import read_document
 from mail_archive.core.search import BodyKey, BodyText, index_vault
 from mail_archive.core.state import Detail, Place, attach_vault, vault_row_states
 from mail_archive.core.sync import sync_account
-from mail_archive.core.vault import open_vault
+from mail_archive.core.vault import open_vault, retire_account
 from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.demo.mailbox import DemoMailbox
 from tests.archiving import archive
+from tests.conftest import copy_demo
 from tests.core.test_listing import reference
 from tests.messages import crlf
 
@@ -432,3 +434,157 @@ def test_every_row_of_the_demo_is_threaded(cache: sqlite3.Connection) -> None:
     ).fetchone()
     assert unthreaded == 0
     assert longest >= 5
+
+
+# --- A retired account's conversations are its vault copies alone (#116) -------------------------
+
+
+def retired_grouped(cache: sqlite3.Connection, source: Source) -> list[Edge]:
+    """Work out a retired folder's conversations the slow way: its vault copies in the list's
+    order, which All and Vault both list, then each conversation's first copy.
+
+    Returns:
+        Their places.
+    """
+    shown: list[Edge] = []
+    seen: set[int] = set()
+    for edge in reference(cache, source, Scope.VAULT):
+        thread = vault_thread(cache, edge.id)
+        if thread is None:
+            shown.append(edge)
+        elif thread not in seen:
+            seen.add(thread)
+            shown.append(edge)
+    return shown
+
+
+def retired_members_of(
+    cache: sqlite3.Connection, account: str, thread: int
+) -> set[tuple[str, object]]:
+    """A retired conversation's messages, the slow way: every vault copy of the account whose
+    thread is this one, a message once, and no server row at all."""
+    found: set[tuple[str, object]] = set()
+    for vault_id, identity in cache.execute(
+        "SELECT id, identity FROM vault.messages WHERE account = ? AND missing_since IS NULL",
+        (account,),
+    ).fetchall():
+        if vault_thread(cache, vault_id) == thread:
+            found.add(("message", identity if identity is not None else ("vault", vault_id)))
+    return found
+
+
+def retired_sources(cache: sqlite3.Connection) -> list[Source]:
+    """Every folder the vault holds a retired account's mail from."""
+    found = [
+        folder.source
+        for _, folders in retired_folders(cache)
+        for folder in folders
+        if folder.source is not None
+    ]
+    assert found and all(source.retired for source in found)
+    return found
+
+
+@pytest.mark.parametrize("limit", [1, 7, 50])
+def test_a_retired_accounts_folders_list_each_conversation_once_from_its_copies(
+    demo_mailbox: DemoMailbox, tmp_path: Path, limit: int
+) -> None:
+    """A retired account's folder lists each conversation once, at its newest copy there, in
+    All as in Vault, paging forward or back; its row's count is the conversation's copies
+    across the account's folders, and the thread view shows exactly those, never a server row,
+    even where the header cache still has a present row of the message (D7)."""
+    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    retire_account(demo.vault_root, "work", host="imap.fennick.test", username="robin")
+    path = demo.backends.data_dir / CACHE_FILE
+    with closing(connect(path, CACHE)) as cache:
+        with attach_vault(cache, open_vault(demo.vault_root)):
+            spread = many = 0
+            for source in retired_sources(cache):
+                wanted = retired_grouped(cache, source)
+                for scope in (Scope.ALL, Scope.VAULT):
+                    rows = forward(cache, source, scope, limit)
+                    assert [row.edge for row in rows] == wanted, (source, scope)
+                    assert [row.edge for row in backward(cache, source, scope, limit)] == wanted
+                    assert size(cache, source, scope, conversations=True).rows == len(wanted)
+                for row in forward(cache, source, Scope.ALL, limit):
+                    assert row.kind == VAULT
+                    if row.thread is None:
+                        assert row.messages == 1
+                        continue
+                    shown = conversation_rows(cache, row.members)
+                    assert all(each.kind == VAULT for each in shown), row
+                    held = retired_members_of(cache, "work", row.thread)
+                    assert len(shown) == row.messages == len(held), row
+                    assert keys_of(cache, shown) == held
+                    assert [each.edge for each in shown] == list(row.members)
+                    spread += len({each.place for each in shown}) > 1
+                    many += row.messages > 1
+            assert spread and many  # Conversations of several copies, across its folders.
+
+
+def test_with_a_new_cache_db_a_retired_accounts_copies_thread_by_their_own_files(
+    tmp_path: Path,
+) -> None:
+    """With a new ``cache.db``, which has no row of a retired account's mail at all, its copies
+    are threaded by their own files as soon as indexing has read them: no sweep of it will ever
+    come, so they wait for none (#103, #116). Its folders then list each conversation once,
+    with every copy of it; without the id retired, each copy is a conversation of its own."""
+    server = FakeImapServer()
+    server.add_folder("Sent", special_use="\\Sent")
+    when = datetime(2026, 9, 21, 8, 0, tzinfo=UTC)
+    placed = {
+        "dana": ("INBOX", note("dana"), when),
+        "tobias": ("Sent", note("tobias", "dana"), when + timedelta(hours=1)),
+        "priya": ("INBOX", note("priya", "dana", "tobias"), when + timedelta(2)),
+        "sam": ("INBOX", note("sam", subject="Other"), when + timedelta(1)),
+    }
+    for folder, raw, date in placed.values():
+        server.add_message(folder, raw, internal_date=date)
+    vault = open_vault(tmp_path / "vault", create=True)
+    path = tmp_path / CACHE_FILE
+    with closing(connect(path, CACHE)) as cache, closing(vault.open_db()) as vault_db:
+        with server.connect() as session:
+            assert sync_account(session, cache, "work").swept
+        done = archive(server, cache, vault, vault_db, "work")
+        assert done is not None and done.total == len(placed)
+    retire_account(vault.root, "work", host="imap.example", username="tobias")
+    for each in tmp_path.glob(f"{CACHE_FILE}*"):
+        each.unlink()  # Disposable (D8); nothing syncs a retired account to fill it again.
+
+    with closing(connect(path, CACHE)) as cache:
+        with attach_vault(cache, vault):
+            found = index_vault(cache, vault, source=BodyText.HTML, reader=read_document)
+            assert found.indexed == len(placed)
+        # Without the id retired, its copies wait for a complete sweep that never comes.
+        assert update_indexed(cache).copies == 0
+        with attach_vault(cache, vault):
+            alone = page(cache, retired_sources(cache)[0], Scope.ALL, conversations=True)
+            assert [row.messages for row in alone] == [1, 1, 1]
+        assert update_indexed(cache, retired=["work"]).copies == len(placed)
+        with attach_vault(cache, vault):
+            sources = retired_sources(cache)
+            inbox, sent = (
+                next(source for source in sources if source.name == name)
+                for name in ("INBOX", "Sent")
+            )
+            rows = page(cache, inbox, Scope.ALL, conversations=True)
+            assert [(row.kind, row.subject, row.messages) for row in rows] == [
+                (VAULT, "Plans for Friday", 3),
+                (VAULT, "Other", 1),
+            ]
+            plans = conversation_rows(cache, rows[0].members)
+            assert [(row.kind, row.from_address, row.place) for row in plans] == [
+                (VAULT, "dana@example.com", "INBOX"),
+                (VAULT, "tobias@example.com", "Sent"),
+                (VAULT, "priya@example.com", "INBOX"),
+            ]
+            assert rows[0].thread is not None
+            assert conversation(cache, rows[0].thread, retired=True) == plans
+            assert size(cache, inbox, Scope.ALL, conversations=True) == Size(2, 2)
+            assert size(cache, inbox, Scope.ALL) == Size(3, 3)
+            (in_sent,) = page(cache, sent, Scope.ALL, conversations=True)
+            assert (in_sent.thread, in_sent.messages) == (rows[0].thread, 3)
+            for source in sources:
+                wanted = retired_grouped(cache, source)
+                for scope in (Scope.ALL, Scope.VAULT):
+                    assert [row.edge for row in forward(cache, source, scope, 2)] == wanted

@@ -22,17 +22,20 @@ from textual.widgets.tree import TreeNode
 
 from mail_archive.config import Account, remove_account
 from mail_archive.core.db import CACHE, CACHE_FILE, VAULT, connect, transaction
+from mail_archive.core.listing import SERVER as SERVER_ROW
 from mail_archive.core.listing import VAULT as VAULT_ROW
 from mail_archive.core.listing import Folder
 from mail_archive.core.opening import Origin
 from mail_archive.core.sync import LOCK_DIR
 from mail_archive.core.vault import DB_FILE, RetiredAccount, retire_account, retired_accounts
 from mail_archive.demo.mailbox import DemoMailbox
+from mail_archive.tui import archiving
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.configuring import NewAccount, add
 from mail_archive.tui.widgets.message_list import PAGE_ROWS, RETIRED_SERVER, MessageList
 from mail_archive.tui.widgets.reader import ReaderPane
 from mail_archive.tui.widgets.sidebar import NodeData, Sidebar
+from mail_archive.tui.widgets.thread import ThreadView
 from mail_archive.tui.work import Job
 from tests.conftest import copy_demo
 from tests.tui.helpers import NOW, SIZE, app_on, config_of, screen_text, settle
@@ -155,10 +158,16 @@ async def test_a_retired_account_is_listed_after_the_others_and_its_mail_opens(
     retired: Retired,
 ) -> None:
     """The sidebar lists ``work`` after ``personal``, marked retired, with its vault folders;
-    its INBOX lists every vault copy from it, in All as in Vault, none in Server, and its first
-    message opens from its vault file. Nothing logs in to its server, and the vault's files
-    stay as they were, byte for byte."""
+    its INBOX lists its conversations, from the vault copies from it, in All as in Vault, none
+    in Server, and its first message opens from its vault file. Its header counts the copies,
+    every one in the vault. Nothing logs in to its server, and the vault's files stay as they
+    were, byte for byte."""
     before = vault_files(retired.demo.vault_root)
+    with closing(connect(retired.demo.vault_root / DB_FILE, VAULT)) as vault:
+        (copies,) = vault.execute(
+            "SELECT count(*) FROM messages v JOIN folders vf ON vf.id = v.folder_id "
+            "WHERE vf.account = 'work' AND vf.name = 'INBOX' AND v.missing_since IS NULL"
+        ).fetchone()
     app = retired.app()
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot)
@@ -171,14 +180,14 @@ async def test_a_retired_account_is_listed_after_the_others_and_its_mail_opens(
         folder = app.folder
         assert folder is not None and folder.source is not None and folder.source.retired
         messages = app.query_one(MessageList)
-        count = messages.rows
-        assert count > 0
+        count = messages.rows  # Its conversations, each once, of those copies (#116).
+        assert 0 < count <= copies
         shown = [messages.row_at(n) for n in range(min(count, PAGE_ROWS))]
         assert all(row is not None and row.kind == VAULT_ROW for row in shown)
         lines = screen_text(app)
         assert any("INBOX · work (retired)" in line for line in lines)
         assert any(
-            f"{count:,} emails · in your vault {count:,}/{count:,}" in line for line in lines
+            f"{copies:,} emails · in your vault {copies:,}/{copies:,}" in line for line in lines
         )
         assert any(" as of " in line for line in lines)
         await pilot.press("l")
@@ -261,35 +270,87 @@ async def test_a_retired_copy_whose_file_cant_be_read_is_never_fetched(
     assert "work" not in retired.opened
 
 
-async def test_a_search_hit_only_on_a_retired_accounts_server_isnt_fetched(
-    retired: Retired,
-) -> None:
-    """Search finds a retired account's mail as the header cache last saw its server; a hit
-    that is only there says its server isn't read, and nothing logs in to fetch it."""
+async def test_a_search_finds_a_retired_accounts_vault_copies_alone(retired: Retired) -> None:
+    """Search lists a retired account's archived mail as its vault copies, which open from the
+    vault; its mail only on its server, which nothing can open, doesn't show at all, so
+    ``state:server`` finds none of it. Nothing logs in to its server (D7, #116)."""
     app = retired.app()
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot)
-        await pilot.press("slash", *"state:server", "enter")
-        await settle(pilot)
-        search = app._search
-        assert search is not None and search.found is not None
-        places = search.found.places
-        messages = app.query_one(MessageList)
+
+        async def hits(query: str) -> tuple[MessageList, dict[tuple[int, int], tuple[str, str]]]:
+            """Run a search, and give the list with where each hit is."""
+            await pilot.press("slash", *query, "enter")
+            await settle(pilot)
+            search = app._search
+            assert search is not None and search.found is not None
+            return app.query_one(MessageList), search.found.places
+
+        messages, places = await hits("state:server")
         rows = [messages.row_at(n) for n in range(messages.rows)]
-        index = next(
-            n for n, row in enumerate(rows) if row and places[row.kind, row.id][0] == "work"
-        )
-        messages.move_to(index)
+        assert rows and all(row is not None for row in rows)
+        assert not [row for row in rows if row and places[row.kind, row.id][0] == "work"]
+        await pilot.press("escape")
         await settle(pilot)
-        problem = app.query_one(ReaderPane).problem
-        assert problem is not None and not problem.offline
-        assert problem.message == "its account isn't in the config file, so its server isn't read"
+        messages, places = await hits("state:vault")
+        rows = [messages.row_at(n) for n in range(messages.rows)]
+        work = [
+            (n, row)
+            for n, row in enumerate(rows)
+            if row is not None and places[row.kind, row.id][0] == "work"
+        ]
+        assert work and all(row.kind == VAULT_ROW for _, row in work)
+        messages.move_to(work[0][0])
+        await settle(pilot)
+        reader = app.query_one(ReaderPane)
+        assert reader.problem is None
+        assert reader.loaded is not None and reader.loaded.opened.origin is Origin.VAULT
     assert "work" not in retired.opened
+
+
+async def test_a_retired_accounts_folder_lists_conversations_from_its_vault_copies(
+    retired: Retired,
+) -> None:
+    """A retired account's INBOX lists each conversation once; the count a row shows is the
+    number of messages the thread view stacks and the number the list shows when the row
+    expands, and each of them is a vault copy. Nothing logs in to its server, and the vault's
+    files keep their bytes (D7, #116)."""
+    before = vault_files(retired.demo.vault_root)
+    app = retired.app()
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await open_in_sidebar(pilot, app, "work", "INBOX")
+        messages = app.query_one(MessageList)
+        reader = app.query_one(ReaderPane)
+        threads = 0
+        for index in range(min(messages.rows, 12)):
+            messages.move_to(index)
+            await settle(pilot)
+            row = messages.current
+            assert row is not None and row.kind == VAULT_ROW
+            if row.messages == 1:
+                assert not reader.in_conversation
+                continue
+            threads += 1
+            assert len(reader.members) == len(reader.query_one(ThreadView).rows) == row.messages
+            assert all(kind == VAULT_ROW for kind, _ in row.keys)
+            count = messages.rows
+            assert messages.expand_conversation()
+            await settle(pilot)
+            assert messages.rows == count + row.messages
+            below = [messages.row_at(n) for n in range(index + 1, index + 1 + row.messages)]
+            assert all(each is not None and each.kind == VAULT_ROW for each in below)
+            assert messages.collapse_conversation()
+            await settle(pilot)
+        assert threads  # Its INBOX holds conversations of more than one copy.
+    assert "work" not in retired.opened
+    assert vault_files(retired.demo.vault_root) == before
 
 
 async def test_a_retired_id_the_config_lists_again_is_listed_once(retired: Retired) -> None:
     """An account added again under a retired id, while the TUI runs, is listed once, as a
-    configured account; so is one the config file lists while vault.db still says retired, as
+    configured account, and its server's rows are back in its folders, its conversations and
+    search (#116); so is one the config file lists while vault.db still says retired, as
     after a resume that didn't finish (D7)."""
     app = retired.app()
     async with app.run_test(size=SIZE) as pilot:
@@ -308,6 +369,21 @@ async def test_a_retired_id_the_config_lists_again_is_listed_once(retired: Retir
         listed = accounts_listed(app)
         assert [one.id for one in listed if isinstance(one, Account)] == ["personal", "work"]
         assert len(listed) == 2
+        # Its folders, their conversations and a search read its server's rows, as any other's.
+        await open_in_sidebar(pilot, app, "work", "INBOX")
+        folder = app.folder
+        assert folder is not None and folder.source is not None and not folder.source.retired
+        messages = app.query_one(MessageList)
+        rows = [messages.row_at(n) for n in range(messages.rows)]
+        assert any(row is not None and row.kind == SERVER_ROW for row in rows)
+        assert any(
+            edge.kind == SERVER_ROW for row in rows if row is not None for edge in row.members
+        )
+        await pilot.press("slash", *"state:server", "enter")
+        await settle(pilot)
+        search = app._search
+        assert search is not None and search.found is not None
+        assert any(row.account == "work" for row in search.found.rows)
     assert "work" not in retired_accounts(retired.demo.vault_root)
     # Retired again in vault.db, while the file lists it: still listed once, as the file's.
     retire_account(
@@ -349,10 +425,14 @@ def test_the_main_screen_on_a_retired_accounts_inbox(
 
 
 async def test_a_retired_accounts_folder_names_senders_and_subjects_are_drawn_safely(
-    retired: Retired,
+    retired: Retired, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Control and bidirectional characters in a retired account's folder name, senders and
-    subjects never reach the screen, nor do the line breaks in them (D20)."""
+    subjects never reach the screen, nor do the line breaks in them (D20): not in its folder,
+    not in a conversation's row, its senders or the thread view, and not in a search's hits.
+    Indexing is kept out of the way, so that what the header cache says of its mail, which
+    this makes untrusted, is what the screen shows throughout."""
+    monkeypatch.setattr(archiving, "index", lambda *args, **options: None)
     evil = "Evil" + chr(0x1B) + "]0;owned" + chr(0x07) + chr(0x202E) + "\nforged"
     subject = "Subject" + chr(0x1B) + "[31m" + chr(0x2066) + "\r\nforged"
     sender = "Sender" + chr(0x9B) + "2J" + chr(0x202D) + "\nforged"
@@ -389,3 +469,37 @@ async def test_a_retired_accounts_folder_names_senders_and_subjects_are_drawn_sa
         assert any("Subject[31m forged" in line for line in lines)
         assert any("Sender2J forged" in line for line in lines)
         folder_node(app, "work", evil)  # Listed, under its safe label.
+        # A conversation's row names its senders, and the thread view stacks its messages.
+        await pilot.press("h")
+        messages = app.query_one(MessageList)
+        index = next(
+            n
+            for n in range(messages.rows)
+            if (row := messages.row_at(n)) is not None and row.messages > 1
+        )
+        messages.move_to(index)
+        await settle(pilot)
+        row = messages.current
+        assert row is not None and row.senders and all(name == sender for name, _ in row.senders)
+        await pilot.press("right")
+        await settle(pilot)
+        lines = screen_text(app)
+        assert not any(CONTROLS.search(line) for line in lines)
+        assert any("Sender2J forged" in line for line in lines)
+        assert not any(line.lstrip().startswith("forged") for line in lines)
+        # And a search's hits: only its mail carries that sender, and only its vault copies
+        # show, never the server rows the hits were found through (#116).
+        await pilot.press("left")
+        await settle(pilot)
+        await pilot.press("slash", *"from:sender", "enter")
+        await settle(pilot)
+        search = app._search
+        assert search is not None and search.found is not None
+        hits = search.found.rows
+        assert hits and all(each.account == "work" and each.kind == VAULT_ROW for each in hits)
+        # Those the reader hasn't indexed show what the header cache says, untrusted.
+        assert any(each.subject == subject and each.from_name == sender for each in hits)
+        lines = screen_text(app)
+        assert not any(CONTROLS.search(line) for line in lines)
+        assert any("Sender2J forged" in line for line in lines)
+        assert not any(line.lstrip().startswith("forged") for line in lines)

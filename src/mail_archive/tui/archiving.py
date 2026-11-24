@@ -22,7 +22,7 @@ Nothing here can change a server: the session is read-only (D9, invariant 7).
 
 import logging
 import sqlite3
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -313,7 +313,9 @@ def _said(
     )
 
 
-def index(reporter: Reporter, backends: Backends, vault_root: Path) -> None:
+def index(
+    reporter: Reporter, backends: Backends, vault_root: Path, retired: Iterable[str] = ()
+) -> None:
     """Index the archived mail that isn't indexed yet, for search: a job's body, which the
     TUI starts once its first folder is open (#94), as ``mail-archive search`` indexes before
     it searches, and a search starts again once an indexing was stopped. A vault copy the
@@ -325,19 +327,26 @@ def index(reporter: Reporter, backends: Backends, vault_root: Path) -> None:
         reporter: The job's reporter.
         backends: What the run works on.
         vault_root: The vault's directory, from the config.
+        retired: The accounts the config file no longer lists (D7), whose copies are threaded
+            by their own files without waiting for a sweep that will never come (#116).
     """
     if not (vault_root / MARKER).is_file():
         return
     try:
         with closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
             vault = open_vault(vault_root, check_mounts=backends.check_mounts)
-            _index(reporter, cache, vault, None)
+            _index(reporter, cache, vault, None, retired=retired)
     except (VaultError, DatabaseError, sqlite3.Error, OSError) as error:
         reporter.note(f"Couldn't index the archived mail for search: {error}", "warning")
 
 
 def _index(
-    reporter: Reporter, cache: sqlite3.Connection, vault: Vault, account: str | None
+    reporter: Reporter,
+    cache: sqlite3.Connection,
+    vault: Vault,
+    account: str | None,
+    *,
+    retired: Iterable[str] = (),
 ) -> None:
     """Index archived mail for search, best-effort, as the archive command does: HTML parts'
     text too (#8), indexing again what text/plain alone indexed. A failure costs only the
@@ -351,6 +360,7 @@ def _index(
         cache: The header cache.
         vault: The vault.
         account: Only this account's mail; None for every account's.
+        retired: The retired accounts, as :func:`index` says.
     """
 
     def show(event: IndexProgress) -> None:
@@ -382,7 +392,7 @@ def _index(
         )
         return
     if not reporter.stopping:
-        _thread(cache)
+        _thread(cache, retired)
     if result.failed:
         reporter.note(
             f"Couldn't read {count(len(result.failed), 'file')} in the vault to index for "
@@ -391,7 +401,7 @@ def _index(
         )
 
 
-def _thread(cache: sqlite3.Connection) -> None:
+def _thread(cache: sqlite3.Connection, retired: Iterable[str] = ()) -> None:
     """Thread the vault copies just indexed into their conversations (#103), so that mail the
     header cache has no row for joins them without waiting for a sync: on the cache alone,
     with ``vault.db`` no longer attached, so that its lock isn't taken.
@@ -401,9 +411,10 @@ def _thread(cache: sqlite3.Connection) -> None:
 
     Args:
         cache: The header cache.
+        retired: The retired accounts, whose copies wait for no sweep (D7, #116).
     """
     try:
-        conversations.update_indexed(cache)
+        conversations.update_indexed(cache, retired=retired)
     except Exception as error:
         logger.warning(
             "couldn't thread the archived mail into conversations (%s); the next sync tries again",

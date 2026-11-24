@@ -16,7 +16,15 @@ import pytest
 
 from mail_archive import cli
 from mail_archive.cli import main
-from mail_archive.config import Account, config_path, data_dir, default_vault, load_config
+from mail_archive.config import (
+    Account,
+    add_account,
+    config_path,
+    data_dir,
+    default_vault,
+    load_config,
+    remove_account,
+)
 from mail_archive.core import vault as vault_module
 from mail_archive.core.db import CACHE, CACHE_FILE, connect, transaction
 from mail_archive.core.imap import ImapSession
@@ -275,6 +283,40 @@ def test_search_indexes_archived_mail_it_finds_unindexed(
     assert main(["search", "river"]) == 0
     (line,) = capsys.readouterr().out.splitlines()
     assert line.endswith("Lunch on Friday?  [server copy unknown]")  # Not synced since.
+
+
+def test_a_retired_accounts_mail_is_searched_from_its_vault_copies_alone(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Once the id is retired (D7), search lists the account's archived mail as its vault
+    copies, in your vault, and none of its mail only on its server, which nothing can open.
+    Listing the id again brings its server's rows back (#116)."""
+    assert main(["archive", "--account", "work", "--folder", "INBOX"]) == 0
+    removed, retirement = remove_account(
+        "work",
+        config_path(),
+        lock_dir=data_dir() / LOCK_DIR,
+        default_vault=default_vault(),
+    )
+    assert retirement is not None
+    capsys.readouterr()
+
+    assert main(["search", "example"]) == 0
+    retired_lines = capsys.readouterr().out.splitlines()
+    # INBOX's two, each archived; the invoice in Archive, which was never archived, is gone.
+    subjects = ("Note 1", "Lunch on Friday?")
+    assert all(map(str.endswith, retired_lines, subjects, strict=True))
+    assert all("  ▣  " in line for line in retired_lines)
+    assert main(["search", "state:server"]) == 0
+    assert capsys.readouterr().out == "No messages match.\n"
+
+    add_account(removed, config_path(), default_vault=default_vault())
+    assert main(["search", "example"]) == 0
+    listed = capsys.readouterr().out.splitlines()
+    assert all(map(str.endswith, listed, (*subjects, "Invoice LU-2026-0917"), strict=True))
+    assert main(["search", "state:server"]) == 0
+    (line,) = capsys.readouterr().out.splitlines()
+    assert "  ☁  " in line and line.endswith("Invoice LU-2026-0917")
 
 
 HTML_MENU = crlf(
