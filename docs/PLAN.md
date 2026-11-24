@@ -234,7 +234,8 @@ mail-archive/
 │       ├── hangup.py           the terminal going away without a SIGHUP, watched on a thread
 │       │                       of its own with poll(), which ends the app as a SIGHUP does
 │       ├── live.py             live updates: each watcher on a thread of its own, the periodic
-│       │                       sync, and which accounts' logins were refused
+│       │                       sync; every login the TUI makes, the reader's too, and which
+│       │                       accounts' logins were refused
 │       ├── keys.py             the key table: every action, its keys, [keys] overrides
 │       ├── commands.py         the command palette's provider: every action
 │       ├── data.py             reads of cache.db and vault.db, on a thread worker of their own;
@@ -702,8 +703,20 @@ each folder in an account:
    the sweep says so as it does any error, and the next sweep logs in again, which the watcher
    waits for. Of the refused password, only a digest is kept, HMAC-SHA256 with a key each run
    draws at random, in memory (D16). The refusal is said once, saying that `ctrl+r` tries again,
-   and the status bar names the account while it is passed over. Opening mail is the user's, not
-   a sync, so it logs in as before.
+   and the status bar names the account while it is passed over.
+
+   **Opening mail (#125)** logs in through the same `RefusedLogins`, which the app holds
+   (`Logins` in `tui/live.py`) rather than its live updates, since a run without them opens mail
+   and syncs too. While the account's password is the one refused, a message that is neither
+   archived nor cached logs in to nothing, and the reader says the login was refused and which
+   key tries again; archived and cached mail open as ever. A refusal of the reader's login is
+   recorded, and said once, as a sweep's is, so the automatic sweeps pass the account over too.
+   Once the password read is another, or `ctrl+r`'s login works, the reader logs in again. Where
+   the watcher's connection outlives the refusal, as on a server that keeps the sessions it let
+   in once the password changes elsewhere, the automatic sweeps go on borrowing it, which logs in
+   to nothing, and `ctrl+r` tries the login on a connection of its own, logged out at once, before
+   its sweep borrows the watcher's; refused, the account isn't swept. A foreground session kept
+   from before the refusal opens mail as before, as it logs in to nothing.
 
 **Conversations (#10).** `core/conversations.py` threads mail with the JWZ algorithm, written
 from its published description (jwz.org/doc/threading.html, which RFC 5256 restates), over each
@@ -1121,7 +1134,9 @@ message from a label folder only removes the label, so the mail stays in All Mai
   their targets. Quotes, with their "On … wrote:" line, and the signature fold. Only http and
   https links open, as the confirmation shows them: in ASCII, the host in punycode. An attachment
   is saved only where the user confirms, to a new file, under a plain file name. Opening a message
-  indexes its HTML text for search, and never marks it read in Phase 1 (D21).
+  indexes its HTML text for search, and never marks it read in Phase 1 (D21). While the account's
+  login is refused, its foreground session logs in to nothing, and the reader says so, and which
+  key tries again (§5.5, step 9, #125).
 - **The thread view** (`widgets/thread.py`, #10) is the reader on a conversation's row: every
   message the row counts, oldest first or newest first (`thread_order`), each a card with its
   state, sender, date and folder, then its body, folded as one message's is, filled in as the

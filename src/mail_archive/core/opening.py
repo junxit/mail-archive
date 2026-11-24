@@ -39,6 +39,7 @@ from pathlib import Path
 from mail_archive.core.body_cache import BodyCache
 from mail_archive.core.imap import ImapConnectionError, ImapError, ImapLoginError, ImapSession
 from mail_archive.core.listing import SERVER, VAULT
+from mail_archive.core.logins import LoginRefused
 from mail_archive.core.mime import read_document
 from mail_archive.core.search import BodyKey, BodyText, index_body
 from mail_archive.core.state import VAULT_SCHEMA
@@ -98,11 +99,15 @@ class Unavailable(Exception):
 
     Attributes:
         offline: Whether that is because the server can't be reached.
+        refused: Whether that is because the account's server refused its login, now or with
+            the same password before, so that it isn't tried again on its own
+            (:class:`~mail_archive.core.logins.LoginRefused`, #125).
     """
 
-    def __init__(self, message: str, *, offline: bool = False) -> None:
+    def __init__(self, message: str, *, offline: bool = False, refused: bool = False) -> None:
         super().__init__(message)
         self.offline = offline
+        self.refused = refused
 
 
 class Skipped(Exception):
@@ -280,7 +285,11 @@ class Foreground:
 
     Each is opened at its first fetch and kept for the next, apart from any session sync uses,
     so a fetch never waits behind a sync batch (D6). One fetch at a time uses an account's
-    session. A kept session that the server has closed meanwhile is opened again, once.
+    session. A kept session that the server has closed meanwhile is opened again, once. A login
+    the server refuses leaves no session, so the next fetch logs in afresh; an opener that
+    passes over a password the server refused before, as the TUI's does (#125), raises
+    :class:`~mail_archive.core.logins.LoginRefused` without logging in, and either way the
+    fetch is :class:`Unavailable`, with ``refused`` set.
 
     Attributes:
         open_session: Opens a read-only session on an account's server, by its id, as
@@ -328,7 +337,8 @@ class Foreground:
 
         Raises:
             Unavailable: If it can't be had, saying why; ``offline`` when the server can't be
-                reached. The message can quote the server: untrusted text (D20).
+                reached, ``refused`` when it refused the login, now or before. The message can
+                quote the server: untrusted text (D20).
             Skipped: If ``wanted`` said it no longer was.
         """
         with self._lock(account):
@@ -368,6 +378,8 @@ class Foreground:
             raise _Lost(f"the server can't be reached: {error}") from None
         except ImapLoginError as error:
             self._drop(account)
+            if isinstance(error, LoginRefused):  # Now, or with the same password before (#125).
+                raise Unavailable(str(error), refused=True) from None
             raise Unavailable(f"the server refused the login: {error}") from None
         except ImapError as error:
             raise Unavailable(f"the server refused: {error}") from None

@@ -24,18 +24,24 @@
   :attr:`LiveUpdates.sweep_delay` seconds later.
 - **A refused login (#112).** Every login a watcher or a sync makes goes through
   :class:`~mail_archive.core.logins.RefusedLogins`. Once a server refuses an account's login,
-  the automatic syncs pass the account over without logging in, until its password changes:
-  each reads the password, as a sync does, but logs in only with another one than the server
-  refused. ``ctrl+r`` tries the account again. The refusal is said once, in a notification that
-  says ``ctrl+r`` tries again; the watcher waits meanwhile, and watches again once a sweep's
-  login works.
+  the automatic syncs no longer log in to the account, until its password changes: each reads
+  the password, as a sync does, but logs in only with another one than the server refused, so
+  an account with no connection to borrow is passed over. ``ctrl+r`` tries the account again.
+  The refusal is said once, in a notification that says ``ctrl+r`` tries again; the watcher
+  waits meanwhile, and watches again once a sweep's login works.
+- **The reader's logins (#125)** go through the same one, the app's :class:`Logins`, which it
+  holds rather than the live updates, as a run without them opens mail too. While an account's
+  login is refused, opening mail that is neither archived nor cached logs in to nothing, and the
+  reader says so, and which key tries again; a refusal of its login is recorded, and said, as a
+  sync's is, so the automatic syncs don't log in to the account either.
 - **The status bar** says ``live`` while every account is watched, names an account whose login
   was refused, and else one that is offline while its watcher reconnects.
 """
 
 import threading
 import time
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -105,6 +111,109 @@ class LiveChanged(Message):
         self.event = event
 
 
+class Logins:
+    """How the app logs in to its accounts' servers: the reader's foreground connection (#125),
+    the watchers and the syncs (#112), each through the run's one
+    :class:`~mail_archive.core.logins.RefusedLogins`. So once a server refuses an account's
+    password, nothing logs in with it again, not even to open mail, until it changes or
+    ``ctrl+r`` tries again; and a refusal of the reader's login is recorded, and said, as a
+    sync's is.
+
+    The app makes it before its foreground connection and its live updates, and holds it, not
+    the live updates: a run without them, as some tests make, opens mail and syncs too. Logging
+    in, and :meth:`sessions`, run on the thread that needs the session, never the UI's (D6);
+    :meth:`changed` runs on the UI thread, and :meth:`problem` on any.
+
+    Attributes:
+        refused: The accounts whose login a server refused, each with a keyed digest of the
+            password refused, in memory only (D16).
+    """
+
+    def __init__(self, app: MailArchiveApp) -> None:
+        """Start with no login refused.
+
+        Args:
+            app: The app, to which each refusal, and each end of one, is posted as a
+                :class:`LiveChanged`, from the thread of the login that made it.
+        """
+        self._app = app
+        self.refused = RefusedLogins(partial(_post, app))
+
+    def log_in(self, account: Account, *, again: bool = False) -> ImapSession:
+        """Log in to an account's server, read-only, on the caller's thread, never the UI's
+        (D6): unless the server refused the same password before, and this doesn't try again.
+
+        Args:
+            account: The account.
+            again: Try even the password the server refused, as ``ctrl+r``'s sync does.
+
+        Returns:
+            The session.
+
+        Raises:
+            LoginRefused: If the server refuses the login, now or before, as said then.
+            Exception: Whatever else reading the password, or logging in, raises.
+        """
+        backends = self._app.backends
+        return self.refused.log_in(
+            account.id,
+            partial(backends.read_password, account),
+            partial(_open_with, backends.open_session, account),
+            again=again,
+        )
+
+    def sessions(self, account: Account, *, automatic: bool) -> AbstractContextManager[ImapSession]:
+        """The session a sync uses for an account with no watcher to lend one, as in a run
+        without live updates: a connection of its own, logged in through :meth:`log_in`, which
+        tries a refused password again unless the sync is automatic.
+
+        Args:
+            account: The account.
+            automatic: Whether the app started the sync on its own; ``ctrl+r``'s isn't.
+
+        Returns:
+            A context manager that holds the account's sync lock while it lends the session. It
+            raises :class:`~mail_archive.core.logins.LoginRefused` if the login is refused, now
+            or before: that has been said.
+        """
+        log_in = partial(self.log_in, account, again=not automatic)
+        return syncing.locked_session(self._app.backends, account, log_in=log_in)
+
+    def changed(self, change: Refusal) -> None:
+        """Say once that an account's server refused its login, whoever logged in, and which
+        key tries again: with live updates or without.
+
+        Args:
+            change: What a login changed. Its reason is untrusted text (D20).
+        """
+        if change.reason is None:  # A login worked: the status bar's to show.
+            return
+        self._app.notify(
+            one_line(
+                f"{_name(self._app, change.account)}: {change.reason.rstrip('. ')}. Syncs on "
+                f"their own won't log in to it until its password changes{_again(self._app)}."
+            ),
+            severity="error",
+            markup=False,
+            timeout=REFUSED_TIMEOUT,
+        )
+
+    def problem(self, account: str) -> str:
+        """Say why the reader can't open a message of an account whose login the server
+        refused, now or before, and which key tries again (#125).
+
+        Args:
+            account: The account id.
+
+        Returns:
+            The words, which the reader draws through ``safe_line()`` (D20).
+        """
+        return (
+            f"the server refused {_name(self._app, account)}'s login, so it isn't tried again "
+            f"until its password changes{_again(self._app)}"
+        )
+
+
 class LiveUpdates:
     """The app's live updates: a watcher per account, the periodic sync, and the sweeps that
     follow mail leaving.
@@ -139,7 +248,7 @@ class LiveUpdates:
         self._threads: dict[str, threading.Thread] = {}  # Each watcher's own.
         self._stopped = False
         self._states: dict[str, LiveEvent] = {}
-        self._refused = RefusedLogins(self._post)  # The logins servers refused (#112).
+        self._logins = app.logins  # The app's, which the reader logs in through too (#125).
         self._sweeps: set[str] = set()  # Accounts to sweep soon, as mail left them.
         self._timer: Timer | None = None
         self._periodic: Timer | None = None
@@ -167,9 +276,9 @@ class LiveUpdates:
         app = self._app
         watcher = AccountWatcher(
             account.id,
-            partial(self._log_in, account),
+            partial(self._logins.log_in, account),
             app.backends.data_dir,
-            self._post,
+            partial(_post, app),
             idle_seconds=self.idle_seconds,
             retry_seconds=self.retry_seconds,
             first_backoff=self.first_backoff,
@@ -226,7 +335,9 @@ class LiveUpdates:
         connection of its own, as before the watchers start.
 
         Either logs in only if the account's server hasn't refused the same password before,
-        unless the sync is ``ctrl+r``'s, which tries again (#112).
+        unless the sync is ``ctrl+r``'s, which tries again (#112): for an account whose login
+        was refused, it logs in even while the watcher still has a connection, as after the
+        reader's login was refused (#125).
 
         Args:
             account: The account.
@@ -235,23 +346,24 @@ class LiveUpdates:
         Returns:
             A context manager that holds the account's sync lock while it lends the session. It
             raises :class:`~mail_archive.core.logins.LoginRefused` if the login is refused, now
-            or before: this has said so.
+            or before: that has been said.
         """
-        log_in = partial(self._log_in, account, again=not automatic)
         watcher = self._watchers.get(account.id)
         if watcher is None:
-            return syncing.locked_session(self._app.backends, account, log_in=log_in)
+            return self._logins.sessions(account, automatic=automatic)
+        log_in = partial(self._logins.log_in, account, again=not automatic)
+        if not automatic and account.id in self._logins.refused:
+            return _trying(watcher, log_in)
         return watcher.lend(log_in)
 
     def changed(self, event: LiveEvent | Refusal) -> None:
-        """Take in what a watcher reports, or what a login changed.
+        """Take in what a watcher reports, or what a login changed, which the app's
+        :class:`Logins` has said.
 
         Args:
             event: What it reports.
         """
         if isinstance(event, Refusal):
-            if event.reason is not None:  # Refused now: said once, here, whoever logged in.
-                self._say_refused(event.account, event.reason)
             self._show()
             return
         if isinstance(event, FolderSynced):
@@ -264,7 +376,7 @@ class LiveUpdates:
         self._states[event.account] = event
         if isinstance(event, Ended) and event.reason is not None:
             self._app.notify(
-                one_line(f"{self._name(event.account)}: no live updates: {event.reason}"),
+                one_line(f"{_name(self._app, event.account)}: no live updates: {event.reason}"),
                 severity="warning",
                 markup=False,
                 timeout=10,
@@ -315,74 +427,15 @@ class LiveUpdates:
         if self._app.start_sync(accounts, automatic=True):
             self._sweeps.clear()
 
-    def _log_in(self, account: Account, *, again: bool = False) -> ImapSession:
-        """Log in to an account's server, for its watcher or a sweep, on their thread: unless
-        the server refused the same password before, and this isn't ``ctrl+r``'s sweep (#112).
-
-        Args:
-            account: The account.
-            again: Try even the password the server refused.
-
-        Returns:
-            The session.
-
-        Raises:
-            LoginRefused: If the server refuses the login, now or before, as said here.
-            Exception: Whatever else reading the password, or logging in, raises.
-        """
-        backends = self._app.backends
-        return self._refused.log_in(
-            account.id,
-            partial(backends.read_password, account),
-            partial(_open_with, backends.open_session, account),
-            again=again,
-        )
-
-    def _say_refused(self, account: str, reason: str) -> None:
-        """Say once that an account's server refused its login, and what tries again.
-
-        Args:
-            account: The account id.
-            reason: What the server said. Untrusted text (D20).
-        """
-        keys = self._app.keys.keys_for("sync")
-        again = f"; {display(keys[0])} tries again" if keys else ""
-        self._app.notify(
-            one_line(
-                f"{self._name(account)}: {reason.rstrip('. ')}. Syncs on their own pass it over "
-                f"until its password changes{again}."
-            ),
-            severity="error",
-            markup=False,
-            timeout=REFUSED_TIMEOUT,
-        )
-
-    def _post(self, event: LiveEvent | Refusal) -> None:
-        """Hand a watcher's event, or a login's change, to the app, on the thread that made it.
-
-        Args:
-            event: The event.
-        """
-        try:
-            self._app.post_message(LiveChanged(event))
-        except RuntimeError:  # The app's loop has closed: nothing is left to show it.
-            pass
-
-    def _name(self, account: str) -> str:
-        """An account's name, safe to draw."""
-        for one in self._app.config.accounts:
-            if one.id == account:
-                return one_line(one.name) or one.id
-        return account
-
     def _show(self) -> None:
         """Say in the status bar whether mail is live, or which account's login was refused,
         or else which is offline."""
-        refused = [self._name(a.id) for a in self._app.config.accounts if a.id in self._refused]
+        app, refused_logins = self._app, self._logins.refused
+        refused = [_name(app, a.id) for a in app.config.accounts if a.id in refused_logins]
         offline = [
-            self._name(a)
+            _name(app, a)
             for a, state in self._states.items()
-            if isinstance(state, Offline) and a not in self._refused
+            if isinstance(state, Offline) and a not in refused_logins
         ]
         watching = [a for a, state in self._states.items() if isinstance(state, Watching)]
         try:
@@ -416,6 +469,72 @@ def _fitted(name: str, rest: str) -> str:
     """
     room = LIVE_CELLS - cell_len(rest)
     return (fit(name, room) if cell_len(name) > room else name) + rest
+
+
+@contextmanager
+def _trying(watcher: AccountWatcher, log_in: Callable[[], ImapSession]) -> Iterator[ImapSession]:
+    """Lend a watcher's connection to ``ctrl+r``'s sweep of an account whose login was refused,
+    with the login tried again first, as ``ctrl+r`` does (#112), even while the watcher still has
+    a connection: as when the reader's login was refused (#125) once the password changed
+    elsewhere, and the server kept the session it had let in before. Then the try is a login of
+    its own, logged out at once, and the sweep borrows the watcher's connection only once the
+    login has worked, which ends the refusal.
+
+    Args:
+        watcher: The account's watcher.
+        log_in: How the sweep logs in, trying even the password the server refused.
+
+    Yields:
+        The session, which only the block may use.
+
+    Raises:
+        LoginRefused: If the server refuses the login again, as said then.
+        Exception: Whatever else lending the connection, or logging in, raises.
+    """
+    tried = False
+
+    def trying() -> ImapSession:
+        nonlocal tried
+        tried = True
+        return log_in()
+
+    with watcher.lend(trying) as session:
+        if not tried:  # Lent without a login: the watcher's connection outlived the refusal.
+            with log_in():
+                pass
+        yield session
+
+
+def _post(app: MailArchiveApp, event: LiveEvent | Refusal) -> None:
+    """Hand a watcher's event, or a login's change, to the app, on the thread that made it.
+
+    Args:
+        app: The app.
+        event: The event.
+    """
+    try:
+        app.post_message(LiveChanged(event))
+    except RuntimeError:  # The app's loop has closed: nothing is left to show it.
+        pass
+
+
+def _name(app: MailArchiveApp, account: str) -> str:
+    """An account's name, safe to draw."""
+    for one in app.config.accounts:
+        if one.id == account:
+            return one_line(one.name) or one.id
+    return account
+
+
+def _again(app: MailArchiveApp) -> str:
+    """What ends the words of a refused login, to say which key tries it again: the sync
+    action's own, from the key table, never a key written here.
+
+    Returns:
+        ``"; ctrl+r tries again"``, with the first key the sync action has; empty if none.
+    """
+    keys = app.keys.keys_for("sync")
+    return f"; {display(keys[0])} tries again" if keys else ""
 
 
 def _open_with(open_session: SessionOpener, account: Account, password: str) -> ImapSession:
