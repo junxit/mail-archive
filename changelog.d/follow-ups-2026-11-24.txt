@@ -1,0 +1,1 @@
+- Added: 21 follow-ups to the roadmap, #147 to #167: the vault bin, logins, conversations, search, Explorer, the cards, the suite and the bench (follow-ups-2026-11-24)
