@@ -87,8 +87,8 @@ from mail_archive.core.state import (
     VAULT_ON_SERVER_BY_IDENTITY,
     VAULT_ON_SERVER_BY_JOURNAL,
     VAULT_ON_SERVER_BY_MESSAGE_ID,
-    VAULT_ONLY_COPY,
     VAULT_SCHEMA,
+    VAULT_SHOWS_ONLY_COPY,
     MessageState,
     server_row_states,
     vault_row_states,
@@ -2337,22 +2337,29 @@ class _Plan:
     def _state(self, state: str) -> tuple[str, str]:
         """Match ``state:``.
 
+        Each condition is the state the row shows
+        (:func:`~mail_archive.core.state.message_state`), so that a filter never disagrees
+        with the glyph beside the hit. A vault row is only copy (⊘) when the server has no
+        copy of its message at all and the evidence says it is absent
+        (:data:`~mail_archive.core.state.VAULT_SHOWS_ONLY_COPY`), and in your vault (▣)
+        otherwise; it is never server only (☁), whether it is on the server or not. A retired
+        account's copy can be on the server (D7), which is why the whole rule is tested here
+        rather than the evidence alone (#116).
+
         Args:
             state: ``server``, ``vault``, ``only`` or ``backup``.
 
         Returns:
-            The two conditions. A server row is never only copy; a vault row the server has no
-            copy of is never server only; and while no copy is on the backup drive, nothing is
-            on it.
+            The two conditions. While no copy is on the backup drive, nothing is on it.
         """
         self.folders = True  # SERVER_IN_VAULT matches by the folder's name.
         match state:
             case "server":
                 return f"NOT {SERVER_IN_VAULT}", _NEVER
             case "vault":
-                return SERVER_IN_VAULT, f"NOT {VAULT_ONLY_COPY}"
+                return SERVER_IN_VAULT, f"NOT {VAULT_SHOWS_ONLY_COPY}"
             case "only":
-                return _NEVER, VAULT_ONLY_COPY
+                return _NEVER, VAULT_SHOWS_ONLY_COPY
             case _ if not self.backups:
                 return _NEVER, _NEVER
             case _:

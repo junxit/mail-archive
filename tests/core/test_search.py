@@ -54,7 +54,7 @@ from mail_archive.core.search import (
     search,
     stale_bodies,
 )
-from mail_archive.core.state import attach_vault
+from mail_archive.core.state import attach_vault, vault_row_states
 from mail_archive.core.sync import sync_account
 from mail_archive.core.vault import MAILDIR
 from mail_archive.demo.generator import BROKEN_CASES, AccountShape, generate
@@ -1677,3 +1677,56 @@ def test_a_retired_accounts_copy_is_found_by_its_cache_row_alone(tmp_path: Path)
             assert [hit.kind for hit in search(box.cache, "periwinkle").hits] == ["server"]
     finally:
         box.close()
+
+
+def test_a_retired_gmail_accounts_state_filters_agree_with_what_its_hits_show(
+    tmp_path: Path,
+) -> None:
+    """Every ``state:`` term lists exactly the copies whose shown state it names, for a retired
+    account on Gmail, where an archive reads All Mail and leaves the mail there: such a copy is
+    in your vault (▣) though the vault side gives it, so ``state:vault`` lists it and
+    ``state:only`` doesn't; one the server has nowhere any more is only copy (⊘), the other way
+    round. A copy is never server only (☁), on the server or not, and mail the account never
+    archived doesn't show at all. The states are ``vault_row_states()``', which the list's rows
+    carry too, so no term can disagree with the glyph beside a hit (#116)."""
+    gmail = Mailbox(tmp_path, gmail=True)
+    try:
+        gmail.add("[Gmail]/All Mail", INVOICE, gm_msgid=101)
+        left = gmail.add("[Gmail]/All Mail", LUNCH, gm_msgid=102)
+        gmail.add("[Gmail]/All Mail", NEWSLETTER, gm_msgid=103)  # Never archived.
+        assert gmail.sync().swept
+        archived = [
+            row_id
+            for (row_id,) in gmail.cache.execute(
+                "SELECT id FROM server_messages WHERE subject IN (?, ?)",
+                (INVOICE_SUBJECT, LUNCH_SUBJECT),
+            )
+        ]
+        assert len(archived) == 2
+        gmail.archive(ids=archived)
+        gmail.server.expunge("[Gmail]/All Mail", [left])  # Gmail's delete: to Trash.
+        with gmail.server.connect() as session:
+            session.examine("[Gmail]/Trash")
+            (in_trash,) = session.search_all_uids()
+        gmail.server.expunge("[Gmail]/Trash", [in_trash])  # Trash emptied: gone for good.
+        assert gmail.sync().swept
+        with attach_vault(gmail.cache, gmail.vault):
+            index_vault(gmail.cache, gmail.vault)
+            copies = [row for (row,) in gmail.cache.execute("SELECT id FROM vault.messages")]
+            shown = vault_row_states(gmail.cache, copies)
+            assert {state.glyph for state in shown.values()} == {"▣", "⊘"}  # One of each.
+
+            def hits(query: str) -> set[tuple[str, str, int]]:
+                return {
+                    (hit.kind, hit.state.glyph, hit.id)
+                    for hit in search(gmail.cache, query, retired=[ACCOUNT]).hits
+                }
+
+            every = {("vault", state.glyph, row) for row, state in shown.items()}
+            assert hits("example") == every  # Its copies alone: the newsletter has none.
+            for glyph, term in (("▣", "state:vault"), ("⊘", "state:only"), ("☁", "state:server")):
+                wanted = {found for found in every if found[1] == glyph}
+                assert hits(term) == wanted, term
+                assert hits(f"example {term}") == wanted, term
+    finally:
+        gmail.close()

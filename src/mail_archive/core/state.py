@@ -531,6 +531,13 @@ VAULT_ONLY_COPY = (
     f"AND (v.server_gone_at IS NOT NULL OR NOT {VAULT_SUPERSEDED}))"
 )
 
+#: Whether the vault row shows as only copy (⊘), whatever the server has of it: the whole rule
+#: :func:`message_state` goes by, which takes the server's copies first, so a row the server
+#: has a copy of is in your vault (▣) however the rest of the evidence reads. Use this wherever
+#: a row may be on the server, such as a retired account's (D7); :data:`VAULT_ONLY_COPY` is the
+#: evidence alone, for a row already known to have no present copy there.
+VAULT_SHOWS_ONLY_COPY = f"(NOT {VAULT_ON_SERVER} AND {VAULT_ONLY_COPY})"
+
 #: The name of the server folder the vault row was archived from; for a directory that
 #: rebuild-index recorded and no server folder has confirmed, the levels its name decodes to,
 #: with "/" between them. Untrusted text (D20).
