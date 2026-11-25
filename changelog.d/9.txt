@@ -13,3 +13,4 @@
 - Added: the fake server gains `SELECT`, `UID STORE`, `UID MOVE`, `UID COPY`, `UID EXPUNGE`, `APPEND` and `X-GM-LABELS`, so tests and `--demo` can write (#9)
 - Changed: a move or a delete needs MOVE, or UIDPLUS for the `UID COPY` fallback; without both it is refused with the reason (D9, invariant 2) (#9)
 - Changed: README.md and docs/PLAN.md (§5.6, §5.7 and §6.2) say what the TUI writes to a server, and what it never sends (#9)
+- Changed: #115's garbage-collection benchmark refuses a writable session and opens mail without marking it read, so it times collections only (#9)
