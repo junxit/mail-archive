@@ -1,0 +1,7 @@
+- Added: Explorer (`v`) browses a folder as a tree of groups by date, sender or conversation, each with its emails, how many are in the vault, and unread (#11)
+- Added: in Explorer, `enter` opens a group, `backspace` goes up, `b` changes the grouping, and `d` takes date groups down to days (#11)
+- Added: `x` selects Explorer's groups and `e` archives them through the List's archive; `/` searches inside a group, and `S` the whole folder (#11)
+- Added: `listing.Within` keeps a folder's rows to an Explorer group's, each on its own, for the list, search and archive alike (#11)
+- Added: Explorer's mode and place in each folder are kept in cache.db's `ui_state`, so the TUI opens each folder as it was left (#11)
+- Added: a benchmark shows Explorer's year level of a 100,000-message folder in under 100 ms; its vault counts follow, and are reported (#11)
+- Changed: README.md and docs/PLAN.md (§5.2, §6.2, §6.3) describe Explorer, its keys, its counts and where its place is kept (#11)

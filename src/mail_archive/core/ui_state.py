@@ -2,9 +2,10 @@
 
 What the TUI was left showing, so that the next launch opens on it: the scope switch; the last
 folder of each account (#12), ``last_folder:<account id>``, and the account last used,
-``last_account``, whose folder the TUI opens in; and, as later tickets add them, Explorer's mode
-and position, and pane sizes. Each entry is a key and a text value, one row per key (cache
-migration 0006).
+``last_account``, whose folder the TUI opens in; Explorer's mode and position in each folder
+(#11), ``explorer:<account id>:<folder>``, as JSON (:class:`~mail_archive.core.explorer.Position`);
+and, as later tickets add them, pane sizes. Each entry is a key and a text value, one row per
+key (cache migration 0006).
 
 Losing it is harmless, as ``cache.db`` is disposable (D8): an entry that is missing, or holds a
 value the app doesn't know, reads as the default. Saved views, tags and templates aren't UI
@@ -21,6 +22,7 @@ Typical usage example:
 
 import sqlite3
 
+from mail_archive.core.explorer import Position
 from mail_archive.core.listing import Scope
 
 #: The scope switch's key.
@@ -31,6 +33,10 @@ LAST_ACCOUNT = "last_account"
 
 #: Before an account's id, the key of its last folder, whose name is the value.
 LAST_FOLDER = "last_folder:"
+
+#: Before an account's id, a colon and a folder's name, the key of Explorer's position in that
+#: folder. Account ids hold no colon (D7), so the first after this names the folder.
+EXPLORER = "explorer:"
 
 
 def get(cache: sqlite3.Connection, key: str) -> str | None:
@@ -142,3 +148,43 @@ def keep_folder(cache: sqlite3.Connection, account: str, folder: str) -> None:
     """
     put(cache, LAST_FOLDER + account, folder)
     put(cache, LAST_ACCOUNT, account)
+
+
+def explorer_positions(cache: sqlite3.Connection) -> dict[tuple[str, str], Position]:
+    """Read where Explorer was left in each folder (#11).
+
+    Args:
+        cache: A connection to ``cache.db``.
+
+    Returns:
+        Each folder's position, by its account's id and its name. One that can't be read
+        reads as the default, the List; a folder or account gone since is the caller's to
+        pass over.
+
+    Raises:
+        sqlite3.Error: If the table can't be read.
+    """
+    found = {}
+    for key, value in cache.execute(
+        "SELECT key, value FROM ui_state WHERE substr(key, 1, ?) = ?",
+        (len(EXPLORER), EXPLORER),
+    ):
+        account, colon, folder = key.removeprefix(EXPLORER).partition(":")
+        if colon:
+            found[account, folder] = Position.loads(value)
+    return found
+
+
+def keep_explorer(cache: sqlite3.Connection, account: str, folder: str, position: Position) -> None:
+    """Keep where Explorer is in a folder, for the next launch.
+
+    Args:
+        cache: A connection to ``cache.db``, in autocommit mode.
+        account: The account's id.
+        folder: The folder's name, as the sidebar lists it.
+        position: The position.
+
+    Raises:
+        sqlite3.Error: If it can't be written.
+    """
+    put(cache, f"{EXPLORER}{account}:{folder}", position.dumps())

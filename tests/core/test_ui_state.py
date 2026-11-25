@@ -9,6 +9,7 @@ import pytest
 
 from mail_archive.core import ui_state
 from mail_archive.core.db import CACHE, CACHE_FILE, connect, transaction
+from mail_archive.core.explorer import Mode, Position
 from mail_archive.core.listing import Scope
 
 
@@ -83,4 +84,28 @@ def test_a_table_that_cant_be_read_raises_for_the_caller(cache: sqlite3.Connecti
         ui_state.last_folders(cache)
     with pytest.raises(sqlite3.OperationalError):
         ui_state.keep_folder(cache, "work", "INBOX")
+    with pytest.raises(sqlite3.OperationalError):
+        ui_state.explorer_positions(cache)
+    with pytest.raises(sqlite3.OperationalError):
+        ui_state.keep_explorer(cache, "work", "INBOX", Position())
     assert not cache.in_transaction
+
+
+def test_explorers_place_in_each_folder_is_read_back(cache: sqlite3.Connection) -> None:
+    """Explorer's place is kept for each account and folder (#11): a folder's name may hold a
+    colon or a slash, since only the account id comes before the first colon; one that can't be
+    read reads as the List's; and other entries stay as they were."""
+    inbox = Position(True, Mode.DATE, True, ("2026", "2026-10", "2026-10-18"), rows=True)
+    odd = Position(True, Mode.SENDER, False, ("example.com",))
+    ui_state.keep_folder(cache, "work", "INBOX")
+    ui_state.keep_explorer(cache, "personal", "INBOX", Position(shown=True))
+    ui_state.keep_explorer(cache, "personal", "INBOX", inbox)
+    ui_state.keep_explorer(cache, "work", "Clients:Harbor/2026", odd)
+    ui_state.put(cache, "explorer:work:Receipts", "not json")
+    ui_state.put(cache, "explorer:nofolder", Position(shown=True).dumps())
+    assert ui_state.explorer_positions(cache) == {
+        ("personal", "INBOX"): inbox,
+        ("work", "Clients:Harbor/2026"): odd,
+        ("work", "Receipts"): Position(),
+    }
+    assert ui_state.last_folders(cache) == ("work", {"work": "INBOX"})

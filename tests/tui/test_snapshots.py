@@ -226,6 +226,19 @@ def test_all_inboxes(demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool
     assert snap_compare(app_on(demo_mailbox), terminal_size=SIZE, run_before=open_all_inboxes)
 
 
+def test_explorer(demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool]) -> None:
+    """``v`` then ``enter`` (#11): the first INBOX as a tree by date, its newest year opened
+    into its months, each group with its emails, how many are in the vault and how many are
+    unread; the bar above names the grouping, the breadcrumbs and the keys; no reader."""
+
+    async def explore(pilot: Pilot[None]) -> None:
+        await settle(pilot)
+        await pilot.press("v", "enter")
+        await settle(pilot)
+
+    assert snap_compare(app_on(demo_mailbox), terminal_size=SIZE, run_before=explore)
+
+
 def test_saving_a_search_as_a_view(
     demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool]
 ) -> None:

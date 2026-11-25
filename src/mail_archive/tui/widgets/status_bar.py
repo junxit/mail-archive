@@ -20,7 +20,8 @@ class StatusBar(Widget):
         progress: A job's progress, or None.
         live: What live updates say, such as ``live``, or None.
         live_warning: Whether that is a warning, such as an account offline.
-        selected: How many messages are selected.
+        selected: How many messages are selected, or Explorer's groups (#11).
+        groups: Whether those are Explorer's groups.
         hints: The key hints, each a key as shown and what it does.
     """
 
@@ -42,6 +43,7 @@ class StatusBar(Widget):
         self.live: str | None = None
         self.live_warning = False
         self.selected = 0
+        self.groups = False
         self.hints: list[tuple[str, str]] = []
 
     def set_pending(self, keys: str | None) -> None:
@@ -73,9 +75,10 @@ class StatusBar(Widget):
         self.live_warning = warning
         self.refresh()
 
-    def set_selected(self, count: int) -> None:
-        """Show how many messages are selected."""
+    def set_selected(self, count: int, *, groups: bool = False) -> None:
+        """Show how many messages are selected, or how many of Explorer's groups (#11)."""
         self.selected = count
+        self.groups = groups
         self.refresh()
 
     def set_hints(self, hints: list[tuple[str, str]]) -> None:
@@ -99,7 +102,8 @@ class StatusBar(Widget):
             text.append("   ")
             text.append(f" {self.pending} … ", style="reverse bold")
         if self.selected:
-            text.append(f"   {self.selected:,} selected", style="bold")
+            what = (" group" if self.selected == 1 else " groups") if self.groups else ""
+            text.append(f"   {self.selected:,}{what} selected", style="bold")
         if self.progress is not None:
             text.append("   ")
             text.append(self.progress)

@@ -61,6 +61,12 @@ one folder of each, and each row keeps its own state and says its account
 in place of a folder's (#29); :func:`rows` reads any rows by their places. A saved view (#12)
 is a search.
 
+**Some of a folder's rows** (:class:`Within`, #11). A folder's :attr:`Source.within` keeps its
+sides to the rows that also meet it, such as an Explorer group's
+(:mod:`mail_archive.core.explorer`), each listed on its own, since a conversation reaches past
+them. :func:`restriction` gives a search the same rows, so ``/`` can search inside a group, and
+:func:`server_ids` the server's, so ``e`` can archive it.
+
 **Conversations (#10).** With ``conversations``, a folder lists each conversation once, at its
 newest row there in the scope, which carries the conversation's messages
 (:attr:`Row.members`) and who wrote them. A conversation is a thread of
@@ -95,7 +101,7 @@ from typing import NamedTuple
 
 from mail_archive.core.conversations import VAULT_THREAD, server_copies_thread
 from mail_archive.core.db import read_transaction
-from mail_archive.core.search import Query, search
+from mail_archive.core.search import Query, Restriction, search
 from mail_archive.core.state import (
     SERVER_BACKED_UP,
     SERVER_IN_VAULT,
@@ -147,6 +153,23 @@ class Scope(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class Within:
+    """Only some of a folder's rows, such as an Explorer group's (#11): what each side's rows
+    must meet besides the folder's own conditions.
+
+    Attributes:
+        server: The condition on a server row ``s``; ``0`` for none.
+        vault: The condition on a vault row ``v``, in its folder ``vf``; ``0`` for none.
+        params: Their named parameters, whose names begin ``within_``, which no other
+            statement here uses.
+    """
+
+    server: str
+    vault: str
+    params: tuple[tuple[str, object], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class Source:
     """Where a folder's rows come from.
 
@@ -161,6 +184,8 @@ class Source:
         flag: On Gmail's Starred, only rows with this flag.
         retired: The account is retired (D7): its server is never read, so it has no server
             side, and every copy lists in All, not only those the server has no copy of.
+        within: Only these of its rows, such as an Explorer group's (#11), each listed on its
+            own: a conversation reaches past them, so none is gathered; None for all of them.
     """
 
     account: str
@@ -170,6 +195,7 @@ class Source:
     label: str | None = None
     flag: str | None = None
     retired: bool = False
+    within: Within | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -444,6 +470,9 @@ def _server_side(source: Source, *, conversations: bool = False) -> _Side | None
         params["label"] = source.label
     if source.flag is not None:
         params["flag"] = json.dumps(source.flag)
+    if source.within is not None:
+        where.append(f"({source.within.server})")
+        params.update(source.within.params)
     leader, key = "1", None
     if conversations:
         newer = " AND ".join(
@@ -579,6 +608,9 @@ def _vault_side(
         params["label"] = source.label
     if source.flag is not None:
         params["glob"] = f"*[:;]2,*{_LETTERS[source.flag]}*"
+    if source.within is not None:
+        where.append(f"({source.within.vault})")
+        params.update(source.within.params)
     if only_off_server:
         where.append(f"NOT {VAULT_ON_SERVER}")
     leader, key = "1", None
@@ -652,6 +684,12 @@ def _sides(source: Source, scope: Scope, *, conversations: bool = False) -> list
     return [side for side in sides if side is not None]
 
 
+def _grouped(source: Source, conversations: bool) -> bool:
+    """Whether to list a folder's conversations: never only some of a folder's rows
+    (:attr:`Source.within`, #11), since a conversation reaches past them."""
+    return conversations and source.within is None
+
+
 def _sources(listed: Source | Unified) -> tuple[Source, ...]:
     """The folders a list reads: a folder, or each of a unified list's."""
     return listed.sources if isinstance(listed, Unified) else (listed,)
@@ -664,7 +702,7 @@ def _listed_sides(listed: Source | Unified, scope: Scope, conversations: bool) -
     return [
         side
         for source in _sources(listed)
-        for side in _sides(source, scope, conversations=conversations)
+        for side in _sides(source, scope, conversations=_grouped(source, conversations))
     ]
 
 
@@ -1039,18 +1077,55 @@ _SERVER_BODY = """b.account = s.account AND (
         AND b.folder = (SELECT name FROM folders WHERE id = s.folder_id))
 )"""
 
-#: A vault row's indexed body "b", if any, by its key; and its cache row "o" where it was
-#: archived from, if the cache still has one, in that row's folder "g".
-_VAULT_JOINS = f"""JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id
-LEFT JOIN bodies b ON b.account = v.account AND (
+#: That a body "b" is a vault row "v"'s, in its folder "vf", by the row's key. A body has one key
+#: of one kind, unique in its account (cache migration 0004), so at most one is.
+_VAULT_BODY_KEY = """b.account = v.account AND (
     (v.identity IS NOT NULL AND b.identity = v.identity)
     OR (v.identity IS NULL AND vf.name IS NOT NULL AND v.uid IS NOT NULL
         AND b.folder = vf.name AND b.uidvalidity = v.uidvalidity AND b.uid = v.uid)
     OR (v.identity IS NULL AND (vf.name IS NULL OR v.uid IS NULL) AND b.sha256 = v.sha256)
-)
+)"""
+
+#: A vault row's indexed body "b", if any, by its key; and its cache row "o" where it was
+#: archived from, if the cache still has one, in that row's folder "g".
+_VAULT_JOINS = f"""JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id
+LEFT JOIN bodies b ON {_VAULT_BODY_KEY}
 LEFT JOIN folders g ON g.account = vf.account AND g.name = vf.name
 LEFT JOIN server_messages o
     ON o.folder_id = g.id AND o.uidvalidity = v.uidvalidity AND o.uid = v.uid"""
+
+#: What a server row "s" joins for what it shows: its indexed body "b" when sync couldn't read
+#: its headers, which is all they can come from then.
+SERVER_SHOWN_JOINS = f"LEFT JOIN bodies b ON s.unreadable_headers = 1 AND {_SERVER_BODY}"
+
+#: What a vault row "v" joins for what it shows: its folder "vf", its body "b" and its cache row
+#: "o".
+VAULT_SHOWN_JOINS = _VAULT_JOINS
+
+#: What a row shows, with those joins: a server row's sender's name and address, and subject;
+#: then a vault row's, from its own bytes' headers, else its cache row's. Untrusted text (D20).
+SERVER_FROM_NAME = "coalesce(s.from_name, b.from_name)"
+SERVER_FROM_ADDRESS = "coalesce(s.from_address, b.from_address)"
+SERVER_SUBJECT = "coalesce(s.subject, b.subject)"
+VAULT_FROM_NAME = "coalesce(b.from_name, o.from_name)"
+VAULT_FROM_ADDRESS = "coalesce(b.from_address, o.from_address)"
+VAULT_SUBJECT = "coalesce(b.subject, o.subject)"
+
+#: The sender's address a server row "s" shows, as SERVER_FROM_ADDRESS, without its joins: for a
+#: condition on a side's rows (:class:`Within`). A row has one body at most.
+SERVER_ADDRESS_ALONE = (
+    "coalesce(s.from_address, (SELECT b.from_address FROM bodies b "  # noqa: S608 - constants
+    f"WHERE s.unreadable_headers = 1 AND {_SERVER_BODY}))"
+)
+
+#: The sender's address a vault row "v", in its folder "vf", shows, as VAULT_FROM_ADDRESS,
+#: without its joins. A row has one body and one cache row at most.
+VAULT_ADDRESS_ALONE = (
+    f"coalesce((SELECT b.from_address FROM bodies b WHERE {_VAULT_BODY_KEY}), "  # noqa: S608
+    "(SELECT o.from_address FROM folders g JOIN server_messages o "
+    "ON o.folder_id = g.id AND o.uidvalidity = v.uidvalidity AND o.uid = v.uid "
+    "WHERE g.account = vf.account AND g.name = vf.name))"
+)
 
 
 class _Fields(NamedTuple):
@@ -1111,11 +1186,10 @@ def _rows(cache: sqlite3.Connection, edges: Sequence[Edge]) -> list[Row]:
     found: dict[tuple[int, int], _Fields] = {}
     if server_ids:
         statement = f"""
-            SELECT s.id, s.internal_date, coalesce(s.from_name, b.from_name),
-                coalesce(s.from_address, b.from_address), coalesce(s.subject, b.subject),
-                s.flags, coalesce(s.has_attachment, b.has_attachment, 0), s.account
-            FROM server_messages s
-                LEFT JOIN bodies b ON s.unreadable_headers = 1 AND {_SERVER_BODY}
+            SELECT s.id, s.internal_date, {SERVER_FROM_NAME}, {SERVER_FROM_ADDRESS},
+                {SERVER_SUBJECT}, s.flags, coalesce(s.has_attachment, b.has_attachment, 0),
+                s.account
+            FROM server_messages s {SERVER_SHOWN_JOINS}
             WHERE s.id IN (SELECT value FROM json_each(?))
             """  # noqa: S608 - built from constants
         for row_id, date, name, address, subject, flags, attachment, account in cache.execute(
@@ -1129,10 +1203,9 @@ def _rows(cache: sqlite3.Connection, edges: Sequence[Edge]) -> list[Row]:
     if vault_ids:
         statement = f"""
             SELECT v.id, coalesce(v.internal_date, o.internal_date, b.date),
-                coalesce(b.from_name, o.from_name), coalesce(b.from_address, o.from_address),
-                coalesce(b.subject, o.subject), v.file_name,
+                {VAULT_FROM_NAME}, {VAULT_FROM_ADDRESS}, {VAULT_SUBJECT}, v.file_name,
                 coalesce(b.has_attachment, o.has_attachment, 0), v.account
-            FROM {VAULT_SCHEMA}.messages v {_VAULT_JOINS}
+            FROM {VAULT_SCHEMA}.messages v {VAULT_SHOWN_JOINS}
             WHERE v.id IN (SELECT value FROM json_each(?))
             """  # noqa: S608 - built from constants
         for row_id, date, name, address, subject, file_name, attachment, account in cache.execute(
@@ -1307,10 +1380,15 @@ def _conversations(
 def _with_conversations(
     cache: sqlite3.Connection, found: list[Row], listed: Source | Unified
 ) -> list[Row]:
-    """Give each row its conversation: its thread, the thread's messages and their senders.
-    Each folder's own copy of a message stands for it; a retired account's conversations are
-    its vault copies alone (D7)."""
-    folders = {source.account: source for source in _sources(listed)}
+    """Give each row its conversation: its thread, the thread's messages and their senders; but
+    the rows of only some of a folder's (#11), which stand for one message each. Each folder's
+    own copy of a message stands for it; a retired account's conversations are its vault copies
+    alone (D7)."""
+    folders = {
+        source.account: source
+        for source in _sources(listed)
+        if _grouped(source, conversations=True)
+    }
     grouped = [row for row in found if row.account in folders]
     threads: dict[tuple[int, int], int] = {}
     server_ids = [row.id for row in grouped if row.kind == SERVER]
@@ -1425,6 +1503,34 @@ def server_ids(cache: sqlite3.Connection, source: Source) -> list[int]:
         return [row_id for (row_id,) in cache.execute(statement, side.params)]
 
 
+def restriction(source: Source) -> Restriction:
+    """Say what a search must also meet to find only a folder's mail, or only the rows of it
+    that its :attr:`Source.within` gives, such as an Explorer group's (#11).
+
+    A search finds each message once, as the All scope lists it: the server's rows, and the
+    vault copies the server has no present copy of. So this keeps its server side to the
+    folder's present rows, a Gmail view's label or flag included, and its vault side to the
+    copies archived from the folder; the search leaves out those the server has.
+
+    Args:
+        source: The folder.
+
+    Returns:
+        The conditions, with parameters of their own names.
+    """
+    conditions: list[str] = []
+    params: dict[str, object] = {}
+    sides = (_server_side(source), _vault_side(source, only_off_server=False))
+    for number, side in enumerate(sides, 1):
+        if side is None:
+            conditions.append("0")
+            continue
+        renamed = _numbered(side, number)
+        conditions.append(renamed.where)
+        params.update(renamed.params)
+    return Restriction(conditions[0], conditions[1], params)
+
+
 @dataclass(frozen=True, slots=True)
 class Found:
     """What a search found, as the list shows it.
@@ -1451,6 +1557,7 @@ def found(
     tz: tzinfo | None = None,
     me: Iterable[str] = (),
     now: datetime | None = None,
+    source: Source | None = None,
 ) -> Found:
     """Run a search (:func:`~mail_archive.core.search.search`), and read its hits as the list's
     rows, on one snapshot. A saved view (#12) runs this way too.
@@ -1465,6 +1572,8 @@ def found(
         tz: The time zone of ``before:`` and ``after:`` days; None for the local one.
         me: My addresses, for ``from:me``, ``to:me`` and ``is:needs-reply``.
         now: The time a time ago, such as ``after:30d``, counts back from; None for now.
+        source: Only this folder's mail, or the rows of it its ``within`` gives, as an
+            Explorer group's (#11), by :func:`restriction`; None for every folder's.
 
     Returns:
         The rows, newest first, with where each is.
@@ -1472,6 +1581,7 @@ def found(
     Raises:
         QueryError: If the query can't be read.
     """
+    within = restriction(source) if source is not None else None
     with read_transaction(cache):
         results = search(
             cache,
@@ -1482,6 +1592,7 @@ def found(
             tz=tz,
             me=me,
             now=now,
+            within=within,
         )
         places = {
             (SERVER if hit.kind == "server" else VAULT, hit.id): (hit.account, hit.folder)
