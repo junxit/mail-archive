@@ -1,0 +1,351 @@
+"""The archive's logins for an account whose login a server refused (#151).
+
+``e`` logs in through the same refused logins as the reader (#125), the watchers and the syncs
+(#112), the app's own: an account whose login the server refused is left out of the archive,
+with no login and nothing written to the vault, and the archive's own note says the login was
+refused and which key tries the account again, without repeating what the refusal's own
+notification said. The other accounts of the same ``e`` are archived as ever. A login the
+server refuses as the archive makes it is recorded and said once, and leaves that account the
+same way. ``ctrl+r``'s login, once it works, or a changed password ends the refusal, and the
+next ``e`` archives.
+
+Each test builds a small demo of its own, and stands in for reading passwords and logging in
+with tests/tui/test_live.py's :class:`~tests.tui.test_live.Logins`, which counts the logins, or
+with :class:`StandIn` where the archive runs without an app.
+"""
+
+import logging
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+from textual.pilot import Pilot
+
+from mail_archive.config import Account, Config
+from mail_archive.core.imap import ImapSession
+from mail_archive.core.logins import LoginRefused
+from mail_archive.core.vault import open_vault
+from mail_archive.credentials import CredentialError
+from mail_archive.demo import MIN_SIZE
+from mail_archive.demo.mailbox import DemoMailbox
+from mail_archive.tui import archiving
+from mail_archive.tui.app import MailArchiveApp
+from mail_archive.tui.archiving import ArchiveRequest
+from mail_archive.tui.widgets.sidebar import AllInboxes, Sidebar
+from mail_archive.tui.work import Job, Reporter
+from tests.conftest import DEMO_SEED
+from tests.core.test_logins import candidates
+from tests.tui.helpers import SIZE, app_on, config_of, settle
+from tests.tui.test_actions import Recorder, to_folder, vault_rows
+from tests.tui.test_live import (
+    CHANGED,
+    REFUSED,
+    WORK_REFUSED,
+    Logins,
+    live_app,
+    notes,
+    refusals,
+    until,
+)
+from tests.tui.test_live import refused as work_refused
+from tests.tui.test_reader_logins import WORK_PROBLEM
+
+#: What the archive says of work's INBOX while work's login is refused: its own opening, then
+#: the words the reader uses for the same refusal, and no word of the server's.
+WORK_NOTE = f"Nothing archived from INBOX · Work: {WORK_PROBLEM}"
+
+
+@pytest.fixture
+def demo(tmp_path: Path) -> DemoMailbox:
+    """A small demo of the test's own, whose servers it may change.
+
+    Returns:
+        The demo, built.
+    """
+    built = DemoMailbox(tmp_path / "demo", size=MIN_SIZE, seed=DEMO_SEED)
+    built.build()
+    return built
+
+
+def archive_jobs(demo: DemoMailbox, account: str) -> list[tuple[int, str, int]]:
+    """An account's archive jobs in the vault: each one's id, state and how many messages it
+    holds. An account the archive left out before it journaled has none."""
+    with closing(open_vault(demo.vault_root).open_db()) as vault_db:
+        return vault_db.execute(
+            "SELECT j.id, j.state, (SELECT count(*) FROM job_items i WHERE i.job_id = j.id) "
+            "FROM jobs j WHERE j.kind = 'archive' AND j.account = ? ORDER BY j.id",
+            (account,),
+        ).fetchall()
+
+
+def saved(demo: DemoMailbox, account: str) -> tuple[int, list[tuple[int, str, int]]]:
+    """What an account has in the vault: how many messages, and its archive jobs."""
+    return len(vault_rows(demo, account)), archive_jobs(demo, account)
+
+
+def request_for(config: Config, account: str, label: str) -> ArchiveRequest:
+    """Ask for an account's INBOX, as ``e`` on the folder does."""
+    (found,) = [one for one in config.accounts if one.id == account]
+    return ArchiveRequest(found, label, "INBOX", folder="INBOX")
+
+
+def body() -> tuple[Recorder, Reporter]:
+    """A reporter for an archive run on its own, with what it says kept.
+
+    Returns:
+        The recorder and the reporter.
+    """
+    recorder = Recorder()
+    return recorder, Reporter(recorder, Job("archive", "Archiving"))  # type: ignore[arg-type]
+
+
+async def to_inboxes(pilot: Pilot[None], app: MailArchiveApp) -> None:
+    """Put the sidebar's cursor on All Inboxes, so that ``e`` asks to archive every account's
+    INBOX: one request per account, in one job (#12)."""
+    await pilot.press("g", "a", "h")
+    await settle(pilot)
+    node = app.query_one(Sidebar).cursor_node
+    assert node is not None and isinstance(node.data, AllInboxes)
+
+
+async def archive_ended(pilot: Pilot[None], app: MailArchiveApp) -> list[str]:
+    """Wait until the archive job has ended, and the screen has caught up.
+
+    Returns:
+        What the run's notifications have said.
+    """
+    await until(lambda: "archive" not in app.jobs, "the archive")
+    await settle(pilot)
+    return notes(app)
+
+
+async def test_an_archive_leaves_out_an_account_whose_login_was_refused(
+    demo: DemoMailbox, caplog: pytest.LogCaptureFixture
+) -> None:
+    """With work's login refused, e on All Inboxes archives personal's INBOX as ever and leaves
+    work's out: no login to work's server, not a call on it, and nothing of work's in the
+    vault, not even a journaled job. The archive's note says the login was refused and which
+    key tries work again, and the refusal's own notification isn't repeated. No log record
+    holds the password, or a keyed or plain digest of it (#151, D16)."""
+    caplog.set_level(logging.DEBUG)
+    logins = Logins(demo, refused="work")
+    app = live_app(demo, backends=logins.backends())
+    async with app.run_test(size=SIZE) as pilot:
+        status = await work_refused(app)
+        server, before = demo.servers["work"], saved(demo, "work")
+        calls, personal = server.calls.count(), len(logins.tried("personal"))
+        await to_inboxes(pilot, app)
+        await pilot.press("e")
+        said = await archive_ended(pilot, app)
+        assert WORK_NOTE in said, said
+        assert not [one for one in said if one.startswith("Archive stopped")], said
+        assert refusals(app) == [WORK_REFUSED]  # Said once, where it was refused.
+        assert status.live == "Work: login refused"
+        assert logins.tried("work") == [REFUSED]  # The first sync's alone: e made no login.
+        assert server.calls.count() == calls and saved(demo, "work") == before
+        # Personal's INBOX was archived in the same e, through a login of its own.
+        assert len(logins.tried("personal")) == personal + 1
+        assert [one for one in said if " from INBOX · Personal" in one], said
+    shown = candidates(app.logins.refused, REFUSED)
+    assert caplog.records
+    for record in caplog.records:
+        logged = f"{record.getMessage()} {record.args!r} {record.exc_text}"
+        assert not [text for text in shown if text in logged], record.getMessage()
+
+
+async def test_a_login_the_server_refuses_as_the_archive_makes_it_stops_that_account(
+    demo: DemoMailbox,
+) -> None:
+    """When nothing is recorded yet and work's server refuses the login the archive makes, as
+    after the password was changed elsewhere, that login is recorded and said once, as a sync's
+    is; the archive says which key tries work again, and no mail of work's reaches the vault.
+    It had journaled work's messages before it logged in, and left that job for the next
+    archive, which makes no login at all, as the refusal is recorded by then (#151).
+
+    The app runs without live updates, and the password is changed only once its folder is
+    open, so the archive's is the next login there is to make."""
+    logins = Logins(demo, refused="work")
+    logins.refused.clear()  # Work's server takes its password, until it is changed elsewhere.
+    app = app_on(demo, backends=logins.backends())
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        rows = len(vault_rows(demo, "work"))
+        await to_folder(pilot, app, "work", "INBOX")
+        logins.refused.add(REFUSED)  # Changed elsewhere: the keychain's is refused now.
+        before = archive_jobs(demo, "work")
+        tried = len(logins.tried("work"))
+        await pilot.press("e")
+        said = await archive_ended(pilot, app)
+        assert WORK_NOTE in said, said
+        assert not [one for one in said if one.startswith("Archive stopped")], said
+        assert refusals(app) == [WORK_REFUSED] and "work" in app.logins.refused
+        assert logins.tried("work")[tried:] == [REFUSED]  # The archive's own, refused.
+        assert len(vault_rows(demo, "work")) == rows
+        journaled = archive_jobs(demo, "work")
+        states = [state for _, state, _ in journaled]
+        assert states == [*(state for _, state, _ in before), "active"], journaled
+        await pilot.press("e")
+        said = await archive_ended(pilot, app)
+        assert WORK_NOTE in said and refusals(app) == [WORK_REFUSED]  # Still said once.
+        assert logins.tried("work")[tried:] == [REFUSED]  # No login this time.
+        assert len(vault_rows(demo, "work")) == rows
+        assert archive_jobs(demo, "work") == journaled  # Nothing journaled either.
+
+
+@pytest.mark.parametrize("how", ["ctrl+r", "password"])
+async def test_the_next_archive_logs_in_once_the_refusal_is_over(
+    demo: DemoMailbox, how: str
+) -> None:
+    """While work's login is refused, e archives nothing of work's. Once ctrl+r's sweep logs in,
+    as once the provider lets the account in again, or once the keychain's password changes, the
+    next e logs in once, with the password that works, and archives work's INBOX (#151).
+
+    The app runs without live updates, so every login here is one the archive or ctrl+r made."""
+    logins = Logins(demo, refused="work")
+    app = app_on(demo, backends=logins.backends())
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        rows = len(vault_rows(demo, "work"))
+        await to_folder(pilot, app, "work", "INBOX")
+        await pilot.press("e")
+        assert WORK_NOTE in await archive_ended(pilot, app)
+        await pilot.press("e")
+        assert WORK_NOTE in await archive_ended(pilot, app)
+        # One login in all, whoever made it: the reader's, as it opened the folder's first
+        # message, else the first archive's. Neither e after it logs in again.
+        assert logins.tried("work") == [REFUSED] and len(vault_rows(demo, "work")) == rows
+        if how == "ctrl+r":
+            logins.refused.clear()  # The provider lets the account in again.
+            await pilot.press("ctrl+r")
+            await until(lambda: "sync" not in app.jobs, "ctrl+r's sync")
+            assert "work" not in app.logins.refused
+        else:
+            logins.passwords["work"] = CHANGED  # The keychain has the new password.
+        tried = len(logins.tried("work"))
+        await pilot.press("e")
+        said = await archive_ended(pilot, app)
+        assert logins.tried("work")[tried:] == [logins.passwords["work"]]  # One login, its own.
+        assert [one for one in said if " from INBOX · Work" in one], said
+        assert "work" not in app.logins.refused
+    assert len(vault_rows(demo, "work")) > rows
+
+
+class StandIn:
+    """The run's logins as a test stands them in, for an archive run without an app: one
+    account's login is refused, either before it is tried or as it is tried.
+
+    Attributes:
+        asked: Each account it was asked about, in order.
+        logins: Each account a login was made for, in order.
+    """
+
+    def __init__(self, demo: DemoMailbox, *, recorded: str = "", refused: str = "") -> None:
+        """Stand in for a run's logins.
+
+        Args:
+            demo: The demo, whose servers the logins reach.
+            recorded: The account whose refusal is recorded already, so no login is made for it.
+            refused: The account whose server refuses the login as it is made.
+        """
+        self._demo = demo
+        self._recorded = recorded
+        self._refused = refused
+        self.asked: list[str] = []
+        self.logins: list[str] = []
+
+    def refuses(self, account: Account) -> bool:
+        """Whether a login would be refused without being tried."""
+        self.asked.append(account.id)
+        return account.id == self._recorded
+
+    def problem(self, account: str) -> str:
+        """What a refused login's note says, as the app's logins word it."""
+        return f"the server refused {account}'s login; ctrl+r tries again"
+
+    def log_in(self, account: Account) -> ImapSession:
+        """Log in to an account's server, or raise as a refused login does."""
+        self.logins.append(account.id)
+        if account.id == self._refused:
+            raise LoginRefused("imap.fennick.test:993 refused the login", tried=True)
+        return self._demo.servers[account.id].connect()
+
+
+@pytest.mark.parametrize("stopped", ["recorded", "refused"])
+def test_the_account_a_refusal_stops_leaves_the_requests_after_it_alone(
+    demo: DemoMailbox, stopped: str
+) -> None:
+    """An archive asked for work and then personal archives personal either way work's refusal
+    stops it: recorded before, so no login is made for work, or refused as that login is made.
+    Work's note names work alone, the archive doesn't say it stopped, and work's own refusal
+    doesn't stop it asking about personal (#151)."""
+    logins = StandIn(
+        demo,
+        recorded="work" if stopped == "recorded" else "",
+        refused="work" if stopped == "refused" else "",
+    )
+    config = config_of(demo.backends)
+    (personal,) = [one for one in config.accounts if one.id == "personal"]
+    requests = [
+        request_for(config, "work", "INBOX · Work"),
+        # Personal is Gmail, whose mail is archived from All Mail (D2): its whole account.
+        ArchiveRequest(personal, "Personal", "Personal"),
+    ]
+    recorder, reporter = body()
+    kept, (rows, was) = len(vault_rows(demo, "personal")), saved(demo, "work")
+    archiving.archive(reporter, demo.backends, config, requests, logins=logins)
+    said = [text for text, _ in recorder.notes]
+    assert said[0] == (
+        "Nothing archived from INBOX · Work: the server refused work's login; ctrl+r tries again"
+    )
+    assert recorder.notes[0][1] == "error"
+    assert not [one for one in said if one.startswith("Archive stopped")], said
+    assert logins.asked == ["work", "personal"]
+    assert logins.logins == (["work", "personal"] if stopped == "refused" else ["personal"])
+    assert len(said) > 1 and len(vault_rows(demo, "personal")) > kept
+    after_rows, jobs = saved(demo, "work")
+    assert after_rows == rows  # Nothing of work's reached the vault either way.
+    if stopped == "recorded":
+        assert jobs == was  # Journaled nothing: the refusal came before any write.
+    else:  # Journaled before the login the server refused: the next archive takes that up.
+        assert [state for _, state, _ in jobs] == [*(s for _, s, _ in was), "active"], jobs
+
+
+def test_an_archive_without_the_runs_logins_logs_in_as_ever(demo: DemoMailbox) -> None:
+    """Given no logins, an archive opens each session with the account's own password, as the
+    command line does, and no refusal is recorded anywhere: what the TUI's other tests, and
+    any run without the app, rely on (#151)."""
+    config = config_of(demo.backends)
+    recorder, reporter = body()
+    before = len(vault_rows(demo, "work"))
+    archiving.archive(reporter, demo.backends, config, [request_for(config, "work", "Work")])
+    said = [text for text, _ in recorder.notes]
+    assert said and not [one for one in said if "refused" in one], said
+    assert len(vault_rows(demo, "work")) > before
+
+
+def test_a_password_that_cant_be_read_stops_the_archive_with_the_reason(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Asking whether a login would be refused reads the account's password: what that raises
+    is said as the archive says any other error, with no traceback, no login and nothing
+    archived (#151)."""
+    logins = StandIn(demo)
+
+    def unreadable(account: Account) -> bool:
+        raise CredentialError("the keychain has no password for account 'work'")
+
+    monkeypatch.setattr(logins, "refuses", unreadable)
+    config = config_of(demo.backends)
+    recorder, reporter = body()
+    before = saved(demo, "work")
+    archiving.archive(
+        reporter, demo.backends, config, [request_for(config, "work", "Work")], logins=logins
+    )
+    assert recorder.notes == [
+        (
+            "Archive stopped: the keychain has no password for account 'work'; archive again to "
+            "carry on",
+            "error",
+        )
+    ]
+    assert logins.logins == [] and saved(demo, "work") == before

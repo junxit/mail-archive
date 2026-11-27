@@ -317,8 +317,11 @@ The TUI:
   `ctrl+r` tries the account again at once. Once a login works, the account is watched again.
   Opening mail doesn't log in with the refused password either: a message that is only on the
   server says the login was refused and that `ctrl+r` tries again, while archived mail, and
-  mail the TUI keeps from an earlier fetch, open as ever. A login refused as you open a message
-  counts too: from then on, the syncs on their own don't log in to the account either.
+  mail the TUI keeps from an earlier fetch, open as ever. Nor does `e`: an account whose login
+  was refused is left out of the archive, with nothing saved for it and nothing changed on the
+  server, and the archive says the login was refused and which key tries the account again; the
+  other accounts of the same `e` are archived as ever. A login refused as you open a message or
+  archive counts too: from then on, the syncs on their own don't log in to the account either.
   A server that says the failure is only for now (`[UNAVAILABLE]`), as when its check of
   logins is down, hasn't refused the login: syncs on their own go on trying it.
   Of the refused password, the TUI keeps only a keyed digest, in memory, while it runs.

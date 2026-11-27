@@ -34,6 +34,10 @@
   login is refused, opening mail that is neither archived nor cached logs in to nothing, and the
   reader says so, and which key tries again; a refusal of its login is recorded, and said, as a
   sync's is, so the automatic syncs don't log in to the account either.
+- **The archive's logins (#151)** go through it too. An archive asks :meth:`Logins.refuses`
+  before it journals anything, so an account whose login is refused is left out of the archive
+  without a login and with nothing written, and the archive's own note says which key tries the
+  account again.
 - **The status bar** says ``live`` while every account is watched, names an account whose login
   was refused, and else one that is offline while its watcher reconnects.
 """
@@ -113,16 +117,17 @@ class LiveChanged(Message):
 
 class Logins:
     """How the app logs in to its accounts' servers: the reader's foreground connection (#125),
-    the watchers and the syncs (#112), each through the run's one
+    the archive (#151), the watchers and the syncs (#112), each through the run's one
     :class:`~mail_archive.core.logins.RefusedLogins`. So once a server refuses an account's
-    password, nothing logs in with it again, not even to open mail, until it changes or
-    ``ctrl+r`` tries again; and a refusal of the reader's login is recorded, and said, as a
-    sync's is.
+    password, nothing logs in with it again, not even to open mail or to archive, until it
+    changes or ``ctrl+r`` tries again; and a refusal of the reader's login is recorded, and
+    said, as a sync's is.
 
     The app makes it before its foreground connection and its live updates, and holds it, not
-    the live updates: a run without them, as some tests make, opens mail and syncs too. Logging
-    in, and :meth:`sessions`, run on the thread that needs the session, never the UI's (D6);
-    :meth:`changed` runs on the UI thread, and :meth:`problem` on any.
+    the live updates: a run without them, as some tests make, opens mail, archives and syncs
+    too. Logging in, :meth:`refuses` and :meth:`sessions` run on the thread that needs the
+    session, never the UI's (D6); :meth:`changed` runs on the UI thread, and :meth:`problem` on
+    any.
 
     Attributes:
         refused: The accounts whose login a server refused, each with a keyed digest of the
@@ -162,6 +167,25 @@ class Logins:
             again=again,
         )
 
+    def refuses(self, account: Account) -> bool:
+        """Whether :meth:`log_in` would be refused without logging in, on the caller's thread,
+        never the UI's (D6): the server refused the password the account would log in with now.
+
+        Work that writes before it connects asks first, so that a refusal stops it before it
+        has written anything: the archive does (#151), and says :meth:`problem` then.
+
+        Args:
+            account: The account.
+
+        Returns:
+            True if a login would be refused without being tried.
+
+        Raises:
+            Exception: Whatever reading the account's password raises.
+        """
+        backends = self._app.backends
+        return self.refused.refuses(account.id, partial(backends.read_password, account))
+
     def sessions(self, account: Account, *, automatic: bool) -> AbstractContextManager[ImapSession]:
         """The session a sync uses for an account with no watcher to lend one, as in a run
         without live updates: a connection of its own, logged in through :meth:`log_in`, which
@@ -199,14 +223,16 @@ class Logins:
         )
 
     def problem(self, account: str) -> str:
-        """Say why the reader can't open a message of an account whose login the server
-        refused, now or before, and which key tries again (#125).
+        """Say why a refused login stops work on an account, now or before, and which key tries
+        it again: the reader can't open a message of it (#125), and an archive of it makes no
+        login (#151). It doesn't quote the server, which the refusal's own notification did.
 
         Args:
             account: The account id.
 
         Returns:
-            The words, which the reader draws through ``safe_line()`` (D20).
+            The words, which the reader draws through ``safe_line()``, and which a job's note
+            puts through it (D20).
         """
         return (
             f"the server refused {_name(self._app, account)}'s login, so it isn't tried again "
