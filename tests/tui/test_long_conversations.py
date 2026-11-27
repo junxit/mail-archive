@@ -14,17 +14,20 @@ import gc
 import statistics
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from textual.pilot import Pilot
+from textual.widget import AwaitMount
 from textual.widgets import Static
 
 from mail_archive.backends import Backends
+from mail_archive.core.listing import Row
 from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.widgets.body import FoldView
@@ -338,6 +341,41 @@ async def test_a_refresh_keeps_the_cards_shown_and_their_folds(long_mailbox: Bac
         assert view.cards == shown and view.first == first and reader.scroll_y == scrolled
         assert current_card(app, LONG - 2) is card
         assert all(fold.opened for fold in card.query(FoldView))
+
+
+async def test_a_read_of_the_mail_while_the_cards_mount_leaves_the_view_at_the_current_card(
+    long_mailbox: Backends, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read of the mail that lands while a conversation's cards are mounting supersedes the
+    open that is mounting them, and then shows the same messages again, which keeps the place
+    it finds. The view is left at the current message all the same, with the cards around it,
+    not at the conversation's far end (#165).
+
+    The read is fired by hand, from inside the show that mounts the cards, rather than left to
+    the poll: `test_actions.py`'s `test_writes_by_another_connection_refresh_the_rows_in_view`
+    covers a poll's own link to a read of the mail, so going through it would only add timing.
+    """
+    app = app_of(long_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        shows = ThreadView.show
+        fired: list[bool] = []
+
+        def show(view: ThreadView, rows: Sequence[Row], current: int, **options: Any) -> AwaitMount:
+            mounted = shows(view, rows, current, **options)
+            if len(rows) == SHORT and not fired:  # Once, as the cards are first laid out.
+                fired.append(True)
+                app.refresh_mail()
+            return mounted
+
+        monkeypatch.setattr(ThreadView, "show", show)
+        await opened(pilot, conversation_at(app, SHORT))
+        assert fired, "the read of the mail never landed while the cards mounted"
+        reader, view = app.query_one(ReaderPane), thread_view(app)
+        assert len(view.rows) == SHORT and reader.current is view.rows[SHORT - 1]
+        where = (view.first, len(view.cards), reader.scroll_y)
+        assert view.current_card is not None, where  # Not dropped as the view drifted away.
+        assert scrolled_to(app, current_card(app, SHORT - 1)), where
 
 
 async def test_scrolling_shows_the_cards_near_the_view_and_keeps_the_text_in_view(
