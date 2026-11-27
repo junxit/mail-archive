@@ -723,6 +723,17 @@ each folder in an account:
    its sweep borrows the watcher's; refused, the account isn't swept. A foreground session kept
    from before the refusal opens mail as before, as it logs in to nothing.
 
+   **Archiving (#151)** logs in through that same `Logins` too, on the job's thread. Before an
+   account's messages are journaled, the archive asks whether a login would be refused without
+   being tried (`RefusedLogins.refuses`, which reads the password and tells no server anything):
+   if it would, the account is left out of the archive, with no login and nothing written to the
+   vault, and the archive's note says the login was refused and which key tries the account
+   again, without repeating what the refusal's own notification said. The archive's other
+   accounts are archived as ever. A login the server refuses as the archive makes it is recorded
+   and said as a sweep's is, and leaves that account the same way, its messages journaled; the
+   next archive takes that job up. `ctrl+r`'s sweep, then a changed password, each end the
+   refusal, and the next `e` archives.
+
 **Conversations (#10).** `core/conversations.py` threads mail with the JWZ algorithm, written
 from its published description (jwz.org/doc/threading.html, which RFC 5256 restates), over each
 message's Message-ID, its References, and the first ID in its In-Reply-To: a message whose

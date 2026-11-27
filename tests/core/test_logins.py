@@ -1,11 +1,15 @@
 """Refused logins (#112): a password a server refused isn't tried again on its own, until it
 changes or a login is asked to try again; and nothing of a password is kept but a keyed digest,
-in memory, which no repr, error or traceback shows (D16)."""
+in memory, which no repr, error or traceback shows (D16).
+
+Work that writes before it connects asks first, with ``refuses()``, which makes no login (#151).
+"""
 
 import base64
 import hashlib
 import hmac
 from collections.abc import Callable
+from types import FrameType
 
 import pytest
 
@@ -47,6 +51,26 @@ class Server:
 def reading(password: str) -> Callable[[], str]:
     """A stand-in for reading an account's password from the keychain."""
     return lambda: password
+
+
+def counted(password: str, reads: list[str]) -> Callable[[], str]:
+    """A stand-in for reading an account's password that records each read."""
+
+    def read() -> str:
+        reads.append(password)
+        return password
+
+    return read
+
+
+def frames(error: BaseException) -> list[FrameType]:
+    """The frames of an error's traceback, the oldest first."""
+    found = []
+    traceback = error.__traceback__
+    while traceback is not None:
+        found.append(traceback.tb_frame)
+        traceback = traceback.tb_next
+    return found
 
 
 def test_a_refused_password_isnt_tried_again_until_it_changes() -> None:
@@ -190,12 +214,61 @@ def test_no_frame_of_a_login_holds_the_password_after_it() -> None:
 
     with pytest.raises(RuntimeError) as error:
         refused.log_in("work", reading(TAKEN), broken)
-    frames = []
-    traceback = error.value.__traceback__
-    while traceback is not None:
-        frames.append(traceback.tb_frame)
-        traceback = traceback.tb_next
-    (frame,) = [one for one in frames if one.f_code.co_name == "log_in"]
+    (frame,) = [one for one in frames(error.value) if one.f_code.co_name == "log_in"]
     shown = candidates(refused, TAKEN)
     for value in frame.f_locals.values():
+        assert not any(text in repr(value) for text in shown)
+
+
+def test_asking_whether_a_login_would_be_refused_makes_no_login() -> None:
+    """refuses() says whether log_in() would raise without logging in, and tells no server
+    anything: False while the account has no refusal recorded, which reads no password at all,
+    then True for as long as the password is the one the server refused, and False once it is
+    another. Asking leaves the refusal as it is (#151)."""
+    refused, server, reads = RefusedLogins(), Server(), []
+    assert not refused.refuses("work", counted(REFUSED, reads))
+    assert reads == [] and server.logins == []
+    with pytest.raises(LoginRefused):
+        refused.log_in("work", reading(REFUSED), server.open_session)
+    assert server.logins == [REFUSED]
+    for _ in range(3):
+        assert refused.refuses("work", counted(REFUSED, reads))
+    assert reads == [REFUSED] * 3  # Read each time, to see a password changed since.
+    assert not refused.refuses("work", counted(TAKEN, reads))  # Changed: log_in() would try it.
+    assert not refused.refuses("personal", counted(REFUSED, reads))  # Only work was refused.
+    assert server.logins == [REFUSED] and "work" in refused
+
+
+def test_asking_passes_on_what_reading_the_password_raises() -> None:
+    """What reading the password raises is the caller's, as log_in()'s is, with no login (#151)."""
+    refused, server = RefusedLogins(), Server()
+
+    def unreadable() -> str:
+        raise CredentialError("the keychain has no password for account 'work'")
+
+    assert not refused.refuses("work", unreadable)  # No refusal recorded: nothing is read.
+    with pytest.raises(LoginRefused):
+        refused.log_in("work", reading(REFUSED), server.open_session)
+    with pytest.raises(CredentialError):
+        refused.refuses("work", unreadable)
+    assert server.logins == [REFUSED] and "work" in refused
+
+
+def test_no_frame_of_asking_holds_the_password_after_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Once asking has raised, its frame, which a traceback keeps, holds neither the password
+    nor its digest, as a login's doesn't (#151, D16)."""
+    refused, server = RefusedLogins(), Server()
+    with pytest.raises(LoginRefused):
+        refused.log_in("work", reading(REFUSED), server.open_session)
+
+    def broken(*args: object) -> bool:
+        raise RuntimeError("a bug")
+
+    monkeypatch.setattr(RefusedLogins, "_refused_before", broken)
+    with pytest.raises(RuntimeError) as error:
+        refused.refuses("work", reading(REFUSED))
+    kept = [one for one in frames(error.value) if one.f_code.co_name in ("refuses", "_digest")]
+    assert [one.f_code.co_name for one in kept] == ["refuses"]  # _digest() left no frame.
+    shown = candidates(refused, REFUSED)
+    for value in kept[0].f_locals.values():
         assert not any(text in repr(value) for text in shown)

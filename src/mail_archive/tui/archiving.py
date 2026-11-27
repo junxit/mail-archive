@@ -17,6 +17,17 @@ progress in the status bar and what it did in notifications:
 3. Outside the lock, it indexes what it archived for search, unless the job was asked to stop,
    which stops the indexing too, after its batch; the next archive or search indexes the rest.
 
+**A refused login (#151).** The session comes from the app's :class:`Logins`, the run's one
+:class:`~mail_archive.core.logins.RefusedLogins` (``Logins`` in :mod:`mail_archive.tui.live`),
+which the reader and the syncs log in through as well: a server may lock an account that fails
+to log in again and again, so a password it refused isn't tried again on its own. Before each
+account is journaled, the archive asks whether a login would be refused without being tried;
+if it would, that account is left out, with no login and nothing written, and the archive's own
+note says so and which key tries the account again. The note doesn't repeat what the refusal's
+own notification said. A login refused when the archive makes it, whether the server refuses it
+now or another job recorded a refusal meanwhile, stops that account the same way, after its
+messages were journaled; the next archive takes that job up.
+
 Nothing here can change a server: the session is read-only (D9, invariant 7).
 """
 
@@ -26,13 +37,14 @@ from collections.abc import Collection, Iterable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 from mail_archive.backends import Backends
 from mail_archive.config import Account, Config, ConfigError, load_config
 from mail_archive.core import conversations, listing
 from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError
 from mail_archive.core.db import connect as connect_database
-from mail_archive.core.imap import ImapError
+from mail_archive.core.imap import ImapError, ImapSession
 from mail_archive.core.jobs import (
     BATCH_SIZE,
     ArchivePlan,
@@ -43,6 +55,7 @@ from mail_archive.core.jobs import (
     start_archive,
 )
 from mail_archive.core.listing import Source
+from mail_archive.core.logins import LoginRefused
 from mail_archive.core.mime import read_document
 from mail_archive.core.search import BodyText, IndexProgress, index_vault
 from mail_archive.core.state import attach_vault
@@ -57,6 +70,57 @@ logger = logging.getLogger(__name__)
 
 class _Stopped(Exception):
     """Raised from indexing's progress callback to stop it, between its batches."""
+
+
+class Logins(Protocol):
+    """How an archive logs in to an account's server, whether a refused login stops it before
+    it writes, and what it says then: the app's :class:`~mail_archive.tui.live.Logins`, which
+    holds the run's one :class:`~mail_archive.core.logins.RefusedLogins` (#151). Every method
+    runs on the job's thread, never the UI's (D6).
+    """
+
+    def refuses(self, account: Account) -> bool:
+        """Whether :meth:`log_in` would be refused without logging in.
+
+        Args:
+            account: The account.
+
+        Returns:
+            True if the server refused the password the account would log in with now.
+
+        Raises:
+            CredentialError: If the account's password can't be read.
+        """
+        ...
+
+    def problem(self, account: str) -> str:
+        """Say that a refused login stops work on an account, and which key tries it again,
+        without quoting the server, which the refusal's own notification did.
+
+        Args:
+            account: The account id.
+
+        Returns:
+            The words, for a note to put through ``safe_line()`` (D20).
+        """
+        ...
+
+    def log_in(self, account: Account) -> ImapSession:
+        """Log in to an account's server, read-only, unless the server refused the same
+        password before.
+
+        Args:
+            account: The account.
+
+        Returns:
+            The session, to be used in a ``with`` block.
+
+        Raises:
+            LoginRefused: If the server refuses the login, now or before, as said then.
+            ImapError: If the server can't be reached, or fails the login only for now.
+            CredentialError: If the account's password can't be read.
+        """
+        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,21 +154,27 @@ def archive(
     config: Config,
     requests: Sequence[ArchiveRequest],
     *,
+    logins: Logins | None = None,
     batch_size: int = BATCH_SIZE,
 ) -> None:
     """Archive what each request asks for, one after another: a job's body.
 
-    Every error it can expect becomes a notification that gives the reason.
+    Every error it can expect becomes a notification that gives the reason. An account whose
+    login the server refused is left out, and said (#151); the others are archived.
 
     Args:
         reporter: The job's reporter.
         backends: What the run works on.
         config: The run's config.
         requests: What to archive.
+        logins: How the run logs in, so that a password a server refused isn't tried again on
+            its own: the app's. By default each account's own password logs in, as
+            :attr:`~mail_archive.backends.Backends.open_session` does, with no refusal
+            recorded anywhere.
         batch_size: The most messages one fetch asks for.
     """
     try:
-        _archive(reporter, backends, config, requests, batch_size)
+        _archive(reporter, backends, config, requests, logins, batch_size)
     except VaultBusy:
         reporter.note(
             "Can't archive yet: another mail-archive command is using the vault; try again once "
@@ -127,6 +197,7 @@ def _archive(
     backends: Backends,
     config: Config,
     requests: Sequence[ArchiveRequest],
+    logins: Logins | None,
     batch_size: int,
 ) -> None:
     """Do what :func:`archive` says, raising what it can expect."""
@@ -153,11 +224,24 @@ def _archive(
                         "error",
                     )
                     continue
+                # Asked before anything is journaled, so that a refusal that stands leaves the
+                # vault as it was, and tells the account's server nothing (#151).
+                if logins is not None and logins.refuses(request.account):
+                    reporter.note(_refused(logins, request), "error")
+                    continue
                 plan = _plan(cache, vault, vault_db, request)
                 if plan.job is None:
                     reporter.note(_nothing(cache, request, plan))
                     continue
-                result = _run(reporter, backends, vault, vault_db, request, plan, batch_size)
+                try:
+                    result = _run(
+                        reporter, backends, vault, vault_db, request, plan, logins, batch_size
+                    )
+                except LoginRefused:  # Refused as this login was made, and said then (#151).
+                    if logins is None:  # Only its log_in() raises it; anything else goes out.
+                        raise
+                    reporter.note(_refused(logins, request), "error")
+                    continue
                 archived.add(request.account.id)
                 reporter.note(*_said(request, plan, result))
         for account in sorted(archived):
@@ -197,15 +281,22 @@ def _run(
     vault_db: sqlite3.Connection,
     request: ArchiveRequest,
     plan: ArchivePlan,
+    logins: Logins | None,
     batch_size: int,
 ) -> ArchiveResult:
-    """Archive a plan's messages, showing how far it has got."""
+    """Archive a plan's messages, showing how far it has got.
+
+    Raises:
+        LoginRefused: If the server refuses the login, as ``logins`` has said (#151).
+    """
     reporter.progress(_progress(request.short, 0, plan.pending))
 
     def show(event: ArchiveProgress) -> None:
         reporter.progress(_progress(request.short, event.done, event.total))
 
-    with backends.open_session(request.account) as session:
+    account = request.account
+    opened = backends.open_session(account) if logins is None else logins.log_in(account)
+    with opened as session:
         return run_archive(
             session,
             vault,
@@ -221,6 +312,21 @@ def _progress(label: str, done: int, total: int) -> str:
     """Say how far an archive has got, such as ``Archiving INBOX · Personal 53% (128/240)``."""
     percent = done * 100 // total if total else 100
     return f"Archiving {label} {percent}% ({done:,}/{total:,})"
+
+
+def _refused(logins: Logins, request: ArchiveRequest) -> str:
+    """Say that a refused login left a request's account out of the archive, and which key
+    tries it again: the words the reader uses for its own refusal, so the note doesn't repeat
+    what the refusal's own notification said (#151).
+
+    Args:
+        logins: How the run logs in.
+        request: What wasn't archived.
+
+    Returns:
+        The words, which the note puts through ``safe_line()`` (D20).
+    """
+    return f"Nothing archived from {request.label}: {logins.problem(request.account.id)}"
 
 
 def _left_out(plan: ArchivePlan) -> str:

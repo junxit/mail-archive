@@ -1,0 +1,4 @@
+- Fixed: an archive from the TUI no longer logs in with a password the account's server refused, which can get an account locked (#151)
+- Added: an archive a refused login stops says so in its own note, with which key tries the account again, and leaves the rest of its accounts alone (#151)
+- Added: `RefusedLogins.refuses()` says whether a login would be refused without being tried, so a refused account's archive journals nothing (#151)
+- Changed: README.md and docs/PLAN.md (§5.5 step 9) say that archiving leaves an account whose login was refused out (#151)

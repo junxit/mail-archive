@@ -12,11 +12,16 @@ account's refusal. A failure that the server says is only for now, with RFC 5530
 ``[UNAVAILABLE]``, as when its check of logins is down, hasn't refused the password: it is
 raised as it is, and nothing is recorded, so the next login tries again.
 
+**Asking first.** :meth:`RefusedLogins.refuses` says whether :meth:`RefusedLogins.log_in` would
+raise without logging in, for work that writes before it connects, such as the TUI's archive
+(#151). It reads the password only where an account's refusal is recorded, and tells no server
+anything either way.
+
 **What is kept (D16).** For each account whose login was refused, a digest of the password
 refused, and nothing else: HMAC-SHA256, keyed with random bytes that each
 :class:`RefusedLogins` makes for itself, in memory. Neither the key nor a digest is written to
 disk or the log, or shown in a repr, and digests are compared with
-:func:`hmac.compare_digest`. The password itself is held only for the call that logs in with it.
+:func:`hmac.compare_digest`. The password itself is held only for the call that reads it.
 
 Typical usage example, on a worker thread:
 
@@ -116,6 +121,35 @@ class RefusedLogins:
         with self._lock:
             return account in self._digests
 
+    def refuses(self, account: str, read_password: Callable[[], str]) -> bool:
+        """Whether :meth:`log_in` would raise :class:`LoginRefused` without logging in: the
+        server refused the password the account would log in with now.
+
+        Work that writes before it connects asks first, so that a refusal stops it before it
+        has written anything: the TUI's archive does (#151). It tells no server anything, and
+        reads the password only where the account has a refusal recorded, which logs in to
+        nothing, so a password changed since is seen as :meth:`log_in` sees it.
+
+        Args:
+            account: The account id.
+            read_password: Reads the account's password, logging in to nothing.
+
+        Returns:
+            True if the refusal recorded for the account is of the password read now.
+
+        Raises:
+            Exception: Whatever reading the password raises, such as a ``CredentialError``.
+        """
+        if account not in self:  # No refusal recorded: no password is read at all.
+            return False
+        password = read_password()
+        digest = b""
+        try:
+            digest = self._digest(password)
+            return self._refused_before(account, digest)
+        finally:
+            del password, digest  # Out of tracebacks that show local variables (D16).
+
     def log_in(
         self,
         account: str,
@@ -147,7 +181,7 @@ class RefusedLogins:
         password = read_password()
         digest = b""
         try:
-            digest = hmac.digest(self._key, password.encode("utf-8", "surrogatepass"), "sha256")
+            digest = self._digest(password)
             if not again and self._refused_before(account, digest):
                 logger.debug("%s's password is the one its server refused; no login", account)
                 raise LoginRefused(
@@ -181,6 +215,21 @@ class RefusedLogins:
             logger.info("logged in to %s, whose login was refused before", account)
             self._report(Refusal(account, None))
         return session
+
+    def _digest(self, password: str) -> bytes:
+        """This run's keyed digest of a password, which is all that is kept of it, and all that
+        is ever compared (D16).
+
+        Args:
+            password: The password.
+
+        Returns:
+            Its HMAC-SHA256 under this :class:`RefusedLogins`'s own key.
+        """
+        try:
+            return hmac.digest(self._key, password.encode("utf-8", "surrogatepass"), "sha256")
+        finally:
+            del password  # Out of tracebacks that show local variables (D16).
 
     def _refused_before(self, account: str, digest: bytes) -> bool:
         """Whether the server refused an account's login with the password of a digest.

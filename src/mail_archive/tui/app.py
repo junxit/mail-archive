@@ -1504,7 +1504,10 @@ class MailArchiveApp(App[None]):
 
     def action_archive(self) -> None:
         """Archive what is chosen: in the sidebar, the folder or account under its cursor; in
-        the reader, its message; else the list's selection, or the cursor's message."""
+        the reader, its message; else the list's selection, or the cursor's message.
+
+        It logs in through :attr:`logins`, so an account whose login the server refused is left
+        out, with no login, until its password changes or ``ctrl+r``'s login works (#151)."""
         if "archive" in self.jobs:
             self._tell_running("An archive is running already")
             return
@@ -1521,6 +1524,7 @@ class MailArchiveApp(App[None]):
             backends=self.backends,
             config=self.config,
             requests=requests,
+            logins=self.logins,
             batch_size=self.archive_batch_size,
         )
         self.start_job(job, body)
@@ -2376,6 +2380,7 @@ class MailArchiveApp(App[None]):
             backends=self.backends,
             config=self.config,
             requests=[request],
+            logins=self.logins,  # So a refused login is no login at all (#151).
             batch_size=self.archive_batch_size,
         )
         self.start_job(Job("archive", "Archiving"), body)
