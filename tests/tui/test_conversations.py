@@ -338,13 +338,6 @@ async def test_e_on_a_conversations_row_archives_every_message_of_it(garden: Bac
     """A conversation's row stands for all its messages: e archives every one, Sent's too,
     and each then shows in your vault, in the same cards, the reader staying where it was."""
     app = app_of(garden)
-    # Nothing polls for other connections' writes while this runs. A poll that lands after the
-    # newest message of the conversation is archived, which only a loaded machine is slow
-    # enough for, reads the row the list shows, that message's own, in its final state; the
-    # read after the job then finds the same row, says nothing has changed, and leaves the
-    # older messages' cards as they were. That is the app's own gap, not the test's: see the
-    # pull request for #165.
-    app.poll_seconds = 3600.0
     async with app.run_test(size=SIZE, notifications=True) as pilot:
         await settle(pilot, seconds=30)
         reader = app.query_one(ReaderPane)
@@ -372,6 +365,49 @@ async def test_e_on_a_conversations_row_archives_every_message_of_it(garden: Bac
         assert current is not None and reader.current is not None
         assert (reader.current.kind, reader.current.id) == (current.kind, current.id)
         assert "In your vault" in str(reader.query_one("#reader-banner", Static).content)
+
+
+async def test_the_thread_view_follows_a_write_the_lists_row_doesnt_show(tmp_path: Path) -> None:
+    """The list shows a conversation at its newest message, so a write that leaves that one
+    alone leaves its row equal: reading the rows again says nothing has changed, and only
+    reading the conversation again shows the other messages in your vault (#165)."""
+    server = garden_server()
+    backends = made_backends(tmp_path / "followed", server)
+    app = app_of(backends)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        messages = app.query_one(MessageList)
+        reader = app.query_one(ReaderPane)
+        newest = messages.current
+        assert newest is not None and newest.messages == LENGTH
+        before, scrolled = list(cards(app)), reader.scroll_y
+        key = (newest.kind, newest.id)
+        others = [row.id for row in reader.members if (row.kind, row.id) != key]
+        assert len(others) == LENGTH - 1
+        # Archive every message of the conversation but its newest, as another connection
+        # would, and read again: the newest's row, which the list shows, hasn't changed.
+        vault = open_vault(backends.default_vault, create=True, check_mounts=False)
+        with closing(connect(backends.data_dir / CACHE_FILE, CACHE)) as cache:
+            with closing(vault.open_db()) as vault_db:
+                done = archive(server, cache, vault, vault_db, "work", select={"ids": others})
+        assert done is not None and done.total == LENGTH - 1
+        app.refresh_mail()
+
+        def followed() -> bool:
+            shown = [(row.kind, row.id, row.state.place) for row in reader.members]
+            return len(shown) == LENGTH and all(
+                (place is Place.SERVER_ONLY) == ((kind, row_id) == key)
+                for kind, row_id, place in shown
+            )
+
+        await until(pilot, followed, "the conversation's messages read again")
+        await settle(pilot, seconds=30)
+        assert messages.current == newest  # Equal, so the rows alone said nothing had changed.
+        assert cards(app) == before and reader.scroll_y == scrolled
+        assert all(
+            (card.row.state.place is Place.SERVER_ONLY) == ((card.row.kind, card.row.id) == key)
+            for card in cards(app)
+        )
 
 
 async def test_the_demos_conversations_open_in_the_thread_view(demo_mailbox: DemoMailbox) -> None:

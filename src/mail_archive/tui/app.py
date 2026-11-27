@@ -143,7 +143,7 @@ from textual.screen import Screen
 from textual.timer import Timer
 from textual.widget import Widget
 from textual.widgets import Header, Input
-from textual.worker import WorkerFailed
+from textual.worker import WorkerCancelled, WorkerFailed
 
 from mail_archive.backends import Backends
 from mail_archive.config import Account, Config
@@ -986,6 +986,8 @@ class MailArchiveApp(App[None]):
             )
             try:
                 result = await worker.wait()
+            except WorkerCancelled:  # The run is ending: there is nothing to show it in.
+                return
             except WorkerFailed as failed:  # A bug: said in its card, never as a traceback.
                 result = Problem(f"it couldn't be read ({type(failed.error).__name__})")
             reader.show_message(row, member, result)
@@ -2422,11 +2424,29 @@ class MailArchiveApp(App[None]):
 
     def refresh_mail(self) -> None:
         """Read again what the screen shows: the sidebar's folders and counts, the folder's
-        header and the rows in view, or the search, keeping the cursor on its message."""
+        header and the rows in view, or the search, keeping the cursor on its message; and the
+        conversation the reader shows, whose messages the rows in view don't say."""
         self.run_worker(self._refresh(), group="refresh", exclusive=True, exit_on_error=False)
+
+    def _reread_conversation(self) -> None:
+        """Read the conversation the reader shows again, if it shows one.
+
+        The list shows a conversation at its newest message, so that row says nothing about the
+        others: a write that leaves the newest alone leaves the row equal, the list says nothing
+        changed, and the thread view would keep the states it had (#165). Reading the
+        conversation again is :meth:`_open_conversation`, which the list's own read supersedes
+        when it does find the row changed, as both run in the ``opening`` group: it reads the
+        messages' rows once more and leaves the bodies it has opened alone.
+        """
+        row = self.query_one(ReaderPane).row
+        if row is not None and row.messages > 1:
+            self.run_worker(
+                self._open_conversation(row), group="opening", exclusive=True, exit_on_error=False
+            )
 
     async def _refresh(self) -> None:
         """Do what :meth:`refresh_mail` says."""
+        self._reread_conversation()  # Before the rows, so that their own read supersedes it.
         try:
             # First, as a poll would: a vault a job made is attached, and what is read now
             # isn't read again on the next poll.
