@@ -422,8 +422,8 @@ class StoreResult:
 
     Attributes:
         modseqs: Each UID's new MODSEQ, from the ``FETCH`` replies a ``STORE`` draws even with
-            ``.SILENT`` under CONDSTORE (RFC 7162, section 3.1.3). Empty without CONDSTORE, and
-            for a UID the server left out.
+            ``.SILENT`` under CONDSTORE, as in RFC 7162's Example 14 (section 3.1.4). Empty
+            without CONDSTORE, and for a UID the server left out.
     """
 
     modseqs: Mapping[int, int] = field(default_factory=dict)

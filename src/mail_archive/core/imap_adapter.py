@@ -1808,8 +1808,8 @@ class WritableImapSession(ReadOnlyImapSession):
                     reply="FETCH",
                 )
             )
-            # Under CONDSTORE a STORE reports each message's new MODSEQ even with .SILENT
-            # (RFC 7162, section 3.1.3); without it there is nothing to report.
+            # Under CONDSTORE a .SILENT store still draws each message's MODSEQ in RFC 7162's
+            # Example 14 (section 3.1.4), as from Dovecot; without CONDSTORE nothing is reported.
             for uid, reply in _fetch_replies(data, set(batch)):
                 if b"MODSEQ" in reply:
                     with contextlib.suppress(_Unreadable):

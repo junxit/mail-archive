@@ -1005,8 +1005,9 @@ its confirmation says when the vault has no copy (invariant 1).
 STORE`, naming a message that is no longer there is a tagged `OK` all the same, so the UIDs
 asked for say nothing about what the write took. What a UID can be read in is a per-message
 reply, and each write has one, owed by one capability: a move's `COPYUID`, owed by UIDPLUS, and
-a flag change's untagged `FETCH` MODSEQ, owed by CONDSTORE (RFC 7162 §3.1.3 asks for it even
-under `.SILENT`). One rule in `writes._confirmed` reads both — some UIDs named is taken as
+a flag change's untagged `FETCH` MODSEQ, owed by CONDSTORE (RFC 7162's Example 14, in §3.1.4,
+shows it even under `.SILENT`, and Dovecot's is checked in CI; §3.1.11 means silence can't be
+read as a no-op). One rule in `writes._confirmed` reads both — some UIDs named is taken as
 complete, so a UID missing from it didn't take; none named while the capability is advertised
 means the write took nothing; none named without it means nothing was owed and nothing can be
 told.

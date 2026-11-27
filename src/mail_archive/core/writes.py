@@ -307,9 +307,10 @@ class FlagsChanged:
     """What :func:`change_flags` did.
 
     Attributes:
-        uids: The UIDs the server confirmed it stored, ascending. Under CONDSTORE that is the
-            UIDs its ``STORE`` reported a MODSEQ for, which can be fewer than were asked
-            (:func:`_confirmed`); without CONDSTORE, all of them.
+        uids: The UIDs the server confirmed it stored, one per copy, in the order the copies
+            were given. Under CONDSTORE that is the UIDs its ``STORE`` reported a MODSEQ for,
+            which can be fewer than were asked (:func:`_confirmed`); without CONDSTORE, all of
+            them.
         flags: Each of those UIDs' flags afterwards.
         modseqs: The MODSEQs the ``STORE`` reported, empty without CONDSTORE.
         renamed: The vault files it renamed (D2).
@@ -549,15 +550,16 @@ def change_flags(
     caller worked out would go into the cache, and into the vault file's name, for a change the
     server never took.
 
-    **What this can and cannot know.** Under CONDSTORE a store reports each message's new
-    mod-sequence even with ``.SILENT`` (RFC 7162, section 3.1.3), so silence about a UID is
-    evidence: either the message is gone, or its flags were already not what the list thought,
-    and in both of those the list is out of date and the flags it worked out are wrong. Without
-    CONDSTORE nothing is owed and nothing can be told apart, so the server's word stands and a
-    stale row's flags can still be written, and its vault file renamed, for a message that is
-    no longer there. Nothing else is at stake there: a flag change never clears ``present``, so
-    unlike a move it can't make a vault copy read as only copy, and the next sync's flag sweep
-    puts the row and the name right.
+    **What this can and cannot know.** Under CONDSTORE a plain ``.SILENT`` store draws each
+    message's MODSEQ in RFC 7162's Example 14 (section 3.1.4), as it does from Dovecot in CI, so
+    silence about a UID is evidence: either the message is gone, or its flags were already not
+    what the list thought, and in both of those the list is out of date and the flags it worked
+    out are wrong. Section 3.1.11 says not to rely on a no-op leaving the mod-sequence alone, so
+    such a UID is refused, not read as a no-op. Without CONDSTORE nothing is owed and nothing can
+    be told apart, so the server's word stands and a stale row's flags can still be written, and
+    its vault file renamed, for a message that is no longer there. Nothing else is at stake there:
+    a flag change never clears ``present``, so unlike a move it can't make a vault copy read as
+    only copy, and the next sync's flag sweep puts the row and the name right.
 
     Args:
         session: A writable session on the account's server.
@@ -592,9 +594,9 @@ def change_flags(
     except ImapError as error:
         raise WriteRefused(f"the server refused the change: {error}") from None
     # A STORE has no COPYUID; under CONDSTORE its untagged FETCH's MODSEQ is the per-message
-    # reply that names a UID instead (RFC 7162, section 3.1.3), and the same rule reads it.
-    # Either store naming a UID is enough: the message is there, and the other store had
-    # nothing to change on it.
+    # reply that names a UID instead (RFC 7162, section 3.1.4, Example 14), and the same rule
+    # reads it. Either store naming a UID is enough: the message is there, and the other store
+    # had nothing to change on it.
     confirmed = _confirmed(stored, owed="CONDSTORE" in session.capabilities())
     changed = list(copies) if confirmed is None else [c for c in copies if c.uid in confirmed]
     if not changed:
@@ -940,8 +942,8 @@ def _confirmed(named: Collection[int], *, owed: bool) -> set[int] | None:
     Three cases, the same for both:
 
     - **Some UIDs named.** Taken as complete: a server that reports at all reports for
-      everything the write took (RFC 4315 section 3; RFC 7162 section 3.1.3, which asks for the
-      ``FETCH`` even under ``.SILENT``). So a UID missing from it didn't take.
+      everything the write took (RFC 4315 section 3; RFC 7162 section 3.1.4, whose Example 14
+      shows the ``FETCH`` even under ``.SILENT``). So a UID missing from it didn't take.
     - **None named, and the capability is advertised.** The write took nothing, by the same
       rule. The caller refuses, and writes nothing down.
     - **None named, and it isn't advertised.** Nothing was owed, so the silence says nothing:
