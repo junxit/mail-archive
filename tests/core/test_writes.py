@@ -19,7 +19,13 @@ from mail_archive.core import bin as vault_bin
 from mail_archive.core.body_cache import BodyCache
 from mail_archive.core.db import CACHE, connect, transaction
 from mail_archive.core.listing import SERVER, VAULT
-from mail_archive.core.state import attach_vault
+from mail_archive.core.state import (
+    Detail,
+    MessageState,
+    Place,
+    attach_vault,
+    vault_row_states,
+)
 from mail_archive.core.sync import sync_account
 from mail_archive.core.vault import (
     MAILDIR,
@@ -128,6 +134,37 @@ def flags_in_cache(cache: sqlite3.Connection, uid: int) -> frozenset[str]:
         (uid,),
     ).fetchone()
     return frozenset(json.loads(value))
+
+
+def present_uids(cache: sqlite3.Connection, folder: str) -> list[int]:
+    """The UIDs one folder's list shows, ascending."""
+    return [
+        uid
+        for (uid,) in cache.execute(
+            "SELECT s.uid FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+            "WHERE f.name = ? AND s.present = 1 ORDER BY s.uid",
+            (folder,),
+        )
+    ]
+
+
+def vault_states(cache: sqlite3.Connection, uids: tuple[int, ...]) -> dict[int, MessageState]:
+    """Where state says each message lives, by the INBOX UID its vault copy came from."""
+    rows = dict(
+        cache.execute(
+            "SELECT v.uid, v.id FROM vault.messages v JOIN vault.folders vf "
+            "ON vf.id = v.folder_id WHERE vf.name = 'INBOX'"
+        ).fetchall()
+    )
+    found = vault_row_states(cache, [rows[uid] for uid in uids])
+    return {uid: state for uid in uids if (state := found.get(rows[uid])) is not None}
+
+
+def sweep(cache: sqlite3.Connection) -> tuple[int, int]:
+    """Whether the account's last sweep completed, and whether anything has dirtied it since."""
+    return cache.execute(
+        "SELECT last_complete_sweep IS NOT NULL, dirty FROM accounts WHERE id = ?", (ACCOUNT,)
+    ).fetchone()
 
 
 def deleted_rows(vault_db: sqlite3.Connection) -> list[tuple]:
@@ -642,6 +679,95 @@ def test_a_delete_writes_down_only_what_really_moved(
         assert present == {1: 0, 2: 1}  # UID 2 still reads as the server's.
 
 
+# --- What a write leaves the cache saying -------------------------------------------------------
+
+
+def test_a_move_leaves_the_mail_reading_as_the_servers(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+) -> None:
+    """Taking the row out of the folder it left is not enough: every way state looks for a
+    vault copy on the server needs a present row, so the copy would read as only copy while
+    the mail is sitting in another folder. The row the move writes where the mail went says
+    where it is, and the dirty mark stops "only copy" until the next complete sweep anyway
+    (D9, invariant 3)."""
+    archive(server, cache, vault, vault_db)
+    assert sweep(cache) == (1, 0)  # A complete sweep stands, so only copy is sayable at all.
+    assert vault_states(cache, (1, 2)) == {
+        1: MessageState(Place.IN_VAULT),
+        2: MessageState(Place.IN_VAULT),
+    }
+    done = move_messages(writer, cache, copies(cache), ARCHIVE)
+    assert done.new_uids == {1: 1}
+    assert vault_states(cache, (1, 2)) == {
+        1: MessageState(Place.IN_VAULT),
+        2: MessageState(Place.IN_VAULT),
+    }
+    assert present_uids(cache, "INBOX") == [2, 3]
+    assert present_uids(cache, "Archive") == [1]  # Listed where it went, at its new UID.
+    assert sweep(cache) == (1, 1)
+
+
+def test_a_plain_delete_leaves_the_mail_reading_as_a_server_copy_in_trash(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+) -> None:
+    """Mail in the server's Trash still counts as on the server, so its row says "server copy
+    in Trash" and not "only copy" (D9, invariant 3; D10). The Trash UID from COPYUID is what
+    says so, so the row says it at once rather than after the next sync."""
+    archive(server, cache, vault, vault_db)
+    done = plain_delete(writer, cache, vault, vault_db, copies(cache), TRASH)
+    assert done.uids == (1,)
+    assert vault_states(cache, (1, 2)) == {
+        1: MessageState(Place.IN_VAULT, Detail.SERVER_COPY_IN_TRASH),
+        2: MessageState(Place.IN_VAULT),
+    }
+    assert present_uids(cache, "INBOX") == [2, 3]
+    assert present_uids(cache, "Trash") == [1]
+    assert sweep(cache) == (1, 1)
+
+
+def test_a_write_to_a_retired_uid_is_refused_rather_than_written_down(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+) -> None:
+    """Another client has taken the message away since the sync, so the UID MOVE names nothing
+    and the server answers OK with no COPYUID. Nothing is claimed on that: the delete is
+    refused, the deleted-mail bin gets no row, Trash gets no mail, and the row stays in the
+    list for the next sync to settle."""
+    server.expunge("INBOX", [1])
+    with pytest.raises(WriteRefused, match="moved nothing"):
+        plain_delete(writer, cache, vault, vault_db, copies(cache), TRASH)
+    assert deleted_rows(vault_db) == []
+    assert present_uids(cache, "INBOX") == [1, 2, 3]
+    assert present_uids(cache, "Trash") == []
+    assert sweep(cache) == (1, 0)  # Nothing moved, so nothing dirtied the sweep.
+    with server.connect() as reader:
+        reader.examine("Trash")
+        assert reader.search_all_uids() == []
+
+
+def test_a_move_to_a_retired_uid_is_refused(
+    cache: sqlite3.Connection, server: FakeImapServer, writer: FakeWritableImapSession
+) -> None:
+    """The same for a plain move: MoveResult.uids is the UIDs asked for, so only COPYUID can
+    say the message was really there."""
+    server.expunge("INBOX", [1])
+    with pytest.raises(WriteRefused, match="moved nothing"):
+        move_messages(writer, cache, copies(cache), ARCHIVE)
+    assert present_uids(cache, "INBOX") == [1, 2, 3]
+    assert present_uids(cache, "Archive") == []
+
+
 # --- Undo ---------------------------------------------------------------------------------------
 
 
@@ -697,6 +823,54 @@ def test_undo_reverses_a_delete_and_marks_the_record(
         assert reader.search_all_uids() == []
         reader.examine("INBOX")
         assert len(reader.search_all_uids()) == 3
+
+
+def test_undo_is_refused_when_the_mail_isnt_in_trash_any_more(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+) -> None:
+    """Trash was emptied in webmail between the ``#`` and the ``u``, so the move back names no
+    message. A UID MOVE like that is a tagged OK with no COPYUID, so the reply alone would read
+    as success: the user would be told the mail is back, the row would return to the list under
+    a UID that names nothing, and the record of the delete -- its only trace -- would be marked
+    undone. Instead the undo says so and leaves all three alone."""
+    done = plain_delete(writer, cache, vault, vault_db, copies(cache), TRASH)
+    (reversal,) = done.undo.reversals
+    server.expunge("Trash", [reversal.uid])
+    with pytest.raises(WriteRefused, match="moved nothing"):
+        undo(writer, cache, done.undo, vault=vault, vault_db=vault_db)
+    assert deleted_rows(vault_db)[0][9] is None  # undone_at: the record still stands.
+    assert present_uids(cache, "INBOX") == [2, 3]
+    with server.connect() as reader:
+        reader.examine("INBOX")
+        assert reader.search_all_uids() == [2, 3]
+
+
+def test_undo_gives_the_row_the_uid_the_server_gave_it_back(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+) -> None:
+    """Mail put back out of Trash gets a new UID where it returns, so the row takes it from the
+    undo's own COPYUID; listing the row under the UID it had before would point the next write
+    on it at a UID that names nothing. The row the delete wrote in Trash goes out of that
+    folder's list in the same step, and the vault copy reads as the server's again."""
+    archive(server, cache, vault, vault_db)
+    done = plain_delete(writer, cache, vault, vault_db, copies(cache), TRASH)
+    assert present_uids(cache, "Trash") == [1]
+    undo(writer, cache, done.undo, vault=vault, vault_db=vault_db)
+    with server.connect() as reader:
+        reader.examine("INBOX")
+        assert reader.search_all_uids() == [2, 3, 4]
+    assert present_uids(cache, "INBOX") == [2, 3, 4]
+    assert present_uids(cache, "Trash") == []
+    # Matched by identity, which the move didn't change: no longer in Trash, and not only copy.
+    assert vault_states(cache, (1,)) == {1: MessageState(Place.IN_VAULT)}
 
 
 def test_undo_refuses_a_renumbered_folder(

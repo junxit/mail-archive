@@ -1699,9 +1699,9 @@ class MailArchiveApp(App[None]):
         self._undo(account, step)
 
     def _undo(self, account: Account, step: Undoable) -> None:
-        """Run the undo of one write as a job, taking it off the stack first, so a failed undo
-        isn't tried again and again."""
-        self.undo_stack.pop()
+        """Run the undo of one write as a job. The job's body takes it off the stack, once the
+        server and the vault are open, so that a transient failure before that -- the vault
+        held by another command -- leaves it to be tried again, as its note says."""
         body = partial(
             writing.undo,
             backends=self.backends,

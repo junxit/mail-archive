@@ -305,7 +305,11 @@ async def test_the_start_shows_each_vault_copys_sender_and_subject_with_no_searc
         real_start_job(app, job, body)
 
     monkeypatch.setattr(MailArchiveApp, "start_job", start_job)
-    app = MailArchiveApp(backends, config_of(backends), now=lambda: NOW, tz=UTC, live=False)
+    # mark_read_on_open off, as app_on() leaves it: the servers here are the session demo's,
+    # which every other test shares, and this test's keys move the cursor over unread mail
+    # (#9, D21).
+    config = dataclasses.replace(config_of(backends), mark_read_on_open=False)
+    app = MailArchiveApp(backends, config, now=lambda: NOW, tz=UTC, live=False)
     async with app.run_test(size=SIZE, notifications=True) as pilot:
         await settle(pilot)
         assert app._indexed and not app.jobs  # The start's indexing ran to its end.

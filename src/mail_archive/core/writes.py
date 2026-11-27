@@ -62,7 +62,7 @@ from mail_archive.core.body_cache import BodyCache
 from mail_archive.core.db import transaction
 from mail_archive.core.imap import ImapCommandError, ImapError, WritableSession
 from mail_archive.core.listing import SERVER, VAULT
-from mail_archive.core.models import AppendResult, normalize_flags
+from mail_archive.core.models import AppendResult, MoveResult, normalize_flags
 from mail_archive.core.state import VAULT_SCHEMA
 from mail_archive.core.vault import (
     MAILDIR,
@@ -324,7 +324,8 @@ class Moved:
     """What :func:`move_messages` did.
 
     Attributes:
-        uids: The UIDs it moved, ascending.
+        uids: The UIDs the server said it moved, ascending. On a server that can name them,
+            that is its ``COPYUID``, not the UIDs asked for (:func:`_confirmed`).
         target: Where they went.
         how: ``"move"`` for a ``UID MOVE``, ``"copy"`` for the fallback, ``"labels"`` for a
             Gmail label change.
@@ -753,13 +754,16 @@ def move_messages(
     Raises:
         ValueError: If ``copies`` is empty or names more than one folder.
         WriteRefused: If the target is the folder they are in, the server can't move mail, it
-            renumbered the folder since the rows were read, or it refused the write.
+            renumbered the folder since the rows were read, it refused the write, or it took
+            the command and moved nothing, as it answers for a UID that no longer names a
+            message (:func:`_confirmed`).
     """
     folder, uids = _one_folder(copies)
     here = source if source is not None else copies[0].source
     if target.name == folder:
         raise WriteRefused("that is the folder it is in already, so nothing was moved.")
-    gmail = "X-GM-EXT-1" in session.capabilities()
+    capabilities = session.capabilities()
+    gmail = "X-GM-EXT-1" in capabilities
     by_label = gmail and not here.location and not target.location
     if not by_label and (why := session.why_no_move()) is not None:
         raise WriteRefused(why)
@@ -803,10 +807,22 @@ def move_messages(
     except ImapError as error:
         raise WriteRefused(f"the server refused the move: {error}") from None
     new_uids = dict(result.copied.uids) if result.copied is not None else {}
-    # Only the messages the move really moved leave the folder's list: on a server without
-    # MOVE, one its UID COPY didn't name is still where it was (D9, invariant 1).
-    moved = [copy for copy in copies if copy.uid in set(result.uids)]
-    _mark_moved(cache, moved, present=False)
+    # Only the messages the server said it moved leave the folder's list, and only they are
+    # written down (D9, invariant 1). MoveResult.uids is the UIDs asked for, which for a UID
+    # MOVE naming a message that is no longer there is a tagged OK all the same (RFC 3501
+    # §6.4.8), so it is COPYUID that says what really moved.
+    confirmed = _confirmed(capabilities, result)
+    moved = list(copies) if confirmed is None else [c for c in copies if c.uid in confirmed]
+    if not moved:
+        raise WriteRefused(_NOTHING_MOVED)
+    _mark_moved(
+        cache,
+        moved,
+        present=False,
+        destination=_Destination(target.name, result.copied.uidvalidity, new_uids)
+        if result.copied is not None
+        else None,
+    )
     reversals = (
         tuple(
             Reversal(
@@ -826,8 +842,13 @@ def move_messages(
     )
     # Undo puts back all of it or none: a partial map would leave the user guessing.
     whole = len(reversals) == len(moved) and len(moved) == len(copies)
+    # Said over what moved, not over what was asked: a batch holding a UID the server didn't
+    # move would otherwise be counted as if it had.
+    count = len(moved)
+    words = f"Moved {'it' if count == 1 else f'{count:,} messages'} to {target.name}"
+    back = f"Moved {'it' if count == 1 else 'them'} back to {folder}"
     return Moved(
-        uids=tuple(result.uids),
+        uids=tuple(sorted(copy.uid for copy in moved)),
         target=target.name,
         how=result.how,
         new_uids=new_uids,
@@ -848,6 +869,56 @@ _NO_COPYUID = (
     "the server didn't say which UIDs the mail got where it went, so there is nothing to put "
     "back by UID; it is in the folder it was moved to"
 )
+
+#: Why a move or a delete didn't happen: the server took the command but moved nothing, which
+#: is what it answers for a UID that no longer names a message.
+_NOTHING_MOVED = (
+    "the server moved nothing: its UIDPLUS named no copy, so this message isn't where the "
+    "list says it is any more; sync, then try again."
+)
+
+
+def _confirmed(capabilities: frozenset[str], result: MoveResult) -> set[int] | None:
+    """Work out which of a move's UIDs the server said it really moved.
+
+    A ``COPYUID`` is the only thing a move reports a UID in: ``MoveResult.uids`` is the UIDs
+    asked for, and a ``UID MOVE`` naming a message that is no longer there is a tagged ``OK``
+    with no ``COPYUID`` (RFC 3501 §6.4.8, RFC 6851). So:
+
+    - with a ``COPYUID``, it is taken as complete: a server that sends one sends it for
+      everything it moved (RFC 4315, section 3), so a UID missing from it didn't move;
+    - with UIDPLUS advertised and no ``COPYUID`` at all, nothing moved, by the same rule;
+    - without UIDPLUS a ``COPYUID`` was never owed, so its absence says nothing, and the
+      tagged ``OK`` is all there is to go by. Such a move can't be undone (:data:`_NO_COPYUID`)
+      and, since this can't tell a retired UID from a moved message, the account is marked
+      dirty either way so that nothing reads as only copy before the next complete sweep
+      (D9, invariant 3).
+
+    Args:
+        capabilities: What the server advertises.
+        result: What the move reported.
+
+    Returns:
+        The UIDs the server confirmed, or None when the server said nothing to go by.
+    """
+    if result.copied is not None:
+        return set(result.copied.uids)
+    return set() if "UIDPLUS" in capabilities else None
+
+
+@dataclass(frozen=True, slots=True)
+class _Destination:
+    """Where a move put mail, as its ``COPYUID`` named it.
+
+    Attributes:
+        folder: The folder it went to, as the server lists it.
+        uidvalidity: That folder's UIDVALIDITY.
+        new_uids: Each source UID mapped to the UID it got there.
+    """
+
+    folder: str
+    uidvalidity: int
+    new_uids: Mapping[int, int]
 
 
 def _relabel(
@@ -912,14 +983,85 @@ def _leaves(here: MoveFolder, target: MoveFolder) -> bool:
     )
 
 
-def _mark_moved(cache: sqlite3.Connection, copies: Sequence[ServerCopy], *, present: bool) -> None:
-    """Take the moved messages out of the folder's list, or leave them in it.
+# Writes a moved message's row in the folder it went to, from the row it had in the folder it
+# left: the same message, whose headers and flags the move didn't change. `renumbered` stays 0,
+# since the UID is the server's own from COPYUID rather than one this cache worked out, and
+# `thread` comes along, since the message belongs to the conversation it belonged to before.
+# A row the cache already has under that UID, from an earlier sweep, is overwritten and present
+# again, as sync's own insert does (sync._INSERT).
+_COPY_ROW = """
+INSERT INTO server_messages (
+    account, folder_id, uidvalidity, uid, identity, message_id, gm_msgid, gm_thrid, labels,
+    flags, internal_date, size, subject, from_name, from_address, to_names, to_addresses,
+    cc_names, cc_addresses, date, has_attachment, in_reply_to, refs, list_unsubscribe,
+    precedence, auto_submitted, unreadable_headers, sha256, thread
+)
+SELECT
+    account, :folder_id, :uidvalidity, :uid, identity, message_id, gm_msgid, gm_thrid, labels,
+    flags, internal_date, size, subject, from_name, from_address, to_names, to_addresses,
+    cc_names, cc_addresses, date, has_attachment, in_reply_to, refs, list_unsubscribe,
+    precedence, auto_submitted, unreadable_headers, sha256, thread
+FROM server_messages WHERE id = :row
+ON CONFLICT (folder_id, uidvalidity, uid) DO UPDATE SET
+    identity = excluded.identity,
+    message_id = excluded.message_id,
+    gm_msgid = excluded.gm_msgid,
+    gm_thrid = excluded.gm_thrid,
+    labels = excluded.labels,
+    flags = excluded.flags,
+    internal_date = excluded.internal_date,
+    size = excluded.size,
+    subject = excluded.subject,
+    from_name = excluded.from_name,
+    from_address = excluded.from_address,
+    to_names = excluded.to_names,
+    to_addresses = excluded.to_addresses,
+    cc_names = excluded.cc_names,
+    cc_addresses = excluded.cc_addresses,
+    date = excluded.date,
+    has_attachment = excluded.has_attachment,
+    in_reply_to = excluded.in_reply_to,
+    refs = excluded.refs,
+    list_unsubscribe = excluded.list_unsubscribe,
+    precedence = excluded.precedence,
+    auto_submitted = excluded.auto_submitted,
+    unreadable_headers = excluded.unreadable_headers,
+    sha256 = excluded.sha256,
+    thread = excluded.thread,
+    present = 1,
+    superseded = 0
+"""
+
+
+def _mark_moved(
+    cache: sqlite3.Connection,
+    copies: Sequence[ServerCopy],
+    *,
+    present: bool,
+    destination: _Destination | None = None,
+) -> None:
+    """Move the messages in the header cache too: out of the folder's list, and into the one
+    they went to.
+
+    Taking a row out of its folder's list is not enough on its own. Every test
+    :data:`~mail_archive.core.state.VAULT_ON_SERVER` makes needs a present ``server_messages``
+    row, so a vault copy whose only row has just gone would read as "nowhere on the server",
+    and an account that still read as completely swept would call it only copy, which D9's
+    invariant 3 forbids while the mail sits in the server's Trash. Two things stop that:
+
+    - the destination's row is written where ``COPYUID`` named its UID, so the message reads
+      "server copy in Trash" (D9, D10) at once rather than after the next sync;
+    - the account is marked dirty, as sync does when it finds mail gone
+      (:meth:`~mail_archive.core.sync._Sync._mark_dirty`), so that until a sweep completes
+      nothing can be called only copy. It covers what the first can't: a move the server gave
+      no ``COPYUID`` for, and a destination this cache has never listed.
 
     Args:
         cache: The header cache.
         copies: The messages.
         present: Whether the folder still lists them, as a Gmail label change that keeps the
             source label does.
+        destination: Where they went, when ``COPYUID`` said; None writes no row there.
     """
     if present:
         return
@@ -928,6 +1070,46 @@ def _mark_moved(cache: sqlite3.Connection, copies: Sequence[ServerCopy], *, pres
             "UPDATE server_messages SET present = 0 WHERE id = ?",
             [(copy.row,) for copy in copies],
         )
+        if destination is not None:
+            _list_at_destination(cache, copies, destination)
+        # A message that left one folder may be in another no sweep has reached since.
+        cache.execute("UPDATE accounts SET dirty = 1 WHERE id = ?", (copies[0].account,))
+
+
+def _list_at_destination(
+    cache: sqlite3.Connection, copies: Sequence[ServerCopy], destination: _Destination
+) -> None:
+    """Write each moved message's row in the folder it went to, in the caller's transaction.
+
+    The row is the source row's own columns under the new folder, UIDVALIDITY and UID: the
+    message is the same one, and its headers and flags came off the server unchanged by the
+    move. A folder this cache has never listed has no row to hang one on, so those messages
+    are left to the next sync, which the dirty mark waits for.
+
+    Args:
+        cache: The header cache.
+        copies: The messages that moved.
+        destination: Where they went.
+    """
+    folder_id = cache.execute(
+        "SELECT id FROM folders WHERE account = ? AND name = ?",
+        (copies[0].account, destination.folder),
+    ).fetchone()
+    if folder_id is None:
+        return
+    cache.executemany(
+        _COPY_ROW,
+        [
+            {
+                "row": copy.row,
+                "folder_id": folder_id[0],
+                "uidvalidity": destination.uidvalidity,
+                "uid": destination.new_uids[copy.uid],
+            }
+            for copy in copies
+            if copy.uid in destination.new_uids
+        ],
+    )
 
 
 # --- Plain delete -------------------------------------------------------------------------------
@@ -965,7 +1147,8 @@ def plain_delete(
     Raises:
         ValueError: If ``copies`` is empty or names more than one folder.
         WriteRefused: If the mail is in Trash already, the server can't move mail, it
-            renumbered the folder since the rows were read, or it refused the move.
+            renumbered the folder since the rows were read, it refused the move, or it took
+            the move and moved nothing, in which case nothing is written down.
     """
     folder, _ = _one_folder(copies)
     moment = now or _now()
@@ -979,10 +1162,13 @@ def plain_delete(
     # take them away.
     kept = _keep_bytes(vault, vault_db, gone, bodies, now=moment)
     rows = _record_deletes(vault_db, gone, trash, moved, kept, when)
+    # Both are keyed by the UID the message had before the move, which is the one every
+    # reversal can be traced back to; its own UID is the Trash UID, which a message the move
+    # gave no COPYUID for has none of.
     reversals = tuple(
         replace(
             reversal,
-            deleted_row=rows.get(reversal.uid),
+            deleted_row=rows.get(_uid_of(gone, reversal)),
             bin_entry=kept.get(_uid_of(gone, reversal)),
         )
         for reversal in moved.undo.reversals
@@ -1125,7 +1311,8 @@ def _record_deletes(
         when: When they were deleted, in Unix seconds.
 
     Returns:
-        Each UID's ``deleted_mail`` row.
+        Each message's ``deleted_mail`` row, by the UID it had before the move: the Trash UID
+        is missing for a message the move gave no ``COPYUID`` for, so it can't key these.
     """
     rows: dict[int, int] = {}
     with transaction(vault_db):
@@ -1165,7 +1352,7 @@ def _record_deletes(
                 },
             )
             if cursor.lastrowid is not None:
-                rows[new_uid if new_uid is not None else copy.uid] = cursor.lastrowid
+                rows[copy.uid] = cursor.lastrowid
     return rows
 
 
@@ -1270,9 +1457,11 @@ def _reverse(
         now: When it was undone.
 
     Raises:
-        WriteRefused: If the folder was renumbered, or the server refused.
+        WriteRefused: If the folder was renumbered, the server refused, or it took the move
+            back and moved nothing, as it answers once the message it names is gone.
     """
     _open(session, reversal.folder, reversal.uidvalidity)
+    moved_to: tuple[int, int] | None = None
     try:
         if reversal.add_labels:
             session.store_labels([reversal.uid], reversal.add_labels, add=True)
@@ -1283,10 +1472,44 @@ def _reverse(
         if reversal.remove_flags:
             session.store_flags([reversal.uid], reversal.remove_flags, add=False)
         if reversal.move_to is not None:
-            session.move([reversal.uid], reversal.move_to)
+            moved_to = _put_back(session, reversal.uid, reversal.move_to)
     except ImapError as error:
         raise WriteRefused(f"the server refused to put it back: {error}") from None
-    _undo_records(cache, reversal, vault, vault_db, now)
+    _undo_records(cache, reversal, vault, vault_db, now, moved_to=moved_to)
+
+
+def _put_back(session: WritableSession, uid: int, move_to: str) -> tuple[int, int] | None:
+    """Move one message back where it was, and check that the server really did it.
+
+    A ``UID MOVE`` naming no existing message is a tagged ``OK`` with no ``COPYUID`` (RFC 3501
+    §6.4.8, RFC 6851), so the reply alone can't tell "put back" from "there was nothing left to
+    put back": the Trash the delete moved it to may have been emptied in webmail since. Undoing
+    on that answer would tell the user the mail is back, put the row in the list under a UID
+    that names nothing, and mark the one record of the delete undone. So an unconfirmed move
+    back is a refusal, and :func:`_undo_records` is never reached for it.
+
+    Args:
+        session: The session, with the folder the message is in open for writing.
+        uid: Its UID there.
+        move_to: The folder to move it back to.
+
+    Returns:
+        The UIDVALIDITY and UID the message got where it went back to, or None when the server
+        named none and never owed one (no UIDPLUS).
+
+    Raises:
+        WriteRefused: If the server moved nothing.
+    """
+    result = session.move([uid], move_to)
+    confirmed = _confirmed(session.capabilities(), result)
+    if confirmed is not None and uid not in confirmed:
+        raise WriteRefused(
+            "the server moved nothing: it has no message under that UID where the mail was "
+            "put, so nothing was put back and the record stands; sync to see where it is."
+        )
+    if result.copied is None:
+        return None
+    return result.copied.uidvalidity, result.copied.uids[uid]
 
 
 def _undo_records(
@@ -1295,6 +1518,8 @@ def _undo_records(
     vault: Vault | None,
     vault_db: sqlite3.Connection | None,
     now: datetime,
+    *,
+    moved_to: tuple[int, int] | None = None,
 ) -> None:
     """Bring the cache, the vault's names and the deleted-mail bin back in step after an undo.
 
@@ -1307,21 +1532,18 @@ def _undo_records(
         vault: The vault, or None.
         vault_db: ``vault.db``, or None.
         now: When it was undone.
+        moved_to: The UIDVALIDITY and UID the message got where it went back to, from the
+            undo's own ``COPYUID``; None when it wasn't moved, or the server named none.
     """
     flags = _undo_flags(cache, reversal)
     if reversal.cache_row is not None:
-        # The UID it has in the folder it is back in is the server's to give: a sync reads the
-        # row again. Until then the folder lists it, so the list doesn't lose it.
         with transaction(cache):
             if flags is not None:
                 cache.execute(
                     "UPDATE server_messages SET flags = ? WHERE id = ?",
                     (json.dumps(sorted(flags)), reversal.cache_row),
                 )
-            if reversal.present_again:
-                cache.execute(
-                    "UPDATE server_messages SET present = 1 WHERE id = ?", (reversal.cache_row,)
-                )
+            _list_again(cache, reversal, moved_to)
     if vault is None or vault_db is None:
         return
     if reversal.vault_row is not None and flags is not None:
@@ -1335,6 +1557,50 @@ def _undo_records(
                 "UPDATE deleted_mail SET undone_at = ? WHERE id = ? AND undone_at IS NULL",
                 (int(now.timestamp()), reversal.deleted_row),
             )
+
+
+def _list_again(
+    cache: sqlite3.Connection, reversal: Reversal, moved_to: tuple[int, int] | None
+) -> None:
+    """Put an undone message's row back in its folder's list, in the caller's transaction.
+
+    A move gives the message a new UID where it goes, so the row's old UID names nothing once
+    it is put back: listing it under that UID would aim the next write on that row at a retired
+    UID. The undo's own ``COPYUID`` has the new one, so the row takes it along with its folder's
+    UIDVALIDITY. Without one the row is left out of the list for the next sync to find, rather
+    than listed under a UID that names nothing. A Gmail label change moves nothing, so the UID
+    it keeps is still its own.
+
+    The row the move wrote where the mail went (:func:`_list_at_destination`) is taken out of
+    that folder's list in the same step, since the mail isn't there any more.
+
+    Args:
+        cache: The header cache.
+        reversal: What was undone.
+        moved_to: The UIDVALIDITY and UID it got where it went back to, or None.
+    """
+    if not reversal.present_again or reversal.cache_row is None:
+        return
+    if reversal.move_to is None:
+        cache.execute("UPDATE server_messages SET present = 1 WHERE id = ?", (reversal.cache_row,))
+        return
+    cache.execute(
+        """UPDATE server_messages SET present = 0
+        WHERE folder_id = (SELECT id FROM folders WHERE account = ? AND name = ?)
+            AND uidvalidity = ? AND uid = ?""",
+        (reversal.account, reversal.folder, reversal.uidvalidity, reversal.uid),
+    )
+    if moved_to is None:
+        return
+    uidvalidity, uid = moved_to
+    try:
+        cache.execute(
+            "UPDATE server_messages SET present = 1, uidvalidity = ?, uid = ? WHERE id = ?",
+            (uidvalidity, uid, reversal.cache_row),
+        )
+    except sqlite3.IntegrityError:
+        # The cache already lists a row under that UID, so it, not this one, is the message's.
+        logger.warning("a row for the UID an undo gave back is there already; leaving both")
 
 
 def _undo_flags(cache: sqlite3.Connection, reversal: Reversal) -> frozenset[str] | None:

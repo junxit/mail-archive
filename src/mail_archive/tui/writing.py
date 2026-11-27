@@ -44,7 +44,7 @@ from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.imap import ImapError, WritableSession
 from mail_archive.core.listing import Folder, Row
-from mail_archive.core.state import Place, attach_vault
+from mail_archive.core.state import Detail, Place, attach_vault
 from mail_archive.core.sync import LOCK_DIR
 from mail_archive.core.vault import (
     MARKER,
@@ -157,11 +157,18 @@ def read_on_open(config: Config, row: Row | None) -> bool:
 
     Returns:
         True when the server is to be told; False when the setting is off, there is no
-        message, it is read already, or only the vault has it.
+        message, it is read already, or the cache doesn't say the server has it.
     """
     if not config.mark_read_on_open or row is None or not row.unread:
         return False
-    return row.state.place is not Place.ONLY_COPY
+    # A row whose server copy is unknown -- imported mail, or mail no complete sweep has
+    # traced -- reads "in your vault" but may be the vault's alone, so opening it would start
+    # a writable login and take the vault's lock to warn that the server hasn't got it. The
+    # next sync answers the question; until then, opening it changes nothing (D9, D10).
+    return (
+        row.state.place is not Place.ONLY_COPY
+        and row.state.detail is not Detail.SERVER_COPY_UNKNOWN
+    )
 
 
 # --- The jobs -----------------------------------------------------------------------------------
@@ -283,19 +290,22 @@ def undo(
 ) -> None:
     """Reverse the last write: a job's body.
 
-    The write is already off the stack, so a failed undo doesn't leave it to be tried again
-    and again; what it says tells the user to look at the mail itself.
+    The step comes off the stack once the server and the vault are open, so that a failure
+    that never reached either -- the vault held by another command, a login refused -- leaves
+    it there to try again, as its note says; while a server's refusal, or an undo that got
+    part of the way, takes it off, so it isn't tried again and again.
 
     Args:
         reporter: The job's reporter.
         backends: What the run works on.
         config: The run's config.
-        stack: The run's undo stack, unused: the step is already off it.
+        stack: The run's undo stack, which the step comes off once the undo can run.
         account: The account whose server it writes to.
         step: What to reverse.
     """
 
     def body(session: WritableSession, cache: sqlite3.Connection, held: _Held) -> None:
+        stack.pop()
         said = writes.undo(session, cache, step, vault=held.vault, vault_db=held.vault_db)
         reporter.note(said)
 

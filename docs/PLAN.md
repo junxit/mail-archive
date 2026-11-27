@@ -999,10 +999,27 @@ mod-sequence. A plain delete (`#`) moves the mail to the Trash folder SPECIAL-US
 it down in the deleted-mail bin (`vault.db`'s `deleted_mail`, vault migration 0009) with the
 Trash UID from `COPYUID`, and puts a copy of the bytes in the vault bin
 (`bin.put_bytes`, #33) when they were cached but never archived; it touches no vault file, and
-its confirmation says when the vault has no copy (invariant 1). Undo keeps its steps in memory
-for the run: each one opens its folder read-write, checks the UIDVALIDITY the write saw, and
-re-flags or moves the mail back by the UID the server gave it; a move the server sent no
-`COPYUID` for can't be undone, and says so. #14's archive & delete reuses the same session and
+its confirmation says when the vault has no copy (invariant 1).
+
+**What a move may write down.** `COPYUID` is the only thing a move reports a UID in: a `UID
+MOVE` naming a message that is no longer there is a tagged `OK` all the same, so the UIDs asked
+for say nothing about what moved. A UID a `COPYUID` doesn't name therefore didn't move, and
+neither did anything when a server that advertises UIDPLUS sends no `COPYUID` at all; either way
+the write is refused and nothing — no cache row, no `deleted_mail` row, no vault bin entry — is
+written for it. Without UIDPLUS no `COPYUID` was owed, so its absence says nothing: the move is
+taken at the server's word, can't be undone, and the account is marked `dirty` so that nothing
+reads as only copy until the next complete sweep. What did move is written both ways round: the
+row it had goes out of its folder's list, and a row for it goes into the folder it went to,
+under the UID `COPYUID` gave. Both matter for state: every way `VAULT_ON_SERVER` looks for a
+vault copy on the server needs a present row, so taking the old row out on its own would make
+the copy read "only copy" while the mail sits in Trash, which invariant 3 forbids.
+
+Undo keeps its steps in memory for the run: each one opens its folder read-write, checks the
+UIDVALIDITY the write saw, and re-flags or moves the mail back by the UID the server gave it; a
+move the server sent no `COPYUID` for can't be undone, and says so. An undo whose own move back
+the server confirms no UID for — Trash emptied in webmail since the `#` — is refused too, so
+the row, the `deleted_mail` record and the vault file stay as they were; one it does confirm
+gives the row the new UID it came back under. #14's archive & delete reuses the same session and
 the same `UID MOVE`, and keeps invariant 1 by taking a message off the server only after its
 own job has verified the vault copy against the disk, and by skipping any message #124's record
 says was removed from the vault.
