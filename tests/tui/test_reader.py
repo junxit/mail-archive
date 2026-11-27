@@ -1,7 +1,6 @@
 """The reader (#8): bodies, folds, links, attachments and the source, offline and on demand,
 driven with Textual's Pilot against a copy of the demo mailbox each (tests/tui/conftest.py)."""
 
-import asyncio
 import re
 import sqlite3
 import threading
@@ -850,8 +849,13 @@ async def test_a_confirmation_waits_again_once_uncovered_and_while_enter_is_held
     make: Callable[[], ConfirmLink | SaveAttachment],
 ) -> None:
     """A confirmation uncovered, as when the source V opened over it closes, waits again before
-    Enter says yes; and each Enter too soon starts the wait again, so a held one never does."""
-    monkeypatch.setattr(screens, "CONFIRM_DELAY", 0.5)
+    Enter says yes; and each Enter too soon starts the wait again, so a held one never does.
+
+    The wait is a minute here, so that no Enter below can come late however loaded the machine
+    is; the moments where it has passed set ``_armed_at`` themselves, as the test of keys typed
+    ahead does.
+    """
+    monkeypatch.setattr(screens, "CONFIRM_DELAY", 60.0)  # Every Enter below comes too soon...
     answers: list[object] = []
     app = app_on(demo_mailbox)
     async with app.run_test(size=SIZE) as pilot:
@@ -861,14 +865,23 @@ async def test_a_confirmation_waits_again_once_uncovered_and_while_enter_is_held
         await settle(pilot)
         app.push_screen(SourceScreen(["Over the confirmation."], None))
         await settle(pilot)
-        await asyncio.sleep(0.6)  # The wait passes while it is covered...
-        await pilot.press("escape", "enter")  # ...so, uncovered, it waits again.
+        confirmation._armed_at = time.monotonic() - 1  # The wait passes while it is covered...
+        uncovered = confirmation._shown
+        await pilot.press("escape")  # ...so, uncovered, it waits again,
+
+        def armed_again() -> bool:  # It asked again, and has been drawn since.
+            return confirmation._shown > uncovered and confirmation._armed_at is not None
+
+        await until(pilot, armed_again, "the confirmation armed again")
+        await pilot.press("enter")  # and this Enter comes too soon.
         assert app.screen is confirmation and answers == []
-        for _ in range(15):  # Held, Enter repeats, each time too soon.
+        for _ in range(15):  # Held, Enter repeats, and each repeat starts the wait again.
+            pressed = time.monotonic()
             await pilot.press("enter")
-            await asyncio.sleep(0.05)
-        assert app.screen is confirmation and answers == []
-        await asyncio.sleep(0.6)
+            assert app.screen is confirmation and answers == []
+            armed_at = confirmation._armed_at
+            assert armed_at is not None and armed_at >= pressed + screens.CONFIRM_DELAY
+        confirmation._armed_at = time.monotonic() - 1  # ...until the wait has passed.
         await pilot.press("enter")
         await settle(pilot)
         assert answers and answers[0]

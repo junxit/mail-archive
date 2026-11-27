@@ -343,15 +343,71 @@ async def test_e_on_a_conversations_row_archives_every_message_of_it(garden: Bac
         reader = app.query_one(ReaderPane)
         before, current, scrolled = list(cards(app)), reader.current, reader.scroll_y
         await pilot.press("e")
+        # Wait for each of the two, rather than read them once the app has settled. A
+        # notification expires six seconds after it is said, and reading them drops the ones
+        # that have, so on a loaded machine the note would be gone by then; and the cards'
+        # states come of reads that follow the job in turn, the list's and then the
+        # conversation's, which the app looks settled between.
+        said = f"Archived {LENGTH} messages from Work"
+
+        def told() -> bool:
+            return any(note.startswith(said) for note in notes(app))
+
+        def in_vault() -> bool:
+            shown = cards(app)
+            return bool(shown) and all(card.row.state.place is Place.IN_VAULT for card in shown)
+
+        await until(pilot, told, "the archive's note")
         await until(pilot, lambda: "archive" not in app.jobs, "the archive of the conversation")
+        await until(pilot, in_vault, "every message of it in the vault")
         await settle(pilot, seconds=30)
-        said = notes(app)
-        assert any(note.startswith(f"Archived {LENGTH} messages from Work") for note in said)
-        assert all(card.row.state.place is Place.IN_VAULT for card in cards(app))
         assert cards(app) == before and reader.scroll_y == scrolled
         assert current is not None and reader.current is not None
         assert (reader.current.kind, reader.current.id) == (current.kind, current.id)
         assert "In your vault" in str(reader.query_one("#reader-banner", Static).content)
+
+
+async def test_the_thread_view_follows_a_write_the_lists_row_doesnt_show(tmp_path: Path) -> None:
+    """The list shows a conversation at its newest message, so a write that leaves that one
+    alone leaves its row equal: reading the rows again says nothing has changed, and only
+    reading the conversation again shows the other messages in your vault (#165)."""
+    server = garden_server()
+    backends = made_backends(tmp_path / "followed", server)
+    app = app_of(backends)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        messages = app.query_one(MessageList)
+        reader = app.query_one(ReaderPane)
+        newest = messages.current
+        assert newest is not None and newest.messages == LENGTH
+        before, scrolled = list(cards(app)), reader.scroll_y
+        key = (newest.kind, newest.id)
+        others = [row.id for row in reader.members if (row.kind, row.id) != key]
+        assert len(others) == LENGTH - 1
+        # Archive every message of the conversation but its newest, as another connection
+        # would, and read again: the newest's row, which the list shows, hasn't changed.
+        vault = open_vault(backends.default_vault, create=True, check_mounts=False)
+        with closing(connect(backends.data_dir / CACHE_FILE, CACHE)) as cache:
+            with closing(vault.open_db()) as vault_db:
+                done = archive(server, cache, vault, vault_db, "work", select={"ids": others})
+        assert done is not None and done.total == LENGTH - 1
+        app.refresh_mail()
+
+        def followed() -> bool:
+            shown = [(row.kind, row.id, row.state.place) for row in reader.members]
+            return len(shown) == LENGTH and all(
+                (place is Place.SERVER_ONLY) == ((kind, row_id) == key)
+                for kind, row_id, place in shown
+            )
+
+        await until(pilot, followed, "the conversation's messages read again")
+        await settle(pilot, seconds=30)
+        assert messages.current == newest  # Equal, so the rows alone said nothing had changed.
+        assert cards(app) == before and reader.scroll_y == scrolled
+        assert all(
+            (card.row.state.place is Place.SERVER_ONLY) == ((card.row.kind, card.row.id) == key)
+            for card in cards(app)
+        )
 
 
 async def test_the_demos_conversations_open_in_the_thread_view(demo_mailbox: DemoMailbox) -> None:

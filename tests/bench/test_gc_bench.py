@@ -4,9 +4,10 @@ thread is running.
 
 - The UI thread's full collections at the start, with a 100-message conversation open, and
   once the list has moved on from it, #115's moments, take under :data:`TARGET`; once all of
-  it has been read and the list has moved on again, under :data:`READ_TARGET`. They are timed
-  in a process of the app's own (:mod:`tests.bench.gc_pauses`), then again with the app as it
-  was before #115, for the comparison, which is printed: by #115's moments, and by them all.
+  it has been read and the list has moved on again, they take at most :data:`READ_SHARE` of
+  what the app took before #115. They are timed in a process of the app's own
+  (:mod:`tests.bench.gc_pauses`), then again with the app as it was before #115, for the
+  comparison, which is printed: by #115's moments, and by them all.
 - Opening and leaving 50 conversations, after the first, grows memory by under 2 MiB, the
   list's scrolling bound (``tests/bench/test_list_bench.py``): what the app freezes at its
   start takes nothing from the mail with it.
@@ -42,9 +43,21 @@ TICKETS = ("start", "open", "left")
 #: Mac and 7 ms on CI's runners, against 19 and 24 ms before.
 TARGET = 0.015
 
-#: The longest it may take once the long conversation has been read through, which makes the
-#: most cards: about 13 ms on that Mac and 17 ms on CI's runners, against 30 and 44 ms before.
-READ_TARGET = 0.035
+#: The most of the app as it was before #115 that a full collection may take once the long
+#: conversation has been read through, which makes the most cards, measured in the same job.
+#:
+#: A bound in milliseconds can't hold this moment. Over 30 bench jobs from 2026-11-18 to
+#: 2026-11-24 the same measurement ran from 15.7 to 52.3 ms as CI's runners varied, and the
+#: untuned app's from 31.2 to 88.5 ms: the tuned app on a slow runner costs more than the
+#: untuned app on a fast one, so no number tells a regression from a loaded runner. Its share
+#: of the untuned run does, because both runs meet the same runner: it ran from 0.24 to 0.64
+#: over those jobs, and losing #115's freezing would put it near 1, since the collector would
+#: walk the 80,000 objects the start freezes as well. 0.80 leaves room above the worst share
+#: seen. The 35 ms bound this replaces, set when #143 was built, missed on three of those
+#: jobs, at 36.3, 50.9 and 52.3 ms, one of them on main; and again on main on 2026-11-27, at
+#: 37.5 ms against the untuned 57.6 ms of the same job, a share of 0.65, which is the failure
+#: this replacement answers.
+READ_SHARE = 0.80
 
 #: How much memory may grow while 50 conversations open and close: the list's bound.
 GROWTH_LIMIT = 2 * 1024 * 1024
@@ -100,8 +113,10 @@ async def test_the_ui_threads_full_collections_take_under_15_ms(
 ) -> None:
     """At the start, with a 100-message conversation open, and once the list has moved on from
     it, a full collection on the UI thread takes under 15 ms; once the conversation has been
-    read through, and the list has moved on again, under 35 ms. What they took as before #115,
-    with nothing frozen, is printed beside them."""
+    read through, and the list has moved on again, it takes at most :data:`READ_SHARE` of what
+    the app took before #115 on the same runner, since how long it takes at all depends on how
+    loaded that runner is. What it took before #115, with nothing frozen, is printed beside
+    them."""
     tuned = await timed_apart(tmp_path / "tuned")
     untuned = await timed_apart(tmp_path / "untuned", "--untuned")
     with capsys.disabled():
@@ -119,7 +134,11 @@ async def test_the_ui_threads_full_collections_take_under_15_ms(
     now, at = longest(tuned, TICKETS)
     assert now < TARGET, f"{now * 1000:.1f} ms {at}"
     now, at = longest(tuned)
-    assert now < READ_TARGET, f"{now * 1000:.1f} ms {at}"
+    before, then = longest(untuned)
+    assert now < before * READ_SHARE, (
+        f"{now * 1000:.1f} ms {at}, {now / before:.2f} of the {before * 1000:.1f} ms"
+        f" ({then}) before #115"
+    )
 
 
 async def test_memory_stays_flat_as_50_conversations_open_and_close(

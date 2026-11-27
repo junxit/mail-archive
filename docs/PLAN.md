@@ -1154,8 +1154,10 @@ message from a label folder only removes the label, so the mail stays in All Mai
 - **Refresh.** Every 2 seconds the data thread compares both databases' `PRAGMA data_version`
   with the last look; when another connection has committed, as another process's sync or one
   of the TUI's own jobs, the sidebar's counts, the folder's header and the rows in view are
-  read again, the cursor staying on its message, and a search runs again. An indexing job's end
-  reads again at once, but only if a database changed.
+  read again, the cursor staying on its message, and a search runs again. The conversation the
+  reader shows is read again too, since the list shows it at its newest message and so its row
+  says nothing about the others (#165). An indexing job's end reads again at once, but only if
+  a database changed.
 - **Links are numbered** `[1]`, `[2]`, and so on. Opening one always shows the full URL and asks
   for confirmation. Phase 5 adds the warning when the link's text and target disagree.
 - **The reader** (`core/mime.py`, `core/opening.py`, #8) opens archived mail from its vault file,

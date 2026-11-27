@@ -300,6 +300,10 @@ class ReaderPane(VerticalScroll):
         as when their states do; else the card in view is found again among the new ones, with
         the cards around it.
 
+        Whichever it is, the cards are put in their place even when the wait for them to mount
+        is cut short, as a read of the mail that supersedes this one cuts it short: the show
+        that keeps the place would otherwise keep the wrong one for good (#165).
+
         Args:
             row: The conversation's row.
             members: Its messages, oldest first, as
@@ -327,17 +331,10 @@ class ReaderPane(VerticalScroll):
         kept = self._card_in_view() if before is not None else None
         held = self._held is not None
         found = kept is not None and kept[0] in keys and not (before is None or held)
-        # Till the view is scrolled to its place, what is in view isn't where the cards are.
-        self._showing = True
-        try:
-            mounted = view.show(shown, place, near=keys.index(kept[0]) if found else None)
-            self._fill_shown()
-            self._current_opened()
-            self._draw_banner()
-            self._draw_headers()
-            await mounted
-            if row is not self.row:
-                return
+
+        def place_cards() -> None:
+            """Hold the current card at the top of the view, or put back the card that was in
+            view, once the cards are laid out."""
             card = view.current_card
             if before is None or held:
                 if card is not None:
@@ -346,8 +343,25 @@ class ReaderPane(VerticalScroll):
                 again = view.cards[keys.index(kept[0]) - view.first]
                 self._anchor = (again, kept[1])
                 self._place_later()
+
+        # Till the view is scrolled to its place, what is in view isn't where the cards are.
+        self._showing = True
+        mounted = None
+        try:
+            mounted = view.show(shown, place, near=keys.index(kept[0]) if found else None)
+            self._fill_shown()
+            self._current_opened()
+            self._draw_banner()
+            self._draw_headers()
+            await mounted
         finally:
             self._showing = False
+            # Even when the wait for the cards was cut short, as a read of the mail that
+            # supersedes this one cuts it short (#165): they are laid out and nothing holds
+            # them, and the next show of the same messages takes the path above, which keeps
+            # the place it finds, so the view would keep the wrong end for good.
+            if mounted is not None and row is self.row:
+                place_cards()
             self._cover_later()
 
     def _card_in_view(self) -> tuple[tuple[int, int], int] | None:

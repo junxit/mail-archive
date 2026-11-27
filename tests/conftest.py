@@ -3,6 +3,8 @@
 Nothing in the suite may touch the real keychain, ``~/.config``, the app data dir or the vault,
 or depend on the machine's own ``/etc/fstab``; nor ask the real ISPDB, autoconfig servers or
 DNS for a domain's servers (#34, D14).
+
+It also lets through the one warning that isn't ours: see :func:`pytest_sessionfinish`.
 """
 
 import http.client
@@ -11,7 +13,8 @@ import logging
 import os
 import shutil
 import sqlite3
-from collections.abc import Iterable, Iterator, MutableMapping
+import warnings
+from collections.abc import Generator, Iterable, Iterator, MutableMapping
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -55,6 +58,37 @@ class MemoryKeyring(KeyringBackend):
 
 # Set at import, before any test module loads, so no code can ever reach the real keychain.
 keyring.set_keyring(MemoryKeyring())
+
+#: The one warning the suite lets through: pytest-textual-snapshot dates its HTML report with
+#: ``datetime.utcnow()``, which Python deprecated in 3.12. It is raised only when a snapshot
+#: test fails, as the report is written.
+SNAPSHOT_UTCNOW = r"datetime\.datetime\.utcnow\(\) is deprecated"
+
+
+@pytest.hookimpl(wrapper=True, trylast=True)
+def pytest_sessionfinish() -> Generator[None, object, object]:
+    """Let the snapshot plugin's own ``utcnow`` warning through while the report is written.
+
+    ``uv run pytest -W error`` (CONTRIBUTING.md) would otherwise end a run with a failed
+    snapshot test in :data:`SNAPSHOT_UTCNOW` rather than in the report that says what changed.
+    The filter can't live in ``pyproject.toml``: pytest applies the command line's ``-W`` after
+    the ``filterwarnings`` option, so ``-W error`` takes precedence over it. Applied here, it is
+    narrower than that: this message, this category, this module, and only while the hook runs.
+
+    Yields:
+        Nothing; the hook's other implementations run inside.
+
+    Returns:
+        What they return.
+    """
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "default",
+            message=SNAPSHOT_UTCNOW,
+            category=DeprecationWarning,
+            module=r"pytest_textual_snapshot",
+        )
+        return (yield)
 
 
 @pytest.fixture(autouse=True)
