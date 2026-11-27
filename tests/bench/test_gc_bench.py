@@ -52,9 +52,11 @@ TARGET = 0.015
 #: untuned app on a fast one, so no number tells a regression from a loaded runner. Its share
 #: of the untuned run does, because both runs meet the same runner: it ran from 0.24 to 0.64
 #: over those jobs, and losing #115's freezing would put it near 1, since the collector would
-#: walk the 80,000 objects the start freezes as well. 0.80 leaves a quarter more than the
-#: worst share seen. The 35 ms bound this replaces, set when #143 was built, missed on three
-#: of those jobs, at 36.3, 50.9 and 52.3 ms, one of them on main.
+#: walk the 80,000 objects the start freezes as well. 0.80 leaves room above the worst share
+#: seen. The 35 ms bound this replaces, set when #143 was built, missed on three of those
+#: jobs, at 36.3, 50.9 and 52.3 ms, one of them on main; and again on main on 2026-11-27, at
+#: 37.5 ms against the untuned 57.6 ms of the same job, a share of 0.65, which is the failure
+#: this replacement answers.
 READ_SHARE = 0.80
 
 #: How much memory may grow while 50 conversations open and close: the list's bound.
