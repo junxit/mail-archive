@@ -18,6 +18,7 @@ from textual.widgets import Input, Select
 
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui.screens.add_account import AddAccountScreen
+from mail_archive.tui.screens.help import HelpScreen
 from mail_archive.tui.screens.settings import SettingsScreen
 from mail_archive.tui.widgets.message_list import MessageList
 from tests.conftest import copy_demo
@@ -208,7 +209,11 @@ def test_the_keys_screen(demo_mailbox: DemoMailbox, snap_compare: Callable[..., 
     async def open_keys(pilot: Pilot[None]) -> None:
         await settle(pilot)
         await pilot.press("question_mark")
-        await pilot.pause()
+        # Settle, not pause: Pilot's pause gives up once the process's own CPU time stops
+        # advancing, which on a loaded machine it does while the screen still has work
+        # queued. Settling waits for the screen's own layout and the app's reads.
+        await settle(pilot)
+        assert isinstance(pilot.app.screen, HelpScreen)
 
     assert snap_compare(app_on(demo_mailbox), terminal_size=SIZE, run_before=open_keys)
 

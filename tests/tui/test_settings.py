@@ -44,6 +44,7 @@ from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.configuring import AccountAdded, LoginTested, NewAccount
 from mail_archive.tui.keys import ACTIONS
 from mail_archive.tui.screens.add_account import AddAccountScreen
+from mail_archive.tui.screens.help import HelpScreen
 from mail_archive.tui.screens.settings import SettingsScreen
 from mail_archive.tui.theme import (
     ASCII,
@@ -778,7 +779,11 @@ async def test_at_80_columns_the_keys_screen_shows_each_name_in_keys_whole(
     async with app.run_test(size=(NARROW_SIZE[0], 60)) as pilot:  # Tall enough for every row.
         await settle(pilot)
         await pilot.press("question_mark")
-        await pilot.pause()
+        # Settle, not pause: the table is laid out for the width it is drawn at, and Pilot's
+        # pause gives up once the process's own CPU time stops advancing, which on a loaded
+        # machine it does while that layout is still queued.
+        await settle(pilot)
+        assert isinstance(app.screen, HelpScreen)
         text = "\n".join(screen_text(app))
     for action in ACTIONS:
         assert re.search(rf"  {re.escape(action.name)} *│$", text, re.MULTILINE), action.name

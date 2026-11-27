@@ -1,0 +1,7 @@
+- Fixed: the conversations archive test waits for the note, which expires, and for the cards to show the vault, instead of reading both once settled (#165)
+- Fixed: the keys screen's snapshot and its 80-column test wait for the screen to be laid out and drawn, not for Pilot's guess at an idle process (#165)
+- Fixed: the confirmation test holds Enter against a minute-long wait and reads the screen's own state, so no Enter of it can land late under load (#165)
+- Fixed: the live sync test waits for the IDLE that follows the sync before it leaves the watcher's block and counts them (#165)
+- Changed: the conversations archive test stops the poll for other writes, whose timing can leave the thread view's older cards as they were (#165)
+- Changed: the suite lets the snapshot plugin's own `utcnow` warning through while its report is written, so `pytest -W error` ends in the report (#165)
+- Changed: the GC benchmark bounds the read-through collection by its share of what the app took before #115 in the same job, not by 35 ms (#165)

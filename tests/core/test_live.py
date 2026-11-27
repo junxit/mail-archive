@@ -154,6 +154,9 @@ def test_new_mail_is_synced_as_it_arrives(server: FakeImapServer, tmp_path: Path
         synced = events.of(FolderSynced)[-1]
         assert [one.new for one in synced.result.folders] == [1]
         assert not synced.sweep_wanted
+        # The watcher goes back into IDLE once it has synced; wait for it, rather than leave
+        # the block, which stops the watcher before it gets there on a loaded machine.
+        until(lambda: server.calls.count("idle") >= 2, "the IDLE after the sync")
     assert server.calls.count("idle") >= 2
     assert {call.session for call in server.calls} == {1}
 
