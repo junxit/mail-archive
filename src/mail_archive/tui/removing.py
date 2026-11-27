@@ -13,6 +13,10 @@ vault bin (:func:`mail_archive.core.bin.remove`) only while it is as confirmed: 
 the server's copy away meanwhile, or the end of another file's removal, can't make a removal
 confirmed once take what has become the last copy. Nothing changes on a server.
 
+A plan that changed because that recovery finished this message's own removal, which a crash had
+cut short, is the one case where nothing is left to do and the message is removed all the same:
+the note then says so, and names the entries, rather than asking the user to ask again (#147).
+
 **The bin screen** (``g b``, and in the command palette) shows what the bin holds
 (:mod:`~mail_archive.tui.screens.bin`). :func:`read_bin` reads it on a thread worker, taking no
 lock and settling nothing, so an entry a crash left mid-move shows as it is, as ``bin list``
@@ -20,20 +24,25 @@ shows it. :func:`restore` puts the entry under the cursor back, and :func:`purge
 is due or the whole bin, each a job of its own on a thread worker, under the vault's lock, after
 the screen's confirmation.
 
-**What deletes.** :func:`purge` is the only one here that deletes on purpose, through
-:func:`mail_archive.core.bin.purge`. It isn't the only one that deletes: every operation of
-``core.bin`` first finishes the moves a crash left mid-move
-(:func:`mail_archive.core.bin.recover`), and finishing a purge that was cut short deletes that
-entry's file, so :func:`restore` and :func:`remove` can delete as well. The screen refuses
-``Enter`` on an entry a crash left mid-move for that reason; #147 is to make the recovery say
-what it did. Every delete is below ``.bin/``, through the one call in ``core.bin`` (D9,
-invariant 5).
+**What deletes.** :func:`purge` is the only one here that deletes a file of the vault's, through
+:func:`mail_archive.core.bin.purge`. It isn't the only one that can: every operation of
+``core.bin`` first settles what a crash left mid-move
+(:func:`mail_archive.core.bin.recover`), which clears a copy whose writing didn't finish (#9,
+#20), so :func:`restore` and :func:`remove` reach that one delete too. What it no longer does is
+finish a cut-short purge: that entry is held back while its file is whole, and a purge deletes
+it, and says it was held back (#147). Every delete is below ``.bin/``, through the one call in
+``core.bin`` (D9, invariant 5).
 
 **The purge at startup** (:func:`purge_at_start`) runs on a thread worker once the app has
 started. It deletes the vault bin's entries that have waited ``bin_retention_days``, oldest
 first, for at most :data:`PURGE_SECONDS`, and leaves the rest for the next start. It takes the
 vault's lock only when something is due; while another command holds it, the purge waits for the
 next start.
+
+**A purge that was cut short.** Every purge here settles first what a crash left mid-purge, and
+that holds an entry back while its file is whole rather than deleting it
+(:func:`mail_archive.core.bin.recover`). Each note says how many files that was, so a purge the
+user's last session was cut short in isn't passed over in silence (#147).
 """
 
 import logging
@@ -112,6 +121,19 @@ class _Changed(Exception):
     """What a removal would take, or lose, changed between the question and the job."""
 
 
+class _Finished(Exception):
+    """The job's own removal had been cut short, and the recovery it ran first finished it, so
+    the message is in the vault bin with nothing left to move (#147).
+
+    Attributes:
+        entries: The entries the recovery finished, in the order the plan held their files.
+    """
+
+    def __init__(self, entries: list[vault_bin.Entry]) -> None:
+        super().__init__(f"{len(entries)} entries were finished by the recovery")
+        self.entries = entries
+
+
 def refusal(row: Row | None) -> str | None:
     """Say why a row's message can't be removed from the vault, before anything is read.
 
@@ -147,6 +169,13 @@ def remove(reporter: Reporter, backends: Backends, config: Config, removal: Remo
             "once it has finished",
             "warning",
         )
+    except _Finished as finished:
+        # Its own removal was cut short, and the recovery this job ran first finished it: the
+        # message is removed, so the note says that, rather than to ask again (#147).
+        reporter.note(
+            f"Removed from your vault: {subject(removal.row.subject)}. Its removal had been cut "
+            f"short, and this finished it. {_waits(finished.entries, removal)}"
+        )
     except _Changed:
         reporter.note(
             "Nothing was removed: what removing it takes changed since you were asked, as "
@@ -160,20 +189,32 @@ def remove(reporter: Reporter, backends: Backends, config: Config, removal: Remo
     except (DatabaseError, sqlite3.Error) as error:
         reporter.note(f"{_CANT} a database can't be used: {error}", "error")
     else:
-        days = count(removal.days, "day")
-        if len(entries) == 1:
-            waits = f"It waits in the vault bin for {days}"
-        else:  # Each file holds the message: restoring one puts it back (D2).
-            ids = [str(entry.id) for entry in entries]
-            waits = (
-                f"Its {len(entries)} files wait in the vault bin for {days}, as entries "
-                f"{', '.join(ids[:-1])} and {ids[-1]}"
-            )
-        shows = f"{removal.bin_key} shows the vault bin, and " if removal.bin_key else ""
         reporter.note(
-            f"Removed from your vault: {subject(removal.row.subject)}. {waits}; {shows}"
-            f"mail-archive bin restore {entries[0].id} puts it back."
+            f"Removed from your vault: {subject(removal.row.subject)}. {_waits(entries, removal)}"
         )
+
+
+def _waits(entries: list[vault_bin.Entry], removal: Removal) -> str:
+    """Say how long the message waits in the vault bin, and what puts it back.
+
+    Args:
+        entries: The entries its files are, at least one.
+        removal: The removal, for the retention and the key that shows the bin.
+
+    Returns:
+        The sentences, ending in a full stop.
+    """
+    days = count(removal.days, "day")
+    if len(entries) == 1:
+        waits = f"It waits in the vault bin for {days}"
+    else:  # Each file holds the message: restoring one puts it back (D2).
+        ids = [str(entry.id) for entry in entries]
+        waits = (
+            f"Its {len(entries)} files wait in the vault bin for {days}, as entries "
+            f"{', '.join(ids[:-1])} and {ids[-1]}"
+        )
+    shows = f"{removal.bin_key} shows the vault bin, and " if removal.bin_key else ""
+    return f"{waits}; {shows}mail-archive bin restore {entries[0].id} puts it back."
 
 
 def _remove(backends: Backends, config: Config, removal: Removal) -> list[vault_bin.Entry]:
@@ -181,6 +222,11 @@ def _remove(backends: Backends, config: Config, removal: Removal) -> list[vault_
 
     Returns:
         The entries the files became.
+
+    Raises:
+        _Finished: If the recovery finished this message's own cut-short removal, so that its
+            files are in the bin and the plan has none left.
+        _Changed: If the plan changed any other way.
     """
     row = removal.row
     vault = open_vault(config.vault, check_mounts=backends.check_mounts)
@@ -191,12 +237,49 @@ def _remove(backends: Backends, config: Config, removal: Removal) -> list[vault_
     ):
         # Settle first what a crash or an error left mid-move, so that the plan is read again
         # with each file where it is: a twin whose removal that finishes keeps nothing.
-        vault_bin.recover(vault, vault_db)
+        settled = vault_bin.recover(vault, vault_db)
         with attach_vault(cache, vault):
             now = plan_removal(cache, row.kind, row.id, vault.root)
         if now is None or now.files != removal.plan.files or _worse(now, removal.plan):
+            finished = _finished(vault_db, settled, removal)
+            if finished and (now is None or not now.files):
+                raise _Finished(finished)
             raise _Changed
         return [vault_bin.remove(vault, vault_db, file.row) for file in now.files]
+
+
+def _finished(
+    vault_db: sqlite3.Connection, settled: list[vault_bin.Entry], removal: Removal
+) -> list[vault_bin.Entry]:
+    """Pick out the entries of this removal's own files that the recovery finished.
+
+    An entry counts when the recovery found it mid-move into the bin, for a file this removal
+    was confirmed to take, and left it waiting there: its row holds the ``messages`` row the
+    plan named, so no other entry of the same path can be taken for it, and a removal the
+    recovery undid, or a purge it held back, isn't one (#147).
+
+    Args:
+        vault_db: ``vault.db``.
+        settled: What :func:`mail_archive.core.bin.recover` settled, as it found them.
+        removal: The removal, as confirmed.
+
+    Returns:
+        The entries, as they wait now, in the order the plan held their files.
+    """
+    cut_short = {
+        each.message_row: each
+        for each in settled
+        if each.state == vault_bin.MOVING and each.reason is vault_bin.Reason.REMOVED
+    }
+    finished = []
+    for file in removal.plan.files:
+        each = cut_short.get(file.row)
+        if each is None:
+            continue
+        waiting = vault_bin.entry(vault_db, each.id)
+        if waiting is not None and waiting.state == vault_bin.HELD:
+            finished.append(waiting)
+    return finished
 
 
 def _worse(now: RemovalPlan, asked: RemovalPlan) -> bool:
@@ -354,10 +437,10 @@ def restore(reporter: Reporter, backends: Backends, config: Config, item: BinIte
     Every error it can expect becomes a notification that gives the reason, as does a refusal,
     such as the vault holding the message again.
 
-    It deletes nothing of its own. :func:`mail_archive.core.bin.restore` first finishes what a
-    crash left mid-move, though, and finishing a purge that was cut short deletes that entry's
-    file (module docstring); the bin screen refuses ``Enter`` on such an entry, so this is
-    reached only when another command left one mid-move since the screen read the bin.
+    It deletes nothing of its own, and :func:`mail_archive.core.bin.restore`, which settles
+    first what a crash left mid-move, deletes no entry's file either: an entry whose purge was
+    cut short is held back and goes back from here, which the note says (#147, module
+    docstring).
 
     Args:
         reporter: The job's reporter.
@@ -379,9 +462,16 @@ def restore(reporter: Reporter, backends: Backends, config: Config, item: BinIte
     except (DatabaseError, sqlite3.Error) as error:
         reporter.note(f"{_CANT_RESTORE} a database can't be used: {error}", "error")
     else:
+        # Its own purge had been cut short: settling that held its file back, whole, rather
+        # than deleting it, so the file this put back is the one that came in (#147).
+        held_back = (
+            " Its purge had been cut short; its file was held back, not deleted."
+            if restored.held_back
+            else ""
+        )
         reporter.note(
             f"Back in your vault: {subject(item.subject)}. Entry {entry.id} left the vault bin, "
-            f"and its file is at {restored.entry.path} again."
+            f"and its file is at {restored.entry.path} again.{held_back}"
         )
 
 
@@ -396,13 +486,32 @@ def _restore(backends: Backends, config: Config, entry_id: int) -> vault_bin.Res
         return vault_bin.restore(vault, vault_db, entry_id)
 
 
+def _held_back(report: vault_bin.PurgeReport) -> str:
+    """Say what a purge found of a purge an earlier run was cut short in, if it found any.
+
+    Args:
+        report: What the purge did.
+
+    Returns:
+        The sentence to add to its note, which begins with a space, or nothing at all.
+    """
+    if not report.held_back:
+        return ""
+    return (
+        f" A purge that was cut short had left {count(len(report.held_back), 'file')} in the "
+        "bin, held back whole rather than deleted."
+    )
+
+
 def purge(reporter: Reporter, backends: Backends, config: Config, *, everything: bool) -> None:
     """Delete the vault bin's entries that are due, or every one of them, once confirmed: a
     job's body.
 
-    This is the only thing in the TUI that deletes a vault file, and it deletes only below
-    ``.bin/`` (D9, invariant 5), through :func:`mail_archive.core.bin.purge`. Every error it
-    can expect becomes a notification that gives the reason.
+    This is the only thing in the TUI that deletes a file of the vault's on purpose, and it
+    deletes only below ``.bin/`` (D9, invariant 5), through
+    :func:`mail_archive.core.bin.purge`; what else can delete is in the module docstring. Every
+    error it can expect becomes a notification that gives the reason, and a purge that an
+    earlier run was cut short in says so (#147).
 
     Args:
         reporter: The job's reporter; its job's event asks the purge to start no other entry,
@@ -432,6 +541,7 @@ def purge(reporter: Reporter, backends: Backends, config: Config, *, everything:
     stayed = (
         f" {count(report.left, 'file')} stay, to be purged another time." if report.left else ""
     )
+    back = _held_back(report)
     if report.purged:
         which = (
             "the whole bin"
@@ -440,11 +550,12 @@ def purge(reporter: Reporter, backends: Backends, config: Config, *, everything:
         )
         reporter.note(
             f"Purged {count(len(report.purged), 'file')} from the vault bin, "
-            f"{size(report.bytes)}: {which}. They are gone for good.{stayed}"
+            f"{size(report.bytes)}: {which}. They are gone for good.{stayed}{back}"
         )
     elif report.left:
         reporter.note(
-            f"Nothing was purged: the purge was stopped before its first file.{stayed}", "warning"
+            f"Nothing was purged: the purge was stopped before its first file.{stayed}{back}",
+            "warning",
         )
     elif not report.failed:
         # Nothing was due: the screen asks only once something is, so the bin has changed since
@@ -454,7 +565,7 @@ def purge(reporter: Reporter, backends: Backends, config: Config, *, everything:
             if everything
             else f"holds nothing that has waited {count(days, 'day')}"
         )
-        reporter.note(f"Nothing was purged: the vault bin {held}.")
+        reporter.note(f"Nothing was purged: the vault bin {held}.{back}")
     if report.failed:
         entry, why = report.failed[0]
         reporter.note(
@@ -516,8 +627,10 @@ def purge_at_start(reporter: Reporter, backends: Backends, config: Config) -> No
         files = count(len(report.purged), "file")
         reporter.note(
             f"Purged {files} from the vault bin, {size(report.bytes)}: removed from your vault "
-            f"{count(config.bin_retention_days, 'day')} ago or more."
+            f"{count(config.bin_retention_days, 'day')} ago or more.{_held_back(report)}"
         )
+    elif report.held_back:  # Nothing was due: the held-back files wait until they are (#147).
+        reporter.note(_held_back(report).lstrip())
     if report.failed:
         entry, why = report.failed[0]
         reporter.note(

@@ -7,6 +7,7 @@ import os
 import sqlite3
 import threading
 import unicodedata
+from collections import Counter
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -681,24 +682,145 @@ def test_a_restore_a_crash_cut_short_is_undone_or_finished(
     assert doctor(vault, vault_db).problems == 0
 
 
-def test_a_purge_a_crash_cut_short_is_finished(
+def cut_short_purge(
+    monkeypatch: pytest.MonkeyPatch,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    message_row: int,
+    *,
+    age: timedelta = RETENTION,
+) -> vault_bin.Entry:
+    """Remove a row's file and leave a purge of it between its two transactions.
+
+    Returns:
+        Its entry, as the purge marked it.
+    """
+    entry = vault_bin.remove(vault, vault_db, message_row, now=NOW - age)
+    with monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "_delete", crash)
+        with pytest.raises(Crash):  # Of the whole bin, so that any entry is due.
+            vault_bin.purge(vault, vault_db, older_than=timedelta(0), now=NOW)
+    cut = vault_bin.entry(vault_db, entry.id)
+    assert cut is not None and cut.state == PURGING
+    return cut
+
+
+@pytest.mark.parametrize("where", ["before-the-delete", "after-the-delete"])
+def test_a_purge_a_crash_cut_short_is_held_back_or_ended(
+    where: str,
     monkeypatch: pytest.MonkeyPatch,
     archived: FakeImapServer,
     vault: Vault,
     vault_db: sqlite3.Connection,
 ) -> None:
-    """An entry marked purging was due: the next bin operation deletes it."""
-    entry = vault_bin.remove(vault, vault_db, message_rows(vault_db)[0], now=NOW - RETENTION)
-    with monkeypatch.context() as patch:
-        patch.setattr(vault_bin, "_delete", crash)
-        with pytest.raises(Crash):
-            vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW)
-    assert vault_bin.entries(vault_db)[0].state == PURGING
+    """Between its two transactions, a purge is marked purging: the next bin operation holds
+    the entry back while its file is whole in the bin, as a cut-short move with a whole file is
+    held, rather than deleting it; once the file has gone, it ends the purge (#147)."""
+    row = message_rows(vault_db)[0]
+    cut = cut_short_purge(monkeypatch, vault, vault_db, row)
+    data = (vault.root / cut.location).read_bytes()
+    if where == "after-the-delete":
+        (vault.root / cut.location).unlink()
 
-    vault_bin.recover(vault, vault_db)
+    assert vault_bin.recover(vault, vault_db) == [cut]
+
+    if where == "before-the-delete":
+        (held,) = vault_bin.entries(vault_db)
+        assert held.state == HELD and held.message_row == cut.message_row
+        assert (vault.root / held.location).read_bytes() == data
+    else:
+        assert vault_bin.entries(vault_db) == []
+        assert not (vault.root / BIN / str(cut.id)).exists()
+    assert doctor(vault, vault_db).problems == 0
+
+
+def test_the_next_purge_names_a_held_back_entry_and_not_an_unstarted_one(
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """The purge that reads a cut-short purge next holds its entry back, and names it so, apart
+    from the entries it is starting on; both are deleted, as both are due (acceptance
+    criterion 1)."""
+    older, newer = message_rows(vault_db)[:2]
+    # The unstarted entry goes in first: every bin operation settles, so a removal after the
+    # purge was cut short would hold its entry back before this purge could name it.
+    unstarted = vault_bin.remove(vault, vault_db, newer, now=NOW - RETENTION)
+    cut = cut_short_purge(monkeypatch, vault, vault_db, older, age=RETENTION + timedelta(days=5))
+    assert [each.state for each in vault_bin.entries(vault_db)] == [PURGING, HELD]
+
+    report = vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW)
+
+    assert [each.id for each in report.held_back] == [cut.id]
+    assert [each.id for each in report.purged] == [cut.id, unstarted.id]
+    assert report.failed == [] and report.left == 0
+    assert vault_bin.entries(vault_db) == []
+    assert not (vault.root / BIN / str(cut.id)).exists()
+
+
+def test_a_purge_held_back_before_it_is_due_waits_and_is_still_named(
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A purge of the whole bin that was cut short on an entry younger than the retention: the
+    next purge under the retention holds it back, names it, and leaves it waiting, whole."""
+    cut = cut_short_purge(
+        monkeypatch, vault, vault_db, message_rows(vault_db)[0], age=timedelta(days=1)
+    )
+    data = (vault.root / cut.location).read_bytes()
+
+    report = vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW)
+
+    assert [each.id for each in report.held_back] == [cut.id]
+    assert report.purged == []
+    (held,) = vault_bin.entries(vault_db)
+    assert held.state == HELD and (vault.root / held.location).read_bytes() == data
+
+
+def test_restoring_an_entry_whose_purge_had_deleted_its_file_says_so(
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A purge cut short after its delete has nothing to put back: the restore ends that purge
+    and says what became of the entry, rather than that the bin never had it (#147)."""
+    cut = cut_short_purge(monkeypatch, vault, vault_db, message_rows(vault_db)[0])
+    (vault.root / cut.location).unlink()
+
+    with pytest.raises(BinError, match="there is nothing to put back"):
+        vault_bin.restore(vault, vault_db, cut.id)
 
     assert vault_bin.entries(vault_db) == []
-    assert not (vault.root / BIN / str(entry.id)).exists()
+    assert not (vault.root / BIN / str(cut.id)).exists()
+    assert not (vault.root / cut.path).exists()
+
+
+def test_a_cut_short_purge_whose_file_cant_be_looked_at_is_left_as_it_is(
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """Only a name found missing counts as nothing there: while the entry's place in the bin
+    can't be looked at, its purge is neither held back nor ended, and nothing is deleted."""
+    cut = cut_short_purge(monkeypatch, vault, vault_db, message_rows(vault_db)[0])
+    data = (vault.root / cut.location).read_bytes()
+
+    with monkeypatch.context() as patch:
+        unreadable(patch, vault.root / BIN / str(cut.id), errno.EACCES)
+        assert vault_bin.recover(vault, vault_db) == []
+        report = vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW)
+
+    assert (report.purged, report.held_back) == ([], [])
+    assert [each.state for each in vault_bin.entries(vault_db)] == [PURGING]
+    assert (vault.root / cut.location).read_bytes() == data
+
+    assert vault_bin.recover(vault, vault_db) == [cut]
+    assert [each.state for each in vault_bin.entries(vault_db)] == [HELD]
 
 
 def unreadable(monkeypatch: pytest.MonkeyPatch, directory: Path, code: int) -> None:
@@ -771,7 +893,7 @@ def test_a_move_settled_by_the_bin_alone_needs_nothing_of_the_vaults_folder(
     vault_db: sqlite3.Connection,
 ) -> None:
     """A purge, and a copy put_bytes was writing, are settled by what is in the bin alone: one a
-    crash cut short is finished while the folder its path names in the vault can't be looked
+    crash cut short is settled while the folder its path names in the vault can't be looked
     at."""
     row = message_rows(vault_db)[0]
     folder = file_of(vault, vault_db, row).parent
@@ -794,9 +916,9 @@ def test_a_move_settled_by_the_bin_alone_needs_nothing_of_the_vaults_folder(
         unreadable(patch, folder, errno.EACCES)
         assert vault_bin.recover(vault, vault_db) == [cut]
 
-    if move == "purge":
-        assert vault_bin.entries(vault_db) == []
-        assert not (vault.root / BIN / str(entry.id)).exists()
+    if move == "purge":  # Held back, with its file whole in the bin (#147).
+        assert [each.state for each in vault_bin.entries(vault_db)] == [HELD]
+        assert (vault.root / entry.location).is_file()
     else:
         assert [each.state for each in vault_bin.entries(vault_db)] == [HELD]
         assert (vault.root / cut.location).read_bytes() == note(4)
@@ -829,6 +951,58 @@ def test_a_copy_a_crash_cut_short_is_kept_only_when_whole(
     else:
         assert vault_bin.entries(vault_db) == []
         assert not (vault.root / BIN / str(cut.id)).exists()
+
+
+def mail_files(vault: Vault) -> Counter[tuple[str, bytes]]:
+    """Count the vault's message files, in the bin or not, by name and bytes.
+
+    A file that moved counts the same, as going into the bin or coming back is a move; one
+    deleted doesn't count at all.
+
+    Args:
+        vault: The vault.
+
+    Returns:
+        How many files of each name and content there are.
+    """
+    return Counter(
+        (path.name, path.read_bytes())
+        for path in vault.root.rglob("*.eml")
+        if path.is_file() and not path.is_symlink()
+    )
+
+
+@pytest.mark.parametrize("settles", ["restore", "removal"])
+def test_settling_what_a_crash_cut_short_deletes_nothing_in_the_vault(
+    settles: str,
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """Neither path of #147 deletes a file: a restore that settles a cut-short purge first, and
+    a removal that settles a cut-short move first, leave every message file in the vault, the
+    bin's and a tripwire no row records included (acceptance criterion 4, D9 invariant 5)."""
+    first, second = message_rows(vault_db)[:2]
+    tripwire = file_of(vault, vault_db, second).parent / "1700000001-99:2,S.eml"
+    tripwire.write_bytes(note(9))  # No row records it: nothing here may touch it.
+    cut = cut_short_purge(monkeypatch, vault, vault_db, first)
+    before = mail_files(vault)
+
+    if settles == "restore":
+        assert vault_bin.restore(vault, vault_db, cut.id).held_back
+    else:
+        with monkeypatch.context() as patch:
+            # The removal settles the cut-short purge as it starts, then is itself cut short.
+            patch.setattr(vault_bin, "_settle_now", lambda *args: None)  # Dead: nothing settles.
+            patch.setattr(vault_bin, "_end_put", crash)
+            with pytest.raises(Crash):
+                vault_bin.remove(vault, vault_db, second, now=NOW)
+        assert [each.state for each in vault_bin.recover(vault, vault_db)] == [MOVING]
+
+    assert mail_files(vault) == before
+    assert tripwire.read_bytes() == note(9)
+    assert doctor(vault, vault_db).problems == 1  # The tripwire alone: no row records it.
 
 
 # --- doctor and rebuild-index -----------------------------------------------------------------

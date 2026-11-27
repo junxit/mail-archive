@@ -17,11 +17,12 @@ lock (D6), and the screen and the list then read again
 :meth:`~mail_archive.tui.app.MailArchiveApp.purge_bin`).
 
 Only ``p`` and ``P`` ask to delete, through :func:`mail_archive.tui.removing.purge`. A restore
-can delete too, not of its own doing: every bin operation first finishes what a crash left
-mid-move, which deletes the file of an entry whose purge was cut short
-(:mod:`mail_archive.tui.removing`). So ``Enter`` is refused on an entry a crash left mid-move,
-whose row says so: what putting it back would do isn't what the question would ask (#147). Every
-delete is below ``.bin/`` (D9, invariant 5).
+deletes no entry's file: every bin operation first settles what a crash left mid-move, and an
+entry whose purge that cut short is held back while its file is whole, to go back from here
+(:mod:`mail_archive.tui.removing`, #147). ``Enter`` is still refused on an entry left mid-move
+*into* the vault bin, or mid-restore, whose row says so: settling that can take the entry out of
+the bin, so what putting it back would do isn't what the question would ask. Every delete is
+below ``.bin/`` (D9, invariant 5).
 
 Paths, senders and subjects are untrusted text: each goes through :func:`short`, which makes it
 safe (D20) and keeps it to one line of bounded width, and is drawn as Rich ``Text``, never as
@@ -39,7 +40,7 @@ from textual.screen import ModalScreen
 from textual.widgets import OptionList, Static
 from textual.widgets.option_list import Option
 
-from mail_archive.core.bin import HELD, REASON_WORDS
+from mail_archive.core.bin import HELD, PURGING, REASON_WORDS, STATE_WORDS
 from mail_archive.tui.removing import BinContents, BinItem
 from mail_archive.tui.screens import Confirmation
 from mail_archive.tui.text import (
@@ -224,7 +225,8 @@ class BinScreen(ModalScreen[None]):
         """One entry, as ``bin list`` writes it: its id, when it left the vault and why; its
         size and purge date; its path; then its sender and subject, all safe to draw (D20)."""
         entry = item.entry
-        moving = "" if entry.state == HELD else ", being moved when mail-archive stopped"
+        said = STATE_WORDS.get(entry.state)  # Nothing for an entry that simply waits.
+        moving = f", {said}" if said is not None else ""
         text = Text(str(entry.id), style="bold")
         text.append(f"  {full_date(entry.removed_at, self.tz)}  {REASON_WORDS[entry.reason]}")
         text.append(
@@ -256,6 +258,11 @@ class BinScreen(ModalScreen[None]):
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         """Ask about putting the chosen entry back, unless a crash left it mid-move.
 
+        An entry whose purge a crash cut short goes back from here: settling that holds its
+        file back, whole, rather than deleting it (#147). One left mid-move into the bin, or
+        mid-restore, doesn't: settling that can take it out of the bin, so what putting it back
+        would do isn't what the question asks.
+
         The entry is looked up by the row's id, not by its place in the list: a read of the bin
         that finished between the key and this can have made the list shorter.
         """
@@ -265,13 +272,11 @@ class BinScreen(ModalScreen[None]):
         )
         if item is None:  # Its row is gone, as after a purge: the list has been read again.
             return
-        if item.entry.state != HELD:
-            # core.bin.restore settles the move first, which can finish a purge the crash cut
-            # short, or the restore itself, so what it would do isn't what this asks (#147).
+        if item.entry.state not in (HELD, PURGING):
             self.app.notify(
                 f"Entry {item.entry.id} was being moved when mail-archive stopped, so it can't "
-                f"be put back from here: mail-archive doctor reports it, and mail-archive bin "
-                f"restore {item.entry.id} settles the move first.",
+                f"be put back from here: mail-archive doctor reports it, and the next "
+                f"mail-archive bin command settles the move, which can take it out of the bin.",
                 severity="warning",
                 markup=False,
             )

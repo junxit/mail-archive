@@ -1,0 +1,6 @@
+- Fixed: a purge a crash cut short is held back while its file is whole in the vault bin, rather than deleted by the next bin operation (#147)
+- Added: a purge says how many files it held back from a purge that was cut short, in the TUI, at startup and in `bin purge` (#147)
+- Fixed: `R` on a message whose own removal was cut short finishes it and says the message is removed, naming its entries, instead of "ask again" (#147)
+- Added: `bin restore`, and `Enter` on the bin screen, say when an entry's file was held back from a cut-short purge rather than deleted (#147)
+- Changed: the bin screen's `Enter` puts a half-purged entry back, and keeps refusing a half-moved one, with a note that no longer promises a delete (#147)
+- Changed: `bin list`, the bin screen and `doctor` say whether an entry was being moved or being purged when mail-archive stopped (#147)

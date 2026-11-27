@@ -14,6 +14,7 @@ from mail_archive.core import bin as vault_bin
 from mail_archive.core.imap import ImapSession
 from mail_archive.core.vault import BIN, MAILDIR, open_vault
 from mail_archive.demo.fake_server import FakeImapServer
+from tests.core.test_bin import Crash, crash
 from tests.messages import crlf, note
 from tests.test_config import write_config
 
@@ -71,6 +72,17 @@ def held() -> list[vault_bin.Entry]:
     """What the vault bin holds."""
     with closing(open_vault(vault_root()).open_db()) as vault_db:
         return vault_bin.entries(vault_db)
+
+
+def cut_short_purge(monkeypatch: pytest.MonkeyPatch, entry: vault_bin.Entry) -> None:
+    """Leave a purge of an entry between its two transactions, its file whole in the bin."""
+    vault = open_vault(vault_root())
+    with closing(vault.open_db()) as vault_db, monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "_delete", crash)
+        with pytest.raises(Crash):
+            vault_bin.purge(vault, vault_db, older_than=timedelta(0))
+    assert {each.id: each.state for each in held()}[entry.id] == vault_bin.PURGING
+    assert (vault_root() / entry.location).is_file()
 
 
 def test_bin_list_says_when_the_bin_is_empty(
@@ -147,6 +159,66 @@ def test_bin_restore_puts_an_entry_back(
     assert (vault_root() / entry.path).read_bytes() == data
     assert held() == []
     assert main(["doctor"]) == 0
+
+
+def test_bin_list_says_an_entry_was_being_purged_when_mail_archive_stopped(
+    monkeypatch: pytest.MonkeyPatch, work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An entry a crash left mid-purge says that, not that it was being moved, and the listing
+    settles nothing (#147)."""
+    (entry,) = remove(timedelta(days=40))
+    cut_short_purge(monkeypatch, entry)
+    capsys.readouterr()
+
+    assert main(["bin", "list"]) == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[1].endswith(", being purged when mail-archive stopped")
+    assert [each.state for each in held()] == [vault_bin.PURGING]
+
+
+def test_bin_restore_puts_back_an_entry_whose_purge_was_cut_short(
+    monkeypatch: pytest.MonkeyPatch, work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A restore settles a cut-short purge by holding its file back, whole, rather than
+    deleting it, so the entry goes back byte for byte, and it says so (#147)."""
+    (entry,) = remove(timedelta(days=40))
+    data = (vault_root() / entry.location).read_bytes()
+    cut_short_purge(monkeypatch, entry)
+    capsys.readouterr()
+
+    assert main(["bin", "restore", str(entry.id)]) == 0
+
+    assert capsys.readouterr().out == (
+        f"Restored entry {entry.id} to {entry.path}.\n"
+        f"  entry {entry.id} was being purged when mail-archive stopped; its file was held "
+        "back, not deleted\n"
+    )
+    assert (vault_root() / entry.path).read_bytes() == data
+    assert held() == []
+    assert main(["doctor"]) == 0
+
+
+def test_bin_purge_names_an_entry_it_held_back_rather_than_taking_it_for_unstarted(
+    monkeypatch: pytest.MonkeyPatch, work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The purge that reads a cut-short purge next names the entry it held back, apart from the
+    entries it is starting on, and deletes it as the due entry it is (#147)."""
+    (old, young) = remove(timedelta(days=40), timedelta(days=35))
+    cut_short_purge(monkeypatch, old)
+    capsys.readouterr()
+
+    assert main(["bin", "purge"]) == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    assert lines == [
+        f"  entry {old.id} was being purged when mail-archive stopped, and was held back whole "
+        "rather than deleted",
+        f"Purged 2 entries from the vault bin, {old.size + young.size} bytes: those removed 30 "
+        "days ago or more.",
+    ]
+    assert held() == []
+    assert not (vault_root() / BIN / str(old.id)).exists()
 
 
 def test_bin_restore_names_an_id_the_bin_lacks_and_exits_1(
@@ -264,6 +336,23 @@ def test_doctor_lists_the_bin_apart_from_the_vault(
     assert lines[-1] == (
         "Found 1 problem in the vault bin: 0 missing, 1 changed, 0 not in vault.db."
     )
+
+
+def test_doctor_says_an_entry_was_being_purged_and_what_settles_it(
+    monkeypatch: pytest.MonkeyPatch, work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """doctor names what a crash left mid-purge as that, and says the next bin command holds it
+    back rather than finishing the move; the entry is no problem of the bin's (#147)."""
+    (entry,) = remove(timedelta(days=1))
+    cut_short_purge(monkeypatch, entry)
+    capsys.readouterr()
+
+    assert main(["doctor"]) == 0
+
+    assert (
+        f"  being purged when mail-archive stopped: entry {entry.id}, {entry.location}; the "
+        "next bin command holds it back, its file whole"
+    ) in capsys.readouterr().out.splitlines()
 
 
 def _size() -> str:

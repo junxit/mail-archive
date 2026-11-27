@@ -27,6 +27,7 @@ from mail_archive.tui.screens.removal import ConfirmRemoval
 from mail_archive.tui.text import size
 from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.work import Job, Reporter
+from tests.core.test_bin import Crash, crash
 from tests.tui.helpers import SIZE, app_on, config_of, screen_text, settle
 from tests.tui.test_actions import Recorder, notes, until
 from tests.tui.test_removal import entries, to_row, to_scope
@@ -243,13 +244,13 @@ async def test_an_entry_a_crash_left_mid_move_says_so(demo_mailbox: DemoMailbox)
     assert still.state == vault_bin.RESTORING
 
 
-@pytest.mark.parametrize("state", ["moving", "restoring", "purging"])
+@pytest.mark.parametrize("state", ["moving", "restoring"])
 async def test_enter_on_an_entry_a_crash_left_mid_move_asks_nothing(
     state: str, demo_mailbox: DemoMailbox
 ) -> None:
     """``Enter`` on such an entry asks nothing and changes nothing: ``core.bin.restore`` would
-    settle the move first, which for a cut-short purge deletes the file, so the question's "its
-    file goes back, byte for byte" wouldn't be what happened (#147)."""
+    settle the move first, which can take the entry out of the bin, so the question's "its file
+    goes back, byte for byte" wouldn't be what happened (#147)."""
     (entry,) = remove_rows(demo_mailbox, REMOVED[0])
     with closing(vault_of(demo_mailbox).open_db()) as vault_db, transaction(vault_db):
         vault_db.execute("UPDATE bin SET state = ? WHERE id = ?", (state, entry.id))
@@ -264,12 +265,38 @@ async def test_enter_on_an_entry_a_crash_left_mid_move_asks_nothing(
         assert "bin" not in app.jobs
         assert notes(app)[-1] == (
             f"Entry {entry.id} was being moved when mail-archive stopped, so it can't be put "
-            f"back from here: mail-archive doctor reports it, and mail-archive bin restore "
-            f"{entry.id} settles the move first."
+            "back from here: mail-archive doctor reports it, and the next mail-archive bin "
+            "command settles the move, which can take it out of the bin."
         )
     (still,) = entries(demo_mailbox)
     assert still.state == state
     assert (demo_mailbox.vault_root / entry.location).is_file()
+
+
+async def test_enter_on_an_entry_whose_purge_was_cut_short_puts_it_back(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """An entry a crash left mid-purge does go back from here: the restore settles that purge
+    by holding its file back, whole, rather than deleting it, so what the question says happens,
+    and the note says the file was held back (#147)."""
+    (entry,) = remove_rows(demo_mailbox, REMOVED[0])
+    data = (demo_mailbox.vault_root / entry.location).read_bytes()
+    with closing(vault_of(demo_mailbox).open_db()) as vault_db, transaction(vault_db):
+        vault_db.execute("UPDATE bin SET state = 'purging' WHERE id = ?", (entry.id,))
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await open_bin(pilot, app)
+        assert "being purged when mail-archive stopped" in text(app)
+        await pilot.press("enter")
+        await asked(pilot, app, ConfirmRestore)
+        await pilot.press("enter")
+        await worked(pilot, app)
+        assert isinstance(app.screen, BinScreen)
+        assert app.screen.contents.items == ()
+        assert any("its file was held back, not deleted" in note for note in notes(app))
+    assert entries(demo_mailbox) == []
+    assert (demo_mailbox.vault_root / entry.path).read_bytes() == data
 
 
 def test_the_screen_lists_the_newest_entries_and_counts_the_rest(
@@ -637,6 +664,47 @@ def test_a_stopped_purge_says_it_was_stopped_and_how_many_stay(
         assert [each.id for each in left] == [each.id for each in made]
     for entry in left:
         assert (demo_mailbox.vault_root / entry.location).is_file()
+
+
+def cut_short_purge(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch, entry: vault_bin.Entry
+) -> None:
+    """Leave a purge of an entry between its two transactions, its file whole in the bin."""
+    vault = vault_of(demo)
+    with closing(vault.open_db()) as vault_db, monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "_delete", crash)
+        with pytest.raises(Crash):
+            vault_bin.purge(vault, vault_db, older_than=timedelta(0))
+    assert {each.id: each.state for each in entries(demo)}[entry.id] == vault_bin.PURGING
+    assert (demo.vault_root / entry.location).is_file()
+
+
+@pytest.mark.parametrize("due", [True, False], ids=["due", "not-due"])
+def test_a_purge_says_what_it_held_back_from_a_purge_that_was_cut_short(
+    due: bool, demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A purge settles a purge an earlier run was cut short in by holding its entry's file back,
+    whole, and its note says so: a session that was cut short mid-purge isn't passed over in
+    silence, whether or not the entry is due now (#147, acceptance criterion 1)."""
+    (entry,) = remove_rows(demo_mailbox, *ages_ago(40 if due else 2))
+    cut_short_purge(demo_mailbox, monkeypatch, entry)
+    at_home, other = tripwires(demo_mailbox, entry)
+    back = (
+        "A purge that was cut short had left 1 file in the bin, held back whole rather than "
+        "deleted."
+    )
+
+    ((said, severity),) = run_job(demo_mailbox, removing.purge, everything=False)
+
+    assert severity == "information" and said.endswith(back)
+    if due:
+        assert said.startswith("Purged 1 file from the vault bin, ")
+        assert entries(demo_mailbox) == []
+    else:
+        assert said.startswith("Nothing was purged: the vault bin holds nothing that has waited ")
+        assert [each.state for each in entries(demo_mailbox)] == [vault_bin.HELD]
+        assert (demo_mailbox.vault_root / entry.location).is_file()
+    assert at_home.is_file() and other.is_file()
 
 
 def test_the_purges_question_says_it_reaches_past_what_the_list_shows() -> None:

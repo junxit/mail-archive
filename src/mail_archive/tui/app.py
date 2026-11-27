@@ -1438,7 +1438,9 @@ class MailArchiveApp(App[None]):
 
     def purge_bin(self, *, everything: bool) -> None:
         """Purge the vault bin, as a job (#128): the one thing in the TUI that deletes a vault
-        file, and only below ``.bin/`` (D9, invariant 5).
+        file on purpose, and only below ``.bin/`` (D9, invariant 5). What else can delete, and
+        what a purge an earlier run was cut short in does, are in
+        :mod:`~mail_archive.tui.removing` (#147).
 
         Args:
             everything: Delete every entry, rather than those that have waited
