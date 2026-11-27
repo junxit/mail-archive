@@ -1,0 +1,1 @@
+- Added: 6 follow-ups to the roadmap, #176 to #181: server writes, the IMAP guard, the tripwire, the TUI, the vault bin and six untrue claims (follow-ups-2026-11-27)
