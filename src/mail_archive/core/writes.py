@@ -10,9 +10,11 @@ message the user didn't name (D9, invariant 2).
 - :func:`change_flags` opens the folder read-write, checks the UIDVALIDITY the caller read the
   rows under, sends one ``UID STORE ±FLAGS.SILENT``, writes the new flags to the header cache,
   and renames the vault file of each copy that has one
-  (:func:`~mail_archive.core.vault.rename_for_flags`, D2). The ``STORE``'s MODSEQ goes into the
-  folder's cached HIGHESTMODSEQ, but only when the cache was in step with the server before the
-  write, so the next sync asks ``CHANGEDSINCE`` for other clients' changes and not for its own.
+  (:func:`~mail_archive.core.vault.rename_for_flags`, D2) -- for the messages the server said
+  it stored, which under CONDSTORE are the ones its untagged ``FETCH`` reported a MODSEQ for
+  (:func:`_confirmed`). The ``STORE``'s MODSEQ goes into the folder's cached HIGHESTMODSEQ, but
+  only when the cache was in step with the server before the write, so the next sync asks
+  ``CHANGEDSINCE`` for other clients' changes and not for its own.
 - :func:`move_messages` moves mail to another folder. On Gmail a folder other than All Mail,
   Trash or Spam is a view over a label, so a move between two of those is a label change
   (``±X-GM-LABELS``) rather than a move (D2); anything touching All Mail, Trash or Spam is a
@@ -53,7 +55,7 @@ Typical usage example:
 import json
 import logging
 import sqlite3
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 
@@ -62,7 +64,7 @@ from mail_archive.core.body_cache import BodyCache
 from mail_archive.core.db import transaction
 from mail_archive.core.imap import ImapCommandError, ImapError, WritableSession
 from mail_archive.core.listing import SERVER, VAULT
-from mail_archive.core.models import AppendResult, MoveResult, normalize_flags
+from mail_archive.core.models import AppendResult, normalize_flags
 from mail_archive.core.state import VAULT_SCHEMA
 from mail_archive.core.vault import (
     MAILDIR,
@@ -305,8 +307,10 @@ class FlagsChanged:
     """What :func:`change_flags` did.
 
     Attributes:
-        uids: The UIDs it stored, ascending.
-        flags: Each UID's flags afterwards.
+        uids: The UIDs the server confirmed it stored, ascending. Under CONDSTORE that is the
+            UIDs its ``STORE`` reported a MODSEQ for, which can be fewer than were asked
+            (:func:`_confirmed`); without CONDSTORE, all of them.
+        flags: Each of those UIDs' flags afterwards.
         modseqs: The MODSEQs the ``STORE`` reported, empty without CONDSTORE.
         renamed: The vault files it renamed (D2).
         undo: How to reverse it.
@@ -324,8 +328,11 @@ class Moved:
     """What :func:`move_messages` did.
 
     Attributes:
-        uids: The UIDs the server said it moved, ascending. On a server that can name them,
-            that is its ``COPYUID``, not the UIDs asked for (:func:`_confirmed`).
+        uids: The UIDs the messages had **where they were**, for the ones the server said it
+            moved, ascending. On a server that can name them, that is the UIDs its ``COPYUID``
+            maps *from*, which can be fewer than were asked (:func:`_confirmed`); the UIDs they
+            got where they went are :attr:`new_uids`' values. So this is the set to match a
+            caller's own :class:`ServerCopy` list against, as :func:`plain_delete` does.
         target: Where they went.
         how: ``"move"`` for a ``UID MOVE``, ``"copy"`` for the fallback, ``"labels"`` for a
             Gmail label change.
@@ -513,6 +520,16 @@ def delete_warning(in_vault: bool) -> str:
 
 # --- Flags --------------------------------------------------------------------------------------
 
+#: Why a flag change didn't happen: under CONDSTORE the server reported no mod-sequence for the
+#: message. It answers that way for a UID that no longer names one, and for one whose flags are
+#: not what the list thinks, so there was nothing to change; either way what the list says about
+#: it is out of date, and writing the flags the list worked out would record a change the server
+#: never took.
+_NOTHING_STORED = (
+    "the server changed nothing: its CONDSTORE reported no new mod-sequence for it, so this "
+    "message isn't as the list says any more; sync, then try again."
+)
+
 
 def change_flags(
     session: WritableSession,
@@ -526,6 +543,22 @@ def change_flags(
 ) -> FlagsChanged:
     """Add or take away flags on messages of one folder, and keep the vault's names in step.
 
+    Only the messages the server reported a new MODSEQ for are written down, where it owes one
+    (:func:`_confirmed`): a ``UID STORE`` has no ``COPYUID``, and a store naming a message that
+    is no longer there is a tagged ``OK`` like any other, so without that reply the flags the
+    caller worked out would go into the cache, and into the vault file's name, for a change the
+    server never took.
+
+    **What this can and cannot know.** Under CONDSTORE a store reports each message's new
+    mod-sequence even with ``.SILENT`` (RFC 7162, section 3.1.3), so silence about a UID is
+    evidence: either the message is gone, or its flags were already not what the list thought,
+    and in both of those the list is out of date and the flags it worked out are wrong. Without
+    CONDSTORE nothing is owed and nothing can be told apart, so the server's word stands and a
+    stale row's flags can still be written, and its vault file renamed, for a message that is
+    no longer there. Nothing else is at stake there: a flag change never clears ``present``, so
+    unlike a move it can't make a vault copy read as only copy, and the next sync's flag sweep
+    puts the row and the name right.
+
     Args:
         session: A writable session on the account's server.
         cache: The header cache, with ``vault.db`` attached.
@@ -536,13 +569,15 @@ def change_flags(
         vault_db: ``vault.db``, with the caller holding the vault's lock.
 
     Returns:
-        What it did, and how to undo it.
+        What it did, over the messages the server confirmed, and how to undo it.
 
     Raises:
         ValueError: If ``copies`` is empty, names more than one folder, or ``add`` and
             ``remove`` share a flag or are both empty.
-        WriteRefused: If the server renumbered the folder since the rows were read, or it
-            refused the write. Nothing was changed.
+        WriteRefused: If the server renumbered the folder since the rows were read, it refused
+            the write, or, under CONDSTORE, it reported no MODSEQ for any of the messages, as
+            it answers for a UID that no longer names one (:func:`_confirmed`). Nothing was
+            changed.
     """
     folder, uids = _one_folder(copies)
     added, removed = _one_change(add, remove)
@@ -556,19 +591,28 @@ def change_flags(
             stored = {**stored, **session.store_flags(uids, removed, add=False).modseqs}
     except ImapError as error:
         raise WriteRefused(f"the server refused the change: {error}") from None
-    now = {copy.uid: (copy.flags | added) - removed for copy in copies}
-    _write_flags(cache, copies, now, stored)
-    renamed = _rename(vault, vault_db, copies, now)
+    # A STORE has no COPYUID; under CONDSTORE its untagged FETCH's MODSEQ is the per-message
+    # reply that names a UID instead (RFC 7162, section 3.1.3), and the same rule reads it.
+    # Either store naming a UID is enough: the message is there, and the other store had
+    # nothing to change on it.
+    confirmed = _confirmed(stored, owed="CONDSTORE" in session.capabilities())
+    changed = list(copies) if confirmed is None else [c for c in copies if c.uid in confirmed]
+    if not changed:
+        raise WriteRefused(_NOTHING_STORED)
+    kept = tuple(copy.uid for copy in changed)
+    now = {copy.uid: (copy.flags | added) - removed for copy in changed}
+    _write_flags(cache, changed, now, stored)
+    renamed = _rename(vault, vault_db, changed, now)
     return FlagsChanged(
-        uids=uids,
+        uids=kept,
         flags=now,
         modseqs=stored,
         renamed=renamed,
         undo=Undoable(
             kind="flags",
             account=account,
-            words=_flag_words(added, removed, len(uids)),
-            undo_words=_flag_words(removed, added, len(uids)),
+            words=_flag_words(added, removed, len(kept)),
+            undo_words=_flag_words(removed, added, len(kept)),
             reversals=tuple(
                 Reversal(
                     account=account,
@@ -580,7 +624,7 @@ def change_flags(
                     vault_row=copy.vault_row,
                     cache_row=copy.row,
                 )
-                for copy in copies
+                for copy in changed
             ),
         ),
     )
@@ -811,7 +855,7 @@ def move_messages(
     # written down (D9, invariant 1). MoveResult.uids is the UIDs asked for, which for a UID
     # MOVE naming a message that is no longer there is a tagged OK all the same (RFC 3501
     # §6.4.8), so it is COPYUID that says what really moved.
-    confirmed = _confirmed(capabilities, result)
+    confirmed = _confirmed(new_uids, owed="UIDPLUS" in capabilities)
     moved = list(copies) if confirmed is None else [c for c in copies if c.uid in confirmed]
     if not moved:
         raise WriteRefused(_NOTHING_MOVED)
@@ -878,32 +922,42 @@ _NOTHING_MOVED = (
 )
 
 
-def _confirmed(capabilities: frozenset[str], result: MoveResult) -> set[int] | None:
-    """Work out which of a move's UIDs the server said it really moved.
+def _confirmed(named: Collection[int], *, owed: bool) -> set[int] | None:
+    """Work out which UIDs the server said a write really took, by the one rule both read.
 
-    A ``COPYUID`` is the only thing a move reports a UID in: ``MoveResult.uids`` is the UIDs
-    asked for, and a ``UID MOVE`` naming a message that is no longer there is a tagged ``OK``
-    with no ``COPYUID`` (RFC 3501 §6.4.8, RFC 6851). So:
+    A tagged ``OK`` is never the answer. A ``UID MOVE`` naming a message that is no longer
+    there is a tagged ``OK`` all the same (RFC 3501 §6.4.8, RFC 6851), and so is a ``UID
+    STORE``. What a UID can be read in is a per-message reply, and each write has one, owed by
+    one capability:
 
-    - with a ``COPYUID``, it is taken as complete: a server that sends one sends it for
-      everything it moved (RFC 4315, section 3), so a UID missing from it didn't move;
-    - with UIDPLUS advertised and no ``COPYUID`` at all, nothing moved, by the same rule;
-    - without UIDPLUS a ``COPYUID`` was never owed, so its absence says nothing, and the
-      tagged ``OK`` is all there is to go by. Such a move can't be undone (:data:`_NO_COPYUID`)
-      and, since this can't tell a retired UID from a moved message, the account is marked
-      dirty either way so that nothing reads as only copy before the next complete sweep
-      (D9, invariant 3).
+    ============  ==============================  ===========
+    Write         Reply that names a UID           Owed by
+    ============  ==============================  ===========
+    move          ``COPYUID``                      UIDPLUS
+    flag change   the untagged ``FETCH``'s MODSEQ  CONDSTORE
+    ============  ==============================  ===========
+
+    Three cases, the same for both:
+
+    - **Some UIDs named.** Taken as complete: a server that reports at all reports for
+      everything the write took (RFC 4315 section 3; RFC 7162 section 3.1.3, which asks for the
+      ``FETCH`` even under ``.SILENT``). So a UID missing from it didn't take.
+    - **None named, and the capability is advertised.** The write took nothing, by the same
+      rule. The caller refuses, and writes nothing down.
+    - **None named, and it isn't advertised.** Nothing was owed, so the silence says nothing:
+      None, and the server's word stands. What that costs is the caller's to say
+      (:data:`_NO_COPYUID`, :func:`change_flags`).
 
     Args:
-        capabilities: What the server advertises.
-        result: What the move reported.
+        named: The UIDs the server's per-message reply named.
+        owed: Whether the server advertises the capability that makes it name them.
 
     Returns:
-        The UIDs the server confirmed, or None when the server said nothing to go by.
+        The UIDs the server confirmed, or None when it said nothing to go by.
     """
-    if result.copied is not None:
-        return set(result.copied.uids)
-    return set() if "UIDPLUS" in capabilities else None
+    if named:
+        return set(named)
+    return set() if owed else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1501,7 +1555,8 @@ def _put_back(session: WritableSession, uid: int, move_to: str) -> tuple[int, in
         WriteRefused: If the server moved nothing.
     """
     result = session.move([uid], move_to)
-    confirmed = _confirmed(session.capabilities(), result)
+    named = result.copied.uids if result.copied is not None else {}
+    confirmed = _confirmed(named, owed="UIDPLUS" in session.capabilities())
     if confirmed is not None and uid not in confirmed:
         raise WriteRefused(
             "the server moved nothing: it has no message under that UID where the mail was "

@@ -1001,9 +1001,17 @@ Trash UID from `COPYUID`, and puts a copy of the bytes in the vault bin
 (`bin.put_bytes`, #33) when they were cached but never archived; it touches no vault file, and
 its confirmation says when the vault has no copy (invariant 1).
 
-**What a move may write down.** `COPYUID` is the only thing a move reports a UID in: a `UID
-MOVE` naming a message that is no longer there is a tagged `OK` all the same, so the UIDs asked
-for say nothing about what moved. A UID a `COPYUID` doesn't name therefore didn't move, and
+**What a write may write down.** A tagged `OK` is never the answer: a `UID MOVE`, or a `UID
+STORE`, naming a message that is no longer there is a tagged `OK` all the same, so the UIDs
+asked for say nothing about what the write took. What a UID can be read in is a per-message
+reply, and each write has one, owed by one capability: a move's `COPYUID`, owed by UIDPLUS, and
+a flag change's untagged `FETCH` MODSEQ, owed by CONDSTORE (RFC 7162 §3.1.3 asks for it even
+under `.SILENT`). One rule in `writes._confirmed` reads both — some UIDs named is taken as
+complete, so a UID missing from it didn't take; none named while the capability is advertised
+means the write took nothing; none named without it means nothing was owed and nothing can be
+told.
+
+For a move, a UID a `COPYUID` doesn't name therefore didn't move, and
 neither did anything when a server that advertises UIDPLUS sends no `COPYUID` at all; either way
 the write is refused and nothing — no cache row, no `deleted_mail` row, no vault bin entry — is
 written for it. Without UIDPLUS no `COPYUID` was owed, so its absence says nothing: the move is
@@ -1013,6 +1021,15 @@ row it had goes out of its folder's list, and a row for it goes into the folder 
 under the UID `COPYUID` gave. Both matter for state: every way `VAULT_ON_SERVER` looks for a
 vault copy on the server needs a present row, so taking the old row out on its own would make
 the copy read "only copy" while the mail sits in Trash, which invariant 3 forbids.
+
+For a flag change, a UID the `STORE` reported no mod-sequence for is refused under CONDSTORE,
+and neither the cache's flags nor the vault file's name is written for it: the server answers
+that way both for a message that is gone and for one whose flags were already not what the list
+thought, and in both of those the flags the list worked out are wrong. Without CONDSTORE nothing
+is owed, so the server's word stands and a stale row's flags can still be written and its file
+renamed. Nothing else is at stake there: a flag change never clears `present`, so unlike a move
+it cannot make a vault copy read as only copy, and no `dirty` mark is needed for it; the next
+sync's flag sweep puts the row and the name right.
 
 Undo keeps its steps in memory for the run: each one opens its folder read-write, checks the
 UIDVALIDITY the write saw, and re-flags or moves the mail back by the UID the server gave it; a

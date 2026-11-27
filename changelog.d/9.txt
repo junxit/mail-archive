@@ -20,3 +20,5 @@
 - Changed: a row an undo puts back takes the UID the server gave it, from the undo's own `COPYUID`, instead of keeping the one the move retired (#9)
 - Fixed: `u` keeps its step on the undo stack when the vault is busy or the login fails, so the note's "try again" is true (#9)
 - Fixed: opening mail whose server copy is unknown no longer starts a write job to mark it read, which only warned that the server hasn't got it (D21) (#9)
+- Changed: under CONDSTORE a flag change writes down only the UIDs the `STORE` reported a mod-sequence for; one it reported none for is refused (#9)
+- Fixed: `U` and `s` on a message another client removed no longer rename its vault file for a change the server never took (D2) (#9)

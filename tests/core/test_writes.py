@@ -349,6 +349,57 @@ def test_a_renumbered_folder_refuses_the_write(
     assert server.calls.count("UID STORE") == 0
 
 
+@pytest.mark.parametrize("flag", ["\\Seen", "\\Flagged"], ids=["U", "s"])
+def test_a_flag_change_to_a_retired_uid_is_refused_rather_than_written_down(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+    flag: str,
+) -> None:
+    """Another client has taken the message away since the sync, so the UID STORE names nothing
+    and, under CONDSTORE, the server reports no mod-sequence for it. That is the evidence a
+    store has instead of a COPYUID, so the change is refused: the cache keeps the flags it had,
+    and above all the vault file keeps its name, rather than recording a change the server
+    never took."""
+    archive(server, cache, vault, vault_db)
+    before = files(vault)
+    chosen = copies(cache)
+    server.expunge("INBOX", [1])
+    with pytest.raises(WriteRefused, match="changed nothing"):
+        change_flags(writer, cache, chosen, add={flag}, vault=vault, vault_db=vault_db)
+    assert server.calls.count("UID STORE") == 1  # It was sent, and its answer was read.
+    assert flags_in_cache(cache, 1) == frozenset()
+    assert files(vault) == before
+
+
+def test_a_flag_change_without_condstore_stands_on_the_servers_word(
+    tmp_path: Path, vault: Vault
+) -> None:
+    """Without CONDSTORE a store owes no mod-sequence, so its silence says nothing and the
+    server's word stands: the flags and the file's name follow, even for a UID another client
+    retired. The row stays present either way, so unlike a move this can never make the vault
+    copy read as only copy (D9, invariant 3); the next sync's flag sweep puts it right."""
+    server = FakeImapServer(without={"CONDSTORE"})
+    server.add_message("INBOX", note(1), internal_date=WHEN)
+    with closing(connect(tmp_path / "c.db", CACHE)) as cache:
+        sync(server, cache)
+        with closing(vault.open_db()) as vault_db, attach_vault(cache, vault):
+            archive(server, cache, vault, vault_db)
+            chosen = copies(cache)
+            server.expunge("INBOX", [1])
+            with server.connect_writable() as writer:
+                done = change_flags(
+                    writer, cache, chosen, add={"\\Seen"}, vault=vault, vault_db=vault_db
+                )
+            assert done.modseqs == {}  # Nothing was owed, so nothing was reported.
+            assert done.uids == (1,)
+            assert flags_in_cache(cache, 1) == {"\\Seen"}
+            assert parse_file_name(done.renamed[0].now).letters == "S"  # type: ignore[union-attr]
+            assert vault_states(cache, (1,)) == {1: MessageState(Place.IN_VAULT)}
+
+
 def test_a_flag_change_sync_found_renames_the_file(
     cache: sqlite3.Connection,
     server: FakeImapServer,
