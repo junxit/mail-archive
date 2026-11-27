@@ -54,7 +54,8 @@ screen and the list read again.
 (:meth:`~mail_archive.tui.data.MailData.changed`); when another connection has written, as
 another process's sync or one of the app's own jobs, :meth:`MailArchiveApp.refresh_mail`
 reads again what the screen shows: the sidebar's counts, the folder's header, and the rows in
-view, the cursor staying on its message; or the search, run again. A job's end refreshes too.
+view, the cursor staying on its message; or the search, run again; and the conversation the
+reader shows, whose messages the rows in view don't say (#165). A job's end refreshes too.
 
 **Opening mail.** The reader shows the cursor's message: the app finds where it is on the data
 thread (:func:`~mail_archive.core.opening.locate`), then reads it on a thread worker, from its
