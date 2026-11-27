@@ -1,0 +1,2 @@
+- Fixed: a restore that can't put its record back flushes both directories as it moves the file back into the vault bin, before it holds the entry again (#148)
+- Fixed: the next bin operation flushes what a cut-short move, restore or copy changed to the disk, each directory once, before it records the entry settled (#148)
