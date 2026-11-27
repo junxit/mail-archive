@@ -626,3 +626,139 @@ def test_two_files_each_kept_by_the_other_are_never_both_removed_on_one_question
     assert run_removal(demo_mailbox, confirmed(VAULT, only, of_only)) == [(CHANGED, "warning")]
     assert in_vault(demo_mailbox, only)
     assert [entry.message_row for entry in entries(demo_mailbox)] == [twin]
+
+
+# --- A removal a crash or an error cut short, through the app (#147) --------------------------
+
+
+@pytest.fixture
+def no_purge_at_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the purge as the app starts out of the way, so that what a cut-short removal left is
+    settled by the removal under test and nothing else."""
+    monkeypatch.setattr(removing, "purge_at_start", lambda *args, **options: None)
+
+
+async def to_vault_row(pilot: Pilot[None], app: MailArchiveApp) -> Row:
+    """Move the cursor to a server row whose message is in the vault, and read it.
+
+    Returns:
+        The row.
+    """
+    return await to_row(
+        pilot, app, lambda row: row.kind == SERVER and row.state.place is Place.IN_VAULT
+    )
+
+
+async def removal_said(pilot: Pilot[None], app: MailArchiveApp, what: str) -> str:
+    """Press ``R``, say yes to the one question, and wait for the job.
+
+    Args:
+        pilot: The pilot.
+        app: The app.
+        what: What the wait is for, in the error a wait too long raises.
+
+    Returns:
+        The last note the app made.
+    """
+    await pilot.press("R")
+    await asked(pilot, app, ConfirmRemoval)
+    await pilot.press("enter")
+    await until(pilot, lambda: "remove" not in app.jobs, what)
+    await settle(pilot)
+    return notes(app)[-1]
+
+
+async def test_r_finishes_its_own_cut_short_removal_and_says_it_is_removed(
+    no_purge_at_start: None, demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A removal an I/O error stopped with the file in the vault bin and its row still in
+    vault.db: ``R`` on the message again settles that, finds nothing left to move, and says the
+    message is removed, naming the entry that puts it back, rather than asking the user to ask
+    again (acceptance criterion 2)."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await to_vault_row(pilot, app)
+        with monkeypatch.context() as patch:
+            patch.setattr(vault_bin, "fsync_directory", input_output_error)  # After the rename.
+            stopped = await removal_said(pilot, app, "the removal that stops")
+        assert stopped.startswith("Can't remove it from your vault: ")
+        (cut,) = entries(demo_mailbox)
+        assert (cut.state, cut.reason) == (vault_bin.MOVING, vault_bin.Reason.REMOVED)
+
+        said = await removal_said(pilot, app, "the removal that finishes it")
+
+    assert said.startswith("Removed from your vault: ")
+    assert "Its removal had been cut short, and this finished it." in said
+    assert said.endswith(
+        "It waits in the vault bin for 30 days; g b shows the vault bin, and "
+        f"mail-archive bin restore {cut.id} puts it back."
+    )
+    assert "ask again" not in said
+    (finished,) = entries(demo_mailbox)
+    assert (finished.id, finished.state) == (cut.id, vault_bin.HELD)
+    assert (demo_mailbox.vault_root / finished.location).is_file()
+    assert not (demo_mailbox.vault_root / finished.path).exists()
+
+
+async def test_r_still_says_to_ask_again_when_the_plan_changed_another_way(
+    no_purge_at_start: None, demo_mailbox: DemoMailbox
+) -> None:
+    """A plan that changed for any other reason, here another command removing the file while
+    the question was up, still says that nothing was removed and to ask again (acceptance
+    criterion 3)."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        row = await to_vault_row(pilot, app)
+        (file,) = plan_of(demo_mailbox, SERVER, row.id).files
+        await pilot.press("R")
+        await asked(pilot, app, ConfirmRemoval)
+        removed_elsewhere(demo_mailbox, file.row)  # As another mail-archive command does.
+        await pilot.press("enter")
+        await until(pilot, lambda: "remove" not in app.jobs, "the removal")
+        await settle(pilot)
+        assert notes(app)[-1] == CHANGED
+    assert [each.state for each in entries(demo_mailbox)] == [vault_bin.HELD]
+
+
+def test_the_purge_at_start_says_what_it_held_back(
+    demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The purge as the app starts settles a purge the last session was cut short in: it holds
+    that entry's file back, whole, rather than deleting it, and says so, though the entry was
+    too young to be due (#147)."""
+    entry = removed_elsewhere(demo_mailbox, work_rows(demo_mailbox, Place.IN_VAULT)[0])
+    vault = open_vault(demo_mailbox.vault_root)
+    with closing(vault.open_db()) as vault_db, monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "_delete", crash)
+        with pytest.raises(Crash):  # Of the whole bin, so that the young entry is due.
+            vault_bin.purge(vault, vault_db, older_than=timedelta(0))
+    recorder = Recorder()
+    reporter = Reporter(recorder, Job("bin-purge", "Purging the vault bin"))  # type: ignore[arg-type]
+
+    removing.purge_at_start(reporter, demo_mailbox.backends, config_of(demo_mailbox.backends))
+
+    assert recorder.notes == [
+        (
+            "A purge that was cut short had left 1 file in the bin, held back whole rather "
+            "than deleted.",
+            "information",
+        )
+    ]
+    assert [each.state for each in entries(demo_mailbox)] == [vault_bin.HELD]
+    assert (demo_mailbox.vault_root / entry.location).is_file()
+
+
+def removed_elsewhere(demo: DemoMailbox, message_row: int) -> vault_bin.Entry:
+    """Remove a row's vault file to the bin under the vault's lock, as another command would.
+
+    Returns:
+        Its entry.
+    """
+    vault = open_vault(demo.vault_root)
+    with (
+        vault_lock(demo.backends.data_dir / LOCK_DIR, vault),
+        closing(vault.open_db()) as vault_db,
+    ):
+        return vault_bin.remove(vault, vault_db, message_row)

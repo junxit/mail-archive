@@ -46,7 +46,10 @@ of a selection that holds it, drops them (:func:`drop_removals`), as restoring t
 **Purging** (:func:`purge`) deletes the entries that have waited for the retention period its
 caller gives, ``bin_retention_days`` in the config (30 days by default), oldest first, and stops
 at a deadline, as the TUI's purge at startup asks, leaving the rest for next time.
-Each entry is marked ``purging`` before its file goes, so a crash there is finished too.
+Each entry is marked ``purging`` before its file goes. A crash there leaves the mark, and
+:func:`recover` settles it by where the file is, as it settles a move: an entry whose file is
+still in the bin is held back, whole, for a purge to take and report, and one whose file has
+gone has its purge ended. So nothing but a purge deletes an entry's file (#147).
 :func:`_delete` is the only code in mail-archive that deletes a file of the vault's, and it holds
 its only delete call. It deletes a regular file only, below ``.bin/<id>/``, reached from
 ``.bin/`` a directory at a time and never through a symbolic link, so nothing outside ``.bin/``
@@ -121,8 +124,16 @@ REASON_WORDS = {
 }
 
 #: An entry's states: ``held`` while it waits; the others only between a move's two
-#: transactions, which :func:`recover` finishes or undoes.
+#: transactions, which :func:`recover` finishes, undoes or holds back.
 HELD, MOVING, RESTORING, PURGING = "held", "moving", "restoring", "purging"
+
+#: What a state other than ``held`` says, for lists and notes; nothing is said of the others,
+#: ``held`` and any a hand-edited ``vault.db`` holds.
+STATE_WORDS = {
+    MOVING: "being moved when mail-archive stopped",
+    RESTORING: "being moved when mail-archive stopped",
+    PURGING: "being purged when mail-archive stopped",
+}
 
 #: How much of a file :func:`describe` reads for its headers.
 _HEAD_BYTES = 64 * 1024
@@ -153,7 +164,7 @@ class Entry:
     Attributes:
         id: Its id, which names its directory, ``.bin/<id>/``.
         reason: Why it is there.
-        state: :data:`HELD`, or the move a crash cut short.
+        state: :data:`HELD`, or the move or purge a crash cut short.
         account: The account it came from, when it came from one.
         path: Where it was in the vault, relative to it, with ``/`` between levels: where
             restoring puts it. Untrusted text (D20).
@@ -206,10 +217,13 @@ class Restored:
         entry: The entry, which has left the bin.
         message_row: The ``messages`` row it put back, if the file had one: its old id while
             that was free, else a new one.
+        held_back: Whether a purge of the entry had been cut short, and the recovery the
+            restore ran first held its file back, whole, rather than deleting it (#147).
     """
 
     entry: Entry
     message_row: int | None
+    held_back: bool = False
 
 
 @dataclass(slots=True)
@@ -221,11 +235,15 @@ class PurgeReport:
         left: How many more were due, which its deadline, or a request to stop, left for
             the next purge.
         failed: The entries it couldn't delete, each with why; they stay, to be tried again.
+        held_back: The entries whose own purge a crash had cut short, which the recovery it
+            ran first held back with their files whole (:func:`recover`), rather than taking
+            them for unstarted (#147). Those of them that were due are in ``purged`` too.
     """
 
     purged: list[Entry] = field(default_factory=list)
     left: int = 0
     failed: list[tuple[Entry, str]] = field(default_factory=list)
+    held_back: list[Entry] = field(default_factory=list)
 
     @property
     def bytes(self) -> int:
@@ -241,8 +259,9 @@ class BinCheck:
         entries: Every entry, oldest first.
         missing: Held entries whose file isn't in the bin.
         changed: Held entries whose bytes are no longer those that came in.
-        unsettled: Entries a crash left between a move's two transactions; the next bin
-            operation finishes or undoes each.
+        unsettled: Entries a crash left between a move's or a purge's two transactions; the
+            next bin operation finishes or undoes each move, and holds back each purge whose
+            file is whole (#147).
         strays: Files under ``.bin/`` that no entry names, relative to the vault.
     """
 
@@ -1103,6 +1122,10 @@ def restore(vault: Vault, vault_db: sqlite3.Connection, entry_id: int) -> Restor
     The bytes are the same file's, moved back, so they are those that came in; the row is the
     one that went out, under its old id while that is free, with the journal's links to it.
 
+    The recovery it runs first settles the move or purge a crash cut short, and deletes
+    nothing: an entry whose purge was cut short with its file whole is held back, and goes
+    back from there, which :attr:`Restored.held_back` says (#147).
+
     Args:
         vault: The vault.
         vault_db: ``vault.db``.
@@ -1117,10 +1140,16 @@ def restore(vault: Vault, vault_db: sqlite3.Connection, entry_id: int) -> Restor
         VaultGone: If the vault's directory or marker is gone.
         OSError: If the file can't be moved.
     """
-    recover(vault, vault_db)
+    settled = recover(vault, vault_db)
+    held_back = any(each.id == entry_id and each.state == PURGING for each in settled)
     check_vault_present(vault.root)
     found = entry(vault_db, entry_id)
     if found is None:
+        if held_back:  # Settled the other way: its file had gone, so the purge was ended.
+            raise BinError(
+                f"entry {entry_id} was being purged when mail-archive stopped, and its file "
+                "had gone, so the purge was ended and there is nothing to put back"
+            )
         raise BinError(f"the vault bin has no entry {entry_id}")
     if found.state != HELD:
         raise BinError(
@@ -1156,7 +1185,7 @@ def restore(vault: Vault, vault_db: sqlite3.Connection, entry_id: int) -> Restor
     row = _put_back(vault, vault_db, found)
     _prune(vault, found)
     logger.info("Restored vault bin entry %d", found.id)
-    return Restored(found, row)
+    return Restored(found, row, held_back)
 
 
 def _put_back(vault: Vault, vault_db: sqlite3.Connection, found: Entry) -> int | None:
@@ -1184,17 +1213,20 @@ def recover(vault: Vault, vault_db: sqlite3.Connection) -> list[Entry]:
 
     By where each file is: a move into the bin whose file is in the bin is finished, and one
     whose file is still in the vault is undone; a restore whose file is back is finished, and
-    one whose file is still in the bin is undone; a purge is finished, since its entry was due.
-    A copy :func:`put_bytes` was writing is kept if it reads back whole, and else cleared. An
-    entry whose file is in both places, or a restore's file at its path with other bytes, is
-    left as it is, for ``doctor`` to report, as is one whose file can't be reached.
+    one whose file is still in the bin is undone; a purge whose file has gone is ended, and one
+    whose file is still in the bin is held back, whole, for a purge to take and report (#147),
+    so that nothing but a purge deletes an entry's file. A copy :func:`put_bytes` was writing is
+    kept if it reads back whole, and else cleared. An entry whose file is in both places, or a
+    restore's file at its path with other bytes, is left as it is, for ``doctor`` to report, as
+    is one whose file can't be reached.
 
     Args:
         vault: The vault.
         vault_db: ``vault.db``.
 
     Returns:
-        The entries it finished or undid, as they were.
+        The entries it finished, undid or held back, as they were: a held-back purge is the
+        one whose row is still there, as :func:`purge` and :func:`restore` read it.
     """
     settled = []
     for found in [
@@ -1214,7 +1246,7 @@ def recover(vault: Vault, vault_db: sqlite3.Connection) -> list[Entry]:
 
 
 def _settle(vault: Vault, vault_db: sqlite3.Connection, found: Entry) -> bool:
-    """Finish or undo one entry's move, as :func:`recover` says.
+    """Finish, undo or hold back one entry's move or purge, as :func:`recover` says.
 
     Where its file is is looked at only where that decides, and only a name found missing
     counts as nothing there (:func:`_exists`). A purge, and a copy :func:`put_bytes` was
@@ -1228,15 +1260,16 @@ def _settle(vault: Vault, vault_db: sqlite3.Connection, found: Entry) -> bool:
             entry is then left for the next bin operation.
     """
     if found.state == PURGING:
-        try:
-            _delete(vault, found)
-        except OSError:  # Held again, for the next purge to try and report.
+        # A delete either happened or didn't, so a name in the bin is the file as it waited.
+        # It is held back, as a cut-short move with a whole file is, rather than deleted here:
+        # only a purge deletes, and it says that this entry's own purge was cut short (#147).
+        if _exists(_in_bin(vault, found)):
             with transaction(vault_db):
                 vault_db.execute("UPDATE bin SET state = 'held' WHERE id = ?", (found.id,))
-            raise
-        with transaction(vault_db):
-            vault_db.execute("DELETE FROM bin WHERE id = ?", (found.id,))
-        _prune(vault, found)
+        else:  # Its file has gone: end the purge, which its entry was due for.
+            with transaction(vault_db):
+                vault_db.execute("DELETE FROM bin WHERE id = ?", (found.id,))
+            _prune(vault, found)
     elif found.state == MOVING and found.written:
         in_bin = _exists(_in_bin(vault, found))
         if in_bin and sha256_file(_in_bin(vault, found)) == found.sha256:
@@ -1287,8 +1320,10 @@ def purge(
 
     An entry is due once it has waited ``older_than``: one removed 30 days ago to the second is
     due under a 30-day retention, and one removed a second later isn't. Each is marked purging,
-    its file deleted (:func:`_delete`), and its row dropped, so a crash in between is finished
-    by :func:`recover`.
+    its file deleted (:func:`_delete`), and its row dropped. A crash in between leaves the mark,
+    and the recovery this runs first holds such an entry back while its file is whole, rather
+    than taking it for unstarted: :attr:`PurgeReport.held_back` names those, which this purge
+    then deletes if they are due (#147).
 
     Args:
         vault: The vault.
@@ -1306,9 +1341,17 @@ def purge(
         VaultGone: If the vault's directory or marker is gone.
     """
     cutoff = _cutoff(older_than, now)
-    recover(vault, vault_db)
+    settled = recover(vault, vault_db)
     check_vault_present(vault.root)
-    report = PurgeReport()
+    # A cut-short purge whose file had gone is settled by ending it, and its row with it; the
+    # one whose file was held back still has its row, and is this purge's to take (#147).
+    report = PurgeReport(
+        held_back=[
+            each
+            for each in settled
+            if each.state == PURGING and entry(vault_db, each.id) is not None
+        ]
+    )
     found = [
         _entry(row)
         for row in vault_db.execute(

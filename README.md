@@ -736,12 +736,16 @@ uv run mail-archive bin purge --older-than 7
 - Only the purge deletes a file of the vault's, and only below `.bin/`: it never follows a
   symbolic link there, and leaves anything else alone. On the bin screen, only `p` and `P` ask
   to purge, each after its question.
-- An entry a crash or an error left half-moved says so, in `bin list` and on the bin screen; the
-  next `bin restore` or `bin purge`, and the bin screen's `p` and `P`, finishes or undoes the
-  move first. Finishing a purge that was cut short deletes that entry's file, so a `bin restore`
-  of another entry can delete too. The bin screen won't put a half-moved entry back, since what
-  that would do isn't what it would ask; `mail-archive doctor` lists such an entry, and
-  `mail-archive bin restore ID` settles its move.
+- An entry a crash or an error left half-moved, or half-purged, says which, in `bin list` and on
+  the bin screen; the next `bin restore` or `bin purge`, and the bin screen's `p` and `P`,
+  settles it first. A half-moved entry's move is finished or undone. A half-purged entry is held
+  back instead, while its file is whole: nothing but a purge deletes it, a purge that takes it
+  says it was held back, and `bin restore ID`, or `Enter` on the bin screen, puts it back and
+  says its file was held back rather than deleted. The bin screen still won't put a half-moved
+  entry back, since settling that can take it out of the bin; `mail-archive doctor` lists both
+  kinds.
+- `R` on a message whose own removal was cut short finishes that removal and says the message is
+  removed, naming the entry that puts it back, rather than asking you to ask again.
 
 ### Mail you removed from your vault
 
