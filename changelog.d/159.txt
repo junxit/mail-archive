@@ -1,0 +1,4 @@
+- Fixed: `is:needs-reply` counts a reply of mine that is only in the vault, threaded by its own file, on the server side and the vault side alike (#159)
+- Fixed: such a reply that is a draft still doesn't count: its file's `D`, a `\Drafts` folder it was archived from, or Gmail's `\Draft` label (#159)
+- Changed: `own_copies()`, the walk from a thread's bodies to the copies they thread, moves from `core/listing.py` to `core/conversations.py` (#159)
+- Changed: README.md's search terms and docs/PLAN.md §5.5 say a reply only in the vault counts for `is:needs-reply` (#159)

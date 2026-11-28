@@ -781,9 +781,10 @@ Message-ID, References and In-Reply-To, which indexing (§6.1) keeps in its row 
 other messages, by the update after a sync's folder or after the TUI's indexing, once the
 account has had a complete sweep: until then, a copy of mail in a folder not synced yet looks
 the same. A vault copy's thread is its server copies', else its own row's, so the list, a row's
-messages and the thread view count it in its conversation; once a sync writes a row of its
-message, that row takes the copy's place. On Gmail, such copies thread with one another by
-JWZ, apart from Gmail's own conversations.
+messages and the thread view count it in its conversation, and so does `is:needs-reply`, whose
+reply it can be (#159); once a sync writes a row of its message, that row takes the copy's
+place. On Gmail, such copies thread with one another by JWZ, apart from Gmail's own
+conversations.
 
 **Complete account sweeps.** Only a complete sweep of the account can produce the "only copy"
 state ([D9](decisions.md#d9-safety-invariants), invariant 3). A sweep is complete when, in one

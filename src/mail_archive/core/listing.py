@@ -99,7 +99,7 @@ from datetime import datetime, tzinfo
 from enum import StrEnum
 from typing import NamedTuple
 
-from mail_archive.core.conversations import VAULT_THREAD, server_copies_thread
+from mail_archive.core.conversations import VAULT_THREAD, own_copies
 from mail_archive.core.db import read_transaction
 from mail_archive.core.search import Query, Restriction, search
 from mail_archive.core.state import (
@@ -527,56 +527,6 @@ def _vault_view(source: Source, alias: str, *, indexed: bool = True) -> list[str
     return where
 
 
-def _own_copies(columns: str, where: str, *, b: str = "b", v: str = "v", vf: str = "vf") -> str:
-    """Build a statement over the vault copies threaded by their own files (#103): from the
-    rows of ``bodies`` that meet a condition to the copies whose key each is
-    (:class:`~mail_archive.core.search.BodyKey`).
-
-    It is a compound SELECT, one for each kind of key, each reading from the body to its copies
-    (CROSS JOIN, which SQLite never reorders) through the key's own index: the copies of its
-    identity; a copy without one, by the folder, UIDVALIDITY and UID it was archived from; else
-    by its bytes' sha256. A copy with a threaded server copy is left out: its thread is that
-    copy's (:data:`~mail_archive.core.conversations.VAULT_THREAD`).
-
-    Args:
-        columns: What each SELECT gives.
-        where: What a body and its copy meet besides.
-        b: The body's alias.
-        v: The copy's alias.
-        vf: Its folder's alias.
-
-    Returns:
-        The statement.
-    """
-    own = f"{server_copies_thread(v, vf)} IS NULL"
-    ways = (
-        (
-            f"""CROSS JOIN {VAULT_SCHEMA}.messages {v}
-                ON {v}.account = {b}.account AND {v}.identity = {b}.identity
-            CROSS JOIN {VAULT_SCHEMA}.folders {vf} ON {vf}.id = {v}.folder_id""",
-            f"{b}.identity IS NOT NULL",
-        ),
-        (
-            f"""CROSS JOIN {VAULT_SCHEMA}.folders {vf}
-                ON {vf}.account = {b}.account AND {vf}.name = {b}.folder
-            CROSS JOIN {VAULT_SCHEMA}.messages {v} ON {v}.folder_id = {vf}.id
-                AND {v}.uidvalidity = {b}.uidvalidity AND {v}.uid = {b}.uid""",
-            f"{b}.folder IS NOT NULL AND {v}.identity IS NULL",
-        ),
-        (
-            f"""CROSS JOIN {VAULT_SCHEMA}.messages {v}
-                ON {v}.account = {b}.account AND {v}.sha256 = {b}.sha256
-            CROSS JOIN {VAULT_SCHEMA}.folders {vf} ON {vf}.id = {v}.folder_id""",
-            f"{b}.sha256 IS NOT NULL AND {v}.identity IS NULL "
-            f"AND ({vf}.name IS NULL OR {v}.uid IS NULL)",
-        ),
-    )
-    return "\nUNION ALL\n".join(
-        f"SELECT {columns} FROM bodies {b} {joins} WHERE {key} AND {where} AND {own}"  # noqa: S608
-        for joins, key in ways
-    )
-
-
 def _vault_side(
     source: Source, *, only_off_server: bool, conversations: bool = False
 ) -> _Side | None:
@@ -655,7 +605,7 @@ def _vault_side(
         )"""  # noqa: S608 - built from constants
         # And from the thread's copies threaded by their own files (#103) to those copies.
         own = f"b2.thread = {VAULT_THREAD} AND {newer}"
-        by_own = f"NOT EXISTS ({_own_copies('1', own, b='b2', v='v2', vf='vf2')})"
+        by_own = f"NOT EXISTS ({own_copies('1', own, b='b2', v='v2', vf='vf2')})"
         leader = f"({VAULT_THREAD} IS NULL OR ({by_identity} AND {by_provenance} AND {by_own}))"
         key = f"coalesce({VAULT_THREAD}, -v.id)"
     return _Side(
@@ -1296,7 +1246,7 @@ WHERE o.thread IN (SELECT value FROM json_each(:threads)) AND {gone}
     v.missing_since IS NULL {kept}
 UNION
 {
-        _own_copies(
+        own_copies(
             "b.thread, v.id, v.internal_date, coalesce(v.internal_date, b.date), "
             "coalesce(v.identity, 'v' || v.id), b.from_name, b.from_address",
             "b.thread IN (SELECT value FROM json_each(:threads)) AND v.missing_since IS NULL "

@@ -21,8 +21,8 @@ characters matches, inside a word too, ignoring case and accents, so "isket" fin
   (``me``): each account's address from the config, and from #18 its identities';
 - ``has:attachment``; ``is:unread``, ``is:read``, ``is:starred``;
 - ``is:needs-reply``: mail to me, not from me, outside Junk and Trash, with no later message
-  from me in its conversation (#10), wherever that is, Sent included, on the server or not, a
-  draft not counting;
+  from me in its conversation (#10), wherever that is, Sent included, on the server, gone from
+  it, or only in the vault (#159), a draft not counting;
 - ``state:server``, ``state:vault``, ``state:only``, ``state:backup`` (decisions D10);
 - ``in:FOLDER``: a folder's name, any case; ``inbox``, ``sent``, ``drafts``, ``trash``,
   ``junk`` or ``spam``, ``archive`` and ``all`` also name the folder of that special use, and on
@@ -75,7 +75,7 @@ from email.message import EmailMessage
 from enum import IntEnum, StrEnum
 from typing import Literal
 
-from mail_archive.core.conversations import VAULT_THREAD
+from mail_archive.core.conversations import VAULT_THREAD, own_copies
 from mail_archive.core.db import cache_transaction, read_transaction
 from mail_archive.core.identity import normalize_address
 from mail_archive.core.imap import parse_header_fields
@@ -2233,11 +2233,16 @@ class _Plan:
         conversation is the row's thread: a vault row's, that of its server copies, else its
         own file's (:data:`~mail_archive.core.conversations.VAULT_THREAD`, #103). Its messages
         are every row of the thread in the header cache, present or not, so a reply that has
-        left the server, archived or not, still counts, though not one the header cache has
-        no row for, only in the vault. A draft never does, kept or discarded: a row with the
-        ``\\Draft`` flag, in a ``\\Drafts`` folder, or on Gmail, where a draft is in All Mail
-        with its conversation's X-GM-THRID, under the ``\\Draft`` label. A row without a
-        thread yet has no later message.
+        left the server, archived or not, still counts; and every vault copy the header cache
+        has no row for that its own file threads there, so a reply only in the vault counts
+        too (#159), with its body's sender, and dated as the vault side dates such a copy
+        (:data:`_VAULT_DATE`): by its INTERNALDATE, else its Date header, so one with neither
+        is never later. A draft never counts, kept or discarded: a row with the ``\\Draft``
+        flag, in a ``\\Drafts`` folder, or on Gmail, where a draft is in All Mail with its
+        conversation's X-GM-THRID, under the ``\\Draft`` label; and a copy with the flag's
+        letter in its file's name, archived from a ``\\Drafts`` folder, as the header cache
+        lists it, or archived with that label. Both sides count the same replies. A row without
+        a thread yet has no later message.
 
         Returns:
             The two conditions.
@@ -2259,12 +2264,30 @@ class _Plan:
             f"OR EXISTS (SELECT 1 FROM json_each(iif(json_valid(r.labels), r.labels, '[]')) "
             f"WHERE value = {label}))"
         )
+        # The same of a vault copy "rv", in its folder "rvf": the flag's letter in its file's
+        # name (D2), the folder it was archived from, or the labels it was archived with.
+        copy_draft = (
+            "(rv.file_name GLOB '*[:;]2,*D*' OR EXISTS (SELECT 1 FROM folders rg "  # noqa: S608 - placeholders
+            f"WHERE rg.account = rvf.account AND rg.name = rvf.name AND rg.special_use = {drafts}) "
+            f"OR EXISTS (SELECT 1 FROM json_each(iif(json_valid(rv.labels), rv.labels, '[]')) "
+            f"WHERE value = {label}))"
+        )
 
         def replied(thread: str, when: str) -> str:
+            # A row of the header cache, or a copy only in the vault: a body of mine, "rt", that
+            # its own file threads there, found once through the index by thread, then the
+            # copies whose key it is, each through its key's own index, the body again as "rb".
+            copy = (
+                f"rb.id = rt.id AND coalesce(rv.internal_date, rb.date) > {when} "
+                f"AND NOT {copy_draft}"
+            )
             return (
-                "EXISTS (SELECT 1 FROM server_messages r "  # noqa: S608
+                "(EXISTS (SELECT 1 FROM server_messages r "  # noqa: S608
                 f"WHERE r.thread = {thread} AND r.internal_date > {when} "
-                f"AND r.from_address IN {mine} AND NOT {draft})"
+                f"AND r.from_address IN {mine} AND NOT {draft}) "
+                f"OR EXISTS (SELECT 1 FROM bodies rt WHERE rt.thread = {thread} "
+                f"AND rt.from_address IN {mine} "
+                f"AND EXISTS ({own_copies('1', copy, b='rb', v='rv', vf='rvf')})))"
             )
 
         return (
