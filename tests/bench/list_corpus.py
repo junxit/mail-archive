@@ -5,10 +5,11 @@ The demo's generator (#27) makes the mail, as for the demo mailbox, but every me
 one INBOX on a plain IMAP fake server, since ``--demo-size`` sets the whole demo's size and no
 demo folder holds 100,000 (orchestrator's call of 2026-11-08 on #7's criterion). It is synced
 into a header cache as sync does. Three messages in ten are archived: their vault rows are
-written straight into ``vault.db``, as the archive job would record them, without their files,
-as the search benchmark's corpus does, since the list never reads a file. Their bodies are
-indexed through :func:`~mail_archive.core.search.index_body`, as the TUI's start indexes them
-(#94), so a start finds nothing to index, as with any warm cache. One in six of those then
+written straight into ``vault.db``, as the archive job would record them, with the journal's
+item for each (#166), but without their files, as the search benchmark's corpus does, since the
+list never reads a file. Their bodies are indexed through
+:func:`~mail_archive.core.search.index_body`, as the TUI's start indexes them (#94), so a start
+finds nothing to index, as with any warm cache. One in six of those then
 leaves the server, so the next complete sweep makes it only copy, which ``vault.db`` records as
 the CLI's sync does. The folder then lists 100,000 rows in the All scope: about 95,000 server
 rows, a third of them in the vault, and 5,000 only copies.
@@ -33,6 +34,7 @@ from mail_archive.core.vault import message_file_name, open_vault, vault_folder,
 from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.demo.generator import AccountShape, generate
 from mail_archive.demo.mailbox import MemoryPasswords
+from tests.archiving import journal
 
 #: The corpus's account id, and its one folder.
 ACCOUNT = "work"
@@ -117,6 +119,7 @@ def build_corpus(root: Path, *, size: int = SIZE, seed: int = 2026) -> Corpus:
                             internal_date,
                         ),
                     )
+            journal(vault_db, ACCOUNT, delimiter=".")
             with transaction(cache):
                 for uid, raw in archived:
                     uidvalidity, message_id, rfc822_size, _ = rows[uid]

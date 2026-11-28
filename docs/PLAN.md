@@ -1093,7 +1093,12 @@ message from a label folder only removes the label, so the mail stays in All Mai
   alone, never the attached `vault.db`'s, so an archive or `rebuild-index` writing `vault.db`
   holds up neither them nor the list's reads behind them. `index_vault()`'s batches lock
   `cache.db` alone too, and write each time 64K characters of body text add up, so an opened
-  message's indexing waits on one for milliseconds, not seconds.
+  message's indexing waits on one for milliseconds, not seconds. A read of `vault.db` still
+  waits while a writer holds its EXCLUSIVE lock: to commit, and from when what the writer has
+  written outgrows its page cache, as an archive plan of tens of thousands of messages does.
+  `tests/bench/test_locks_bench.py` times both in CI's bench job (#166): an opened message's
+  lookup and indexing while an archive plan holds `vault.db`'s write lock, and how long each of
+  a sync's write transactions holds `cache.db`'s.
 
 ## 6. TUI design
 

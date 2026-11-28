@@ -1,0 +1,6 @@
+- Added: a benchmark of opening mail while an archive plan holds vault.db's write lock, each open's lookup and indexing timed apart (#166)
+- Added: a benchmark of how long each sync batch holds cache.db's write lock, beside the sync's other write transactions (#166)
+- Fixed: a benchmark's process of its own still running at its timeout is killed, and the bench says so, so none is left running on CI (#166)
+- Changed: the benchmarks print SQLite's version beside Python's (#166)
+- Changed: the list and search benchmarks' corpora record their vault rows in the archive journal, so its lookups are measured as they run (#166)
+- Changed: docs/PLAN.md §5.7 says when a read of vault.db waits for a writer, and what the lock benchmarks time (#166)
