@@ -22,7 +22,7 @@ TIMEOUT = 600.0
 
 def versions() -> str:
     """Name the versions a bench's numbers depend on, for it to print beside them: Python's, and
-    SQLite's, whose releases change how it plans a query and how it locks.
+    SQLite's, since a release of SQLite can change how it plans a query and how it locks.
 
     Returns:
         Such as ``"Python 3.15.2, SQLite 3.50.4"``.

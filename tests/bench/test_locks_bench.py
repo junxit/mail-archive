@@ -23,7 +23,10 @@ synced into a header cache; :data:`ARCHIVED` of them are archived through core, 
   each open's lookup and indexing are timed apart.
 - **A sync batch.** The mailbox's sync is timed as it is made, on a connection of its own: how
   long each write transaction holds ``cache.db``'s write lock (:class:`Holds`), which is as long
-  as an opened message's indexing can wait behind it.
+  as an opened message's indexing can wait behind it. The batches of new header rows are
+  bounded; the sync's other transactions are reported by what began them, the longest being
+  those of :func:`~mail_archive.core.conversations.update`, which threads each folder's new
+  mail once the folder is synced.
 
 CI's bench job runs them (``uv run pytest -m bench``).
 """
@@ -66,16 +69,27 @@ SIZE = 50_000
 ARCHIVED = 300
 CACHED = 100
 
-#: The reader's bound on an open (#8), here on the median open while the plan runs.
+#: The reader's bound on an open (#8), here on the median open while the plan runs, which took
+#: 3.5 to 3.6 ms on CI's runners.
 TARGET = 0.100
 
-#: The bound on the longest an open's indexing takes while the plan runs.
+#: The bound on the longest an open's indexing takes while the plan runs: on CI's runners 5 to
+#: 15 ms. An indexing that waited for the plan, as before #113, takes what is left of the plan's
+#: hold: 1.48 s on a Mac, with ``index_body()`` back in ``transaction()``.
 INDEX_LIMIT = 0.100
 
-#: The bound on the longest an open's lookup takes while the plan runs.
-LOOKUP_LIMIT = 5.0
+#: The bound on the longest an open's lookup takes while the plan runs. That is as long as the
+#: plan holds ``vault.db``'s EXCLUSIVE lock, from when what it has written outgrows its page
+#: cache to its commit, and then until SQLite's busy handler tries again, which it does 128 ms
+#: into a wait and next at 178: 179 ms on CI's runners in each of three bench jobs, against
+#: holds of 0.5 to 0.6 s. About five times that, since runners differ: it catches an open kept
+#: waiting for a second, not one kept twice as long as now.
+LOOKUP_LIMIT = 1.0
 
-#: The bound on the longest a batch of new header rows holds ``cache.db``'s write lock.
+#: The bound on the longest a batch of new header rows holds ``cache.db``'s write lock: on CI's
+#: runners 112 to 139 ms at the longest, 45 to 53 ms at the median, in three bench jobs. On a
+#: Mac, batches ten times as big, 5,000 rows, held it for 0.53 s at the median and 1.24 s at
+#: the longest.
 BATCH_LIMIT = 0.500
 
 #: Where the functions that run a transaction for its caller live, which :func:`caller` skips.
