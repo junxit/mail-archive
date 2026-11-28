@@ -4,22 +4,27 @@ driven with Pilot on copies of the demo mailbox.
 All Inboxes lists every account's INBOX as one, each row marked in its account's color; the
 app comes back to the folder it was left in, and each account's row to its last folder, kept in
 ``cache.db``'s ``ui_state`` (D19); saved views, kept in ``vault.db``, run through the search
-engine, run again after a sync, and survive a restart.
+engine, run again after a sync, and survive a restart. Left in All Inboxes or a view, the app
+opens there again (#132), and in the last folder when the view is gone.
 """
 
 import sqlite3
-from collections.abc import Iterator
+import threading
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
+from typing import Any
 
+import pytest
 from rich.segment import Segment
 from textual.widgets import Button, Input
 
-from mail_archive.core import listing
+from mail_archive.core import listing, ui_state, views
 from mail_archive.core.db import CACHE, CACHE_FILE, connect, transaction
 from mail_archive.core.listing import SERVER, VAULT, Folder, Unified
 from mail_archive.core.state import attach_vault
 from mail_archive.core.vault import open_vault
 from mail_archive.demo.mailbox import DemoMailbox
+from mail_archive.tui import app as app_module
 from mail_archive.tui.app import SEARCH_LIMIT, MailArchiveApp
 from mail_archive.tui.screens.view import ViewScreen
 from mail_archive.tui.widgets.message_list import PAGE_ROWS, ROW_HEIGHT, MessageList
@@ -28,7 +33,7 @@ from tests.messages import note
 from tests.tui.helpers import NOW, SIZE, app_on, screen_text, settle
 from tests.tui.test_actions import notes, until
 from tests.tui.test_retired import Retired, retired  # noqa: F401 - the fixture
-from tests.tui.test_ui_state import kept
+from tests.tui.test_ui_state import cache_of, kept
 
 
 @contextmanager
@@ -383,3 +388,321 @@ async def test_a_view_from_elsewhere_is_edited_safely_and_kept_as_stored(
     with closing(open_vault(demo_mailbox.vault_root).open_db()) as vault_db:
         saved = vault_db.execute("SELECT name, query FROM views ORDER BY id DESC").fetchone()
     assert saved == ("Odd one", query)
+
+
+# --- Where the TUI was left: All Inboxes and views (#132) -------------------------------------
+
+
+def folder_open(app: MailArchiveApp) -> tuple[str, str] | None:
+    """The account and name of the folder the app has open, or gives back after a view."""
+    folder = app.folder
+    return (folder.account, folder.name) if isinstance(folder, Folder) else None
+
+
+def finds(demo: DemoMailbox, app: MailArchiveApp, query: str) -> list[listing.Row]:
+    """What a query finds, as the search engine reads it for the list."""
+    with reading(demo) as cache:
+        found = listing.found(cache, query, limit=SEARCH_LIMIT, me=app.config.addresses, now=NOW)
+    return found.rows
+
+
+def view_id(demo: DemoMailbox, name: str) -> int:
+    """The id of a view in a demo's vault.db, by its name."""
+    with closing(open_vault(demo.vault_root).open_db()) as vault_db:
+        (found,) = vault_db.execute("SELECT id FROM views WHERE name = ?", (name,)).fetchone()
+    return found
+
+
+async def test_left_in_all_inboxes_the_tui_opens_in_it_at_the_next_launch(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """g a keeps All Inboxes as where the TUI was left, beside the last folder: the next launch
+    over the same cache.db opens in it, with the sidebar's cursor on it, and an account's own
+    row still opens that account's last folder, which is then where the TUI is left."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        sidebar = app.query_one(Sidebar)
+        await pilot.press("h")
+        sidebar.move_cursor(sidebar._folder_nodes["work", "Sent"])
+        await settle(pilot)
+        await pilot.press("g", "a")
+        await settle(pilot)
+        assert isinstance(app.folder, AllInboxes)
+    state = dict(kept(demo_mailbox))
+    assert state["left_in"] == "all_inboxes"
+    assert (state["last_account"], state["last_folder:work"]) == ("work", "Sent")
+
+    again = app_on(demo_mailbox)
+    async with again.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        inboxes = again.folder
+        assert isinstance(inboxes, AllInboxes)
+        assert [folder.account for folder in inboxes.inboxes] == ["personal", "work"]
+        assert again.query_one("#list-pane").border_title == "All Inboxes"
+        messages = again.query_one(MessageList)
+        with reading(demo_mailbox) as cache:
+            wanted = listing.page(
+                cache, inboxes.source, again.scope, limit=PAGE_ROWS, conversations=True
+            )
+        assert wanted and shown_rows(messages, len(wanted)) == wanted
+        sidebar = again.query_one(Sidebar)
+        assert sidebar.cursor_node is sidebar._inboxes_node
+        await pilot.press("h")
+        row = sidebar._account_nodes["work"]
+        sidebar.move_cursor(row)
+        await settle(pilot)
+        assert folder_open(again) == ("work", "Sent") and sidebar.cursor_node is row
+    assert "left_in" not in dict(kept(demo_mailbox))
+
+
+async def test_left_in_a_view_the_tui_opens_in_it_and_after_a_folder_in_that_folder(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """A view the sidebar's cursor runs is kept as where the TUI was left, by its id alone: the
+    next launch runs it, showing what it finds under its name, with the sidebar's cursor on it
+    and the last folder to go back to. A folder opened after it is where the next launch opens.
+    """
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        starred = view_named(app, "Starred")
+        sidebar = app.query_one(Sidebar)
+        await pilot.press("h")
+        sidebar.move_cursor(sidebar._folder_nodes["work", "Sent"])
+        await settle(pilot)
+        sidebar.move_cursor(sidebar._view_nodes[starred])
+        await settle(pilot)
+        assert app._view_shown() is not None
+    assert dict(kept(demo_mailbox))["left_in"] == f"view:{starred}"
+
+    again = app_on(demo_mailbox)
+    async with again.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        view = again._view_shown()
+        assert view is not None and (view.id, view.name) == (starred, "Starred")
+        assert again.query_one("#list-pane").border_title == "Starred"
+        found = finds(demo_mailbox, again, "is:starred")
+        assert found and shown_rows(again.query_one(MessageList), len(found)) == found
+        sidebar = again.query_one(Sidebar)
+        assert sidebar.cursor_node is sidebar._view_nodes[starred]
+        assert folder_open(again) == ("work", "Sent")  # What Esc gives back.
+        assert "back to Sent · Work" in "\n".join(screen_text(again))
+        await pilot.press("h")
+        sidebar.move_cursor(sidebar._folder_nodes["personal", "Family"])
+        await settle(pilot)
+        assert again._view_shown() is None and folder_open(again) == ("personal", "Family")
+    state = dict(kept(demo_mailbox))
+    assert "left_in" not in state
+    assert (state["last_account"], state["last_folder:personal"]) == ("personal", "Family")
+
+    third = app_on(demo_mailbox)
+    async with third.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        assert third._view_shown() is None and folder_open(third) == ("personal", "Family")
+
+
+async def test_esc_or_explorer_from_a_view_leaves_the_tui_where_it_goes_back_to(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """Esc from a view gives back the folder or All Inboxes under it, which is then where the
+    TUI is left; so does v, which shows the folder in Explorer. Started in a view, Esc gives
+    back the last folder."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        starred = view_named(app, "Starred")
+        sidebar = app.query_one(Sidebar)
+        await pilot.press("h")
+        sidebar.move_cursor(sidebar._folder_nodes["work", "Sent"])
+        await settle(pilot)
+        sidebar.move_cursor(sidebar._view_nodes[starred])
+        await settle(pilot)
+        await pilot.press("escape")
+        await settle(pilot)
+        assert app._view_shown() is None and folder_open(app) == ("work", "Sent")
+        assert "left_in" not in dict(kept(demo_mailbox))
+        await pilot.press("g", "a", "h")
+        await settle(pilot)
+        sidebar.move_cursor(sidebar._view_nodes[starred])
+        await settle(pilot)
+        assert dict(kept(demo_mailbox))["left_in"] == f"view:{starred}"
+        await pilot.press("escape")
+        await settle(pilot)
+        assert app._view_shown() is None and isinstance(app.folder, AllInboxes)
+        assert dict(kept(demo_mailbox))["left_in"] == "all_inboxes"
+        await pilot.press("h")
+        sidebar.move_cursor(sidebar._view_nodes[starred])  # Left in the view.
+        await settle(pilot)
+
+    again = app_on(demo_mailbox)
+    async with again.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        assert again._view_shown() is not None
+        await pilot.press("escape")
+        await settle(pilot)
+        assert again._view_shown() is None and folder_open(again) == ("work", "Sent")
+        assert "left_in" not in dict(kept(demo_mailbox))
+        sidebar = again.query_one(Sidebar)
+        await pilot.press("h")
+        sidebar.move_cursor(sidebar._view_nodes[starred])
+        await settle(pilot)
+        assert dict(kept(demo_mailbox))["left_in"] == f"view:{starred}"
+        await pilot.press("v")
+        await settle(pilot)
+        assert again._view_shown() is None and again._exploring()
+    assert "left_in" not in dict(kept(demo_mailbox))
+
+    third = app_on(demo_mailbox)
+    async with third.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        assert folder_open(third) == ("work", "Sent") and third._exploring()
+
+
+async def test_a_view_changed_since_opens_as_it_is_now_and_one_deleted_the_last_folder(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """Only the view's id is kept, so a view renamed and changed since the TUI was left in it,
+    as on another machine with a copy of the vault, opens as it is now: its new query, under
+    its new name, drawn without the controls a vault.db from elsewhere can hold (D20). Deleted
+    since, it opens the last folder, and no notification says a word."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        starred = view_named(app, "Starred")
+        sidebar = app.query_one(Sidebar)
+        await pilot.press("h")
+        sidebar.move_cursor(sidebar._folder_nodes["personal", "Family"])
+        await settle(pilot)
+        sidebar.move_cursor(sidebar._view_nodes[starred])
+        await settle(pilot)
+    assert dict(kept(demo_mailbox))["left_in"] == f"view:{starred}"
+    controls = (chr(0x1B), chr(0x202E))
+    name = f"With{controls[0]}{controls[1]} files"
+    with closing(open_vault(demo_mailbox.vault_root).open_db()) as vault_db:
+        with transaction(vault_db):
+            vault_db.execute(
+                "UPDATE views SET name = ?, query = 'has:attachment' WHERE id = ?",
+                (name, starred),
+            )
+
+    again = app_on(demo_mailbox)
+    async with again.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        view = again._view_shown()
+        assert view is not None and (view.id, view.query) == (starred, "has:attachment")
+        assert again.query_one("#list-pane").border_title == "With files"
+        found = finds(demo_mailbox, again, "has:attachment")
+        assert found and shown_rows(again.query_one(MessageList), len(found)) == found
+        assert not [line for line in screen_text(again) if any(c in line for c in controls)]
+    with closing(open_vault(demo_mailbox.vault_root).open_db()) as vault_db:
+        assert views.delete_view(vault_db, starred)
+
+    third = app_on(demo_mailbox)
+    async with third.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        assert [view.name for view in third._views] == ["Needs reply", "Attachments"]
+        assert third._view_shown() is None and folder_open(third) == ("personal", "Family")
+        sidebar = third.query_one(Sidebar)
+        assert sidebar.cursor_node is sidebar._folder_nodes["personal", "Family"]
+        assert notes(third) == []
+
+
+def _kept_unknown(demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep a place this app doesn't know, as a later release might."""
+    with closing(cache_of(demo)) as cache:
+        ui_state.put(cache, "left_in", "view:Starred")
+
+
+def _unreadable(demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make reading the place fail, as a ui_state that can't be read does, though the last
+    folders read."""
+
+    def fail(cache: sqlite3.Connection) -> None:
+        raise sqlite3.OperationalError("disk I/O error")
+
+    with closing(cache_of(demo)) as cache:
+        ui_state.keep_left_in(cache, ui_state.ALL_INBOXES)
+    monkeypatch.setattr(ui_state, "left_in", fail)
+
+
+@pytest.mark.parametrize("change", [_kept_unknown, _unreadable], ids=["unknown", "unreadable"])
+async def test_a_place_the_tui_doesnt_know_or_cant_read_opens_the_last_folder(
+    demo_mailbox: DemoMailbox,
+    monkeypatch: pytest.MonkeyPatch,
+    change: Callable[[DemoMailbox, pytest.MonkeyPatch], None],
+) -> None:
+    """A ui_state value for where the TUI was left that this app doesn't know reads as no
+    entry, and one that can't be read as none either: the TUI opens in the last folder, and
+    says nothing (D19)."""
+    with closing(cache_of(demo_mailbox)) as cache:
+        ui_state.keep_folder(cache, "personal", "Family")
+    change(demo_mailbox, monkeypatch)
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        assert app._view_shown() is None and folder_open(app) == ("personal", "Family")
+        assert notes(app) == []
+
+
+async def test_left_in_a_view_whose_query_this_release_cant_read_the_last_folder_opens(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """A view a later release changed to a query this one can't read says so at the start, as
+    the sidebar's cursor on it would, and the TUI opens in the last folder instead."""
+    starred = view_id(demo_mailbox, "Starred")
+    with closing(open_vault(demo_mailbox.vault_root).open_db()) as vault_db:
+        with transaction(vault_db):
+            vault_db.execute("UPDATE views SET query = 'is:nonsense' WHERE id = ?", (starred,))
+    with closing(cache_of(demo_mailbox)) as cache:
+        ui_state.keep_folder(cache, "personal", "Family")
+        ui_state.keep_left_in(cache, starred)
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        assert app._view_shown() is None and folder_open(app) == ("personal", "Family")
+        said = notes(app)
+        assert len(said) == 1 and said[0].startswith("Can't read the view Starred: ")
+        sidebar = app.query_one(Sidebar)
+        assert sidebar.cursor_node is sidebar._folder_nodes["personal", "Family"]
+
+
+async def test_left_in_a_view_the_screen_is_painted_while_its_search_runs(
+    demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Started in a view, the TUI paints the sidebar, and the list saying it searches under the
+    view's name, while the view's search is still running on the data thread (D6): the search
+    doesn't hold up the first paint (D15). What it finds shows once read."""
+    starred = view_id(demo_mailbox, "Starred")
+    with closing(cache_of(demo_mailbox)) as cache:
+        ui_state.keep_left_in(cache, starred)
+    searching, go_on = threading.Event(), threading.Event()
+    threads: list[threading.Thread] = []
+    real = app_module._found
+
+    def held(*args: Any) -> Any:
+        threads.append(threading.current_thread())
+        searching.set()
+        go_on.wait(10)
+        return real(*args)
+
+    def painted() -> bool:
+        return "Searching…" in "\n".join(screen_text(app))
+
+    monkeypatch.setattr(app_module, "_found", held)
+    app = app_on(demo_mailbox)
+    try:
+        async with app.run_test(size=SIZE) as pilot:
+            await until(pilot, searching.is_set, "the view's search to start", seconds=10)
+            await until(pilot, painted, "the screen to be painted", seconds=10)
+            text = "\n".join(screen_text(app))
+            assert "All Inboxes" in text and "Personal" in text and "Work" in text
+            assert app.query_one("#list-pane").border_title == "Starred"
+            assert app.query_one(MessageList).rows == 0
+            go_on.set()
+            await settle(pilot)
+            found = finds(demo_mailbox, app, "is:starred")
+            assert found and shown_rows(app.query_one(MessageList), len(found)) == found
+    finally:
+        go_on.set()
+    assert threads and all(thread is not threading.main_thread() for thread in threads)

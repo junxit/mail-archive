@@ -1,0 +1,5 @@
+- Added: left in All Inboxes or a saved view, the TUI opens there at the next launch, kept in cache.db's `ui_state` as `left_in`, a view by its id (#132)
+- Added: a view deleted since, or a `left_in` value the TUI can't read, opens the last folder instead, and nothing is said (#132)
+- Added: `Esc` or `v` from a view keeps what it gives back, the folder or All Inboxes, as where the TUI was left (#132)
+- Changed: the warm start benchmark also times a start left in All Inboxes and in a view, whose search runs while the screen paints (#132)
+- Changed: README.md and docs/PLAN.md (§5.2, §6.1) say that All Inboxes and views are kept as where the TUI was left (#132)

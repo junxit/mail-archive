@@ -73,6 +73,64 @@ def test_each_accounts_last_folder_and_the_last_account_are_read_back(
     assert ui_state.saved_scope(cache) is Scope.VAULT
 
 
+def test_all_inboxes_or_a_view_left_in_is_read_back_until_a_folder_takes_it_away(
+    cache: sqlite3.Connection,
+) -> None:
+    """All Inboxes, or a view by its id, is kept as where the TUI was left (#132), in place of
+    the one before, under a key of its own that leaves the last folders alone; None takes it
+    away, as once a folder opens, and nothing kept reads as None, the last folder."""
+    assert ui_state.left_in(cache) is None
+    ui_state.keep_folder(cache, "work", "INBOX")
+    ui_state.keep_left_in(cache, ui_state.ALL_INBOXES)
+    assert ui_state.left_in(cache) == ui_state.ALL_INBOXES
+    ui_state.keep_left_in(cache, 12)
+    assert ui_state.left_in(cache) == 12
+    assert ui_state.get(cache, "left_in") == "view:12"
+    assert ui_state.last_folders(cache) == ("work", {"work": "INBOX"})
+    ui_state.keep_left_in(cache, None)
+    assert ui_state.left_in(cache) is None
+    ui_state.keep_left_in(cache, None)  # With none kept, still none.
+    assert cache.execute("SELECT key FROM ui_state ORDER BY key").fetchall() == [
+        ("last_account",),
+        ("last_folder:work",),
+    ]
+    assert not cache.in_transaction
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "All Inboxes",
+        "all-inboxes",
+        "ALL_INBOXES",
+        " all_inboxes",
+        "folder",
+        "view:",
+        "view:starred",
+        "view:0",
+        "view:-3",
+        "view:+3",
+        "view:03",
+        "view: 3",
+        "view:3 ",
+        "view:1_0",
+        "view:3.0",
+        "view:" + chr(0x0663),  # ARABIC-INDIC DIGIT THREE, which int() reads as 3.
+        "view:" + "9" * 5000,  # Longer than int() reads.
+        "View:3",
+        "3",
+    ],
+)
+def test_a_left_in_value_this_app_doesnt_know_reads_as_none(
+    cache: sqlite3.Connection, value: str
+) -> None:
+    """A value this app doesn't write, as a later release might, or that only looks like a
+    view's id, reads as no entry, with no error: the TUI opens in the last folder (D19)."""
+    ui_state.put(cache, "left_in", value)
+    assert ui_state.left_in(cache) is None
+
+
 def test_a_table_that_cant_be_read_raises_for_the_caller(cache: sqlite3.Connection) -> None:
     """Reading or keeping fails with sqlite3's error, which the TUI logs and doesn't show."""
     cache.execute("DROP TABLE ui_state")
@@ -84,6 +142,11 @@ def test_a_table_that_cant_be_read_raises_for_the_caller(cache: sqlite3.Connecti
         ui_state.last_folders(cache)
     with pytest.raises(sqlite3.OperationalError):
         ui_state.keep_folder(cache, "work", "INBOX")
+    with pytest.raises(sqlite3.OperationalError):
+        ui_state.left_in(cache)
+    for left in (ui_state.ALL_INBOXES, 3, None):
+        with pytest.raises(sqlite3.OperationalError):
+            ui_state.keep_left_in(cache, left)
     with pytest.raises(sqlite3.OperationalError):
         ui_state.explorer_positions(cache)
     with pytest.raises(sqlite3.OperationalError):

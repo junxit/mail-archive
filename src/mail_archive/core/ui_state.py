@@ -2,10 +2,11 @@
 
 What the TUI was left showing, so that the next launch opens on it: the scope switch; the last
 folder of each account (#12), ``last_folder:<account id>``, and the account last used,
-``last_account``, whose folder the TUI opens in; Explorer's mode and position in each folder
-(#11), ``explorer:<account id>:<folder>``, as JSON (:class:`~mail_archive.core.explorer.Position`);
-and, as later tickets add them, pane sizes. Each entry is a key and a text value, one row per
-key (cache migration 0006).
+``last_account``, whose folder the TUI opens in; All Inboxes or a saved view, when the TUI was
+left in either (#132), ``left_in``, which opening a folder takes away; Explorer's mode and
+position in each folder (#11), ``explorer:<account id>:<folder>``, as JSON
+(:class:`~mail_archive.core.explorer.Position`); and, as later tickets add them, pane sizes.
+Each entry is a key and a text value, one row per key (cache migration 0006).
 
 Losing it is harmless, as ``cache.db`` is disposable (D8): an entry that is missing, or holds a
 value the app doesn't know, reads as the default. Saved views, tags and templates aren't UI
@@ -33,6 +34,18 @@ LAST_ACCOUNT = "last_account"
 
 #: Before an account's id, the key of its last folder, whose name is the value.
 LAST_FOLDER = "last_folder:"
+
+#: The key of where the TUI was left when that wasn't a folder (#132): All Inboxes, as
+#: :data:`ALL_INBOXES`, or a saved view, as :data:`VIEW` and the view's id. With none, the TUI
+#: opens in the last account's last folder.
+LEFT_IN = "left_in"
+
+#: :data:`LEFT_IN`'s value for All Inboxes.
+ALL_INBOXES = "all_inboxes"
+
+#: Before a saved view's id, :data:`LEFT_IN`'s value for that view: only its id, since views are
+#: vault data (D19), so that renaming one can't leave a stale name here.
+VIEW = "view:"
 
 #: Before an account's id, a colon and a folder's name, the key of Explorer's position in that
 #: folder. Account ids hold no colon (D7), so the first after this names the folder.
@@ -148,6 +161,55 @@ def keep_folder(cache: sqlite3.Connection, account: str, folder: str) -> None:
     """
     put(cache, LAST_FOLDER + account, folder)
     put(cache, LAST_ACCOUNT, account)
+
+
+def left_in(cache: sqlite3.Connection) -> str | int | None:
+    """Read where the TUI was left, when that was All Inboxes or a saved view (#132).
+
+    Args:
+        cache: A connection to ``cache.db``.
+
+    Returns:
+        :data:`ALL_INBOXES`, or the view's id; None for the last folder: when none is kept, as
+        once a folder was opened, or the value kept isn't one this app writes. A view gone
+        since is the caller's to pass over.
+
+    Raises:
+        sqlite3.Error: If the table can't be read.
+    """
+    value = get(cache, LEFT_IN)
+    if value == ALL_INBOXES:
+        return ALL_INBOXES
+    if value is None or not value.startswith(VIEW):
+        return None
+    digits = value.removeprefix(VIEW)
+    try:
+        view = int(digits)
+    except ValueError:
+        return None
+    # int() also takes signs, spaces, underscores and other scripts' digits; a view's id is
+    # written as plain digits, from 1.
+    return view if view > 0 and str(view) == digits else None
+
+
+def keep_left_in(cache: sqlite3.Connection, left: str | int | None) -> None:
+    """Keep where the TUI is left, for the next launch, when that is All Inboxes or a saved
+    view; or take it away, as once a folder opens, so that the TUI opens in the last folder.
+    Either is one statement in autocommit mode, as :func:`put` is.
+
+    Args:
+        cache: A connection to ``cache.db``, in autocommit mode.
+        left: :data:`ALL_INBOXES`, or the view's id; None for the last folder.
+
+    Raises:
+        sqlite3.Error: If it can't be written.
+    """
+    if left is None:
+        cache.execute("DELETE FROM ui_state WHERE key = ?", (LEFT_IN,))
+    elif left == ALL_INBOXES:
+        put(cache, LEFT_IN, ALL_INBOXES)
+    else:
+        put(cache, LEFT_IN, f"{VIEW}{left}")
 
 
 def explorer_positions(cache: sqlite3.Connection) -> dict[tuple[str, str], Position]:

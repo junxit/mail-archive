@@ -215,7 +215,8 @@ mail-archive/
 │   │   ├── explorer.py         Explorer's groups by date, sender or conversation, counted in
 │   │   │                       set-based SQL, and each group's rows
 │   │   ├── ui_state.py         the TUI's state on this machine, in cache.db: the scope switch,
-│   │   │                       each account's last folder, Explorer's place in each folder (D19)
+│   │   │                       each account's last folder, All Inboxes or a view left in,
+│   │   │                       Explorer's place in each folder (D19)
 │   │   ├── views.py            saved views: named queries, kept in vault.db
 │   │   ├── links.py            linking archived mail to the server's rows by its bytes, after a sweep
 │   │   ├── jobs.py             the job journal; journaled archive, delete, archive and delete
@@ -1094,12 +1095,19 @@ message from a label folder only removes the label, so the mail stays in All Mai
   same way. Its header adds the INBOXes' counts up, as stale as the stalest. In it, `g i`,
   `g s` and `g d` go to the cursor's row's account, and `e` in the sidebar archives each
   INBOX that can be.
-- **Where it was left** (#12, D19). A folder the user opens is kept as its account's last,
-  `last_folder:<account id>` in `ui_state`, with the account as `last_account`, on the data
-  thread, as the scope is. The TUI opens in that account's last folder, else the first INBOX;
-  the cursor on an account's own row in the sidebar opens the account's last folder, else its
-  INBOX, and stays on the row, where a refresh leaves it. A folder the TUI opens on its own,
-  All Inboxes and a view aren't kept.
+- **Where it was left** (#12, #132, D19). A folder the user opens is kept as its account's
+  last, `last_folder:<account id>` in `ui_state`, with the account as `last_account`, on the
+  data thread, as the scope is. All Inboxes, or a view, is kept as `left_in` the same way: a
+  view by its id alone, so that a rename leaves nothing stale. A folder opened after either
+  takes it away. `Esc` from a view, and `v`, give back what is under it, which is then where
+  the TUI is left: the folder, or All Inboxes. The TUI opens in All Inboxes, or runs the view
+  as the sidebar's cursor does, its search on the data thread while the screen paints (D15),
+  with the last folder under it for `Esc`; else in that account's last folder, else the first
+  INBOX. A view deleted since, or a `left_in` that can't be read, opens the last folder,
+  saying nothing; a view changed since opens as it is now, and one whose query this release
+  can't read says so, as in the sidebar, and opens the last folder. The cursor on an account's
+  own row in the sidebar opens the account's last folder, else its INBOX, and stays on the
+  row, where a refresh leaves it. What the TUI opens on its own isn't kept.
 - **Saved views** (#12, `core/views.py`) are named queries, vault data kept in `vault.db`
   (vault migration 0006) so that they travel with the vault; a new `vault.db`, and the
   stand-in before there is one, start with Needs reply (`is:needs-reply after:30d`), Starred
