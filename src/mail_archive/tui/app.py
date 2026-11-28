@@ -2044,6 +2044,10 @@ class MailArchiveApp(App[None]):
         account = message.account
         if message.config is not None:
             self.config = dataclasses.replace(self.config, accounts=message.config.accounts)
+            # The config, read from its file again, can change where a password comes from, as
+            # adding an account again with its id does: so each refused account's next login
+            # reads its password, rather than wait for its last read's half-minute (#152).
+            self.logins.refused.forget_reads()
             self.refresh_mail()
             if self.live is not None:
                 self.live.watch(account)

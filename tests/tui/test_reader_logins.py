@@ -13,6 +13,10 @@ with tests/tui/test_live.py's :class:`~tests.tui.test_live.Logins`, which counts
 One login of an account goes to its server at a time (#156): the reader's, begun while a
 watcher's is on its way, waits for that one's answer on its thread worker, while the screen goes
 on, and a password read, as in a keychain prompt, holds up no login but its own.
+
+While the refusal stands, a read that finds the refused password stands for a while, so that
+messages opened one after another, a conversation's too, read it once, not once each (#152).
+The tests set the clock it is timed on.
 """
 
 import dataclasses
@@ -30,8 +34,10 @@ from mail_archive import cli
 from mail_archive.config import Account
 from mail_archive.core import imap_adapter, listing, ui_state
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
+from mail_archive.core.imap import ImapLoginError, ImapSession
 from mail_archive.core.listing import Row, Scope
 from mail_archive.core.live import Watching
+from mail_archive.core.logins import REREAD_AFTER
 from mail_archive.core.opening import Origin, Unavailable, locate
 from mail_archive.core.state import Place, attach_vault
 from mail_archive.core.vault import open_vault
@@ -39,13 +45,14 @@ from mail_archive.demo import MIN_SIZE
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.widgets.message_list import MessageList
-from mail_archive.tui.widgets.reader import ReaderPane
+from mail_archive.tui.widgets.reader import Problem, ReaderPane
 from mail_archive.tui.widgets.status_bar import StatusBar
 from tests.conftest import DEMO_SEED
-from tests.core.test_logins import candidates, watched
+from tests.core.test_logins import Clock, candidates, watched
 from tests.messages import note
 from tests.tui.helpers import SIZE, app_on, settle
 from tests.tui.test_actions import to_folder
+from tests.tui.test_conversations import LENGTH, app_of, garden_server, made_backends
 from tests.tui.test_live import (
     CHANGED,
     REFUSED,
@@ -182,6 +189,7 @@ async def test_a_refusal_of_the_readers_login_passes_the_account_over_and_is_sai
     app = live_app(demo, backends=logins.backends())
     assert app.live is not None
     app.live.first_backoff = 60.0  # The watcher, once dropped, waits: the reader logs in first.
+    app.logins.refused.clock = clock = Clock()
     async with app.run_test(size=SIZE) as pilot:
         await started(pilot, app)
         status, server = app.query_one(StatusBar), demo.servers["work"]
@@ -202,7 +210,8 @@ async def test_a_refusal_of_the_readers_login_passes_the_account_over_and_is_sai
         await pilot.pause()
         assert logins.tried("work")[before:] == [REFUSED]
         assert refusals(app) == [WORK_REFUSED] and status.live == "Work: login refused"
-        logins.passwords["work"] = CHANGED  # The keychain has the new password.
+        logins.passwords["work"] = CHANGED  # The keychain has the new password,
+        clock.advance(REREAD_AFTER)  # read once the last read's wait is over (#152).
         reader = await open_row(app, server_only[2])
         assert reader.loaded is not None and reader.loaded.opened.origin is Origin.SERVER
         assert logins.tried("work")[before:] == [REFUSED, CHANGED]
@@ -219,11 +228,12 @@ async def test_once_a_login_works_server_mail_opens_through_one_login(
     demo: DemoMailbox, how: str
 ) -> None:
     """While work's login is refused, its server-only mail doesn't open. Once ctrl+r's login
-    works, as once the provider lets the account in again, or once the password changes, it
-    opens through one new login, the reader's own, which the next message opens through too
-    (#125)."""
-    logins = Logins(demo, refused="work")
+    works, as once the provider lets the account in again, or once the password changes and the
+    last read's wait is over, it opens through one new login, the reader's own, which the next
+    message opens through too (#125, #152)."""
+    logins, clock = Logins(demo, refused="work"), Clock()
     app = live_app(demo, backends=logins.backends())
+    app.logins.refused.clock = clock
     async with app.run_test(size=SIZE) as pilot:
         status = await work_refused(app)
         await to_folder(pilot, app, "work", "INBOX")
@@ -236,6 +246,7 @@ async def test_once_a_login_works_server_mail_opens_through_one_login(
             await until(lambda: "sync" not in app.jobs, "ctrl+r's sync")
         else:
             logins.passwords["work"] = CHANGED
+            clock.advance(REREAD_AFTER)
         tried = logins.tried("work")
         assert tried == ([REFUSED, REFUSED] if how == "ctrl+r" else [REFUSED])
         for key in (second, third):
@@ -531,3 +542,68 @@ async def test_opening_mail_doesnt_wait_for_a_watchers_password_read(demo: DemoM
         finally:
             answered.set()
         await until(lambda: status.live == "live", "work watched, once the prompt is answered")
+
+
+# --- One read while refused (#152) ---------------------------------------------------------------
+
+
+async def test_five_server_only_messages_in_a_row_read_the_password_once(
+    demo: DemoMailbox,
+) -> None:
+    """With work's login refused, opening five of work's messages that are only on the server,
+    one after another, reads work's password once, as the first opens, and logs in to nothing:
+    the rest answer from that read. While the refused login's own read stands, none of them
+    reads it (#152)."""
+    logins, clock = Logins(demo, refused="work"), Clock()
+    app = live_app(demo, backends=logins.backends())
+    app.logins.refused.clock = clock
+    async with app.run_test(size=SIZE) as pilot:
+        await work_refused(app)
+        await to_folder(pilot, app, "work", "INBOX")
+        server_only = listed(app, Place.SERVER_ONLY)
+        assert len(server_only) >= 10
+        reads = logins.reads("work")
+        for key in server_only[:5]:
+            assert refused_here(await open_row(app, key))
+        assert logins.reads("work") == reads
+        clock.advance(REREAD_AFTER)  # The last read's wait is over.
+        for key in server_only[5:10]:
+            assert refused_here(await open_row(app, key))
+        assert logins.reads("work") == reads + 1
+        assert logins.tried("work") == [REFUSED] and refusals(app) == [WORK_REFUSED]
+
+
+async def test_a_conversations_messages_read_a_refused_password_once(tmp_path: Path) -> None:
+    """The thread view opens a conversation's 50 messages, only on the server, one after
+    another: with the account's login refused, that reads its password once for them all, not
+    once each. The first one's login, refused, reads it, and the rest answer from that read;
+    once its wait is over, opening the conversation again reads it once more, with no login
+    (#152)."""
+    reads, tried = [], []
+
+    def read(account: Account) -> str:
+        reads.append(account.id)
+        return REFUSED
+
+    def refuse(account: Account, *, password: str | None = None) -> ImapSession:
+        del password
+        tried.append(account.id)
+        raise ImapLoginError(f"{account.host} refused the login: [AUTHENTICATIONFAILED] no")
+
+    garden = made_backends(tmp_path / "garden", garden_server())
+    app = app_of(dataclasses.replace(garden, open_session=refuse, read_password=read))
+    app.logins.refused.clock = clock = Clock()
+    async with app.run_test(size=SIZE) as pilot:
+        reader, messages = app.query_one(ReaderPane), app.query_one(MessageList)
+        for step in range(2):
+            await settle(pilot, seconds=30)
+            assert reader.in_conversation and len(reader.members) == LENGTH
+            opened = [reader._opened.get((one.kind, one.id)) for one in reader.members]
+            assert all(isinstance(one, Problem) and one.message == WORK_PROBLEM for one in opened)
+            assert reads == ["work"] * (step + 1) and tried == ["work"]
+            messages.move_to(1)  # A message on its own, answered from the same read.
+            await settle(pilot)
+            clock.advance(REREAD_AFTER)
+            messages.move_to(0)  # The conversation, opened again.
+        await settle(pilot, seconds=30)
+        assert reads == ["work"] * 3 and tried == ["work"]

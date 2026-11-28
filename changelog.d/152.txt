@@ -1,0 +1,4 @@
+- Fixed: while an account's login is refused, messages opened one after another, a conversation's too, read its password once, not once each (#152)
+- Changed: a read that finds a refused account's password stands for 30 seconds; a password changed outside the TUI is tried by the next login after (#152)
+- Added: adding an account has each refused account's next login read its password again at once; `ctrl+r` still reads it and tries it (#152)
+- Changed: README.md and docs/PLAN.md (§5.5 step 9) say how long a read of a refused account's password stands, and what reads it again sooner (#152)

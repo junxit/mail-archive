@@ -739,7 +739,8 @@ each folder in an account:
 
    **Archiving (#151)** logs in through that same `Logins` too, on the job's thread. Before an
    account's messages are journaled, the archive asks whether a login would be refused without
-   being tried (`RefusedLogins.refuses`, which reads the password and tells no server anything):
+   being tried (`RefusedLogins.refuses`, which reads the password as a login would, #152, and
+   tells no server anything):
    if it would, the account is left out of the archive, with no login and nothing written to the
    vault, and the archive's note says the login was refused and which key tries the account
    again, without repeating what the refusal's own notification said. The archive's other
@@ -763,6 +764,20 @@ each folder in an account:
    the reader says "Fetching from the server…", as for any message the server sends. A login
    waits at most 30 seconds, as long as a login waits for its server, then fails as one the
    server didn't answer, without being sent.
+
+   **One read while refused (#152).** A read can cost the user something, a keychain prompt or
+   a `password_cmd`'s, so while an account's refusal stands, a read that finds the refused
+   password stands for the logins after it for 30 seconds (`REREAD_AFTER`): they pass the
+   account over from what is recorded, reading nothing, so opening a few messages in a row, or
+   a conversation's one after another, reads it once, not once each. Each read that finds it
+   again starts the 30 seconds over; one that finds another password ends them, and is tried.
+   `ctrl+r`'s sweep always reads the password and tries it, and the TUI forgets the reads as it
+   reads its config again, as an account added, or added again, has it do: either can change
+   where a password comes from. So a password changed outside the app is tried by the first
+   login once 30 seconds have passed since the last read, with no login before it; and the
+   automatic sweeps, a minute apart at the least, each still read it, unless another login did
+   in the 30 seconds before. Of a read, only its moment is kept, on the process's monotonic
+   clock, in memory, while the refusal stands (D16).
 
 **Conversations (#10).** `core/conversations.py` threads mail with the JWZ algorithm, written
 from its published description (jwz.org/doc/threading.html, which RFC 5256 restates), over each
