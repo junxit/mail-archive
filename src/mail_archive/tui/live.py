@@ -38,6 +38,12 @@
   before it journals anything, so an account whose login is refused is left out of the archive
   without a login and with nothing written, and the archive's own note says which key tries the
   account again.
+- **One login at a time (#156).** Through it, one login per account goes to its server at a
+  time, whoever makes it. One begun meanwhile waits for that one's answer, a watcher's on its
+  own thread and the others on their thread workers, never on the UI thread, and takes a
+  refusal of the same password for its own: so the reader's login and a watcher's, begun at once
+  as the app starts, send a wrong password once. Meanwhile the reader says it is fetching the
+  message from the server, and keys answer.
 - **The status bar** says ``live`` while every account is watched, names an account whose login
   was refused, and else one that is offline while its watcher reconnects.
 """
@@ -126,7 +132,8 @@ class Logins:
     The app makes it before its foreground connection and its live updates, and holds it, not
     the live updates: a run without them, as some tests make, opens mail, archives and syncs
     too. Logging in, :meth:`refuses` and :meth:`sessions` run on the thread that needs the
-    session, never the UI's (D6); :meth:`changed` runs on the UI thread, and :meth:`problem` on
+    session, never the UI's (D6), which is where a login waits for another of its account's on
+    its way to the server (#156); :meth:`changed` runs on the UI thread, and :meth:`problem` on
     any.
 
     Attributes:

@@ -332,6 +332,8 @@ class Logins:
         refused: The passwords the servers refuse.
         unavailable: Whether the servers fail those logins only for now instead, as when their
             check of logins is down (RFC 5530's ``[UNAVAILABLE]``).
+        hold: Called with each login's account once the server has it, before its answer, on
+            the login's thread: a test can hold a login there, as a slow server does (#156).
     """
 
     def __init__(self, demo: DemoMailbox, *, refused: str) -> None:
@@ -345,6 +347,7 @@ class Logins:
         self.passwords = {refused: REFUSED}
         self.refused = {REFUSED}
         self.unavailable = False
+        self.hold: Callable[[Account], None] | None = None
         self._lock = threading.Lock()
         self._tried: list[tuple[str, str]] = []
 
@@ -363,6 +366,8 @@ class Logins:
         password = self.read(account) if password is None else password
         with self._lock:
             self._tried.append((account.id, password))
+        if self.hold is not None:
+            self.hold(account)
         if password in self.refused:
             said = UNAVAILABLE if self.unavailable else AUTHENTICATION_FAILED
             raise ImapLoginError(f"{account.host}:{account.port} refused the login: {said}")

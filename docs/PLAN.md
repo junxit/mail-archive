@@ -201,7 +201,8 @@ mail-archive/
 │   │   ├── text.py             safe_text() and safe_line(): the sanitizer for untrusted text (D20)
 │   │   ├── sync.py             folder sync, complete account sweeps, the per-account lock
 │   │   ├── live.py             a watcher per account: IDLE between the sweeps that borrow it
-│   │   ├── logins.py           refused logins, not tried again on their own; a keyed digest
+│   │   ├── logins.py           refused logins, not tried again on their own; a keyed digest;
+│   │   │                       one login per account on its way to the server at a time
 │   │   ├── locks.py            lock files: sync's per account, and the vault's
 │   │   ├── vault.py            file and folder names, atomic write, verify, doctor, rebuild-index
 │   │   ├── bin.py              the vault bin, .bin/: moves in and out, restore, recovery after a
@@ -735,6 +736,22 @@ each folder in an account:
    next archive takes that job up. `ctrl+r`'s sweep, then a changed password, each end the
    refusal, and the next `e` archives.
 
+   **One login in flight (#156).** Of an account's logins, one at a time goes to its server,
+   whoever makes it: the watcher, a sweep, the reader or an archive. Which waits is which came
+   second: a login on its way goes on, and one begun meanwhile waits for its answer, on its own
+   thread, the watcher's or a thread worker's, never the UI thread. If the server refused the
+   same password, the waiting login takes that refusal for its own, without logging in, even for
+   `ctrl+r`, since the answer came after it began, and only the login that was refused says so:
+   so as the app starts on a server-only message of an account whose password is wrong, the
+   reader's login and the watcher's send it once, not twice. Otherwise it logs in once the first
+   has its answer, with a session of its own, so the account keeps its two connections (D6).
+   Each login reads its password before it waits, so a keychain prompt nobody answers holds up
+   only the login that asked for it; and the wait lets go of `RefusedLogins`'s lock, which the
+   status bar takes on the UI thread to ask which account is refused. Meanwhile keys answer, and
+   the reader says "Fetching from the server…", as for any message the server sends. A login
+   waits at most 30 seconds, as long as a login waits for its server, then fails as one the
+   server didn't answer, without being sent.
+
 **Conversations (#10).** `core/conversations.py` threads mail with the JWZ algorithm, written
 from its published description (jwz.org/doc/threading.html, which RFC 5256 restates), over each
 message's Message-ID, its References, and the first ID in its In-Reply-To: a message whose
@@ -966,7 +983,9 @@ message from a label folder only removes the label, so the mail stays in All Mai
   its exit doesn't wait for). Every network call has a timeout (30 seconds), and an `IDLE` only
   waits a second at a time for a reply to begin, so a server that stops answering ends the
   session rather than hang it, and the app's exit closes a watcher's connection within the
-  second.
+  second. The two connections' logins don't go to the server at once: one login per account is
+  on its way at a time, and another waits for its answer on its own thread, so a wrong password
+  goes once (§5.5, step 9, #156).
 - **The UI thread never touches the network or the disk.** Network and disk writes run in Textual
   thread workers, and the watchers' on their threads (above). The TUI's reads of SQLite run on a
   data thread of its own (`tui/data.py`, one thread worker with one connection), since an

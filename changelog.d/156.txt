@@ -1,0 +1,4 @@
+- Fixed: two logins of one account begun at once, as the reader's and a watcher's are as the TUI starts, send a wrong password once, not twice (#156)
+- Changed: a login begun while another of its account's is on its way waits for that one's answer, on its own thread, and takes a refusal for its own (#156)
+- Added: a login waits at most 30 seconds for another's answer, a login's own timeout, then fails as one the server didn't answer, without being sent (#156)
+- Changed: README.md and docs/PLAN.md (§5.2, §5.5 step 9 and §5.7) say that one login per account goes to its server at a time (#156)
