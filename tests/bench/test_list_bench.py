@@ -68,8 +68,10 @@ STARTUP_TARGET = 1.0
 #: The bound for Explorer's year level of a 100,000-message folder, read with every count of
 #: each year (#161). #11's target, 100 ms, was for the emails and unread alone, how many were in
 #: the vault following in a second read of about 120 ms in CI; the one read now costs about the
-#: two, the test of each server row for a vault copy being most of it.
-YEAR_LEVEL_TARGET = 0.250
+#: two, the test of each server row for a vault copy being most of it. CI's bench job took a
+#: median of 176.5 ms in the All scope, p95 178.4 ms, on 2026-11-27, and #11's runs saw slow
+#: runners take up to about 1.9 times a typical one's, so the bound is twice that median.
+YEAR_LEVEL_TARGET = 0.350
 
 #: How many times the year level is timed in each scope, warm.
 YEAR_RUNS = 20
