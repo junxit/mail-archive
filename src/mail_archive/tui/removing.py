@@ -489,18 +489,30 @@ def _restore(backends: Backends, config: Config, entry_id: int) -> vault_bin.Res
 def _held_back(report: vault_bin.PurgeReport) -> str:
     """Say what a purge found of a purge an earlier run was cut short in, if it found any.
 
+    A file held back so that was due is purged by this purge too: it is said to be one of the
+    files purged, and not also to be held back, so no file is named twice (#149).
+
     Args:
         report: What the purge did.
 
     Returns:
-        The sentence to add to its note, which begins with a space, or nothing at all.
+        The sentences to add to its note, each beginning with a space, or nothing at all.
     """
-    if not report.held_back:
-        return ""
-    return (
-        f" A purge that was cut short had left {count(len(report.held_back), 'file')} in the "
-        "bin, held back whole rather than deleted."
-    )
+    purged = {entry.id for entry in report.purged}
+    taken = sum(1 for entry in report.held_back if entry.id in purged)
+    kept = len(report.held_back) - taken
+    said = ""
+    if taken:
+        said += (
+            f" {taken:,} of the files purged had been left in the bin by a purge that was cut "
+            "short."
+        )
+    if kept:
+        said += (
+            f" A purge that was cut short had left {count(kept, 'file')} in the bin, held back "
+            "whole rather than deleted."
+        )
+    return said
 
 
 def purge(reporter: Reporter, backends: Backends, config: Config, *, everything: bool) -> None:

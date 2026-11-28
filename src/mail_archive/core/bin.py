@@ -133,7 +133,7 @@ HELD, MOVING, RESTORING, PURGING = "held", "moving", "restoring", "purging"
 #: ``held`` and any a hand-edited ``vault.db`` holds.
 STATE_WORDS = {
     MOVING: "being moved when mail-archive stopped",
-    RESTORING: "being moved when mail-archive stopped",
+    RESTORING: "being restored when mail-archive stopped",
     PURGING: "being purged when mail-archive stopped",
 }
 
@@ -261,9 +261,14 @@ class BinCheck:
         entries: Every entry, oldest first.
         missing: Held entries whose file isn't in the bin.
         changed: Held entries whose bytes are no longer those that came in.
-        unsettled: Entries a crash left between a move's or a purge's two transactions; the
-            next bin operation finishes or undoes each move, and holds back each purge whose
-            file is whole (#147).
+        unsettled: Entries a crash left between a move's or a purge's two transactions, whose
+            places can be looked at: the next bin operation settles each by itself, finishing
+            or undoing each move, and holding back each purge whose file is whole (#147).
+        unreachable: Entries whose place can't be looked at, as in a directory this user may
+            not read, each with what can't be, relative to the vault, and why (#149). A held
+            one's file can't be checked; one a crash left unsettled stays so, since the next
+            bin operation can't settle it either until it can be looked at, as one whose path
+            no vault file has never can be.
         strays: Files under ``.bin/`` that no entry names, relative to the vault.
     """
 
@@ -271,6 +276,7 @@ class BinCheck:
     missing: list[Entry] = field(default_factory=list)
     changed: list[Entry] = field(default_factory=list)
     unsettled: list[Entry] = field(default_factory=list)
+    unreachable: list[tuple[Entry, str]] = field(default_factory=list)
     strays: list[str] = field(default_factory=list)
 
     @property
@@ -280,8 +286,9 @@ class BinCheck:
 
     @property
     def problems(self) -> int:
-        """How many missing, changed and stray files there are."""
-        return len(self.missing) + len(self.changed) + len(self.strays)
+        """How many missing, changed and stray files, and entries that can't be looked at,
+        there are."""
+        return len(self.missing) + len(self.changed) + len(self.unreachable) + len(self.strays)
 
 
 # --- Paths ------------------------------------------------------------------------------------
@@ -1137,8 +1144,10 @@ def restore(vault: Vault, vault_db: sqlite3.Connection, entry_id: int) -> Restor
         What it put back.
 
     Raises:
-        BinError: If the bin has no such entry, its file isn't in the bin, or the vault holds
-            the message again (module docstring); nothing then changes.
+        BinError: If the bin has no such entry, its file isn't in the bin, the vault holds the
+            message again (module docstring), or a crash left it unsettled and the recovery
+            couldn't settle it, as while where its file is can't be looked at (#149); nothing
+            then changes.
         VaultGone: If the vault's directory or marker is gone.
         OSError: If the file can't be moved.
     """
@@ -1154,10 +1163,16 @@ def restore(vault: Vault, vault_db: sqlite3.Connection, entry_id: int) -> Restor
             )
         raise BinError(f"the vault bin has no entry {entry_id}")
     if found.state != HELD:
-        raise BinError(
-            f"entry {entry_id} was being moved when mail-archive stopped, and its file is in "
-            "neither place or both: see mail-archive doctor"
+        # The recovery above couldn't settle it. A purge has only the bin to look in, so it was
+        # left because that can't be looked at; a move or a restore can be left for that too,
+        # or with its file in both places, or back at its path with other bytes (_settle).
+        said = STATE_WORDS.get(found.state, STATE_WORDS[MOVING])
+        where = (
+            "its file in the bin can't be looked at"
+            if found.state == PURGING
+            else "its file is in neither place or both, or can't be looked at"
         )
+        raise BinError(f"entry {entry_id} was {said}, and {where}: see mail-archive doctor")
     source, target = _in_bin(vault, found), _at_home(vault, found)
     try:
         _check_levels(vault.root, (BIN, str(found.id), *_parts(found.path)[:-1]))
@@ -1228,7 +1243,7 @@ def recover(vault: Vault, vault_db: sqlite3.Connection) -> list[Entry]:
     so that nothing but a purge deletes an entry's file. A copy :func:`put_bytes` was writing is
     kept if it reads back whole, and else cleared. An entry whose file is in both places, or a
     restore's file at its path with other bytes, is left as it is, for ``doctor`` to report, as
-    is one whose file can't be reached.
+    is one whose place can't be looked at, which :func:`check` counts as a problem (#149).
 
     Before it records a move or a restore settled, it flushes both directories of its rename,
     which the crashed run may not have flushed, and before it keeps a copy, the copy's bytes
@@ -1263,9 +1278,8 @@ def recover(vault: Vault, vault_db: sqlite3.Connection) -> list[Entry]:
 def _settle(vault: Vault, vault_db: sqlite3.Connection, found: Entry, flushed: set[Path]) -> bool:
     """Finish, undo or hold back one entry's move or purge, as :func:`recover` says.
 
-    Where its file is is looked at only where that decides, and only a name found missing
-    counts as nothing there (:func:`_exists`). A purge, and a copy :func:`put_bytes` was
-    writing, are settled by what is in the bin alone.
+    What it does is decided first, by looking alone (:func:`_settling`), so that nothing is
+    changed for an entry whose place can't be looked at.
 
     Before a move or a restore is recorded settled with its file in one place, both directories
     of its rename are flushed, as the crashed run may have stopped short of flushing them, and
@@ -1286,61 +1300,116 @@ def _settle(vault: Vault, vault_db: sqlite3.Connection, found: Entry, flushed: s
     Raises:
         OSError: If where its file is can't be looked at, or it can't be moved, flushed or
             deleted; the entry is then left for the next bin operation.
+        BinError: If its path isn't a vault file's; the entry is left so too.
     """
+    step, renamed = _settling(vault, found)
+    if step is _Step.LEAVE_OTHER_BYTES:
+        logger.warning("Vault bin entry %d: the file at its path has other bytes", found.id)
+        return False
+    if step is _Step.LEAVE_BOTH:
+        logger.warning("Vault bin entry %d is in the bin and at its path both", found.id)
+        return False
+    if step is _Step.KEEP_COPY:
+        # put_bytes() may have stopped before it flushed the bytes, or the copy's name.
+        descriptor = os.open(_in_bin(vault, found), os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            full_fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    _flush(flushed, *renamed)
+    if step in (_Step.HOLD_BACK, _Step.KEEP_COPY, _Step.UNDO_RESTORE):
+        with transaction(vault_db):
+            vault_db.execute("UPDATE bin SET state = 'held' WHERE id = ?", (found.id,))
+    elif step is _Step.END_PURGE:
+        with transaction(vault_db):
+            vault_db.execute("DELETE FROM bin WHERE id = ?", (found.id,))
+        _prune(vault, found)
+    elif step is _Step.CLEAR_COPY:
+        _discard(vault, vault_db, found)
+    elif step is _Step.FINISH_MOVE:
+        _end_put(vault_db, found)
+    elif step is _Step.UNDO_MOVE:
+        _forget(vault, vault_db, found)
+    else:  # _Step.FINISH_RESTORE
+        try:
+            _end_restore(vault_db, found)
+        except sqlite3.IntegrityError:
+            logger.warning("Vault bin entry %d: vault.db records its file again", found.id)
+            return False
+        _prune(vault, found)
+    logger.info("Settled vault bin entry %d, left %s by a crash", found.id, found.state)
+    return True
+
+
+class _Step(StrEnum):
+    """How :func:`recover` settles an entry a crash left unsettled, by where its file is."""
+
+    #: A purge whose file is still in the bin: held back, whole, rather than deleted (#147).
+    HOLD_BACK = "hold back"
+    #: A purge whose file has gone: ended, its row dropped.
+    END_PURGE = "end purge"
+    #: A copy :func:`put_bytes` was writing that reads back whole: kept, and held.
+    KEEP_COPY = "keep copy"
+    #: One that doesn't, or isn't there: cleared.
+    CLEAR_COPY = "clear copy"
+    #: A move into the bin whose file is in the bin: finished.
+    FINISH_MOVE = "finish move"
+    #: One whose file never left the vault: undone, its entry forgotten.
+    UNDO_MOVE = "undo move"
+    #: A restore whose file is back at its path: finished.
+    FINISH_RESTORE = "finish restore"
+    #: One whose file isn't: undone, the entry held again.
+    UNDO_RESTORE = "undo restore"
+    #: A move or a restore whose file is in the bin and at its path both: left as it is.
+    LEAVE_BOTH = "leave both"
+    #: A restore whose file is back at its path with other bytes: left as it is.
+    LEAVE_OTHER_BYTES = "leave other bytes"
+
+
+def _settling(vault: Vault, found: Entry) -> tuple[_Step, tuple[Path, ...]]:
+    """Decide how recovery settles an entry a crash left unsettled, by looking alone.
+
+    Where its file is is looked at only where that decides, and only a name found missing
+    counts as nothing there (:func:`_exists`). A purge, and a copy :func:`put_bytes` was
+    writing, are settled by what is in the bin alone. A copy, and a restore's file back at its
+    path, are read to compare their bytes. Nothing changes: :func:`check` decides the same way,
+    to tell an entry the next bin operation settles from one it can't (#149).
+
+    Args:
+        vault: The vault.
+        found: The entry.
+
+    Returns:
+        What recovery does, and the directories it flushes before it records that (#148).
+
+    Raises:
+        OSError: If where its file is can't be looked at, or a file can't be read.
+        BinError: If its path isn't a vault file's, as only a hand-edited ``vault.db``'s is.
+    """
+    in_bin = _in_bin(vault, found)
     if found.state == PURGING:
         # A delete either happened or didn't, so a name in the bin is the file as it waited.
         # It is held back, as a cut-short move with a whole file is, rather than deleted here:
         # only a purge deletes, and it says that this entry's own purge was cut short (#147).
-        if _exists(_in_bin(vault, found)):
-            with transaction(vault_db):
-                vault_db.execute("UPDATE bin SET state = 'held' WHERE id = ?", (found.id,))
-        else:  # Its file has gone: end the purge, which its entry was due for.
-            with transaction(vault_db):
-                vault_db.execute("DELETE FROM bin WHERE id = ?", (found.id,))
-            _prune(vault, found)
-    elif found.state == MOVING and found.written:
-        copy = _in_bin(vault, found)
-        if _exists(copy) and sha256_file(copy) == found.sha256:
-            # put_bytes() may have stopped before it flushed the bytes, or the copy's name.
-            descriptor = os.open(copy, os.O_RDONLY | os.O_NOFOLLOW)
-            try:
-                full_fsync(descriptor)
-            finally:
-                os.close(descriptor)
-            _flush(flushed, copy.parent)
-            with transaction(vault_db):
-                vault_db.execute("UPDATE bin SET state = 'held' WHERE id = ?", (found.id,))
-        else:
-            _discard(vault, vault_db, found)
-    else:
-        in_bin = _exists(_in_bin(vault, found))
-        at_home = _exists(_at_home(vault, found))
-        renamed = (_at_home(vault, found).parent, _in_bin(vault, found).parent)
-        if found.state == MOVING and in_bin and not at_home:
-            _flush(flushed, *renamed)
-            _end_put(vault_db, found)
-        elif found.state == MOVING and not in_bin:
-            _forget(vault, vault_db, found)
-        elif found.state == RESTORING and at_home and not in_bin:
-            if sha256_file(_at_home(vault, found)) != found.sha256:
-                logger.warning("Vault bin entry %d: the file at its path has other bytes", found.id)
-                return False
-            _flush(flushed, *renamed)
-            try:
-                _end_restore(vault_db, found)
-            except sqlite3.IntegrityError:
-                logger.warning("Vault bin entry %d: vault.db records its file again", found.id)
-                return False
-            _prune(vault, found)
-        elif found.state == RESTORING and not at_home:
-            _flush(flushed, *renamed)
-            with transaction(vault_db):
-                vault_db.execute("UPDATE bin SET state = 'held' WHERE id = ?", (found.id,))
-        else:
-            logger.warning("Vault bin entry %d is in the bin and at its path both", found.id)
-            return False
-    logger.info("Settled vault bin entry %d, left %s by a crash", found.id, found.state)
-    return True
+        return (_Step.HOLD_BACK if _exists(in_bin) else _Step.END_PURGE), ()
+    if found.state == MOVING and found.written:
+        if _exists(in_bin) and sha256_file(in_bin) == found.sha256:
+            return _Step.KEEP_COPY, (in_bin.parent,)
+        return _Step.CLEAR_COPY, ()
+    home = _at_home(vault, found)
+    there, back = _exists(in_bin), _exists(home)
+    renamed = (home.parent, in_bin.parent)
+    if found.state == MOVING and there and not back:
+        return _Step.FINISH_MOVE, renamed
+    if found.state == MOVING and not there:
+        return _Step.UNDO_MOVE, ()
+    if found.state == RESTORING and back and not there:
+        if sha256_file(home) != found.sha256:
+            return _Step.LEAVE_OTHER_BYTES, ()
+        return _Step.FINISH_RESTORE, renamed
+    if found.state == RESTORING and not back:
+        return _Step.UNDO_RESTORE, renamed
+    return _Step.LEAVE_BOTH, ()
 
 
 def _flush(flushed: set[Path], *directories: Path) -> None:
@@ -1530,6 +1599,14 @@ def check(vault: Vault, vault_db: sqlite3.Connection) -> BinCheck:
     compared composed, as a disk that lists names decomposed (HFS+, exFAT, FAT32) spells them
     the other way.
 
+    An entry a crash left unsettled is looked at as the recovery that every bin operation runs
+    first would look at it (:func:`_settling`), and each directory that recovery would flush
+    before recording it settled is opened and closed again, as a flush opens it. So one the
+    next bin operation settles by itself is told from one whose place can't be looked at, which
+    that recovery would leave as it is (#149). A held entry whose file can't be looked at, or
+    read, can't be told missing or changed, and is counted as one that can't be looked at too.
+    Nothing is settled, flushed, moved or deleted (D9, invariant 5).
+
     Args:
         vault: The vault.
         vault_db: ``vault.db``.
@@ -1541,19 +1618,18 @@ def check(vault: Vault, vault_db: sqlite3.Connection) -> BinCheck:
     named = set()
     for each in report.entries:
         named.add(_composed(each.location))
-        if each.state != HELD:
-            report.unsettled.append(each)
-            continue
         try:
-            path = _in_bin(vault, each)
-            _check_levels(vault.root, (BIN, str(each.id), *_parts(each.path)[:-1]))
-            there = _regular_file(path)
-        except FileNotFoundError, BinError:
-            there = None
-        if there is None:
-            report.missing.append(each)
-        elif sha256_file(path) != each.sha256:
-            report.changed.append(each)
+            if each.state != HELD:
+                _look_as_recovery_would(vault, each)
+                report.unsettled.append(each)
+            elif not _waits(vault, each):
+                report.missing.append(each)
+            elif sha256_file(_in_bin(vault, each)) != each.sha256:
+                report.changed.append(each)
+        except (OSError, BinError) as error:
+            # A held one can't be told missing or changed; an unsettled one is one recover()
+            # leaves as it is, as the same look raises there.
+            report.unreachable.append((each, _cant_look(vault, each, error)))
     top = vault.root / BIN
     if top.is_dir() and not top.is_symlink():
         for walked, directories, files in os.walk(top):
@@ -1563,6 +1639,68 @@ def check(vault: Vault, vault_db: sqlite3.Connection) -> BinCheck:
                 if not name.startswith(".") and _composed(relative) not in named:
                     report.strays.append(relative)
     return report
+
+
+def _look_as_recovery_would(vault: Vault, entry: Entry) -> None:
+    """Look at an unsettled entry as :func:`recover` would before settling it, changing nothing.
+
+    Its file's places are looked at, and its files read, as :func:`_settling` decides; then each
+    directory recovery would flush is opened as :func:`fsync_directory` opens it, and closed
+    again unflushed. One that isn't there is passed over, as :func:`_flush` passes it over. For
+    a copy recovery would clear, the directories :func:`_delete` reaches it through are opened
+    as it opens them, and closed again.
+
+    Raises:
+        OSError: If one of those can't be looked at, read or opened, so recovery would leave the
+            entry as it is.
+        BinError: If its path isn't a vault file's, which recovery leaves as it is too.
+    """
+    step, renamed = _settling(vault, entry)
+    for directory in renamed:
+        try:
+            descriptor = os.open(directory, os.O_RDONLY)
+        except FileNotFoundError, NotADirectoryError:
+            continue
+        os.close(descriptor)
+    if step is _Step.CLEAR_COPY:  # A level that isn't there, _delete() takes as deleted.
+        names = (str(entry.id), *_parts(entry.path)[:-1])
+        with contextlib.suppress(FileNotFoundError), _directories(vault, names):
+            pass
+
+
+def _waits(vault: Vault, entry: Entry) -> bool:
+    """Say whether a held entry's file is where it waits, each level of its path a directory of
+    its own, as :func:`restore` reaches it.
+
+    Raises:
+        OSError: If a level, or the file, can't be looked at, as in a directory this user may
+            not search (``EACCES``); only a name found missing counts as not there.
+    """
+    try:
+        _check_levels(vault.root, (BIN, str(entry.id), *_parts(entry.path)[:-1]))
+        return _regular_file(_in_bin(vault, entry)) is not None
+    except FileNotFoundError, BinError:
+        return False
+
+
+def _cant_look(vault: Vault, entry: Entry, error: OSError | BinError) -> str:
+    """Say what of an entry's can't be looked at, and why, for :attr:`BinCheck.unreachable`.
+
+    Returns:
+        The path that couldn't be, relative to the vault, and the system's reason, such as
+        ``.bin/3/Maildir: Permission denied``; the entry's place in the bin for an error that
+        names no path in the vault, as a read that failed, or a level opened by its name alone
+        (:func:`_directories`); or, for a path no vault file has, the refusal. Untrusted text
+        (D20).
+    """
+    if isinstance(error, BinError):
+        return str(error)
+    reason = error.strerror or str(error)
+    if isinstance(error.filename, str | bytes):
+        path = Path(os.fsdecode(error.filename))
+        if path.is_absolute() and path.is_relative_to(vault.root):
+            return f"{path.relative_to(vault.root).as_posix()}: {reason}"
+    return f"{entry.location}: {reason}"
 
 
 def describe(vault: Vault, entry: Entry) -> tuple[str | None, str | None]:

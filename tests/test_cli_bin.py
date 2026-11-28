@@ -14,7 +14,7 @@ from mail_archive.core import bin as vault_bin
 from mail_archive.core.imap import ImapSession
 from mail_archive.core.vault import BIN, MAILDIR, open_vault
 from mail_archive.demo.fake_server import FakeImapServer
-from tests.core.test_bin import Crash, crash
+from tests.core.test_bin import Crash, crash, cut_short, out_of_sight
 from tests.messages import crlf, note
 from tests.test_config import write_config
 
@@ -203,7 +203,9 @@ def test_bin_purge_names_an_entry_it_held_back_rather_than_taking_it_for_unstart
     monkeypatch: pytest.MonkeyPatch, work: FakeImapServer, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """The purge that reads a cut-short purge next names the entry it held back, apart from the
-    entries it is starting on, and deletes it as the due entry it is (#147)."""
+    entries it is starting on, and deletes it as the due entry it is (#147): so it says it
+    finished that purge, not that the file it deleted was held back rather than deleted
+    (#149)."""
     (old, young) = remove(timedelta(days=40), timedelta(days=35))
     cut_short_purge(monkeypatch, old)
     capsys.readouterr()
@@ -212,13 +214,32 @@ def test_bin_purge_names_an_entry_it_held_back_rather_than_taking_it_for_unstart
 
     lines = capsys.readouterr().out.splitlines()
     assert lines == [
-        f"  entry {old.id} was being purged when mail-archive stopped, and was held back whole "
-        "rather than deleted",
+        f"  entry {old.id} was being purged when mail-archive stopped, and this purge finished it",
         f"Purged 2 entries from the vault bin, {old.size + young.size} bytes: those removed 30 "
         "days ago or more.",
     ]
     assert held() == []
     assert not (vault_root() / BIN / str(old.id)).exists()
+
+
+def test_bin_purge_says_a_held_back_entry_it_didnt_take_is_still_whole(
+    monkeypatch: pytest.MonkeyPatch, work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An entry a cut-short purge of the whole bin left, too young for this purge, is held back
+    and stays: the purge says so, and that it purged nothing (#147, #149)."""
+    (young,) = remove(timedelta(days=2))
+    cut_short_purge(monkeypatch, young)
+    capsys.readouterr()
+
+    assert main(["bin", "purge"]) == 0
+
+    assert capsys.readouterr().out.splitlines() == [
+        f"  entry {young.id} was being purged when mail-archive stopped, and was held back whole "
+        "rather than deleted",
+        "Nothing to purge: the vault bin holds nothing removed 30 days ago or more.",
+    ]
+    assert [each.state for each in held()] == [vault_bin.HELD]
+    assert (vault_root() / young.location).is_file()
 
 
 def test_bin_restore_names_an_id_the_bin_lacks_and_exits_1(
@@ -353,6 +374,119 @@ def test_doctor_says_an_entry_was_being_purged_and_what_settles_it(
         f"  being purged when mail-archive stopped: entry {entry.id}, {entry.location}; the "
         "next bin command holds it back, its file whole"
     ) in capsys.readouterr().out.splitlines()
+
+
+def cut_short_move(monkeypatch: pytest.MonkeyPatch, move: str) -> vault_bin.Entry:
+    """Leave a move of the vault's first file between its two transactions, as a crash would
+    (``tests.core.test_bin.cut_short``).
+
+    Returns:
+        Its entry, as the crash left it.
+    """
+    vault = open_vault(vault_root())
+    with closing(vault.open_db()) as vault_db:
+        (row,) = vault_db.execute("SELECT id FROM messages ORDER BY id").fetchone()
+        return cut_short(monkeypatch, vault, vault_db, row, move)
+
+
+def messages() -> list[tuple]:
+    """Every row of vault.db's messages, in order."""
+    with closing(open_vault(vault_root()).open_db()) as vault_db:
+        return vault_db.execute("SELECT * FROM messages ORDER BY id").fetchall()
+
+
+@pytest.mark.parametrize("state", ["held", "moving"])
+def test_doctor_counts_an_entry_that_cant_be_looked_at_and_changes_nothing(
+    state: str,
+    monkeypatch: pytest.MonkeyPatch,
+    work: FakeImapServer,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """With an entry's directory unreadable, doctor counts a problem of the bin's, names the
+    entry, what can't be looked at and why, says a cut-short one stays so, and exits 2
+    (acceptance criterion 1). It only reads: afterwards the entry is as it was, a cut-short one
+    still unsettled, and its file untouched (acceptance criterion 4)."""
+    if state == "held":
+        (entry,) = remove(timedelta(days=1))
+        file = vault_root() / entry.location
+    else:  # Cut short before its rename, so the vault's own check finds nothing wrong.
+        entry = cut_short_move(monkeypatch, "removal-before")
+        file = vault_root() / entry.path
+    seen, data, before = file.stat(), file.read_bytes(), messages()
+    capsys.readouterr()
+
+    with out_of_sight(vault_root() / BIN / str(entry.id)):
+        assert main(["doctor"]) == 2
+
+    lines = capsys.readouterr().out.splitlines()
+    if state == "held":
+        said = f"{BIN}/{entry.id}/{MAILDIR}: Permission denied"
+    else:
+        said = (
+            f"{entry.location}: Permission denied; it was being moved when mail-archive "
+            "stopped, and no bin command settles it until it can be"
+        )
+    assert f"  can't be looked at: entry {entry.id}, {said}" in lines
+    assert [line for line in lines if line.startswith("Found")] == [
+        "Found 1 problem in the vault bin: 0 missing, 0 changed, 0 not in vault.db, 1 can't be "
+        "looked at."
+    ]
+    assert not any(line.startswith("  being moved") for line in lines)
+    assert held() == [entry] and messages() == before
+    now = file.stat()
+    assert (now.st_ino, now.st_size, now.st_mtime_ns) == (
+        seen.st_ino,
+        seen.st_size,
+        seen.st_mtime_ns,
+    )
+    assert file.read_bytes() == data
+
+
+@pytest.mark.parametrize("move", ["removal-before", "restore-before"])
+def test_doctor_counts_no_problem_for_a_cut_short_move_it_can_look_at(
+    move: str,
+    monkeypatch: pytest.MonkeyPatch,
+    work: FakeImapServer,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An entry a crash left mid-move, or mid-restore, whose file can be looked at, is listed
+    with what the next bin command does with it, and isn't a problem: doctor exits 0
+    (acceptance criterion 2)."""
+    entry = cut_short_move(monkeypatch, move)
+    capsys.readouterr()
+
+    assert main(["doctor"]) == 0
+
+    moved = "moved" if move.startswith("removal") else "restored"
+    lines = capsys.readouterr().out.splitlines()
+    assert (
+        f"  being {moved} when mail-archive stopped: entry {entry.id}, {entry.location}; the "
+        "next bin command finishes or undoes the move"
+    ) in lines
+    assert lines[-1] == "No problems found."
+    assert held() == [entry]
+
+
+def test_bin_restore_refuses_an_entry_that_cant_be_looked_at_and_changes_nothing(
+    monkeypatch: pytest.MonkeyPatch, work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """bin restore on an entry whose place can't be looked at, which the recovery it runs first
+    can't settle, says so, exits 1 and changes nothing (acceptance criterion 3)."""
+    entry = cut_short_move(monkeypatch, "removal")
+    waiting = vault_root() / entry.location
+    data, before = waiting.read_bytes(), messages()
+    capsys.readouterr()
+
+    with out_of_sight(vault_root() / BIN / str(entry.id)):
+        assert main(["bin", "restore", str(entry.id)]) == 1
+
+    assert capsys.readouterr().err == (
+        f"mail-archive: error: entry {entry.id} was being moved when mail-archive stopped, and "
+        "its file is in neither place or both, or can't be looked at: see mail-archive doctor\n"
+    )
+    assert held() == [entry] and messages() == before
+    assert waiting.read_bytes() == data
+    assert not (vault_root() / entry.path).exists()
 
 
 def _size() -> str:

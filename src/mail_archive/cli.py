@@ -1723,9 +1723,13 @@ def _doctor(args: argparse.Namespace, backends: Backends) -> int:
         )
     if binned.problems:
         noun = "problem" if binned.problems == 1 else "problems"
+        unreachable = (
+            f", {len(binned.unreachable):,} can't be looked at" if binned.unreachable else ""
+        )
         print(
             f"Found {binned.problems:,} {noun} in the vault bin: {len(binned.missing):,} "
-            f"missing, {len(binned.changed):,} changed, {len(binned.strays):,} not in vault.db."
+            f"missing, {len(binned.changed):,} changed, {len(binned.strays):,} not in "
+            f"vault.db{unreachable}."
         )
     return 2
 
@@ -1749,6 +1753,11 @@ def _report_bin(binned: BinCheck) -> None:
     for what, found in (("missing from the bin", binned.missing), ("changed", binned.changed)):
         for entry in found:
             print(f"  {what}: entry {entry.id}, {safe_line(entry.location)}")
+    for entry, why in binned.unreachable:
+        # The recovery each bin command runs first leaves such an entry as it is (#149).
+        said = vault_bin.STATE_WORDS.get(entry.state)
+        left = f"; it was {said}, and no bin command settles it until it can be" if said else ""
+        print(f"  can't be looked at: entry {entry.id}, {safe_line(why)}{left}")
     for entry in binned.unsettled:
         # A cut-short purge is held back, with its file whole, rather than finished (#147).
         settles = (
@@ -1827,12 +1836,16 @@ def _bin_purge(args: argparse.Namespace, backends: Backends) -> int:
     for entry, why in report.failed:
         print(f"  couldn't purge entry {entry.id}, {safe_line(entry.location)}: {safe_line(why)}")
     # A purge an earlier run was cut short in left its entry whole in the bin, and this one's
-    # recovery held it back rather than taking it for unstarted (#147).
+    # recovery held it back rather than taking it for unstarted (#147). One that was due, this
+    # purge then took: it is one of those purged, not also one held back (#149).
+    purged = {entry.id for entry in report.purged}
     for entry in report.held_back:
-        print(
-            f"  entry {entry.id} was being purged when mail-archive stopped, and was held back "
-            "whole rather than deleted"
+        became = (
+            "this purge finished it"
+            if entry.id in purged
+            else "was held back whole rather than deleted"
         )
+        print(f"  entry {entry.id} was being purged when mail-archive stopped, and {became}")
     age = f"{_count(days, 'day')} ago or more"
     if report.purged:
         which = f": those removed {age}" if days else ""

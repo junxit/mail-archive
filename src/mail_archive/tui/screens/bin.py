@@ -40,7 +40,7 @@ from textual.screen import ModalScreen
 from textual.widgets import OptionList, Static
 from textual.widgets.option_list import Option
 
-from mail_archive.core.bin import HELD, PURGING, REASON_WORDS, STATE_WORDS
+from mail_archive.core.bin import HELD, MOVING, PURGING, REASON_WORDS, STATE_WORDS
 from mail_archive.tui.removing import BinContents, BinItem
 from mail_archive.tui.screens import Confirmation
 from mail_archive.tui.text import (
@@ -273,10 +273,11 @@ class BinScreen(ModalScreen[None]):
         if item is None:  # Its row is gone, as after a purge: the list has been read again.
             return
         if item.entry.state not in (HELD, PURGING):
+            said = STATE_WORDS.get(item.entry.state, STATE_WORDS[MOVING])  # As the row says.
             self.app.notify(
-                f"Entry {item.entry.id} was being moved when mail-archive stopped, so it can't "
-                f"be put back from here: mail-archive doctor reports it, and the next "
-                f"mail-archive bin command settles the move, which can take it out of the bin.",
+                f"Entry {item.entry.id} was {said}, so it can't be put back from here: "
+                f"mail-archive doctor reports it, and the next mail-archive bin command settles "
+                f"the move, which can take it out of the bin.",
                 severity="warning",
                 markup=False,
             )

@@ -1,0 +1,4 @@
+- Changed: `doctor` counts a vault bin entry that can't be looked at as a problem, saying what and why, apart from those that settle by themselves (#149)
+- Changed: `bin restore` says an entry it refuses can't be looked at, and calls one left mid-purge or mid-restore what it is, not moved (#149)
+- Changed: `bin list`, `doctor` and the bin screen say an entry a crash left mid-restore was being restored, not moved (#149)
+- Fixed: a purge that finishes one a crash cut short no longer calls the file it purges held back whole rather than deleted (#149)
