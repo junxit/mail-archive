@@ -59,10 +59,12 @@ has its Message-ID, so that JWZ never takes a copy for a duplicate of mail it is
 first update once indexing has read it threads it, after a sync's folder or the TUI's indexing
 (:func:`update_indexed`), but only once the account has had a complete sweep (``_SWEPT``):
 until then the header cache can't tell it from a copy of mail in a folder not synced yet. A
-copy's thread is its server copies', else its own row's (:data:`VAULT_THREAD`). Once a sync
-writes a row of its message, that row is threaded in the copy's place, and the thread it leaves
-is worked out again without it. A Gmail conversation isn't JWZ's, so on Gmail such copies
-thread with one another, and with the rows Gmail gives no X-GM-THRID.
+copy's thread is its server copies', else its own row's (:data:`VAULT_THREAD`);
+:func:`own_copies` goes the other way, from a thread's rows of ``bodies`` to such copies, for
+the list, a conversation's messages and ``is:needs-reply`` (#159). Once a sync writes a row of
+its message, that row is threaded in the copy's place, and the thread it leaves is worked out
+again without it. A Gmail conversation isn't JWZ's, so on Gmail such copies thread with one
+another, and with the rows Gmail gives no X-GM-THRID.
 
 **A retired account** (D7, #116) waits for no sweep: nothing syncs it, so none will ever come,
 and with a new ``cache.db``, which has no row of its mail at all, its copies would never thread.
@@ -91,6 +93,7 @@ from typing import NamedTuple
 
 from mail_archive.core.db import transaction
 from mail_archive.core.identity import normalize_message_id
+from mail_archive.core.state import VAULT_SCHEMA
 
 logger = logging.getLogger(__name__)
 
@@ -159,6 +162,57 @@ END"""  # noqa: S608 - built from constants
 #: (:func:`server_copies_thread`), else its own file's (:func:`own_thread`), as for mail that
 #: left the server before this cache.db was made (#103); NULL while it has neither.
 VAULT_THREAD = f"coalesce({server_copies_thread()}, {own_thread()})"
+
+
+def own_copies(columns: str, where: str, *, b: str = "b", v: str = "v", vf: str = "vf") -> str:
+    """Build a statement over the vault copies threaded by their own files (#103): from the
+    rows of ``bodies`` that meet a condition to the copies whose key each is
+    (:class:`~mail_archive.core.search.BodyKey`).
+
+    It is a compound SELECT, one for each kind of key, each reading from the body to its copies
+    (CROSS JOIN, which SQLite never reorders) through the key's own index: the copies of its
+    identity; a copy without one, by the folder, UIDVALIDITY and UID it was archived from; else
+    by its bytes' sha256. A copy with a threaded server copy is left out: its thread is that
+    copy's (:data:`VAULT_THREAD`).
+
+    Args:
+        columns: What each SELECT gives.
+        where: What a body and its copy meet besides.
+        b: The body's alias.
+        v: The copy's alias.
+        vf: Its folder's alias.
+
+    Returns:
+        The statement.
+    """
+    own = f"{server_copies_thread(v, vf)} IS NULL"
+    ways = (
+        (
+            f"""CROSS JOIN {VAULT_SCHEMA}.messages {v}
+                ON {v}.account = {b}.account AND {v}.identity = {b}.identity
+            CROSS JOIN {VAULT_SCHEMA}.folders {vf} ON {vf}.id = {v}.folder_id""",
+            f"{b}.identity IS NOT NULL",
+        ),
+        (
+            f"""CROSS JOIN {VAULT_SCHEMA}.folders {vf}
+                ON {vf}.account = {b}.account AND {vf}.name = {b}.folder
+            CROSS JOIN {VAULT_SCHEMA}.messages {v} ON {v}.folder_id = {vf}.id
+                AND {v}.uidvalidity = {b}.uidvalidity AND {v}.uid = {b}.uid""",
+            f"{b}.folder IS NOT NULL AND {v}.identity IS NULL",
+        ),
+        (
+            f"""CROSS JOIN {VAULT_SCHEMA}.messages {v}
+                ON {v}.account = {b}.account AND {v}.sha256 = {b}.sha256
+            CROSS JOIN {VAULT_SCHEMA}.folders {vf} ON {vf}.id = {v}.folder_id""",
+            f"{b}.sha256 IS NOT NULL AND {v}.identity IS NULL "
+            f"AND ({vf}.name IS NULL OR {v}.uid IS NULL)",
+        ),
+    )
+    return "\nUNION ALL\n".join(
+        f"SELECT {columns} FROM bodies {b} {joins} WHERE {key} AND {where} AND {own}"  # noqa: S608
+        for joins, key in ways
+    )
+
 
 #: That a row ``b`` of ``bodies`` is a copy of a message the header cache has rows for, threaded
 #: or not: by identity, or by where it was fetched from, the ways :func:`server_copies_thread`
