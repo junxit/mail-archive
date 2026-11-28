@@ -1074,6 +1074,18 @@ SERVER_ADDRESS_ALONE = (
     f"WHERE s.unreadable_headers = 1 AND {_SERVER_BODY}))"
 )
 
+#: The sender's name and the subject a server row "s" shows, as SERVER_FROM_NAME and
+#: SERVER_SUBJECT, without their joins: for a statement over many rows, of which only those whose
+#: headers sync couldn't read have a body.
+SERVER_NAME_ALONE = (
+    "coalesce(s.from_name, (SELECT b.from_name FROM bodies b "  # noqa: S608 - constants
+    f"WHERE s.unreadable_headers = 1 AND {_SERVER_BODY}))"
+)
+SERVER_SUBJECT_ALONE = (
+    "coalesce(s.subject, (SELECT b.subject FROM bodies b "  # noqa: S608 - constants
+    f"WHERE s.unreadable_headers = 1 AND {_SERVER_BODY}))"
+)
+
 #: The sender's address a vault row "v", in its folder "vf", shows, as VAULT_FROM_ADDRESS,
 #: without its joins. A row has one body and one cache row at most.
 VAULT_ADDRESS_ALONE = (

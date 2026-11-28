@@ -14,12 +14,14 @@ A group's messages show in the message list itself, which the app gives the fold
 group (:attr:`~mail_archive.core.listing.Source.within`), so they are the List's rows, with its
 state glyphs, selection and reader.
 
-**Reading.** Every level is read on the data thread (:class:`~mail_archive.tui.data.MailData`):
-its groups, with their emails and unread, then how many of each are in the vault, which costs
-more and fills in when it comes (:func:`mail_archive.core.explorer.in_vault`), as the List's
-header follows its rows. :meth:`ExplorerTree.show` reads the top level and each level down to a
-position, as at the start (D19); :meth:`ExplorerTree.reload` reads every level it shows again, as
-after another process wrote, keeping the cursor on its group.
+**Reading.** Every level is read on the data thread (:class:`~mail_archive.tui.data.MailData`),
+a page at a time (:func:`mail_archive.core.explorer.page`, #161), each group with all its counts:
+its emails, how many are in the vault and how many are unread. The next page of a level is read
+as the cursor or the view comes within two screens of its last group, so a keystroke never waits
+for one, and ``End`` reads the rest. :meth:`ExplorerTree.show` reads the top level and each level
+down to a position, as at the start (D19), as far as that position's group; and
+:meth:`ExplorerTree.reload` reads every level it shows again, as many groups of each as it had,
+as after another process wrote, keeping the cursor on its group.
 
 Keys come from the app's key table (:mod:`mail_archive.tui.keys`); this widget binds none of its
 own. Sender names, addresses and subjects are drawn through
@@ -67,11 +69,10 @@ _EMPTY = {
 
 def counts_text(group: Group) -> str:
     """Say a group's counts, as its line and the breadcrumbs do: ``812 emails · 790 in vault ·
-    11 unread``, with ``…`` while how many are in the vault is still being counted."""
+    11 unread``."""
     counts = group.counts
     emails = counts.emails
-    in_vault = "…" if counts.in_vault is None else f"{counts.in_vault:,}"
-    text = f"{emails:,} {'email' if emails == 1 else 'emails'} · {in_vault} in vault"
+    text = f"{emails:,} {'email' if emails == 1 else 'emails'} · {counts.in_vault:,} in vault"
     if counts.unread:
         text += f" · {counts.unread:,} unread"
     return text
@@ -187,6 +188,12 @@ class ExplorerBar(Widget):
         return text
 
 
+#: The most groups of a level one read asks for while reading down to a group, which reads a
+#: level's pages until it has that group: each read asks for four times as many as the last, so
+#: that a group far down a big level takes a few reads, each short enough for other reads.
+_MOST = 10_000
+
+
 def _level(
     cache: Any,
     source: Source,
@@ -195,23 +202,14 @@ def _level(
     parent: tuple[str, ...],
     days: bool,
     tz: tzinfo | None,
-) -> list[Group]:
-    """Read a level's groups on the data thread: :func:`mail_archive.core.explorer.groups`."""
-    return explorer.groups(cache, source, scope, mode, parent, days=days, tz=tz)
-
-
-def _copies(
-    cache: Any,
-    source: Source,
-    scope: Scope,
-    mode: Mode,
-    parent: tuple[str, ...],
-    days: bool,
-    tz: tzinfo | None,
-) -> dict[str, int]:
-    """Count a level's server rows with a vault copy on the data thread:
-    :func:`mail_archive.core.explorer.in_vault`."""
-    return explorer.in_vault(cache, source, scope, mode, parent, days=days, tz=tz)
+    after: Group | None,
+    limit: int | None,
+) -> explorer.Page:
+    """Read a page of a level's groups on the data thread:
+    :func:`mail_archive.core.explorer.page`."""
+    return explorer.page(
+        cache, source, scope, mode, parent, after=after, limit=limit, days=days, tz=tz
+    )
 
 
 class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
@@ -321,6 +319,14 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
         self._expanded: set[tuple[str, ...]] = set()
         self._lines: list[tuple[int, Group]] = []
         self._loading: set[tuple[str, ...]] = set()
+        # The levels with groups after those read, and those whose next groups are being read.
+        self._more: set[tuple[str, ...]] = set()
+        self._paging: set[tuple[str, ...]] = set()
+        # The line of each shown level's last group, by its parent, as _relines() lays them out.
+        self._ends: dict[tuple[str, ...], int] = {}
+        # Whether End put the cursor on the last line, to go on to the new last line once the
+        # rest of the levels there are read, unless the cursor moves first.
+        self._ending = False
         self._generation = 0
         self._announced: Group | None = None
         # The group show() put the cursor on, and whether to open it, until it is shown.
@@ -342,8 +348,8 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
 
     @property
     def busy(self) -> bool:
-        """Whether a level, or its counts, is still being read."""
-        return self._pending is not None or bool(self._loading)
+        """Whether a level, or more of one, is still being read."""
+        return self._pending is not None or bool(self._loading) or bool(self._paging)
 
     @property
     def chosen(self) -> list[Group]:
@@ -396,6 +402,10 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
         self._expanded = set()
         self._lines = []
         self._loading = set()
+        self._more = set()
+        self._paging = set()
+        self._ends = {}
+        self._ending = False
         self.cursor = 0
         if self.selected:
             self.selected.clear()
@@ -417,10 +427,11 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
         )
 
     def reload(self, source: Source | None = None) -> None:
-        """Read every level the tree shows again, as after another process wrote: the cursor
-        stays on its group, or goes to the nearest of its parents still there, and the lines
-        shown stay until the new ones are in. A group being opened opens; a show() still
-        reading down to its group reads again, and goes there.
+        """Read every level the tree shows again, as after another process wrote, as many
+        groups of each as it has, and on to the cursor's group if that has moved further down:
+        the cursor stays on its group, or goes to the nearest of its parents still there, and
+        the lines shown stay until the new ones are in. A group being opened opens; a show()
+        still reading down to its group reads again, and goes there.
 
         Args:
             source: The folder as it is now, such as with a vault folder of its own since its
@@ -434,6 +445,8 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
         self.workers.cancel_group(self, "explorer")
         expanding = {path for path in self._loading if path not in self._levels}
         self._loading = set()
+        self._paging = set()
+        self._ending = False
         generation = self._generation
         if self._pending is not None:
             path, open_rows = self._pending
@@ -445,14 +458,17 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
             return
         current = self.current
         path = current.path if current is not None else ()
+        held = {parent: len(groups) for parent, groups in self._levels.items()}
         parents = sorted({*self._levels, *expanding}, key=len)
         self.run_worker(
-            partial(self._read_again, parents, expanding, path, generation),
+            partial(self._read_again, parents, expanding, path, held, generation),
             group="explorer",
             exit_on_error=False,
         )
 
-    def _call(self, function: Callable[..., Any], parent: tuple[str, ...], generation: int) -> Any:
+    def _call(
+        self, function: Callable[..., Any], parent: tuple[str, ...], generation: int, *args: Any
+    ) -> Any:
         """Ask the data thread for one of a level's reads, unless the tree has moved on."""
         source = self.source
         return self._data.call(
@@ -463,35 +479,71 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
             parent,
             self.days,
             self._tz,
+            *args,
             wanted=lambda: generation == self._generation,
         )
+
+    async def _read_level(
+        self,
+        parent: tuple[str, ...],
+        generation: int,
+        *,
+        through: str | None = None,
+        at_least: int = 0,
+    ) -> explorer.Page:
+        """Read a level's first groups: a page, or as many as asked for, and on through the
+        group with a key, if the level has it, a read at a time, each of four times as many
+        groups as the last, up to :data:`_MOST`.
+
+        Args:
+            parent: The level's parent group.
+            generation: The tree's generation the read is for.
+            through: The key of a group to read on to; None for none.
+            at_least: How many groups to read at least.
+
+        Returns:
+            The groups read, and whether the level has more.
+        """
+        found: list[Group] = []
+        after: Group | None = None
+        limit = max(explorer.PAGE, at_least)
+        while True:
+            page = await self._call(_level, parent, generation, after, limit)
+            found += page.groups
+            reached = through is None or any(group.key == through for group in page.groups)
+            if not page.more or reached:
+                return explorer.Page(tuple(found), page.more)
+            after = page.groups[-1]
+            limit = min(limit * 4, _MOST)
 
     async def _read_down(self, path: tuple[str, ...], open_rows: bool, generation: int) -> None:
         """Read the top level and each level down to a group, then show them."""
         levels: dict[tuple[str, ...], list[Group]] = {}
+        more: set[tuple[str, ...]] = set()
         try:
             for depth in range(len(path)):
                 parent = path[:depth]
                 if parent and not any(g.path == parent for g in levels.get(parent[:-1], ())):
                     break  # That group has gone: the cursor stops at its parent.
-                levels[parent] = await self._call(_level, parent, generation)
+                page = await self._read_level(parent, generation, through=path[depth])
+                levels[parent] = list(page.groups)
+                if page.more:
+                    more.add(parent)
+            if not path:
+                page = await self._read_level((), generation)
+                levels[()] = list(page.groups)
+                if page.more:
+                    more.add(())
         except Exception as error:  # Shown in the tree, never as a traceback.
             if generation == self._generation:
                 self._pending = None
                 self._fail(error)
             return
-        if not path:
-            try:
-                levels[()] = await self._call(_level, (), generation)
-            except Exception as error:
-                if generation == self._generation:
-                    self._pending = None
-                    self._fail(error)
-                return
         if generation != self._generation:
             return
         self._pending = None
         self._levels = levels
+        self._more = more
         self._expanded = {parent for parent in levels if parent}
         self._relines()
         self._place(path)
@@ -502,24 +554,34 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
         current = self.current
         if open_rows and current is not None and current.path == path and current.leaf:
             self.post_message(self.Opened(current))
-        for parent in levels:
-            self._count_copies(parent, generation)
+        self._read_ahead()
 
     async def _read_again(
         self,
         parents: list[tuple[str, ...]],
         expanding: set[tuple[str, ...]],
         path: tuple[str, ...],
+        held: dict[tuple[str, ...], int],
         generation: int,
     ) -> None:
-        """Read some levels again, then show them, those being opened open too, the cursor on
-        its group."""
+        """Read some levels again, as many groups of each as were held, then show them, those
+        being opened open too, the cursor on its group."""
         levels: dict[tuple[str, ...], list[Group]] = {}
+        more: set[tuple[str, ...]] = set()
         try:
             for parent in parents or [()]:
                 if parent and not any(g.path == parent for g in levels.get(parent[:-1], ())):
                     continue  # That group has gone, and its groups with it.
-                levels[parent] = await self._call(_level, parent, generation)
+                on = len(parent) < len(path) and path[: len(parent)] == parent
+                page = await self._read_level(
+                    parent,
+                    generation,
+                    through=path[len(parent)] if on else None,
+                    at_least=held.get(parent, 0),
+                )
+                levels[parent] = list(page.groups)
+                if page.more:
+                    more.add(parent)
         except Exception as error:  # Shown as a notification, never as a traceback.
             if generation == self._generation:
                 why = one_line(f"Can't read this folder's groups: {error}")
@@ -528,6 +590,7 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
         if generation != self._generation:
             return
         self._levels = levels
+        self._more = more
         self._expanded = {parent for parent in self._expanded | expanding if parent in levels}
         found = {group.path for groups in levels.values() for group in groups}
         if self.selected - found:
@@ -539,46 +602,12 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
         self._resize()
         self.refresh()
         self._announce(force=True)
-        for parent in levels:
-            self._count_copies(parent, generation)
-
-    def _count_copies(self, parent: tuple[str, ...], generation: int) -> None:
-        """Read how many of a level's groups' messages are in the vault, unless every count of
-        it is known."""
-        groups = self._levels.get(parent, [])
-        if all(group.counts.in_vault is not None for group in groups):
-            return
-        self._loading.add(parent)
-        self.run_worker(
-            partial(self._read_copies, parent, generation), group="explorer", exit_on_error=False
-        )
-
-    async def _read_copies(self, parent: tuple[str, ...], generation: int) -> None:
-        """Count a level's vault copies on the data thread, and show them."""
-        try:
-            copies = await self._call(_copies, parent, generation)
-        except Exception as error:  # Shown as a notification, never as a traceback.
-            if generation == self._generation:
-                self._loading.discard(parent)
-                why = one_line(f"Can't count this folder's vault copies: {error}")
-                self.app.notify(why, severity="error", markup=False)
-            return
-        if generation != self._generation:
-            return
-        self._loading.discard(parent)
-        if parent not in self._levels:
-            return
-        self._levels[parent] = explorer.counted(self._levels[parent], copies)
-        path = self.current.path if self.current is not None else ()
-        self._relines()
-        self._place(path)
-        self.refresh()
-        self._announce(force=True)
+        self._read_ahead()
 
     async def _read_children(self, path: tuple[str, ...], generation: int) -> None:
-        """Read a group's groups, then show them below it."""
+        """Read a group's groups, a page of them, then show them below it."""
         try:
-            groups = await self._call(_level, path, generation)
+            page = await self._read_level(path, generation)
         except Exception as error:  # Shown as a notification, never as a traceback.
             if generation == self._generation:
                 self._loading.discard(path)
@@ -588,14 +617,73 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
         if generation != self._generation:
             return
         self._loading.discard(path)
-        self._levels[path] = groups
+        self._levels[path] = list(page.groups)
+        if page.more:
+            self._more.add(path)
         self._expanded.add(path)
         current = self.current
         self._relines()
         self._place(current.path if current is not None else path)
         self._resize()
         self.refresh()
-        self._count_copies(path, generation)
+        self._read_ahead()
+
+    def _read_ahead(self) -> None:
+        """Read the next page of each level shown whose last line is within a screen below the
+        view or the cursor, unless one is being read."""
+        if self._pending is not None or not self._more:
+            return
+        height = max(1, self.size.height)
+        reach = max(self.cursor, int(self.scroll_offset.y) + height) + height
+        for parent in sorted(self._more - self._paging, key=len):
+            end = self._ends.get(parent)
+            if end is not None and end <= reach:
+                self._read_more_of(parent)
+
+    def _read_more_of(self, parent: tuple[str, ...], *, rest: bool = False) -> None:
+        """Read the next page of a level, or the rest of it, on the data thread."""
+        self._paging.add(parent)
+        self.run_worker(
+            partial(self._read_more, parent, rest, self._generation),
+            group="explorer",
+            exit_on_error=False,
+        )
+
+    async def _read_more(self, parent: tuple[str, ...], rest: bool, generation: int) -> None:
+        """Read a level's next page, or the rest of it, after the groups it has, and show them
+        after those, the cursor staying on its group."""
+        groups = self._levels.get(parent, [])
+        after = groups[-1] if groups else None
+        try:
+            page = await self._call(
+                _level, parent, generation, after, None if rest else explorer.PAGE
+            )
+        except Exception as error:  # Shown as a notification, never as a traceback.
+            if generation == self._generation:
+                self._paging.discard(parent)
+                self._more.discard(parent)  # Not tried again on each key; a reload tries.
+                self._ending = False
+                why = one_line(f"Can't read this folder's groups: {error}")
+                self.app.notify(why, severity="error", markup=False)
+            return
+        if generation != self._generation:
+            return
+        self._paging.discard(parent)
+        if parent not in self._levels:
+            return
+        self._levels[parent] = [*self._levels[parent], *page.groups]
+        if not page.more:
+            self._more.discard(parent)
+        current = self.current
+        self._relines()
+        if current is not None and self.current != current:  # Lines came before the cursor.
+            self._place(current.path)
+        self._resize()
+        self.refresh()
+        if self._ending:
+            self._end()
+        else:
+            self._read_ahead()
 
     def _fail(self, error: Exception) -> None:
         """Say in the tree why it can't show groups."""
@@ -607,17 +695,22 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
 
     def _relines(self) -> None:
         """Lay the groups out as lines: each level, with the groups of each expanded group below
-        it, set in."""
+        it, set in; and note the last line of each level shown, its groups' groups included,
+        after which its next page goes."""
         lines: list[tuple[int, Group]] = []
+        ends: dict[tuple[str, ...], int] = {}
 
         def add(parent: tuple[str, ...], depth: int) -> None:
             for group in self._levels.get(parent, []):
                 lines.append((depth, group))
                 if group.path in self._expanded:
                     add(group.path, depth + 1)
+            if self._levels.get(parent):
+                ends[parent] = len(lines) - 1
 
         add((), 0)
         self._lines = lines
+        self._ends = ends
 
     def _place(self, path: Sequence[str]) -> None:
         """Put the cursor on a group's line, or the nearest of its parents', else the first."""
@@ -636,8 +729,15 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
         self.virtual_size = Size(self.scrollable_content_region.width, max(1, len(self._lines)))
 
     def on_resize(self) -> None:
-        """Keep the width the view's, and the cursor in sight."""
+        """Keep the width the view's, and the cursor in sight; a taller view may want the next
+        page."""
         self._resize()
+        self._read_ahead()
+
+    def watch_scroll_y(self, old: float, new: float) -> None:
+        """Ask for the next pages that the view scrolls towards."""
+        super().watch_scroll_y(old, new)
+        self._read_ahead()
 
     def _scroll_to_cursor(self) -> None:
         """Keep the cursor's line in sight."""
@@ -661,16 +761,44 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
         Args:
             index: The line, counting from 0; clamped to the tree.
         """
+        self._ending = False
         if not self._lines:
             return
         self.cursor = max(0, min(index, len(self._lines) - 1))
         self._scroll_to_cursor()
         self.refresh()
         self._announce()
+        self._read_ahead()
 
     def page(self, pages: int) -> None:
         """Move the cursor a screenful down, or up for a negative number."""
         self.move(pages * max(1, self.size.height))
+
+    def move_to_end(self) -> None:
+        """Move the cursor to the last group: to the last line at once, then, as the rest of
+        each level that ends there is read, to the new last line, unless it moves first."""
+        self.move_to(len(self._lines) - 1)
+        self._ending = True
+        self._end()
+
+    def _end(self) -> None:
+        """Go on to the last line, reading the rest of the outermost level there that has more
+        groups; done once none has."""
+        if not self._lines:
+            self._ending = False
+            return
+        self.cursor = len(self._lines) - 1
+        self._scroll_to_cursor()
+        self.refresh()
+        self._announce()
+        last = self._lines[-1][1].path
+        for depth in range(len(last)):
+            parent = last[:depth]
+            if parent in self._more:
+                if parent not in self._paging:
+                    self._read_more_of(parent, rest=True)
+                return  # Its rest's landing goes on, as a page being read does once in.
+        self._ending = False
 
     def open(self) -> bool:
         """Open the cursor's group: a group of messages, for the app to list; else show its
@@ -699,6 +827,7 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
         group = self.current
         if group is None or group.leaf:
             return False
+        self._ending = False
         path = group.path
         if path in self._expanded or path in self._loading:
             return True
@@ -708,6 +837,7 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
             self._place(path)
             self._resize()
             self.refresh()
+            self._read_ahead()
             return True
         self._loading.add(path)
         self.run_worker(
@@ -745,18 +875,22 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
 
     def _fold(self, path: tuple[str, ...]) -> None:
         """Hide a group's groups, and theirs, with the cursor on it."""
+        self._ending = False
         self._expanded = {each for each in self._expanded if each[: len(path)] != path}
         self._relines()
         self._place(path)
         self._resize()
         self.refresh()
         self._announce()
+        self._read_ahead()
 
     def go_to(self, path: Sequence[str]) -> None:
         """Put the cursor on a group whose line shows, or the nearest of its parents'."""
+        self._ending = False
         self._place(path)
         self.refresh()
         self._announce()
+        self._read_ahead()
 
     def toggle_selection(self) -> None:
         """Select the cursor's group, for actions such as ``e``, or deselect it."""

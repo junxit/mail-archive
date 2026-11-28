@@ -5,6 +5,11 @@ on its own (:func:`mail_archive.core.listing.page`): bucketed in Python, by INTE
 time zone, by the sender's address, or by thread, and counted from each row's state and flags.
 So Explorer's counts are the List's for the same scope, and each group's rows, which the TUI
 lists and archives, are the List's rows in it.
+
+A level read a page at a time by keyset (#161) gives the groups of an unpaged read, in its
+order, with its counts, every count in the read that finds a group; and a level of
+conversations orders and labels each by its newest message as the List shows the conversation,
+ties at a page's edge included.
 """
 
 import dataclasses
@@ -19,7 +24,7 @@ import pytest
 
 from mail_archive.core import explorer, listing
 from mail_archive.core.conversations import VAULT_THREAD
-from mail_archive.core.db import CACHE, CACHE_FILE
+from mail_archive.core.db import CACHE, CACHE_FILE, transaction
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.explorer import UNDATED, Group, Mode, Position
 from mail_archive.core.listing import SERVER, Row, Scope, Source
@@ -83,8 +88,7 @@ def tally(rows: list[Row]) -> tuple[int, int, int]:
 
 
 def shown(group: Group) -> tuple[int, int, int]:
-    """A group's counts, every one known."""
-    assert group.counts.in_vault is not None
+    """A group's counts, as its line shows them."""
     return group.counts.emails, group.counts.in_vault, group.counts.unread
 
 
@@ -142,7 +146,7 @@ def walk(
     days: bool,
     tz: tzinfo,
 ) -> list[Group]:
-    """Read every group of every level, top down, with all its counts.
+    """Read every group of every level, top down, unpaged, with all its counts.
 
     Returns:
         The groups, each level after its parent.
@@ -152,11 +156,58 @@ def walk(
     while parents:
         parent = parents.pop(0)
         level = explorer.groups(cache, source, scope, mode, parent, days=days, tz=tz)
-        copies = explorer.in_vault(cache, source, scope, mode, parent, days=days, tz=tz)
-        level = explorer.counted(level, copies)
         found += level
         parents += [group.path for group in level if not group.leaf]
     return found
+
+
+def paged(
+    cache: sqlite3.Connection,
+    source: Source,
+    scope: Scope,
+    mode: Mode,
+    parent: tuple[str, ...] = (),
+    *,
+    limit: int,
+    days: bool = False,
+    tz: tzinfo = UTC,
+) -> list[Group]:
+    """Read a level a page at a time, each after the last group of the page before, as the
+    tree reads it while the cursor moves down.
+
+    Returns:
+        Its groups, in the order read.
+    """
+    found: list[Group] = []
+    after = None
+    while True:
+        page = explorer.page(
+            cache, source, scope, mode, parent, after=after, limit=limit, days=days, tz=tz
+        )
+        found += page.groups
+        if not page.more:
+            return found
+        assert len(page.groups) == limit, "a page with more after it is full"
+        after = page.groups[-1]
+
+
+def conversations_of(
+    rows: list[Row], thread_of: dict[tuple[int, int], int | None], retired: bool
+) -> list[tuple[str, int | None, str]]:
+    """Work a folder's conversations out in Python from the List's rows, as the List shows
+    each: at its first row in the List's order, which gives its newest INTERNALDATE and the
+    subject it is labeled with, newest first, then by key.
+
+    Returns:
+        Each conversation's key, newest INTERNALDATE and label, in the level's order.
+    """
+    first: dict[str, Row] = {}
+    for row in rows:  # The List's order: newest first, server first, then the newer row.
+        first.setdefault(
+            key_of(row, Mode.CONVERSATION, 0, UTC, thread_of[row.kind, row.id], retired), row
+        )
+    found = [(key, row.internal_date, row.subject or "(no subject)") for key, row in first.items()]
+    return sorted(found, key=lambda each: (each[1] is None, -(each[1] or 0), each[0]))
 
 
 @pytest.mark.parametrize("tz", ZONES, ids=["utc", "west"])
@@ -202,9 +253,11 @@ def test_explorers_counts_equal_the_lists_for_the_same_scope(
                 ]
                 assert all(by_id[row.kind, row.id] == row for row in kept)
                 checked[mode] += 1
-            if mode is Mode.CONVERSATION:  # The List's conversations, each once.
+            if mode is Mode.CONVERSATION:  # The List's conversations, each once, as it shows them.
                 grouped = listing.size(cache, source, scope, conversations=True)
                 assert len(top) == grouped.rows, source.name
+                expected = conversations_of(rows, thread_of, source.retired)
+                assert [(g.key, g.newest, g.label) for g in top] == expected, source.name
     assert all(checked[mode] for mode in Mode)
 
 
@@ -228,17 +281,123 @@ def test_date_groups_go_newest_first_with_mail_without_a_date_last(
     assert explorer.groups(cache, source, Scope.ALL, Mode.DATE, months[0].path, tz=UTC) == []
 
 
-def test_the_vault_scope_counts_everything_at_once(
+@pytest.mark.parametrize("scope", list(Scope))
+def test_pages_give_the_unpaged_levels_groups_in_its_order(
+    cache: sqlite3.Connection, sources: dict[tuple[str, str], Source], scope: Scope
+) -> None:
+    """Every level of every mode, in every folder, read a page at a time, each after the last
+    group of the one before, gives the groups an unpaged read gives, in the same order, with
+    the same counts, labels and dates; and after its last group, a level has none."""
+    checked = Counter[Mode]()
+    for source in sources.values():
+        for mode, days in ((Mode.DATE, True), (Mode.DATE, False), (Mode.SENDER, False)) + (
+            (Mode.CONVERSATION, False),
+        ):
+            parents: list[tuple[str, ...]] = [()]
+            while parents:
+                parent = parents.pop()
+                whole = explorer.groups(cache, source, scope, mode, parent, days=days, tz=UTC)
+                for limit in (1, 3):
+                    found = paged(cache, source, scope, mode, parent, limit=limit, days=days)
+                    assert found == whole, (source.name, mode, parent, limit)
+                if whole:
+                    after = explorer.page(
+                        cache, source, scope, mode, parent, after=whole[-1], days=days, tz=UTC
+                    )
+                    assert after == explorer.Page((), False)
+                    checked[mode] += len(whole) > 3
+                parents += [group.path for group in whole if not group.leaf]
+    assert all(checked[mode] for mode in Mode), "each mode has a level of more than a page"
+
+
+def test_a_pages_counts_match_an_unpaged_reads(
     cache: sqlite3.Connection, sources: dict[tuple[str, str], Source]
 ) -> None:
-    """In the Vault scope every message listed is a vault copy, so a level's first read knows
-    how many are in the vault; in the others, a group with server rows waits for in_vault()."""
-    source = sources["work", "INBOX"]
-    for group in explorer.groups(cache, source, Scope.VAULT, Mode.DATE, tz=UTC):
-        assert group.counts.in_vault == group.counts.emails
-    first = explorer.groups(cache, source, Scope.ALL, Mode.DATE, tz=UTC)
-    assert any(group.counts.in_vault is None for group in first)
-    assert all((group.counts.in_vault is None) == (group.counts.server > 0) for group in first)
+    """In the All scope, where a folder lists server rows, some with a vault copy, and vault
+    copies the server has none of, each group a page reads counts what an unpaged read counts
+    for it: its emails, those in the vault and those unread, each first read whole."""
+    for name in (("work", "INBOX"), ("personal", "INBOX")):
+        source = sources[name]
+        top = explorer.groups(cache, source, Scope.ALL, Mode.DATE, tz=UTC)
+        assert sum(group.counts.server_in_vault for group in top) > 0, name
+        assert sum(group.counts.vault for group in top) > 0, name
+        assert sum(group.counts.server - group.counts.server_in_vault for group in top) > 0
+        for mode in Mode:
+            parents: list[tuple[str, ...]] = [()]
+            while parents:
+                parent = parents.pop()
+                whole = explorer.groups(cache, source, Scope.ALL, mode, parent, tz=UTC)
+                counts = {group.path: group.counts for group in whole}
+                for group in paged(cache, source, Scope.ALL, mode, parent, limit=2):
+                    assert group.counts == counts[group.path], (name, mode, group.path)
+                parents += [group.path for group in whole if not group.leaf]
+
+
+def test_conversations_that_tie_page_by_their_keys(
+    demo_mailbox: DemoMailbox, tmp_path: Path
+) -> None:
+    """Conversations as new as each other come by their keys, across a page's edge too; a
+    conversation whose newest messages are as new as each other is labeled by the later of
+    them, as the List shows the conversation; and vault copies without an INTERNALDATE come
+    last, by their keys. A paged read gives what an unpaged one does, in every scope."""
+    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    path = demo.backends.data_dir / CACHE_FILE
+    with closing(connect_database(path, CACHE)) as cache:
+        with attach_vault(cache, open_vault(demo.vault_root)):
+            (source,) = [
+                folder.source
+                for folder in listing.account_folders(cache, "work")
+                if folder.name == "INBOX" and folder.source is not None
+            ]
+            rows = listed(cache, source, Scope.ALL)
+            thread_of = threads(cache, rows)
+            by_thread: dict[int, list[Row]] = {}
+            for row in rows:  # Each thread's server rows, newest first.
+                thread = thread_of[row.kind, row.id]
+                if row.kind == SERVER and thread is not None:
+                    by_thread.setdefault(thread, []).append(row)
+            pair = next(thread for thread, found in by_thread.items() if len(found) > 1)
+            newer, older = by_thread[pair][:2]
+            tying = [found for thread, found in by_thread.items() if thread != pair][:7]
+            moment = max(row.internal_date or 0 for row in rows) + 3600
+            with transaction(cache):
+                for found in tying:  # Seven conversations as new as each other, the newest.
+                    cache.execute(
+                        "UPDATE server_messages SET internal_date = ? WHERE id = ?",
+                        (moment, found[0].id),
+                    )
+                # A conversation's two newest messages, as new as each other, the later row
+                # with a subject of its own.
+                later, earlier = sorted((newer, older), key=lambda row: -row.id)
+                for row, subject in ((later, "The later row"), (earlier, "The earlier row")):
+                    cache.execute(
+                        "UPDATE server_messages SET internal_date = ?, subject = ? WHERE id = ?",
+                        (newer.internal_date, subject, row.id),
+                    )
+            copies = [(row.id,) for row in rows if row.kind != SERVER]
+            assert copies, "the folder has copies the server has none of"
+            with closing(open_vault(demo.vault_root).open_db()) as vault_db:
+                with transaction(vault_db):  # Without an INTERNALDATE.
+                    vault_db.executemany(
+                        "UPDATE messages SET internal_date = NULL WHERE id = ?", copies
+                    )
+            levels: dict[Scope, list[Group]] = {}
+            for scope in Scope:
+                rows = listed(cache, source, scope)
+                expected = conversations_of(rows, threads(cache, rows), retired=False)
+                whole = levels[scope] = explorer.groups(cache, source, scope, Mode.CONVERSATION)
+                assert [(g.key, g.newest, g.label) for g in whole] == expected, scope
+                for limit in (1, 2, 3):
+                    found = paged(cache, source, scope, Mode.CONVERSATION, limit=limit)
+                    assert found == whole, (scope, limit)
+            first = levels[Scope.ALL]
+            assert [group.newest for group in first[:7]] == [moment] * 7
+            assert [group.key for group in first[:7]] == sorted(group.key for group in first[:7])
+            undated = [group for group in first if group.newest is None]
+            assert undated and first[-len(undated) :] == undated
+            assert [g.key for g in undated] == sorted(g.key for g in undated)
+            (both,) = [group for group in first if group.key == f"t{pair}"]
+            assert (both.newest, both.label) == (newer.internal_date, "The later row")
 
 
 def test_a_retired_accounts_conversations_are_each_message_on_its_own(

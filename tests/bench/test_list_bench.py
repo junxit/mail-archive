@@ -2,7 +2,8 @@
 16 ms (D15), memory doesn't grow with the folder however far the list scrolls, and with a warm
 cache the main screen is painted in under a second (D15), whether the app was left in the
 folder, in All Inboxes or in a saved view (#132). And for Explorer (#11), which browses the
-same folder: its year level shows in under 100 ms.
+same folder: its year level shows with every count at once (#161), and the first page of its
+60,000 conversations shows well inside the time the whole level took before (#161).
 
 CI's bench job runs them (``uv run pytest -m bench``), over the corpus that
 :mod:`tests.bench.list_corpus` builds: one folder of 100,000 generated messages.
@@ -13,10 +14,11 @@ two lines is drawn as the list draws it. Each timing is of one page, warm. The l
 conversation once (#10), so its pages are read that way, each row with its conversation's
 messages, and so are the ungrouped pages that Explorer's groups and saved views read.
 
-Explorer's year level shows as the tree shows a level: its groups are counted, with their emails
-and unread (:func:`mail_archive.core.explorer.groups`), and drawn; how many of each are in the
-vault follows (:func:`mail_archive.core.explorer.in_vault`), as the List's header follows its
-rows, and is reported.
+Explorer's levels show as the tree shows them: a page of groups is read, each with its emails,
+how many are in the vault and how many are unread, in the one read
+(:func:`mail_archive.core.explorer.page`), and drawn. The year level is one page; the
+conversations are tens of thousands, read a page at a time, and the whole level, read unpaged
+(:func:`mail_archive.core.explorer.groups`), is reported beside the first page.
 """
 
 import asyncio
@@ -63,11 +65,23 @@ JUMP_TARGET = 0.300
 #: D15's target for startup with a warm cache.
 STARTUP_TARGET = 1.0
 
-#: #11's target for Explorer's year level of a 100,000-message folder.
-YEAR_LEVEL_TARGET = 0.100
+#: The bound for Explorer's year level of a 100,000-message folder, read with every count of
+#: each year (#161). #11's target, 100 ms, was for the emails and unread alone, how many were in
+#: the vault following in a second read of about 120 ms in CI; the one read now costs about the
+#: two, the test of each server row for a vault copy being most of it.
+YEAR_LEVEL_TARGET = 0.250
 
 #: How many times the year level is timed in each scope, warm.
 YEAR_RUNS = 20
+
+#: How long the whole level of the folder's 60,000 conversations took before #161, read at once
+#: without how many of each were in the vault (#141's Known limits), and the share of it that
+#: its first page must show within, every count of each known: well inside it.
+WHOLE_LEVEL_BEFORE = 0.390
+FIRST_PAGE_SHARE = 0.1
+
+#: How many times a page of conversations is timed in each scope, warm.
+PAGE_RUNS = 20
 
 #: How much memory may grow while the list scrolls from a tenth of the way down to the end:
 #: a few pages' worth, whatever the folder holds.
@@ -315,19 +329,19 @@ async def test_with_a_warm_cache_the_main_screen_is_painted_in_under_a_second(
     assert reads == []
 
 
-async def test_a_100000_message_folder_shows_its_explorer_year_level_in_under_100_ms(
+async def test_a_100000_message_folder_shows_its_explorer_year_level_with_every_count(
     corpus: Corpus, cache: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """In each scope, Explorer's year level of the 100,000-message folder is counted and drawn
-    in under 100 ms at the median and at p95, warm: its groups with their emails and unread, as
-    the tree shows a level. How many of each are in the vault, which follows, is reported, and
-    so is the TUI's time from `v` to the years on the screen, which adds the key, the layout
-    and the data thread's queue to the reading, as the page benchmark's timings don't."""
+    under :data:`YEAR_LEVEL_TARGET` at the median and at p95, warm, as the tree shows a level:
+    its groups with every count, their emails, how many are in the vault and how many unread,
+    in one read (#161). The TUI's time from `v` to the years on the screen is reported, which
+    adds the key, the layout and the data thread's queue to the reading, as the page
+    benchmark's timings don't."""
     (source,) = [
         folder.source for folder in listing.account_folders(cache, "work") if folder.source
     ]
     timings: dict[str, list[float]] = {}
-    copies: dict[str, list[float]] = {}
     for scope in Scope:
         explorer.groups(cache, source, scope, Mode.DATE, tz=UTC)  # Warm.
         runs = timings[f"{scope} scope, year level"] = []
@@ -340,11 +354,7 @@ async def test_a_100000_message_folder_shows_its_explorer_year_level_in_under_10
         assert (
             sum(group.counts.emails for group in years) == listing.size(cache, source, scope).rows
         )
-        counted = copies[f"{scope} scope, its vault copies"] = []
-        for _ in range(3):
-            start = time.perf_counter()
-            explorer.in_vault(cache, source, scope, Mode.DATE, tz=UTC)
-            counted.append(time.perf_counter() - start)
+        assert sum(group.counts.in_vault for group in years) > 0, scope
     shown: list[float] = []
     app = app_on(corpus)
     async with app.run_test(size=SCREEN) as pilot:
@@ -352,7 +362,7 @@ async def test_a_100000_message_folder_shows_its_explorer_year_level_in_under_10
         tree = app.query_one(ExplorerTree)
         for run in range(6):
             # As Pilot presses a key, but waiting only for the years, not for the app to be
-            # idle, which it is only once their vault copies are counted too.
+            # idle.
             event = events.Key("v", "v")
             event.set_sender(app)
             started = time.perf_counter()
@@ -365,9 +375,9 @@ async def test_a_100000_message_folder_shows_its_explorer_year_level_in_under_10
             await settle(pilot, seconds=60)
             await pilot.press("v")
             await settle(pilot, seconds=60)
-    reported = {**copies, "the TUI, from v to the year level": shown}
+    reported = {"the TUI, from v to the year level": shown}
     with capsys.disabled():
-        print(f"\n  Explorer's year level of the {SIZE:,}-message folder:")
+        print(f"\n  Explorer's year level of the {SIZE:,}-message folder, every count:")
         for name, runs in {**timings, **reported}.items():
             print(
                 f"    {name:<40} median {statistics.median(runs) * 1000:6.1f} ms, "
@@ -376,6 +386,82 @@ async def test_a_100000_message_folder_shows_its_explorer_year_level_in_under_10
     for name, runs in timings.items():
         assert statistics.median(runs) < YEAR_LEVEL_TARGET, name
         assert p95(runs) < YEAR_LEVEL_TARGET, name
+
+
+async def test_the_first_page_of_60000_conversations_shows_well_inside_the_whole_levels_time(
+    corpus: Corpus, cache: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """In each scope, the first page of the folder's conversations, about 60,000 in All, is read
+    and drawn, warm, with every count of each, as the tree shows a page (#161): at the median
+    and at p95, well inside the whole level's time before (:data:`WHOLE_LEVEL_BEFORE`, of which
+    :data:`FIRST_PAGE_SHARE`), and well inside the whole level read unpaged now, on the same
+    runner. The whole level and the second page are reported, and so is the TUI's time from
+    `b` to the conversations on the screen."""
+    (source,) = [
+        folder.source for folder in listing.account_folders(cache, "work") if folder.source
+    ]
+    timings: dict[str, list[float]] = {}
+    reported: dict[str, list[float]] = {}
+    wholes: dict[Scope, float] = {}
+    for scope in Scope:
+        explorer.page(cache, source, scope, Mode.CONVERSATION)  # Warm.
+        first = timings[f"{scope} scope, first page"] = []
+        for _ in range(PAGE_RUNS):
+            start = time.perf_counter()
+            page = explorer.page(cache, source, scope, Mode.CONVERSATION)
+            drawn = [f"{label_of(group)} {counts_text(group)}" for group in page.groups]
+            first.append(time.perf_counter() - start)
+        assert len(drawn) == explorer.PAGE and page.more, scope
+        second = reported[f"{scope} scope, second page"] = []
+        for _ in range(PAGE_RUNS):
+            start = time.perf_counter()
+            after = page.groups[-1]
+            more = explorer.page(cache, source, scope, Mode.CONVERSATION, after=after)
+            drawn = [f"{label_of(group)} {counts_text(group)}" for group in more.groups]
+            second.append(time.perf_counter() - start)
+        whole = reported[f"{scope} scope, whole level, unpaged"] = []
+        for _ in range(3):
+            start = time.perf_counter()
+            level = explorer.groups(cache, source, scope, Mode.CONVERSATION)
+            whole.append(time.perf_counter() - start)
+        wholes[scope] = statistics.median(whole)
+        assert level[: 2 * explorer.PAGE] == [*page.groups, *more.groups], scope
+        assert len(level) > (60_000 if scope is Scope.ALL else explorer.PAGE * 2), scope
+    shown: list[float] = []
+    app = app_on(corpus)
+    async with app.run_test(size=SCREEN) as pilot:
+        await settle(pilot, seconds=60)
+        await pilot.press("v", "b")  # By sender.
+        await settle(pilot, seconds=60)
+        tree = app.query_one(ExplorerTree)
+        for run in range(6):
+            # By conversation, waiting only for its first page, not for the app to be idle.
+            event = events.Key("b", "b")
+            event.set_sender(app)
+            started = time.perf_counter()
+            app.post_message(event)
+            while tree.mode is not Mode.CONVERSATION or not tree.lines:
+                assert time.perf_counter() - started < 10, "the conversations never showed"
+                await asyncio.sleep(0.001)
+            if run:  # The first warms the tree's widgets.
+                shown.append(time.perf_counter() - started)
+            await settle(pilot, seconds=60)
+            await pilot.press("b", "b")  # By date, then by sender again.
+            await settle(pilot, seconds=60)
+    reported["the TUI, from b to the conversations"] = shown
+    with capsys.disabled():
+        print(f"\n  Explorer's conversations of the {SIZE:,}-message folder, every count:")
+        for name, runs in {**timings, **reported}.items():
+            print(
+                f"    {name:<40} median {statistics.median(runs) * 1000:6.1f} ms, "
+                f"p95 {p95(runs) * 1000:6.1f} ms, slowest {max(runs) * 1000:6.1f} ms"
+            )
+    for scope in Scope:
+        name = f"{scope} scope, first page"
+        runs = timings[name]
+        assert statistics.median(runs) < WHOLE_LEVEL_BEFORE * FIRST_PAGE_SHARE, name
+        assert p95(runs) < WHOLE_LEVEL_BEFORE * FIRST_PAGE_SHARE, name
+        assert statistics.median(runs) < wholes[scope] * FIRST_PAGE_SHARE, name
 
 
 def test_the_corpus_is_one_folder_with_every_state(cache: sqlite3.Connection) -> None:
