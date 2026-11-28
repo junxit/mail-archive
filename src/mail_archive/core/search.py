@@ -75,7 +75,7 @@ from email.message import EmailMessage
 from enum import IntEnum, StrEnum
 from typing import Literal
 
-from mail_archive.core.conversations import VAULT_THREAD, own_copies
+from mail_archive.core.conversations import VAULT_THREAD_TABLE, own_copies
 from mail_archive.core.db import cache_transaction, read_transaction
 from mail_archive.core.identity import normalize_address
 from mail_archive.core.imap import parse_header_fields
@@ -2290,11 +2290,16 @@ class _Plan:
                 f"AND EXISTS ({own_copies('1', copy, b='rb', v='rv', vf='rvf')})))"
             )
 
+        # A vault row's thread, worked out once for both of replied()'s reads (#160), and only
+        # for a row that the terms before it leave, since it is the check's own subquery.
+        vault_replied = (
+            f"EXISTS (SELECT 1 FROM {VAULT_THREAD_TABLE} rth "  # noqa: S608 - built from constants
+            f"WHERE {replied('rth.value', _VAULT_DATE)})"
+        )
         return (
             f"({to_server} AND NOT {from_server} AND {kept('f')} "
             f"AND NOT {replied('s.thread', 's.internal_date')})",
-            f"({to_vault} AND NOT {from_vault} AND {kept('g')} "
-            f"AND NOT {replied(VAULT_THREAD, _VAULT_DATE)})",
+            f"({to_vault} AND NOT {from_vault} AND {kept('g')} AND NOT {vault_replied})",
         )
 
     def _indexed(self, fts: str) -> tuple[str, str]:

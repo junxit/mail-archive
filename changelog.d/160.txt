@@ -1,0 +1,4 @@
+- Changed: the conversation list works a vault copy's thread out once per row, where its statements worked it out up to seven times, same rows (#160)
+- Changed: `is:needs-reply` works a vault row's thread out once for both of its reads, where it worked it out twice, with the same hits (#160)
+- Added: `VAULT_THREAD_TABLE` in `core/conversations.py`: a vault row's thread as a one-row table, for statements that read it more than once (#160)
+- Added: the list benchmark holds a jump through the conversations to a bound of its own, which it only reported before (#160)

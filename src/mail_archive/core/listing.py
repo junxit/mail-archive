@@ -99,7 +99,7 @@ from datetime import datetime, tzinfo
 from enum import StrEnum
 from typing import NamedTuple
 
-from mail_archive.core.conversations import VAULT_THREAD, own_copies
+from mail_archive.core.conversations import VAULT_THREAD_TABLE, own_copies
 from mail_archive.core.db import read_transaction
 from mail_archive.core.search import Query, Restriction, search
 from mail_archive.core.state import (
@@ -563,12 +563,17 @@ def _vault_side(
         params.update(source.within.params)
     if only_off_server:
         where.append(f"NOT {VAULT_ON_SERVER}")
+    rows = f"{VAULT_SCHEMA}.messages v JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id"
     leader, key = "1", None
     if conversations:
+        # The row's thread, worked out once, after the row's own conditions, for every place
+        # below that reads it (#160).
+        rows += f" CROSS JOIN {VAULT_THREAD_TABLE} vt"
+        thread = "vt.value"
         if only_off_server and source.server_folder is not None:
             shown = " AND ".join(
                 [
-                    f"s2.thread = {VAULT_THREAD}",
+                    f"s2.thread = {thread}",
                     "s2.folder_id = :server_folder",
                     "s2.present = 1",
                     *_server_view(source, "s2"),
@@ -593,7 +598,7 @@ def _vault_side(
                 CROSS JOIN {VAULT_SCHEMA}.messages v2
                     ON v2.account = o2.account AND v2.identity = o2.identity
                 CROSS JOIN {VAULT_SCHEMA}.folders vf2 ON vf2.id = v2.folder_id
-            WHERE o2.thread = {VAULT_THREAD} AND {newer}
+            WHERE o2.thread = {thread} AND {newer}
         )"""  # noqa: S608 - built from constants
         by_provenance = f"""NOT EXISTS (
             SELECT 1 FROM server_messages o2 CROSS JOIN folders g2 ON g2.id = o2.folder_id
@@ -601,16 +606,16 @@ def _vault_side(
                     ON vf2.account = g2.account AND vf2.name = g2.name
                 CROSS JOIN {VAULT_SCHEMA}.messages v2 ON v2.folder_id = vf2.id
                     AND v2.uidvalidity = o2.uidvalidity AND v2.uid = o2.uid
-            WHERE o2.thread = {VAULT_THREAD} AND {newer}
+            WHERE o2.thread = {thread} AND {newer}
         )"""  # noqa: S608 - built from constants
         # And from the thread's copies threaded by their own files (#103) to those copies.
-        own = f"b2.thread = {VAULT_THREAD} AND {newer}"
+        own = f"b2.thread = {thread} AND {newer}"
         by_own = f"NOT EXISTS ({own_copies('1', own, b='b2', v='v2', vf='vf2')})"
-        leader = f"({VAULT_THREAD} IS NULL OR ({by_identity} AND {by_provenance} AND {by_own}))"
-        key = f"coalesce({VAULT_THREAD}, -v.id)"
+        leader = f"({thread} IS NULL OR ({by_identity} AND {by_provenance} AND {by_own}))"
+        key = f"coalesce({thread}, -v.id)"
     return _Side(
         VAULT,
-        f"{VAULT_SCHEMA}.messages v JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id",
+        rows,
         " AND ".join(where),
         params,
         leader,
@@ -1352,8 +1357,9 @@ def _with_conversations(
             threads[SERVER, row_id] = thread
     if vault_ids:
         statement = f"""
-            SELECT v.id, {VAULT_THREAD}
+            SELECT v.id, vt.value
             FROM {VAULT_SCHEMA}.messages v JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id
+                CROSS JOIN {VAULT_THREAD_TABLE} vt
             WHERE v.id IN (SELECT value FROM json_each(?))
             """  # noqa: S608 - built from constants
         for row_id, thread in cache.execute(statement, (json.dumps(vault_ids),)):

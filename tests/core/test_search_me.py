@@ -769,3 +769,33 @@ def test_needs_reply_over_the_demo_is_what_the_slow_way_finds(demo_mailbox: Demo
             hits, expected, answered = needs_reply_both_ways(cache, me)
     assert hits and hits == expected
     assert answered == set()
+
+
+@pytest.mark.parametrize("query", ["is:needs-reply", "-is:needs-reply", "is:needs-reply is:unread"])
+def test_needs_reply_works_a_vault_rows_thread_out_once(
+    demo_mailbox: DemoMailbox, query: str
+) -> None:
+    """On the vault side, is:needs-reply works a row's thread out once for both of the ways a
+    reply counts, a row of the header cache or a copy only in the vault (#160): each statement
+    that tests it looks the thread up by the copy's own file once, VAULT_THREAD's three lookups
+    (own_thread()'s ``ob``), alone, negated or beside another filter."""
+    me = tuple(account_spec(shape).owner_address for shape in AccountShape)
+    path = demo_mailbox.backends.data_dir / CACHE_FILE
+    statements: list[str] = []
+    with closing(connect(path, CACHE)) as cache:
+        with attach_vault(cache, open_vault(demo_mailbox.vault_root)):
+            cache.set_trace_callback(statements.append)
+            try:
+                search(cache, query, me=me)
+            finally:
+                cache.set_trace_callback(None)
+            lookups = [
+                sum(
+                    detail.startswith(("SEARCH ob ", "SCAN ob "))
+                    for *_, detail in cache.execute(f"EXPLAIN QUERY PLAN {statement}")
+                )
+                for statement in statements
+                if "vault.messages" in statement
+                and statement.lstrip().startswith(("SELECT", "WITH"))
+            ]
+    assert {each for each in lookups if each} == {3}  # Some statement tests it, each once.
