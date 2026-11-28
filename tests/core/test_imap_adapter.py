@@ -7,6 +7,7 @@ and replies that a well-behaved server never sends.
 
 import base64
 import contextlib
+import imaplib
 import io
 import logging
 import re
@@ -822,6 +823,134 @@ def test_the_connection_keeps_no_record_of_a_login(
     assert server.commands == ["LOGIN"]
     kept = repr(vars(client)) + repr(vars(client._imap))
     assert leaked(kept, "ines", password) == []
+
+
+def unwrapped_tls_client() -> GuardedIMAPClient:
+    """Open a guarded client whose connection speaks TLS from the first byte, as only tests do.
+
+    The scripted server speaks no TLS, so the client's context hands the socket back as it is.
+    connect() would refuse to log in on such a connection; a test logs in with _log_in().
+
+    Returns:
+        The client, not logged in.
+    """
+    context = verified_context()
+    context.wrap_socket = lambda sock, **kwargs: sock  # type: ignore[method-assign]
+    return GuardedIMAPClient(HOST, 993, ssl=True, ssl_context=context)
+
+
+#: Runs a test on each of the adapter's connection classes, which both mix in _Unrecorded. The
+#: test gets a function that opens a client on the scripted server, not logged in, and the class.
+both_connections = pytest.mark.parametrize(
+    ("open_client", "connection"),
+    [
+        (lambda: plain_client(login=False), imap_adapter._PlainConnection),
+        (unwrapped_tls_client, imap_adapter._TLSConnection),
+    ],
+    ids=["plain", "TLS"],
+)
+
+
+def log_in_by_plain(
+    monkeypatch: pytest.MonkeyPatch,
+    open_client: Callable[[], GuardedIMAPClient],
+    password: str,
+    *,
+    refused: bool,
+) -> GuardedIMAPClient:
+    """Log in as ines with AUTHENTICATE PLAIN, on a scripted server whose answer names the user.
+
+    A password in ASCII goes with AUTHENTICATE PLAIN only when the server disables LOGIN, so for
+    one the server announces LOGINDISABLED. It answers PLAIN's message with an OK that names the
+    user, as Gmail's answer to a login does, or with a NO.
+
+    Args:
+        monkeypatch: The test's monkeypatch, which points new connections at the server.
+        open_client: Opens the client.
+        password: The password.
+        refused: Whether the server refuses the login.
+
+    Returns:
+        The client, once the server has answered.
+    """
+    server = ScriptedServer(
+        capabilities=CAPABILITIES + (" LOGINDISABLED" if password.isascii() else "")
+    )
+    answer = (
+        b"NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)"
+        if refused
+        else b"OK [CAPABILITY %s] ines authenticated (Success)" % AFTER_LOGIN.encode()
+    )
+    server.sasl_replies = [lambda tag, line: b"%s %s\r\n" % (tag.encode(), answer)]
+    monkeypatch.setattr(socket, "create_connection", server.accept)
+    client = open_client()
+    with pytest.raises(ImapLoginError) if refused else contextlib.nullcontext():
+        _log_in(client, PasswordLogin("ines", password), HOST)
+    assert server.commands == ["AUTHENTICATE"]
+    assert server.sasl_responses == [base64.b64encode(b"\0ines\0" + password.encode())]
+    return client
+
+
+def recorded_login(client: GuardedIMAPClient, username: str, password: str) -> list[str]:
+    """Find a login in imaplib's record of the lines a client's connection sent and read.
+
+    imaplib keeps the last ten lines, each as the repr of its bytes, for print_log() to show. On
+    Python 3.15 the record is the connection's ``_cmd_log``, which maps a position to a line and
+    the time it was kept. The forms looked for are the username and the password, each as it
+    is, as ``ascii()`` and the repr of its UTF-8 bytes escape it, and in base64, and the base64
+    of the PLAIN message that holds them both.
+
+    Args:
+        client: The client.
+        username: The login's username.
+        password: Its password.
+
+    Returns:
+        The forms found in the record: none, if it kept nothing of the login.
+    """
+    lines = [line for line, _ in client._imap._cmd_log.values()]
+    forms = [base64.b64encode(b"\0" + username.encode() + b"\0" + password.encode()).decode()]
+    for text in (username, password):
+        data = text.encode()
+        forms += [text, ascii(text)[1:-1], repr(data)[2:-1], base64.b64encode(data).decode()]
+    return [form for form in dict.fromkeys(forms) if any(form in line for line in lines)]
+
+
+@both_connections
+@pytest.mark.parametrize("refused", [False, True], ids=["accepted", "refused"])
+@pytest.mark.parametrize("password", [PASSWORD, NON_ASCII_PASSWORD], ids=["ASCII", "outside ASCII"])
+def test_the_connection_keeps_no_record_of_an_authenticate_plain_login(
+    monkeypatch: pytest.MonkeyPatch,
+    open_client: Callable[[], GuardedIMAPClient],
+    connection: type[imaplib.IMAP4],
+    password: str,
+    refused: bool,
+) -> None:
+    """imaplib sends PLAIN's message as a literal, which it doesn't record, but it records the
+    lines around it: AUTHENTICATE, the server's challenge, and its answer, which can name the
+    user. Both of the adapter's connections keep no record at all, so nothing of the username,
+    the password or the base64 of either, whether the server takes the login or refuses it, and
+    whether the password is in ASCII or not."""
+    client = log_in_by_plain(monkeypatch, open_client, password, refused=refused)
+    assert type(client._imap) is connection
+    assert recorded_login(client, "ines", password) == []
+    assert client._imap._cmd_log == {}
+
+
+@both_connections
+def test_imaplib_would_record_a_plain_login_but_for_unrecorded(
+    monkeypatch: pytest.MonkeyPatch,
+    open_client: Callable[[], GuardedIMAPClient],
+    connection: type[imaplib.IMAP4],
+) -> None:
+    """A check on the test above, that it reads the record imaplib keeps: with imaplib's own _log
+    back on the class, as if _Unrecorded were gone, the record holds the login's lines, the user
+    the server's answer names among them."""
+    monkeypatch.setattr(connection, "_log", imaplib.IMAP4._log)
+    client = log_in_by_plain(monkeypatch, open_client, NON_ASCII_PASSWORD, refused=False)
+    lines = [line for line, _ in client._imap._cmd_log.values()]
+    assert any("AUTHENTICATE PLAIN" in line for line in lines)
+    assert "ines" in recorded_login(client, "ines", NON_ASCII_PASSWORD)
 
 
 def guard_refuses(

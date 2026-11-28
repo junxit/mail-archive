@@ -1,0 +1,2 @@
+- Added: tests that AUTHENTICATE PLAIN leaves imaplib's record empty on both connection classes, for a login taken or refused, its password in ASCII or not (#167)
+- Added: a check that those tests read imaplib's record where Python 3.15 keeps it, so a change in imaplib can't leave them passing with nothing to find (#167)
