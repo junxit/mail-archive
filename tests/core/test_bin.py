@@ -6,6 +6,7 @@ import errno
 import json
 import os
 import sqlite3
+import stat
 import threading
 import unicodedata
 from collections import Counter
@@ -871,7 +872,10 @@ def test_a_move_whose_file_cant_be_looked_at_is_left_as_it_is(
         unreadable(patch, where, code)
         assert vault_bin.recover(vault, vault_db) == []
         report = vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW)
+        found = vault_bin.check(vault, vault_db)  # Counted as a problem, as it is left (#149).
     assert report.purged == [] and vault_bin.entries(vault_db) == [cut]
+    assert (found.unsettled, [each for each, _ in found.unreachable]) == ([], [cut])
+    assert vault_bin.check(vault, vault_db).unsettled == [cut]
 
     assert vault_bin.recover(vault, vault_db) == [cut]
 
@@ -1419,6 +1423,322 @@ def test_check_takes_a_file_a_disk_lists_decomposed_for_its_entrys(
 
     assert unicodedata.normalize("NFD", name) != name
     assert (found.entries, found.missing, found.strays, found.problems) == ([entry], [], [], 0)
+
+
+# --- An entry that can't be looked at (#149) --------------------------------------------------
+
+
+@contextlib.contextmanager
+def out_of_sight(directory: Path, mode: int = 0o000) -> Iterator[None]:
+    """Take away this user's permission to look into a directory, for real, then give it back.
+
+    At 0o000 nothing in it can be looked at: ``lstat()`` of anything in it fails (EACCES). At
+    0o300 what is in it can be looked at, and renamed, but the directory can't be opened, so it
+    can't be flushed either, as #183's review probed. The test is skipped where this user can
+    look anyway, as root can.
+
+    Args:
+        directory: The directory, in the test's own tmp_path.
+        mode: Its mode meanwhile.
+    """
+    before = stat.S_IMODE(directory.lstat().st_mode)
+    directory.chmod(mode)
+    try:
+        if not refused(directory, mode):
+            pytest.skip("this user can look into a directory it has no permission for")
+        yield
+    finally:
+        directory.chmod(before)
+
+
+def refused(directory: Path, mode: int) -> bool:
+    """Say whether this user is refused what a directory's ``mode`` takes away."""
+    try:
+        if mode & stat.S_IXUSR:  # Still searchable: opening it is what is taken away.
+            os.close(os.open(directory, os.O_RDONLY))
+        else:
+            os.lstat(directory / "anything")
+    except PermissionError:
+        return True
+    except FileNotFoundError:
+        pass
+    return False
+
+
+def cut_short(
+    monkeypatch: pytest.MonkeyPatch,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    message_row: int,
+    move: str,
+) -> vault_bin.Entry:
+    """Leave a removal of a row's file, or the restore that follows it, between its two
+    transactions, as a crash would: ``removal`` and ``restore`` after their rename, and
+    ``removal-before`` and ``restore-before`` before it, their directories made. Recovery is
+    dead meanwhile, so an entry an earlier call cut short stays so.
+
+    Returns:
+        Its entry, as the crash left it.
+    """
+    made = vault_bin._make_directories
+
+    def made_then_crash(path: Path, root: Path) -> None:
+        made(path, root)
+        raise Crash
+
+    with monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "_settle_now", lambda *args: None)  # Dead: nothing settles.
+        patch.setattr(vault_bin, "recover", lambda *args: [])
+        if move.startswith("restore"):
+            entry = vault_bin.remove(vault, vault_db, message_row, now=NOW)
+        stop = {"removal": "fsync_directory", "restore": "_put_back"}.get(move)
+        patch.setattr(vault_bin, stop or "_make_directories", crash if stop else made_then_crash)
+        with pytest.raises(Crash):
+            if move.startswith("restore"):
+                vault_bin.restore(vault, vault_db, entry.id)
+            else:
+                vault_bin.remove(vault, vault_db, message_row, now=NOW)
+    (cut,) = [
+        each
+        for each in vault_bin.entries(vault_db)
+        if each.message_row == message_row and each.state != HELD
+    ]
+    assert cut.state == (RESTORING if move.startswith("restore") else MOVING)
+    return cut
+
+
+@pytest.mark.parametrize("state", [HELD, MOVING, RESTORING, PURGING])
+def test_check_counts_an_entry_whose_place_cant_be_looked_at(
+    state: str,
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """While this user may not look into an entry's directory, .bin/<id>/, check() counts it as
+    a problem of its own, apart from missing, changed and stray files and from what the next
+    bin operation settles by itself, with what can't be looked at and why. The recovery that
+    bin operation runs leaves it as it is, as check() says; and once it can be looked at, the
+    entry is as it was, and check() lists it as before (#149)."""
+    row = message_rows(vault_db)[0]
+    if state == HELD:
+        entry = vault_bin.remove(vault, vault_db, row, now=NOW)
+    elif state == PURGING:
+        entry = cut_short_purge(monkeypatch, vault, vault_db, row)
+    else:
+        entry = cut_short(
+            monkeypatch, vault, vault_db, row, "removal" if state == MOVING else "restore"
+        )
+    changes = vault_db.total_changes
+
+    with out_of_sight(vault.root / BIN / str(entry.id)):
+        found = vault_bin.check(vault, vault_db)
+        assert vault_bin.recover(vault, vault_db) == []
+
+    # A held entry's levels are looked at one by one; a cut-short one's file, as recovery does.
+    looked = f"{BIN}/{entry.id}/{MAILDIR}" if state == HELD else entry.location
+    assert found.unreachable == [(entry, f"{looked}: Permission denied")]
+    assert (found.missing, found.changed, found.unsettled, found.strays) == ([], [], [], [])
+    assert found.problems == 1
+    assert vault_db.total_changes == changes and vault_bin.entries(vault_db) == [entry]
+    again = vault_bin.check(vault, vault_db)
+    assert (again.unsettled, again.unreachable) == ([] if state == HELD else [entry], [])
+    assert again.problems == 0
+
+
+def cut_short_copy(
+    monkeypatch: pytest.MonkeyPatch, vault: Vault, vault_db: sqlite3.Connection, *, whole: bool
+) -> vault_bin.Entry:
+    """Leave a copy put_bytes was writing, with a path in the folder of the vault's first file,
+    as a crash would: read back whole, or cut short.
+
+    Returns:
+        Its entry, as the crash left it.
+    """
+    folder = file_of(vault, vault_db, message_rows(vault_db)[0]).parent.relative_to(vault.root)
+    with monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "_discard", lambda *args: None)
+        patch.setattr(vault_bin, "fsync_directory", crash)
+        with pytest.raises(Crash):
+            vault_bin.put_bytes(vault, vault_db, note(4), path=f"{folder.as_posix()}/1-4:2,.eml")
+    (cut,) = [each for each in vault_bin.entries(vault_db) if each.written]
+    if not whole:
+        (vault.root / cut.location).write_bytes(note(4)[:10])
+    return cut
+
+
+@pytest.mark.parametrize("mode", [0o000, 0o300], ids=["unsearchable", "unreadable"])
+@pytest.mark.parametrize("where", ["vault", "bin"])
+@pytest.mark.parametrize(
+    "move",
+    ["removal-before", "removal", "restore-before", "restore", "purge", "copy", "copy-partial"],
+)
+def test_check_says_an_entry_cant_be_looked_at_just_when_recovery_leaves_it(
+    move: str,
+    where: str,
+    mode: int,
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """An oracle: whatever move, purge or copy a crash cut short, and whichever cur/ of its this
+    user may not search, or may search but not read, check() counts the entry as one that can't
+    be looked at exactly when the recovery of the next bin operation leaves it as it is, and
+    lists it as unsettled, no problem, when that recovery settles it (#149). A purge, and a
+    removal undone before its rename, flush nothing, so a cur/ that can't be read doesn't stop
+    them; a purge and a copy need nothing of the vault's folder."""
+    row = message_rows(vault_db)[0]
+    if move == "purge":
+        cut = cut_short_purge(monkeypatch, vault, vault_db, row)
+    elif move.startswith("copy"):
+        cut = cut_short_copy(monkeypatch, vault, vault_db, whole=move == "copy")
+    else:
+        cut = cut_short(monkeypatch, vault, vault_db, row, move)
+    directory = (vault.root / (cut.path if where == "vault" else cut.location)).parent
+
+    with out_of_sight(directory, mode):
+        found = vault_bin.check(vault, vault_db)
+        settled = vault_bin.recover(vault, vault_db)
+
+    if settled:
+        assert settled == [cut]
+        assert (found.unsettled, found.unreachable, found.problems) == ([cut], [], 0)
+    else:
+        assert vault_bin.entries(vault_db) == [cut]
+        assert found.unsettled == [] and found.problems == 1
+        assert [each for each, _ in found.unreachable] == [cut]
+    # Which of the cases recovery settles, so that the oracle is seen to cover both outcomes.
+    expected = {
+        ("purge", "vault"): True,
+        ("purge", "bin"): mode == 0o300,
+        ("removal-before", "vault"): mode == 0o300,
+        ("removal-before", "bin"): mode == 0o300,
+        ("copy", "vault"): True,
+        ("copy-partial", "vault"): True,
+    }
+    assert bool(settled) == expected.get((move, where), False)
+
+
+def test_check_names_the_directory_a_recovery_cant_open_to_flush(
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A removal cut short after its rename, in a folder whose cur/ can be searched but not
+    read: its file and its place can be looked at, but the folder can't be opened to flush it,
+    so check() names the folder, which is what the user can put right (#183, #149)."""
+    cut = cut_short(monkeypatch, vault, vault_db, message_rows(vault_db)[0], "removal")
+    folder = (vault.root / cut.path).parent
+
+    with out_of_sight(folder, 0o300):
+        found = vault_bin.check(vault, vault_db)
+
+    relative = folder.relative_to(vault.root).as_posix()
+    assert found.unreachable == [(cut, f"{relative}: Permission denied")]
+
+
+def test_a_held_entry_whose_bytes_cant_be_read_cant_be_looked_at(
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A held entry whose bytes can't be read, as on a failing disk, is neither missing nor
+    changed but can't be looked at, with the system's reason; one whose place fails so too
+    names it (#149)."""
+    first, second = (
+        vault_bin.remove(vault, vault_db, row, now=NOW) for row in message_rows(vault_db)[:2]
+    )
+    hashed = vault_bin.sha256_file
+
+    def failing(path: Path) -> str:
+        if path == vault.root / first.location:
+            raise OSError(errno.EIO, os.strerror(errno.EIO))  # No path: a read that failed.
+        return hashed(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "sha256_file", failing)
+        unreadable(patch, vault.root / BIN / str(second.id), errno.EIO)
+        found = vault_bin.check(vault, vault_db)
+
+    io = os.strerror(errno.EIO)
+    assert found.unreachable == [
+        (first, f"{first.location}: {io}"),
+        (second, f"{BIN}/{second.id}: {io}"),
+    ]
+    assert (found.missing, found.changed, found.problems) == ([], [], 2)
+
+
+def test_check_settles_flushes_moves_and_deletes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """check() only reads (D9, invariant 5): while it looks at a held entry, one a crash left
+    for the next bin operation to settle, and one that can't be looked at, every call that
+    could change the vault or vault.db is a tripwire, and afterwards everything is as it was
+    (#149)."""
+    first, second, third = message_rows(vault_db)
+    held = vault_bin.remove(vault, vault_db, first, now=NOW)
+    moving = cut_short(monkeypatch, vault, vault_db, second, "removal")
+    restoring = cut_short(monkeypatch, vault, vault_db, third, "restore-before")
+    census, before = mail_files(vault), vault_bin.entries(vault_db)
+    changes = vault_db.total_changes
+
+    with out_of_sight(vault.root / BIN / str(restoring.id)), monkeypatch.context() as patch:
+        for name in ("transaction", "fsync_directory", "full_fsync", "_make_directories"):
+            patch.setattr(vault_bin, name, crash)
+        for name in ("_delete", "_prune", "_forget", "_discard", "_end_put", "_end_restore"):
+            patch.setattr(vault_bin, name, crash)
+        for name in ("rename", "replace", "unlink", "rmdir", "link", "mkdir"):
+            patch.setattr(vault_bin.os, name, crash)
+        found = vault_bin.check(vault, vault_db)
+
+    assert (found.unsettled, [each for each, _ in found.unreachable]) == ([moving], [restoring])
+    assert found.missing == found.changed == [] and held in found.entries
+    assert vault_db.total_changes == changes and vault_bin.entries(vault_db) == before
+    assert mail_files(vault) == census
+
+
+@pytest.mark.parametrize("state", [MOVING, RESTORING, PURGING])
+def test_restore_refuses_an_entry_that_cant_be_looked_at_and_says_why(
+    state: str,
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """restore() refuses an entry its recovery left because its place can't be looked at, and
+    changes nothing: the refusal says what the crash cut short, and that the entry can't be
+    looked at. A purge's file was in the bin alone, so its refusal speaks of no other place,
+    and calls it being purged, not moved (#149, and #174's review)."""
+    row = message_rows(vault_db)[0]
+    if state == PURGING:
+        cut = cut_short_purge(monkeypatch, vault, vault_db, row)
+    else:
+        cut = cut_short(
+            monkeypatch, vault, vault_db, row, "removal" if state == MOVING else "restore"
+        )
+    census, before = mail_files(vault), rows(vault_db, "SELECT * FROM messages")
+
+    with out_of_sight(vault.root / BIN / str(cut.id)), pytest.raises(BinError) as refused_so:
+        vault_bin.restore(vault, vault_db, cut.id)
+
+    said = vault_bin.STATE_WORDS[state]
+    where = (
+        "its file in the bin can't be looked at"
+        if state == PURGING
+        else "its file is in neither place or both, or can't be looked at"
+    )
+    assert str(refused_so.value) == (
+        f"entry {cut.id} was {said}, and {where}: see mail-archive doctor"
+    )
+    assert vault_bin.entries(vault_db) == [cut]
+    assert mail_files(vault) == census
+    assert rows(vault_db, "SELECT * FROM messages") == before
 
 
 def test_rebuild_index_leaves_the_bin_alone(
