@@ -257,8 +257,9 @@ mail-archive/
 │       ├── theme.py            dark and light themes, state colors, glyph sets
 │       ├── widgets/            sidebar, message_list (virtual), list_header, search_box,
 │       │                       reader, body (its folds, which the thread and chat views
-│       │                       share), thread (the thread view), explorer (Explorer's bar and
-│       │                       its tree, virtual), status_bar
+│       │                       share), thread (the thread view, and the reader's scroll bar
+│       │                       for a long conversation), explorer (Explorer's bar and its
+│       │                       tree, virtual), status_bar
 │       └── screens/            help, links, source, attachments, settings, add_account, view
 │                               (a saved view's form), removal, bin (the vault bin), writing (the
 │                               folder picker and a delete's question); later bulk, compose, chat,
@@ -1400,6 +1401,21 @@ message from a label folder only removes the label, so the mail stays in All Mai
     and a step that lays out every card moves the median, if not the slowest. A card's folds
     stay as the user left them while its conversation shows, through the card being hidden
     and shown again; opened afresh, the conversation has them all closed.
+  - **Scroll bar (#134).** For a conversation of more than 21 messages, the reader's scroll
+    bar stands for all of them, not for the cards shown (`ConversationBar`, in Textual's bar's
+    place): its thumb's size is the share of the messages in view, a row at least, and its
+    place is where they are among them, as the cards in view say each time it is drawn.
+    Dragging the thumb, or clicking the bar, which puts the thumb's middle there, takes the view
+    to the message at that place, as far into its card as the place says, in one move: where
+    the cards shown are those the view there would show, it scrolls there; else it shows the
+    21 around the message in their place, as at first, rather than 5 more at a time. A drag that
+    reaches the bar's first or last row goes to that end. The view goes once a frame at most, to
+    the last place asked for, and isn't held there, so a read of the mail keeps what is in view.
+    The mouse wheel and the keys scroll as before, and a conversation of 21 at most, which has
+    a card for each message, has Textual's own bar. Textual draws the frame that lays out
+    changed cards before the view can be put in place, after it: so a move of the thumb, or a
+    step that changes the cards shown, also scrolls at once to where the card will be, each card
+    taken to be as tall as its message's card was, or as the cards on average.
 - **Progress appears in the status bar, never as a modal.** Toasts use Textual's `notify`.
 
 ### 6.2 Keys

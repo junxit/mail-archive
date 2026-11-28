@@ -27,12 +27,17 @@ where it is (:meth:`ReaderPane.keep_place`). A long conversation has cards only 
 messages near what is in view, and more are shown as the view nears either end of them (#114).
 A ``j`` or ``k`` step shows and hides the cards that scrolling to its message would, and
 scrolls there, in the frame that draws the step, so that it lays the cards out once at most
-(#133).
+(#133). The pane's scroll bar stands for all of a long conversation's messages
+(:class:`~mail_archive.tui.widgets.thread.ConversationBar`): dragging its thumb, or clicking
+it, takes the view to the messages at that place in one move (#134). A step or a move that
+changes the cards shown also scrolls at once to where its card will be, so that the frame that
+lays them out shows them about in place.
 
 Every string from mail is drawn through ``one_line()`` or ``safe_text()`` as Rich ``Text``,
 never as markup (D20).
 """
 
+from bisect import bisect_right
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import tzinfo
@@ -44,6 +49,7 @@ from rich.style import Style
 from rich.text import Text
 from textual.containers import VerticalScroll
 from textual.geometry import Size
+from textual.scrollbar import ScrollBar
 from textual.widget import Widget
 from textual.widgets import Static
 
@@ -65,7 +71,15 @@ from mail_archive.tui.screens.source import SourceScreen, source_lines
 from mail_archive.tui.text import NO_SENDER, banner, count, full_date, mailbox, one_line, subject
 from mail_archive.tui.theme import STATE_COLORS, UNICODE, Glyphs, color
 from mail_archive.tui.widgets.body import MessageBody
-from mail_archive.tui.widgets.thread import BATCH, SHOWN_CARDS, MessageCard, ThreadView
+from mail_archive.tui.widgets.thread import (
+    BAR_UNITS,
+    BATCH,
+    SHOWN_CARDS,
+    ConversationBar,
+    MessageCard,
+    Span,
+    ThreadView,
+)
 
 #: Where the copy shown came from, for the banner.
 ORIGINS = {
@@ -111,6 +125,23 @@ class Problem:
 
     message: str
     offline: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Measured:
+    """How the thread view's cards were laid out, to scroll to where one is to be before they
+    are laid out again (#134).
+
+    Attributes:
+        top: Where the thread view's own content starts in the pane's content.
+        rows: How many rows each card took, the space below it counted, by its message's kind
+            and id.
+        average: How many rows a card took on average.
+    """
+
+    top: int
+    rows: dict[tuple[int, int], int]
+    average: float
 
 
 class ReaderPane(VerticalScroll):
@@ -174,6 +205,9 @@ class ReaderPane(VerticalScroll):
         self._scrolling = False
         self._covering = False  # Whether _cover() is to run after the next refresh.
         self._showing = False  # Whether show_thread() is laying out cards and their place.
+        self._going = False  # Whether _go() is to run after the next refresh (#134).
+        self._target: float | None = None  # Where along the scroll bar _go() takes the view.
+        self._thread_view: ThreadView | None = None
         self._details: Details | None = None
         self._folder: str | None = None
 
@@ -194,6 +228,7 @@ class ReaderPane(VerticalScroll):
         yield Static(Text(), id="reader-attachments")
         thread = ThreadView(glyphs=self.glyphs, tz=self._tz, id="reader-thread")
         thread.display = False
+        self._thread_view = thread
         yield thread
 
     # --- What it shows ----------------------------------------------------------------------
@@ -445,6 +480,7 @@ class ReaderPane(VerticalScroll):
             return False
         view = self.query_one("#reader-thread", ThreadView)
         shown = (view.first, len(view.cards))
+        measured = self._measure(view)
         card = view.step(delta)
         if card is None:
             return False
@@ -462,6 +498,8 @@ class ReaderPane(VerticalScroll):
         self.current = card.row
         self._current_opened()
         self._draw_banner()
+        if moved:  # So that the frame that lays the cards out shows the card about in place.
+            self._scroll_ahead(measured, view, view.current)
         # With the same cards shown, nothing has moved: the card is where it was laid out.
         self._scroll_to_card(card, at_once=not moved)
         return True
@@ -515,6 +553,7 @@ class ReaderPane(VerticalScroll):
         self.current = None
         self._opened = {}
         self._held = self._anchor = None
+        self._target = None  # Where the bar was dragged, in that conversation (#134).
         for each in ("#reader-links", "#reader-attachments"):
             self.query_one(each).display = True
 
@@ -567,8 +606,9 @@ class ReaderPane(VerticalScroll):
     @property
     def placing(self) -> bool:
         """Whether the pane has yet to put the text in view back where it was, after a change
-        that is still being laid out, or to show the thread view's cards around it (#114)."""
-        return self._placing or self._covering
+        that is still being laid out, to show the thread view's cards around it (#114), or to
+        take the view where its scroll bar was dragged (#134)."""
+        return self._placing or self._covering or self._going
 
     def _place_later(self) -> None:
         """Put the text in view back where it was, once what changed is laid out."""
@@ -717,6 +757,198 @@ class ReaderPane(VerticalScroll):
                 self._anchor = self._held
             self._place_later()
         self._cover_later()
+
+    # --- The scroll bar (#134) ----------------------------------------------------------------
+
+    @property
+    def vertical_scrollbar(self) -> ScrollBar:
+        """The pane's vertical scroll bar, made the first time it is asked for, as Textual makes
+        its own: a :class:`~mail_archive.tui.widgets.thread.ConversationBar`, which stands for a
+        long conversation's messages, and is Textual's own bar otherwise.
+
+        Returns:
+            The bar.
+        """
+        if self._vertical_scrollbar is None:
+            bar = ConversationBar(self._span, self._go_to, thickness=self.scrollbar_size_vertical)
+            bar.display = False
+            self._vertical_scrollbar = bar
+            self.app._start_widget(self, bar)  # As Textual's own property starts its bars.
+        return self._vertical_scrollbar
+
+    def _span(self) -> Span | None:
+        """Where the view is among a long conversation's messages, for the scroll bar to stand
+        for: the place of the message whose card is at the top of the view, with how far into
+        its card, and how many messages are in view, measured in the cards laid out.
+
+        None for one message, for a conversation of :data:`SHOWN_CARDS` messages at most, all of
+        whose cards the view shows, so that Textual's bar stands for them as it is, and while the
+        cards aren't laid out.
+        """
+        view = self._thread_view
+        if view is None or not self.in_conversation or len(view.rows) <= SHOWN_CARDS:
+            return None
+        top = self.scroll_y
+        start = self._spot(view, top)
+        end = self._spot(view, top + self.scrollable_content_region.height)
+        if start is None or end is None:
+            return None
+        return Span(start, max(end - start, 1 / BAR_UNITS), len(view.rows))
+
+    def _spot(self, view: ThreadView, y: float) -> float | None:
+        """Where a row of the pane's content is among the conversation's messages: the place of
+        the message whose card it is in, and how far into the card as a fraction, the space
+        below the card counted in it. Above the cards, the first card's place; below them, past
+        the last one's. None while the cards aren't laid out."""
+        top = self._content_y(view)
+        if top is None or not view.cards:
+            return None
+        inside = y - top - view.styles.gutter.top
+        index = bisect_right(view.cards, inside, key=_card_y) - 1
+        if index < 0:
+            return float(view.first)
+        box = self._card_box(view, index)
+        if box is None:
+            return None
+        card_top, height = box
+        return view.first + index + min(1.0, (y - card_top) / height)
+
+    def _card_box(self, view: ThreadView, index: int) -> tuple[int, int] | None:
+        """Where a card shown is in the pane's content, and how many rows it takes with the
+        space below it, down to the next card; None while it isn't laid out."""
+        cards = view.cards
+        region = cards[index].virtual_region
+        top = self._content_y(view)
+        if top is None or not region.height:
+            return None
+        if index + 1 < len(cards):
+            height = cards[index + 1].virtual_region.y - region.y
+        else:
+            height = region.height + cards[index].styles.margin.bottom
+        if height <= 0:
+            return None
+        return top + view.styles.gutter.top + region.y, height
+
+    def _go_to(self, ratio: float) -> None:
+        """Take the view to a place along a long conversation, as its scroll bar's thumb is
+        dragged there or the bar clicked there: once the screen has been drawn again, so that
+        however many times the mouse moves before then, the view goes once, to the last place.
+
+        Args:
+            ratio: Where along the bar: 0 at its top, for the first message, to 1 at its bottom,
+                for the last.
+        """
+        self._target = min(1.0, max(0.0, ratio))
+        if not self._going:
+            self._going = True
+            self.call_after_refresh(self._go)
+
+    def _go(self) -> None:
+        """Take the view where :meth:`_go_to` was last asked to, in one move.
+
+        A place along the bar is a message's place, and how far into its card, among those the
+        top of the view can be at; at the bar's top, the top of the pane, and at its bottom,
+        the end of the conversation. Where the cards shown are those that the view there would
+        show (:meth:`_changes_at`), it scrolls there. Else the view shows the cards around the
+        message in place of those shown, as many as it shows at first
+        (:meth:`ThreadView.show`), rather than more at a time as it nears them; and once they
+        are laid out, the message's card is put where the place says, the view scrolled about
+        there at once (:meth:`_scroll_ahead`).
+
+        Nothing is held there: the view is where the user took it, as when scrolled, so that a
+        read of the mail keeps what is in view rather than the current message (#165).
+        """
+        self._going = False
+        ratio, self._target = self._target, None
+        view = self._thread_view
+        span = self._span()
+        if ratio is None or view is None or span is None:
+            return
+        spot = ratio * (span.total - span.size)
+        place, into = (span.total - 1, 0.0) if ratio >= 1 else (int(spot), spot - int(spot))
+        self._held = self._anchor = None
+        y = self._view_at(view, place, into, ratio)
+        changes = self._changes_at(view, y) if y is not None else None
+        if y is not None and changes is not None and not any(changes):
+            self.scroll_to(y=y, animate=False, immediate=True)
+            return
+        measured = self._measure(view)
+        view.show(view.rows, view.current, near=place)
+        self._fill_shown()
+        if ratio <= 0:  # Nothing above the cards moves as they are laid out.
+            self.scroll_home(animate=False, immediate=True)
+            return
+        card = view.cards[place - view.first]
+        self._anchor = (card, -self._scroll_ahead(measured, view, place, into))
+        self._place_later()
+
+    def _view_at(self, view: ThreadView, place: int, into: float, ratio: float) -> int | None:
+        """Where the top of the view is to be, in the pane's content, for a place along the
+        conversation's scroll bar (:meth:`_go`), by the cards laid out: None while the message
+        has no card laid out."""
+        if not view.first <= place < view.first + len(view.cards):
+            return None
+        box = self._card_box(view, place - view.first)
+        if box is None:
+            return None
+        end = round(self.max_scroll_y)
+        if ratio <= 0:
+            return 0
+        if ratio >= 1:
+            return end
+        top, height = box
+        return min(end, round(top + into * height))
+
+    def _measure(self, view: ThreadView) -> Measured | None:
+        """How the thread view's cards are laid out, for :meth:`_scroll_ahead`: None while they
+        aren't."""
+        cards = view.cards
+        top = self._content_y(view)
+        regions = [card.virtual_region for card in cards]
+        if top is None or not cards or not all(region.height for region in regions):
+            return None
+        ends = [region.y for region in regions[1:]]
+        ends.append(regions[-1].bottom + cards[-1].styles.margin.bottom)
+        rows = {
+            (card.row.kind, card.row.id): end - region.y
+            for card, region, end in zip(cards, regions, ends, strict=True)
+        }
+        return Measured(top + view.styles.gutter.top, rows, (ends[-1] - regions[0].y) / len(cards))
+
+    def _scroll_ahead(
+        self, measured: Measured | None, view: ThreadView, place: int, into: float = 0.0
+    ) -> int:
+        """Scroll at once to where a message's card is to be once the cards now shown are laid
+        out, by how the cards were laid out before they changed (#134): each card as tall as its
+        message's was, and one whose message had none as tall as they were on average.
+
+        Textual draws the frame that lays the cards out before the card can be put in its place
+        exactly, after it: scrolled now, that frame shows the cards about where they go, and
+        just where they go while their messages' cards were laid out, rather than where the view
+        was.
+
+        Args:
+            measured: How the cards were laid out (:meth:`_measure`).
+            view: The thread view, its cards changed.
+            place: The message's place among the rows.
+            into: How far into the card the top of the view is to be, as a fraction of it.
+
+        Returns:
+            How many rows into the card that is, as the view scrolled; 0 when it didn't.
+        """
+        if measured is None:
+            return 0
+        y = measured.top + view.lead
+        for card in view.cards[: place - view.first]:
+            y += measured.rows.get((card.row.kind, card.row.id), measured.average)
+        card = view.cards[place - view.first]
+        rows = round(into * measured.rows.get((card.row.kind, card.row.id), measured.average))
+        self._scrolling = True
+        try:
+            self.scroll_to(y=round(y) + rows, animate=False, immediate=True)
+        finally:
+            self._scrolling = False
+        return rows
 
     @property
     def links(self) -> tuple[Link, ...]:
@@ -971,6 +1203,11 @@ class ReaderPane(VerticalScroll):
         self.app.call_from_thread(
             self.app.push_screen, SourceScreen(lines, loaded.rendered.headers.subject)
         )
+
+
+def _card_y(card: MessageCard) -> int:
+    """Where a card's top is in the thread view's layout, for finding a row's card (#134)."""
+    return card.virtual_region.y
 
 
 def _problem_text(problem: Problem) -> Text:

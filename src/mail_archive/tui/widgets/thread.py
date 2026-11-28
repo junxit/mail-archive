@@ -25,6 +25,11 @@ The folds the user opens in a card stay open while its conversation shows, throu
 being hidden and shown again, or given another message's place: the view keeps them by
 message, and forgets those of the messages it no longer shows.
 
+The reader's scroll bar stands for the whole of a conversation longer than :data:`SHOWN_CARDS`
+(#134), though few of its messages have cards: a :class:`ConversationBar`, whose thumb's size is
+the share of the messages in view, and whose place is where they are among them. Dragged, or
+clicked, it takes the view to the messages at that place, their cards shown in one move.
+
 A card keeps its body's widgets while the reader opens the conversation's other messages, so
 opening one more costs only its own card. The cards are kept from one conversation to the next
 too: the next conversation's messages go in them, each body in the widgets of the one before,
@@ -37,14 +42,17 @@ Every string from mail is drawn through ``one_line()`` or ``safe_text()`` as Ric
 never as markup (D20).
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import tzinfo
-from typing import Any
+from typing import Any, NamedTuple
 
+from rich.console import RenderableType
 from rich.style import Style
 from rich.text import Text
+from textual import events
 from textual.containers import Vertical
 from textual.css.query import NoMatches
+from textual.scrollbar import ScrollBar
 from textual.widget import AwaitMount, Widget
 from textual.widgets import Static
 
@@ -72,6 +80,11 @@ BATCH = 5
 #: How many cards the view shows before it hides those far out of view (#114): as many as it
 #: shows at first, since the more shown, the more each step's layout walks (#133).
 SHOWN_CARDS = 2 * AROUND + 1
+
+#: How many of the units Textual's scroll bar renderer counts in make one message, for the
+#: conversation's scroll bar (#134): the renderer takes whole numbers, and a thumb's place and
+#: size are fractions of a message.
+BAR_UNITS = 1000
 
 
 class MessageCard(Vertical):
@@ -574,6 +587,14 @@ class ThreadView(Vertical):
         place = self.current - self.first
         return self.cards[place] if 0 <= place < len(self.cards) else None
 
+    @property
+    def lead(self) -> int:
+        """How many rows the line above the cards takes, with the space below it, as it is to be
+        laid out (#134): none while every message above has a card."""
+        if not self.first:
+            return 0
+        return (self._above.virtual_region.height or 1) + self._above.styles.margin.bottom
+
     def step(self, delta: int) -> MessageCard | None:
         """Make the next message current, or the one before for a negative number, its card
         shown if it wasn't (:meth:`reveal`). Past :data:`SHOWN_CARDS` and a :data:`BATCH`
@@ -601,3 +622,149 @@ class ThreadView(Vertical):
         card = self.cards[place - self.first]
         card.mark(True)
         return card
+
+
+class Span(NamedTuple):
+    """Where the view is among a long conversation's messages, as its scroll bar shows it
+    (#134).
+
+    Attributes:
+        start: Where the messages in view start: the place of the message whose card is at the
+            top of the view, and how far into its card the view's top is, as a fraction.
+        size: How many messages are in view, in the same fractions.
+        total: How many messages the conversation holds.
+    """
+
+    start: float
+    size: float
+    total: int
+
+    @property
+    def place(self) -> float:
+        """Where the thumb is along the bar: 0 at its top, for the first message, to 1 at its
+        bottom, for the last."""
+        room = self.total - self.size
+        return min(1.0, max(0.0, self.start / room)) if room > 0 else 0.0
+
+
+class ConversationBar(ScrollBar):
+    """The reader's vertical scroll bar: for a conversation longer than :data:`SHOWN_CARDS`, it
+    stands for all of its messages, though only those near what is in view have cards (#134).
+
+    Its thumb's size is the share of the messages in view, and its place is where they are
+    among them, as the pane measures them in the cards in view (a :class:`Span`) each time the
+    bar is drawn. Dragging the thumb, or clicking the bar, tells the pane where along the bar to
+    take the view: the thumb follows the mouse, and a click puts the thumb's middle where the bar
+    was clicked. While the pane has no span, as for one message, the bar is Textual's own.
+
+    Attributes:
+        drawn: The span the bar was last drawn for; None while it is Textual's own.
+    """
+
+    def __init__(
+        self,
+        span: Callable[[], Span | None],
+        go_to: Callable[[float], None],
+        *,
+        thickness: int = 1,
+    ) -> None:
+        """Make the bar.
+
+        Args:
+            span: Where the view is among the conversation's messages, as the frame being drawn
+                lays them out; None while the bar is to be Textual's own.
+            go_to: Take the view to a place along the bar, from 0 at its top to 1 at its bottom.
+            thickness: How wide it is, in cells.
+        """
+        super().__init__(vertical=True, name="vertical", thickness=thickness)
+        self._span = span
+        self._go_to = go_to
+        self.drawn: Span | None = None  # The span the bar was last drawn for.
+        # Where a drag of the thumb began: the mouse's row on the screen, the thumb's place along
+        # the bar, and how many rows it travels; None while the bar is Textual's own.
+        self._grab: tuple[float, float, float] | None = None
+        self._pressed = 0  # The row of the bar the mouse was last pressed on.
+
+    def _render_bar(self, scrollbar_style: Style) -> RenderableType:
+        """Draw the thumb for the pane's span, or as Textual does while there is none."""
+        span = self.drawn = self._span()
+        if span is None:
+            return super()._render_bar(scrollbar_style)
+        virtual = round(span.total * BAR_UNITS)
+        window = min(virtual - 1, max(1, round(span.size * BAR_UNITS)))
+        return self.renderer(
+            virtual_size=virtual,
+            window_size=window,
+            position=min(span.start * BAR_UNITS, virtual - window),
+            thickness=self.thickness,
+            vertical=True,
+            style=scrollbar_style,
+        )
+
+    def _room(self, span: Span) -> float:
+        """How many rows the thumb travels along the bar: the bar's, less the thumb's own, at
+        least one row, as Textual's renderer draws it."""
+        height = self.size.height
+        return height - max(1.0, span.size / span.total * height)
+
+    def _on_mouse_down(self, event: events.MouseDown) -> None:
+        """Note the row the bar is pressed on, for a click there to take the view to."""
+        self._pressed = event.y
+
+    def _on_mouse_capture(self, event: events.MouseCapture) -> None:
+        """Note where a drag of the thumb begins; Textual's handler, next, grabs the thumb."""
+        span = self.drawn
+        if span is None:
+            self._grab = None
+        else:
+            self._grab = (event.mouse_position.y, span.place, self._room(span))
+
+    def _on_mouse_release(self, event: events.MouseRelease) -> None:
+        """Forget the drag; Textual's handler, next, lets go of the thumb."""
+        self._grab = None
+
+    def _on_mouse_move(self, event: events.MouseMove) -> None:
+        """Take the view to where the thumb is dragged: as far along the bar as the mouse has
+        moved since the drag began, and to an end of the conversation once the mouse reaches
+        that end of the bar, since a thumb's top can be a fraction of a row from the cell the
+        mouse grabbed it by. While the bar is Textual's own, Textual's handler, next, scrolls
+        as for any scroll bar."""
+        if not self.grabbed or self._grab is None or self.drawn is None:
+            return
+        began, place, room = self._grab
+        y = event.pointer_screen_y
+        if y < began and y < self.region.y + 1:
+            self._go_to(0.0)
+        elif y > began and y >= self.region.bottom - 1:
+            self._go_to(1.0)
+        elif room > 0:
+            self._go_to(place + (y - began) / room)
+        event.prevent_default()
+        event.stop()
+
+    def action_scroll_up(self) -> None:
+        """Take the view to where the bar was clicked, above the thumb; while the bar is
+        Textual's own, up a page, as Textual's does."""
+        if not self._click():
+            super().action_scroll_up()
+
+    def action_scroll_down(self) -> None:
+        """Take the view to where the bar was clicked, below the thumb; while the bar is
+        Textual's own, down a page, as Textual's does."""
+        if not self._click():
+            super().action_scroll_down()
+
+    def _click(self) -> bool:
+        """Take the view to where the bar was clicked, the thumb's middle there, unless the bar
+        is Textual's own or the thumb is held.
+
+        Returns:
+            Whether it went.
+        """
+        span = self.drawn
+        if span is None or self.grabbed:
+            return False
+        room = self._room(span)
+        thumb = self.size.height - room
+        self._go_to((self._pressed + 0.5 - thumb / 2) / room if room > 0 else 0.0)
+        return True

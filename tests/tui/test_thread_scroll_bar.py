@@ -1,0 +1,316 @@
+"""The thread view's scroll bar (#134), driven with Pilot: the reader's bar stands for every
+message of a long conversation, though the view shows cards only for those near what is in view
+(#114). Its thumb's size is the share of the messages in view, and its place is where they are
+among them; dragged, or clicked, it takes the view to the messages at that place in one move,
+with no more cards shown than #114 allows.
+
+The mailbox is #114's (:mod:`tests.tui.test_long_conversations`): a note on its own, newest, and
+conversations of 300 and 100 messages, whose cards are all as tall.
+"""
+
+import dataclasses
+import math
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from textual.pilot import Pilot
+from textual.screen import Screen
+
+from mail_archive.backends import Backends
+from mail_archive.tui.app import MailArchiveApp
+from mail_archive.tui.widgets.reader import ReaderPane
+from mail_archive.tui.widgets.thread import SHOWN_CARDS, ConversationBar, ThreadView
+from tests.tui.helpers import SIZE, screen_text, settle
+from tests.tui.test_conversations import app_of, made_backends
+from tests.tui.test_long_conversations import (
+    LONG,
+    SLOWEST,
+    below_top,
+    conversation_at,
+    current_card,
+    long_server,
+    opened,
+    stepped,
+    thread_view,
+    ui_thread_timed,
+)
+
+#: The 150th message's place among the 300.
+MIDDLE = 149
+
+#: A terminal tall enough that the thumb is several rows: about 9 messages in view.
+TALL = (120, 100)
+
+
+@pytest.fixture
+def long_mailbox(tmp_path: Path) -> Iterator[Backends]:
+    """#114's mailbox, with the conversation of 300 messages.
+
+    Yields:
+        Its backends.
+    """
+    yield made_backends(tmp_path / "long", long_server())
+
+
+def bar_of(app: MailArchiveApp) -> ConversationBar:
+    """The reader's vertical scroll bar."""
+    bar = app.query_one(ReaderPane).vertical_scrollbar
+    assert isinstance(bar, ConversationBar)
+    return bar
+
+
+def thumb(app: MailArchiveApp) -> list[int]:
+    """The rows of the reader's scroll bar that its thumb is drawn in, from the bar's top: those
+    whose cells grab the thumb when pressed, as Textual draws them."""
+    bar = bar_of(app)
+    return [
+        row
+        for row in range(bar.size.height)
+        if app.screen.get_style_at(bar.region.x, bar.region.y + row).meta.get("@mouse.down")
+        == "grab"
+    ]
+
+
+def in_view(app: MailArchiveApp) -> float:
+    """How many messages are in view, counted in the cards' layout: the share of each card in
+    view, the space below it counted in it."""
+    reader, view = app.query_one(ReaderPane), thread_view(app)
+    height = reader.scrollable_content_region.height
+    tops = [below_top(app, card) for card in view.cards]
+    ends = [*tops[1:], tops[-1] + view.cards[-1].outer_size.height + 1]
+    shares = (
+        max(0, min(height, end) - max(0, top)) / (end - top)
+        for top, end in zip(tops, ends, strict=True)
+    )
+    return sum(shares)
+
+
+def counted(monkeypatch: pytest.MonkeyPatch, name: str) -> list[int]:
+    """Count the calls of one of the thread view's methods, such as ``show``.
+
+    Returns:
+        The count, in a list, which the calls update.
+    """
+    calls = [0]
+    method = getattr(ThreadView, name)
+
+    def call(view: ThreadView, *args: Any, **options: Any) -> Any:
+        calls[0] += 1
+        return method(view, *args, **options)
+
+    monkeypatch.setattr(ThreadView, name, call)
+    return calls
+
+
+def frames(monkeypatch: pytest.MonkeyPatch, app: MailArchiveApp) -> list[tuple[int, int, int]]:
+    """Record each frame the screen draws from now on: where the reader is scrolled to, and the
+    thread view's first card and how many it shows, as drawn.
+
+    Returns:
+        The frames, in a list that each frame drawn adds to.
+    """
+    drawn: list[tuple[int, int, int]] = []
+    draw = Screen._compositor_refresh
+    reader, view = app.query_one(ReaderPane), thread_view(app)
+
+    def record(screen: Screen) -> None:
+        drawn.append((round(reader.scroll_y), view.first, len(view.cards)))
+        draw(screen)
+
+    monkeypatch.setattr(Screen, "_compositor_refresh", record)
+    return drawn
+
+
+async def drag(pilot: Pilot[None], start: int, end: int) -> None:
+    """Drag the reader's scroll bar from one of its rows to another, and wait until the app is
+    done with what that set off."""
+    bar = bar_of(pilot.app)
+    await pilot.mouse_down(bar, offset=(0, start))
+    await pilot.hover(bar, offset=(0, end))
+    await pilot.mouse_up(bar, offset=(0, end))
+    await settle(pilot)
+
+
+@pytest.mark.parametrize("size", [SIZE, TALL], ids=["40 rows", "100 rows"])
+async def test_at_its_150th_message_the_thumb_sits_mid_bar_its_size_the_share_in_view(
+    long_mailbox: Backends, size: tuple[int, int]
+) -> None:
+    """Opened at its 150th message of 300, the conversation's thumb sits near the middle of the
+    bar, where the 150th of 300 is, and its size is the share of the messages in view, one row
+    at least, as Textual draws a thumb: about a third of a row's share on a terminal of 40
+    rows, so one row, and about three rows on one of 100."""
+    app = app_of(long_mailbox)
+    async with app.run_test(size=size) as pilot:
+        await settle(pilot, seconds=30)
+        await opened(pilot, conversation_at(app, LONG))
+        reader = app.query_one(ReaderPane)
+        assert reader.step(MIDDLE - (LONG - 1))
+        await settle(pilot)
+        assert below_top(app, current_card(app, MIDDLE)) == 0  # The 150th at the top.
+        height = bar_of(app).size.height
+        shown = in_view(app)
+        size_in_rows = max(1.0, shown / LONG * height)
+        top = (height - size_in_rows) * MIDDLE / (LONG - shown)
+        rows = thumb(app)
+        said = f"thumb {rows}, {shown:.1f} in view, a bar of {height}"
+        assert rows == list(range(rows[0], rows[-1] + 1)), said
+        assert abs(rows[0] - top) <= 1, said
+        assert math.ceil(size_in_rows) <= len(rows) <= math.ceil(size_in_rows) + 1, said
+        assert abs(rows[0] + len(rows) / 2 - height / 2) <= 2, said  # Near the middle.
+
+
+async def test_dragging_the_thumb_to_the_top_shows_the_first_message_and_to_the_bottom_the_last(
+    long_mailbox: Backends, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dragged from the bottom of the bar, where the newest message puts it, to the top, the
+    thumb takes the view to the top of the conversation, its first message's card in view, in
+    one move: the cards around it shown at once in place of those before, none a few at a time,
+    and every frame drawn since at the top. Dragged back to the bottom, it shows the last
+    message's card, as far down as the view goes, in one move too: every frame since with the
+    last cards, the first of them as far down as the cards before them went, which is up to
+    3 rows short, since the cards at the top had no line above them."""
+    app = app_of(long_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        await opened(pilot, conversation_at(app, LONG))
+        reader, view = app.query_one(ReaderPane), thread_view(app)
+        last = bar_of(app).size.height - 1
+        assert thumb(app) == [last]
+        shows, extends = counted(monkeypatch, "show"), counted(monkeypatch, "extend")
+        drawn = frames(monkeypatch, app)
+        newest = (round(reader.scroll_y), view.first, len(view.cards))
+        await drag(pilot, last, 0)
+        assert view.first == 0 and reader.scroll_y == 0 and len(view.cards) == SHOWN_CARDS
+        assert 0 <= below_top(app, view.cards[0]) < reader.scrollable_content_region.height
+        assert "Message 0 of the harbor plans." in "\n".join(screen_text(app))
+        assert thumb(app) == [0]
+        assert shows == [1] and extends == [0]
+        assert {frame for frame in drawn if frame != newest} == {(0, 0, SHOWN_CARDS)}, drawn
+        drawn.clear()
+        await drag(pilot, 0, last)
+        assert view.first + len(view.cards) == LONG and len(view.cards) == SHOWN_CARDS
+        assert reader.scroll_y == reader.max_scroll_y
+        assert "Message 299 of the harbor plans." in "\n".join(screen_text(app))
+        assert thumb(app) == [last]
+        assert shows == [2] and extends == [0]
+        end = round(reader.scroll_y)
+        since = [frame for frame in drawn if frame[1] != 0]
+        assert since[-1] == newest == (end, LONG - SHOWN_CARDS, SHOWN_CARDS), drawn
+        assert all(frame[1:] == newest[1:] and end - 3 <= frame[0] for frame in since), drawn
+
+
+async def test_however_far_the_thumb_is_dragged_it_follows_the_mouse_with_few_cards_shown(
+    long_mailbox: Backends, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dragged a row at a time from the bottom of the bar to its top and back, the thumb
+    follows the mouse, the view at the messages it stands for, and the view shows no more cards
+    than #114 allows, SHOWN_CARDS; no callback of the UI thread's takes over 50 ms (#29's
+    bound), with garbage collection held off as #29's test holds it."""
+    app = app_of(long_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        await opened(pilot, conversation_at(app, LONG))
+        view = thread_view(app)
+        bar = bar_of(app)
+        last = bar.size.height - 1
+        await pilot.mouse_down(bar, offset=(0, last))
+        with ui_thread_timed(monkeypatch) as timings:
+            for row in [*range(last - 1, -1, -1), *range(1, last + 1)]:
+                await pilot.hover(bar, offset=(0, row))
+                await settle(pilot)
+                assert row in thumb(app), (row, thumb(app))
+                assert len(view.cards) <= SHOWN_CARDS, row
+        await pilot.mouse_up(bar, offset=(0, last))
+        await settle(pilot)
+        assert not timings.slowest or max(timings.slowest)[0] < SLOWEST, timings.worst()
+
+
+async def test_a_click_on_the_bar_takes_the_view_there_in_one_move(
+    long_mailbox: Backends, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Clicked, the bar takes the view to the messages at the place clicked, the thumb's middle
+    there, in one move, as dragging the thumb there does; clicked at its top, to the top. For a
+    message on its own, the bar is Textual's own, which stands for what the pane holds."""
+    app = app_of(long_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        long = conversation_at(app, LONG)
+        await opened(pilot, long)
+        reader, view, bar = app.query_one(ReaderPane), thread_view(app), bar_of(app)
+        room = bar.size.height - 1  # The rows the thumb travels: it is a row.
+        middle = bar.size.height // 2
+        shows, extends = counted(monkeypatch, "show"), counted(monkeypatch, "extend")
+        await pilot.click(bar, offset=(0, middle))
+        await settle(pilot)
+        assert middle in thumb(app) and shows == [1] and extends == [0]
+        span = bar.drawn
+        assert span is not None
+        assert abs(span.start - middle / room * (LONG - span.size)) < 1, span
+        top = next(card for card in view.cards if below_top(app, card) >= 0)
+        assert view.rows.index(top.row) == math.ceil(span.start)  # Its card in view.
+        await pilot.click(bar, offset=(0, 0))
+        await settle(pilot)
+        assert view.first == 0 and reader.scroll_y == 0 and thumb(app) == [0]
+        await opened(pilot, 0)  # The note, on its own.
+        assert bar.drawn is None
+
+
+async def test_a_read_of_the_mail_after_a_drag_keeps_the_messages_in_view(
+    long_mailbox: Backends,
+) -> None:
+    """Dragged to the middle, the view isn't held at a card, as a step holds the current one:
+    read again with the same messages, as after a sync, it stays where it is; read with one
+    fewer, as after the oldest was deleted elsewhere, it keeps the card in view where it was,
+    rather than going back to the current message, the newest (#165)."""
+    app = app_of(long_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        await opened(pilot, conversation_at(app, LONG))
+        reader, view = app.query_one(ReaderPane), thread_view(app)
+        bar = bar_of(app)
+        await drag(pilot, bar.size.height - 1, bar.size.height // 2)
+        card = next(card for card in view.cards if below_top(app, card) >= 0)
+        offset, scrolled = below_top(app, card), reader.scroll_y
+        assert reader.row is not None
+        row = dataclasses.replace(reader.row)
+        members = [dataclasses.replace(each) for each in reader.members]  # Oldest first.
+        reader.show_conversation(row)
+        await reader.show_thread(row, members)
+        await settle(pilot)
+        assert reader.scroll_y == scrolled
+        again = dataclasses.replace(row, members=row.members[1:])
+        reader.show_conversation(again)
+        await reader.show_thread(again, members[1:])
+        await settle(pilot)
+        kept = view.card(card.row)
+        assert kept is not None and below_top(app, kept) == offset
+        assert view.current == LONG - 2 and view.current_card is None  # The newest, not shown.
+
+
+async def test_a_step_that_shows_cards_above_draws_its_first_frame_in_place(
+    long_mailbox: Backends, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """k steps from the newest of the 300 messages show cards above the view every fifth step
+    or so; each step draws every frame with the view where the step leaves it, rather than a
+    first one at the scroll from before the cards showed, put right a frame later (#114's and
+    #133's known limit): the view scrolls at once to where the card is to be."""
+    app = app_of(long_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        await opened(pilot, conversation_at(app, LONG))
+        reader, view = app.query_one(ReaderPane), thread_view(app)
+        await pilot.press("l")
+        await settle(pilot)
+        drawn = frames(monkeypatch, app)
+        shown_above = 0
+        for place in reversed(range(LONG - 41, LONG - 1)):
+            drawn.clear()
+            first = view.first
+            await stepped(app, "k", place)
+            await settle(pilot)
+            shown_above += view.first < first
+            here = (round(reader.scroll_y), view.first, len(view.cards))
+            assert set(drawn) <= {here}, (place, drawn, here)
+        assert shown_above >= 5

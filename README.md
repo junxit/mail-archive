@@ -244,8 +244,10 @@ The TUI:
     message. Opening and closing folds, or messages arriving as they open, never moves the
     text you are reading. A long conversation shows the messages near the one you are
     reading, and more as you scroll or step toward them; a line above and below says how
-    many more there are. The folds you open stay open while the conversation shows, however
-    far you go from them; it opens afresh with them closed.
+    many more there are. Its scroll bar stands for all of its messages: drag the thumb, or
+    click the bar, to go straight to the messages at that place. The folds you open stay open
+    while the conversation shows, however far you go from them; it opens afresh with them
+    closed.
   - Every string from the mail is shown as plain text: escape sequences and control characters
     can't recolor or move anything in your terminal.
 - **The scope switch** (`z`) picks which of a folder's messages show: **All**, each once;
