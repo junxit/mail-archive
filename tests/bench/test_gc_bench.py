@@ -44,7 +44,7 @@ TICKETS = ("start", "open", "left")
 TARGET = 0.015
 
 #: The most of the app as it was before #115 that a full collection may take once the long
-#: conversation has been read through, which makes the most cards, measured in the same job.
+#: conversation has been read through, which fills the most cards, measured in the same job.
 #:
 #: A bound in milliseconds can't hold this moment. Over 30 bench jobs from 2026-11-18 to
 #: 2026-11-24 the same measurement ran from 15.7 to 52.3 ms as CI's runners varied, and the

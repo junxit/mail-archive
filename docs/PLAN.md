@@ -1189,14 +1189,27 @@ message from a label folder only removes the label, so the mail stays in All Mai
   measured in the pane's own layout, which scrolling doesn't move. The chat view (#22) shows the
   same rows and bodies.
   - **Cards near the view (#114).** Only the messages near what is in view have cards: at
-    first, 10 on either side of the current one, and 10 more at a time where what is in view
-    comes within a screen of either end of them, the text in view staying where it is. A
-    line above the cards and one below say how many messages have none. Past 40 cards, those
-    more than two screens out of view are hidden, and kept for the messages to come. Each
-    body that arrives is laid out with the cards shown, not with every card of the
-    conversation, so opening one costs about the same for each message, however long it is.
-    `j` and `k` reach every message, showing a card for one that has none; scrolled home,
-    the view shows cards from the first message on.
+    first, 21 around the current one, 10 on either side where there are as many, and 5 more
+    at a time where what is in view comes within a screen of either end of them, the text in
+    view staying where it is. A line above the cards and one below say how many messages
+    have none. Past 21 cards, those more than two screens out of view are hidden, and kept
+    for the messages to come. Each body that arrives is laid out with the cards shown, not
+    with every card of the conversation, so opening one costs about the same for each
+    message, however long it is. `j` and `k` reach every message, showing a card for one
+    that has none; scrolled home, the view shows cards from the first message on.
+  - **Steps (#133).** A `j` or `k` step draws the two cards' marks again without laying
+    anything out, and the banner only when it changes, and scrolls in the frame that draws
+    them; the cards that scrolling there would show or hide are shown and hidden in that
+    frame too, so a step lays the cards out once at most. The first window is as many cards
+    as the view shows at most, so that stepping from near an end, as from the newest
+    message, reuses cards rather than shows more: a card shown from hidden costs more than
+    one reused. The first time the view shows a long conversation, it makes as many cards
+    as stepping through one shows at once, the rest hidden, since a card made in a step
+    takes frames of its own to lay out.
+    `tests/bench/test_thread_bench.py` bounds each step through 300 messages at 50 ms of the
+    UI thread's time, all that it sets off counted. A card's folds stay as the user left them
+    while its conversation shows, through the card being hidden and shown again; opened
+    afresh, the conversation has them all closed.
 - **Progress appears in the status bar, never as a modal.** Toasts use Textual's `notify`.
 
 ### 6.2 Keys

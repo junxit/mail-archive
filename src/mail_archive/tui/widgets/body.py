@@ -39,9 +39,16 @@ def body_text(text: str) -> Text:
     return Text(safe_text(text).expandtabs(8))
 
 
-def _block_widget(block: Block) -> Static:
-    """The widget that shows a block: its text, or a fold, closed."""
-    return Static(body_text(block.text), classes="text") if block.fold is None else FoldView(block)
+def _block_widget(block: Block, opened: bool = False) -> Static:
+    """The widget that shows a block: its text, or a fold, closed unless it is to be open."""
+    if block.fold is None:
+        return Static(body_text(block.text), classes="text")
+    return FoldView(block, opened=opened)
+
+
+def _is_open(opened: Sequence[bool], number: int) -> bool:
+    """Whether the fold of a number, counted from 0, is to be open: those past the end are not."""
+    return number < len(opened) and opened[number]
 
 
 def fold_label(block: Block) -> str:
@@ -64,16 +71,17 @@ class FoldView(Static):
     FoldView { color: $text-muted; }
     """
 
-    def __init__(self, block: Block, **options: Any) -> None:
-        """Make a fold, closed.
+    def __init__(self, block: Block, *, opened: bool = False, **options: Any) -> None:
+        """Make a fold, closed unless it is to be open.
 
         Args:
             block: The fold, from :func:`~mail_archive.core.mime.fold`.
+            opened: Whether its lines show.
             **options: Textual's widget options.
         """
         super().__init__(**options)
         self.block = block
-        self.opened = False
+        self.opened = opened
         self.update(self._content())
 
     def toggle(self, opened: bool | None = None) -> None:
@@ -85,14 +93,16 @@ class FoldView(Static):
         self.opened = not self.opened if opened is None else opened
         self.update(self._content())
 
-    def show(self, block: Block) -> None:
-        """Show another fold, closed, as the body's next message has one where this is.
+    def show(self, block: Block, *, opened: bool = False) -> None:
+        """Show another fold, closed unless it is to be open, as the body's next message has
+        one where this is.
 
         Args:
             block: The fold.
+            opened: Whether its lines show.
         """
         self.block = block
-        self.toggle(False)
+        self.toggle(opened)
 
     def _content(self) -> Text:
         """The fold's line, then its lines when it is open."""
@@ -120,53 +130,73 @@ class MessageBody(Vertical):
     MessageBody > Static { margin-bottom: 1; }
     """
 
-    def __init__(self, blocks: Sequence[Block], **options: Any) -> None:
+    def __init__(
+        self, blocks: Sequence[Block], *, opened: Sequence[bool] = (), **options: Any
+    ) -> None:
         """Lay out a body.
 
         Args:
             blocks: Its blocks, from :func:`~mail_archive.core.mime.fold`.
+            opened: Whether each of its folds is to be open, in order; those past the end are
+                closed.
             **options: Textual's widget options.
         """
         super().__init__(**options)
         self.blocks = tuple(blocks)
+        self._opened = tuple(opened)
 
     def compose(self) -> Any:
-        """Lay out each block: text as it is, a fold closed.
+        """Lay out each block: text as it is, a fold closed unless it is to be open.
 
         Yields:
             A widget per block.
         """
+        folds = 0
         for block in self.blocks:
-            yield _block_widget(block)
+            yield _block_widget(block, _is_open(self._opened, folds))
+            folds += block.fold is not None
 
-    def show(self, blocks: Sequence[Block]) -> None:
+    def show(self, blocks: Sequence[Block], *, opened: Sequence[bool] = ()) -> None:
         """Show another message's blocks. The widgets of the blocks before are kept where the
         next has the same kind of block, text or fold, so that going from message to message
         doesn't make and remove widgets each time.
 
         Args:
             blocks: Its blocks, from :func:`~mail_archive.core.mime.fold`.
+            opened: Whether each of its folds is to be open, in order; those past the end are
+                closed.
         """
         self.blocks = tuple(blocks)
+        self._opened = tuple(opened)
         children = list(self.children)
-        kept = 0
+        kept = folds = 0
         for child, block in zip(children, self.blocks, strict=False):
             if isinstance(child, FoldView) != (block.fold is not None):
                 break
             if isinstance(child, FoldView):
-                child.show(block)
+                child.show(block, opened=_is_open(self._opened, folds))
+                folds += 1
             elif isinstance(child, Static):
                 child.update(body_text(block.text))
             kept += 1
         if len(children) > kept:
             self.remove_children(children[kept:])
-        if len(self.blocks) > kept:
-            self.mount_all(_block_widget(block) for block in self.blocks[kept:])
+        made = []
+        for block in self.blocks[kept:]:
+            made.append(_block_widget(block, _is_open(self._opened, folds)))
+            folds += block.fold is not None
+        if made:
+            self.mount_all(made)
 
     @property
     def folds(self) -> list[FoldView]:
         """The folds, in order."""
         return list(self.query(FoldView))
+
+    @property
+    def opened(self) -> tuple[bool, ...]:
+        """Whether each fold is open, in order."""
+        return tuple(fold.opened for fold in self.folds)
 
     def toggle_folds(self) -> bool:
         """Open every fold, or close them all once all are open.
