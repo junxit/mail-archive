@@ -683,7 +683,7 @@ async def test_left_in_a_view_the_screen_is_painted_while_its_search_runs(
     def held(*args: Any) -> Any:
         threads.append(threading.current_thread())
         searching.set()
-        go_on.wait(10)
+        go_on.wait(60)
         return real(*args)
 
     def painted() -> bool:
@@ -693,8 +693,8 @@ async def test_left_in_a_view_the_screen_is_painted_while_its_search_runs(
     app = app_on(demo_mailbox)
     try:
         async with app.run_test(size=SIZE) as pilot:
-            await until(pilot, searching.is_set, "the view's search to start", seconds=10)
-            await until(pilot, painted, "the screen to be painted", seconds=10)
+            await until(pilot, searching.is_set, "the view's search to start")
+            await until(pilot, painted, "the screen to be painted")
             text = "\n".join(screen_text(app))
             assert "All Inboxes" in text and "Personal" in text and "Work" in text
             assert app.query_one("#list-pane").border_title == "Starred"
