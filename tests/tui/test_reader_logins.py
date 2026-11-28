@@ -9,11 +9,17 @@ changed password ends the refusal; archived and cached mail open all the while, 
 
 Each test builds a small demo of its own, and stands in for reading passwords and logging in
 with tests/tui/test_live.py's :class:`~tests.tui.test_live.Logins`, which counts the logins.
+
+One login of an account goes to its server at a time (#156): the reader's, begun while a
+watcher's is on its way, waits for that one's answer on its thread worker, while the screen goes
+on, and a password read, as in a keychain prompt, holds up no login but its own.
 """
 
 import dataclasses
 import inspect
 import logging
+import threading
+import time
 from contextlib import closing
 from pathlib import Path
 from typing import NoReturn
@@ -21,9 +27,11 @@ from typing import NoReturn
 import pytest
 
 from mail_archive import cli
-from mail_archive.core import imap_adapter, listing
+from mail_archive.config import Account
+from mail_archive.core import imap_adapter, listing, ui_state
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
 from mail_archive.core.listing import Row, Scope
+from mail_archive.core.live import Watching
 from mail_archive.core.opening import Origin, Unavailable, locate
 from mail_archive.core.state import Place, attach_vault
 from mail_archive.core.vault import open_vault
@@ -34,7 +42,7 @@ from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.widgets.reader import ReaderPane
 from mail_archive.tui.widgets.status_bar import StatusBar
 from tests.conftest import DEMO_SEED
-from tests.core.test_logins import candidates
+from tests.core.test_logins import candidates, watched
 from tests.messages import note
 from tests.tui.helpers import SIZE, app_on, settle
 from tests.tui.test_actions import to_folder
@@ -374,3 +382,152 @@ def test_no_frame_of_a_failed_reader_login_holds_the_password(
         for name, value in frame.f_locals.items():
             held = [text for text in shown if text in repr(value)]
             assert not held, f"{frame.f_code.co_name}() holds it in {name}"
+
+
+# --- One login in flight (#156) ------------------------------------------------------------------
+
+#: What the reader says while a message comes from the server.
+FETCHING = "Fetching from the server…"
+
+
+def left_in(demo: DemoMailbox, account: str, folder: str) -> None:
+    """Leave a demo's UI state in a folder, as a run that ended there does, so that the app
+    starts in it (D19): with its watchers' logins, as the app starts, and the reader's first."""
+    with closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        ui_state.keep_folder(cache, account, folder)
+
+
+async def in_folder(app: MailArchiveApp, account: str, name: str) -> None:
+    """Wait until the app shows a folder's rows, read, without waiting for it to settle, which
+    it doesn't while a message is still being opened."""
+
+    def shown() -> bool:
+        folder, messages = app.folder, app.query_one(MessageList)
+        return (
+            folder is not None
+            and (folder.account, folder.name) == (account, name)
+            and messages.rows > 0
+            and messages.row_at(0) is not None  # The count comes before the rows.
+        )
+
+    await until(shown, f"{account}'s {name} in the list")
+
+
+def shows(reader: ReaderPane, key: Key) -> bool:
+    """Whether the reader shows a message, though a refresh may have read its row again."""
+    row = reader.row
+    return row is not None and (row.kind, row.id) == key
+
+
+async def fetching(app: MailArchiveApp, key: Key) -> ReaderPane:
+    """Move the list's cursor to a message, and wait until the reader says it is fetching it
+    from the server.
+
+    Returns:
+        The reader.
+    """
+    reader = app.query_one(ReaderPane)
+    rows = rows_shown(app)
+    index = next(n for n, row in enumerate(rows) if row is not None and (row.kind, row.id) == key)
+    app.query_one(MessageList).move_to(index)
+    await until(lambda: shows(reader, key) and FETCHING in says(app), "the reader fetching it")
+    return reader
+
+
+class Gate:
+    """Holds work's watcher's logins at the server, once it has them and before their answer,
+    until the test lets them go: a background login on its way.
+
+    Attributes:
+        reached: Set once one is held.
+        opened: Set to let them go.
+    """
+
+    def __init__(self) -> None:
+        """Make the gate, shut."""
+        self.reached = threading.Event()
+        self.opened = threading.Event()
+
+    def hold(self, account: Account) -> None:
+        """Hold a login of work's watcher, on its thread, until the test lets it go."""
+        if account.id == "work" and threading.current_thread().name == "live:work":
+            self.reached.set()
+            assert self.opened.wait(30), "the test never let work's watcher's login go"
+
+
+async def test_a_watchers_login_on_its_way_sends_the_password_once_and_holds_up_no_key(
+    demo: DemoMailbox,
+) -> None:
+    """As the app starts in work's INBOX, work's watcher's login, with the password the server
+    refuses, is held at the server when a message of work's that is only there is opened: the
+    reader says it is fetching it, while its login waits for the watcher's answer rather than
+    send the password too, and the UI thread is free: keys answer at once, and the status bar,
+    which asks whether an account is refused, says that personal's connection dropped. Once the
+    server refuses the watcher's login, the reader says the login was refused, from that one
+    answer: one login of work's, and its refusal said once (#156)."""
+    left_in(demo, "work", "INBOX")
+    logins, gate = Logins(demo, refused="work"), Gate()
+    logins.hold = gate.hold
+    app = live_app(demo, backends=logins.backends())
+    assert app.live is not None
+    live = app.live
+    live.first_backoff = 60.0  # Personal, once dropped, stays offline while the test looks.
+    turns = watched(app.logins.refused)
+    async with app.run_test(size=SIZE) as pilot:
+        status = app.query_one(StatusBar)
+        try:
+            await until(gate.reached.is_set, "work's watcher's login at the server")
+            await in_folder(app, "work", "INBOX")
+            key = listed(app, Place.SERVER_ONLY)[0]
+            await fetching(app, key)
+            await until(turns.waiting.is_set, "the reader's login waiting for the watcher's")
+            messages = app.query_one(MessageList)
+            for step in ("j", "k"):
+                cursor = messages.cursor
+                pressed = time.monotonic()
+                await pilot.press(step)
+                await until(lambda c=cursor: messages.cursor != c, f"{step} to move")
+                assert time.monotonic() - pressed < 1
+            await until(lambda: isinstance(live._states.get("personal"), Watching), "an IDLE")
+            personal = demo.servers["personal"]
+            personal.fail("idle")
+            personal.add_message("INBOX", note(907))  # Ends the IDLE; the next one drops.
+            await until(lambda: status.live == "Personal offline", "personal offline")
+            reader = await fetching(app, key)
+            assert logins.tried("work") == [REFUSED]  # The watcher's alone, held.
+        finally:
+            gate.opened.set()
+        await until(lambda: refused_here(reader), "the reader's word of the refusal")
+        await until(lambda: "sync" not in app.jobs, "the first sync")
+        await pilot.pause()
+        assert logins.tried("work") == [REFUSED]
+        assert refusals(app) == [WORK_REFUSED]
+        assert status.live == "Work: login refused"
+
+
+async def test_opening_mail_doesnt_wait_for_a_watchers_password_read(demo: DemoMailbox) -> None:
+    """While work's watcher waits for work's password, as in a keychain prompt nobody has
+    answered, a message of work's that is only on the server opens, through the reader's own
+    login: each login reads its password before it waits for its turn, so a prompt holds up
+    only the login that asked for it (#156)."""
+    left_in(demo, "work", "INBOX")
+    asked, answered = threading.Event(), threading.Event()
+
+    def read(account: Account) -> str:
+        if account.id == "work" and threading.current_thread().name == "live:work":
+            asked.set()
+            assert answered.wait(30), "the test never answered the prompt"
+        return ""  # The demo's servers ask for none.
+
+    app = live_app(demo, backends=dataclasses.replace(demo.backends, read_password=read))
+    async with app.run_test(size=SIZE):
+        status = app.query_one(StatusBar)
+        try:
+            await until(asked.is_set, "work's watcher in the prompt")
+            await in_folder(app, "work", "INBOX")
+            reader = await open_row(app, listed(app, Place.SERVER_ONLY)[0])
+            assert reader.loaded is not None and reader.loaded.opened.origin is Origin.SERVER
+            assert status.live != "live"  # Work's watcher is still in the prompt.
+        finally:
+            answered.set()
+        await until(lambda: status.live == "live", "work watched, once the prompt is answered")

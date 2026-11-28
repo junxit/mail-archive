@@ -3,24 +3,37 @@ changes or a login is asked to try again; and nothing of a password is kept but 
 in memory, which no repr, error or traceback shows (D16).
 
 Work that writes before it connects asks first, with ``refuses()``, which makes no login (#151).
+
+One login per account goes to the server at a time (#156): a second, begun meanwhile, waits for
+the first's answer and takes its refusal for its own, so that a wrong password goes once. The
+tests hold a login open at the server with an event, rather than sleeping, and see the second
+wait through the condition it waits on.
 """
 
 import base64
 import hashlib
 import hmac
+import threading
+import time
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from functools import partial
 from types import FrameType
 
 import pytest
 
-from mail_archive.core.imap import ImapLoginError, ImapSession
-from mail_archive.core.logins import LoginRefused, Refusal, RefusedLogins
+from mail_archive.core import imap_adapter
+from mail_archive.core.imap import ImapConnectionError, ImapLoginError, ImapSession
+from mail_archive.core.logins import LOGIN_WAIT, LoginRefused, Refusal, RefusedLogins
 from mail_archive.credentials import CredentialError
 from mail_archive.demo.fake_server import FakeImapServer
 
 #: The password the server refuses, and the one it takes. Neither is real.
 REFUSED = "refused-" + "Qx7mP2"  # noqa: S105
 TAKEN = "taken-" + "Lw4tK9"  # noqa: S105
+
+#: What the server says as it refuses a password.
+REASON = "imap.example.test refused the login: [AUTHENTICATIONFAILED] no"
 
 
 class Server:
@@ -29,6 +42,10 @@ class Server:
     Attributes:
         unavailable: What it says as it fails every login only for now, as when its check of
             logins is down; None while it checks them.
+        gate: While set to an event that isn't set, each login is held at the server, before its
+            answer, until the event is: as by a server slow to answer, or one that hangs.
+        reached: Set once a login is held at the gate.
+        most: The most logins it has had under way at once.
     """
 
     def __init__(self) -> None:
@@ -37,15 +54,61 @@ class Server:
         self.logins: list[str] = []
         self.refuses = {REFUSED}
         self.unavailable: str | None = None
+        self.gate: threading.Event | None = None
+        self.reached = threading.Event()
+        self.most = 0
+        self._under_way = 0
+        self._lock = threading.Lock()
 
     def open_session(self, password: str) -> ImapSession:
         """Log in with a password, or refuse it, as a server would."""
-        self.logins.append(password)
-        if self.unavailable is not None:
-            raise ImapLoginError(f"imap.example.test refused the login: {self.unavailable}")
-        if password in self.refuses:
-            raise ImapLoginError("imap.example.test refused the login: [AUTHENTICATIONFAILED] no")
-        return self.fake.connect()
+        with self._lock:
+            self.logins.append(password)
+            self._under_way += 1
+            self.most = max(self.most, self._under_way)
+        try:
+            if self.gate is not None:
+                self.reached.set()
+                assert self.gate.wait(10), "the test never let the login go"
+            if self.unavailable is not None:
+                raise ImapLoginError(f"imap.example.test refused the login: {self.unavailable}")
+            if password in self.refuses:
+                raise ImapLoginError(REASON)
+            return self.fake.connect()
+        finally:
+            del password  # As the app's own opener does: out of the traceback's frame (D16).
+            with self._lock:
+                self._under_way -= 1
+
+
+class Turns(threading.Condition):
+    """The condition that a :class:`RefusedLogins` tells the end of a login's turn through, as
+    the test watches it: so that a test knows a login waits for another's answer, without
+    sleeping.
+
+    Attributes:
+        waiting: Set once a login waits for another's answer.
+    """
+
+    def __init__(self, lock: threading.Lock) -> None:
+        """Watch a condition on the refused logins' own lock."""
+        super().__init__(lock)
+        self.waiting = threading.Event()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        """Wait, as the condition does, once it has said that a login waits."""
+        self.waiting.set()
+        return super().wait(timeout)
+
+
+def watched(refused: RefusedLogins) -> Turns:
+    """Watch the turns of a :class:`RefusedLogins`'s logins.
+
+    Returns:
+        What tells when a login waits for another's answer.
+    """
+    turns = refused._ended = Turns(refused._lock)
+    return turns
 
 
 def reading(password: str) -> Callable[[], str]:
@@ -272,3 +335,277 @@ def test_no_frame_of_asking_holds_the_password_after_it(monkeypatch: pytest.Monk
     shown = candidates(refused, REFUSED)
     for value in kept[0].f_locals.values():
         assert not any(text in repr(value) for text in shown)
+
+
+# --- One login in flight (#156) ------------------------------------------------------------------
+
+
+def refusal_of(future: Future[ImapSession]) -> LoginRefused:
+    """The refusal that a login on another thread raised.
+
+    Raises:
+        AssertionError: If it raised something else, or nothing.
+    """
+    error = future.exception(10)
+    assert isinstance(error, LoginRefused), repr(error)
+    return error
+
+
+def test_two_logins_at_once_send_a_wrong_password_once() -> None:
+    """Two logins of an account begun at the same moment with a password its server refuses, as
+    the reader's and a watcher's are as the app starts, make one login to the server: the second
+    waits for the first's answer, then takes the same refusal without logging in, and the
+    refusal is reported once (#156)."""
+    changes: list[Refusal] = []
+    refused, server = RefusedLogins(changes.append), Server()
+    turns = watched(refused)
+    server.gate = threading.Event()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(refused.log_in, "work", reading(REFUSED), server.open_session)
+        assert server.reached.wait(10)
+        second = pool.submit(refused.log_in, "work", reading(REFUSED), server.open_session)
+        assert turns.waiting.wait(10), "the second login didn't wait for the first's answer"
+        assert server.logins == [REFUSED]
+        server.gate.set()
+        answers = [refusal_of(first), refusal_of(second)]
+    assert server.logins == [REFUSED] and server.most == 1
+    assert [answer.tried for answer in answers] == [True, False]
+    assert [str(answer) for answer in answers] == [REASON, REASON]  # The same refusal.
+    assert changes == [Refusal("work", REASON)] and "work" in refused
+
+
+def test_a_login_that_tries_again_takes_a_refusal_it_waited_for() -> None:
+    """ctrl+r's login, which tries even a password the server refused, takes the refusal of a
+    login that was on its way to the server as it began, rather than send the password a second
+    time; one begun once nothing is on its way tries the password again, as ever (#156)."""
+    changes: list[Refusal] = []
+    refused, server = RefusedLogins(changes.append), Server()
+    turns = watched(refused)
+    server.gate = threading.Event()
+    again = partial(refused.log_in, "work", reading(REFUSED), server.open_session, again=True)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(refused.log_in, "work", reading(REFUSED), server.open_session)
+        assert server.reached.wait(10)
+        second = pool.submit(again)
+        assert turns.waiting.wait(10)
+        server.gate.set()
+        answers = [refusal_of(first), refusal_of(second)]
+    assert [answer.tried for answer in answers] == [True, False]
+    assert server.logins == [REFUSED] and len(changes) == 1
+    with pytest.raises(LoginRefused) as later:
+        again()
+    assert later.value.tried and server.logins == [REFUSED, REFUSED] and len(changes) == 2
+
+
+def test_a_login_passed_over_doesnt_wait_for_one_on_its_way() -> None:
+    """While ctrl+r's login tries a refused password again, another login with that password is
+    passed over at once, as before, without waiting for the answer (#156)."""
+    refused, server = RefusedLogins(), Server()
+    with pytest.raises(LoginRefused):
+        refused.log_in("work", reading(REFUSED), server.open_session)
+    turns = watched(refused)
+    server.gate = threading.Event()
+    again = partial(refused.log_in, "work", reading(REFUSED), server.open_session, again=True)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            trying = pool.submit(again)
+            assert server.reached.wait(10)
+            with pytest.raises(LoginRefused) as passed:
+                refused.log_in("work", reading(REFUSED), server.open_session)
+            assert not passed.value.tried and not turns.waiting.is_set()
+        finally:
+            server.gate.set()
+        assert refusal_of(trying).tried
+    assert server.logins == [REFUSED, REFUSED]
+
+
+def test_a_right_password_logs_both_logins_in_each_with_its_own_session() -> None:
+    """With a password the server takes, the second of two logins begun at once waits for the
+    first's answer, then logs in itself: two logins, one after the other, each with a session of
+    its own, which both stay open (#156)."""
+    refused, server = RefusedLogins(), Server()
+    turns = watched(refused)
+    server.gate = threading.Event()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(refused.log_in, "work", reading(TAKEN), server.open_session)
+        assert server.reached.wait(10)
+        second = pool.submit(refused.log_in, "work", reading(TAKEN), server.open_session)
+        assert turns.waiting.wait(10)
+        assert server.logins == [TAKEN]
+        server.gate.set()
+        sessions = [first.result(10), second.result(10)]
+    assert server.logins == [TAKEN, TAKEN] and server.most == 1
+    assert sessions[0] is not sessions[1]
+    for session in sessions:
+        assert session.examine("INBOX").exists == 0
+    for session in sessions:
+        session.logout()
+
+
+def test_a_login_with_another_password_isnt_answered_by_the_refusal() -> None:
+    """A login begun with another password than the one on its way to be refused, as once the
+    keychain holds a new one, waits its turn, then logs in with its own, which ends the refusal
+    (#156)."""
+    changes: list[Refusal] = []
+    refused, server = RefusedLogins(changes.append), Server()
+    turns = watched(refused)
+    server.gate = threading.Event()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(refused.log_in, "work", reading(REFUSED), server.open_session)
+        assert server.reached.wait(10)
+        second = pool.submit(refused.log_in, "work", reading(TAKEN), server.open_session)
+        assert turns.waiting.wait(10)
+        server.gate.set()
+        assert refusal_of(first).tried
+        with second.result(10):
+            pass
+    assert server.logins == [REFUSED, TAKEN] and server.most == 1
+    assert changes == [Refusal("work", REASON), Refusal("work", None)] and "work" not in refused
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ImapLoginError("imap.example.test refused the login: [UNAVAILABLE] Try again later."),
+        ImapConnectionError("couldn't connect to imap.example.test:993: timed out"),
+    ],
+    ids=["for now", "unreachable"],
+)
+def test_an_answer_that_isnt_a_refusal_lets_the_next_login_go(error: Exception) -> None:
+    """When the login on its way fails only for now, or never reaches the server, the one that
+    waited for it isn't refused: it logs in, with a session of its own, once the first has
+    ended (#156)."""
+    refused, server = RefusedLogins(), Server()
+    turns = watched(refused)
+    gate, reached = threading.Event(), threading.Event()
+
+    def failing(password: str) -> ImapSession:
+        del password
+        reached.set()
+        assert gate.wait(10), "the test never let the login go"
+        raise error
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(refused.log_in, "work", reading(TAKEN), failing)
+        assert reached.wait(10)
+        second = pool.submit(refused.log_in, "work", reading(TAKEN), server.open_session)
+        assert turns.waiting.wait(10)
+        assert server.logins == []
+        gate.set()
+        assert first.exception(10) is error
+        with second.result(10):
+            pass
+    assert server.logins == [TAKEN] and "work" not in refused
+
+
+def test_a_login_that_hangs_holds_another_no_longer_than_its_own_timeout() -> None:
+    """While a login hangs at the server, another of the same account waits for its answer no
+    longer than its own timeout, the refused logins' wait, then fails as a login the server
+    didn't answer does, without being sent. Another account's login goes meanwhile, and once
+    the first has its answer, the account's logins go as before (#156)."""
+    refused, server, other = RefusedLogins(wait=0.5), Server(), Server()
+    server.gate = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            hung = pool.submit(refused.log_in, "work", reading(TAKEN), server.open_session)
+            assert server.reached.wait(10)
+            began = time.monotonic()
+            with pytest.raises(ImapConnectionError, match="another login in 0.5 seconds"):
+                refused.log_in("work", reading(TAKEN), server.open_session)
+            took = time.monotonic() - began
+            assert 0.4 < took < 3, f"held {took:.1f} s by the login that hangs"
+            with refused.log_in("personal", reading(TAKEN), other.open_session):
+                pass
+            assert server.logins == [TAKEN] and other.logins == [TAKEN]
+        finally:
+            server.gate.set()
+        with hung.result(10):
+            pass
+    with refused.log_in("work", reading(TAKEN), server.open_session):
+        pass
+    assert server.logins == [TAKEN, TAKEN]
+
+
+def test_a_login_waits_for_another_as_long_as_for_its_server() -> None:
+    """By default a login waits for another's answer as long as it would wait for its server:
+    the IMAP adapter's timeout (#156)."""
+    assert LOGIN_WAIT == imap_adapter.DEFAULT_TIMEOUT
+    assert RefusedLogins().wait == LOGIN_WAIT
+
+
+def test_a_login_under_way_holds_up_no_question_and_no_other_account() -> None:
+    """While a login is held at the server, whether its account is refused, refuses() and the
+    repr answer at once, as the TUI's status bar asks on its UI thread, and another account's
+    login goes to its server: the wait for a turn holds the refused logins' lock no longer than
+    a look (#156)."""
+    refused, server, other = RefusedLogins(), Server(), Server()
+    server.gate = threading.Event()
+
+    def ask() -> tuple[bool, str, bool]:
+        return "work" in refused, repr(refused), refused.refuses("work", reading(REFUSED))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            held = pool.submit(refused.log_in, "work", reading(REFUSED), server.open_session)
+            assert server.reached.wait(10)
+            assert pool.submit(ask).result(5) == (False, "<RefusedLogins: 0 refused>", False)
+            with refused.log_in("personal", reading(TAKEN), other.open_session):
+                pass
+        finally:
+            server.gate.set()
+        assert refusal_of(held).tried
+    assert "work" in refused and other.logins == [TAKEN]
+
+
+def test_a_password_read_holds_up_no_other_login() -> None:
+    """A login that waits for its password, as in a keychain prompt nobody has answered, holds
+    up no other login of the account, which goes to the server meanwhile: each reads its
+    password before it waits for a turn. Answered with the password that the other's login had
+    refused, it makes no login of its own (#156)."""
+    changes: list[Refusal] = []
+    refused, server = RefusedLogins(changes.append), Server()
+    asked, answered = threading.Event(), threading.Event()
+
+    def prompt() -> str:
+        asked.set()
+        assert answered.wait(10), "the test never answered the prompt"
+        return REFUSED
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            prompted = pool.submit(refused.log_in, "work", prompt, server.open_session)
+            assert asked.wait(10)
+            with pytest.raises(LoginRefused) as error:
+                refused.log_in("work", reading(REFUSED), server.open_session)
+            assert error.value.tried and server.logins == [REFUSED]
+        finally:
+            answered.set()
+        assert not refusal_of(prompted).tried
+    assert server.logins == [REFUSED] and changes == [Refusal("work", REASON)]
+
+
+def test_no_frame_or_turn_of_a_login_that_waited_holds_the_password() -> None:
+    """A login that gave up waiting for another's answer leaves the password, and its digest, in
+    no frame that its traceback keeps, and chains no other error; nor does what is kept of the
+    account's logins, its last answered, hold either (#156, D16)."""
+    refused, server = RefusedLogins(wait=0.1), Server()
+    server.gate = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            held = pool.submit(refused.log_in, "work", reading(REFUSED), server.open_session)
+            assert server.reached.wait(10)
+            with pytest.raises(ImapConnectionError) as error:
+                refused.log_in("work", reading(REFUSED), server.open_session)
+        finally:
+            server.gate.set()
+        assert refusal_of(held).tried
+    assert error.value.__cause__ is None and error.value.__context__ is None
+    kept = [one for one in frames(error.value) if one.f_code.co_name in ("log_in", "_take_turn")]
+    assert [one.f_code.co_name for one in kept] == ["log_in", "_take_turn"]
+    values = [value for frame in kept for value in frame.f_locals.values()]
+    assert refused._answered and not refused._turns
+    for turn in refused._answered.values():
+        values += [getattr(turn, name) for name in turn.__slots__]
+    shown = candidates(refused, REFUSED)
+    for value in values:
+        assert not any(text in repr(value) for text in shown), repr(value)

@@ -326,6 +326,10 @@ The TUI:
   archive counts too: from then on, the syncs on their own don't log in to the account either.
   A server that says the failure is only for now (`[UNAVAILABLE]`), as when its check of
   logins is down, hasn't refused the login: syncs on their own go on trying it.
+  Nor does a wrong password go twice as the TUI starts: one login per account goes to its
+  server at a time, and one begun meanwhile, such as the message you open while the account's
+  live updates log in, waits for that one's answer; a refusal answers both. Keys answer
+  meanwhile, and the message says it is fetching from the server.
   Of the refused password, the TUI keeps only a keyed digest, in memory, while it runs.
 - **Up to date.** Every two seconds the TUI looks for changes another process made, such as a
   `mail-archive sync` in another terminal, and shows them, the cursor staying on its message.
