@@ -176,11 +176,12 @@ The TUI:
   each message where it lives and marked under that with its account's color (a muted one for a
   retired account). Its counts add the inboxes' up. Search results and saved views mark their
   messages the same way.
-- **Where you left it.** The TUI opens in the last folder you opened: All Inboxes and saved views
-  aren't kept, so after them it opens the folder before them. Moving the sidebar's cursor onto
-  an account's own row opens the folder you last used in that account, the cursor staying on the
-  row. Both are kept in `cache.db` on this machine; with none kept, the TUI opens the first
-  INBOX.
+- **Where you left it.** The TUI opens where you left it: All Inboxes, a saved view, which runs
+  again to show what it finds now, or else the last folder you opened. A view deleted since
+  opens that folder instead, and so does `Esc` from a view the TUI opened in. Moving the
+  sidebar's cursor onto an account's own row opens the folder you last used in that account,
+  the cursor staying on the row. All of this is kept in `cache.db` on this machine; with none
+  kept, the TUI opens the first INBOX.
 - **Saved views** are named searches, listed under Views in the sidebar: the cursor on one
   shows what its query finds now, as a search does, and it runs again as mail comes in. You
   start with Needs reply (`is:needs-reply after:30d`), Starred (`is:starred`) and Attachments
@@ -935,7 +936,7 @@ Logs go to the `logs/` folder of the app data directory:
 
 | Path | What it holds |
 |---|---|
-| `cache.db` | Each account's folders and the headers of their messages: senders, subjects, dates, flags and Gmail labels; only the size and Message-ID of a message whose headers can't be read. The sha256 of each message sync fetched to match archived mail by its bytes, so it never fetches one twice. The search index over them and over the text of archived mail, with the headers of each archived file. The index takes about four times the text it holds: for generated mail, about 70 MiB for the bodies of 30,000 archived messages and 20 MiB for the headers of 50,000; long real mail takes more. The TUI's state on this machine: the scope switch, the folder you last used in each account, and Explorer's mode and place in each folder, as you left them. SQLite, in WAL mode |
+| `cache.db` | Each account's folders and the headers of their messages: senders, subjects, dates, flags and Gmail labels; only the size and Message-ID of a message whose headers can't be read. The sha256 of each message sync fetched to match archived mail by its bytes, so it never fetches one twice. The search index over them and over the text of archived mail, with the headers of each archived file. The index takes about four times the text it holds: for generated mail, about 70 MiB for the bodies of 30,000 archived messages and 20 MiB for the headers of 50,000; long real mail takes more. The TUI's state on this machine: the scope switch, the folder you last used in each account, All Inboxes or the saved view you left it in, and Explorer's mode and place in each folder, as you left them. SQLite, in WAL mode |
 | `bodies/` | The On Demand cache: each message the reader fetched from a server, one file each, named by a hash, readable by you alone. The least recently read go first once it holds `body_cache_mb` (500 MB by default). It is never a vault copy: mail only here is server only |
 | `locks/<account>.lock` | One empty file per account, which a running sync locks so that no second sync of that account starts |
 | `locks/vault-<id>.lock` | One empty file per vault, which `archive`, `doctor` and `rebuild-index` lock while they run |

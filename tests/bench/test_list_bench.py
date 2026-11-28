@@ -1,7 +1,8 @@
 """Benchmarks for the message list (#7): a page of a 100,000-message folder renders in under
 16 ms (D15), memory doesn't grow with the folder however far the list scrolls, and with a warm
-cache the main screen is painted in under a second (D15). And for Explorer (#11), which browses
-the same folder: its year level shows in under 100 ms.
+cache the main screen is painted in under a second (D15), whether the app was left in the
+folder, in All Inboxes or in a saved view (#132). And for Explorer (#11), which browses the
+same folder: its year level shows in under 100 ms.
 
 CI's bench job runs them (``uv run pytest -m bench``), over the corpus that
 :mod:`tests.bench.list_corpus` builds: one folder of 100,000 generated messages.
@@ -33,7 +34,7 @@ import pytest
 from textual import events
 
 from mail_archive.config import load_config
-from mail_archive.core import explorer, listing
+from mail_archive.core import explorer, listing, ui_state, views
 from mail_archive.core import search as search_module
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
 from mail_archive.core.explorer import Mode
@@ -43,6 +44,7 @@ from mail_archive.core.vault import open_vault
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.widgets.explorer import ExplorerTree, counts_text, label_of
 from mail_archive.tui.widgets.message_list import MAX_PAGES, PAGE_ROWS, MessageList
+from mail_archive.tui.widgets.sidebar import AllInboxes
 from tests.bench.list_corpus import SIZE, Corpus, build_corpus
 from tests.tui.helpers import NOW, settle
 from tests.tui.helpers import SIZE as SCREEN
@@ -243,13 +245,20 @@ async def test_memory_stays_flat_however_far_the_list_scrolls(
     assert end - tenth < GROWTH_LIMIT
 
 
+@pytest.mark.parametrize("left", ["the folder", "All Inboxes", "a view"])
 async def test_with_a_warm_cache_the_main_screen_is_painted_in_under_a_second(
-    corpus: Corpus, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    corpus: Corpus,
+    cache: sqlite3.Connection,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    left: str,
 ) -> None:
     """From the app's start to its main screen painted: the sidebar filled, the folder's
-    first page drawn, the reader showing its first message, and the header's counts. The
-    first run warms the cache; the next five are timed. Each start's indexing (#94) runs, and
-    finds nothing to index, so it reads no vault file."""
+    first page drawn, the reader showing its first message, and the header's counts. Left in
+    All Inboxes, or in a view (#132), the start opens there: All Inboxes' first page, or what
+    the view, Starred, finds, once its search has run. The first run warms the cache; the next
+    five are timed. Each start's indexing (#94) runs, and finds nothing to index, so it reads no
+    vault file."""
     reads: list[Path] = []
     real_read = search_module.read_file
 
@@ -258,24 +267,36 @@ async def test_with_a_warm_cache_the_main_screen_is_painted_in_under_a_second(
         return real_read(path)
 
     monkeypatch.setattr(search_module, "read_file", read_file)
+    starred = next(view.id for view in views.views(cache) if view.name == "Starred")
+    place = {"the folder": None, "All Inboxes": ui_state.ALL_INBOXES, "a view": starred}[left]
+    ui_state.keep_left_in(cache, place)
     timings: dict[str, list[float]] = {"first page": [], "everything, counts included": []}
-    for run in range(6):
-        started = time.perf_counter()
-        app = app_on(corpus)
-        async with app.run_test(size=SCREEN) as pilot:
-            messages = app.query_one(MessageList)
-            while messages.current is None:
-                await asyncio.sleep(0.001)
-            await pilot.pause()
-            first = time.perf_counter() - started
-            await settle(pilot, seconds=60)
-            everything = time.perf_counter() - started
-            assert app._indexed, "the start's indexing didn't run"
-        if run:
-            timings["first page"].append(first)
-            timings["everything, counts included"].append(everything)
+    try:
+        for run in range(6):
+            started = time.perf_counter()
+            app = app_on(corpus)
+            async with app.run_test(size=SCREEN) as pilot:
+                messages = app.query_one(MessageList)
+                while messages.current is None:
+                    assert time.perf_counter() - started < 60, "the first page never showed"
+                    await asyncio.sleep(0.001)
+                await pilot.pause()
+                first = time.perf_counter() - started
+                await settle(pilot, seconds=60)
+                everything = time.perf_counter() - started
+                assert app._indexed, "the start's indexing didn't run"
+                shown = app._view_shown()
+                assert (shown.id if shown is not None else None) == (
+                    starred if left == "a view" else None
+                )
+                assert isinstance(app.folder, AllInboxes) is (left == "All Inboxes")
+            if run:
+                timings["first page"].append(first)
+                timings["everything, counts included"].append(everything)
+    finally:
+        ui_state.keep_left_in(cache, None)  # The other benchmarks open the folder.
     with capsys.disabled():
-        print(f"\n  startup on the {SIZE:,}-message folder, warm:")
+        print(f"\n  startup on the {SIZE:,}-message folder, warm, left in {left}:")
         for name, runs in timings.items():
             print(
                 f"    {name:<28} median {statistics.median(runs) * 1000:6.0f} ms, "

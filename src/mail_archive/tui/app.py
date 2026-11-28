@@ -84,8 +84,10 @@ never shows, and its folders list conversations as the other accounts' do.
 **All Inboxes, views and the last folder (#12).** All Inboxes (``g a``) lists every account's
 INBOX as one, each row marked in its account's color. A saved view, under Views in the
 sidebar, runs as a search does; ``N`` and ``E`` save, edit and delete views in a form
-(:mod:`~mail_archive.tui.screens.view`). The app opens in the folder it was left in, and an
-account's row in the sidebar opens that account's last folder, both kept in ``ui_state``.
+(:mod:`~mail_archive.tui.screens.view`). The app opens where it was left, kept in
+``ui_state``: in All Inboxes, or a view, by its id, whose search runs on the data thread as
+the screen paints (#132); else in the folder it was left in, which is also what a view gone
+since opens. An account's row in the sidebar opens that account's last folder, kept there too.
 
 **Explorer (#11).** ``v`` shows the open folder in Explorer
 (:mod:`~mail_archive.tui.widgets.explorer`) in the list's place, with the reader hidden: a tree
@@ -375,6 +377,9 @@ class MailArchiveApp(App[None]):
         self._accounts: list[AccountFolders] = []
         self._views: list[View] = []
         self._last_folders: dict[str, str] = {}  # Each account's last folder (#12, D19).
+        # Where the app is left when that isn't a folder, as ui_state keeps it (#132):
+        # ui_state.ALL_INBOXES, or a view's id; None for the last folder.
+        self._left: str | int | None = None
         # Explorer (#11): where it was left in each folder (D19), the group whose messages the
         # list shows in the tree's place, and what the search box searches inside.
         self._positions: dict[tuple[str, str], Position] = {}
@@ -537,9 +542,10 @@ class MailArchiveApp(App[None]):
     # --- Opening folders ----------------------------------------------------------------
 
     async def _start(self) -> None:
-        """Read the accounts' folders, the saved views, and the scope and folder the app was
-        left in, fill the sidebar, and open that folder in that scope: else the first INBOX.
-        Then index what isn't indexed yet (#94)."""
+        """Read the accounts' folders, the saved views, and the scope and place the app was
+        left in, fill the sidebar, and open that place in that scope: All Inboxes, or a view,
+        whose search runs as the sidebar's cursor runs it (#132), else the last folder, else
+        the first INBOX. Then index what isn't indexed yet (#94)."""
         messages = self.query_one(MessageList)
         messages.show(None, self.scope, note="Loading…")
         try:
@@ -566,10 +572,18 @@ class MailArchiveApp(App[None]):
             self.live.start()
         first = self._folder_of(left) if left is not None else None
         first = first if first is not None else self._first_folder()
-        if first is not None:
-            self.open_folder(first, keep=False)
-        else:
-            messages.show(None, self.scope, note=self._no_folder())
+        # A view gone since, or All Inboxes with no INBOX, opens the last folder, saying
+        # nothing (D19); a view whose query this release can't read says so, as in the sidebar.
+        view = next((each for each in found_views if each.id == self._left), None)
+        inboxes = all_inboxes(entries) if self._left == ui_state.ALL_INBOXES else None
+        self.folder = first  # Under a view, what Esc gives back.
+        if view is None or not self.open_view(view, keep=False):
+            if inboxes is not None:
+                self.open_folder(inboxes, keep=False)
+            elif first is not None:
+                self.open_folder(first, keep=False)
+            else:
+                messages.show(None, self.scope, note=self._no_folder())
         if self._index_at_start:
             self._start_index()
         self.run_worker(
@@ -585,12 +599,17 @@ class MailArchiveApp(App[None]):
 
     async def _left_in(self) -> str | None:
         """Read where the app was left, on the data thread (D6): each account's last folder,
-        kept for the account rows, and the account last used.
+        kept for the account rows, and the account last used; and All Inboxes or a view, when
+        it was left in either (#132), as :attr:`_left`.
 
         Returns:
             That account's id, or None when none was kept, or it can't be read: losing it is
             harmless (D19), so that isn't said.
         """
+        try:
+            self._left = await self.data.call(ui_state.left_in)
+        except Exception as error:
+            logger.warning("where the app was left couldn't be read: %s", type(error).__name__)
         try:
             account, self._last_folders = await self.data.call(ui_state.last_folders)
         except Exception as error:
@@ -705,8 +724,8 @@ class MailArchiveApp(App[None]):
         Args:
             folder: The folder, or All Inboxes.
             cursor: The row to put the cursor on, once the folder is counted.
-            keep: Keep a folder as its account's last, for the next launch (D19); not when the
-                app opens one on its own.
+            keep: Keep a folder as its account's last, or All Inboxes, as where the app is
+                left, for the next launch (D19); not when the app opens one on its own.
             follow: Move the sidebar's cursor onto it; not when it opens for the account
                 under that cursor.
         """
@@ -721,11 +740,14 @@ class MailArchiveApp(App[None]):
         if isinstance(folder, AllInboxes):
             if follow:
                 sidebar.show_inboxes()
+            if keep:
+                self._keep_left(ui_state.ALL_INBOXES)
         else:
             if follow:
                 sidebar.show_folder(folder)
             if keep:
                 self._keep_folder(folder)
+                self._keep_left(None)
         if self._explore():  # Explorer, as it was left in this folder (#11).
             return
         self._arrange_list()
@@ -751,6 +773,28 @@ class MailArchiveApp(App[None]):
                 )
             except Exception as error:
                 logger.warning("the folder couldn't be kept: %s", type(error).__name__)
+
+        self.run_worker(keep(), group="ui-state", exit_on_error=False)
+
+    def _keep_left(self, left: str | int | None) -> None:
+        """Keep where the app is left, when that isn't a folder (#132), here at once and in
+        ``ui_state`` on the data thread (D6), unless it has changed again by then; nothing is
+        written when it is kept already. Losing it is harmless (D19), so a failure is logged,
+        never said.
+
+        Args:
+            left: ``ui_state.ALL_INBOXES``, or a view's id; None for the last folder, as once
+                one opens.
+        """
+        if left == self._left:
+            return
+        self._left = left
+
+        async def keep() -> None:
+            try:
+                await self.data.call(ui_state.keep_left_in, left, wanted=lambda: self._left == left)
+            except Exception as error:
+                logger.warning("where the app is left couldn't be kept: %s", type(error).__name__)
 
         self.run_worker(keep(), group="ui-state", exit_on_error=False)
 
@@ -1935,19 +1979,24 @@ class MailArchiveApp(App[None]):
         )
         self.start_job(Job("index", "Indexing for search"), body)
 
-    def open_view(self, view: View) -> None:
+    def open_view(self, view: View, *, keep: bool = True) -> bool:
         """Show what a saved view finds (#12), as a search shows what it finds, until ``Esc``
         gives back the folder; it runs again as the mail changes, after a sync too.
 
         Args:
             view: The view.
+            keep: Keep it as where the app is left, by its id, for the next launch (#132);
+                not when the app opens it on its own.
+
+        Returns:
+            Whether it shows: not when its query can't be read, which is said.
         """
         try:
             query = parse_query(view.query)
         except QueryError as error:  # As a later release may have saved it.
             why = f"Can't read the view {one_line(view.name)}: {one_line(str(error))}"
             self.notify(why, severity="error", markup=False)
-            return
+            return False
         messages = self.query_one(MessageList)
         cursor = self._search.cursor if self._search is not None else messages.cursor
         self._end_search()
@@ -1956,8 +2005,11 @@ class MailArchiveApp(App[None]):
         messages.show_rows([], note="Searching…")
         self._show_search(search)
         self.query_one(Sidebar).show_view(view)
+        if keep:
+            self._keep_left(view.id)
         self._run_search(search, keep=False)
         self._start_index()
+        return True
 
     def _run_search(self, search: _Search, *, keep: bool) -> None:
         """Run a search on the data thread."""
@@ -2018,12 +2070,13 @@ class MailArchiveApp(App[None]):
 
     def close_search(self) -> None:
         """Close the search box, or the view, and bring back the folder the search was made
-        from."""
+        from, or All Inboxes, which is then where the app is left (#132)."""
         search = self._search
         self._end_search()
         messages = self.query_one(MessageList)
         if search is not None and self.folder is not None:
             self.open_folder(self.folder, cursor=search.cursor, keep=False)
+        self._keep_left(ui_state.ALL_INBOXES if isinstance(self.folder, AllInboxes) else None)
         messages.focus()
 
     def _end_search(self) -> None:
@@ -2228,6 +2281,7 @@ class MailArchiveApp(App[None]):
         shown = True if self._search is not None else not position.shown
         self._keep_position(folder, dataclasses.replace(position, shown=shown))
         self.open_folder(folder, keep=False)
+        self._keep_left(None)  # From a view, the folder is where the app is left (#132).
 
     def action_explorer_up(self) -> None:
         """Go up a level in Explorer: from a group's messages back to the tree, else to the
@@ -2468,7 +2522,7 @@ class MailArchiveApp(App[None]):
                 self.close_search()
                 return
             if fresh_view != shown:
-                self.open_view(fresh_view)
+                self.open_view(fresh_view, keep=False)
                 return
             sidebar.show_view(shown)
         if isinstance(self.folder, AllInboxes):
