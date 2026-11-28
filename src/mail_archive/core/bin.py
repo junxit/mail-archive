@@ -23,10 +23,12 @@ row, which those items link, so removing it removes it for every copy it stands 
 on both sides are flushed to the disk, as the vault's writer flushes them (#4). The records
 change in the same step, in two transactions around the rename: the first marks the entry
 ``moving`` or ``restoring``, and the second ends the move, taking the ``messages`` row out or
-putting it back. A crash between them leaves the mark, and :func:`recover`, which every
-operation here runs first, finishes or undoes the move by where the file is. A file is never in
-both places, nor, by this module's doing, in neither. Nothing here ever replaces a file: a
-rename goes ahead only once its target's name is checked to be free, under the vault's lock.
+putting it back, once the directories are flushed. A crash between them leaves the mark, and
+:func:`recover`, which every operation here runs first, finishes or undoes the move by where
+the file is, flushing its directories first, as the crashed run may not have (#148). A file is
+never in both places, nor, by this module's doing, in neither. Nothing here ever replaces a
+file: a rename goes ahead only once its target's name is checked to be free, under the vault's
+lock.
 
 **Restoring** (:func:`restore`) puts a file back at its path, and its row back as it was, under
 its old id while that is free, with the journal's links to it. It refuses, changing nothing,
@@ -1028,7 +1030,7 @@ def _settle_now(vault: Vault, vault_db: sqlite3.Connection, made: Entry) -> None
     would: the rename may have happened just before the error. A failure to do so is logged,
     and left to the next bin operation."""
     try:
-        _settle(vault, vault_db, made)
+        _settle(vault, vault_db, made, set())
     except Exception:
         logger.exception("Couldn't settle vault bin entry %d; the next bin operation will", made.id)
 
@@ -1191,13 +1193,21 @@ def restore(vault: Vault, vault_db: sqlite3.Connection, entry_id: int) -> Restor
 def _put_back(vault: Vault, vault_db: sqlite3.Connection, found: Entry) -> int | None:
     """End a restore whose file is back, or move the file to the bin again if its row can't be.
 
+    The move back is a rename too, so both its directories are flushed before the entry is
+    recorded held again (#148).
+
     Raises:
         BinError: If ``vault.db`` records the message again after all.
+        OSError: If the file can't be moved back, or its directories flushed; the entry is
+            then left restoring, as a crash would leave it.
     """
     try:
         return _end_restore(vault_db, found)
     except sqlite3.IntegrityError:
-        os.rename(_at_home(vault, found), _in_bin(vault, found))
+        home, waiting = _at_home(vault, found), _in_bin(vault, found)
+        os.rename(home, waiting)
+        fsync_directory(home.parent)
+        fsync_directory(waiting.parent)
         with transaction(vault_db):
             vault_db.execute("UPDATE bin SET state = 'held' WHERE id = ?", (found.id,))
         raise BinError(
@@ -1220,6 +1230,10 @@ def recover(vault: Vault, vault_db: sqlite3.Connection) -> list[Entry]:
     restore's file at its path with other bytes, is left as it is, for ``doctor`` to report, as
     is one whose file can't be reached.
 
+    Before it records a move or a restore settled, it flushes both directories of its rename,
+    which the crashed run may not have flushed, and before it keeps a copy, the copy's bytes
+    and directory: each directory once, however many entries it settles there (#148).
+
     Args:
         vault: The vault.
         vault_db: ``vault.db``.
@@ -1229,6 +1243,7 @@ def recover(vault: Vault, vault_db: sqlite3.Connection) -> list[Entry]:
         one whose row is still there, as :func:`purge` and :func:`restore` read it.
     """
     settled = []
+    flushed: set[Path] = set()
     for found in [
         _entry(row)
         for row in vault_db.execute(
@@ -1236,7 +1251,7 @@ def recover(vault: Vault, vault_db: sqlite3.Connection) -> list[Entry]:
         )
     ]:
         try:
-            done = _settle(vault, vault_db, found)
+            done = _settle(vault, vault_db, found, flushed)
         except (OSError, BinError) as error:
             logger.warning("Vault bin entry %d stays unsettled: %s", found.id, error)
             continue
@@ -1245,19 +1260,32 @@ def recover(vault: Vault, vault_db: sqlite3.Connection) -> list[Entry]:
     return settled
 
 
-def _settle(vault: Vault, vault_db: sqlite3.Connection, found: Entry) -> bool:
+def _settle(vault: Vault, vault_db: sqlite3.Connection, found: Entry, flushed: set[Path]) -> bool:
     """Finish, undo or hold back one entry's move or purge, as :func:`recover` says.
 
     Where its file is is looked at only where that decides, and only a name found missing
     counts as nothing there (:func:`_exists`). A purge, and a copy :func:`put_bytes` was
     writing, are settled by what is in the bin alone.
 
+    Before a move or a restore is recorded settled with its file in one place, both directories
+    of its rename are flushed, as the crashed run may have stopped short of flushing them, and
+    before a copy is kept, its bytes and its directory (#148). A restore undone with its file
+    in the bin is flushed too, as :func:`_put_back` may have moved the file back. A move into
+    the bin whose file never left the vault, and a purge, renamed nothing, so nothing is flushed
+    before they are recorded.
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``.
+        found: The entry.
+        flushed: The directories the recovery has flushed so far (:func:`_flush`).
+
     Returns:
         Whether it did.
 
     Raises:
-        OSError: If where its file is can't be looked at, or it can't be moved or deleted; the
-            entry is then left for the next bin operation.
+        OSError: If where its file is can't be looked at, or it can't be moved, flushed or
+            deleted; the entry is then left for the next bin operation.
     """
     if found.state == PURGING:
         # A delete either happened or didn't, so a name in the bin is the file as it waited.
@@ -1271,8 +1299,15 @@ def _settle(vault: Vault, vault_db: sqlite3.Connection, found: Entry) -> bool:
                 vault_db.execute("DELETE FROM bin WHERE id = ?", (found.id,))
             _prune(vault, found)
     elif found.state == MOVING and found.written:
-        in_bin = _exists(_in_bin(vault, found))
-        if in_bin and sha256_file(_in_bin(vault, found)) == found.sha256:
+        copy = _in_bin(vault, found)
+        if _exists(copy) and sha256_file(copy) == found.sha256:
+            # put_bytes() may have stopped before it flushed the bytes, or the copy's name.
+            descriptor = os.open(copy, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                full_fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            _flush(flushed, copy.parent)
             with transaction(vault_db):
                 vault_db.execute("UPDATE bin SET state = 'held' WHERE id = ?", (found.id,))
         else:
@@ -1280,7 +1315,9 @@ def _settle(vault: Vault, vault_db: sqlite3.Connection, found: Entry) -> bool:
     else:
         in_bin = _exists(_in_bin(vault, found))
         at_home = _exists(_at_home(vault, found))
+        renamed = (_at_home(vault, found).parent, _in_bin(vault, found).parent)
         if found.state == MOVING and in_bin and not at_home:
+            _flush(flushed, *renamed)
             _end_put(vault_db, found)
         elif found.state == MOVING and not in_bin:
             _forget(vault, vault_db, found)
@@ -1288,6 +1325,7 @@ def _settle(vault: Vault, vault_db: sqlite3.Connection, found: Entry) -> bool:
             if sha256_file(_at_home(vault, found)) != found.sha256:
                 logger.warning("Vault bin entry %d: the file at its path has other bytes", found.id)
                 return False
+            _flush(flushed, *renamed)
             try:
                 _end_restore(vault_db, found)
             except sqlite3.IntegrityError:
@@ -1295,6 +1333,7 @@ def _settle(vault: Vault, vault_db: sqlite3.Connection, found: Entry) -> bool:
                 return False
             _prune(vault, found)
         elif found.state == RESTORING and not at_home:
+            _flush(flushed, *renamed)
             with transaction(vault_db):
                 vault_db.execute("UPDATE bin SET state = 'held' WHERE id = ?", (found.id,))
         else:
@@ -1302,6 +1341,30 @@ def _settle(vault: Vault, vault_db: sqlite3.Connection, found: Entry) -> bool:
             return False
     logger.info("Settled vault bin entry %d, left %s by a crash", found.id, found.state)
     return True
+
+
+def _flush(flushed: set[Path], *directories: Path) -> None:
+    """Flush the directories a cut-short move changed, each once in a recovery (#148).
+
+    A directory the recovery has flushed already is passed over: a recovery moves nothing, so
+    that flush came after every move it settles there. One that isn't there (``ENOENT``,
+    ``ENOTDIR``) has no name in it to keep, and is passed over too.
+
+    Args:
+        flushed: The directories the recovery has flushed; each one this flushes is added.
+        *directories: The directories.
+
+    Raises:
+        OSError: If one can't be opened or flushed.
+    """
+    for directory in directories:
+        if directory in flushed:
+            continue
+        try:
+            fsync_directory(directory)
+        except FileNotFoundError, NotADirectoryError:
+            continue
+        flushed.add(directory)
 
 
 # --- Purging ----------------------------------------------------------------------------------
