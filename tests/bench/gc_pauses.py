@@ -16,7 +16,7 @@ is drawn:
 - ``open``: the long conversation in the reader, every body arrived;
 - ``left``: the list's cursor moved on, to the next conversation; these three are #115's;
 - ``read``: the long conversation again, ``k`` pressed from its newest message to its first,
-  as someone reading it all would, which makes the most cards (#114);
+  as someone reading it all would, which fills the most cards (#114, #133);
 - ``read, left``: the cursor moved on from it again.
 
 At each, a first full collection frees what garbage there is, timed on its own; then

@@ -25,6 +25,9 @@ banner, the keys for links, attachments and the source, and ``Enter`` and ``spac
 or close its folds, all act on it. Whatever opens or closes, or arrives, the text in view stays
 where it is (:meth:`ReaderPane.keep_place`). A long conversation has cards only for the
 messages near what is in view, and more are shown as the view nears either end of them (#114).
+A ``j`` or ``k`` step shows and hides the cards that scrolling to its message would, and
+scrolls there, in the frame that draws the step, so that it lays the cards out once at most
+(#133).
 
 Every string from mail is drawn through ``one_line()`` or ``safe_text()`` as Rich ``Text``,
 never as markup (D20).
@@ -378,12 +381,22 @@ class ReaderPane(VerticalScroll):
             return None
         return (card.row.kind, card.row.id), y - round(self.scroll_y)
 
-    def _scroll_to_card(self, card: MessageCard) -> None:
+    def _scroll_to_card(self, card: MessageCard, *, at_once: bool = False) -> None:
         """Scroll so that a card's top is at the top of the view, as far as the view scrolls,
         once it is laid out; and hold it where that leaves it while other cards' bodies
-        arrive and folds open, until the view is scrolled otherwise."""
+        arrive and folds open, until the view is scrolled otherwise.
+
+        Args:
+            card: The card.
+            at_once: Scroll now too, for a card laid out where it stays, so that the same
+                frame draws the scroll (#133); it is put in place again once laid out all the
+                same.
+        """
         self._held = self._anchor = (card, 0)
-        self._place_later()
+        if at_once and not self._placing:
+            self._place(PLACE_TRIES, None)
+        else:
+            self._place_later()
 
     def wants(self, row: Row, member: Row) -> bool:
         """Say whether a conversation's message is still to be opened for the thread view.
@@ -431,14 +444,26 @@ class ReaderPane(VerticalScroll):
         if not self.in_conversation:
             return False
         view = self.query_one("#reader-thread", ThreadView)
+        shown = (view.first, len(view.cards))
         card = view.step(delta)
         if card is None:
             return False
+        moved = (view.first, len(view.cards)) != shown
+        y = None if moved else self._content_y(card)
+        if y is not None:
+            # The cards that scrolling to it would show and hide, shown and hidden now, so
+            # that they are laid out in the frame that draws the step, not in frames of their
+            # own after it (#133).
+            changes = self._changes_at(view, min(y, round(self.max_scroll_y)))
+            if changes is not None and any(changes):
+                self._change_cards(*changes)
+                moved = True
         self._fill_shown()
         self.current = card.row
         self._current_opened()
         self._draw_banner()
-        self._scroll_to_card(card)
+        # With the same cards shown, nothing has moved: the card is where it was laid out.
+        self._scroll_to_card(card, at_once=not moved)
         return True
 
     @property
@@ -512,10 +537,12 @@ class ReaderPane(VerticalScroll):
         self._place_later()
 
     def _in_view(self) -> tuple[Widget, int] | None:
-        """The first widget of text in view, and how far its top is below the view's."""
+        """The first widget of text in view, and how far its top is below the view's: never
+        the thread view's lines above and below its cards, which stay at its ends as cards are
+        shown inside them (#133)."""
         top = round(self.scroll_y)
         for each in self.query(Static):
-            if not each.display:
+            if not each.display or each.has_class("thread-more"):
                 continue
             y = self._content_y(each)
             if y is not None and y + each.virtual_region.height > top:
@@ -603,19 +630,33 @@ class ReaderPane(VerticalScroll):
         if self._showing or self._placing or not self.in_conversation:
             return  # show_thread() and _place() cover once done.
         view = self.query_one("#reader-thread", ThreadView)
-        y = self._content_y(view)
-        screen = self.scrollable_content_region.height
-        if y is None or not view.cards or screen <= 0:
+        changes = self._changes_at(view, round(self.scroll_y))
+        if changes is None:
             return  # Not laid out: its new size, once it is, covers.
-        top = round(self.scroll_y)
-        before = BATCH if view.first > 0 and y > top - screen else 0
-        unshown = view.first + len(view.cards) < len(view.rows)
-        after = BATCH if unshown and y + view.virtual_region.height < top + 2 * screen else 0
-        above, below = self._far(view, top, screen, len(view.cards) + before + after)
+        before, after, above, below = changes
         if before or above:
             self.keep_place(partial(self._change_cards, before, after, above, below))
         elif after or below:
             self._change_cards(0, after, 0, below)  # Nothing above what is in view moves.
+
+    def _changes_at(self, view: ThreadView, top: int) -> tuple[int, int, int, int] | None:
+        """The cards :meth:`_cover` shows and hides for the view scrolled to a place: how many
+        to show before those shown and after, and how many of the first and of the last to
+        hide; None while the thread view isn't laid out.
+
+        Args:
+            view: The thread view.
+            top: Where the top of the view is, or is to be, in the pane's content.
+        """
+        y = self._content_y(view)
+        screen = self.scrollable_content_region.height
+        if y is None or not view.cards or screen <= 0:
+            return None
+        before = BATCH if view.first > 0 and y > top - screen else 0
+        unshown = view.first + len(view.cards) < len(view.rows)
+        after = BATCH if unshown and y + view.virtual_region.height < top + 2 * screen else 0
+        above, below = self._far(view, top, screen, len(view.cards) + before + after)
+        return before, after, above, below
 
     def _change_cards(self, before: int, after: int, above: int, below: int) -> None:
         """Hide some of the first cards shown and of the last, and show cards for more of the
@@ -718,7 +759,9 @@ class ReaderPane(VerticalScroll):
             notes.append(ORIGINS[self.loaded.opened.origin])
         if notes:
             line.append("\n  " + "   ".join(notes), style="dim")
-        self.query_one("#reader-banner", Static).update(line)
+        shown = self.query_one("#reader-banner", Static)
+        if shown.content != line:  # As when j or k goes to a message of the same state (#133).
+            shown.update(line)
 
     def _draw_headers(self) -> None:
         """The headers: the message's own once opened, else the cache's; for a conversation,

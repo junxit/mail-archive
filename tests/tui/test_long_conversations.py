@@ -343,6 +343,71 @@ async def test_a_refresh_keeps_the_cards_shown_and_their_folds(long_mailbox: Bac
         assert all(fold.opened for fold in card.query(FoldView))
 
 
+def opened_folds(card: MessageCard) -> list[bool]:
+    """Whether each of a card's folds is open."""
+    return [fold.opened for fold in card.query(FoldView)]
+
+
+async def test_folds_left_open_stay_open_through_the_card_hidden_and_shown_again(
+    long_mailbox: Backends,
+) -> None:
+    """A card whose folds were opened, then hidden far out of view as k steps 60 messages
+    away, has them open again once j steps back and shows it (#133); the cards around it have
+    theirs closed. Opened afresh, after the list's cursor has been elsewhere, the conversation
+    has them all closed, as before."""
+    app = app_of(long_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        long = conversation_at(app, LONG)
+        await opened(pilot, long)
+        view = thread_view(app)
+        await pilot.press("l", "k", "enter")
+        await settle(pilot)
+        place = LONG - 2
+        row = current_card(app, place).row
+        assert opened_folds(current_card(app, place)) == [True, True]
+        for step in reversed(range(place - 60, place)):
+            await stepped(app, "k", step)
+        await settle(pilot)
+        assert view.card(row) is None, (view.first, len(view.cards))  # Hidden far out of view.
+        for step in range(place - 59, place + 1):
+            await stepped(app, "j", step)
+        await settle(pilot)
+        card = current_card(app, place)
+        assert opened_folds(card) == [True, True]
+        assert not any(any(opened_folds(each)) for each in view.cards if each is not card)
+        await opened(pilot, 0)  # The note, on its own.
+        await opened(pilot, long)
+        card = view.card(row)
+        assert card is not None and card.filled and opened_folds(card) == [False, False]
+
+
+async def test_a_read_with_other_messages_keeps_the_folds_left_open(
+    long_mailbox: Backends,
+) -> None:
+    """Read again with other messages, as after the oldest was deleted elsewhere, the long
+    conversation lays its cards out again for them, and the folds opened in a message's card
+    stay open (#133)."""
+    app = app_of(long_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        await opened(pilot, conversation_at(app, LONG))
+        reader = app.query_one(ReaderPane)
+        view = thread_view(app)
+        await pilot.press("l", "k", "enter")
+        await settle(pilot)
+        row = current_card(app, LONG - 2).row
+        assert reader.row is not None
+        again = dataclasses.replace(reader.row, members=reader.row.members[1:])
+        members = [dataclasses.replace(each) for each in reader.members[1:]]  # Oldest first.
+        reader.show_conversation(again)
+        await reader.show_thread(again, members)
+        await settle(pilot)
+        card = current_card(app, LONG - 3)
+        assert card.row == row and opened_folds(card) == [True, True]
+        assert not any(any(opened_folds(each)) for each in view.cards if each is not card)
+
+
 async def test_a_read_of_the_mail_while_the_cards_mount_leaves_the_view_at_the_current_card(
     long_mailbox: Backends, monkeypatch: pytest.MonkeyPatch
 ) -> None:

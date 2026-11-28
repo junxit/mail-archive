@@ -9,13 +9,21 @@ folds. The reader fills each card once its message is opened, and says what it c
 it does for one message.
 
 A long conversation shows cards only for the messages near what is in view (#114): at first,
-:data:`BATCH` on either side of the one it opens at, and :data:`BATCH` more at a time as what is
-in view nears either end of those shown, which the reader watches. A line above them and one
-below say how many messages aren't shown. Past :data:`SHOWN_CARDS`, the cards more than two
-screens out of view are hidden, and kept for the messages to come. Each body that arrives is
-then laid out with the cards shown, not with every card of the conversation, so opening one
-costs about the same for each message, however long it is. ``j`` and ``k`` reach every
-message: a card is shown for one that has none.
+:data:`SHOWN_CARDS` around the one it opens at, :data:`AROUND` on either side where there are
+as many, and :data:`BATCH` more at a time as what is in view nears either end of those shown,
+which the reader watches. A line above them and one below say how many messages aren't shown.
+Past :data:`SHOWN_CARDS`, the cards more than two screens out of view are hidden, and kept for
+the messages to come. Each body that arrives is then laid out with the cards shown, not with
+every card of the conversation, so opening one costs about the same for each message, however
+long it is. ``j`` and ``k`` reach every message: a card is shown for one that has none.
+
+A ``j`` or ``k`` step costs the UI thread little, however long the conversation (#133): the two
+cards' marks are drawn again with nothing laid out again, and the first time the view shows a
+long conversation it makes as many cards as stepping through one shows at once, the rest
+hidden, so that no step makes a card, whose parts would take frames of their own to lay out.
+The folds the user opens in a card stay open while its conversation shows, through the card
+being hidden and shown again, or given another message's place: the view keeps them by
+message, and forgets those of the messages it no longer shows.
 
 A card keeps its body's widgets while the reader opens the conversation's other messages, so
 opening one more costs only its own card. The cards are kept from one conversation to the next
@@ -53,12 +61,17 @@ OPENING = "Opening…"
 #: shown at once have more made, which go once fewer are.
 KEPT_CARDS = 100
 
-#: How many messages' cards the view shows at first on either side of the one it opens at, and
-#: how many more it shows at a time as what is in view nears either end of those shown (#114).
-BATCH = 10
+#: How many messages' cards the view shows at first on either side of the one it opens at, where
+#: there are as many (#114); near an end, the other side has the rest of :data:`SHOWN_CARDS`.
+AROUND = 10
 
-#: How many cards the view shows before it hides those far out of view (#114).
-SHOWN_CARDS = 40
+#: How many more it shows at a time as what is in view nears either end of those shown (#114):
+#: few, since the step that shows them pays for each (#133).
+BATCH = 5
+
+#: How many cards the view shows before it hides those far out of view (#114): as many as it
+#: shows at first, since the more shown, the more each step's layout walks (#133).
+SHOWN_CARDS = 2 * AROUND + 1
 
 
 class MessageCard(Vertical):
@@ -84,6 +97,7 @@ class MessageCard(Vertical):
         glyphs: Glyphs = UNICODE,
         tz: tzinfo | None = None,
         current: bool = False,
+        opened: Sequence[bool] = (),
         **options: Any,
     ) -> None:
         """Make a card, its message not yet opened.
@@ -93,6 +107,8 @@ class MessageCard(Vertical):
             glyphs: The glyph set.
             tz: The zone dates are shown in; None for the local one.
             current: Whether the keys act on it.
+            opened: Whether each of its body's folds is to be open once it is filled, in order,
+                as the user left them in a card before (#133); none are by default.
             **options: Textual's widget options.
         """
         super().__init__(**options)
@@ -103,6 +119,7 @@ class MessageCard(Vertical):
         self._tz = tz
         self._note = Text(OPENING, style="dim italic")
         self._blocks: tuple[Block, ...] = ()
+        self._opened = tuple(opened)
         self._links = Text()
         self._attachments = Text()
 
@@ -116,7 +133,7 @@ class MessageCard(Vertical):
         note = Static(self._note, classes="card-note")
         note.display = bool(self._note.plain)
         yield note
-        body = MessageBody(self._blocks, classes="card-body")
+        body = MessageBody(self._blocks, opened=self._opened, classes="card-body")
         body.display = bool(self._blocks)
         yield body
         links = Static(self._links, classes="card-links")
@@ -146,20 +163,39 @@ class MessageCard(Vertical):
         """Draw its line again, now that the theme's colors can be read."""
         self._redraw_line()
 
-    def _redraw_line(self) -> None:
+    def _redraw_line(self, *, layout: bool = True) -> None:
         try:
-            self.query_one(".card-line", Static).update(self._line())
+            self.query_one(".card-line", Static).update(self._line(), layout=layout)
         except NoMatches:  # Not composed yet: compose draws it.
             pass
 
     def mark(self, current: bool) -> None:
-        """Make the card the current one, or not.
+        """Make the card the current one, or not. Its line is drawn again but not laid out
+        again: the mark and the space it replaces are each a cell wide, so the line wraps as
+        it did (#133).
 
         Args:
             current: Whether the keys act on it.
         """
-        self.current = current
-        self._redraw_line()
+        if current != self.current:
+            self.current = current
+            self._redraw_line(layout=False)
+
+    def show_row(self, row: Row, *, current: bool) -> None:
+        """Show its message's row again, as read anew, and make the card the current one or
+        not: its line is drawn again only if either changes it (#133).
+
+        Args:
+            row: The message's row.
+            current: Whether the keys act on it.
+        """
+        changed = row != self.row
+        self.row = row
+        if changed:
+            self.current = current
+            self._redraw_line()
+        else:
+            self.mark(current)
 
     def redraw(self, glyphs: Glyphs) -> None:
         """Draw the card's line again, with a glyph set and the theme's colors, as after either
@@ -171,19 +207,22 @@ class MessageCard(Vertical):
         self._glyphs = glyphs
         self._redraw_line()
 
-    def reset(self, row: Row, *, current: bool) -> None:
+    def reset(self, row: Row, *, current: bool, opened: Sequence[bool] = ()) -> None:
         """Show another message, not yet opened, in the card: its widgets stay, its body's
         hidden until the message's body comes, which they then show.
 
         Args:
             row: The message, with the folder it is in (:attr:`Row.place`).
             current: Whether the keys act on it.
+            opened: Whether each of its body's folds is to be open once it is filled, in order
+                (#133); none are by default.
         """
         self.row = row
         self.current = current
         self.filled = False
         self._note = Text(OPENING, style="dim italic")
         self._blocks = ()
+        self._opened = tuple(opened)
         self._links = Text()
         self._attachments = Text()
         try:
@@ -211,6 +250,7 @@ class MessageCard(Vertical):
         attachments: Text | None = None,
     ) -> None:
         """Show what opening the message gave: its body, or a note saying why there is none.
+        Its folds are closed, but for those it was to open.
 
         Args:
             blocks: Its body's blocks, from :func:`~mail_archive.core.mime.fold`.
@@ -232,7 +272,7 @@ class MessageCard(Vertical):
             return
         note_widget.update(self._note)
         note_widget.display = bool(self._note.plain)
-        body.show(self._blocks)
+        body.show(self._blocks, opened=self._opened)
         body.display = bool(self._blocks)
         links_widget.update(self._links)
         links_widget.display = bool(self._links.plain)
@@ -250,6 +290,18 @@ class MessageCard(Vertical):
         except NoMatches:
             return False
         return body.display and body.toggle_folds()
+
+    @property
+    def opened(self) -> tuple[bool, ...]:
+        """Whether each of its body's folds is open, in order, once filled: as the user left
+        them. Until then, whether each is to be open."""
+        if not self.filled:
+            return self._opened
+        try:
+            body = self.query_one(MessageBody)
+        except NoMatches:  # Not composed yet: it opens them as it lays them out.
+            return self._opened
+        return body.opened
 
 
 class ThreadView(Vertical):
@@ -287,6 +339,9 @@ class ThreadView(Vertical):
         self.first = 0
         self.current = 0
         self._spare: list[MessageCard] = []  # Mounted and hidden, for the messages to come.
+        # The folds the user left open in cards since hidden or given another message, by
+        # message, while it is among the rows: its card, shown again, opens them (#133).
+        self._opened: dict[tuple[int, int], tuple[bool, ...]] = {}
         self._above = Static(Text(), classes="thread-more thread-above")
         self._below = Static(Text(), classes="thread-more thread-below")
 
@@ -304,11 +359,14 @@ class ThreadView(Vertical):
 
     def show(self, rows: Sequence[Row], current: int, *, near: int | None = None) -> AwaitMount:
         """Lay out cards for the messages around one, none opened yet, in place of the cards
-        before: :data:`BATCH` on either side of it, as far as there are messages.
+        before: :data:`SHOWN_CARDS` of them, :data:`AROUND` on either side of it, and more on
+        the other side near either end, as far as there are messages.
 
         The cards before take the messages in turn, and more are made only for more messages
         than there are cards; those left over are hidden, kept for the messages to come, up to
-        :data:`KEPT_CARDS`.
+        :data:`KEPT_CARDS`. A message that was among the rows before has its folds as the user
+        left them (#133); the folds of the others are forgotten, so that a conversation shown
+        afresh has them all closed.
 
         Args:
             rows: The messages, in the order they show.
@@ -318,32 +376,54 @@ class ThreadView(Vertical):
         Returns:
             What to await for the cards made to be mounted; they are, awaited or not.
         """
+        self._keep_opened(self.cards)
         self.rows = list(rows)
+        keys = {(row.kind, row.id) for row in self.rows}
+        self._opened = {key: opened for key, opened in self._opened.items() if key in keys}
         self.current = current
         middle = current if near is None else near
-        first = max(0, middle - BATCH)
-        wanted = self.rows[first : middle + BATCH + 1]
+        # As many as the view shows at most, so that a step from near an end, as from the
+        # newest, reuses cards rather than shows more (#133).
+        first = max(0, min(middle - AROUND, len(self.rows) - SHOWN_CARDS))
+        wanted = self.rows[first : first + SHOWN_CARDS]
         kept = [child for child in self.children if isinstance(child, MessageCard)]
         for place, (card, row) in enumerate(zip(kept, wanted, strict=False), start=first):
-            card.reset(row, current=place == current)
+            card.reset(row, current=place == current, opened=self._opened_of(row))
             card.display = True
         for card in kept[len(wanted) :]:
             card.display = False
         made = [
-            MessageCard(row, glyphs=self.glyphs, tz=self._tz, current=place == current)
+            MessageCard(
+                row,
+                glyphs=self.glyphs,
+                tz=self._tz,
+                current=place == current,
+                opened=self._opened_of(row),
+            )
             for place, row in enumerate(wanted[len(kept) :], start=first + len(kept))
         ]
         keep = max(len(wanted), KEPT_CARDS)
         if len(kept) > keep:
             self.remove_children(kept[keep:])
             del kept[keep:]
+        # As many cards as stepping through the conversation shows at once, the rest hidden:
+        # made now, not in a step, where a new card's parts take frames of their own to lay
+        # out (#133).
+        pool = min(len(self.rows), SHOWN_CARDS + BATCH + 1)
+        spares = [
+            MessageCard(self.rows[0], glyphs=self.glyphs, tz=self._tz)
+            for _ in range(pool - len(kept) - len(made))
+        ]
+        for card in spares:
+            card.display = False
         self.first = first
         self.cards = [*kept[: len(wanted)], *made]
-        self._spare = kept[len(wanted) :]
+        self._spare = [*kept[len(wanted) :], *spares]
         self._draw_lines()
-        if not made:
-            return AwaitMount(self, [])
-        return self.mount_all(made, before=self._below)
+        mounted = self.mount_all(made, before=self._below) if made else AwaitMount(self, [])
+        if spares:  # After the cards shown, and not awaited with them.
+            self.mount_all(spares, before=self._below)
+        return mounted
 
     def extend(self, before: int = 0, after: int = 0) -> None:
         """Show cards for more of the messages, none opened yet: some before the first card
@@ -374,7 +454,8 @@ class ThreadView(Vertical):
 
     def drop(self, before: int = 0, after: int = 0) -> None:
         """Hide some of the first cards shown and of the last, keeping them for the messages to
-        come; one card stays shown at least.
+        come, and the folds left open in them for their own messages' (#133); one card stays
+        shown at least.
 
         Args:
             before: How many of the first.
@@ -384,6 +465,7 @@ class ThreadView(Vertical):
         after = max(0, min(after, len(self.cards) - 1 - before))
         kept = self.cards[before : len(self.cards) - after]
         gone = [*self.cards[:before], *self.cards[len(self.cards) - after :]]
+        self._keep_opened(gone)
         for card in gone:
             card.display = False
         self._spare.extend(gone)
@@ -409,16 +491,32 @@ class ThreadView(Vertical):
             self.show(self.rows, self.current, near=place)
 
     def _card_for(self, place: int) -> MessageCard:
-        """A card for a message, shown: one kept hidden, given the message, or a new one, which
-        :meth:`_put` mounts."""
+        """A card for a message, shown, its folds to open as the user left them: one kept
+        hidden, given the message, or a new one, which :meth:`_put` mounts."""
         row = self.rows[place]
         current = place == self.current
+        opened = self._opened_of(row)
         if self._spare:
             card = self._spare.pop()
-            card.reset(row, current=current)
+            card.reset(row, current=current, opened=opened)
             card.display = True
             return card
-        return MessageCard(row, glyphs=self.glyphs, tz=self._tz, current=current)
+        return MessageCard(row, glyphs=self.glyphs, tz=self._tz, current=current, opened=opened)
+
+    def _keep_opened(self, cards: Sequence[MessageCard]) -> None:
+        """Remember the folds the user left open in cards about to be hidden or given another
+        message, by message, so that its card, shown again, opens them (#133)."""
+        for card in cards:
+            key = (card.row.kind, card.row.id)
+            opened = card.opened
+            if any(opened):
+                self._opened[key] = opened
+            else:
+                self._opened.pop(key, None)
+
+    def _opened_of(self, row: Row) -> tuple[bool, ...]:
+        """Whether each of a message's folds is to open, as the user left them (#133)."""
+        return self._opened.get((row.kind, row.id), ())
 
     def _put(
         self, card: MessageCard, *, before: Widget | None = None, after: Widget | None = None
@@ -442,7 +540,8 @@ class ThreadView(Vertical):
         self._below.display = below > 0
 
     def update(self, rows: Sequence[Row], current: int) -> None:
-        """Show the same messages' rows again, as with other states, in their cards.
+        """Show the same messages' rows again, as with other states, in their cards: only the
+        lines they change are drawn again (#133).
 
         Args:
             rows: The messages, in the order they show, as many as before.
@@ -451,8 +550,7 @@ class ThreadView(Vertical):
         self.rows = list(rows)
         self.current = current
         for place, card in enumerate(self.cards, start=self.first):
-            card.row = self.rows[place]
-            card.mark(place == current)
+            card.show_row(self.rows[place], current=place == current)
 
     def redraw(self, glyphs: Glyphs) -> None:
         """Draw every card's line again, with a glyph set and the theme's colors, as after either
