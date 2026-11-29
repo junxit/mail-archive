@@ -25,13 +25,18 @@ file removes it for all of them, and the confirmation says how many.
   says the server may empty.
 
 Another file of the account with the same bytes, as a vault from before #90 may hold, keeps the
-message, so then no copy is the last; but only a file on the disk, of the length its row
-records, and none that a move to or from the vault bin names while that move hasn't ended, as
-one a crash or an error cut short, whose file may be in the bin already.
+message, so then no copy is the last; but only a file on the disk that holds those bytes, and
+none that a move to or from the vault bin names while that move hasn't ended, as one a crash or
+an error cut short, whose file may be in the bin already. A file holds them when it is of the
+length its row records and its bytes have the sha256 its row records (#150), since another
+program, a sync tool or a disk fault can rewrite a file to other bytes of the same length,
+though the app never does (D2). Only a file of the length its row records is read: a plan with
+no other file of the same bytes reads none.
 
 Nothing here imports Textual or writes: it reads the header cache with ``vault.db`` attached
-(:func:`~mail_archive.core.state.attach_vault`), and looks on the disk for those other files.
-Folder names are untrusted text (D20).
+(:func:`~mail_archive.core.state.attach_vault`), and looks on the disk for those other files,
+once the read is over, so that ``vault.db``'s writers don't wait while they are hashed. Folder
+names are untrusted text (D20).
 
 Typical usage example:
 
@@ -52,7 +57,7 @@ from pathlib import Path
 from mail_archive.core.db import read_transaction
 from mail_archive.core.listing import SERVER, VAULT
 from mail_archive.core.state import VAULT_SCHEMA, Detail, Place, vault_row_states
-from mail_archive.core.vault import MAILDIR
+from mail_archive.core.vault import MAILDIR, sha256_file
 
 #: The vault files that count as a server row's copy, as state counts them
 #: (``state._server_copy_in_vault``), each way through an index of its own.
@@ -76,12 +81,12 @@ WHERE :message_id IS NOT NULL AND v.account = :account AND v.message_id = :messa
     AND v.identity IS NULL AND v.size = :size AND v.missing_since IS NULL
 """  # noqa: S608 - built from constants
 
-#: The account's other vault files that may hold a removal's bytes, each with where it is and
-#: its length: of the same sha256, not marked missing, and not the row of a move to or from the
-#: vault bin that hasn't ended, whose file may be in the bin already. A crash or an error leaves
-#: such a move for the next bin operation to finish, so its row keeps nothing.
+#: The account's other vault files that may hold a removal's bytes, each with where it is, its
+#: length and its sha256: of the same sha256, not marked missing, and not the row of a move to
+#: or from the vault bin that hasn't ended, whose file may be in the bin already. A crash or an
+#: error leaves such a move for the next bin operation to finish, so its row keeps nothing.
 _TWINS = f"""
-SELECT vf.path, v.file_name, v.size FROM {VAULT_SCHEMA}.messages v
+SELECT vf.path, v.file_name, v.size, v.sha256 FROM {VAULT_SCHEMA}.messages v
     JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id
 WHERE v.account = :account AND v.sha256 IN (SELECT value FROM json_each(:sha256))
     AND v.missing_since IS NULL AND v.id NOT IN (SELECT value FROM json_each(:rows))
@@ -133,8 +138,8 @@ class RemovalPlan:
         loss: Whether it is, or may be, the last copy.
         in_trash: Whether its only server copies are in the server's Trash.
         kept: Whether another file of the account holds the same bytes, which keeps the
-            message in the vault: one on the disk, which no unended move to or from the vault
-            bin names.
+            message in the vault: one on the disk, whose bytes have the sha256 its row records,
+            and which no unended move to or from the vault bin names.
     """
 
     account: str
@@ -222,23 +227,31 @@ def plan_removal(
                 "rows": json.dumps(rows),
             },
         ).fetchall()
-        kept = any(
-            _on_disk(vault_root / MAILDIR / account / path / "cur" / name, size)
-            for path, name, size in twins
-        )
+    # The files are read once the read is over: vault.db is share-locked until then (#150).
+    kept = any(
+        _holds(vault_root / MAILDIR / account / path / "cur" / name, size, sha256)
+        for path, name, size, sha256 in twins
+    )
     return RemovalPlan(account, files, loss, in_trash and loss is Loss.NONE, kept)
 
 
-def _on_disk(path: Path, size: int) -> bool:
-    """Whether a vault file is on the disk: a regular file there, of the length its row records.
+def _holds(path: Path, size: int, sha256: str) -> bool:
+    """Whether a vault file holds the bytes its row records: a regular file there, of the length
+    its row records, whose bytes have the sha256 its row records (#150).
 
-    A file that can't be looked at counts as not there, so it keeps nothing.
+    Its length is looked at first, so a file of another length is never read. A file that can't
+    be looked at, or read, counts as not there, so it keeps nothing.
     """
     try:
         found = os.lstat(path)
     except OSError:
         return False
-    return stat.S_ISREG(found.st_mode) and found.st_size == size
+    if not stat.S_ISREG(found.st_mode) or found.st_size != size:
+        return False
+    try:
+        return sha256_file(path) == sha256
+    except OSError:  # Its bytes can't be read, as on a failing disk.
+        return False
 
 
 def _loss(place: Place, detail: Detail) -> Loss:

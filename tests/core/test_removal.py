@@ -1,8 +1,12 @@
 """What removing a message from the vault takes (#33): its files, the folders they hold it for,
 and whether it is, or may be, the last copy, which takes a second confirmation."""
 
+import errno
+import hashlib
+import os
 import shutil
 import sqlite3
+import stat
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
@@ -11,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from mail_archive.core import bin as vault_bin
+from mail_archive.core import removal
 from mail_archive.core.db import CACHE, CACHE_FILE, transaction
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.listing import SERVER, VAULT
@@ -183,38 +188,228 @@ def twin_of(vault: Vault, row: int) -> tuple[int, Path]:
     return made, twin
 
 
-def test_another_file_with_the_same_bytes_keeps_the_message(demo: DemoMailbox) -> None:
+@pytest.fixture
+def hashed(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    """Count what plans hash: each file :func:`plan_removal` hashes, each time, in order.
+
+    Returns:
+        The files, a list that grows as they are hashed.
+    """
+    files: list[Path] = []
+    hash_file = removal.sha256_file
+
+    def counting(path: Path) -> str:
+        files.append(path)
+        return hash_file(path)
+
+    monkeypatch.setattr(removal, "sha256_file", counting)
+    return files
+
+
+def rewrite(path: Path, at: int) -> None:
+    """Rewrite a file to other bytes of the same length, as another program, a sync tool or a
+    disk fault may: one byte changed, at an offset from its start, or from its end if negative."""
+    data = bytearray(path.read_bytes())
+    data[at] ^= 0x01
+    path.write_bytes(bytes(data))
+
+
+def test_another_file_with_the_same_bytes_keeps_the_message(
+    demo: DemoMailbox, hashed: list[Path]
+) -> None:
     """A vault from before #90 may hold a second file of the same bytes: the message stays in the
-    vault, so removing the one isn't removing the last copy."""
+    vault, so removing the one isn't removing the last copy, and the removal asks once. The other
+    file is hashed to tell, once (#150)."""
     with opened(demo) as cache:
         row = vault_copies(cache, "work")[Place.ONLY_COPY, Detail.NONE][0]
-    twin_of(open_vault(demo.vault_root), row)
+    _, twin = twin_of(open_vault(demo.vault_root), row)
     with opened(demo) as cache:
         plan = plan_removal(cache, VAULT, row, demo.vault_root)
 
     assert plan is not None and plan.loss is Loss.LAST
     assert (plan.kept, plan.asks_twice) == (True, False)
+    assert hashed == [twin]
 
 
-@pytest.mark.parametrize("left", ["gone", "shorter"])
+@pytest.mark.parametrize("left", ["gone", "shorter", "longer"])
 def test_a_file_with_the_same_bytes_keeps_nothing_once_it_isnt_whole_on_the_disk(
-    left: str, demo: DemoMailbox
+    left: str, demo: DemoMailbox, hashed: list[Path]
 ) -> None:
     """The other file keeps the message only while it is on the disk, as long as its row says:
-    once it is gone, or shorter, as a file deleted or cut short by hand is, the vault's copy is
-    the last again, and its removal asks twice."""
+    once it is gone, shorter or longer, as a file deleted, cut short or added to by hand is, the
+    vault's copy is the last again, and its removal asks twice. A file of another length is
+    never read (#150)."""
     with opened(demo) as cache:
         row = vault_copies(cache, "work")[Place.ONLY_COPY, Detail.NONE][0]
     _, twin = twin_of(open_vault(demo.vault_root), row)
     if left == "gone":
         twin.unlink()
-    else:
+    elif left == "shorter":
         twin.write_bytes(twin.read_bytes()[:-1])
+    else:
+        twin.write_bytes(twin.read_bytes() + b"\r\n")
     with opened(demo) as cache:
         plan = plan_removal(cache, VAULT, row, demo.vault_root)
 
     assert plan is not None
     assert (plan.loss, plan.kept, plan.asks_twice) == (Loss.LAST, False, True)
+    assert hashed == []
+
+
+@pytest.mark.parametrize("at", [0, -1], ids=["first byte", "last byte"])
+@pytest.mark.parametrize("place", [Place.ONLY_COPY, Place.IN_VAULT], ids=["only copy", "in vault"])
+def test_a_file_rewritten_to_other_bytes_of_the_same_length_keeps_nothing(
+    place: Place, at: int, demo: DemoMailbox, hashed: list[Path]
+) -> None:
+    """Another file of the same length but other bytes, as another program, a sync tool or a
+    disk fault may leave though the app never rewrites a file (D2), doesn't hold the message's
+    bytes, so it keeps nothing (#150): for the last copy, the removal asks twice. A copy the
+    server has too still asks once, kept by nothing either."""
+    with opened(demo) as cache:
+        row = vault_copies(cache, "work")[place, Detail.NONE][0]
+    _, twin = twin_of(open_vault(demo.vault_root), row)
+    with opened(demo) as cache:
+        whole = plan_removal(cache, VAULT, row, demo.vault_root)
+    length, digest = twin.stat().st_size, hashlib.sha256(twin.read_bytes()).hexdigest()
+    rewrite(twin, at)
+    assert twin.stat().st_size == length
+    assert hashlib.sha256(twin.read_bytes()).hexdigest() != digest
+    with opened(demo) as cache:
+        plan = plan_removal(cache, VAULT, row, demo.vault_root)
+
+    assert whole is not None and (whole.kept, whole.asks_twice) == (True, False)
+    assert plan is not None and plan.files == whole.files and not plan.kept
+    if place is Place.ONLY_COPY:
+        assert (plan.loss, plan.asks_twice) == (Loss.LAST, True)
+    else:
+        assert (plan.loss, plan.asks_twice) == (Loss.NONE, False)
+    assert hashed == [twin, twin]  # Once a plan.
+
+
+def test_one_whole_file_among_rewritten_ones_keeps_the_message(
+    demo: DemoMailbox, hashed: list[Path]
+) -> None:
+    """Of several other files of the same bytes, one that still holds them keeps the message,
+    whatever the others hold now. A plan hashes each at most once, and stops at the first that
+    holds them, in whatever order it looks (#150)."""
+    with opened(demo) as cache:
+        row = vault_copies(cache, "work")[Place.ONLY_COPY, Detail.NONE][0]
+    vault = open_vault(demo.vault_root)
+    twins: list[Path] = []
+    last = row
+    for _ in range(3):  # Each under the numbers of the UIDVALIDITY after the last's.
+        last, made = twin_of(vault, last)
+        twins.append(made)
+    rewritten, whole = twins[:1], twins[1:]
+    rewrite(rewritten[0], -1)
+    with opened(demo) as cache:
+        plan = plan_removal(cache, VAULT, row, demo.vault_root)
+    looked, hashed[:] = list(hashed), []
+    for twin in whole:
+        rewrite(twin, 0)
+    with opened(demo) as cache:
+        none = plan_removal(cache, VAULT, row, demo.vault_root)
+
+    assert plan is not None and (plan.kept, plan.asks_twice) == (True, False)
+    assert looked[-1] in whole and all(twin in rewritten for twin in looked[:-1])
+    assert none is not None and (none.kept, none.asks_twice) == (False, True)
+    assert sorted(hashed) == sorted(twins)
+
+
+def test_nothing_is_hashed_for_a_plan_whose_files_have_no_twin(
+    demo: DemoMailbox, hashed: list[Path]
+) -> None:
+    """The demo holds one file for the same bytes (D2, #90): no plan of any of its rows, in the
+    vault or on a server, of any state, hashes a file (#150)."""
+    with opened(demo) as cache:
+        twins = cache.execute(
+            f"SELECT account, sha256 FROM {VAULT_SCHEMA}.messages "  # noqa: S608 - a constant
+            "GROUP BY account, sha256 HAVING count(*) > 1"
+        ).fetchall()
+        vault_rows = [
+            row
+            for (row,) in cache.execute(f"SELECT id FROM {VAULT_SCHEMA}.messages")  # noqa: S608
+        ]
+        server_rows = [row for (row,) in cache.execute("SELECT id FROM server_messages")]
+        plans = [plan_removal(cache, VAULT, row, demo.vault_root) for row in vault_rows]
+        plans += [plan_removal(cache, SERVER, row, demo.vault_root) for row in server_rows]
+
+    assert twins == [] and vault_rows and server_rows
+    assert all(plan is not None and not plan.kept for plan in plans)
+    losses = {plan.loss for plan in plans if plan is not None and plan.files}
+    assert {Loss.NONE, Loss.LAST} <= losses
+    assert hashed == []
+
+
+@pytest.mark.parametrize("why", ["EACCES", "EIO"])
+def test_a_file_whose_bytes_cant_be_read_keeps_nothing(
+    why: str, demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another file of the same length whose bytes can't be read, as one this user may not read
+    (EACCES) or one on a failing disk (EIO), counts as not there, as a file that can't be looked
+    at does: it keeps nothing, and the removal asks twice (#150). Once it can be read, it keeps
+    the message again."""
+    with opened(demo) as cache:
+        row = vault_copies(cache, "work")[Place.ONLY_COPY, Detail.NONE][0]
+    _, twin = twin_of(open_vault(demo.vault_root), row)
+    tried: list[Path] = []
+    hash_file = removal.sha256_file
+
+    def failing(path: Path) -> str:
+        tried.append(path)
+        if why == "EIO":
+            raise OSError(errno.EIO, os.strerror(errno.EIO))  # No path: a read that failed.
+        return hash_file(path)
+
+    mode = stat.S_IMODE(twin.lstat().st_mode)
+    with monkeypatch.context() as patch:
+        patch.setattr(removal, "sha256_file", failing)
+        if why == "EACCES":
+            twin.chmod(0o000)
+        try:
+            if why == "EACCES" and os.access(twin, os.R_OK):
+                pytest.skip("this user can read a file it has no permission for")
+            with opened(demo) as cache:
+                plan = plan_removal(cache, VAULT, row, demo.vault_root)
+        finally:
+            twin.chmod(mode)
+    with opened(demo) as cache:
+        readable = plan_removal(cache, VAULT, row, demo.vault_root)
+
+    assert plan is not None
+    assert (plan.loss, plan.kept, plan.asks_twice) == (Loss.LAST, False, True)
+    assert tried == [twin]
+    assert readable is not None and (readable.kept, readable.asks_twice) == (True, False)
+
+
+def test_vault_db_can_be_written_while_a_plan_hashes(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A plan hashes the other files once its read is over: vault.db, which a read holds
+    share-locked, can be written meanwhile, as an archive writes it, without waiting (#150)."""
+    with opened(demo) as cache:
+        row = vault_copies(cache, "work")[Place.ONLY_COPY, Detail.NONE][0]
+    vault = open_vault(demo.vault_root)
+    twin_row, twin = twin_of(vault, row)
+    hash_file = removal.sha256_file
+    wrote: list[Path] = []
+
+    def writing(path: Path) -> str:
+        with closing(sqlite3.connect(vault.db_path, timeout=0, isolation_level=None)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute(
+                "UPDATE messages SET archived_at = archived_at + 1 WHERE id = ?", (twin_row,)
+            )
+            writer.execute("COMMIT")  # Refused at once while a read holds vault.db.
+        wrote.append(path)
+        return hash_file(path)
+
+    monkeypatch.setattr(removal, "sha256_file", writing)
+    with opened(demo) as cache:
+        plan = plan_removal(cache, VAULT, row, demo.vault_root)
+
+    assert plan is not None and (plan.kept, plan.asks_twice) == (True, False)
+    assert wrote == [twin]
 
 
 def test_a_file_with_the_same_bytes_keeps_nothing_while_a_move_to_the_bin_names_it(

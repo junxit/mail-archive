@@ -1,0 +1,2 @@
+- Fixed: `R` takes another vault file as keeping the message only once its sha256 matches, not its length alone, so the last copy is asked about twice (#150)
+- Changed: a removal's plan hashes other files of the same bytes once its read of vault.db is over, so that vault.db's writers don't wait on it (#150)
