@@ -56,8 +56,9 @@ PAGE_TARGET = 0.016
 
 #: #160's bound for a jump through the conversations, at p95, which D15's target leaves out: a
 #: jump reads past every conversation before it, working each vault row's thread out once. About
-#: twice the p95 measured in CI's bench job, 160 ms on main before #160 (2026-11-27).
-JUMP_TARGET = 0.320
+#: twice the p95 measured in CI's bench job with #160, 147 ms; 148 to 168 ms before it
+#: (2026-11-29).
+JUMP_TARGET = 0.300
 
 #: D15's target for startup with a warm cache.
 STARTUP_TARGET = 1.0
