@@ -1413,9 +1413,10 @@ message from a label folder only removes the label, so the mail stays in All Mai
     the last place asked for, and isn't held there, so a read of the mail keeps what is in view.
     The mouse wheel and the keys scroll as before, and a conversation of 21 at most, which has
     a card for each message, has Textual's own bar. Textual draws the frame that lays out
-    changed cards before the view can be put in place, after it: so a move of the thumb, or a
-    step that changes the cards shown, also scrolls at once to where the card will be, each card
-    taken to be as tall as its message's card was, or as the cards on average.
+    changed cards before the view can be put in place, after it: so a move of the thumb, a
+    step that changes the cards shown, or a scroll that shows or hides cards above the text in
+    view, also scrolls at once to where the card or the text will be, each card taken to be as
+    tall as its message's card was, or as the cards on average.
 - **Progress appears in the status bar, never as a modal.** Toasts use Textual's `notify`.
 
 ### 6.2 Keys

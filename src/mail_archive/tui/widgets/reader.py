@@ -30,7 +30,8 @@ scrolls there, in the frame that draws the step, so that it lays the cards out o
 (#133). The pane's scroll bar stands for all of a long conversation's messages
 (:class:`~mail_archive.tui.widgets.thread.ConversationBar`): dragging its thumb, or clicking
 it, takes the view to the messages at that place in one move (#134). A step or a move that
-changes the cards shown also scrolls at once to where its card will be, so that the frame that
+changes the cards shown also scrolls at once to where its card will be, and a scroll that
+shows or hides cards above what is in view, to where that text will be, so that the frame that
 lays them out shows them about in place.
 
 Every string from mail is drawn through ``one_line()`` or ``safe_text()`` as Rich ``Text``,
@@ -664,7 +665,8 @@ class ReaderPane(VerticalScroll):
 
         The ends are measured by the thread view's own place, which is in view while a
         conversation shows, so that no card out of view has to be found in the screen's layout
-        unless some are to be hidden.
+        unless some are to be hidden. Cards shown or hidden above what is in view also scroll
+        the view at once to about where the text in view is to be put back (:meth:`_keep_ahead`).
         """
         self._covering = False
         if self._showing or self._placing or not self.in_conversation:
@@ -675,9 +677,39 @@ class ReaderPane(VerticalScroll):
             return  # Not laid out: its new size, once it is, covers.
         before, after, above, below = changes
         if before or above:
+            measured = self._measure(view)
             self.keep_place(partial(self._change_cards, before, after, above, below))
+            self._keep_ahead(measured, view)
         elif after or below:
             self._change_cards(0, after, 0, below)  # Nothing above what is in view moves.
+
+    def _keep_ahead(self, measured: Measured | None, view: ThreadView) -> None:
+        """Scroll at once to about where :meth:`_place` is to put the text kept in view back,
+        once the cards shown and hidden above it are laid out (:meth:`_scroll_ahead`), so that
+        the frame that lays them out shows it about where it was, rather than where the view
+        was (#134). Text outside the cards, as above them, isn't moved by them: the view stays.
+
+        Args:
+            measured: How the cards were laid out before they changed (:meth:`_measure`).
+            view: The thread view, its cards changed.
+        """
+        anchor = self._anchor
+        if measured is None or anchor is None:
+            return
+        widget, offset = anchor
+        card = next(
+            (each for each in widget.ancestors_with_self if isinstance(each, MessageCard)), None
+        )
+        if card is None or card not in view.cards:
+            return
+        # Where the text is in its card, which the cards shown and hidden around it don't
+        # change: in the layout from before they changed, as nothing is laid out again yet.
+        y, top = self._content_y(widget), self._content_y(card)
+        rows = measured.rows.get((card.row.kind, card.row.id), measured.average)
+        if y is None or top is None or rows <= 0:
+            return
+        place = view.first + view.cards.index(card)
+        self._scroll_ahead(measured, view, place, (y - top - offset) / rows)
 
     def _changes_at(self, view: ThreadView, top: int) -> tuple[int, int, int, int] | None:
         """The cards :meth:`_cover` shows and hides for the view scrolled to a place: how many

@@ -21,7 +21,7 @@ from textual.screen import Screen
 from mail_archive.backends import Backends
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.widgets.reader import ReaderPane
-from mail_archive.tui.widgets.thread import SHOWN_CARDS, ConversationBar, ThreadView
+from mail_archive.tui.widgets.thread import SHOWN_CARDS, ConversationBar, MessageCard, ThreadView
 from tests.tui.helpers import SIZE, screen_text, settle
 from tests.tui.test_conversations import app_of, made_backends
 from tests.tui.test_long_conversations import (
@@ -314,3 +314,41 @@ async def test_a_step_that_shows_cards_above_draws_its_first_frame_in_place(
             here = (round(reader.scroll_y), view.first, len(view.cards))
             assert set(drawn) <= {here}, (place, drawn, here)
         assert shown_above >= 5
+
+
+async def test_a_scroll_that_shows_cards_above_draws_every_frame_with_the_text_in_place(
+    long_mailbox: Backends, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scrolled up a screen at a time from the newest of the 300 messages, then back down, the
+    view shows cards above what is in view every few screens, and hides those far above it;
+    every frame drawn after each scroll has the card at the top of the view where the scroll
+    left it, rather than a first one at the scroll from before the cards changed, put right a
+    frame later (#114's known limit)."""
+    app = app_of(long_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        await opened(pilot, conversation_at(app, LONG))
+        reader, view = app.query_one(ReaderPane), thread_view(app)
+        screen = reader.scrollable_content_region.height
+        kept: list[MessageCard] = []
+        drawn: list[int] = []  # Where the kept card's top is below the view's, in each frame.
+        draw = Screen._compositor_refresh
+
+        def record(each: Screen) -> None:
+            if kept:
+                drawn.append(below_top(app, kept[0]))
+            draw(each)
+
+        monkeypatch.setattr(Screen, "_compositor_refresh", record)
+        shown, hidden = 0, 0
+        for move in [-screen] * 20 + [screen] * 20:
+            first = view.first
+            reader.scroll_to(y=reader.scroll_y + move, animate=False, immediate=True)
+            kept[:] = [next(card for card in view.cards if below_top(app, card) >= 0)]
+            offset = below_top(app, kept[0])
+            drawn.clear()
+            await settle(pilot)
+            shown += view.first < first
+            hidden += view.first > first
+            assert set(drawn) <= {offset}, (move, drawn, offset)
+        assert shown >= 3 and hidden >= 3, (shown, hidden)
