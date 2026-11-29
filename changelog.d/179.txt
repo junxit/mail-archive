@@ -1,0 +1,3 @@
+- Fixed: the app's handlers of its panes' news run only while the panes are mounted, so news still queued as a run ends no longer raises NoMatches (#179)
+- Fixed: a message's open ends quietly when the run does, as a conversation's does, rather than leaving its worker in ERROR with a traceback logged (#179)
+- Added: tests of each such handler as a run starts and ends, of a quit while a message opens, and of a failed read still said in the reader (#179)
