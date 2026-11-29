@@ -51,7 +51,7 @@ pytestmark = pytest.mark.bench
 #:
 #: As 50 ms on every runner it failed 10 of 47 bench jobs on 2026-11-28 and 29, at 50.5 to
 #: 56.8 ms: CI's slower runners ran every step 1.3 to 1.5 times as long as the others. They run
-#: the reference about 1.5 times as long too, so scaled, the slowest step reads as 35 to 38 ms
+#: the reference about 1.5 times as long too, so scaled, the slowest step reads as 35 to 39 ms
 #: on either kind of runner (51.9 to 56.8 ms unscaled on the slower ones). A regression that
 #: doubles every step reads as 66 to 73 ms.
 TARGET = 0.050
@@ -61,9 +61,9 @@ TARGET = 0.050
 #: The slowest steps already lay out every card shown, so a step that lays all of them out, as
 #: each did before #133, leaves the slowest as they were: the bound on them can't see it. It
 #: raises the median 1.8 to 2.0 times, which reads as 8.8 to 10.6 ms, on CI's slower runners
-#: and on an Apple Silicon Mac. Unchanged, the median reads as 6.8 ms on the typical runner and
-#: 5.3 to 5.8 ms on the slower ones, which run the reference relatively slower than a plain
-#: step.
+#: and on an Apple Silicon Mac. Unchanged, the median reads as 6.2 to 6.8 ms on the typical
+#: runners and 5.3 to 5.8 ms on the slower ones, which run the reference relatively slower than
+#: a plain step.
 MEDIAN_TARGET = 0.008
 
 
