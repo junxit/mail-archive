@@ -1345,7 +1345,7 @@ message from a label folder only removes the label, so the mail stays in All Mai
   the next start tries again. `ctrl+x` stops it after the batch in hand, as it does an archive's
   indexing, and the next search indexes the rest; `q` and a hangup (#93) stop it the same way,
   so the run ends at once, and the next start does the rest. One that fails, as when the vault
-  can't be opened or `cache.db`'s write lock is held past `BUSY_TIMEOUT`, doesn't count as run
+  can't be opened or a lock it waits for is held past `BUSY_TIMEOUT` (§5.7), doesn't count as run
   (#131): the next search or view starts it again, and so does the end of any other job that
   wasn't stopped, such as the periodic sync's, but never its own end, so a failure that lasts
   makes no loop. The job's body tells the app through `IndexFailed`, not a note, and the app
