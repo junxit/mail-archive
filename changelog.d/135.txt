@@ -1,0 +1,3 @@
+- Fixed: a view's name that another view has in another letter case, in any script and not only ASCII, or with an accent composed or decomposed, is refused (#135)
+- Changed: vault migration 0010 drops `views_by_name`, which folded ASCII alone; `core/views.py` compares names as it saves them, and keeps views that already clash (#135)
+- Changed: docs/PLAN.md (§6.1) says a view's name is unique ignoring letter case in any script, and where that is checked (#135)

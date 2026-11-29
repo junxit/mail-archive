@@ -1238,7 +1238,12 @@ message from a label folder only removes the label, so the mail stays in All Mai
   gives the folder back; each refresh runs it again, as after a sync. `N` saves a new one,
   from the search shown; `E` edits or deletes the one shown or under the sidebar's cursor. The
   form writes on a thread worker through `vault.db`'s own connection, making the vault if
-  there is none, as the first archive would; the data thread only reads them.
+  there is none, as the first archive would; the data thread only reads them. A name is unique
+  ignoring letter case in any script, and whether an accent is composed or decomposed (#135):
+  SQLite's `NOCASE` folds ASCII alone, so vault migration 0010 drops 0006's index on names,
+  and `core/views.py` compares the name with every other view's, casefolded and normalized, in
+  the transaction that saves it. Views that already clash are kept as they are; only a new
+  clash is refused.
 - **The list's header** says "as of" when states may be stale: the folder's last sync failed, is
   running or never finished, or its account doesn't read as completely swept.
 - **Actions run as jobs** (`tui/work.py`): `e` archives and `ctrl+r` sweeps every account, each
