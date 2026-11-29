@@ -1058,8 +1058,9 @@ def _move_by_label(
         for copy in moved
     )
     count = len(moved)
-    # Undo puts back what the stores changed, which puts the mail back in the view it left
-    # unless that view's label or flag was gone before the move: then it puts back just that.
+    # Undo reverses what the stores changed. That puts the mail back in the view it left,
+    # unless the label or flag of that view was gone before the move; then undo leaves it out
+    # of that view, as it was, and its words mustn't say otherwise.
     listed = {here.label, here.flag} - {None}
     returns = all(listed <= r.add_labels | r.add_flags for r in reversals)
     them = "it" if count == 1 else "them"

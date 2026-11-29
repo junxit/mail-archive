@@ -1324,7 +1324,8 @@ class FakeImapServer:
             The new MODSEQ of each message it changed, as a server with CONDSTORE reports it
             even with ``.SILENT``. A message it had nothing to change on keeps its
             mod-sequence and is reported with none, as RFC 7162 section 3.1.11 says a server
-            should, so a store's reply names just the messages it changed.
+            should and Dovecot does (the contract suite checks both), so a store's reply names
+            just the messages it changed.
 
         Raises:
             ImapCommandError: If no folder is open for writing.
