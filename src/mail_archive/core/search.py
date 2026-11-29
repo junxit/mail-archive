@@ -2290,8 +2290,8 @@ class _Plan:
                 f"AND EXISTS ({own_copies('1', copy, b='rb', v='rv', vf='rvf')})))"
             )
 
-        # A vault row's thread, worked out once for both of replied()'s reads (#160), and only
-        # for a row that the terms before it leave, since it is the check's own subquery.
+        # A vault row's thread, worked out once for both of replied()'s reads (#160), in the
+        # check's own subquery: only for a row that SQLite tests the check on.
         vault_replied = (
             f"EXISTS (SELECT 1 FROM {VAULT_THREAD_TABLE} rth "  # noqa: S608 - built from constants
             f"WHERE {replied('rth.value', _VAULT_DATE)})"

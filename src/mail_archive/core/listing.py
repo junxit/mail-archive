@@ -566,8 +566,9 @@ def _vault_side(
     rows = f"{VAULT_SCHEMA}.messages v JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id"
     leader, key = "1", None
     if conversations:
-        # The row's thread, worked out once, after the row's own conditions, for every place
-        # below that reads it (#160).
+        # The row's thread, worked out once for every place below that reads it (#160), after
+        # the row's own conditions. All but a Gmail view's label: SQLite makes a join of the
+        # label's EXISTS, which it reads after this one.
         rows += f" CROSS JOIN {VAULT_THREAD_TABLE} vt"
         thread = "vt.value"
         if only_off_server and source.server_folder is not None:
