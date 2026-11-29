@@ -231,23 +231,29 @@ def test_another_file_with_the_same_bytes_keeps_the_message(
     assert hashed == [twin]
 
 
-@pytest.mark.parametrize("left", ["gone", "shorter", "longer"])
+@pytest.mark.parametrize("left", ["gone", "shorter", "longer", "linked"])
 def test_a_file_with_the_same_bytes_keeps_nothing_once_it_isnt_whole_on_the_disk(
     left: str, demo: DemoMailbox, hashed: list[Path]
 ) -> None:
     """The other file keeps the message only while it is on the disk, as long as its row says:
-    once it is gone, shorter or longer, as a file deleted, cut short or added to by hand is, the
-    vault's copy is the last again, and its removal asks twice. A file of another length is
-    never read (#150)."""
+    once it is gone, shorter or longer, as a file deleted, cut short or added to by hand is, or
+    a symbolic link to the file removed, as a tool that deduplicates files may leave, the
+    vault's copy is the last again, and its removal asks twice. Such a file is never read
+    (#150)."""
     with opened(demo) as cache:
         row = vault_copies(cache, "work")[Place.ONLY_COPY, Detail.NONE][0]
+        alone = plan_removal(cache, VAULT, row, demo.vault_root)
+    assert alone is not None
     _, twin = twin_of(open_vault(demo.vault_root), row)
     if left == "gone":
         twin.unlink()
     elif left == "shorter":
         twin.write_bytes(twin.read_bytes()[:-1])
-    else:
+    elif left == "longer":
         twin.write_bytes(twin.read_bytes() + b"\r\n")
+    else:
+        twin.unlink()
+        twin.symlink_to(demo.vault_root / alone.files[0].path)
     with opened(demo) as cache:
         plan = plan_removal(cache, VAULT, row, demo.vault_root)
 
