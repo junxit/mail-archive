@@ -1,0 +1,1 @@
+- Added: 5 follow-ups to the roadmap, #198 and #201 to #204: the config file, the vault bin, the j/k step bench, server writes and Explorer (follow-ups-2026-11-29)
