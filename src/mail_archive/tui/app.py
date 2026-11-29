@@ -175,7 +175,7 @@ from mail_archive.core.vault import MAILDIR, RetiredAccount
 from mail_archive.core.views import View
 from mail_archive.core.writes import MoveFolder, Undoable, UndoStack, delete_warning
 from mail_archive.tui import archiving, configuring, removing, syncing, writing
-from mail_archive.tui.archiving import ArchiveRequest
+from mail_archive.tui.archiving import ArchiveRequest, IndexFailed
 from mail_archive.tui.commands import ActionCommands
 from mail_archive.tui.configuring import AccountAdded, LoginTested, ServersFound
 from mail_archive.tui.data import DataUnavailable, MailData
@@ -414,6 +414,11 @@ class MailArchiveApp(App[None]):
         self._scope_picked = False  # Whether z or a click has picked a scope since the start.
         self._index_at_start = index
         self._indexed = False
+        # Whether the last indexing failed, which then doesn't count as run, and the next other
+        # job's end tries again too; and what its failure said, which a try that fails the
+        # same way doesn't say again (#131).
+        self._index_failed = False
+        self._index_said: str | None = None
         self._polling = False
         self._poll_error: str | None = None
         self._now = now if now is not None else (lambda: datetime.now(UTC))
@@ -2018,19 +2023,35 @@ class MailArchiveApp(App[None]):
         timeout = _TIMEOUTS.get(message.severity, 6.0)
         self.notify(message.text, severity=message.severity, markup=False, timeout=timeout)
 
+    def on_index_failed(self, message: IndexFailed) -> None:
+        """Note that the indexing failed, so that it doesn't count as run and is tried again
+        (#131); and say why, unless the last try that failed said the same and none has run to
+        its end since: a failure that lasts is said once."""
+        self._index_failed = True
+        if message.text == self._index_said:
+            return
+        self._index_said = message.text
+        self.notify(message.text, severity="warning", markup=False, timeout=_TIMEOUTS["warning"])
+
     def on_job_ended(self, message: JobEnded) -> None:
         """Take a job that ended off the status bar, and read the screen's mail again, unless
         the job changes no mail: then save the look again if it changed meanwhile, or tell the
         add-account screen that its test or add has ended. After indexing, it reads again only
         if a database changed, so a start with nothing to index reads nothing twice (D15). After
-        a restore or a purge, the open bin screen reads the bin again (#128)."""
+        a restore or a purge, the open bin screen reads the bin again (#128). While the last
+        indexing has failed, the end of any other job that wasn't stopped starts it again, but
+        never its own end, so that a failure that lasts makes no loop (#131)."""
         job = message.job
         if self.jobs.get(job.kind) is job:
             del self.jobs[job.kind]
-        if job.stopping and job.kind in ("archive", "index"):
+        if job.kind == "index":
+            if job.stopping:  # Cut short, failed or not: the next search or view does the rest.
+                self._indexed = self._index_failed = False
+            elif not self._index_failed:  # One that failed doesn't count as run (#131).
+                self._indexed = True
+                self._index_said = None  # It ran to its end: a failure from now on is news.
+        elif job.stopping and job.kind == "archive":
             self._indexed = False  # Its indexing may be cut short; the next search does the rest.
-        elif job.kind == "index":
-            self._indexed = True
         self._show_jobs()
         if job.kind == "look" and self._unsaved_look:
             self._save_look()
@@ -2053,6 +2074,8 @@ class MailArchiveApp(App[None]):
             self.refresh_mail()
         if self.live is not None:
             self.live.job_ended(job)
+        if self._index_failed and job.kind != "index" and not job.stopping:
+            self._start_index()
 
     def on_live_changed(self, message: LiveChanged) -> None:
         """Take in what an account's watcher reports (#13), or what a login changed (#112),
@@ -2244,9 +2267,11 @@ class MailArchiveApp(App[None]):
     def _start_index(self) -> None:
         """Index the vault files not indexed yet, as a job, unless indexing runs already or has
         run to its end since the start: at the start (#94), and at a search or a view (#12)
-        after none had, or once ``ctrl+x`` stopped an archive's or the start's."""
+        after none had, or once ``ctrl+x`` stopped an archive's or the start's; and once one
+        has failed, at the end of another job too (#131)."""
         if self._indexed or "index" in self.jobs:
             return
+        self._index_failed = False  # Until this try fails too.
         body = partial(
             archiving.index,
             backends=self.backends,

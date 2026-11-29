@@ -285,7 +285,9 @@ The TUI:
   found, and every copy in your vault shows its sender and subject, even one the header cache
   doesn't know, as after `rebuild-index` or with a new `cache.db`, before a sync. It reads only
   vault files, and none when everything is indexed. Once `ctrl+x` has stopped an archive's
-  indexing or this, the next search does the rest.
+  indexing or this, the next search does the rest. If it fails, it says why, once however often
+  it fails the same way, and tries again at your next search or view, or when another job, such
+  as a sync, ends.
 - **Sync** (`ctrl+r`) brings every account up to date, as `mail-archive sync` does. While
   another `mail-archive` syncs an account, the TUI says so and leaves that account to it.
 - **Remove from vault** (`R`, in the reader or the list) moves the message's file to the vault
