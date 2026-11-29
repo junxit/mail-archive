@@ -1047,6 +1047,29 @@ renamed. Nothing else is at stake there: a flag change never clears `present`, s
 it cannot make a vault copy read as only copy, and no `dirty` mark is needed for it; the next
 sync's flag sweep puts the row and the name right.
 
+A Gmail label move (`m` between two label views, D2) is up to four stores on All Mail's UIDs:
+`+X-GM-LABELS` of the target's label, `+FLAGS (\Flagged)` into Starred, `-X-GM-LABELS` of the
+source's label and `-FLAGS` out of Starred. `writes._confirmed` reads each one's MODSEQs on
+their own (#176). A store with nothing to change on a message draws no new mod-sequence for it
+(RFC 7162 §3.1.11; the contract suite checks it against Dovecot), so each store names the
+messages it changed:
+
+| The UID's stores | Read as | Written down | Undo |
+|---|---|---|---|
+| every one named it | moved | its row's labels | reverses every store |
+| some did, some didn't | moved: the silent ones had nothing to change on it | its row's labels | reverses only those that named it |
+| none did, under CONDSTORE | gone, or labeled as the move would leave it already | nothing; a move none of whose messages moved is refused | has nothing for it |
+| no CONDSTORE | the server's word | its row's labels | reverses every store |
+
+The row stays present, since the message never leaves All Mail, where it lives: it takes the
+new labels, so it leaves one view's list and joins the other's at once, and its vault copy
+keeps reading as the server's. Taking it out of the list instead, as #9 did, kept it out after
+the next sweep too, which searches All Mail again only when mail arrives or leaves, and its
+vault copy then read as only copy, which invariant 3 forbids. A flag, as Starred's, is left to
+the next sync, which finds it as a change and renames the vault file to match (D2). The undo's
+own stores are read the same way: one none of whose stores names the message is refused, and
+the row stays as the move left it.
+
 Undo keeps its steps in memory for the run: each one opens its folder read-write, checks the
 UIDVALIDITY the write saw, and re-flags or moves the mail back by the UID the server gave it; a
 move the server sent no `COPYUID` for can't be undone, and says so. An undo whose own move back

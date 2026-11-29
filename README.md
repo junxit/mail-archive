@@ -313,7 +313,9 @@ The TUI:
   - **`m`** moves the message to another folder, picked from a list of the account's folders
     that hold mail; type to narrow it, `enter` moves, `esc` doesn't. On Gmail, a move between
     INBOX, Sent, Important and your labels adds and takes away labels, since those folders are
-    views of All Mail; a move to Trash or Spam is a move.
+    views of All Mail; a move to Trash or Spam is a move. A label move the server reports no
+    change for, as for mail that another client deleted or relabeled since the last sync, says
+    so and changes nothing. A move into or out of Starred shows there after the next sync.
   - **`#`** deletes the message: it moves to the folder the server marks as Trash, which the
     server empties in its own time. Nothing is expunged. It asks first, and the question says
     whether your vault has a copy: a delete is your own choice, and needs none. Each delete is

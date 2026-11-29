@@ -153,6 +153,21 @@ def test_a_gmail_move_to_trash_takes_it_out_of_every_label() -> None:
         assert writer.search_all_uids() == [result.copied.uids[uid]]
 
 
+def test_a_store_with_nothing_to_change_names_no_modseq() -> None:
+    """Only a change draws a new mod-sequence, so a label or a flag a message has already, or
+    one it hasn't got to take away, is reported for no UID, as RFC 7162 section 3.1.11 says a
+    server should; what a Gmail label move reads (#176)."""
+    server = FakeImapServer(gmail=True)
+    server.add_message("INBOX", PLAIN, internal_date=WHEN, labels=["\\Inbox"])
+    with server.connect_writable() as writer:
+        writer.select("[Gmail]/All Mail")
+        assert writer.store_labels([1], ["\\Inbox"], add=True).modseqs == {}
+        assert writer.store_labels([1], ["Receipts"], add=False).modseqs == {}
+        assert writer.store_flags([1], ["\\Flagged"], add=False).modseqs == {}
+        assert list(writer.store_labels([1], ["Receipts"], add=True).modseqs) == [1]
+        assert list(writer.store_flags([1], ["\\Flagged"], add=True).modseqs) == [1]
+
+
 def test_a_flag_change_in_gmail_mode_moves_the_starred_view() -> None:
     """Flagging a Gmail message puts it in the Starred folder, as Gmail's view of \\Flagged."""
     server = FakeImapServer(gmail=True)

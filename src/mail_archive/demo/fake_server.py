@@ -1321,7 +1321,10 @@ class FakeImapServer:
             add: True to add them.
 
         Returns:
-            Each message's MODSEQ, as a server with CONDSTORE reports it even with ``.SILENT``.
+            The new MODSEQ of each message it changed, as a server with CONDSTORE reports it
+            even with ``.SILENT``. A message it had nothing to change on keeps its
+            mod-sequence and is reported with none, as RFC 7162 section 3.1.11 says a server
+            should, so a store's reply names just the messages it changed.
 
         Raises:
             ImapCommandError: If no folder is open for writing.
@@ -1338,17 +1341,18 @@ class FakeImapServer:
                 continue  # A UID the folder doesn't hold: a store says nothing about it.
             own = message.labels if labels else message.flags
             wanted = (own | values) if add else (own - values)
-            if wanted != own:
-                modseq = self._bump()
-                if labels:
-                    message.labels = wanted
-                else:
-                    message.flags = normalize_flags(wanted)
-                if self._gmail:
-                    self._place(message, modseq)
-                else:
-                    message.modseq = folder.highest_modseq = modseq
-            if (reported := self._modseq_if_supported(message.modseq)) is not None:
+            if wanted == own:
+                continue  # Nothing to change: no new mod-sequence, so nothing to report.
+            modseq = self._bump()
+            if labels:
+                message.labels = wanted
+            else:
+                message.flags = normalize_flags(wanted)
+            if self._gmail:
+                self._place(message, modseq)
+            else:
+                message.modseq = folder.highest_modseq = modseq
+            if (reported := self._modseq_if_supported(modseq)) is not None:
                 modseqs[uid] = reported
         return StoreResult(modseqs)
 

@@ -1,0 +1,6 @@
+- Fixed: a Gmail label move writes the row's new labels and keeps it in All Mail, so its vault copy no longer reads as only copy after a sweep (D9) (#176)
+- Changed: under CONDSTORE a Gmail label move writes down only the messages one of its stores reported a mod-sequence for; one none named is refused (#176)
+- Changed: undoing a Gmail label move reverses only the stores that changed the message, and is refused when none of its own stores names it (#176)
+- Fixed: undoing a Gmail label move says the mail went back to the view it was moved from, not to All Mail (#176)
+- Changed: the fake server's stores report a MODSEQ only for the messages they change, as RFC 7162 section 3.1.11 says a server should (#176)
+- Changed: docs/PLAN.md §5.6 and README.md say what a Gmail label move's stores must answer before anything is written down (#176)
