@@ -65,7 +65,7 @@ class Reference:
         runs: How long each run took, in seconds of the thread's own CPU time.
     """
 
-    runs: list[float] = field(default_factory=list)
+    runs: list[float] = field(default_factory=list, repr=False)
 
     def run(self) -> None:
         """Do the work once, and keep how long it took."""

@@ -144,5 +144,6 @@ async def test_each_j_and_k_step_through_300_messages_takes_under_50_ms_scaled_t
             f" ms, 95th percentile {spent[round(len(spent) * 0.95) - 1] * 1000:.1f} ms,"
             f" slowest {said}; {read}"
         )
-    assert worst[0][0] < reference.scaled(TARGET), f"{said}; {read}"
-    assert median < reference.scaled(MEDIAN_TARGET), f"median {median * 1000:.1f} ms; {read}"
+    bound, median_bound = reference.scaled(TARGET), reference.scaled(MEDIAN_TARGET)
+    assert worst[0][0] < bound, f"{said}; {read}"
+    assert median < median_bound, f"median {median * 1000:.1f} ms; {read}"
