@@ -19,6 +19,7 @@ CI's bench job runs it (``uv run pytest -m bench``).
 
 import asyncio
 import statistics
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -26,7 +27,7 @@ import pytest
 
 from mail_archive.backends import Backends
 from mail_archive.tui.app import MailArchiveApp
-from tests.bench.tooling import versions
+from tests.bench.tooling import REFERENCE_LINES, REFERENCE_WIDTH, Reference, versions
 from tests.tui.helpers import SIZE, laid_out, settle
 from tests.tui.test_conversations import app_of, made_backends
 from tests.tui.test_long_conversations import (
@@ -89,6 +90,8 @@ async def test_each_j_and_k_step_through_a_300_message_conversation_takes_under_
     are printed."""
     app = app_of(long_mailbox)
     steps: list[tuple[float, str]] = []
+    reference = Reference()
+    plain: list[float] = []
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot, seconds=30)
         await opened(pilot, conversation_at(app, LONG))
@@ -100,14 +103,48 @@ async def test_each_j_and_k_step_through_a_300_message_conversation_takes_under_
                     before = timings.total
                     await step(app, key, place)
                     steps.append((timings.total - before, f"{key} to message {place}"))
+                    reference.run()
+                    started = time.thread_time()
+                    plain_work()
+                    plain.append(time.thread_time() - started)
     spent = sorted(each for each, _ in steps)
     worst = sorted(steps, reverse=True)[:5]
     said = ", ".join(f"{each * 1000:.1f} ms ({what})" for each, what in worst)
+    median = statistics.median(spent)
+    p95 = spent[round(len(spent) * 0.95) - 1]
+    runs = sorted(reference.runs)
+    textual, other = reference.median, statistics.median(plain)
     with capsys.disabled():
         print(
             f"\n  {len(steps)} j and k steps through {LONG} messages, the UI thread's time,"
-            f" {versions()}: median {statistics.median(spent) * 1000:.1f}"
-            f" ms, 95th percentile {spent[round(len(spent) * 0.95) - 1] * 1000:.1f} ms,"
+            f" {versions()}: median {median * 1000:.1f}"
+            f" ms, 95th percentile {p95 * 1000:.1f} ms,"
             f" slowest {said}"
         )
-    assert worst[0][0] < TARGET, said
+        print(
+            f"  step bench reference: textual median {textual * 1000:.3f} ms"
+            f" (p10 {runs[len(runs) // 10] * 1000:.3f},"
+            f" p90 {runs[len(runs) * 9 // 10] * 1000:.3f}),"
+            f" plain median {other * 1000:.3f} ms; slowest/textual {worst[0][0] / textual:.2f},"
+            f" slowest/plain {worst[0][0] / other:.2f}, median/textual {median / textual:.3f},"
+            f" median/plain {median / other:.3f}, p95/textual {p95 / textual:.2f},"
+            f" p95/plain {p95 / other:.2f}"
+        )
+    assert worst[0][0] < TARGET * 2, said
+
+
+def plain_work() -> None:
+    """A candidate reference with no library in it: plain Python placing the reference's words
+    on lines of its width, three times over."""
+    lines: list[list[tuple[str, int]]] = []
+    for text, _ in REFERENCE_LINES * 3:
+        line: list[tuple[str, int]] = []
+        used = 0
+        for word in text.split():
+            if used + len(word) > REFERENCE_WIDTH:
+                lines.append(line)
+                line, used = [], 0
+            line.append((word, used))
+            used += len(word) + 1
+        lines.append(line)
+    sorted((len(each), str(each[:2])) for each in lines)

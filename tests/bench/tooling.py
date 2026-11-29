@@ -1,5 +1,6 @@
-"""What the benchmarks share: the versions their numbers depend on, and a run of Python in a
-process of its own that is never left running (#166).
+"""What the benchmarks share: the versions their numbers depend on, a run of Python in a
+process of its own that is never left running (#166), and a reference to time beside a bench's
+own work, so that its bound can move with the runner's load (#202).
 """
 
 import asyncio
@@ -7,17 +8,67 @@ import contextlib
 import json
 import platform
 import sqlite3
+import statistics
 import sys
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import pytest
+from textual.content import Content
 
 #: The repository's root, where ``python -m tests...`` finds the tests' modules.
 ROOT = Path(__file__).resolve().parents[2]
 
 #: How long a bench's process of its own may run, in seconds, before it is killed.
 TIMEOUT = 600.0
+
+#: The reference's text: a made message's 24 lines, each styled, as a card's lines are.
+REFERENCE_LINES = tuple(
+    (
+        f"Line {number} of the reference: the plans for the harbor, the orchard and the mill"
+        " are to be settled before the end of the month, and the minutes sent round after.\n",
+        "bold" if number % 3 == 0 else "dim",
+    )
+    for number in range(24)
+)
+
+#: The width the reference lays its text out at: about a card's, in the reader at 120 columns.
+REFERENCE_WIDTH = 70
+
+
+def reference_work() -> None:
+    """The reference's work: Textual makes the reference's text, wraps it at
+    :data:`REFERENCE_WIDTH` and renders each line, as it does a card's text. None of the app's
+    code is in it."""
+    for line in Content.assemble(*REFERENCE_LINES).wrap(REFERENCE_WIDTH):
+        line.render_segments()
+
+
+@dataclass
+class Reference:
+    """A fixed piece of work, :func:`reference_work`, timed beside a bench's own in the same
+    thread's CPU time (#202). A change to the app leaves it as it was, while a loaded runner
+    slows it as it slows the app, so a bound relative to it moves with the runner's load but
+    not with the app's code.
+
+    Attributes:
+        runs: How long each run took, in seconds of the thread's own CPU time.
+    """
+
+    runs: list[float] = field(default_factory=list)
+
+    def run(self) -> None:
+        """Do the work once, and keep how long it took."""
+        started = time.thread_time()
+        reference_work()
+        self.runs.append(time.thread_time() - started)
+
+    @property
+    def median(self) -> float:
+        """The median of the runs so far, in seconds."""
+        return statistics.median(self.runs)
 
 
 def versions() -> str:
