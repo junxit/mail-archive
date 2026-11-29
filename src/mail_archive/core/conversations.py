@@ -59,12 +59,13 @@ has its Message-ID, so that JWZ never takes a copy for a duplicate of mail it is
 first update once indexing has read it threads it, after a sync's folder or the TUI's indexing
 (:func:`update_indexed`), but only once the account has had a complete sweep (``_SWEPT``):
 until then the header cache can't tell it from a copy of mail in a folder not synced yet. A
-copy's thread is its server copies', else its own row's (:data:`VAULT_THREAD`);
-:func:`own_copies` goes the other way, from a thread's rows of ``bodies`` to such copies, for
-the list, a conversation's messages and ``is:needs-reply`` (#159). Once a sync writes a row of
-its message, that row is threaded in the copy's place, and the thread it leaves is worked out
-again without it. A Gmail conversation isn't JWZ's, so on Gmail such copies thread with one
-another, and with the rows Gmail gives no X-GM-THRID.
+copy's thread is its server copies', else its own row's (:data:`VAULT_THREAD`), which a
+statement that reads it more than once works out once per row (:data:`VAULT_THREAD_TABLE`,
+#160); :func:`own_copies` goes the other way, from a thread's rows of ``bodies`` to such
+copies, for the list, a conversation's messages and ``is:needs-reply`` (#159). Once a sync
+writes a row of its message, that row is threaded in the copy's place, and the thread it leaves
+is worked out again without it. A Gmail conversation isn't JWZ's, so on Gmail such copies
+thread with one another, and with the rows Gmail gives no X-GM-THRID.
 
 **A retired account** (D7, #116) waits for no sweep: nothing syncs it, so none will ever come,
 and with a new ``cache.db``, which has no row of its mail at all, its copies would never thread.
@@ -160,8 +161,17 @@ END"""  # noqa: S608 - built from constants
 
 #: The thread of a vault row ``v``, with its folder ``vf``: its server copies'
 #: (:func:`server_copies_thread`), else its own file's (:func:`own_thread`), as for mail that
-#: left the server before this cache.db was made (#103); NULL while it has neither.
+#: left the server before this cache.db was made (#103); NULL while it has neither. Another way
+#: of threading a copy, such as by its own X-GM-THRID on Gmail, would be one more term of the
+#: coalesce, which every statement that reads the thread then has.
 VAULT_THREAD = f"coalesce({server_copies_thread()}, {own_thread()})"
+
+#: :data:`VAULT_THREAD` as a table of one row, its ``value``, NULL too, for a statement that
+#: reads a vault row's thread more than once, as the list's leader and key do (#160): joined
+#: after ``v`` and ``vf``, or read from in a subquery of them. SQLite works a subquery out again
+#: at each place a statement holds it, and has no LATERAL join, but it reads a table-valued
+#: function's argument once for each row the function is joined to.
+VAULT_THREAD_TABLE = f"json_each(json_array({VAULT_THREAD}))"
 
 
 def own_copies(columns: str, where: str, *, b: str = "b", v: str = "v", vf: str = "vf") -> str:

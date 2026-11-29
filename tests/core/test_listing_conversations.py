@@ -6,10 +6,13 @@ Pages are checked against the folder's rows worked out the slow way, as the list
 do (:func:`tests.core.test_listing.reference`), then grouped in Python by thread.
 """
 
+import re
 import sqlite3
-from collections.abc import Iterator
+from collections import Counter
+from collections.abc import Callable, Iterator
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -272,6 +275,71 @@ def test_a_rows_senders_are_its_conversations_each_once_oldest_first(
             )
 
 
+#: In a plan, a level that reads the vault rows ``v`` themselves; and one of the three lookups
+#: by which VAULT_THREAD finds a copy's thread by its own file (own_thread()'s ``ob``), which
+#: it makes each time it is worked out.
+ROWS_READ = re.compile(r"(SEARCH|SCAN) v ")
+OWN_FILE_LOOKUP = re.compile(r"(SEARCH|SCAN) ob ")
+
+
+def thread_lookups(cache: sqlite3.Connection, read: Callable[[], object]) -> list[int]:
+    """Run a read of the list, and find in each statement's plan where it works a vault row's
+    thread out: each lookup by a copy's own file must be in a subquery of a level that reads the
+    rows themselves, so that it runs once for each of them, not within a subquery that runs for
+    a row as well (#160).
+
+    Returns:
+        How many such lookups each level makes, three each time it works the thread out.
+    """
+    statements: list[str] = []
+    cache.set_trace_callback(statements.append)
+    try:
+        read()
+    finally:
+        cache.set_trace_callback(None)
+    found: list[int] = []
+    for statement in statements:
+        if not statement.lstrip().startswith("SELECT"):
+            continue  # BEGIN and COMMIT.
+        plan = {
+            node: (parent, detail)
+            for node, parent, _, detail in cache.execute(f"EXPLAIN QUERY PLAN {statement}")
+        }
+        rows = {parent for parent, detail in plan.values() if ROWS_READ.match(detail)}
+        levels: Counter[int] = Counter()
+        for parent, detail in plan.values():
+            if OWN_FILE_LOOKUP.match(detail):
+                level = plan[parent][0]  # Where the subquery that holds the lookup runs.
+                assert level in rows, (detail, statement)
+                levels[level] += 1
+        found += levels.values()
+    return found
+
+
+def test_the_lists_statements_work_a_vault_rows_thread_out_once_for_each_row(
+    cache: sqlite3.Connection, sources: list[Source]
+) -> None:
+    """Every statement the list runs for a folder's conversations works a vault row's thread out
+    once for each row it reads, however many places read it: the row's test that it leads its
+    conversation, the test that its conversation has no row on the folder's server side, and
+    its key, which the size counts (#160). A page, the last page, a jump and the size, in the
+    scopes with a vault side, for every folder and Gmail view the vault has mail from."""
+    for source in sources:
+        if not source.vault_folders:
+            continue
+        for scope in (Scope.ALL, Scope.VAULT):
+            known = size(cache, source, scope, conversations=True)
+            reads = (
+                partial(page, cache, source, scope, conversations=True),
+                partial(last_page, cache, source, scope, conversations=True),
+                partial(page, cache, source, scope, offset=1, size=known, conversations=True),
+                partial(size, cache, source, scope, conversations=True),
+            )
+            for read in reads:
+                found = thread_lookups(cache, read)
+                assert found and set(found) == {3}, (source, scope, read)
+
+
 def note(name: str, *references: str, subject: str = "Plans for Friday") -> bytes:
     """A short message whose Message-ID is ``<name@example.com>``."""
     lines = [
@@ -405,8 +473,23 @@ def test_with_a_new_cache_db_archived_conversations_show_once_with_every_message
             assert (in_sent.thread, in_sent.messages) == (rows[1].thread, 3)
             for source in (inbox, sent):
                 for scope in Scope:
+                    wanted = grouped(cache, source, scope)
                     found = forward(cache, source, scope, 2)
-                    assert [row.edge for row in found] == grouped(cache, source, scope)
+                    assert [row.edge for row in found] == wanted
+                    assert [row.edge for row in backward(cache, source, scope, 2)] == wanted
+                    known = size(cache, source, scope, conversations=True)
+                    assert known == Size(len(wanted), sum(edge.date is not None for edge in wanted))
+                    for offset in range(len(wanted) + 1):  # Jumps, which read past the rest.
+                        rows = page(
+                            cache,
+                            source,
+                            scope,
+                            offset=offset,
+                            size=known,
+                            limit=2,
+                            conversations=True,
+                        )
+                        assert [row.edge for row in rows] == wanted[offset : offset + 2]
                     for row in found:
                         assert row.thread is not None
                         shown = conversation_rows(cache, row.members)

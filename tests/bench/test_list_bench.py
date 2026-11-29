@@ -54,6 +54,12 @@ pytestmark = pytest.mark.bench
 #: D15's target for a page of a 100,000-row folder.
 PAGE_TARGET = 0.016
 
+#: #160's bound for a jump through the conversations, at p95, which D15's target leaves out: a
+#: jump reads past every conversation before it, working each vault row's thread out once. About
+#: twice the p95 measured in CI's bench job with #160, 147 ms; 148 to 168 ms before it
+#: (2026-11-29).
+JUMP_TARGET = 0.300
+
 #: D15's target for startup with a warm cache.
 STARTUP_TARGET = 1.0
 
@@ -121,7 +127,8 @@ async def test_a_page_of_a_100000_message_folder_renders_in_under_16_ms(
 ) -> None:
     """In each scope, every page down the folder, and back up from its end, is read and drawn
     in under 16 ms at p95 and at the median, as the list reads it, each conversation once, and
-    each row on its own; jumps, which read past every row before them, are reported."""
+    each row on its own; jumps, which read past every row before them, are held to a bound of
+    their own (#160)."""
     app = app_on(corpus)
     async with app.run_test(size=SCREEN) as pilot:
         await settle(pilot, seconds=60)
@@ -192,6 +199,7 @@ async def test_a_page_of_a_100000_message_folder_renders_in_under_16_ms(
             report(name, runs)
     for name, runs in timings.items():
         if "jumps" in name:
+            assert p95(runs) < JUMP_TARGET, name
             continue
         assert p95(runs) < PAGE_TARGET, name
         assert statistics.median(runs) < PAGE_TARGET, name
