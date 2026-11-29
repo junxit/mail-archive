@@ -1,0 +1,1 @@
+- Fixed: `config.save_look()` places a new setting with tomlkit's public API only, so saving the look works on tomlkit 0.15.3 as on 0.15.2 (#198)

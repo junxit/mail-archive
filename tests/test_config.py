@@ -617,6 +617,14 @@ def test_the_look_makes_a_private_file_when_there_is_none() -> None:
     assert path.read_text().endswith('vault = "~/MailArchive"\nglyphs = "nerd"\n')
 
 
+def test_the_look_starts_a_line_of_its_own_after_a_last_line_with_no_line_break() -> None:
+    """A new setting after a last line that has no line break goes on the next line (#198)."""
+    line = 'vault = "~/MailArchive"  # the last line, with no line break'
+    path = write_config(line)
+    save_look({"theme": "light"}, config_path(), default_vault=default_vault())
+    assert path.read_text() == line + '\ntheme = "light"\n'
+
+
 @pytest.mark.parametrize(
     ("settings", "key", "problem"),
     [

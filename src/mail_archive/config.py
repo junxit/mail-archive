@@ -917,24 +917,36 @@ def save_look(
         if key in document or last is None:
             document[key] = value  # In place, keeping its comment; or before the first table.
         else:
-            # After the last setting, rather than just before the first table, where tomlkit
-            # would put it, between the table and the comment lines above it.
-            document._insert_after(last, key, value)
+            document = _add_after(document, last, key, value)
     _save(document, path, {**before, **settings}, existed, default_vault=default_vault)
     logger.info(
         "set %s in %s", ", ".join(f"{key} = {value}" for key, value in settings.items()), path
     )
 
 
-def _last_setting(document: TOMLDocument) -> str | None:
-    """Name the document's last top-level setting, such as ``vault``, which come before its
-    tables; None if it has none."""
-    names = [
-        key.key
-        for key, item in document.body
-        if key is not None and not isinstance(item, Table | AoT)
+def _last_setting(document: TOMLDocument) -> Item | None:
+    """Give the document's last top-level setting, such as ``vault``'s value, which come before
+    its tables; None if it has none."""
+    values = [
+        item for key, item in document.body if key is not None and not isinstance(item, Table | AoT)
     ]
-    return names[-1] if names else None
+    return values[-1] if values else None
+
+
+def _add_after(document: TOMLDocument, last: Item, key: str, value: str) -> TOMLDocument:
+    """Give the document again with a new setting on the line after ``last``, one of its
+    top-level settings.
+
+    tomlkit's ``document[key] = value`` would put the setting just before the first table,
+    between the table and the comment lines above it, and no public call of tomlkit puts it
+    anywhere else. So the line goes into the text instead, at the end of ``last``'s line, which
+    tomlkit keeps as that item's trail, and the text is parsed again. Checked on tomlkit 0.15.2
+    and 0.15.3, which removed the private method that did this (#198).
+    """
+    if "\n" not in last.trivia.trail:  # The file's last line, with no line break after it.
+        last.trivia.trail += "\n"
+    last.trivia.trail += tomlkit.dumps({key: value})
+    return tomlkit.parse(tomlkit.dumps(document))
 
 
 def _read(path: Path) -> str | None:
