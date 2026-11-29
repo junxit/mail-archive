@@ -1,6 +1,10 @@
-"""A benchmark for stepping through a long conversation in the thread view (#133): each ``j`` and
-``k`` step through 300 messages takes under 50 ms of the UI thread's time, #29's bound on one
-callback, all that the step sets off counted.
+"""A benchmark for stepping through a long conversation in the thread view (#133): on a runner as
+fast as CI's typical one, each ``j`` and ``k`` step through 300 messages takes under 50 ms of the
+UI thread's time, #29's bound on one callback, all that the step sets off counted, and the
+median step under 8 ms. On another runner both bounds are scaled by how long a reference takes
+there, timed after each step (#202): Textual laying out a made message's text, with none of the
+app's code in it (:class:`tests.bench.tooling.Reference`). A loaded runner slows the reference
+as it slows the steps, and a regression in the app slows only the steps.
 
 The mailbox is #114's (:mod:`tests.tui.test_long_conversations`): on the fake server, a note on
 its own, newest, and conversations of 300 and 100 messages, each reply quoting the one before
@@ -19,7 +23,6 @@ CI's bench job runs it (``uv run pytest -m bench``).
 
 import asyncio
 import statistics
-import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -27,7 +30,7 @@ import pytest
 
 from mail_archive.backends import Backends
 from mail_archive.tui.app import MailArchiveApp
-from tests.bench.tooling import REFERENCE_LINES, REFERENCE_WIDTH, Reference, versions
+from tests.bench.tooling import Reference, versions
 from tests.tui.helpers import SIZE, laid_out, settle
 from tests.tui.test_conversations import app_of, made_backends
 from tests.tui.test_long_conversations import (
@@ -42,8 +45,13 @@ from tests.tui.test_long_conversations import (
 
 pytestmark = pytest.mark.bench
 
-#: The longest a step may take of the UI thread's time: #29's bound on one callback.
+#: The longest a step may take of the UI thread's time on a runner as fast as CI's typical one:
+#: #29's bound on one callback. On another it is scaled by how long the reference takes there
+#: (:meth:`~tests.bench.tooling.Reference.scaled`, #202). PROVISIONAL evidence: set from CI.
 TARGET = 0.050
+
+#: The longest the median step may take on such a runner, scaled the same way. PROVISIONAL.
+MEDIAN_TARGET = 0.008
 
 
 @pytest.fixture
@@ -82,16 +90,17 @@ async def step(app: MailArchiveApp, key: str, place: int) -> None:
     raise AssertionError(f"the step to the message at {place} never settled")
 
 
-async def test_each_j_and_k_step_through_a_300_message_conversation_takes_under_50_ms(
+async def test_each_j_and_k_step_through_300_messages_takes_under_50_ms_scaled_to_its_runner(
     long_mailbox: Backends, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """``k`` from the newest of the 300 messages to the first, then ``j`` back, each step takes
-    under 50 ms of the UI thread's time; the median, the 95th percentile and the slowest steps
-    are printed."""
+    """``k`` from the newest of the 300 messages to the first, then ``j`` back: on a runner as
+    fast as CI's typical one, each step takes under 50 ms of the UI thread's time and the median
+    step under 8 ms, both bounds scaled to the runner the bench runs on by the reference timed
+    after each step (#202). The median, the 95th percentile and the slowest steps are printed,
+    with the reference and what each bound reads."""
     app = app_of(long_mailbox)
     steps: list[tuple[float, str]] = []
     reference = Reference()
-    plain: list[float] = []
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot, seconds=30)
         await opened(pilot, conversation_at(app, LONG))
@@ -103,48 +112,24 @@ async def test_each_j_and_k_step_through_a_300_message_conversation_takes_under_
                     before = timings.total
                     await step(app, key, place)
                     steps.append((timings.total - before, f"{key} to message {place}"))
-                    reference.run()
-                    started = time.thread_time()
-                    plain_work()
-                    plain.append(time.thread_time() - started)
+                    reference.run()  # Between steps: a load that comes and goes meets both.
     spent = sorted(each for each, _ in steps)
+    median = statistics.median(spent)
     worst = sorted(steps, reverse=True)[:5]
     said = ", ".join(f"{each * 1000:.1f} ms ({what})" for each, what in worst)
-    median = statistics.median(spent)
-    p95 = spent[round(len(spent) * 0.95) - 1]
-    runs = sorted(reference.runs)
-    textual, other = reference.median, statistics.median(plain)
+    pace = reference.pace
+    read = (
+        f"the reference {reference.median * 1000:.2f} ms beside them, {pace:.2f} times CI's"
+        f" typical runner's, so the slowest step reads as {worst[0][0] / pace * 1000:.1f} ms"
+        f" against {TARGET * 1000:g} and the median as {median / pace * 1000:.1f} ms against"
+        f" {MEDIAN_TARGET * 1000:g}"
+    )
     with capsys.disabled():
         print(
             f"\n  {len(steps)} j and k steps through {LONG} messages, the UI thread's time,"
             f" {versions()}: median {median * 1000:.1f}"
-            f" ms, 95th percentile {p95 * 1000:.1f} ms,"
-            f" slowest {said}"
+            f" ms, 95th percentile {spent[round(len(spent) * 0.95) - 1] * 1000:.1f} ms,"
+            f" slowest {said}; {read}"
         )
-        print(
-            f"  step bench reference: textual median {textual * 1000:.3f} ms"
-            f" (p10 {runs[len(runs) // 10] * 1000:.3f},"
-            f" p90 {runs[len(runs) * 9 // 10] * 1000:.3f}),"
-            f" plain median {other * 1000:.3f} ms; slowest/textual {worst[0][0] / textual:.2f},"
-            f" slowest/plain {worst[0][0] / other:.2f}, median/textual {median / textual:.3f},"
-            f" median/plain {median / other:.3f}, p95/textual {p95 / textual:.2f},"
-            f" p95/plain {p95 / other:.2f}"
-        )
-    assert worst[0][0] < TARGET * 2, said
-
-
-def plain_work() -> None:
-    """A candidate reference with no library in it: plain Python placing the reference's words
-    on lines of its width, three times over."""
-    lines: list[list[tuple[str, int]]] = []
-    for text, _ in REFERENCE_LINES * 3:
-        line: list[tuple[str, int]] = []
-        used = 0
-        for word in text.split():
-            if used + len(word) > REFERENCE_WIDTH:
-                lines.append(line)
-                line, used = [], 0
-            line.append((word, used))
-            used += len(word) + 1
-        lines.append(line)
-    sorted((len(each), str(each[:2])) for each in lines)
+    assert worst[0][0] < reference.scaled(TARGET), f"{said}; {read}"
+    assert median < reference.scaled(MEDIAN_TARGET), f"median {median * 1000:.1f} ms; {read}"

@@ -1333,10 +1333,15 @@ message from a label folder only removes the label, so the mail stays in All Mai
     one reused. The first time the view shows a long conversation, it makes as many cards
     as stepping through one shows at once, the rest hidden, since a card made in a step
     takes frames of its own to lay out.
-    `tests/bench/test_thread_bench.py` bounds each step through 300 messages at 50 ms of the
-    UI thread's time, all that it sets off counted. A card's folds stay as the user left them
-    while its conversation shows, through the card being hidden and shown again; opened
-    afresh, the conversation has them all closed.
+    `tests/bench/test_thread_bench.py` times each step through 300 messages in the UI
+    thread's time, all that it sets off counted, and bounds the slowest at 50 ms and the
+    median at 8 ms on a runner as fast as CI's typical one. On another runner both bounds are
+    scaled by how long a fixed reference takes there, timed after each step: Textual laying
+    out a made message's text, with none of the app's code in it (#202). A loaded runner
+    slows the reference as it slows the steps; a regression in the app slows only the steps,
+    and a step that lays out every card moves the median, if not the slowest. A card's folds
+    stay as the user left them while its conversation shows, through the card being hidden
+    and shown again; opened afresh, the conversation has them all closed.
 - **Progress appears in the status bar, never as a modal.** Toasts use Textual's `notify`.
 
 ### 6.2 Keys

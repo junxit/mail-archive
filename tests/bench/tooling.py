@@ -37,6 +37,10 @@ REFERENCE_LINES = tuple(
 #: The width the reference lays its text out at: about a card's, in the reader at 120 columns.
 REFERENCE_WIDTH = 70
 
+#: How long :func:`reference_work` takes on CI's typical runner, in seconds of the thread's own
+#: CPU time. PROVISIONAL: set from CI's bench jobs (#202).
+TYPICAL_REFERENCE = 0.00115
+
 
 def reference_work() -> None:
     """The reference's work: Textual makes the reference's text, wraps it at
@@ -69,6 +73,23 @@ class Reference:
     def median(self) -> float:
         """The median of the runs so far, in seconds."""
         return statistics.median(self.runs)
+
+    @property
+    def pace(self) -> float:
+        """How much slower than CI's typical runner this one ran the reference: the runs'
+        median against :data:`TYPICAL_REFERENCE`, above 1 on a slower runner."""
+        return self.median / TYPICAL_REFERENCE
+
+    def scaled(self, bound: float) -> float:
+        """A bound set for CI's typical runner, for this one: in proportion to :attr:`pace`.
+
+        Args:
+            bound: The bound on CI's typical runner, in seconds.
+
+        Returns:
+            The bound on this runner, in seconds.
+        """
+        return bound * self.pace
 
 
 def versions() -> str:
