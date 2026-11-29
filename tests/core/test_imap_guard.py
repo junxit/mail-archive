@@ -601,6 +601,69 @@ STILL_REFUSED = {
     "FETCH RFC822": b"A1 UID FETCH 1 RFC822",
 }
 
+# Each UID-scoped write on the write allowlist, with %s where its UID set goes.
+UID_WRITES = {
+    "UID STORE": b"A1 UID STORE %s +FLAGS.SILENT (\\Deleted)",
+    "UID MOVE": b'A1 UID MOVE %s "Trash"',
+    "UID COPY": b'A1 UID COPY %s "Archive"',
+    "UID EXPUNGE": b"A1 UID EXPUNGE %s",
+}
+
+# Sets that leave the server to pick the UIDs, up to every message in the folder: "*", the
+# folder's last UID, anywhere in the set, or "$", a search result the server saved (RFC 5182).
+EVERY_MESSAGE = [b"*", b"1:*", b"5:*", b"*:5", b"1,3:*", b"*:*", b"*,1", b"1:3,*,7", b"$"]
+
+# Sets that name each UID: as the adapter writes them, and in the other orders RFC 9051 allows.
+NAMED = [b"7", b"1:3", b"1:3,7", b"3:1", b"2,4:7,9,12", b"4294967295"]
+
+# Sets that can't be read as a set of UIDs.
+UNREADABLE = {
+    "an empty set": b"",
+    "zero": b"0",
+    "a range from zero": b"0:3",
+    "a leading zero": b"07",
+    "a sign": b"+7",
+    "a negative number": b"-1",
+    "a range without an end": b"1:",
+    "a range without a start": b":3",
+    "a range of three": b"1:3:5",
+    "two commas": b"1,,3",
+    "a trailing comma": b"1:3,",
+    "a semicolon": b"1;3",
+    "$ in a list": b"1,$",
+    "$ in a range": b"$:5",
+    "a quoted set": b'"1:3"',
+    "a parenthesized set": b"(1:3)",
+    "a literal": b"{3}",
+    "a search key": b"ALL",
+    "a UID past 32 bits": b"4294967296",
+    "a range past 32 bits": b"1:4294967296",
+    "a number of 5,000 digits": b"9" * 5000,
+}
+
+# Writes whose set isn't where the guard reads it: the word after the name, followed by a space
+# and the rest of the command, except in a UID EXPUNGE, which ends with it.
+MISPLACED = {
+    "UID EXPUNGE without a set": b"A1 UID EXPUNGE",
+    "UID EXPUNGE with a word after its set": b"A1 UID EXPUNGE 1:3 *",
+    "UID EXPUNGE with a space after its set": b"A1 UID EXPUNGE 1:3 ",
+    "UID STORE with nothing after its set": b"A1 UID STORE 1:3",
+    "UID MOVE with nothing after its set": b"A1 UID MOVE 7",
+    "UID COPY without a set": b'A1 UID COPY "Archive"',
+    "UID STORE with a tab after its set": b"A1 UID STORE 1:3\t+FLAGS (\\Deleted)",
+    "UID MOVE with a tab in its set": b'A1 UID MOVE 1:3\t5:* "Trash"',
+}
+
+# Reads that name every message, which both allowlists still let through.
+READS_OF_EVERY_MESSAGE = [
+    (b"A1 UID FETCH 1:* (FLAGS)", "UID FETCH"),
+    (b"A1 FETCH 1:* (FLAGS)", "FETCH"),
+    (b"A1 UID FETCH * (UID)", "UID FETCH"),
+    (b"A1 UID FETCH $ (FLAGS)", "UID FETCH"),
+    (b"A1 UID SEARCH UID 1:*", "UID SEARCH"),
+    (b"A1 UID SEARCH RETURN (SAVE) ALL", "UID SEARCH"),
+]
+
 
 @pytest.mark.parametrize(("line", "name"), WRITES, ids=[line.decode() for line, _ in WRITES])
 def test_the_write_allowlist_passes_the_writes(line: bytes, name: str) -> None:
@@ -630,6 +693,140 @@ def test_a_refused_expunge_says_why_it_isnt_uid_scoped() -> None:
         check_command(b"A1 EXPUNGE", WRITE_COMMANDS)
     with pytest.raises(ReadOnlyViolation, match="expunges a folder it closes"):
         check_command(b"A1 CLOSE", WRITE_COMMANDS)
+
+
+def test_every_uid_write_has_its_set_read() -> None:
+    """Each UID command the write allowlist adds is one of the writes whose set is read below."""
+    added = {name for name in WRITE_COMMANDS - ALLOWED_COMMANDS if name.startswith("UID ")}
+    assert added == UID_WRITES.keys()
+
+
+@pytest.mark.parametrize("uids", EVERY_MESSAGE, ids=[uids.decode() for uids in EVERY_MESSAGE])
+@pytest.mark.parametrize(("name", "write"), UID_WRITES.items(), ids=UID_WRITES.keys())
+def test_a_write_whose_set_can_name_every_message_is_refused(
+    name: str, write: bytes, uids: bytes
+) -> None:
+    """A UID write whose set holds "*", or is "$", is refused, and the guard sends none of it
+    (D9, invariant 2): UID EXPUNGE 1:* would be a plain EXPUNGE."""
+    line = write % uids
+    refusal = f"refused a {name} whose UID set .+, so the set can name every message"
+    with pytest.raises(ReadOnlyViolation, match=refusal):
+        check_command(line, WRITE_COMMANDS)
+    guard = WireGuard(WRITE_COMMANDS)
+    # Not even the allowed NOOP sent with it goes out, nor anything after it.
+    with pytest.raises(ReadOnlyViolation, match=refusal):
+        guard.outgoing(b"A0 NOOP\r\n" + line + b"\r\n")
+    with pytest.raises(ReadOnlyViolation, match="anything more"):
+        guard.outgoing(b"A2 NOOP\r\n")
+
+
+@pytest.mark.parametrize("uids", NAMED, ids=[uids.decode() for uids in NAMED])
+@pytest.mark.parametrize(("name", "write"), UID_WRITES.items(), ids=UID_WRITES.keys())
+def test_a_write_that_names_its_uids_passes(name: str, write: bytes, uids: bytes) -> None:
+    """The same writes with each UID named pass, and the guard sends them whole."""
+    line = write % uids
+    assert check_command(line, WRITE_COMMANDS) == name
+    assert WireGuard(WRITE_COMMANDS).outgoing(line + b"\r\n") == line + b"\r\n"
+
+
+@pytest.mark.parametrize("uids", UNREADABLE.values(), ids=UNREADABLE.keys())
+@pytest.mark.parametrize(("name", "write"), UID_WRITES.items(), ids=UID_WRITES.keys())
+def test_a_write_whose_set_cant_be_read_is_refused(name: str, write: bytes, uids: bytes) -> None:
+    """A set that isn't a set of UIDs, as RFC 9051 writes one, is refused, so no server can read
+    more into it than the guard did."""
+    line = write % uids
+    with pytest.raises(ReadOnlyViolation, match=f"refused a {name} whose UID set it couldn't read"):
+        check_command(line, WRITE_COMMANDS)
+    with pytest.raises(ReadOnlyViolation):
+        WireGuard(WRITE_COMMANDS).outgoing(line + b"\r\n")
+
+
+@pytest.mark.parametrize("line", MISPLACED.values(), ids=MISPLACED.keys())
+def test_a_write_without_its_set_in_place_is_refused(line: bytes) -> None:
+    """A write whose set is missing, or doesn't end where the command says it does, is refused."""
+    with pytest.raises(ReadOnlyViolation, match="whose UID set it couldn't read"):
+        check_command(line, WRITE_COMMANDS)
+    with pytest.raises(ReadOnlyViolation):
+        WireGuard(WRITE_COMMANDS).outgoing(line + b"\r\n")
+
+
+def test_a_refused_set_says_it_can_name_every_message() -> None:
+    """The refusal says why in words, and quotes nothing of the line but the command's name."""
+    with pytest.raises(ReadOnlyViolation) as caught:
+        check_command(b"A1 UID EXPUNGE 1:3,9:*", WRITE_COMMANDS)
+    assert str(caught.value) == (
+        'refused a UID EXPUNGE whose UID set holds "*": the server reads it as the folder\'s '
+        "last UID, so the set can name every message; writes name their UIDs (D9)"
+    )
+    with pytest.raises(ReadOnlyViolation) as caught:
+        check_command(b'A1 UID MOVE $ "Secret folder"', WRITE_COMMANDS)
+    assert str(caught.value) == (
+        'refused a UID MOVE whose UID set is "$": the server reads it as a search result it '
+        "saved, so the set can name every message; writes name their UIDs (D9)"
+    )
+
+
+@pytest.mark.parametrize(
+    "allowed", [ALLOWED_COMMANDS, WRITE_COMMANDS], ids=["read-only allowlist", "write allowlist"]
+)
+@pytest.mark.parametrize(
+    ("line", "name"),
+    READS_OF_EVERY_MESSAGE,
+    ids=[line.decode() for line, _ in READS_OF_EVERY_MESSAGE],
+)
+def test_reads_of_every_message_still_pass(line: bytes, name: str, allowed: frozenset[str]) -> None:
+    """Only writes must name their UIDs: a read of every message passes on either allowlist."""
+    assert check_command(line, allowed) == name
+    assert WireGuard(allowed).outgoing(line + b"\r\n") == line + b"\r\n"
+
+
+class _Writable(_Connection):
+    """A guarded imaplib connection on the write allowlist, as the writable session's is."""
+
+    commands = WRITE_COMMANDS
+
+
+def _selected() -> tuple[_Writable, ScriptedServer]:
+    """Connect on the write allowlist, log in and select INBOX read-write."""
+    server = ScriptedServer()
+    connection = _Writable(server)
+    connection.login("ines", "correct horse")
+    connection.select("INBOX")
+    return connection, server
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda c: c.uid("STORE", "1:*", "+FLAGS.SILENT", "(\\Deleted)"),
+        lambda c: c.uid("MOVE", "*", '"Trash"'),
+        lambda c: c.uid("COPY", "5:*", '"Archive"'),
+        lambda c: c.uid("EXPUNGE", "1:*"),
+        lambda c: c.uid("EXPUNGE", "$"),
+    ],
+    ids=["uid store 1:*", "uid move *", "uid copy 5:*", "uid expunge 1:*", "uid expunge $"],
+)
+def test_imaplib_writes_of_every_message_never_reach_the_socket(
+    write: Callable[[_Writable], object],
+) -> None:
+    """On the write allowlist, imaplib's UID writes that leave the server to pick the UIDs raise
+    before a byte of them is sent."""
+    connection, server = _selected()
+    sent = bytes(server.received)
+    with pytest.raises(ReadOnlyViolation, match="can name every message"):
+        write(connection)
+    assert bytes(server.received) == sent
+    assert server.commands == ["LOGIN", "SELECT"]
+
+
+def test_imaplib_writes_that_name_their_uids_reach_the_server() -> None:
+    """The same writes, with each UID named, reach the server through the guard."""
+    connection, server = _selected()
+    connection.uid("STORE", "1:3,7", "+FLAGS.SILENT", "(\\Deleted)")
+    connection.uid("MOVE", "1:3,7", '"Trash"')
+    connection.uid("COPY", "1:3,7", '"Archive"')
+    connection.uid("EXPUNGE", "1:3,7")
+    assert server.commands == ["LOGIN", "SELECT", *UID_WRITES]
 
 
 def test_the_read_only_allowlist_is_the_default() -> None:
