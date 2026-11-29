@@ -1747,6 +1747,11 @@ mail-archive service install|uninstall                     Phase 5
 
 Exit codes follow gmail-archiver: `0` ok, `1` fatal, `2` finished with failures, `130` interrupted.
 
+`mail-archive` alone needs a terminal for its standard input, where the TUI reads its keys. With
+any other, such as `/dev/null` or a pipe, Textual's input thread would spin on its end, so the
+run starts nothing, the demo included, and exits with `2`, as a usage error does (#137). The
+commands run with any standard input.
+
 ## 9. Testing
 
 | Layer | What | When |
