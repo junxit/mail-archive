@@ -481,7 +481,13 @@ class ReaderPane(VerticalScroll):
             return False
         view = self.query_one("#reader-thread", ThreadView)
         shown = (view.first, len(view.cards))
-        measured = self._measure(view)
+        # The cards are measured, as laid out, only for a step that shows or hides some
+        # (#134): most don't, and finding cards out of view lays the screen out again.
+        place = view.current + delta
+        unshown = not view.first <= place < view.first + len(view.cards)
+        many = len(view.cards) > SHOWN_CARDS + BATCH  # Past which the step hides some.
+        changing = 0 <= place < len(view.rows) and (unshown or many)
+        measured = self._measure(view) if changing else None
         card = view.step(delta)
         if card is None:
             return False
@@ -493,6 +499,7 @@ class ReaderPane(VerticalScroll):
             # own after it (#133).
             changes = self._changes_at(view, min(y, round(self.max_scroll_y)))
             if changes is not None and any(changes):
+                measured = self._measure(view)  # Still as laid out: none has changed.
                 self._change_cards(*changes)
                 moved = True
         self._fill_shown()
@@ -816,29 +823,47 @@ class ReaderPane(VerticalScroll):
         None for one message, for a conversation of :data:`SHOWN_CARDS` messages at most, all of
         whose cards the view shows, so that Textual's bar stands for them as it is, and while the
         cards aren't laid out.
+
+        It looks only at the cards in view, as a rule: after a scroll, Textual finds a widget
+        out of view only by laying the whole screen out again, which each draw of the bar would
+        then cost.
         """
         view = self._thread_view
         if view is None or not self.in_conversation or len(view.rows) <= SHOWN_CARDS:
             return None
+        seen = [index for index, card in enumerate(view.cards) if self.can_view_partial(card)]
         top = self.scroll_y
-        start = self._spot(view, top)
-        end = self._spot(view, top + self.scrollable_content_region.height)
+        start = self._spot(view, top, seen)
+        end = self._spot(view, top + self.scrollable_content_region.height, seen)
         if start is None or end is None:
             return None
         return Span(start, max(end - start, 1 / BAR_UNITS), len(view.rows))
 
-    def _spot(self, view: ThreadView, y: float) -> float | None:
+    def _spot(self, view: ThreadView, y: float, seen: Sequence[int] = ()) -> float | None:
         """Where a row of the pane's content is among the conversation's messages: the place of
         the message whose card it is in, and how far into the card as a fraction, the space
         below the card counted in it. Above the cards, the first card's place; below them, past
-        the last one's. None while the cards aren't laid out."""
+        the last one's. None while the cards aren't laid out.
+
+        Args:
+            view: The thread view.
+            y: The row.
+            seen: The places among the cards shown of those in view, in order, if any: the row
+                is looked for among them, but for a row above them, in the space below a card
+                out of view, which is looked for among all the cards shown.
+        """
         top = self._content_y(view)
-        if top is None or not view.cards:
+        cards = view.cards
+        if top is None or not cards:
             return None
         inside = y - top - view.styles.gutter.top
-        index = bisect_right(view.cards, inside, key=_card_y) - 1
-        if index < 0:
+        among: Sequence[int] = range(len(cards))
+        if seen and (seen[0] == 0 or _card_y(cards[seen[0]]) <= inside):
+            among = seen
+        at = bisect_right(among, inside, key=lambda each: _card_y(cards[each])) - 1
+        if at < 0:
             return float(view.first)
+        index = among[at]
         box = self._card_box(view, index)
         if box is None:
             return None
@@ -847,19 +872,15 @@ class ReaderPane(VerticalScroll):
 
     def _card_box(self, view: ThreadView, index: int) -> tuple[int, int] | None:
         """Where a card shown is in the pane's content, and how many rows it takes with the
-        space below it, down to the next card; None while it isn't laid out."""
-        cards = view.cards
-        region = cards[index].virtual_region
+        space below it, down to the next card; None while it isn't laid out. The next card
+        starts below that space, so it isn't looked at: out of view, finding it would lay the
+        screen out again."""
+        card = view.cards[index]
+        region = card.virtual_region
         top = self._content_y(view)
         if top is None or not region.height:
             return None
-        if index + 1 < len(cards):
-            height = cards[index + 1].virtual_region.y - region.y
-        else:
-            height = region.height + cards[index].styles.margin.bottom
-        if height <= 0:
-            return None
-        return top + view.styles.gutter.top + region.y, height
+        return top + view.styles.gutter.top + region.y, region.height + card.styles.margin.bottom
 
     def _go_to(self, ratio: float) -> None:
         """Take the view to a place along a long conversation, as its scroll bar's thumb is

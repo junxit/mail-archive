@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from textual._compositor import Compositor
 from textual.pilot import Pilot
 from textual.screen import Screen
 
@@ -121,6 +122,27 @@ def frames(monkeypatch: pytest.MonkeyPatch, app: MailArchiveApp) -> list[tuple[i
 
     monkeypatch.setattr(Screen, "_compositor_refresh", record)
     return drawn
+
+
+def full_layouts(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Count the times from now on that Textual lays out the whole screen again to find a
+    widget: after a scroll, it keeps only what is in view laid out, and finding a widget out of
+    view, such as a card, has it lay out the rest too (its compositor's ``full_map``).
+
+    Returns:
+        The count, in a list, which each such layout updates.
+    """
+    count = [0]
+    full_map = Compositor.full_map.fget
+    assert full_map is not None
+
+    def counted(compositor: Compositor) -> Any:
+        if compositor.root is not None and compositor._full_map_invalidated:
+            count[0] += 1
+        return full_map(compositor)
+
+    monkeypatch.setattr(Compositor, "full_map", property(counted))
+    return count
 
 
 async def drag(pilot: Pilot[None], start: int, end: int) -> None:
@@ -352,3 +374,34 @@ async def test_a_scroll_that_shows_cards_above_draws_every_frame_with_the_text_i
             hidden += view.first > first
             assert set(drawn) <= {offset}, (move, drawn, offset)
         assert shown >= 3 and hidden >= 3, (shown, hidden)
+
+
+async def test_j_steps_and_scrolls_draw_the_bar_from_the_cards_in_view(
+    long_mailbox: Backends, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stepped down with j, then scrolled up 3 rows at a time, as by the mouse wheel, the reader
+    draws its scroll bar from the cards in view, and measures the cards only for a step that
+    shows or hides some: Textual lays the whole screen out again, to find a card out of view,
+    a few times in 20 frames, as the cards shown change, rather than every frame, as looking at
+    every card for each draw of the bar, or each step, had it do."""
+    app = app_of(long_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        await opened(pilot, conversation_at(app, LONG))
+        reader = app.query_one(ReaderPane)
+        await pilot.press("l")
+        await settle(pilot)
+        for place in reversed(range(LONG - 21, LONG - 1)):  # So that 20 j steps follow.
+            await stepped(app, "k", place)
+        await settle(pilot)
+        count = full_layouts(monkeypatch)
+        for place in range(LONG - 20, LONG):
+            await stepped(app, "j", place)
+            await settle(pilot)
+        steps, count[0] = count[0], 0
+        for _ in range(20):
+            reader.scroll_to(y=reader.scroll_y - 3, animate=False, immediate=True)
+            await pilot.pause()
+            await pilot.pause()
+        await settle(pilot)
+        assert steps <= 6 and count[0] <= 6, (steps, count[0])
