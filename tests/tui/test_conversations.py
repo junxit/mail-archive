@@ -7,6 +7,7 @@ and ending with a signature, the account's own replies filed in Sent; and two me
 own. The rest run on a copy of the demo mailbox.
 """
 
+import dataclasses
 from collections.abc import Iterator
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -106,6 +107,7 @@ def made_backends(root: Path, server: FakeImapServer, *, order: str = "oldest") 
         config_required=True,
         data_dir=root / "data",
         open_session=lambda account, **_: server.connect(),
+        open_writable_session=lambda account: server.connect_writable(),
         read_password=lambda account: "",
         describe_server=lambda account: "the tests' fake server",
         passwords=MemoryPasswords(),
@@ -146,8 +148,11 @@ def garden(tmp_path: Path) -> Iterator[Backends]:
 
 def app_of(backends: Backends) -> MailArchiveApp:
     """The app on some backends, with the tests' clock and UTC dates, and no live updates
-    (#13), so that what a test shows doesn't change under it."""
+    (#13), so that what a test shows doesn't change under it. ``mark_read_on_open`` is off, as
+    in ``app_on()``: these tests only move the cursor, and leaving it on would send a UID STORE
+    for each message the cursor rests on (#9, D21)."""
     config = load_config(backends.config_path, default_vault=backends.default_vault, required=True)
+    config = dataclasses.replace(config, mark_read_on_open=False)
     return MailArchiveApp(backends, config, now=lambda: NOW, tz=UTC, live=False)
 
 

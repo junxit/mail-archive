@@ -35,7 +35,7 @@ place. Selecting a conversation's row selects every message of it.
 
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, tzinfo
 from typing import Any
 
@@ -529,6 +529,38 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
             return None
         offset = top % PAGE_ROWS
         return rows[offset] if offset < len(rows) else None
+
+    def show_flags(self, key: tuple[int, int], *, unread: bool, starred: bool) -> bool:
+        """Show a message as read or unread, starred or not, before the server has answered.
+
+        The rows in the page cache, and an expanded conversation's, are replaced with rows
+        that read that way, so the change shows at once; rolling it back is the same call with
+        the flags the row had (#9). The next read of the folder takes the cache's own flags,
+        which a write has written by then.
+
+        Args:
+            key: The message, as ``(kind, id)``.
+            unread: Whether to show it as unread.
+            starred: Whether to show it as starred.
+
+        Returns:
+            Whether any row changed, so the caller can tell a message the list has dropped
+            since from one it still shows.
+        """
+        found = False
+        for rows in self._pages.values():
+            for index, row in enumerate(rows):
+                if (row.kind, row.id) == key:
+                    rows[index] = replace(row, unread=unread, starred=starred)
+                    found = True
+        if self._opened is not None:
+            for index, row in enumerate(self._opened.members):
+                if (row.kind, row.id) == key:
+                    self._opened.members[index] = replace(row, unread=unread, starred=starred)
+                    found = True
+        if found:
+            self.refresh()
+        return found
 
     def _visible_pages(self) -> range:
         """The pages the view shows, with one more each way."""

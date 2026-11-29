@@ -64,9 +64,12 @@ from typing import Literal, NamedTuple, Self
 
 from mail_archive.core.imap import (
     HEADER_FIELDS,
+    NO_UIDPLUS,
     ImapCommandError,
     ImapConnectionError,
     ImapError,
+    check_appended,
+    check_flag,
     decode_bytes,
     decode_text,
     first_message_id,
@@ -78,15 +81,19 @@ from mail_archive.core.imap import (
 from mail_archive.core.models import (
     SPECIAL_USE,
     Address,
+    AppendResult,
     BodyPart,
+    CopiedUids,
     Envelope,
     FlagRow,
     FolderInfo,
     FolderStatus,
     HeaderRow,
     IdentityRow,
+    MoveResult,
     RawMessage,
     SelectInfo,
+    StoreResult,
     normalize_flags,
 )
 
@@ -110,7 +117,8 @@ CAPABILITIES = frozenset(
 #: What a Gmail server announces: the same, plus Gmail's extensions.
 GMAIL_CAPABILITIES = CAPABILITIES | {"X-GM-EXT-1"}
 
-#: The session methods that :class:`CallLog` and the scripting methods match by name.
+#: The session methods that :class:`CallLog` and the scripting methods match by name. The last
+#: five are a writable session's (#9).
 METHODS = frozenset(
     {
         "capabilities",
@@ -127,12 +135,35 @@ METHODS = frozenset(
         "idle",
         "abort",
         "logout",
+        "select",
+        "store_flags",
+        "store_labels",
+        "move",
+        "append",
     }
 )
 
 #: The IMAP commands those methods send, which :class:`CallLog` and the scripting methods also
-#: match. ``capabilities`` and ``abort`` send none, and neither does a fetch of no UIDs.
-COMMANDS = frozenset({"LIST", "STATUS", "EXAMINE", "UID SEARCH", "UID FETCH", "IDLE", "LOGOUT"})
+#: match. ``capabilities``, ``abort`` and ``why_no_move`` send none, and neither does a fetch of
+#: no UIDs or a store of no flags. A plain ``EXPUNGE``, which no session sends, is not among
+#: them, so ``calls.count("EXPUNGE")`` raises rather than quietly read 0.
+COMMANDS = frozenset(
+    {
+        "LIST",
+        "STATUS",
+        "EXAMINE",
+        "UID SEARCH",
+        "UID FETCH",
+        "IDLE",
+        "LOGOUT",
+        "SELECT",
+        "UID STORE",
+        "UID MOVE",
+        "UID COPY",
+        "UID EXPUNGE",
+        "APPEND",
+    }
+)
 
 # How long an IDLE waits, at most, between asking whether to end early: less than
 # IDLE_CHECK_SECONDS, so that tests that interrupt one don't wait a second.
@@ -933,9 +964,31 @@ class FakeImapServer:
         Returns:
             A session that reads from this server.
         """
+        return self._open(FakeImapSession)
+
+    def connect_writable(self) -> FakeWritableImapSession:
+        """Open a new connection that may also change mail: the separate factory D9 asks for.
+
+        Sync and archive take an :class:`~mail_archive.core.imap.ImapSession`, which
+        :meth:`connect` gives, so they can't reach one of these (#9).
+
+        Returns:
+            A session that reads from this server and writes to it.
+        """
+        return self._open(FakeWritableImapSession)
+
+    def _open[S: FakeImapSession](self, kind: type[S]) -> S:
+        """Open a session of one class, numbered after the ones before it.
+
+        Args:
+            kind: The session class.
+
+        Returns:
+            The session.
+        """
         with self._lock:
             self._session_count += 1
-            session = FakeImapSession(self, self._session_count)
+            session = kind(self, self._session_count)
             self._sessions.add(session)
             return session
 
@@ -1030,7 +1083,7 @@ class FakeImapServer:
             ImapCommandError: If the folder doesn't exist or can't be opened, in which case
                 no folder is left open.
         """
-        session._selected = None
+        session._selected = session._writing = None
         target = self._selectable(folder)
         session._selected = target.name
         session._seen = target.highest_modseq
@@ -1228,6 +1281,236 @@ class FakeImapServer:
             RawMessage(uid=uid, flags=message.flags, size=len(message.raw), data=message.raw)
             for uid, message in self._fetched(session, uids)
         ]
+
+    # --- Internals: the writable sessions' side (#9) ------------------------------------
+
+    def _select(self, session: FakeImapSession, folder: str) -> SelectInfo:
+        """Open a folder read-write for a session, as ``SELECT`` does.
+
+        Args:
+            session: The session.
+            folder: The folder's name.
+
+        Returns:
+            What the server says about the folder, with ``read_only`` False.
+
+        Raises:
+            ImapCommandError: If the folder doesn't exist or can't be opened, in which case
+                no folder is left open.
+        """
+        info = self._examine(session, folder)
+        session._writing = session._selected
+        return replace(info, read_only=False)
+
+    def _store(
+        self,
+        session: FakeImapSession,
+        uids: tuple[int, ...],
+        values: frozenset[str],
+        *,
+        labels: bool,
+        add: bool,
+    ) -> StoreResult:
+        """Add or take away flags or Gmail labels, as ``UID STORE ±FLAGS.SILENT`` does.
+
+        Args:
+            session: The session.
+            uids: The UIDs, ascending, without repeats.
+            values: The flags, or the labels.
+            labels: Whether ``values`` are labels rather than flags.
+            add: True to add them.
+
+        Returns:
+            Each message's MODSEQ, as a server with CONDSTORE reports it even with ``.SILENT``.
+
+        Raises:
+            ImapCommandError: If no folder is open for writing.
+        """
+        folder = self._writable_folder(session)
+        if labels:
+            # As Gmail does: a label it doesn't have yet becomes one, with a folder of its own,
+            # and a system label is spelled as Gmail spells it.
+            values = self._gmail_labels(values)
+        modseqs: dict[int, int] = {}
+        for uid in uids:
+            message = folder.messages.get(uid)
+            if message is None:
+                continue  # A UID the folder doesn't hold: a store says nothing about it.
+            own = message.labels if labels else message.flags
+            wanted = (own | values) if add else (own - values)
+            if wanted != own:
+                modseq = self._bump()
+                if labels:
+                    message.labels = wanted
+                else:
+                    message.flags = normalize_flags(wanted)
+                if self._gmail:
+                    self._place(message, modseq)
+                else:
+                    message.modseq = folder.highest_modseq = modseq
+            if (reported := self._modseq_if_supported(message.modseq)) is not None:
+                modseqs[uid] = reported
+        return StoreResult(modseqs)
+
+    def _move(
+        self, session: FakeImapSession, uids: tuple[int, ...], folder: str
+    ) -> CopiedUids | None:
+        """Move messages out of the open folder, as ``UID MOVE`` does.
+
+        In Gmail mode it does what Gmail does: the target decides where the message lives, so
+        a move to Trash or Spam puts it there, a move to All Mail takes it out of either, and a
+        move to a label's folder gives it that label. The source folder's label, if it has one,
+        is taken away.
+
+        Args:
+            session: The session.
+            uids: The UIDs, ascending, without repeats.
+            folder: Where to move them.
+
+        Returns:
+            The ``COPYUID``: where each message went, or None without UIDPLUS.
+
+        Raises:
+            ImapCommandError: If no folder is open for writing, or the target can't hold mail.
+        """
+        source = self._writable_folder(session)
+        target = self._selectable(folder)
+        mapped: dict[int, int] = {}
+        for uid in uids:
+            message = source.messages.get(uid)
+            if message is None:
+                continue
+            modseq = self._bump()
+            if not self._gmail:
+                self._remove(source, message, modseq)
+                message.modseq = modseq
+                mapped[uid] = self._insert(target, message, modseq)
+                continue
+            location, label, flagged = self._gmail_target(target)
+            message.location = location
+            if source.label is not None:
+                message.labels -= {source.label}
+            if label is not None:
+                message.labels |= {label}
+            if flagged:
+                message.flags |= {"\\Flagged"}
+            self._place(message, modseq)
+            if target.name in message.uids:
+                mapped[uid] = message.uids[target.name]
+        if "UIDPLUS" not in self._capabilities or not mapped:
+            return None
+        return CopiedUids(target.uidvalidity, mapped)
+
+    def _copy(
+        self, session: FakeImapSession, uids: tuple[int, ...], folder: str
+    ) -> CopiedUids | None:
+        """Copy messages into another folder, leaving the originals, as ``UID COPY`` does.
+
+        It is the first step of the fallback for a server without MOVE. Off Gmail the copy is
+        a second message with the same bytes; in Gmail mode, where one message appears in the
+        folders its labels name, the target's label is added instead, as Gmail does.
+
+        Args:
+            session: The session.
+            uids: The UIDs, ascending, without repeats.
+            folder: Where to copy them.
+
+        Returns:
+            The ``COPYUID``, or None without UIDPLUS.
+
+        Raises:
+            ImapCommandError: If no folder is open for writing, or the target can't hold mail.
+        """
+        source = self._writable_folder(session)
+        target = self._selectable(folder)
+        mapped: dict[int, int] = {}
+        for uid in uids:
+            message = source.messages.get(uid)
+            if message is None:
+                continue
+            modseq = self._bump()
+            if not self._gmail:
+                copy = _Message(message.raw, message.internal_date, message.flags)
+                copy.modseq = modseq
+                mapped[uid] = self._insert(target, copy, modseq)
+                continue
+            location, label, flagged = self._gmail_target(target)
+            message.location = location
+            if label is not None:
+                message.labels |= {label}
+            if flagged:
+                message.flags |= {"\\Flagged"}
+            self._place(message, modseq)
+            if target.name in message.uids:
+                mapped[uid] = message.uids[target.name]
+        if "UIDPLUS" not in self._capabilities or not mapped:
+            return None
+        return CopiedUids(target.uidvalidity, mapped)
+
+    def _uid_expunge(self, session: FakeImapSession, uids: tuple[int, ...]) -> None:
+        """Remove the messages among some UIDs that are flagged ``\\Deleted``, as
+        ``UID EXPUNGE`` does: never any other message (RFC 4315, D9, invariant 2).
+
+        Args:
+            session: The session.
+            uids: The UIDs, ascending, without repeats.
+
+        Raises:
+            ImapCommandError: Without UIDPLUS, or if no folder is open for writing.
+        """
+        if "UIDPLUS" not in self._capabilities:
+            raise ImapCommandError("BAD UID EXPUNGE needs UIDPLUS, which this server lacks")
+        folder = self._writable_folder(session)
+        gone = [
+            uid
+            for uid in uids
+            if uid in folder.messages and "\\Deleted" in folder.messages[uid].flags
+        ]
+        if gone:
+            self.expunge(folder.name, gone)
+
+    def _append(
+        self,
+        folder: str,
+        raw: bytes,
+        flags: frozenset[str],
+        internal_date: datetime | None,
+    ) -> AppendResult:
+        """Add a message to a folder, as ``APPEND`` does.
+
+        Args:
+            folder: The folder.
+            raw: The message's bytes.
+            flags: Its flags.
+            internal_date: Its INTERNALDATE, or None for now.
+
+        Returns:
+            The ``APPENDUID``, or an empty result without UIDPLUS.
+
+        Raises:
+            ImapCommandError: If the folder doesn't exist or can't hold mail.
+        """
+        target = self._selectable(folder)
+        uid = self.add_message(target.name, raw, flags=flags, internal_date=internal_date)
+        if "UIDPLUS" not in self._capabilities:
+            return AppendResult()
+        return AppendResult(target.uidvalidity, uid)
+
+    def _writable_folder(self, session: FakeImapSession) -> _Folder:
+        """Find the folder a session opened read-write.
+
+        Args:
+            session: The session.
+
+        Returns:
+            The folder.
+
+        Raises:
+            ImapCommandError: If no folder is open for writing.
+        """
+        if session._writing is None or session._writing != session._selected:
+            raise ImapCommandError("BAD No mailbox selected for writing")
+        return self._folders[session._writing]
 
     def _flag_row(self, uid: int, message: _Message) -> FlagRow:
         """Build one flag row.
@@ -1632,6 +1915,7 @@ class FakeImapSession:
         self._server = server
         self.number = number
         self._selected: str | None = None
+        self._writing: str | None = None  # The folder a writable session opened read-write.
         self._seen: int | None = None  # The open folder's mod-sequence, when it last heard.
         self._closed = False
 
@@ -1842,8 +2126,179 @@ class FakeImapSession:
     def _drop(self) -> None:
         """Close the connection. The server calls this under its lock."""
         self._closed = True
-        self._selected = None
+        self._selected = self._writing = None
         self._server._sessions.discard(self)
+
+
+class FakeWritableImapSession(FakeImapSession):
+    """A connection that may also change mail (#9); open one with
+    :meth:`FakeImapServer.connect_writable`.
+
+    It implements :class:`~mail_archive.core.imap.WritableSession`, which documents each
+    method. Writes send the commands a real server would see, in the same order, so a test can
+    read them off :attr:`FakeImapServer.calls`: one ``UID MOVE``, or, on a server
+    ``without={"MOVE"}``, ``UID COPY`` then ``UID STORE`` then ``UID EXPUNGE``. No session here
+    has a plain ``EXPUNGE`` to send.
+    """
+
+    def select(self, folder: str) -> SelectInfo:
+        """Open a folder read-write, with ``SELECT``.
+
+        Args:
+            folder: The folder's name.
+
+        Returns:
+            What the server said about it.
+        """
+        call = Call(self.number, "select", "SELECT", _canonical(folder))
+        return self._server._serve(self, call, lambda: self._server._select(self, folder))
+
+    def store_flags(self, uids: Iterable[int], flags: Iterable[str], *, add: bool) -> StoreResult:
+        """Add or take away flags, with ``UID STORE ±FLAGS.SILENT``.
+
+        Args:
+            uids: The UIDs.
+            flags: The flags.
+            add: True to add them.
+
+        Returns:
+            What the server reported.
+        """
+        return self._store(uids, flags, labels=False, add=add)
+
+    def store_labels(self, uids: Iterable[int], labels: Iterable[str], *, add: bool) -> StoreResult:
+        """Add or take away Gmail labels, with ``UID STORE ±X-GM-LABELS.SILENT``.
+
+        Args:
+            uids: The UIDs.
+            labels: The labels.
+            add: True to add them.
+
+        Returns:
+            What the server reported.
+
+        Raises:
+            ImapCommandError: On a server without ``X-GM-EXT-1``.
+        """
+        if "X-GM-EXT-1" not in self._server.capabilities:
+            raise ImapCommandError("BAD X-GM-LABELS needs X-GM-EXT-1, which this server lacks")
+        return self._store(uids, labels, labels=True, add=add)
+
+    def move(self, uids: Iterable[int], folder: str) -> MoveResult:
+        """Move messages into another folder, with ``UID MOVE`` or the ``UID COPY`` fallback.
+
+        Args:
+            uids: The UIDs.
+            folder: Where to move them.
+
+        Returns:
+            What it did.
+
+        Raises:
+            ImapCommandError: If the server offers neither MOVE nor UIDPLUS, or it refuses a
+                command.
+        """
+        wanted = _uid_set(uids)
+        capabilities = self._server.capabilities
+        if (why := self.why_no_move()) is not None:
+            raise ImapCommandError(why)
+        how = "move" if "MOVE" in capabilities else "copy"
+        if not wanted:
+            return MoveResult(how, ())
+        if how == "move":
+            call = Call(self.number, "move", "UID MOVE", self._selected, wanted)
+            copied = self._server._serve(
+                self, call, lambda: self._server._move(self, wanted, folder)
+            )
+            return MoveResult("move", wanted, copied)
+        call = Call(self.number, "move", "UID COPY", self._selected, wanted)
+        copied = self._server._serve(self, call, lambda: self._server._copy(self, wanted, folder))
+        # Only what the COPYUID names is flagged and expunged, as the real adapter does: a
+        # message the copy didn't name stays where it is (D9, invariant 1).
+        if copied is None or not copied.uids:
+            raise ImapCommandError("NO UID COPY sent no COPYUID, so nothing was expunged")
+        moved = tuple(sorted(copied.uids))
+        self._store(moved, ("\\Deleted",), labels=False, add=True, method="move")
+        expunge = Call(self.number, "move", "UID EXPUNGE", self._selected, moved)
+        self._server._serve(self, expunge, lambda: self._server._uid_expunge(self, moved))
+        return MoveResult("copy", moved, copied)
+
+    def append(
+        self,
+        folder: str,
+        raw: bytes,
+        *,
+        flags: Iterable[str] = (),
+        internal_date: datetime | None = None,
+    ) -> AppendResult:
+        """Add a message to a folder, with ``APPEND``.
+
+        Args:
+            folder: The folder.
+            raw: The message's bytes.
+            flags: Its flags.
+            internal_date: Its INTERNALDATE.
+
+        Returns:
+            The new UID, under UIDPLUS.
+
+        Raises:
+            ValueError: If ``raw`` is empty, holds a bare CR or a bare LF, or
+                ``internal_date`` has no time zone.
+        """
+        data = check_appended(raw)
+        given = normalize_flags(check_flag(flag) for flag in flags)
+        if internal_date is not None and internal_date.utcoffset() is None:
+            raise ValueError(f"internal_date must have a time zone: {internal_date!r}")
+        call = Call(self.number, "append", "APPEND", _canonical(folder))
+        return self._server._serve(
+            self, call, lambda: self._server._append(folder, data, given, internal_date)
+        )
+
+    def why_no_move(self) -> str | None:
+        """Say why this server can't move or delete mail, if it can't.
+
+        Returns:
+            :data:`~mail_archive.core.imap.NO_UIDPLUS`, or None.
+        """
+        if {"MOVE", "UIDPLUS"} & self._server.capabilities:
+            return None
+        return NO_UIDPLUS
+
+    def _store(
+        self,
+        uids: Iterable[int],
+        values: Iterable[str],
+        *,
+        labels: bool,
+        add: bool,
+        method: str | None = None,
+    ) -> StoreResult:
+        """Send one ``UID STORE``, or none when there is nothing to store.
+
+        Args:
+            uids: The UIDs.
+            values: The flags, or the labels.
+            labels: Whether ``values`` are labels.
+            add: True to add them.
+            method: The session method to record it under; the storing one by default, and
+                ``"move"`` for the store inside the fallback, so that counting flag changes
+                doesn't count a move's own.
+
+        Returns:
+            What the server reported.
+        """
+        wanted = _uid_set(uids)
+        checked = [check_flag(value) for value in values]
+        given = frozenset(checked) if labels else normalize_flags(checked)
+        if not wanted or not given:
+            return StoreResult()
+        if method is None:
+            method = "store_labels" if labels else "store_flags"
+        call = Call(self.number, method, "UID STORE", self._selected, wanted)
+        return self._server._serve(
+            self, call, lambda: self._server._store(self, wanted, given, labels=labels, add=add)
+        )
 
 
 def _internal_date(value: datetime | None) -> datetime:

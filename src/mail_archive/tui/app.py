@@ -169,9 +169,11 @@ from mail_archive.core.opening import (
 )
 from mail_archive.core.removal import plan_removal
 from mail_archive.core.search import Query, QueryError, parse_query
+from mail_archive.core.state import Place
 from mail_archive.core.vault import MAILDIR, RetiredAccount
 from mail_archive.core.views import View
-from mail_archive.tui import archiving, configuring, removing, syncing
+from mail_archive.core.writes import MoveFolder, Undoable, UndoStack, delete_warning
+from mail_archive.tui import archiving, configuring, removing, syncing, writing
 from mail_archive.tui.archiving import ArchiveRequest
 from mail_archive.tui.commands import ActionCommands
 from mail_archive.tui.configuring import AccountAdded, LoginTested, ServersFound
@@ -185,6 +187,7 @@ from mail_archive.tui.screens.help import HelpScreen
 from mail_archive.tui.screens.removal import ConfirmLastCopy, ConfirmRemoval
 from mail_archive.tui.screens.settings import SettingsScreen
 from mail_archive.tui.screens.view import ViewSaved, ViewScreen
+from mail_archive.tui.screens.writing import ChooseFolder, ConfirmDelete, choosable
 from mail_archive.tui.text import NARROW, count, one_line
 from mail_archive.tui.theme import GLYPH_SETS, THEMES, color, variable_defaults
 from mail_archive.tui.widgets.explorer import ExplorerBar, ExplorerTree
@@ -210,7 +213,17 @@ SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 
 #: The reader's actions that work from the list too, on the message the reader shows (D11).
 _MESSAGE_ACTIONS = frozenset(
-    {"open_link", "list_links", "save_attachment", "view_source", "remove_from_vault"}
+    {
+        "open_link",
+        "list_links",
+        "save_attachment",
+        "view_source",
+        "remove_from_vault",
+        "mark_read",
+        "star",
+        "move",
+        "delete",
+    }
 )
 
 #: The panes, left to right, as ``h``, ``l`` and ``tab`` move between them.
@@ -362,6 +375,8 @@ class MailArchiveApp(App[None]):
         self.sync_seconds = config.sync_minutes * 60.0
         self.archive_batch_size = BATCH_SIZE
         self.jobs: dict[str, Job] = {}
+        # What u can reverse, in memory: undo across restarts is out of scope (#9).
+        self.undo_stack = UndoStack()
         self.live = LiveUpdates(self) if live else None
         # The vault bin's purge at startup (#33): not one of the jobs, as it neither shows nor
         # changes the mail on the screen; its notes come as theirs do.
@@ -862,25 +877,32 @@ class MailArchiveApp(App[None]):
         except Exception as error:
             logger.warning("the scope switch couldn't be kept: %s", type(error).__name__)
 
-    def _folder_label(self, row: Row | None = None) -> str | None:
-        """Where a message is, for the reader, such as ``INBOX · Personal``: a search's hit's
-        own folder, else the open folder."""
+    def _row_folder(self, row: Row | None = None) -> tuple[str, str] | None:
+        """Which account and folder a message is in: a search's hit's own folder, else the open
+        folder; None when nothing says, as for All Inboxes with no row."""
         found = self._search.found if self._search is not None else None
         place = found.places.get((row.kind, row.id)) if found and row else None
         opened = self.folder
         if place is not None:
-            account_id, folder = place
-        elif isinstance(opened, AllInboxes):  # Each row is of its account's INBOX.
+            return place
+        if isinstance(opened, AllInboxes):  # Each row is of its account's INBOX.
             inbox = opened.inbox_of(row.account) if row is not None else None
             if row is None or row.account is None or inbox is None:
-                return ALL_INBOXES
-            account_id, folder = row.account, row.place or inbox.name
-        elif row is not None and row.place is not None and opened is not None:
-            account_id, folder = opened.account, row.place  # A conversation's message.
-        elif opened is not None:
-            account_id, folder = opened.account, opened.name
-        else:
-            return None
+                return None
+            return row.account, row.place or inbox.name
+        if row is not None and row.place is not None and opened is not None:
+            return opened.account, row.place  # A conversation's message.
+        if opened is not None:
+            return opened.account, opened.name
+        return None
+
+    def _folder_label(self, row: Row | None = None) -> str | None:
+        """Where a message is, for the reader, such as ``INBOX · Personal``: a search's hit's
+        own folder, else the open folder."""
+        where = self._row_folder(row)
+        if where is None:
+            return ALL_INBOXES if isinstance(self.folder, AllInboxes) else None
+        account_id, folder = where
         account = self._account(account_id)
         owner = one_line(account.name) if account is not None else one_line(account_id)
         return f"{one_line(folder)} · {owner}"
@@ -990,6 +1012,27 @@ class MailArchiveApp(App[None]):
                 raise
             except Exception as error:  # Search misses it until next time; the reader shows it.
                 logger.warning("an opened message couldn't be indexed: %s", type(error).__name__)
+        if isinstance(result, Loaded) and wanted():
+            self._mark_read_on_open(row)
+
+    def _mark_read_on_open(self, row: Row) -> None:
+        """Set ``\\Seen`` on the server for a message that was just opened, unless
+        ``mark_read_on_open = false`` (D21, #9).
+
+        A write already running keeps this one from starting, so holding ``j`` never piles up
+        jobs; the next time the message is opened, or ``U``, marks it read instead.
+
+        Args:
+            row: The message, as the list showed it.
+        """
+        if not writing.read_on_open(self.config, row) or writing.KIND in self.jobs:
+            return
+        account_id = self._row_account(row.kind, row.id)
+        account = self._account(account_id) if account_id is not None else None
+        if account is None:  # A retired account's mail opens from the vault alone (D7).
+            return
+        change = writing.Change(account, row, add=frozenset({"\\Seen"}))
+        self._write_flags(change, quiet=True)
 
     async def _open_conversation(self, row: Row) -> None:
         """Open a conversation for the thread view: read its messages on the data thread, then
@@ -1045,6 +1088,16 @@ class MailArchiveApp(App[None]):
                     logger.warning(
                         "an opened message couldn't be indexed: %s", type(error).__name__
                     )
+            # The one the thread view shows is the one that was opened; the others are only
+            # laid out beside it, so they stay unread until the reader moves to one (D21).
+            current = reader.current
+            if (
+                isinstance(result, Loaded)
+                and wanted()
+                and current is not None
+                and (current.kind, current.id) == (member.kind, member.id)
+            ):
+                self._mark_read_on_open(member)
 
     def _read_message(self, where: Where, wanted: Callable[[], bool]) -> Loaded | Problem | None:
         """Read and lay out a message, on a thread worker: never on the UI thread (D6).
@@ -1507,6 +1560,180 @@ class MailArchiveApp(App[None]):
         contents = await self._read_bin()
         if contents is not None and self._open_screen(BinScreen) is screen:
             screen.show(contents)
+
+    # --- Server writes: flags, move, delete and undo (#9) -----------------------------------
+
+    def action_mark_read(self) -> None:
+        """Mark the reader's message read, or unread if it is read, on the server (``U``)."""
+        self._toggle_flag("\\Seen")
+
+    def action_star(self) -> None:
+        """Star the reader's message, or unstar it if it is starred, on the server (``s``)."""
+        self._toggle_flag("\\Flagged")
+
+    def _toggle_flag(self, flag: str) -> None:
+        """Turn one flag of the reader's message on or off, as a job, showing it at once."""
+        change = self._change()
+        if change is None:
+            return
+        add, remove = writing.flag_change(change.row, flag=flag)
+        self._write_flags(dataclasses.replace(change, add=add, remove=remove))
+
+    def _write_flags(self, change: writing.Change, *, quiet: bool = False) -> None:
+        """Change flags on the server as a job, and show the change in the list at once.
+
+        The list shows the new flags before the server answers, and the job's end reads the
+        screen's mail again from the cache, which the write has written by then; a write the
+        server refused leaves the cache as it was, so the row goes back to what it said (#9).
+
+        Args:
+            change: What to change.
+            quiet: Whether the job says nothing when it worked, as opening a message does.
+        """
+        unread, starred = writing.shown_flags(change.row, change.add, change.remove)
+        self.query_one(MessageList).show_flags(
+            (change.row.kind, change.row.id), unread=unread, starred=starred
+        )
+        body = partial(
+            writing.flags,
+            backends=self.backends,
+            config=self.config,
+            stack=self.undo_stack,
+            change=change,
+            quiet=quiet,
+        )
+        self.start_job(Job(writing.KIND, writing.WORDS), body)
+
+    def action_move(self) -> None:
+        """Move the reader's message to another folder, once one is picked (``m``)."""
+        change = self._change()
+        if change is None:
+            return
+        if any(isinstance(screen, ChooseFolder) for screen in self.screen_stack):
+            return
+        where = self._row_folder(change.row)
+        name = where[1] if where is not None else None
+        folders = next((e.folders for e in self._accounts if e.id == change.account.id), ())
+        choices = choosable(folders, here=name)
+        if not choices:
+            self.notify("No other folder of this account can hold mail.", markup=False)
+            return
+        # The folder the list showed it in, which on Gmail is the label view rather than the
+        # folder its rows are synced from: a move between two views is a label change (D2).
+        listed = next((writing.as_target(f) for f in folders if f.name == name), None)
+        asked = dataclasses.replace(change, listed=listed)
+        self.push_screen(ChooseFolder(change.row, choices), callback=partial(self._move_to, asked))
+
+    def _move_to(self, change: writing.Change, target: MoveFolder | None) -> None:
+        """Move the message to the folder picked, as a job."""
+        if target is None:
+            return
+        body = partial(
+            writing.move,
+            backends=self.backends,
+            config=self.config,
+            stack=self.undo_stack,
+            change=dataclasses.replace(change, target=target),
+        )
+        self._start_write(body)
+
+    def action_delete(self) -> None:
+        """Delete the reader's message to the server's Trash, once confirmed (``#``, D9)."""
+        change = self._change()
+        if change is None:
+            return
+        if any(isinstance(screen, ConfirmDelete) for screen in self.screen_stack):
+            return
+        folders = next((e.folders for e in self._accounts if e.id == change.account.id), ())
+        trash = writing.trash_folder(folders)
+        if trash is None:
+            self.notify(
+                one_line(writing.no_trash(self._account_name(change.account))),
+                severity="error",
+                markup=False,
+            )
+            return
+        # A plain delete needs no vault copy, but the confirmation has to say when there is
+        # none (D9, invariant 1); the row's state is what the list already shows.
+        warning = delete_warning(change.row.state.place is not Place.SERVER_ONLY)
+        self.push_screen(
+            ConfirmDelete(change.row, trash, warning),
+            callback=partial(self._delete, dataclasses.replace(change, target=trash)),
+        )
+
+    def _delete(self, change: writing.Change, yes: bool | None) -> None:
+        """Delete what was confirmed, as a job."""
+        if not yes:
+            return
+        body = partial(
+            writing.delete,
+            backends=self.backends,
+            config=self.config,
+            stack=self.undo_stack,
+            change=change,
+        )
+        self._start_write(body)
+
+    def action_undo(self) -> None:
+        """Reverse the last change to a server, newest first (``u``)."""
+        if writing.KIND in self.jobs:
+            self._tell_running("A change to the server is running already")
+            return
+        step = self.undo_stack.last
+        if step is None:
+            self.notify("Nothing to undo.", markup=False)
+            return
+        if not step.undoable:
+            self.undo_stack.pop()
+            self.notify(
+                one_line(f"Can't undo {step.words.lower()}: {step.why_not}"),
+                severity="warning",
+                markup=False,
+            )
+            return
+        account = self._account(step.account)
+        if account is None:
+            self.undo_stack.pop()
+            self.notify("Can't undo it: its account isn't in the config file.", markup=False)
+            return
+        self._undo(account, step)
+
+    def _undo(self, account: Account, step: Undoable) -> None:
+        """Run the undo of one write as a job. The job's body takes it off the stack, once the
+        server and the vault are open, so that a transient failure before that -- the vault
+        held by another command -- leaves it to be tried again, as its note says."""
+        body = partial(
+            writing.undo,
+            backends=self.backends,
+            config=self.config,
+            stack=self.undo_stack,
+            account=account,
+            step=step,
+        )
+        self._start_write(body)
+
+    def _start_write(self, body: Callable[[Reporter], None]) -> None:
+        """Start a write as a job, unless one is running already."""
+        if writing.KIND in self.jobs:
+            self._tell_running("A change to the server is running already")
+            return
+        self.start_job(Job(writing.KIND, writing.WORDS), body)
+
+    def _change(self) -> writing.Change | None:
+        """What a write would work on: the reader's message, its account, and whether it may be
+        changed; None, with a note, when it can't be."""
+        if writing.KIND in self.jobs:
+            self._tell_running("A change to the server is running already")
+            return None
+        reader = self.query_one(ReaderPane)
+        row = reader.current if reader.in_conversation else reader.row
+        account_id = self._row_account(row.kind, row.id) if row is not None else None
+        account = self._account(account_id) if account_id is not None else None
+        why = writing.refusal(row, account=account)
+        if why is not None or row is None or account is None:
+            self.notify(one_line(why or ""), markup=False)
+            return None
+        return writing.Change(account, row)
 
     def action_settings(self) -> None:
         """Show the settings: the files, the look and the accounts."""

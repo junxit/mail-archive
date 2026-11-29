@@ -1,0 +1,377 @@
+"""The writable adapter on a real server's wire (#9): what it sends, and what it reads back.
+
+The contract suite (``tests/contract/test_writes.py``) checks what the writes do, against the
+fake server and against Dovecot in CI. These tests read the bytes themselves, through the
+scripted server (``tests/scripted_imap.py``), so they show what goes on the wire: the commands,
+their UID sets, the exact bytes of an ``APPEND``'s literal, and that no path sends a plain
+``EXPUNGE`` (D9, invariant 2).
+"""
+
+import socket
+from collections.abc import Callable, Iterator
+from datetime import UTC, datetime
+
+import pytest
+
+from mail_archive.core.imap import NO_UIDPLUS, ImapCommandError
+from mail_archive.core.imap_adapter import (
+    GuardedIMAPClient,
+    PasswordLogin,
+    ReadOnlyImapSession,
+    WritableImapSession,
+    connect_writable,
+)
+from mail_archive.core.imap_guard import ReadOnlyViolation
+from tests.messages import PLAIN
+from tests.scripted_imap import AFTER_LOGIN, PASSWORD, ScriptedServer
+
+HOST = "imap.example.test"
+
+#: A read-write SELECT's reply, which the scripted server's own script doesn't cover.
+_SELECTED = (
+    b"* 2 EXISTS\r\n"
+    b"* OK [UIDVALIDITY 7] UIDs valid\r\n"
+    b"* OK [UIDNEXT 9] Predicted next UID\r\n"
+    b"* OK [HIGHESTMODSEQ 40] Highest\r\n"
+    b"%s OK [READ-WRITE] Select completed\r\n"
+)
+
+
+def _reply(data: bytes) -> Callable[[str, bytes], bytes]:
+    """A scripted reply: some untagged data, then a plain OK."""
+
+    def answer(tag: str, command: bytes) -> bytes:
+        return data + b"%s OK done\r\n" % tag.encode()
+
+    return answer
+
+
+def _tagged(text: bytes) -> Callable[[str, bytes], bytes]:
+    """A scripted reply that is only a tagged OK carrying a response code."""
+
+    def answer(tag: str, command: bytes) -> bytes:
+        return b"%s OK %s\r\n" % (tag.encode(), text)
+
+    return answer
+
+
+@pytest.fixture
+def server(monkeypatch: pytest.MonkeyPatch) -> ScriptedServer:
+    """A scripted server that answers the writes, which every connection in the test reaches."""
+    scripted = ScriptedServer()
+    scripted.replies["SELECT"] = lambda tag, command: _SELECTED % tag.encode()
+    scripted.replies["UID STORE"] = _reply(b"* 1 FETCH (UID 3 MODSEQ (41))\r\n")
+    scripted.replies["UID MOVE"] = _tagged(b"[COPYUID 9 3 17] Move completed")
+    scripted.replies["UID COPY"] = _tagged(b"[COPYUID 9 3,5 17:18] Copy completed")
+    scripted.replies["UID EXPUNGE"] = _reply(b"* 1 EXPUNGE\r\n")
+    scripted.replies["APPEND"] = _tagged(b"[APPENDUID 9 23] Append completed")
+    monkeypatch.setattr(socket, "create_connection", scripted.accept)
+    return scripted
+
+
+def _client(*, writable: bool = True) -> GuardedIMAPClient:
+    """Open a guarded client in plain text, as only tests do, and log in."""
+    client = GuardedIMAPClient(HOST, 143, ssl=False, writable=writable)
+    client.login("ines", PASSWORD)
+    return client
+
+
+def _login() -> PasswordLogin:
+    """A login for a factory call that never reaches a socket."""
+    return PasswordLogin("ines", PASSWORD)
+
+
+@pytest.fixture
+def writer(server: ScriptedServer) -> Iterator[WritableImapSession]:
+    """A writable session on the scripted server."""
+    with WritableImapSession(_client()) as opened:
+        yield opened
+
+
+def test_a_writable_session_needs_a_writable_connection(server: ScriptedServer) -> None:
+    """Built on a read-only client, it refuses rather than carry on unable to write."""
+    with pytest.raises(TypeError, match="write allowlist"):
+        WritableImapSession(_client(writable=False))
+    with pytest.raises(TypeError, match="guarded connection"):
+        WritableImapSession(object())  # type: ignore[arg-type]
+
+
+def test_connect_writable_keeps_connects_tls_rules(server: ScriptedServer) -> None:
+    """It shares connect()'s checks, so there is no plain-text or unverified writable session.
+
+    ``tests/core/test_imap_tls.py`` covers those checks themselves; this shows the writable
+    factory goes through them, by the one it can reach without a socket.
+    """
+    with pytest.raises(ValueError, match="'implicit' or 'starttls'"):
+        connect_writable(HOST, 143, login=_login(), tls="plain")  # type: ignore[arg-type]
+    assert not server.received
+
+
+def test_select_opens_read_write_and_store_sends_a_uid_set(
+    server: ScriptedServer, writer: WritableImapSession
+) -> None:
+    """A read-write SELECT, then one UID STORE with +FLAGS.SILENT and the UIDs as a set."""
+    info = writer.select("INBOX")
+    assert info.read_only is False
+    result = writer.store_flags([3, 5, 4], ["\\Seen"], add=True)
+    assert result.modseqs == {3: 41}
+    assert server.commands == ["LOGIN", "ENABLE", "SELECT", "UID STORE"]
+    assert b"UID STORE 3:5 +FLAGS.SILENT (\\Seen)\r\n" in bytes(server.received)
+
+
+def test_taking_flags_away_sends_the_minus_form(
+    server: ScriptedServer, writer: WritableImapSession
+) -> None:
+    """Taking a flag away sends -FLAGS.SILENT, never a replacement of the whole list."""
+    writer.select("INBOX")
+    writer.store_flags([3], ["\\Flagged"], add=False)
+    assert b"UID STORE 3 -FLAGS.SILENT (\\Flagged)\r\n" in bytes(server.received)
+
+
+def test_gmail_labels_need_the_extension(
+    server: ScriptedServer, writer: WritableImapSession
+) -> None:
+    """Without X-GM-EXT-1 a label store raises, and sends nothing."""
+    writer.select("INBOX")
+    sent = bytes(server.received)
+    with pytest.raises(ImapCommandError, match="X-GM-EXT-1"):
+        writer.store_labels([3], ["Receipts"], add=True)
+    assert bytes(server.received) == sent
+
+
+def test_gmail_labels_go_out_where_the_server_has_them(server: ScriptedServer) -> None:
+    """On Gmail a label store sends ±X-GM-LABELS.SILENT, for a move between label views (D2)."""
+    server.after_login = AFTER_LOGIN + " X-GM-EXT-1"
+    with WritableImapSession(_client()) as writer:
+        writer.select("INBOX")
+        writer.store_labels([3], ["Receipts"], add=True)
+        writer.store_labels([3], ["\\Inbox"], add=False)
+    sent = bytes(server.received)
+    assert b"UID STORE 3 +X-GM-LABELS.SILENT (Receipts)\r\n" in sent
+    assert b"UID STORE 3 -X-GM-LABELS.SILENT (\\Inbox)\r\n" in sent
+
+
+def test_a_move_sends_uid_move_and_reads_the_copyuid(
+    server: ScriptedServer, writer: WritableImapSession
+) -> None:
+    """With MOVE it sends one UID MOVE, and reads where the messages went."""
+    writer.select("INBOX")
+    result = writer.move([3], "Trash")
+    assert result.how == "move"
+    assert result.copied is not None
+    assert result.copied.uidvalidity == 9
+    assert result.copied.uids == {3: 17}
+    assert server.commands == ["LOGIN", "ENABLE", "SELECT", "UID MOVE"]
+    assert b'UID MOVE 3 "Trash"\r\n' in bytes(server.received)
+
+
+def test_a_move_without_move_copies_flags_and_uid_expunges(server: ScriptedServer) -> None:
+    """Without MOVE: UID COPY, UID STORE \\Deleted, then UID EXPUNGE of those UIDs alone."""
+    server.after_login = AFTER_LOGIN.replace(" MOVE", "")
+    with WritableImapSession(_client()) as writer:
+        writer.select("INBOX")
+        result = writer.move([3, 5], "Trash")
+        assert result.how == "copy"
+        assert result.copied is not None
+        assert result.copied.uids == {3: 17, 5: 18}
+        assert server.commands == [
+            "LOGIN",
+            "ENABLE",
+            "SELECT",
+            "UID COPY",
+            "UID STORE",
+            "UID EXPUNGE",
+        ]
+        sent = bytes(server.received)
+    assert b'UID COPY 3,5 "Trash"\r\n' in sent
+    assert b"UID STORE 3,5 +FLAGS.SILENT (\\Deleted)\r\n" in sent
+    assert b"UID EXPUNGE 3,5\r\n" in sent
+    assert b" EXPUNGE\r\n" not in sent  # Never a plain EXPUNGE (D9, invariant 2).
+
+
+def test_a_move_without_uidplus_is_refused_with_a_reason(server: ScriptedServer) -> None:
+    """Without MOVE and without UIDPLUS, moves are disabled rather than done unsafely."""
+    server.after_login = AFTER_LOGIN.replace(" MOVE", "").replace(" UIDPLUS", "")
+    with WritableImapSession(_client()) as writer:
+        assert writer.why_no_move() == NO_UIDPLUS
+        writer.select("INBOX")
+        sent = bytes(server.received)
+        with pytest.raises(ImapCommandError, match="neither MOVE nor UIDPLUS"):
+            writer.move([3], "Trash")
+        assert bytes(server.received) == sent
+
+
+def test_the_fallback_expunges_only_what_the_copy_named(server: ScriptedServer) -> None:
+    """A UID the server's COPYUID leaves out is never flagged \\Deleted or expunged: it has no
+    copy where it was going, so removing it would lose mail (D9, invariant 1)."""
+    server.after_login = AFTER_LOGIN.replace(" MOVE", "")
+    server.replies["UID COPY"] = _tagged(b"[COPYUID 9 3 17] Copy completed")
+    with WritableImapSession(_client()) as writer:
+        writer.select("INBOX")
+        result = writer.move([3, 5], "Trash")
+        assert result.uids == (3,)  # UID 5 wasn't copied, so it stays.
+        sent = bytes(server.received)
+    assert b"UID STORE 3 +FLAGS.SILENT (\\Deleted)\r\n" in sent
+    assert b"UID EXPUNGE 3\r\n" in sent
+    assert b"3,5 +FLAGS" not in sent
+    assert b"EXPUNGE 3,5" not in sent
+
+
+def test_the_fallback_expunges_nothing_without_a_copyuid(server: ScriptedServer) -> None:
+    """With no COPYUID at all, the move raises and the mail is left where it was."""
+    server.after_login = AFTER_LOGIN.replace(" MOVE", "")
+    server.replies["UID COPY"] = _tagged(b"Copy completed")
+    with WritableImapSession(_client()) as writer:
+        writer.select("INBOX")
+        with pytest.raises(ImapCommandError, match="nothing was expunged"):
+            writer.move([3], "Trash")
+        sent = bytes(server.received)
+    assert b"UID STORE" not in sent
+    assert b"EXPUNGE" not in sent
+
+
+def test_a_copyuid_in_an_untagged_ok_is_read(server: ScriptedServer) -> None:
+    """RFC 6851 asks a server to send ``UID MOVE``'s ``COPYUID`` in an untagged ``OK``, before
+    the tagged one, which is what Dovecot does; the tagged reply alone isn't enough."""
+    server.replies["UID MOVE"] = lambda tag, command: (
+        b"* OK [COPYUID 9 3 17] Moved UIDs.\r\n%s OK Move completed\r\n" % tag.encode()
+    )
+    with WritableImapSession(_client()) as writer:
+        writer.select("INBOX")
+        result = writer.move([3], "Trash")
+    assert result.copied is not None
+    assert (result.copied.uidvalidity, result.copied.uids) == (9, {3: 17})
+
+
+def test_an_appenduid_in_an_untagged_ok_is_read(server: ScriptedServer) -> None:
+    """The same for ``APPEND``, whose ``APPENDUID`` RFC 4315 puts in the tagged ``OK``: a
+    server that sends it untagged instead is read too."""
+    server.replies["APPEND"] = lambda tag, command: (
+        b"* OK [APPENDUID 9 23] Appended.\r\n%s OK Append completed\r\n" % tag.encode()
+    )
+    with WritableImapSession(_client()) as writer:
+        result = writer.append("Sent", PLAIN)
+    assert (result.uidvalidity, result.uid) == (9, 23)
+
+
+def test_an_earlier_commands_code_isnt_taken_for_this_ones(server: ScriptedServer) -> None:
+    """A response code imaplib filed for an earlier command is cleared before the next, so a
+    move the server named no COPYUID for doesn't inherit the one before it."""
+    server.replies["UID MOVE"] = lambda tag, command: (
+        b"* OK [COPYUID 9 3 17] Moved UIDs.\r\n%s OK Move completed\r\n" % tag.encode()
+    )
+    with WritableImapSession(_client()) as writer:
+        writer.select("INBOX")
+        assert writer.move([3], "Trash").copied is not None
+        server.replies["UID MOVE"] = _tagged(b"Move completed")
+        assert writer.move([5], "Trash").copied is None
+
+
+def test_a_move_without_a_copyuid_cant_be_undone(server: ScriptedServer) -> None:
+    """A UID MOVE whose reply holds no COPYUID reports none: undo has nothing to go on."""
+    server.replies["UID MOVE"] = _tagged(b"Move completed")
+    with WritableImapSession(_client()) as writer:
+        writer.select("INBOX")
+        assert writer.move([3], "Trash").copied is None
+
+
+def test_a_copyuid_whose_sets_dont_line_up_is_left_out(server: ScriptedServer) -> None:
+    """A COPYUID naming a different number of UIDs each side is unreadable, so it is dropped."""
+    server.replies["UID MOVE"] = _tagged(b"[COPYUID 9 3,5 17] Move completed")
+    with WritableImapSession(_client()) as writer:
+        writer.select("INBOX")
+        assert writer.move([3, 5], "Trash").copied is None
+
+
+def test_append_sends_the_exact_bytes_in_a_literal(
+    server: ScriptedServer, writer: WritableImapSession
+) -> None:
+    """APPEND names the folder, the flags and the date, and its literal holds the bytes as they
+    were given: imaplib's own append() would rewrite a bare CR or LF."""
+    result = writer.append(
+        "Sent", PLAIN, flags=["\\Seen"], internal_date=datetime(2026, 1, 2, 3, 4, tzinfo=UTC)
+    )
+    assert (result.uidvalidity, result.uid) == (9, 23)
+    sent = bytes(server.received)
+    assert b'APPEND "Sent" (\\Seen) "02-Jan-2026 03:04:00 +0000" {%d}\r\n' % len(PLAIN) in sent
+    assert PLAIN in sent
+
+
+def test_append_without_uidplus_reports_no_uid(server: ScriptedServer) -> None:
+    """Without UIDPLUS there is no APPENDUID, and the append still happened."""
+    server.replies["APPEND"] = _tagged(b"Append completed")
+    with WritableImapSession(_client()) as writer:
+        result = writer.append("Sent", PLAIN)
+    assert (result.uidvalidity, result.uid) == (None, None)
+
+
+def test_a_write_the_server_refuses_leaves_the_session_usable(
+    server: ScriptedServer, writer: WritableImapSession
+) -> None:
+    """A tagged NO is a command error, not a lost connection: the session goes on."""
+    server.replies["UID STORE"] = lambda tag, command: b"%s NO no\r\n" % tag.encode()
+    writer.select("INBOX")
+    with pytest.raises(ImapCommandError):
+        writer.store_flags([3], ["\\Seen"], add=True)
+    assert writer.select("INBOX").uidvalidity == 7
+
+
+def test_a_read_only_select_leaves_nothing_open_for_writing(server: ScriptedServer) -> None:
+    """A server that answers [READ-ONLY] gets no write: the folder isn't taken as writable."""
+    server.replies["SELECT"] = lambda tag, command: (
+        b"* 2 EXISTS\r\n"
+        b"* OK [UIDVALIDITY 7] UIDs valid\r\n"
+        b"%s OK [READ-ONLY] Select completed\r\n" % tag.encode()
+    )
+    with WritableImapSession(_client()) as writer:
+        with pytest.raises(ImapCommandError, match="read-only"):
+            writer.select("INBOX")
+        sent = bytes(server.received)
+        with pytest.raises(ImapCommandError, match="open for writing"):
+            writer.store_flags([3], ["\\Seen"], add=True)
+        assert bytes(server.received) == sent
+
+
+def test_examine_after_select_takes_writing_away(
+    server: ScriptedServer, writer: WritableImapSession
+) -> None:
+    """A read-only EXAMINE replaces the folder open for writing, so no write follows it."""
+    writer.select("INBOX")
+    writer.examine("INBOX")
+    sent = bytes(server.received)
+    with pytest.raises(ImapCommandError, match="open for writing"):
+        writer.store_flags([3], ["\\Seen"], add=True)
+    assert bytes(server.received) == sent
+
+
+@pytest.mark.parametrize(
+    ("call", "said"),
+    [
+        (lambda client: client.expunge(), "UID EXPUNGE"),
+        (lambda client: client.close_folder(), "expunges a folder it closes"),
+        (lambda client: client.delete_folder("INBOX"), "changes the server"),
+    ],
+    ids=["expunge", "close_folder", "delete_folder"],
+)
+def test_the_client_still_refuses_imapclients_own_writes(
+    server: ScriptedServer, call: Callable[[GuardedIMAPClient], object], said: str
+) -> None:
+    """The write allowlist adds the session's writes and nothing else: IMAPClient's expunge(),
+    close_folder() and folder commands still can't reach the server (D9, invariant 2)."""
+    writer = WritableImapSession(_client())
+    writer.select("INBOX")  # EXPUNGE and CLOSE need a folder open, so imaplib would send them.
+    sent = bytes(server.received)
+    with pytest.raises(ReadOnlyViolation, match=said):
+        call(writer._client)
+    assert bytes(server.received) == sent
+    assert b" EXPUNGE\r\n" not in sent
+
+
+def test_a_read_only_session_has_no_write_methods(server: ScriptedServer) -> None:
+    """Sync and archive, which take an ImapSession, find no write to call on one."""
+    from mail_archive.core.imap import WritableSession
+
+    with ReadOnlyImapSession(_client(writable=False)) as session:
+        assert not isinstance(session, WritableSession)
+        for name in ("select", "store_flags", "store_labels", "move", "append", "why_no_move"):
+            assert not hasattr(session, name), name

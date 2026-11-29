@@ -74,28 +74,35 @@ from imapclient.response_parser import parse_message_list, parse_response
 from mail_archive.core.imap import (
     HEADER_FIELDS,
     IDLE_CHECK_SECONDS,
+    NO_UIDPLUS,
     ImapCommandError,
     ImapConnectionError,
     ImapError,
     ImapLoginError,
+    check_appended,
+    check_flag,
     decode_text,
     first_message_id,
     parse_date,
     parse_header_fields,
     unfold,
 )
-from mail_archive.core.imap_guard import GuardedConnection
+from mail_archive.core.imap_guard import WRITE_COMMANDS, GuardedConnection
 from mail_archive.core.models import (
     Address,
+    AppendResult,
     BodyPart,
+    CopiedUids,
     Envelope,
     FlagRow,
     FolderInfo,
     FolderStatus,
     HeaderRow,
     IdentityRow,
+    MoveResult,
     RawMessage,
     SelectInfo,
+    StoreResult,
     normalize_flags,
 )
 from mail_archive.core.text import safe_line
@@ -292,25 +299,43 @@ class _TLSConnection(GuardedConnection, _Unrecorded, imapclient_tls.IMAP4_TLS):
     """A guarded connection that speaks TLS from the first byte."""
 
 
+class _WritablePlainConnection(_PlainConnection):
+    """A writable connection that starts in plain text, to be upgraded with STARTTLS (#9)."""
+
+    commands = WRITE_COMMANDS
+
+
+class _WritableTLSConnection(_TLSConnection):
+    """A writable connection that speaks TLS from the first byte (#9)."""
+
+    commands = WRITE_COMMANDS
+
+
 class GuardedIMAPClient(imapclient.IMAPClient):
-    """An IMAPClient on a guarded connection, so it can't send a command that changes the server.
+    """An IMAPClient on a guarded connection, so it can send only what its allowlist names.
 
     Its connection has a :class:`~mail_archive.core.imap_guard.WireGuard` from the first byte.
-    Every IMAPClient method that writes, such as ``add_flags``, ``move``, ``expunge``,
-    ``append`` or ``create_folder``, raises
+    By default that is the read-only allowlist: every IMAPClient method that writes, such as
+    ``add_flags``, ``move``, ``expunge``, ``append`` or ``create_folder``, raises
     :class:`~mail_archive.core.imap_guard.ReadOnlyViolation` before anything reaches the server,
     and so does ``select_folder`` unless ``readonly`` is true. It never sends a
     non-synchronizing literal.
 
-    It accepts IMAPClient's arguments, but :func:`connect` is the way to get one, because only
-    :func:`connect` insists on verified TLS before logging in.
+    ``writable=True`` gives it the write allowlist instead (#9), for
+    :class:`WritableImapSession`. A plain ``EXPUNGE``, ``CLOSE``, and a ``STORE``, ``COPY`` or
+    ``MOVE`` by sequence number stay refused, so ``client.expunge()`` and
+    ``client.close_folder()`` still raise.
+
+    It accepts IMAPClient's arguments, but :func:`connect` and :func:`connect_writable` are the
+    ways to get one, because only they insist on verified TLS before logging in.
     """
 
-    def __init__(self, *args: object, **kwargs: object) -> None:
+    def __init__(self, *args: object, writable: bool = False, **kwargs: object) -> None:
         """Connect as IMAPClient does, on a guarded connection.
 
         Args:
             *args: IMAPClient's arguments.
+            writable: Whether the connection takes the write allowlist (#9).
             **kwargs: Its keyword arguments.
 
         Raises:
@@ -318,6 +343,7 @@ class GuardedIMAPClient(imapclient.IMAPClient):
                 :meth:`_create_IMAP4`, so that it has no guard. The connection is closed
                 unused, before any command but the opening CAPABILITY.
         """
+        self._writable = writable
         super().__init__(*args, **kwargs)
         if not isinstance(self._imap, GuardedConnection):
             # IMAPClient builds its connection through a private method this class overrides.
@@ -333,7 +359,8 @@ class GuardedIMAPClient(imapclient.IMAPClient):
         """Open the guarded connection that IMAPClient drives.
 
         Returns:
-            A connection with TLS from the start, or in plain text for STARTTLS.
+            A connection with TLS from the start, or in plain text for STARTTLS, guarded by
+            the read-only allowlist or, for a writable client, the write one.
 
         Raises:
             ValueError: If IMAPClient was asked to run a command instead of opening a socket.
@@ -342,8 +369,10 @@ class GuardedIMAPClient(imapclient.IMAPClient):
             raise ValueError("a guarded client connects over a socket, not through a command")
         timeout = self._timeout.connect
         if self.ssl:
-            return _TLSConnection(self.host, self.port, self.ssl_context, timeout)
-        return _PlainConnection(self.host, self.port, timeout)
+            kind = _WritableTLSConnection if self._writable else _TLSConnection
+            return kind(self.host, self.port, self.ssl_context, timeout)
+        plain = _WritablePlainConnection if self._writable else _PlainConnection
+        return plain(self.host, self.port, timeout)
 
     def has_capability(self, capability: str | bytes) -> bool:
         """Whether the server has a capability, except that LITERAL+ and LITERAL- never count.
@@ -405,6 +434,94 @@ def connect(
             whose traceback holds the login. Control flow, such as Ctrl-C's
             ``KeyboardInterrupt`` or a ``SystemExit``, is raised afresh as its own kind instead.
     """
+    return _connect(
+        ReadOnlyImapSession,
+        host,
+        port,
+        login=login,
+        tls=tls,
+        ssl_context=ssl_context,
+        timeout=timeout,
+        writable=False,
+    )
+
+
+def connect_writable(
+    host: str,
+    port: int | None = None,
+    *,
+    login: PasswordLogin | SaslLogin,
+    tls: TlsMode = "implicit",
+    ssl_context: ssl.SSLContext | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> WritableImapSession:
+    """Connect as :func:`connect` does, but open a session that may also change mail (#9).
+
+    This is the separate factory D9 asks for: only the TUI's write actions call it, and sync
+    and archive can't reach it, so nothing automatic writes to a server. Its connection is
+    guarded by the write allowlist
+    (:data:`~mail_archive.core.imap_guard.WRITE_COMMANDS`), which still refuses a plain
+    ``EXPUNGE``, ``CLOSE``, and any ``STORE``, ``COPY`` or ``MOVE`` by sequence number.
+
+    Args:
+        host: The server.
+        port: Its port. None means the usual one for ``tls``.
+        login: How to log in.
+        tls: ``"implicit"`` or ``"starttls"``.
+        ssl_context: How to verify the server. None means :func:`verified_context`.
+        timeout: Seconds to wait to connect, and then for each read or write.
+
+    Returns:
+        The logged-in writable session.
+
+    Raises:
+        ValueError: As :func:`connect` raises it.
+        ImapConnectionError: As :func:`connect` raises it.
+        ImapLoginError: As :func:`connect` raises it.
+        RuntimeError: As :func:`connect` raises it.
+    """
+    return _connect(
+        WritableImapSession,
+        host,
+        port,
+        login=login,
+        tls=tls,
+        ssl_context=ssl_context,
+        timeout=timeout,
+        writable=True,
+    )
+
+
+def _connect[S: ReadOnlyImapSession](
+    kind: Callable[[GuardedIMAPClient], S],
+    host: str,
+    port: int | None,
+    *,
+    login: PasswordLogin | SaslLogin,
+    tls: TlsMode,
+    ssl_context: ssl.SSLContext | None,
+    timeout: float,
+    writable: bool,
+) -> S:
+    """Connect over verified TLS, log in, and hand the client to a session class.
+
+    Args:
+        kind: The session class to build, which takes the logged-in client.
+        host: The server.
+        port: Its port, or None for the usual one for ``tls``.
+        login: How to log in.
+        tls: How the connection is encrypted.
+        ssl_context: How to verify the server, or None for :func:`verified_context`.
+        timeout: Seconds to wait to connect, and then for each read or write.
+        writable: Whether the connection takes the write allowlist.
+
+    Returns:
+        The session.
+
+    Raises:
+        ValueError: If ``tls`` or ``ssl_context`` is refused.
+        ImapError: As :func:`connect` documents.
+    """
     if tls not in DEFAULT_PORTS:
         raise ValueError(f"tls must be 'implicit' or 'starttls', not {tls!r}")
     if ssl_context is None:
@@ -424,6 +541,7 @@ def connect(
             ssl=tls == "implicit",
             ssl_context=ssl_context,
             timeout=imapclient.SocketTimeout(connect=timeout, read=timeout),
+            writable=writable,
         )
     except (OSError, imaplib.IMAP4.error) as error:
         raise ImapConnectionError(f"couldn't connect to {where}: {_reason(error)}") from error
@@ -439,11 +557,16 @@ def connect(
                 "and host name, so no login is sent"
             )
         _log_in(client, login, where)
-        session = ReadOnlyImapSession(client)
+        session = kind(client)
     except BaseException:
         _close(client)
         raise
-    logger.info("logged in to %s, with %s", where, "TLS" if tls == "implicit" else "STARTTLS")
+    logger.info(
+        "logged in to %s, with %s%s",
+        where,
+        "TLS" if tls == "implicit" else "STARTTLS",
+        ", for writing" if writable else "",
+    )
     return session
 
 
@@ -1526,6 +1649,460 @@ class ReadOnlyImapSession:
             modseq=_modseq(reply.get(b"MODSEQ")) if self._condstore else None,
             gm_labels=_labels(reply.get(b"X-GM-LABELS")) if self._gmail else None,
         )
+
+
+class WritableImapSession(ReadOnlyImapSession):
+    """A :class:`~mail_archive.core.imap.WritableSession` on a real server (#9).
+
+    It reads as :class:`ReadOnlyImapSession` does, and adds the writes that protocol
+    documents. Open one with :func:`connect_writable`, never with :func:`connect`: it refuses a
+    client whose guard doesn't allow the writes, so a session that can write is never built on
+    a read-only connection.
+    """
+
+    def __init__(self, client: GuardedIMAPClient) -> None:
+        """Take over a logged-in writable client. Use :func:`connect_writable` instead.
+
+        Args:
+            client: The client, logged in, on a connection guarded by the write allowlist.
+
+        Raises:
+            TypeError: If the client isn't a :class:`GuardedIMAPClient`, its connection has no
+                guard, or that guard is the read-only one.
+            ImapConnectionError: If the connection fails.
+            ImapCommandError: If the server refuses ``ENABLE``.
+        """
+        if not isinstance(client, GuardedIMAPClient) or not isinstance(
+            client._imap, GuardedConnection
+        ):
+            raise TypeError("a writable session needs a GuardedIMAPClient on a guarded connection")
+        if not client._imap.writes_allowed:
+            raise TypeError(
+                "a writable session needs a connection guarded by the write allowlist; "
+                "connect_writable() opens one, connect() doesn't"
+            )
+        super().__init__(client)
+        self._writing: str | None = None  # The folder a read-write SELECT opened.
+
+    def examine(self, folder: str) -> SelectInfo:
+        """Open a folder read-only, as the read-only session does, and forget what was writable.
+
+        Args:
+            folder: The folder's name.
+
+        Returns:
+            What the server said about it.
+        """
+        self._writing = None
+        return super().examine(folder)
+
+    def select(self, folder: str) -> SelectInfo:
+        """Open a folder read-write with ``SELECT``.
+
+        Args:
+            folder: The folder's name.
+
+        Returns:
+            What the server said about it.
+
+        Raises:
+            ImapCommandError: If the folder doesn't exist, can't be opened, or the server
+                answered ``[READ-ONLY]``, as for a folder this login may only read. Nothing is
+                then open, and nothing was written.
+        """
+        self._require_open()
+        wire = self._wire_name(folder)
+        self._selected = self._writing = None
+        reply = self._call(functools.partial(self._select, wire))
+        if self._condstore and not {b"HIGHESTMODSEQ", b"NOMODSEQ"} & reply.keys():
+            # As in examine(): Dovecot's first CONDSTORE open of a folder reports neither.
+            reply = self._call(functools.partial(self._select, wire))
+        info = SelectInfo(
+            exists=_count(reply, b"EXISTS"),
+            uidvalidity=_count(reply, b"UIDVALIDITY"),
+            uidnext=_count(reply, b"UIDNEXT", required=False),
+            highest_modseq=(
+                None if b"NOMODSEQ" in reply else _count(reply, b"HIGHESTMODSEQ", required=False)
+            ),
+            read_only=False,
+        )
+        for kind in _CHANGES:
+            self._client._imap.untagged_responses.pop(kind, None)
+        self._selected = self._writing = folder
+        return info
+
+    def _select(self, wire: bytes) -> dict[bytes, object]:
+        """Send one read-write ``SELECT``, turning a read-only folder into a command error.
+
+        imaplib raises its own ``readonly``, which is an ``abort``, when a ``SELECT`` is
+        answered ``[READ-ONLY]``. That would end the session, though the connection is fine, so
+        it becomes an :class:`~mail_archive.core.imap.ImapCommandError` here, before
+        :meth:`_call` sees it.
+
+        Args:
+            wire: The folder's name as the server spells it.
+
+        Returns:
+            What IMAPClient read from the reply.
+
+        Raises:
+            ImapCommandError: If the server opened the folder read-only.
+        """
+        try:
+            return self._client.select_folder(wire, readonly=False)
+        except imaplib.IMAP4.readonly as error:
+            raise ImapCommandError(
+                "the server opened this folder read-only, so nothing can be changed in it: "
+                f"{_reason(error)}"
+            ) from error
+
+    def store_flags(self, uids: Iterable[int], flags: Iterable[str], *, add: bool) -> StoreResult:
+        """Add or take away flags with ``UID STORE ±FLAGS.SILENT``.
+
+        Args:
+            uids: The UIDs.
+            flags: The flags.
+            add: True to add them.
+
+        Returns:
+            The MODSEQs the server reported.
+        """
+        return self._store(uids, flags, item="FLAGS", add=add)
+
+    def store_labels(self, uids: Iterable[int], labels: Iterable[str], *, add: bool) -> StoreResult:
+        """Add or take away Gmail labels with ``UID STORE ±X-GM-LABELS.SILENT``.
+
+        Args:
+            uids: The UIDs.
+            labels: The labels.
+            add: True to add them.
+
+        Returns:
+            The MODSEQs the server reported.
+        """
+        if not self._gmail:
+            raise ImapCommandError("this server has no X-GM-EXT-1, so it has no Gmail labels")
+        return self._store(uids, labels, item="X-GM-LABELS", add=add)
+
+    def _store(
+        self, uids: Iterable[int], values: Iterable[str], *, item: str, add: bool
+    ) -> StoreResult:
+        """Send one ``UID STORE`` per batch of UIDs, and gather the MODSEQs it reports."""
+        wanted = _wanted(uids)
+        written = [check_flag(value) for value in values]
+        self._require_open()
+        if not wanted or not written:
+            return StoreResult()
+        self._require_writing()
+        modseqs: dict[int, int] = {}
+        sign = "+" if add else "-"
+        for batch in _uid_batches(wanted):
+            data = self._call(
+                functools.partial(
+                    self._command,
+                    "UID",
+                    "STORE",
+                    _uid_set(batch),
+                    f"{sign}{item}.SILENT",
+                    f"({' '.join(written)})",
+                    reply="FETCH",
+                )
+            )
+            # Under CONDSTORE a .SILENT store still draws each message's MODSEQ in RFC 7162's
+            # Example 14 (section 3.1.4), as from Dovecot; without CONDSTORE nothing is reported.
+            for uid, reply in _fetch_replies(data, set(batch)):
+                if b"MODSEQ" in reply:
+                    with contextlib.suppress(_Unreadable):
+                        modseqs[uid] = _modseq(reply[b"MODSEQ"])
+        return StoreResult(modseqs)
+
+    def move(self, uids: Iterable[int], folder: str) -> MoveResult:
+        """Move messages with ``UID MOVE``, or with the ``UID COPY`` fallback.
+
+        Args:
+            uids: The UIDs.
+            folder: Where to move them.
+
+        Returns:
+            What it did.
+        """
+        wanted = _wanted(uids)
+        self._require_open()
+        if (why := self.why_no_move()) is not None:
+            raise ImapCommandError(why)
+        wire = self._wire_name(folder)
+        if not wanted:
+            return MoveResult("move" if "MOVE" in self._capabilities else "copy", ())
+        self._require_writing()
+        if "MOVE" in self._capabilities:
+            return MoveResult("move", tuple(wanted), self._copy("MOVE", wanted, wire))
+        return self._copy_then_expunge(wanted, wire)
+
+    def _copy_then_expunge(self, wanted: list[int], wire: bytes) -> MoveResult:
+        """Move messages on a server without MOVE: copy, flag ``\\Deleted``, then UID EXPUNGE.
+
+        Only the messages the server's ``COPYUID`` says it copied are flagged and expunged, so
+        one it didn't copy stays where it is rather than being removed with no copy anywhere
+        (D9, invariant 1). Without a readable ``COPYUID`` nothing is expunged at all; UIDPLUS,
+        which :meth:`why_no_move` has already insisted on, requires the server to send one
+        (RFC 4315, section 3), and it is also what makes the expunge UID-scoped.
+
+        Args:
+            wanted: The UIDs, ascending.
+            wire: The destination folder, as the server spells it.
+
+        Returns:
+            What it did, over the messages it moved.
+
+        Raises:
+            ImapCommandError: If the server copied nothing it could name.
+        """
+        copied = self._copy("COPY", wanted, wire)
+        if copied is None or not copied.uids:
+            raise ImapCommandError(
+                "the server's UID COPY didn't say which UIDs the copies got, so nothing was "
+                "expunged and the mail is still where it was; its UIDPLUS should have sent a "
+                "COPYUID"
+            )
+        moved = sorted(copied.uids)
+        self._store(moved, ("\\Deleted",), item="FLAGS", add=True)
+        for batch in _uid_batches(moved):
+            self._call(
+                functools.partial(self._command, "UID", "EXPUNGE", _uid_set(batch), reply="EXPUNGE")
+            )
+        return MoveResult("copy", tuple(moved), copied)
+
+    def append(
+        self,
+        folder: str,
+        raw: bytes,
+        *,
+        flags: Iterable[str] = (),
+        internal_date: datetime | None = None,
+    ) -> AppendResult:
+        """Add a message with ``APPEND``, in a synchronizing literal of its exact bytes.
+
+        Args:
+            folder: The folder.
+            raw: The message's bytes.
+            flags: Its flags.
+            internal_date: Its INTERNALDATE.
+
+        Returns:
+            The new UID, under UIDPLUS.
+        """
+        written = [check_flag(flag) for flag in flags]
+        data = check_appended(raw)
+        if internal_date is not None and internal_date.utcoffset() is None:
+            raise ValueError(f"internal_date must have a time zone: {internal_date!r}")
+        self._require_open()
+        wire = self._wire_name(folder)
+        when = None if internal_date is None else imaplib.Time2Internaldate(internal_date)
+        arguments = [_quoted(wire), f"({' '.join(written)})" if written else None, when]
+        reply = self._call(functools.partial(self._append, data, arguments))
+        return _append_result(reply)
+
+    def _append(self, data: bytes, arguments: list[str | None]) -> bytes:
+        """Send one APPEND through imaplib, keeping the message's bytes as they are.
+
+        imaplib's own ``append()`` rewrites each bare CR and each bare LF to CRLF before it
+        sends the message, so the server would hold other bytes than the caller's. These go
+        through ``literal``, which imaplib sends untouched, after
+        :func:`~mail_archive.core.imap.check_appended` has
+        refused bytes that a server could read as the end of the literal's line.
+
+        Args:
+            data: The message's bytes.
+            arguments: The quoted folder, the flag list or None, and the date or None.
+
+        Returns:
+            The text its ``APPENDUID`` came in, under UIDPLUS (:meth:`_coded`).
+
+        Raises:
+            imaplib.IMAP4.error: If the server refuses the append.
+        """
+        connection = self._client._imap
+        connection.untagged_responses.pop("APPENDUID", None)
+        connection.literal = data
+        kind, reply = connection._simple_command("APPEND", *[a for a in arguments if a is not None])
+        if kind != "OK":
+            said = _text(reply[-1]) if reply else ""
+            raise connection.error(f"APPEND failed: {kind} {said}")
+        return self._code("APPENDUID", reply)
+
+    def why_no_move(self) -> str | None:
+        """Say why this server can't move or delete mail, if it can't.
+
+        Returns:
+            :data:`~mail_archive.core.imap.NO_UIDPLUS`, or None.
+        """
+        self._require_open()
+        if {"MOVE", "UIDPLUS"} & self._capabilities:
+            return None
+        return NO_UIDPLUS
+
+    def _require_writing(self) -> None:
+        """Refuse a write unless :meth:`select` opened the folder that is open now.
+
+        A later :meth:`~ReadOnlyImapSession.examine` replaces it with a folder opened
+        read-only, which is never written to.
+
+        Raises:
+            ImapCommandError: If no folder is open read-write.
+        """
+        if self._writing is None or self._writing != self._selected:
+            raise ImapCommandError("no folder is open for writing: select() one first")
+
+    def _copy(self, command: str, uids: list[int], wire: bytes) -> CopiedUids | None:
+        """Run ``UID MOVE`` or ``UID COPY``, batch by batch, and gather the ``COPYUID`` replies.
+
+        A UID the server named no copy for is left out, rather than taken to have been copied:
+        the fallback expunges only what this reports (:meth:`_copy_then_expunge`), and undo can
+        only put back what it reports.
+
+        Args:
+            command: ``"MOVE"`` or ``"COPY"``.
+            uids: The UIDs, ascending.
+            wire: The destination folder, as the server spells it.
+
+        Returns:
+            Where the messages it named went, under one UIDVALIDITY; None when it named none,
+            or when the destination was renumbered between batches, which voids the earlier
+            UIDs.
+        """
+        uidvalidity: int | None = None
+        mapped: dict[int, int] = {}
+        for batch in _uid_batches(uids):
+            reply = self._call(
+                functools.partial(
+                    self._coded, "COPYUID", "UID", command, _uid_set(batch), _quoted(wire)
+                )
+            )
+            found = _copyuid(reply)
+            if found is None:
+                continue
+            if uidvalidity is not None and found.uidvalidity != uidvalidity:
+                return None  # The destination was renumbered: the UIDs read so far are void.
+            uidvalidity = found.uidvalidity
+            mapped.update({uid: new for uid, new in found.uids.items() if uid in set(batch)})
+        if uidvalidity is None or not mapped:
+            return None
+        return CopiedUids(uidvalidity, mapped)
+
+    def _coded(self, code: str, name: str, *args: str) -> bytes:
+        """Send a command and return the text one of its response codes came in.
+
+        A response code can arrive in an untagged ``OK`` before the tagged one, which is where
+        RFC 6851, section 4.3, asks a server to put ``UID MOVE``'s ``COPYUID``, as Dovecot
+        does; or in the tagged ``OK``, where RFC 4315 puts ``UID COPY``'s and ``APPEND``'s.
+        So the tagged reply alone isn't enough to read one.
+
+        Args:
+            code: The response code to read, such as ``"COPYUID"``.
+            name: The command, such as ``"UID"``.
+            *args: Its arguments.
+
+        Returns:
+            What :meth:`_code` gives.
+
+        Raises:
+            imaplib.IMAP4.error: If the server refuses the command.
+        """
+        connection = self._client._imap
+        # An earlier command's code must not pass for this one's; imaplib clears only OK, NO
+        # and BAD itself.
+        connection.untagged_responses.pop(code, None)
+        kind, data = connection._simple_command(name, *args)
+        if kind != "OK":
+            said = _text(data[-1]) if data else ""
+            raise connection.error(f"{name} {args[0] if args else ''} failed: {kind} {said}")
+        return self._code(code, data)
+
+    def _code(self, code: str, data: list[object]) -> bytes:
+        """Read a response code the command just sent, from wherever imaplib filed it.
+
+        imaplib files a bracketed response code under its own name, whether it came in an
+        untagged reply or the tagged one, so that is read first; the tagged reply's own text
+        stands in for a server that sends the code in some other shape.
+
+        Args:
+            code: The code's name, such as ``"COPYUID"``.
+            data: The tagged reply's data, as imaplib holds it.
+
+        Returns:
+            The text to read the code from, such as ``b"[COPYUID 7 5 9]"``.
+        """
+        connection = self._client._imap
+        found = connection.untagged_responses.pop(code, [])
+        if found:
+            return b"[%s %s]" % (code.encode("ascii"), _raw(found[-1]) or b"")
+        return (_raw(data[-1]) or b"") if data else b""
+
+
+# A UID set as a COPYUID or an APPENDUID names it: numbers and ranges, which may run in any
+# order (RFC 4315, section 3).
+_SET_PART = re.compile(rb"([0-9]+)(?::([0-9]+))?")
+_COPYUID = re.compile(rb"\[COPYUID ([0-9]+) ([0-9,:]+) ([0-9,:]+)\]", re.IGNORECASE)
+_APPENDUID = re.compile(rb"\[APPENDUID ([0-9]+) ([0-9]+)\]", re.IGNORECASE)
+
+
+def _uid_numbers(text: bytes) -> list[int] | None:
+    """Read a UID set as a ``COPYUID`` writes it, keeping its order.
+
+    Args:
+        text: The set, such as ``b"5,7:9"``.
+
+    Returns:
+        The UIDs in the order the set gives them, or None if it can't be read, or names more
+        than :data:`MAX_SEARCH_UIDS`.
+    """
+    uids: list[int] = []
+    for part in text.split(b","):
+        match = _SET_PART.fullmatch(part)
+        if match is None:
+            return None
+        low = int(match[1])
+        high = int(match[2]) if match[2] is not None else low
+        if low < 1 or high < low or high - low + 1 > MAX_SEARCH_UIDS - len(uids):
+            return None
+        uids.extend(range(low, high + 1))
+    return uids
+
+
+def _copyuid(reply: bytes) -> CopiedUids | None:
+    """Read the ``COPYUID`` of a ``UID MOVE`` or ``UID COPY`` reply (RFC 4315, RFC 6851).
+
+    Args:
+        reply: The tagged reply's text.
+
+    Returns:
+        Where the messages went, or None when the server sent no readable ``COPYUID``, as a
+        server without UIDPLUS does.
+    """
+    match = _COPYUID.search(reply)
+    if match is None:
+        return None
+    source = _uid_numbers(match[2])
+    target = _uid_numbers(match[3])
+    if source is None or target is None or len(source) != len(target):
+        logger.warning("left out a COPYUID whose UID sets couldn't be read")
+        return None
+    return CopiedUids(int(match[1]), dict(zip(source, target, strict=True)))
+
+
+def _append_result(reply: bytes) -> AppendResult:
+    """Read the ``APPENDUID`` of an ``APPEND`` reply (RFC 4315).
+
+    Args:
+        reply: The tagged reply's text.
+
+    Returns:
+        The new UID, or an empty result without UIDPLUS.
+    """
+    match = _APPENDUID.search(reply)
+    if match is None:
+        return AppendResult()
+    return AppendResult(int(match[1]), int(match[2]))
 
 
 def _raw_message(uid: int, reply: dict[bytes, object]) -> RawMessage:

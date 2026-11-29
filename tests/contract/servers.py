@@ -16,7 +16,7 @@ from typing import Literal, Protocol
 
 import pytest
 
-from mail_archive.core.imap import ImapSession
+from mail_archive.core.imap import ImapSession, WritableSession
 from mail_archive.demo.fake_server import FakeImapServer
 from tests.integration.harness import DovecotContractServer
 
@@ -30,6 +30,14 @@ class ContractServer(Protocol):
 
     def connect(self) -> ImapSession:
         """Open a new logged-in session.
+
+        Returns:
+            The session.
+        """
+        ...
+
+    def connect_writable(self) -> WritableSession:
+        """Open a new logged-in session that may also change mail (#9).
 
         Returns:
             The session.
@@ -100,15 +108,22 @@ class FakeContractServer:
     """The in-memory fake server, in plain or Gmail mode."""
 
     def __init__(
-        self, *, gmail: bool = False, envelope_message_id: Literal["first", "last"] = "first"
+        self,
+        *,
+        gmail: bool = False,
+        envelope_message_id: Literal["first", "last"] = "first",
+        without: Iterable[str] = (),
     ) -> None:
         """Start a fake server with the folders the suite expects.
 
         Args:
             gmail: Use Gmail mode, which has those folders already.
             envelope_message_id: Which of two Message-ID fields ``ENVELOPE`` reports.
+            without: Capabilities to leave out, such as ``"MOVE"`` (#9).
         """
-        self.server = FakeImapServer(gmail=gmail, envelope_message_id=envelope_message_id)
+        self.server = FakeImapServer(
+            gmail=gmail, envelope_message_id=envelope_message_id, without=without
+        )
         if not gmail:
             for name in ("Drafts", "Junk", "Sent", "Trash"):
                 self.server.add_folder(name, special_use=f"\\{name}")
@@ -120,6 +135,14 @@ class FakeContractServer:
             The session.
         """
         return self.server.connect()
+
+    def connect_writable(self) -> WritableSession:
+        """Open a session on the fake server that may also change mail (#9).
+
+        Returns:
+            The session.
+        """
+        return self.server.connect_writable()
 
     def create_folder(self, name: str) -> None:
         """Create a folder, which is a label in Gmail mode.
@@ -200,10 +223,20 @@ def _fake_last_message_id() -> FakeContractServer:
     return FakeContractServer(envelope_message_id="last")
 
 
+def _fake_without_move() -> FakeContractServer:
+    """Build the fake server without MOVE, so moves take the ``UID COPY`` fallback (#9).
+
+    Returns:
+        The server.
+    """
+    return FakeContractServer(without={"MOVE"})
+
+
 #: Every server the contract suite runs against.
 SERVERS = [
     pytest.param(FakeContractServer, id="fake"),
     pytest.param(_fake_gmail, id="fake-gmail"),
     pytest.param(_fake_last_message_id, id="fake-last-message-id"),
+    pytest.param(_fake_without_move, id="fake-without-move"),
     pytest.param(DovecotContractServer, id="dovecot", marks=pytest.mark.integration),
 ]

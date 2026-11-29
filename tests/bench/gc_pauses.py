@@ -32,6 +32,7 @@ refuses every use, and the vault reads no ``/etc/fstab``.
 """
 
 import asyncio
+import dataclasses
 import gc
 import json
 import os
@@ -48,6 +49,7 @@ from mail_archive.backends import Backends
 from mail_archive.config import load_config
 from mail_archive.core import vault as vault_module
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
+from mail_archive.core.imap import ImapConnectionError
 from mail_archive.core.sync import sync_account
 from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.demo.mailbox import MemoryPasswords
@@ -124,6 +126,11 @@ def made_server() -> FakeImapServer:
     return server
 
 
+def _no_writes(account: object) -> object:
+    """Refuse a writable session: the benchmark only reads (D9, invariant 7)."""
+    raise ImapConnectionError("the GC benchmark has no session that writes")
+
+
 def made_backends(root: Path, server: FakeImapServer) -> Backends:
     """A run's backends on the fake server, with its config file and app data dir, synced.
 
@@ -147,6 +154,7 @@ def made_backends(root: Path, server: FakeImapServer) -> Backends:
         config_required=True,
         data_dir=root / "data",
         open_session=lambda account, **_: server.connect(),
+        open_writable_session=_no_writes,  # type: ignore[arg-type]
         read_password=lambda account: "",
         describe_server=lambda account: "the benchmark's fake server",
         passwords=MemoryPasswords(),
@@ -161,8 +169,11 @@ def made_backends(root: Path, server: FakeImapServer) -> Backends:
 
 
 def app_of(backends: Backends) -> MailArchiveApp:
-    """The app on the backends, with the tests' clock and UTC dates, and no live updates."""
+    """The app on the backends, with the tests' clock and UTC dates, no live updates, and
+    ``mark_read_on_open`` off (#9), so that opening a conversation times a collection and not a
+    write job."""
     config = load_config(backends.config_path, default_vault=backends.default_vault, required=True)
+    config = dataclasses.replace(config, mark_read_on_open=False)
     return MailArchiveApp(backends, config, now=lambda: NOW, tz=UTC, live=False)
 
 

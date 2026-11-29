@@ -149,6 +149,7 @@ def test_missing_file_gives_defaults() -> None:
     assert (config.body_cache_mb, config.body_cache_bytes) == (500, 500_000_000)
     assert config.sync_minutes == 5
     assert config.bin_retention_days == 30
+    assert config.mark_read_on_open is True
     assert config.warnings == ()
 
 
@@ -222,6 +223,7 @@ prefer_html = true
 body_cache_mb = 0
 sync_minutes = 15
 bin_retention_days = 7
+mark_read_on_open = false
 
 [[accounts]]
 id = "work-2"
@@ -259,6 +261,7 @@ quit = "ctrl+q"
     assert config.body_cache_mb == 0
     assert config.sync_minutes == 15
     assert config.bin_retention_days == 7
+    assert config.mark_read_on_open is False
 
 
 def test_account_defaults() -> None:
@@ -332,6 +335,11 @@ ACCOUNT = '[[accounts]]\nid = "a"\nemail = "a@example.com"\nhost = "imap.example
         ('keys = "e"', "keys", "must be a table, not a string"),
         ("[keys]\narchive = 1", "keys.archive", 'must be a key in quotes, such as "e"'),
         ('prefer_html = "yes"', "prefer_html", "must be true or false, not a string"),
+        (
+            "mark_read_on_open = 1",
+            "mark_read_on_open",
+            "must be true or false, not a whole number",
+        ),
         ("body_cache_mb = -1", "body_cache_mb", "must be from 0 to 1,000,000, not -1"),
         ("body_cache_mb = 2000000", "body_cache_mb", "must be from 0 to 1,000,000, not 2,000,000"),
         ("body_cache_mb = true", "body_cache_mb", "must be a whole number, not true or false"),

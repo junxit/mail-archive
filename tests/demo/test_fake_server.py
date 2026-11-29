@@ -12,7 +12,12 @@ from typing import Literal
 
 import pytest
 
-from mail_archive.core.imap import ImapCommandError, ImapConnectionError, ImapSession
+from mail_archive.core.imap import (
+    ImapCommandError,
+    ImapConnectionError,
+    ImapSession,
+    WritableSession,
+)
 from mail_archive.core.models import FolderStatus
 from mail_archive.demo.fake_server import (
     COMMANDS,
@@ -40,6 +45,16 @@ CALLS: dict[str, Callable[[ImapSession], object]] = {
     "idle": lambda session: session.idle(0),
     "abort": lambda session: session.abort(),
     "logout": lambda session: session.logout(),
+}
+
+#: One call of each writable session method (#9). ``tests/demo/test_fake_writes.py`` drives
+#: them; here they only show that the scripting vocabulary covers every one.
+WRITE_CALLS: dict[str, Callable[[WritableSession], object]] = {
+    "select": lambda session: session.select("INBOX"),
+    "store_flags": lambda session: session.store_flags([1], ["\\Seen"], add=True),
+    "store_labels": lambda session: session.store_labels([1], ["Receipts"], add=True),
+    "move": lambda session: session.move([1], "Trash"),
+    "append": lambda session: session.append("INBOX", note(9), internal_date=WHEN),
 }
 
 
@@ -654,10 +669,13 @@ def test_without_names_only_capabilities_the_server_has() -> None:
 
 
 def test_every_session_method_can_be_scripted() -> None:
-    """The scripting vocabulary covers exactly the protocol's methods."""
+    """The scripting vocabulary covers exactly the protocols' methods that send a command."""
     protocol = {name for name in vars(ImapSession) if not name.startswith("_")}
-    assert protocol == METHODS == set(CALLS)
-    assert "UID FETCH" in COMMANDS
+    writes = {name for name in vars(WritableSession) if not name.startswith("_")}
+    # why_no_move() answers from the capabilities, so it sends nothing to script.
+    assert protocol | (writes - {"why_no_move"}) == METHODS == set(CALLS) | set(WRITE_CALLS)
+    assert {"UID FETCH", "UID STORE", "UID MOVE", "UID EXPUNGE", "APPEND"} <= COMMANDS
+    assert "EXPUNGE" not in COMMANDS  # No session has a plain EXPUNGE to send (D9).
 
 
 @pytest.mark.parametrize("method", sorted(CALLS))

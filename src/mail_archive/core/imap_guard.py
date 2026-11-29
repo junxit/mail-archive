@@ -1,4 +1,4 @@
-"""The wire guard: an IMAP connection that can't send a command that changes the server.
+"""The wire guard: an IMAP connection that can send only the commands its allowlist names.
 
 Phase 1 code must be physically unable to write to a server (docs/decisions.md, D9, invariant 7).
 :class:`WireGuard` enforces that at the last step before the network. Every byte the client
@@ -7,7 +7,8 @@ raises :class:`ReadOnlyViolation` before any byte of it reaches the socket.
 :class:`GuardedConnection` fits a guard to an ``imaplib.IMAP4`` class by overriding ``send()``,
 the method imaplib documents for overriding. imaplib and IMAPClient write every byte through it.
 
-**The allowlist** (:data:`ALLOWED_COMMANDS`):
+**The read-only allowlist** (:data:`ALLOWED_COMMANDS`), which a connection gets unless its
+builder asks for the other one:
 
 - ``CAPABILITY``, ``NOOP``, ``LOGOUT``, ``STARTTLS``, ``LOGIN``, ``AUTHENTICATE``, ``ENABLE``,
   ``ID`` and ``NAMESPACE``;
@@ -22,6 +23,20 @@ Everything else is refused: every command that changes mail or folders, such as 
 ``COPY``, ``MOVE``, ``APPEND``, ``EXPUNGE``, ``CREATE``, ``DELETE``, ``RENAME``, ``SUBSCRIBE``,
 ``UNSUBSCRIBE`` and ``SETACL``; ``SELECT``, which opens a folder read-write; and any command the
 guard doesn't know.
+
+**The write allowlist** (:data:`WRITE_COMMANDS`) is what #9's writable session gets: the
+read-only allowlist, plus ``SELECT``, ``APPEND``, ``UID STORE``, ``UID MOVE``, ``UID COPY`` and
+``UID EXPUNGE``. Everything else stays refused, and three refusals matter (D9, invariant 2):
+
+- a plain ``EXPUNGE``, which would remove every message flagged ``\\Deleted`` rather than the
+  UIDs named, so the app can never send one;
+- ``CLOSE``, which expunges a read-write folder as it closes, so the writable session leaves a
+  folder open rather than close it;
+- a plain ``STORE``, ``COPY`` or ``MOVE``, which take sequence numbers that another client's
+  expunge can shift under them, so every write is UID-scoped.
+
+A ``FETCH`` is checked the same way on either allowlist, so not even the writable session marks
+mail read as a side effect of reading it: ``\\Seen`` is set by its own ``UID STORE`` (D21).
 
 **How the guard reads the stream.** It holds back each line until the line's CRLF arrives, then
 decides on the whole line. Only three kinds of data pass without being checked as a command:
@@ -50,9 +65,13 @@ from enum import Enum, auto
 
 
 class ReadOnlyViolation(Exception):
-    """The read-only connection was asked to send something that could change the server.
+    """A guarded connection was asked to send a command its allowlist doesn't name.
 
-    It means a bug in the code that sent it, never a server's doing. It is not an
+    On a read-only connection that is something that could change the server. On the writable
+    connection (#9) it is a command outside the write allowlist, such as a plain ``EXPUNGE``,
+    ``CLOSE`` or a ``STORE`` by sequence number.
+
+    Either way it means a bug in the code that sent it, never a server's doing. It is not an
     :class:`~mail_archive.core.imap.ImapError`, so code that handles server errors can't catch
     it by accident. The message names the command, but never quotes its arguments, which could
     hold a password.
@@ -83,7 +102,19 @@ ALLOWED_COMMANDS = frozenset(
     }
 )
 
-#: The FETCH items, other than ``.PEEK`` sections, that a read-only connection may ask for.
+#: The commands the writable connection may send (#9): the read-only ones, plus a read-write
+#: ``SELECT``, ``APPEND``, and the UID-scoped writes. A plain ``EXPUNGE``, ``CLOSE``, and
+#: ``STORE``, ``COPY`` or ``MOVE`` by sequence number stay refused (D9, invariant 2).
+WRITE_COMMANDS = ALLOWED_COMMANDS | {
+    "SELECT",
+    "APPEND",
+    "UID STORE",
+    "UID MOVE",
+    "UID COPY",
+    "UID EXPUNGE",
+}
+
+#: The FETCH items, other than ``.PEEK`` sections, that a guarded connection may ask for.
 #: None of them sets ``\\Seen``. ``RFC822.HEADER`` is the same as ``BODY.PEEK[HEADER]``.
 FETCH_ITEMS = frozenset(
     {
@@ -141,6 +172,9 @@ _WRITES = frozenset(
         "UID STORE",
     }
 )
+# The message commands whose UID forms the write allowlist does name: refused by sequence
+# number, since another client's expunge can shift the numbers under them (D9, invariant 2).
+_BY_SEQUENCE = frozenset({"STORE", "COPY", "MOVE", "REPLACE"})
 _OTHERS = frozenset(
     {
         "CHECK",
@@ -181,13 +215,16 @@ _PRINTABLE = re.compile(rb"[\t\x20-\x7e]*")
 _SASL_RESPONSE = re.compile(rb"[A-Za-z0-9+/]*={0,2}|\*")
 
 
-def check_command(line: bytes) -> str:
-    """Check one command line against the allowlist.
+def check_command(line: bytes, allowed: frozenset[str] | set[str] | None = None) -> str:
+    """Check one command line against an allowlist.
 
     Only the tag and the command are read, except for ``FETCH``, whose items are all checked.
 
     Args:
         line: The line as the client sends it, without its CRLF.
+        allowed: The commands that may be sent; None means :data:`ALLOWED_COMMANDS`, the
+            read-only allowlist, read when the line is checked. Pass
+            :data:`WRITE_COMMANDS` for the writable connection.
 
     Returns:
         The command's name in uppercase, such as ``"UID FETCH"``.
@@ -199,13 +236,14 @@ def check_command(line: bytes) -> str:
     tag, space, rest = line.partition(b" ")
     if not space or not _TAG.fullmatch(tag):
         raise ReadOnlyViolation("refused a line that isn't an IMAP command")
+    names = ALLOWED_COMMANDS if allowed is None else allowed
     word, _, args = rest.partition(b" ")
     name = _command_name(word)
     if name == "UID":
         word, _, args = args.partition(b" ")
         name = f"UID {_command_name(word)}"
-    if name not in ALLOWED_COMMANDS:
-        raise ReadOnlyViolation(f"refused {_describe(name)}")
+    if name not in names:
+        raise ReadOnlyViolation(f"refused {_describe(name, names)}")
     if name in ("FETCH", "UID FETCH"):
         _check_fetch(name, args)
     return name
@@ -223,22 +261,33 @@ def _command_name(word: bytes) -> str:
     return word.decode("ascii").upper() if _COMMAND_NAME.fullmatch(word) else "?"
 
 
-def _describe(name: str) -> str:
+def _describe(name: str, allowed: frozenset[str] | set[str]) -> str:
     """Say what was refused, naming the command only if it is a known one.
 
     Args:
         name: The command's name in uppercase.
+        allowed: The allowlist it was checked against, so the message names the right one.
 
     Returns:
         The words for a refusal message.
     """
+    which = "write" if "UID STORE" in allowed else "read-only"
+    if name == "EXPUNGE":
+        return (
+            "EXPUNGE, which would remove every message flagged \\Deleted rather than the UIDs "
+            "named; writes are UID-scoped, through UID EXPUNGE (D9)"
+        )
+    if name == "CLOSE":
+        return "CLOSE, which expunges a folder it closes read-write; a session leaves it open"
+    if name in _BY_SEQUENCE and which == "write":
+        return f"{name}, which takes sequence numbers; writes are UID-scoped (D9)"
     if name in _WRITES:
         return f"{name}, which changes the server"
     if name == "SELECT":
         return "SELECT, which opens a folder read-write; the read-only session uses EXAMINE"
     if name in _OTHERS:
-        return f"{name}, which isn't on the read-only allowlist"
-    return "a command that isn't on the read-only allowlist"
+        return f"{name}, which isn't on the {which} allowlist"
+    return f"a command that isn't on the {which} allowlist"
 
 
 def _check_fetch(name: str, args: bytes) -> None:
@@ -440,8 +489,15 @@ class WireGuard:
     It is used by one thread at a time, like the connection it guards.
     """
 
-    def __init__(self) -> None:
-        """Start a guard for a new connection, before anything has been sent."""
+    def __init__(self, allowed: frozenset[str] | set[str] | None = None) -> None:
+        """Start a guard for a new connection, before anything has been sent.
+
+        Args:
+            allowed: The commands it lets through; None means :data:`ALLOWED_COMMANDS`, the
+                read-only allowlist, read whenever a line is checked. Pass
+                :data:`WRITE_COMMANDS` for the writable connection (#9).
+        """
+        self.allowed = None if allowed is None else frozenset(allowed)
         self._held = bytearray()  # the start of a line whose CRLF hasn't arrived
         self._literal = 0  # bytes of literal data still to let through unread
         self._asked: int | None = None  # a {n} literal the server hasn't asked for yet
@@ -449,6 +505,11 @@ class WireGuard:
         self._command = ""  # the command whose line goes on after literal data
         self._sasl = False  # whether an AUTHENTICATE is the last command sent
         self._refused = False
+
+    @property
+    def allowlist(self) -> frozenset[str]:
+        """The commands it lets through: :data:`ALLOWED_COMMANDS` unless it was given others."""
+        return ALLOWED_COMMANDS if self.allowed is None else self.allowed
 
     def outgoing(self, data: bytes) -> bytes:
         """Check the next bytes the client sends.
@@ -555,7 +616,7 @@ class WireGuard:
             # The server asked for it, and base64 has no space, which a command needs after
             # its tag. Another response needs another continuation request.
             return
-        command = check_command(line)
+        command = check_command(line, self.allowed)
         self._sasl = False
         self._line_end(line, command)
 
@@ -593,9 +654,16 @@ class GuardedConnection:
     List it before the imaplib class: ``class Connection(GuardedConnection, imaplib.IMAP4)``.
     The guard exists before imaplib connects, so even the first ``CAPABILITY`` goes through it.
 
+    A subclass sets :attr:`commands` to choose its allowlist. It stays None, which means
+    :data:`ALLOWED_COMMANDS`, the read-only one, unless the subclass is one of the writable
+    connections (#9), which set :data:`WRITE_COMMANDS`.
+
     Attributes:
+        commands: The allowlist its guard is built with; None for the read-only one.
         wire_guard: The connection's guard.
     """
+
+    commands: frozenset[str] | set[str] | None = None
 
     def __init__(self, *args: object, **kwargs: object) -> None:
         """Make the guard, then connect as the imaplib class does.
@@ -604,8 +672,17 @@ class GuardedConnection:
             *args: The imaplib class's arguments.
             **kwargs: Its keyword arguments.
         """
-        self.wire_guard = WireGuard()
+        self.wire_guard = WireGuard(self.commands)
         super().__init__(*args, **kwargs)
+
+    @property
+    def writes_allowed(self) -> bool:
+        """Whether its guard lets every command in :data:`WRITE_COMMANDS` through.
+
+        The writable session asks before it takes a connection over, so a session that can
+        write is never built on a read-only one, whatever its class.
+        """
+        return WRITE_COMMANDS <= self.wire_guard.allowlist
 
     def send(self, data: bytes) -> None:
         """Write to the server what the guard allows, and hold back the rest.

@@ -195,8 +195,9 @@ mail-archive/
 │   │   ├── logs.py             log files: daily rotation, hashed addresses
 │   │   ├── models.py           what IMAP sessions return; Account, Folder, MessageKey, State
 │   │   ├── imap.py             session protocol, its errors and decoding helpers
-│   │   ├── imap_adapter.py     read-only IMAPClient adapter: verified TLS, login, the session
-│   │   ├── imap_guard.py       the wire guard, which refuses any command that changes a server
+│   │   ├── imap_adapter.py     IMAPClient adapters: verified TLS, login, the read-only session,
+│   │   │                       and #9's writable one, from a factory of its own
+│   │   ├── imap_guard.py       the wire guard: the read-only allowlist, and #9's write one
 │   │   ├── identity.py         message identity; Message-ID and address normalization
 │   │   ├── text.py             safe_text() and safe_line(): the sanitizer for untrusted text (D20)
 │   │   ├── sync.py             folder sync, complete account sweeps, the per-account lock
@@ -219,6 +220,7 @@ mail-archive/
 │   │   │                       each account's last folder, All Inboxes or a view left in,
 │   │   │                       Explorer's place in each folder (D19)
 │   │   ├── views.py            saved views: named queries, kept in vault.db
+│   │   ├── writes.py           flags, moves, plain deletes, APPEND and undo on a server (#9)
 │   │   ├── links.py            linking archived mail to the server's rows by its bytes, after a sweep
 │   │   ├── jobs.py             the job journal; journaled archive, delete, archive and delete
 │   │   ├── db.py               connections and the migration runner for vault.db and cache.db
@@ -247,9 +249,10 @@ mail-archive/
 │       │                       the data_version poll that spots other processes' writes
 │       ├── work.py             jobs: network and disk work on thread workers, their progress,
 │       │                       notes and cancel; archiving.py, syncing.py, configuring.py
-│       │                       (the settings' saves, a new account's login test and add) and
+│       │                       (the settings' saves, a new account's login test and add),
 │       │                       removing.py (remove from vault, the bin screen's reads, restores
-│       │                       and purges, the bin's purge at start) use it
+│       │                       and purges, the bin's purge at start) and writing.py (U, s, m, #,
+│       │                       u and \Seen on open) use it
 │       ├── text.py             one-line fields, dates, fitting text to cells
 │       ├── theme.py            dark and light themes, state colors, glyph sets
 │       ├── widgets/            sidebar, message_list (virtual), list_header, search_box,
@@ -257,8 +260,9 @@ mail-archive/
 │       │                       share), thread (the thread view), explorer (Explorer's bar and
 │       │                       its tree, virtual), status_bar
 │       └── screens/            help, links, source, attachments, settings, add_account, view
-│                               (a saved view's form), removal, bin (the vault bin); later bulk,
-│                               compose, chat, insights
+│                               (a saved view's form), removal, bin (the vault bin), writing (the
+│                               folder picker and a delete's question); later bulk, compose, chat,
+│                               insights
 └── tests/  core/  demo/  contract/  integration/  tui/  bench/
 ```
 
@@ -269,7 +273,8 @@ mail-archive/
 ├── .mail-archive-vault               marker: format version, vault id
 ├── vault.db                          custody: folder directories, provenance, server-gone dates,
 │                                     backup checks, retired accounts, job journal, the bin's
-│                                     entries, what was removed from the vault, tags, views
+│                                     entries, what was removed from the vault, the
+│                                     deleted-mail bin, tags, views
 ├── Maildir/<account>/<folder>/       cur/ new/ tmp/
 │   └── cur/<uidvalidity>-<uid>:2,<FLAGS>.eml
 └── .bin/<id>/<path in the vault>     anything removed from the vault, kept bin_retention_days (30)
@@ -291,7 +296,7 @@ mail-archive/
   each folder's directory, provenance (account, folder, UIDVALIDITY, UID, `X-GM-MSGID`, Message-ID,
   RFC822.SIZE, sha256, size, file name, `archived_at`, `server_gone_at`, and Gmail labels), the
   retired accounts, the job journal, what the user has removed from the vault (`removed_mail`,
-  below), tags and saved views. It travels and is backed up with the
+  below), what the two bins hold, tags and saved views. It travels and is backed up with the
   mail. `rebuild-index` reconstructs as much as it can from file names and contents alone,
   keeping what it can't re-derive from the rows it has, and the start of the next archive of
   the account, whatever it selects, fills in most of the rest from the header cache's row for
@@ -681,6 +686,13 @@ each folder in an account:
 8. **Conversations (#10).** After each folder, and once more as the run ends, the rows it wrote
    are threaded (below). Threading never fails a sync: should it fail, the rows wait for the
    next sync, and each shows as a conversation of its own meanwhile.
+8a. **Flags into the vault's names (#9).** A caller that asks, `flags_changed`, is told which
+   messages' flags the sync changed, before the next batch; the sync command and the TUI's sync
+   job then rename those copies' vault files, under the vault's lock, so the names follow the
+   server's flags (D2, §5.6). It costs one extra read of the rows per batch of flags, and
+   nothing for a caller that doesn't ask. While another command holds the vault the renames
+   wait for a later flag change, which the sync says in a warning; the files' bytes, and what
+   `vault.db` records of them, stay as they were either way.
 9. **Live updates.** While the TUI is open, `core/live.py` watches each account on its
    background connection (§5.7) with `IDLE` (RFC 2177), in INBOX, or in All Mail on Gmail, where
    INBOX is a view of it. When the server reports a change there (`EXISTS`, `EXPUNGE`,
@@ -959,9 +971,76 @@ name: the fetched bytes matched only the sha256 its row records.
    the usual ways code under `src/` could get around the guard: a network module used, or
    another program started, outside an allowlist of modules, each with its reason; an IMAP
    connection without the guard; a write to a socket; or a change to the guard. It is a
-   tripwire, not a proof, and its docstring says what it can't see. Phase 2 adds the writing
-   adapter as a separate class, which that check admits only through reviewed exceptions in its
-   policy.
+   tripwire, not a proof, and its docstring says what it can't see.
+
+**Phase 2's writes (#9).** The TUI's `U`, `s`, `m`, `#` and `u`, and `\Seen` on open (D21), go
+through `WritableSession`, a separate protocol with a separate factory
+(`imap_adapter.connect_writable`, `Backends.open_writable_session`), so sync and archive, which
+take an `ImapSession`, can't reach one: nothing automatic writes. Its connection has the same
+wire guard with a second allowlist (`imap_guard.WRITE_COMMANDS`): a read-write `SELECT`,
+`APPEND`, `UID STORE`, `UID MOVE`, `UID COPY` and `UID EXPUNGE`, and nothing else. A plain
+`EXPUNGE`, `CLOSE`, which expunges a folder as it closes, and `STORE`, `COPY` or `MOVE` by
+sequence number stay refused, so invariant 2 holds at the wire rather than by convention; a
+`FETCH` is checked the same way on either allowlist, so not even this session marks mail read
+as a side effect of reading it. `tests/core/test_read_only_sessions.py` is the second half of
+the check: the modules sync, archiving and the watchers run in never name the writable session
+or its factories. Its two guarded connection classes are in
+`tests/core/test_no_unguarded_io.py`'s policy, each with its reason.
+
+`core/writes.py` holds the operations. A flag change writes the new flags to the header cache
+at once, and renames the message's vault file through the one rename in `vault.py`
+(`rename_for_flags`), which renames atomically and records the new name in `vault.db` in the
+same step, never replacing a file and never touching the bytes (D2); a file that stands for
+several copies keeps the flags of the folder it was first archived from, so a change on another
+copy renames nothing. A `STORE`'s MODSEQ goes into the folder's cached HIGHESTMODSEQ, but only
+while the cache was in step with the server before the write, so the next `CHANGEDSINCE` asks
+for other clients' changes and not for its own, and never skips one made earlier with a smaller
+mod-sequence. A plain delete (`#`) moves the mail to the Trash folder SPECIAL-USE names, writes
+it down in the deleted-mail bin (`vault.db`'s `deleted_mail`, vault migration 0009) with the
+Trash UID from `COPYUID`, and puts a copy of the bytes in the vault bin
+(`bin.put_bytes`, #33) when they were cached but never archived; it touches no vault file, and
+its confirmation says when the vault has no copy (invariant 1).
+
+**What a write may write down.** A tagged `OK` is never the answer: a `UID MOVE`, or a `UID
+STORE`, naming a message that is no longer there is a tagged `OK` all the same, so the UIDs
+asked for say nothing about what the write took. What a UID can be read in is a per-message
+reply, and each write has one, owed by one capability: a move's `COPYUID`, owed by UIDPLUS, and
+a flag change's untagged `FETCH` MODSEQ, owed by CONDSTORE (RFC 7162's Example 14, in §3.1.4,
+shows it even under `.SILENT`, and Dovecot's is checked in CI; §3.1.11 means silence can't be
+read as a no-op). One rule in `writes._confirmed` reads both — some UIDs named is taken as
+complete, so a UID missing from it didn't take; none named while the capability is advertised
+means the write took nothing; none named without it means nothing was owed and nothing can be
+told.
+
+For a move, a UID a `COPYUID` doesn't name therefore didn't move, and
+neither did anything when a server that advertises UIDPLUS sends no `COPYUID` at all; either way
+the write is refused and nothing — no cache row, no `deleted_mail` row, no vault bin entry — is
+written for it. Without UIDPLUS no `COPYUID` was owed, so its absence says nothing: the move is
+taken at the server's word, can't be undone, and the account is marked `dirty` so that nothing
+reads as only copy until the next complete sweep. What did move is written both ways round: the
+row it had goes out of its folder's list, and a row for it goes into the folder it went to,
+under the UID `COPYUID` gave. Both matter for state: every way `VAULT_ON_SERVER` looks for a
+vault copy on the server needs a present row, so taking the old row out on its own would make
+the copy read "only copy" while the mail sits in Trash, which invariant 3 forbids.
+
+For a flag change, a UID the `STORE` reported no mod-sequence for is refused under CONDSTORE,
+and neither the cache's flags nor the vault file's name is written for it: the server answers
+that way both for a message that is gone and for one whose flags were already not what the list
+thought, and in both of those the flags the list worked out are wrong. Without CONDSTORE nothing
+is owed, so the server's word stands and a stale row's flags can still be written and its file
+renamed. Nothing else is at stake there: a flag change never clears `present`, so unlike a move
+it cannot make a vault copy read as only copy, and no `dirty` mark is needed for it; the next
+sync's flag sweep puts the row and the name right.
+
+Undo keeps its steps in memory for the run: each one opens its folder read-write, checks the
+UIDVALIDITY the write saw, and re-flags or moves the mail back by the UID the server gave it; a
+move the server sent no `COPYUID` for can't be undone, and says so. An undo whose own move back
+the server confirms no UID for — Trash emptied in webmail since the `#` — is refused too, so
+the row, the `deleted_mail` record and the vault file stay as they were; one it does confirm
+gives the row the new UID it came back under. #14's archive & delete reuses the same session and
+the same `UID MOVE`, and keeps invariant 1 by taking a message off the server only after its
+own job has verified the vault copy against the disk, and by skipping any message #124's record
+says was removed from the vault.
 
 **Where server copies go.** Each account has a `server_delete` setting, `"trash"` or `"expunge"`.
 The default is `"trash"`, so the copy stays recoverable for as long as the provider keeps Trash.
@@ -971,8 +1050,11 @@ message from a label folder only removes the label, so the mail stays in All Mai
 ### 5.7 Concurrency
 
 - **Two IMAP connections per account.** IMAPClient is synchronous. A background connection handles
-  sync and IDLE; a foreground connection handles opening messages and changing flags. Opening mail
-  never waits behind a sync, in line with MailVault's rule that a lagging click is a defect. The
+  sync and IDLE; a foreground connection handles opening messages. Opening mail
+  never waits behind a sync, in line with MailVault's rule that a lagging click is a defect.
+  A write (#9) opens a third, writable connection for the job that makes it and logs out at its
+  end, so the connections that read can't write, and the TUI runs one write job at a time, so
+  two writes never race on one account. The
   background connection belongs to the account's watcher (`core/live.py`, §5.5 step 9), on a
   thread of its own rather than a Textual thread worker (#112): the workers share the event
   loop's pool, CPUs plus 4 threads, so a few watchers on a small machine would leave none for a
@@ -1247,10 +1329,10 @@ MailVault's defaults are kept wherever a terminal can deliver them. All keys can
 | Help | `?` | `?` | 1 |
 | Clear selection / close | `Esc` | `Esc` | 1 |
 | Settings | `Cmd+,` | `,` (terminals don't send Cmd) | 1 |
-| Star / delete / move | `s` / `#` / `m` | same | 2 |
+| Star / delete / move | `s` / `#` / `m` | same; `#` asks first, `m` picks the folder from a list | 2 |
 | Show / hide a conversation's messages | click | `→` / `←`, a click on `▸` | 2 |
 | Mark read / unread | none listed | `U` | 2 |
-| Undo | `Cmd+Z` | `u` | 2 |
+| Undo | `Cmd+Z` | `u`, the session's writes, newest first | 2 |
 | Reply / reply all / forward / compose | `r` / `a` / `f` / `c` | same | 4 |
 | Snooze, privacy mode | `b`, `Cmd+Shift+P` | none (out of scope) | none |
 | *TUI additions:* archive & delete | menu | `D`, then the review screen | 3 |
@@ -1444,10 +1526,12 @@ server.
 
 ### Phase 2: everyday client
 
-- **Flags.** Mark read/unread and star (`s`), synced both ways. While the server copy exists,
-  vault file names follow the server's flags.
-- **Moving and deleting.** Move with `m` (`UID MOVE`). Delete with `#`: the message goes to Trash,
-  and a deleted-mail record keeps where it went. `u` undoes.
+- **Flags.** Mark read/unread (`U`) and star (`s`), synced both ways. While the server copy
+  exists, vault file names follow the server's flags. Opening a message marks it read, unless
+  `mark_read_on_open = false` (D21). Done in #9.
+- **Moving and deleting.** Move with `m` (`UID MOVE`, or `±X-GM-LABELS` between Gmail's label
+  views). Delete with `#`: the message goes to Trash, and a deleted-mail record keeps where it
+  went. `u` undoes the session's writes, newest first. Done in #9.
 - **Threads.** JWZ threading with a thread view (quotes and signatures folded, oldest or newest
   first) and thread counts on list rows.
 - **Explorer (`v`).** Browse by Date (year, month, day), Sender (domain, then address) or

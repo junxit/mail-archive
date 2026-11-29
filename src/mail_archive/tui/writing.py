@@ -1,0 +1,505 @@
+"""Changing mail on the server, from the TUI (#9): ``U``, ``s``, ``m``, ``#`` and ``u``.
+
+Each is a job on a thread worker (D6), whose body here drives
+:mod:`mail_archive.core.writes`. The session comes from
+:attr:`~mail_archive.backends.Backends.open_writable_session`, the factory that only these
+actions use: sync and archive take the read-only one (D9, invariants 1 and 7).
+
+**What each job does.**
+
+- :func:`flags` adds or takes away ``\\Seen`` (``U``) or ``\\Flagged`` (``s``). The list shows
+  the change at once and rolls it back if the server refuses
+  (:meth:`~mail_archive.tui.app.MailArchiveApp.show_flags`), and the message's vault file is
+  renamed to match (D2).
+- :func:`move` moves the message to the folder the picker chose (``m``).
+- :func:`delete` is a plain delete (``#``): to the server's Trash, written down in the
+  deleted-mail bin, with a copy of the bytes in the vault bin when they were cached but never
+  archived. Its confirmation has already said whether the vault holds a copy (D9, invariant 1).
+- :func:`undo` reverses the last of them (``u``), newest first, from the run's in-memory stack.
+
+**The vault's lock.** A flag change and a delete may touch the vault, so they hold it; a move
+doesn't touch the vault at all, and holds nothing. A job that can't get the lock says so and
+changes nothing.
+
+**Opening a message** sets ``\\Seen`` through :func:`flags` too, unless
+``mark_read_on_open = false`` (D21): :func:`read_on_open` says whether to, so the app asks once
+and the job never runs for nothing.
+
+Every error a job can expect becomes a notification with the reason, never a traceback. Server
+messages and folder names are untrusted text (D20), which the reporter draws on one line.
+"""
+
+import logging
+import sqlite3
+from collections.abc import Callable, Iterable, Sequence
+from contextlib import closing
+from dataclasses import dataclass
+
+from mail_archive.backends import Backends
+from mail_archive.config import Account, Config
+from mail_archive.core import writes
+from mail_archive.core.bin import BinError
+from mail_archive.core.body_cache import BODIES_DIR, BodyCache
+from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError
+from mail_archive.core.db import connect as connect_database
+from mail_archive.core.imap import ImapError, WritableSession
+from mail_archive.core.listing import Folder, Row
+from mail_archive.core.state import Detail, Place, attach_vault
+from mail_archive.core.sync import LOCK_DIR
+from mail_archive.core.vault import (
+    MARKER,
+    Vault,
+    VaultBusy,
+    VaultError,
+    open_vault,
+    vault_lock,
+)
+from mail_archive.core.writes import (
+    MoveFolder,
+    ServerCopy,
+    Undoable,
+    UndoStack,
+    WriteRefused,
+    server_copy,
+)
+from mail_archive.credentials import CredentialError
+from mail_archive.tui.text import one_line, subject
+from mail_archive.tui.work import Reporter
+
+logger = logging.getLogger(__name__)
+
+#: The job kind the app runs one of at a time, so two writes never race on one account.
+KIND = "write"
+
+#: What the status bar calls it.
+WORDS = "Changing mail on the server"
+
+
+@dataclass(frozen=True, slots=True)
+class Change:
+    """One write the TUI asks for.
+
+    Attributes:
+        account: The account whose server it writes to.
+        row: The message, as the list showed it.
+        add: Flags to add, for a flag change.
+        remove: Flags to take away.
+        target: Where to move it, for a move or a delete.
+        listed: The folder the list showed it in, which on Gmail is the label view it was
+            under rather than the folder its rows are synced from (D2); None to take the
+            folder the message's row names.
+    """
+
+    account: Account
+    row: Row
+    add: frozenset[str] = frozenset()
+    remove: frozenset[str] = frozenset()
+    target: MoveFolder | None = None
+    listed: MoveFolder | None = None
+
+
+def refusal(row: Row | None, *, account: Account | None) -> str | None:
+    """Say why a row's message can't be changed on the server, before anything is read.
+
+    Args:
+        row: The message the reader shows, or None.
+        account: Its account as the config file lists it, or None for a retired one (D7).
+
+    Returns:
+        Why, or None when it may be changed.
+    """
+    if row is None:
+        return "Nothing to change: no message is chosen."
+    if account is None:
+        return "Nothing to change: its account is retired, so its server isn't used."
+    if row.state.place is Place.ONLY_COPY:
+        return "Nothing to change on the server: only your vault has it."
+    return None
+
+
+def trash_folder(folders: Sequence[Folder]) -> MoveFolder | None:
+    """Find the Trash folder a plain delete moves mail to, by SPECIAL-USE (D9).
+
+    Args:
+        folders: The account's folders, as the sidebar lists them.
+
+    Returns:
+        It, or None when the server names none, which disables the delete.
+    """
+    return next((as_target(folder) for folder in folders if folder.special_use == "\\Trash"), None)
+
+
+def as_target(folder: Folder) -> MoveFolder:
+    """Describe a sidebar folder as a move's target.
+
+    Args:
+        folder: The folder.
+
+    Returns:
+        What the move needs to know about it, its Gmail label included (D2).
+    """
+    source = folder.source
+    return MoveFolder(
+        name=folder.name,
+        delimiter=None,
+        special_use=folder.special_use,
+        label=None if source is None else source.label,
+        flag=None if source is None else source.flag,
+    )
+
+
+def read_on_open(config: Config, row: Row | None) -> bool:
+    """Say whether opening a message is to mark it read on the server (D21).
+
+    Args:
+        config: The run's config, whose ``mark_read_on_open`` turns this off.
+        row: The message that was opened, or None.
+
+    Returns:
+        True when the server is to be told; False when the setting is off, there is no
+        message, it is read already, or the cache doesn't say the server has it.
+    """
+    if not config.mark_read_on_open or row is None or not row.unread:
+        return False
+    # A row whose server copy is unknown -- imported mail, or mail no complete sweep has
+    # traced -- reads "in your vault" but may be the vault's alone, so opening it would start
+    # a writable login and take the vault's lock to warn that the server hasn't got it. The
+    # next sync answers the question; until then, opening it changes nothing (D9, D10).
+    return (
+        row.state.place is not Place.ONLY_COPY
+        and row.state.detail is not Detail.SERVER_COPY_UNKNOWN
+    )
+
+
+# --- The jobs -----------------------------------------------------------------------------------
+
+
+def flags(
+    reporter: Reporter,
+    backends: Backends,
+    config: Config,
+    stack: UndoStack,
+    change: Change,
+    *,
+    quiet: bool = False,
+) -> None:
+    """Add or take away flags on one message: a job's body.
+
+    Args:
+        reporter: The job's reporter.
+        backends: What the run works on.
+        config: The run's config.
+        stack: The run's undo stack, which the write is pushed onto.
+        change: What to change.
+        quiet: Whether to say nothing when it worked, as opening a message does.
+    """
+
+    def body(session: WritableSession, cache: sqlite3.Connection, held: _Held) -> None:
+        copy = _copy(cache, change)
+        done = writes.change_flags(
+            session,
+            cache,
+            [copy],
+            add=change.add,
+            remove=change.remove,
+            vault=held.vault,
+            vault_db=held.vault_db,
+        )
+        stack.push(done.undo)
+        if not quiet:
+            reporter.note(f"{done.undo.words}.")
+
+    _run(reporter, backends, config, change.account, body, vault=True, what="change it")
+
+
+def move(
+    reporter: Reporter,
+    backends: Backends,
+    config: Config,
+    stack: UndoStack,
+    change: Change,
+) -> None:
+    """Move one message to another folder: a job's body.
+
+    Args:
+        reporter: The job's reporter.
+        backends: What the run works on.
+        config: The run's config.
+        stack: The run's undo stack.
+        change: What to move, and where.
+    """
+    target = change.target
+    if target is None:
+        return
+
+    def body(session: WritableSession, cache: sqlite3.Connection, held: _Held) -> None:
+        copy = _copy(cache, change)
+        done = writes.move_messages(session, cache, [copy], target, source=change.listed)
+        stack.push(done.undo)
+        reporter.note(f"{done.undo.words}: {subject(change.row.subject)}.")
+
+    _run(reporter, backends, config, change.account, body, vault=False, what="move it")
+
+
+def delete(
+    reporter: Reporter,
+    backends: Backends,
+    config: Config,
+    stack: UndoStack,
+    change: Change,
+) -> None:
+    """Delete one message to the server's Trash, and write it down: a job's body (D9).
+
+    Args:
+        reporter: The job's reporter.
+        backends: What the run works on.
+        config: The run's config.
+        stack: The run's undo stack.
+        change: What to delete, and the Trash folder to move it to.
+    """
+    trash = change.target
+    if trash is None:
+        return
+
+    def body(session: WritableSession, cache: sqlite3.Connection, held: _Held) -> None:
+        if held.vault is None or held.vault_db is None:  # create=True made it, so this is a bug.
+            raise VaultError("the vault is needed to write a delete down, and it isn't there")
+        copy = _copy(cache, change)
+        bodies = BodyCache(backends.data_dir / BODIES_DIR, limit=config.body_cache_bytes)
+        done = writes.plain_delete(
+            session, cache, held.vault, held.vault_db, [copy], trash, bodies=bodies
+        )
+        stack.push(done.undo)
+        kept = " A copy of it waits in the vault bin." if done.kept else ""
+        reporter.note(f"{done.undo.words}.{kept}")
+
+    # A delete is written down in the vault's deleted-mail bin (D9), so the vault is made for
+    # it if there isn't one yet, as the first archive makes it.
+    _run(
+        reporter, backends, config, change.account, body, vault=True, create=True, what="delete it"
+    )
+
+
+def undo(
+    reporter: Reporter,
+    backends: Backends,
+    config: Config,
+    stack: UndoStack,
+    account: Account,
+    step: Undoable,
+) -> None:
+    """Reverse the last write: a job's body.
+
+    The step comes off the stack once the server and the vault are open, so that a failure
+    that never reached either -- the vault held by another command, a login refused -- leaves
+    it there to try again, as its note says; while a server's refusal, or an undo that got
+    part of the way, takes it off, so it isn't tried again and again.
+
+    Args:
+        reporter: The job's reporter.
+        backends: What the run works on.
+        config: The run's config.
+        stack: The run's undo stack, which the step comes off once the undo can run.
+        account: The account whose server it writes to.
+        step: What to reverse.
+    """
+
+    def body(session: WritableSession, cache: sqlite3.Connection, held: _Held) -> None:
+        stack.pop()
+        said = writes.undo(session, cache, step, vault=held.vault, vault_db=held.vault_db)
+        reporter.note(said)
+
+    _run(reporter, backends, config, account, body, vault=True, what="undo it")
+
+
+# --- Running one -------------------------------------------------------------------------------
+
+
+#: What a job's body does, given the session, the header cache, and the vault it holds.
+type Body = Callable[[WritableSession, sqlite3.Connection, "_Held"], None]
+
+
+@dataclass(frozen=True, slots=True)
+class _Held:
+    """The vault a job holds, when it holds one.
+
+    Attributes:
+        vault: The vault, or None for a job that doesn't touch it.
+        vault_db: ``vault.db``, or None.
+    """
+
+    vault: Vault | None
+    vault_db: sqlite3.Connection | None
+
+
+def _copy(cache: sqlite3.Connection, change: Change) -> ServerCopy:
+    """Find the message a change names on the server, as the cache has it now.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached.
+        change: What to change.
+
+    Returns:
+        The message.
+
+    Raises:
+        WriteRefused: If the server has no present copy of it any more, as after a sync.
+    """
+    copy = server_copy(cache, change.row.kind, change.row.id)
+    if copy is None:
+        raise WriteRefused(
+            "the server no longer has this message, as far as the last sync saw; sync, then "
+            "try again."
+        )
+    if copy.account != change.account.id:
+        raise WriteRefused("that message belongs to another account now; sync, then try again.")
+    return copy
+
+
+def _run(
+    reporter: Reporter,
+    backends: Backends,
+    config: Config,
+    account: Account,
+    body: Body,
+    *,
+    vault: bool,
+    what: str,
+    create: bool = False,
+) -> None:
+    """Open what a write needs, run it, and turn every error it can expect into a note.
+
+    Args:
+        reporter: The job's reporter.
+        backends: What the run works on.
+        config: The run's config.
+        account: The account whose server it writes to.
+        body: What to do, given the session, the cache and the vault it holds.
+        vault: Whether it may touch the vault, and so holds the vault's lock.
+        what: What it was trying to do, for a refusal: ``"delete it"``.
+        create: Whether to make the vault when there isn't one, as a delete does, since it is
+            written down there (D9).
+    """
+    try:
+        _attempt(backends, config, account, body, vault=vault, create=create)
+    except WriteRefused as error:
+        reporter.note(f"Didn't {what}: {error}", "warning")
+    except VaultBusy:
+        reporter.note(
+            f"Can't {what} yet: another mail-archive command is using the vault; try again "
+            "once it has finished",
+            "warning",
+        )
+    except (BinError, VaultError) as error:  # VaultGone too: a drive pulled meanwhile.
+        reporter.note(f"Can't {what}: {error}", "error")
+    except (ImapError, CredentialError) as error:
+        reporter.note(f"Can't {what}: {error}", "error")
+    except OSError as error:
+        why = error.strerror or str(error)
+        reporter.note(f"Can't {what}: the vault can't be changed: {why}", "error")
+    except (DatabaseError, sqlite3.Error) as error:
+        reporter.note(f"Can't {what}: a database can't be used: {error}", "error")
+
+
+def _attempt(
+    backends: Backends,
+    config: Config,
+    account: Account,
+    body: Body,
+    *,
+    vault: bool,
+    create: bool = False,
+) -> None:
+    """Do what :func:`_run` says, raising what it can expect.
+
+    ``vault.db`` is attached to the header cache either way, so that the write can tell
+    whether the vault holds a copy; only a job that may change the vault holds its lock and
+    opens its own connection to it.
+    """
+    opened = (
+        open_vault(config.vault, create=create, check_mounts=backends.check_mounts)
+        if create or _vault(config)
+        else None
+    )
+    with closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        if opened is None or not vault:
+            with (
+                attach_vault(cache, opened),
+                backends.open_writable_session(account) as session,
+            ):
+                body(session, cache, _Held(None, None))
+            return
+        with (
+            vault_lock(backends.data_dir / LOCK_DIR, opened),
+            closing(opened.open_db()) as vault_db,
+            attach_vault(cache, opened),
+            backends.open_writable_session(account) as session,
+        ):
+            body(session, cache, _Held(opened, vault_db))
+
+
+def _vault(config: Config) -> bool:
+    """Whether the vault is there, so a write can read what it holds and rename its files.
+
+    Args:
+        config: The run's config.
+
+    Returns:
+        True when the vault's marker is there. Without a vault nothing is archived, so a flag
+        change renames nothing and a delete keeps no copy; it still changes the server.
+    """
+    return (config.vault / MARKER).is_file()
+
+
+def flag_change(row: Row, *, flag: str) -> tuple[frozenset[str], frozenset[str]]:
+    """Work out which way a toggle goes for a row: add the flag, or take it away.
+
+    Args:
+        row: The message, as the list showed it.
+        flag: ``\\Seen`` or ``\\Flagged``.
+
+    Returns:
+        The flags to add, and those to take away.
+    """
+    has = row.starred if flag == "\\Flagged" else not row.unread
+    return (frozenset(), frozenset({flag})) if has else (frozenset({flag}), frozenset())
+
+
+def shown_flags(row: Row, add: Iterable[str], remove: Iterable[str]) -> tuple[bool, bool]:
+    """Work out what the list is to show at once for a flag change, before the server answers.
+
+    Args:
+        row: The message.
+        add: The flags being added.
+        remove: Those being taken away.
+
+    Returns:
+        Whether it reads as unread, and whether it reads as starred.
+    """
+    added, removed = frozenset(add), frozenset(remove)
+    unread = row.unread
+    starred = row.starred
+    if "\\Seen" in added:
+        unread = False
+    if "\\Seen" in removed:
+        unread = True
+    if "\\Flagged" in added:
+        starred = True
+    if "\\Flagged" in removed:
+        starred = False
+    return unread, starred
+
+
+def no_trash(name: str) -> str:
+    """Say that an account has no Trash folder, so nothing can be deleted to it.
+
+    Args:
+        name: The account's name. Untrusted text (D20).
+
+    Returns:
+        The note.
+    """
+    return (
+        f"Can't delete it: {one_line(name)}'s server names no Trash folder, and mail-archive "
+        "never expunges mail you didn't ask it to (D9)."
+    )

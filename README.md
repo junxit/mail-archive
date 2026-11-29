@@ -303,6 +303,34 @@ The TUI:
   the vault, the screen changes nothing and says so. Past 200 entries the newest are listed and
   the rest counted; `mail-archive bin list` shows them all. An entry a crash left half-moved is
   listed, marked, and not put back from here (see The vault bin, below).
+- **Changing mail on the server** is what `U`, `s`, `m` and `#` do, through a connection of
+  their own: sync and archiving never change anything. Each change shows in the list at once,
+  and `u` undoes the last one.
+  - **`U`** marks the message read, or unread if it is read. **`s`** stars it, or unstars it.
+    Each is one `UID STORE` of that message's flags; while the server has a copy, its vault
+    file is renamed to match, and its bytes stay exactly as they were. A change the server
+    refuses leaves the row as it was, and says why.
+  - **`m`** moves the message to another folder, picked from a list of the account's folders
+    that hold mail; type to narrow it, `enter` moves, `esc` doesn't. On Gmail, a move between
+    INBOX, Sent, Important and your labels adds and takes away labels, since those folders are
+    views of All Mail; a move to Trash or Spam is a move.
+  - **`#`** deletes the message: it moves to the folder the server marks as Trash, which the
+    server empties in its own time. Nothing is expunged. It asks first, and the question says
+    whether your vault has a copy: a delete is your own choice, and needs none. Each delete is
+    written down in the vault's deleted-mail bin, with the UID the message got in Trash, and
+    for mail that was fetched to be read but never archived, a copy of its bytes waits in
+    `.bin/` for `bin_retention_days`.
+  - **`u`** undoes the last of these changes, newest first: the flag goes back, the move goes
+    back, and deleted mail comes back from Trash by the UID the server gave it. The list is
+    kept while the TUI runs, so undo doesn't reach back past a restart, and a delete stays
+    written down either way.
+  - **A server that can't move mail** gets none: moving and deleting need the server's MOVE, or
+    UIDPLUS for the `UID COPY` fallback. Without both, `m` and `#` say so and change nothing;
+    mail-archive never sends a plain `EXPUNGE`, which would remove every message you had
+    flagged for deletion anywhere.
+- **Opening a message marks it read** on the server, as other mail clients do. Set
+  `mark_read_on_open = false` (under Configuration) to leave the server alone; a message you
+  read here then stays unread there until you press `U`.
 - **New mail comes in on its own.** While the TUI is open, it waits on each account's INBOX,
   All Mail on Gmail, with IMAP IDLE, and new mail shows in the list within seconds, no key
   needed. As it starts, and then every `sync_minutes` (5 by default, see The config file,
@@ -369,6 +397,11 @@ The TUI:
 | `V` | Show the raw source, in the reader or the list | `view_source` |
 | `esc` | Clear the selection; with none, close the search. Below 100 columns, go back from the reader to the list | `clear` |
 | `e` | Archive the message or the selection; in Explorer, the selected groups or the one under the cursor; in the sidebar, the folder or account | `archive` |
+| `U` | Mark the message read, or unread if it is read, on the server. In the reader or the list | `mark_read` |
+| `s` | Star the message, or unstar it, on the server. In the reader or the list | `star` |
+| `m` | Move the message to another folder, picked from a list. In the reader or the list | `move` |
+| `#` | Delete the message: to the server's Trash, once confirmed. In the reader or the list | `delete` |
+| `u` | Undo the last change to a server: a flag, a move or a delete | `undo` |
 | `R` | Remove the message from your vault, to the vault bin, once confirmed; twice for the last copy. In the reader or the list | `remove_from_vault` |
 | `g b` | Show the vault bin: `enter` puts the entry under the cursor back, `p` purges what is due, `P` the whole bin, each once confirmed | `vault_bin` |
 | `/` | Search all your mail; in Explorer, the group under the cursor, or whose messages show | `search` |
@@ -717,7 +750,8 @@ Nothing leaves the vault by accident. What leaves it waits in `.bin/` in the vau
 `bin_retention_days` (30 by default, see The config file, below), then is purged for good:
 
 - mail you remove from the vault (`R` in the TUI), with its record;
-- later, superseded draft revisions, and copies of deleted mail that was never archived.
+- copies of mail you delete (`#` in the TUI) that was fetched to be read but never archived;
+- later, superseded draft revisions.
 
 Each entry keeps the path it had in the vault, below a directory of its own:
 `.bin/12/Maildir/work/INBOX/cur/1700000001-5:2,S.eml`.
@@ -780,6 +814,16 @@ behind your back while the server still has it:
   `vault.db` that was lost and rebuilt from the files has no record of past removals, since the
   files can't give them back.
 
+### The deleted-mail bin
+
+Every delete you make (`#` in the TUI) is written down in the vault, in `vault.db`'s
+`deleted_mail` table, whether or not your vault has a copy: which account and folder the mail
+came from, its UID there, who it was from and its subject, when it went, and the folder and UID
+the server gave it in Trash. So a delete is never silent, and the mail can be found again in the
+server's Trash while the server keeps it. The copy of the bytes, for mail that was never
+archived, is an entry of the vault bin above, which `bin restore` can put back. `u` in the TUI
+undoes the last delete, and the row then says it was undone rather than disappearing.
+
 ---
 
 ## Configuration
@@ -811,6 +855,7 @@ prefer_html = false      # the reader shows the plain text when a message has bo
 body_cache_mb = 500      # how much fetched mail the On Demand cache keeps
 sync_minutes = 5         # how often the open TUI syncs every account
 bin_retention_days = 30  # how long the vault bin keeps what leaves the vault
+mark_read_on_open = true # opening a message marks it read on the server
 theme = "light"          # the TUI's settings (,) set these two
 glyphs = "ascii"
 thread_order = "oldest"  # a conversation's messages, oldest first
@@ -856,6 +901,7 @@ go_to_sent = "g t"       # a chord: g, then t within a second
 | `accounts[].password_cmd` | A command that prints the password (see Passwords) | none: the keychain |
 | `sync_minutes` | How often the open TUI syncs every account, in minutes, from 1 to 1,440. New INBOX mail comes sooner, through IDLE | 5 |
 | `bin_retention_days` | How many days the vault bin (`.bin/` in the vault) keeps what leaves the vault before it is purged, from 1 to 36,500 (see The vault bin) | 30 |
+| `mark_read_on_open` | `true` to set `\Seen` on the server for each message you open in the TUI, as other mail clients do; `false` leaves the server alone, and `U` is then the only thing that marks mail read | `true` |
 | `keys.<action>` | The keys for a TUI action, which replace its own: one key, such as `"n"`, `"?"`, `"ctrl+r"`, `"escape"` or `"f5"`, or a chord of two with a space between, such as `"g t"`, with commas between several. A key you give is taken from any other action that had it, and a key that starts a chord can't also stand alone | the built-in keys |
 
 An unknown key is an error, so a misspelled setting is reported rather than ignored. Under
@@ -1015,9 +1061,10 @@ can be on an external drive. Unlike the header cache, it is not disposable.
 - **`vault.db`** records where each file came from (account, folder, UIDVALIDITY, UID, and on
   Gmail the message's id and labels), its checksum and when it was archived, and when a complete
   sweep found its message gone from the server (`server_gone_at`); the ids of accounts removed
-  while their mail is here (see Account ids never change, below); your saved views; and the
-  journal of every archive, written before it starts, so an interrupted one can be finished. It
-  uses a rollback journal rather than WAL, so it stays safe on an external or network drive. A
+  while their mail is here (see Account ids never change, below); your saved views; what waits
+  in the vault bin and the deleted-mail bin (above); and the journal of every archive, written
+  before it starts, so an interrupted one can be finished. It uses a rollback journal rather
+  than WAL, so it stays safe on an external or network drive. A
   column for the backup drive's verified copy, `backed_up_at`, waits for the backup mirror of a
   later version.
 - **External drives.** The vault is made only in a directory that is new or empty, and only when
@@ -1238,8 +1285,8 @@ mail-archive/
 │   │   ├── files.py     replacing a file in one step
 │   │   ├── identity.py  message identity, and Message-ID and address normalization
 │   │   ├── imap.py      the IMAP session protocol, its errors and decoding helpers
-│   │   ├── imap_adapter.py  the read-only session for real servers, over IMAPClient and TLS
-│   │   ├── imap_guard.py    the wire guard: refuses any command that could change a server
+│   │   ├── imap_adapter.py  the sessions for real servers, read-only and writable, over IMAPClient and TLS
+│   │   ├── imap_guard.py    the wire guard: refuses every command outside the session's allowlist
 │   │   ├── jobs.py      the job journal, and the archive job
 │   │   ├── links.py     after a sweep, links archived mail to the server's by its bytes
 │   │   ├── live.py      live updates: IDLE on each account's background connection, which sweeps borrow
@@ -1255,7 +1302,8 @@ mail-archive/
 │   │   ├── sync.py      sync: the header cache, complete sweeps and the per-account lock
 │   │   ├── text.py      safe_text() and safe_line(), which make mail and server text safe to print
 │   │   ├── vault.py     the vault: file and folder names, safe writes, doctor, rebuild-index
-│   │   └── views.py     saved views: named searches, kept in vault.db
+│   │   ├── views.py     saved views: named searches, kept in vault.db
+│   │   └── writes.py    changing mail on a server: flags, moves, plain deletes, APPEND and undo
 │   ├── demo/
 │   │   ├── fake_server.py  an in-memory IMAP server, for tests and --demo
 │   │   ├── generator.py    synthetic mail for the tests, benchmarks and demo mailbox
@@ -1271,6 +1319,7 @@ mail-archive/
 │       │                their progress, notifications and cancel
 │       ├── archiving.py archiving with e, and indexing for search, as jobs
 │       ├── syncing.py   syncing with ctrl+r, as a job
+│       ├── writing.py   changing mail on the server with U, s, m, # and u, as jobs
 │       ├── live.py      live updates: a watcher per account, the periodic sync, the status bar's live
 │       ├── configuring.py  saving the settings, and testing and adding an account, as jobs
 │       ├── text.py      how senders, subjects and dates are shown
@@ -1278,8 +1327,9 @@ mail-archive/
 │       ├── widgets/     the sidebar, the search box, the message list and its header, the
 │       │                reader and a message's body with its folds, the status bar
 │       └── screens/     the keys screen (?), the settings (,) and the add-account form; a
-│                        message's links, its source, and saving an attachment; and the form
-│                        that saves a view (N, E)
+│                        message's links, its source, and saving an attachment; the form
+│                        that saves a view (N, E); and the folder picker (m) and the
+│                        delete's confirmation (#)
 ├── tests/               pytest suite: core/, demo/, tui/, the IMAP contract suite in contract/, the benchmarks in bench/, and the Dovecot harness in integration/
 ├── docs/                design and decisions
 ├── .github/             CI workflow and Dependabot configuration
@@ -1393,8 +1443,16 @@ secret-tool clear service mail-archive username <id>        # Linux
   disposable and safe to delete. The vault's `vault.db`, from `archive`, isn't: it records where
   each file came from, though `rebuild-index` can restore most of it from the files, and the next
   archive most of the rest from the header cache.
-- **Archiving never changes the server.** It reads through the same read-only session as sync,
-  with `BODY.PEEK[]`, so not even a message's read flag changes.
+- **Syncing and archiving never change the server.** They read through the same read-only
+  session, with `BODY.PEEK[]`, so not even a message's read flag changes. Only the keys that
+  say they change mail do (`U`, `s`, `m`, `#`, `u`, and opening a message while
+  `mark_read_on_open` is on): they use a second connection, of their own, which can send a
+  handful of commands and nothing else
+  ([decisions D9](docs/decisions.md#d9-safety-invariants)).
+- **Nothing is ever expunged behind your back.** Every change to a server names the UIDs it
+  applies to. A delete moves mail to the server's Trash, which the server empties in its own
+  time, and mail-archive has no way to send a plain `EXPUNGE`: the check that keeps sync and
+  archiving read-only also refuses that one for the connection that writes.
 - **Server text is untrusted.** Folder names, subjects and anything else from a server or from
   mail can hold escape sequences and other control characters. They are stripped before such
   text reaches the terminal, and a line break in a folder name, a subject or a server's message

@@ -1,0 +1,1007 @@
+"""Server writes (#9): flags, moves, plain deletes, appends and undo, with the vault in step.
+
+Every message comes from ``tests.messages``; none is real mail. The writes run against the fake
+server, with a real vault and header cache, so what they write down is checked as well as what
+they send.
+"""
+
+import hashlib
+import json
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from mail_archive.core import bin as vault_bin
+from mail_archive.core.body_cache import BodyCache
+from mail_archive.core.db import CACHE, connect, transaction
+from mail_archive.core.listing import SERVER, VAULT
+from mail_archive.core.state import (
+    Detail,
+    MessageState,
+    Place,
+    attach_vault,
+    vault_row_states,
+)
+from mail_archive.core.sync import sync_account
+from mail_archive.core.vault import (
+    MAILDIR,
+    Vault,
+    doctor,
+    open_vault,
+    parse_file_name,
+    rename_for_flags,
+    sha256_file,
+)
+from mail_archive.core.writes import (
+    IN_VAULT,
+    NOT_IN_VAULT,
+    MoveFolder,
+    ServerCopy,
+    UndoStack,
+    WriteRefused,
+    append_message,
+    change_flags,
+    delete_warning,
+    flags_for_vault,
+    move_messages,
+    plain_delete,
+    server_copy,
+    undo,
+)
+from mail_archive.demo.fake_server import FakeImapServer, FakeWritableImapSession
+from tests.archiving import ACCOUNT, archive, sync
+from tests.messages import PLAIN, note
+
+WHEN = datetime(2026, 9, 24, 7, 30, tzinfo=UTC)
+
+TRASH = MoveFolder("Trash", special_use="\\Trash")
+ARCHIVE = MoveFolder("Archive", special_use="\\Archive")
+
+
+@pytest.fixture
+def vault(tmp_path: Path) -> Vault:
+    """A new, empty vault."""
+    return open_vault(tmp_path / "vault", create=True)
+
+
+@pytest.fixture
+def vault_db(vault: Vault) -> Iterator[sqlite3.Connection]:
+    """The vault's ``vault.db``, closed however the test ends."""
+    with closing(vault.open_db()) as connection:
+        yield connection
+
+
+@pytest.fixture
+def server() -> FakeImapServer:
+    """A plain server with three notes in INBOX, an Archive folder and a Trash folder."""
+    built = FakeImapServer()
+    built.add_folder("Archive", special_use="\\Archive")
+    built.add_folder("Trash", special_use="\\Trash")
+    for number in range(1, 4):
+        built.add_message("INBOX", note(number), internal_date=WHEN)
+    return built
+
+
+@pytest.fixture
+def cache(tmp_path: Path, server: FakeImapServer, vault: Vault) -> Iterator[sqlite3.Connection]:
+    """The header cache, synced from the server, with ``vault.db`` attached."""
+    with closing(connect(tmp_path / "cache.db", CACHE)) as connection:
+        sync(server, connection)
+        with attach_vault(connection, vault):
+            yield connection
+
+
+@pytest.fixture
+def writer(server: FakeImapServer) -> Iterator[FakeWritableImapSession]:
+    """A writable session on the server."""
+    with server.connect_writable() as session:
+        yield session
+
+
+def copies(cache: sqlite3.Connection, uids: tuple[int, ...] = (1,)) -> list[ServerCopy]:
+    """The server copies of INBOX's messages, by UID."""
+    found = []
+    for uid in uids:
+        (row,) = cache.execute(
+            "SELECT s.id FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+            "WHERE f.name = 'INBOX' AND s.uid = ?",
+            (uid,),
+        ).fetchone()
+        copy = server_copy(cache, SERVER, row)
+        assert copy is not None
+        found.append(copy)
+    return found
+
+
+def files(vault: Vault) -> dict[str, bytes]:
+    """Every vault file's bytes, by its name."""
+    return {
+        path.name: path.read_bytes()
+        for path in sorted((vault.root / MAILDIR).rglob("*"))
+        if path.is_file() and path.parent.name == "cur"
+    }
+
+
+def flags_in_cache(cache: sqlite3.Connection, uid: int) -> frozenset[str]:
+    """What the cache says one INBOX message's flags are."""
+    (value,) = cache.execute(
+        "SELECT s.flags FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+        "WHERE f.name = 'INBOX' AND s.uid = ?",
+        (uid,),
+    ).fetchone()
+    return frozenset(json.loads(value))
+
+
+def present_uids(cache: sqlite3.Connection, folder: str) -> list[int]:
+    """The UIDs one folder's list shows, ascending."""
+    return [
+        uid
+        for (uid,) in cache.execute(
+            "SELECT s.uid FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+            "WHERE f.name = ? AND s.present = 1 ORDER BY s.uid",
+            (folder,),
+        )
+    ]
+
+
+def vault_states(cache: sqlite3.Connection, uids: tuple[int, ...]) -> dict[int, MessageState]:
+    """Where state says each message lives, by the INBOX UID its vault copy came from."""
+    rows = dict(
+        cache.execute(
+            "SELECT v.uid, v.id FROM vault.messages v JOIN vault.folders vf "
+            "ON vf.id = v.folder_id WHERE vf.name = 'INBOX'"
+        ).fetchall()
+    )
+    found = vault_row_states(cache, [rows[uid] for uid in uids])
+    return {uid: state for uid in uids if (state := found.get(rows[uid])) is not None}
+
+
+def sweep(cache: sqlite3.Connection) -> tuple[int, int]:
+    """Whether the account's last sweep completed, and whether anything has dirtied it since."""
+    return cache.execute(
+        "SELECT last_complete_sweep IS NOT NULL, dirty FROM accounts WHERE id = ?", (ACCOUNT,)
+    ).fetchone()
+
+
+def deleted_rows(vault_db: sqlite3.Connection) -> list[tuple]:
+    """Every deleted-mail row, oldest first."""
+    return vault_db.execute(
+        "SELECT account, folder, uid, flags, subject, trash_folder, trash_uid, in_vault, "
+        "bin_entry, undone_at FROM deleted_mail ORDER BY id"
+    ).fetchall()
+
+
+# --- Finding a row's message --------------------------------------------------------------------
+
+
+def test_a_vault_only_row_has_no_server_copy(
+    cache: sqlite3.Connection, server: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A vault copy the server no longer has can't be written to: nothing names it there."""
+    archive(server, cache, vault, vault_db)
+    (row,) = cache.execute("SELECT id FROM vault.messages ORDER BY id LIMIT 1").fetchone()
+    assert server_copy(cache, VAULT, row) is not None  # The server still has it.
+    server.expunge("INBOX", [1, 2, 3])
+    sync(server, cache)
+    assert server_copy(cache, VAULT, row) is None
+
+
+def test_a_row_that_is_gone_has_no_copy(cache: sqlite3.Connection) -> None:
+    """A row the cache no longer has gives None, rather than a copy of nothing."""
+    assert server_copy(cache, SERVER, 9999) is None
+    with pytest.raises(ValueError, match="SERVER or VAULT"):
+        server_copy(cache, 7, 1)
+
+
+def test_the_warning_says_whether_the_vault_has_a_copy(
+    cache: sqlite3.Connection, server: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A plain delete needs no vault copy, and its confirmation says when there is none (D9)."""
+    assert copies(cache)[0].in_vault is False
+    assert delete_warning(False) == NOT_IN_VAULT
+    archive(server, cache, vault, vault_db)
+    assert copies(cache)[0].in_vault is True
+    assert delete_warning(True) == IN_VAULT
+
+
+# --- Flags --------------------------------------------------------------------------------------
+
+
+def test_a_flag_change_writes_the_server_the_cache_and_the_file_name(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+) -> None:
+    """The flags reach the server, the cache shows them at once, and the vault file is renamed
+    to match without its bytes changing (#9's hash test, D2)."""
+    archive(server, cache, vault, vault_db)
+    before = files(vault)
+    name = next(iter(before))
+    digests = {hashlib.sha256(data).hexdigest() for data in before.values()}
+    done = change_flags(
+        writer, cache, copies(cache), add={"\\Seen"}, vault=vault, vault_db=vault_db
+    )
+    assert done.flags == {1: frozenset({"\\Seen"})}
+    assert flags_in_cache(cache, 1) == {"\\Seen"}
+    with server.connect() as reader:
+        reader.examine("INBOX")
+        assert reader.fetch_flags([1])[0].flags == {"\\Seen"}
+    after = files(vault)
+    renamed = next(each.now for each in done.renamed)
+    assert done.renamed[0].was == name
+    assert renamed != name
+    assert parse_file_name(renamed) is not None
+    assert parse_file_name(renamed).letters == "S"  # type: ignore[union-attr]
+    assert set(after) == (set(before) - {name}) | {renamed}
+    assert {hashlib.sha256(data).hexdigest() for data in after.values()} == digests
+    assert doctor(vault, vault_db).problems == 0
+
+
+def test_taking_a_flag_away_renames_the_file_back(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+) -> None:
+    """A flag taken away leaves the name as it was, and the file is still the same file."""
+    archive(server, cache, vault, vault_db)
+    before = files(vault)
+    change_flags(writer, cache, copies(cache), add={"\\Seen"}, vault=vault, vault_db=vault_db)
+    change_flags(writer, cache, copies(cache), remove={"\\Seen"}, vault=vault, vault_db=vault_db)
+    assert files(vault) == before
+    assert doctor(vault, vault_db).problems == 0
+
+
+def test_a_flag_change_takes_the_stores_modseq_when_the_cache_was_in_step(
+    cache: sqlite3.Connection, writer: FakeWritableImapSession
+) -> None:
+    """The folder's cached HIGHESTMODSEQ rises to the STORE's, so the next CHANGEDSINCE doesn't
+    report the write back to us (no flicker)."""
+    (before,) = cache.execute("SELECT highest_modseq FROM folders WHERE name = 'INBOX'").fetchone()
+    done = change_flags(writer, cache, copies(cache), add={"\\Seen"})
+    (after,) = cache.execute("SELECT highest_modseq FROM folders WHERE name = 'INBOX'").fetchone()
+    assert done.modseqs[1] > before
+    assert after == done.modseqs[1]
+
+
+def test_a_stale_cache_keeps_its_modseq(
+    cache: sqlite3.Connection, server: FakeImapServer, writer: FakeWritableImapSession
+) -> None:
+    """While the cache is behind the server, the STORE's MODSEQ isn't written: another client's
+    change with a smaller one would be skipped by the next CHANGEDSINCE."""
+    chosen = copies(cache)
+    server.set_flags("INBOX", 2, ["\\Flagged"])  # Another client, which this cache hasn't seen.
+    (before,) = cache.execute("SELECT highest_modseq FROM folders WHERE name = 'INBOX'").fetchone()
+    with transaction(cache):
+        cache.execute("UPDATE folders SET stale = 1 WHERE name = 'INBOX'")
+    change_flags(writer, cache, chosen, add={"\\Seen"})
+    (after,) = cache.execute("SELECT highest_modseq FROM folders WHERE name = 'INBOX'").fetchone()
+    assert after == before
+
+
+def test_a_flag_change_on_a_shared_file_renames_nothing(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+) -> None:
+    """A file that holds the same bytes for several copies keeps the flags of the folder it was
+    first archived from: a flag change on another copy renames nothing (D2)."""
+    archive(server, cache, vault, vault_db)
+    before = files(vault)
+    # The same message, copied into Archive by another client, archived again: no second file.
+    server.add_message("Archive", note(1), internal_date=WHEN)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    assert files(vault) == before
+    (row,) = cache.execute(
+        "SELECT s.id FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+        "WHERE f.name = 'Archive' AND s.uid = 1"
+    ).fetchone()
+    copy = server_copy(cache, SERVER, row)
+    assert copy is not None
+    assert copy.in_vault is True  # The vault holds the message...
+    assert copy.vault_row is None  # ...but no file's flags follow this copy.
+    done = change_flags(writer, cache, [copy], add={"\\Seen"}, vault=vault, vault_db=vault_db)
+    assert done.renamed == ()
+    assert files(vault) == before
+
+
+def test_a_flag_change_without_a_vault_renames_nothing(
+    cache: sqlite3.Connection, writer: FakeWritableImapSession
+) -> None:
+    """Before the first archive there is no file to rename, and the write still happens."""
+    done = change_flags(writer, cache, copies(cache), add={"\\Flagged"})
+    assert done.renamed == ()
+    assert flags_in_cache(cache, 1) == {"\\Flagged"}
+
+
+def test_a_flag_change_needs_a_change(
+    cache: sqlite3.Connection, writer: FakeWritableImapSession
+) -> None:
+    """Adding and taking away nothing, or the same flag both ways, is a mistake in the caller."""
+    chosen = copies(cache)
+    with pytest.raises(ValueError, match="at least one flag"):
+        change_flags(writer, cache, chosen)
+    with pytest.raises(ValueError, match="both add and take away"):
+        change_flags(writer, cache, chosen, add={"\\Seen"}, remove={"\\Seen"})
+    with pytest.raises(ValueError, match="at least one message"):
+        change_flags(writer, cache, [], add={"\\Seen"})
+
+
+def test_a_renumbered_folder_refuses_the_write(
+    cache: sqlite3.Connection, server: FakeImapServer, writer: FakeWritableImapSession
+) -> None:
+    """Once the server has renumbered the folder the UIDs may name other messages, so nothing
+    is written."""
+    chosen = copies(cache)
+    server.reset_uidvalidity("INBOX")
+    with pytest.raises(WriteRefused, match="renumbered"):
+        change_flags(writer, cache, chosen, add={"\\Seen"})
+    assert server.calls.count("UID STORE") == 0
+
+
+@pytest.mark.parametrize("flag", ["\\Seen", "\\Flagged"], ids=["U", "s"])
+def test_a_flag_change_to_a_retired_uid_is_refused_rather_than_written_down(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+    flag: str,
+) -> None:
+    """Another client has taken the message away since the sync, so the UID STORE names nothing
+    and, under CONDSTORE, the server reports no mod-sequence for it. That is the evidence a
+    store has instead of a COPYUID, so the change is refused: the cache keeps the flags it had,
+    and above all the vault file keeps its name, rather than recording a change the server
+    never took."""
+    archive(server, cache, vault, vault_db)
+    before = files(vault)
+    chosen = copies(cache)
+    server.expunge("INBOX", [1])
+    with pytest.raises(WriteRefused, match="changed nothing"):
+        change_flags(writer, cache, chosen, add={flag}, vault=vault, vault_db=vault_db)
+    assert server.calls.count("UID STORE") == 1  # It was sent, and its answer was read.
+    assert flags_in_cache(cache, 1) == frozenset()
+    assert files(vault) == before
+
+
+def test_a_flag_change_without_condstore_stands_on_the_servers_word(
+    tmp_path: Path, vault: Vault
+) -> None:
+    """Without CONDSTORE a store owes no mod-sequence, so its silence says nothing and the
+    server's word stands: the flags and the file's name follow, even for a UID another client
+    retired. The row stays present either way, so unlike a move this can never make the vault
+    copy read as only copy (D9, invariant 3); the next sync's flag sweep puts it right."""
+    server = FakeImapServer(without={"CONDSTORE"})
+    server.add_message("INBOX", note(1), internal_date=WHEN)
+    with closing(connect(tmp_path / "c.db", CACHE)) as cache:
+        sync(server, cache)
+        with closing(vault.open_db()) as vault_db, attach_vault(cache, vault):
+            archive(server, cache, vault, vault_db)
+            chosen = copies(cache)
+            server.expunge("INBOX", [1])
+            with server.connect_writable() as writer:
+                done = change_flags(
+                    writer, cache, chosen, add={"\\Seen"}, vault=vault, vault_db=vault_db
+                )
+            assert done.modseqs == {}  # Nothing was owed, so nothing was reported.
+            assert done.uids == (1,)
+            assert flags_in_cache(cache, 1) == {"\\Seen"}
+            assert parse_file_name(done.renamed[0].now).letters == "S"  # type: ignore[union-attr]
+            assert vault_states(cache, (1,)) == {1: MessageState(Place.IN_VAULT)}
+
+
+def test_a_flag_change_sync_found_renames_the_file(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A flag set elsewhere, as in webmail, renames the vault file once a sync has found it,
+    and the bytes don't change (D2, #9's hash test)."""
+    archive(server, cache, vault, vault_db)
+    before = files(vault)
+    name = next(iter(before))
+    digest = sha256_file(next(path for path in (vault.root / MAILDIR).rglob(name)))
+    server.set_flags("INBOX", 1, ["\\Seen", "\\Answered"])
+    # As the sync job and `mail-archive sync` do it: the sync says which messages' flags it
+    # changed, and the names follow afterwards, under the vault's lock.
+    changes: list[tuple[str, int, int, frozenset[str]]] = []
+    with server.connect() as reader:
+        result = sync_account(
+            reader,
+            cache,
+            ACCOUNT,
+            flags_changed=lambda *change: changes.append(change),  # noqa: B023
+        )
+    assert sum(folder.changed for folder in result.folders) == 1
+    assert changes == [("INBOX", 1700000001, 1, frozenset({"\\Seen", "\\Answered"}))]
+    renamed = flags_for_vault(vault, vault_db, cache, ACCOUNT, changes)
+    assert len(renamed) == 1
+    after = files(vault)
+    assert parse_file_name(renamed[0].now).letters == "RS"  # type: ignore[union-attr]
+    assert set(after) == (set(before) - {name}) | {renamed[0].now}
+    assert sha256_file(next(path for path in (vault.root / MAILDIR).rglob(renamed[0].now))) == (
+        digest
+    )
+    assert doctor(vault, vault_db).problems == 0
+
+
+def test_a_sync_rename_of_a_message_without_a_file_does_nothing(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """Mail that isn't archived has no name to write flags into."""
+    assert flags_for_vault(vault, vault_db, cache, ACCOUNT, [("INBOX", 1, 1, {"\\Seen"})]) == ()
+
+
+# --- rename_for_flags itself --------------------------------------------------------------------
+
+
+def test_rename_for_flags_is_idempotent(
+    cache: sqlite3.Connection, server: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """Renaming to the name it already has changes nothing, and says so."""
+    archive(server, cache, vault, vault_db)
+    (row,) = vault_db.execute("SELECT id FROM messages ORDER BY id LIMIT 1").fetchone()
+    first = rename_for_flags(vault, vault_db, row, {"\\Seen"})
+    assert first is not None
+    assert first.renamed is True
+    again = rename_for_flags(vault, vault_db, row, {"\\Seen"})
+    assert again is not None
+    assert again.renamed is False
+    assert again.now == first.now
+
+
+def test_rename_for_flags_never_replaces_a_file(
+    cache: sqlite3.Connection, server: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A name another file already has stops the rename: no file is ever replaced (D2)."""
+    archive(server, cache, vault, vault_db)
+    (row,) = vault_db.execute("SELECT id FROM messages ORDER BY id LIMIT 1").fetchone()
+    ((name, path),) = vault_db.execute(
+        "SELECT m.file_name, f.path FROM messages m JOIN folders f ON f.id = m.folder_id "
+        "WHERE m.id = ?",
+        (row,),
+    ).fetchall()
+    cur = vault.root / MAILDIR / ACCOUNT / path / "cur"
+    parsed = parse_file_name(name)
+    assert parsed is not None
+    taken = cur / f"{parsed.base}:2,S.eml"
+    taken.write_bytes(b"another file")
+    with pytest.raises(Exception, match="is taken"):
+        rename_for_flags(vault, vault_db, row, {"\\Seen"})
+    assert (cur / name).is_file()
+    assert taken.read_bytes() == b"another file"
+
+
+def test_rename_for_flags_records_a_name_a_crash_left(
+    cache: sqlite3.Connection, server: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A crash between the rename and the commit leaves the file under its new name; the next
+    call records that name for the row rather than call the file missing."""
+    archive(server, cache, vault, vault_db)
+    (row,) = vault_db.execute("SELECT id FROM messages ORDER BY id LIMIT 1").fetchone()
+    ((name, path),) = vault_db.execute(
+        "SELECT m.file_name, f.path FROM messages m JOIN folders f ON f.id = m.folder_id "
+        "WHERE m.id = ?",
+        (row,),
+    ).fetchall()
+    cur = vault.root / MAILDIR / ACCOUNT / path / "cur"
+    parsed = parse_file_name(name)
+    assert parsed is not None
+    left = f"{parsed.base}:2,S.eml"
+    (cur / name).rename(cur / left)  # As the rename did, before its commit.
+    recorded = rename_for_flags(vault, vault_db, row, {"\\Seen"})
+    assert recorded is not None
+    assert (recorded.now, recorded.renamed) == (left, False)
+    assert doctor(vault, vault_db).problems == 0
+
+
+def test_rename_for_flags_passes_over_what_it_cant_name(
+    vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """No row, a missing row, or an L<hash> name: nothing to write a server's flags into."""
+    assert rename_for_flags(vault, vault_db, 999, {"\\Seen"}) is None
+
+
+# --- Moving -------------------------------------------------------------------------------------
+
+
+def test_a_move_takes_the_row_out_of_the_folders_list(
+    cache: sqlite3.Connection, writer: FakeWritableImapSession
+) -> None:
+    """The mail reaches the other folder, and the list it left stops showing it at once."""
+    done = move_messages(writer, cache, copies(cache), ARCHIVE)
+    assert done.how == "move"
+    assert done.new_uids == {1: 1}
+    (present,) = cache.execute(
+        "SELECT s.present FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+        "WHERE f.name = 'INBOX' AND s.uid = 1"
+    ).fetchone()
+    assert present == 0
+
+
+def test_a_move_to_the_folder_it_is_in_is_refused(
+    cache: sqlite3.Connection, writer: FakeWritableImapSession
+) -> None:
+    """Moving mail to its own folder would be a no-op the server might still charge for."""
+    with pytest.raises(WriteRefused, match="already"):
+        move_messages(writer, cache, copies(cache), MoveFolder("INBOX"))
+
+
+def test_a_move_without_move_or_uidplus_is_refused(tmp_path: Path, vault: Vault) -> None:
+    """A server that offers neither can't move mail by UID, so the move says why (D9)."""
+    server = FakeImapServer(without={"MOVE", "UIDPLUS"})
+    server.add_folder("Archive", special_use="\\Archive")
+    server.add_message("INBOX", note(1), internal_date=WHEN)
+    with closing(connect(tmp_path / "c.db", CACHE)) as cache:
+        sync(server, cache)
+        with attach_vault(cache, vault), server.connect_writable() as writer:
+            with pytest.raises(WriteRefused, match="neither MOVE nor UIDPLUS"):
+                move_messages(writer, cache, copies(cache), ARCHIVE)
+
+
+def test_a_gmail_move_between_labels_changes_labels(tmp_path: Path, vault: Vault) -> None:
+    """On Gmail a move between two label views is a label change, never a move (D2)."""
+    server = FakeImapServer(gmail=True)
+    server.add_message("INBOX", PLAIN, internal_date=WHEN, labels=["\\Inbox"])
+    with closing(connect(tmp_path / "c.db", CACHE)) as cache:
+        sync(server, cache)
+        (row,) = cache.execute(
+            "SELECT s.id FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+            "WHERE f.name = '[Gmail]/All Mail'"
+        ).fetchone()
+        with attach_vault(cache, vault), server.connect_writable() as writer:
+            copy = server_copy(cache, SERVER, row)
+            assert copy is not None
+            inbox = MoveFolder("INBOX", label="\\Inbox")
+            label = MoveFolder("Receipts", label="Receipts")
+            done = move_messages(writer, cache, [copy], label, source=inbox)
+        assert done.how == "labels"
+        assert server.calls.count("UID MOVE") == 0
+        assert server.calls.count("UID STORE") == 2
+
+
+def test_undo_puts_a_gmail_label_move_back(tmp_path: Path, vault: Vault) -> None:
+    """Undoing a label move takes the label it added away and puts the one it removed back,
+    in All Mail, where a Gmail message lives and keeps its UID (D2)."""
+    server = FakeImapServer(gmail=True)
+    server.add_message("INBOX", PLAIN, internal_date=WHEN, labels=["\\Inbox"])
+    with closing(connect(tmp_path / "c.db", CACHE)) as cache:
+        sync(server, cache)
+        (row,) = cache.execute(
+            "SELECT s.id FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+            "WHERE f.name = '[Gmail]/All Mail'"
+        ).fetchone()
+        with attach_vault(cache, vault), server.connect_writable() as writer:
+            copy = server_copy(cache, SERVER, row)
+            assert copy is not None
+            inbox = MoveFolder("INBOX", label="\\Inbox")
+            label = MoveFolder("Receipts", label="Receipts")
+            done = move_messages(writer, cache, [copy], label, source=inbox)
+            assert done.undo.undoable
+            writer.select("INBOX")
+            assert writer.search_all_uids() == []  # Out of INBOX, into Receipts.
+            undo(writer, cache, done.undo)
+            writer.select("INBOX")
+            assert len(writer.search_all_uids()) == 1  # Back in INBOX...
+            writer.select("Receipts")
+            assert writer.search_all_uids() == []  # ...and out of Receipts.
+
+
+def test_a_gmail_delete_is_a_move_to_trash(tmp_path: Path, vault: Vault) -> None:
+    """Trash is where a Gmail message lives, not a label, so deleting is a real move (D2)."""
+    server = FakeImapServer(gmail=True)
+    server.add_message("INBOX", PLAIN, internal_date=WHEN, labels=["\\Inbox"])
+    with closing(connect(tmp_path / "c.db", CACHE)) as cache:
+        sync(server, cache)
+        (row,) = cache.execute(
+            "SELECT s.id FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+            "WHERE f.name = '[Gmail]/All Mail'"
+        ).fetchone()
+        with attach_vault(cache, vault), server.connect_writable() as writer:
+            copy = server_copy(cache, SERVER, row)
+            assert copy is not None
+            trash = MoveFolder("[Gmail]/Trash", special_use="\\Trash")
+            done = move_messages(writer, cache, [copy], trash)
+        assert done.how == "move"
+        assert server.calls.count("UID MOVE") == 1
+
+
+# --- Plain delete -------------------------------------------------------------------------------
+
+
+def test_a_plain_delete_moves_to_trash_and_writes_it_down(
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+) -> None:
+    """It needs no vault copy: the mail goes to Trash and the delete is recorded, with the UID
+    the server's COPYUID gave it there (D9, invariant 1)."""
+    chosen = copies(cache)
+    done = plain_delete(writer, cache, vault, vault_db, chosen, TRASH)
+    assert done.trash == "Trash"
+    assert done.in_vault == 0
+    ((account, folder, uid, flags, subject, trash, trash_uid, in_vault, entry, undone),) = (
+        deleted_rows(vault_db)
+    )
+    assert (account, folder, uid) == (ACCOUNT, "INBOX", 1)
+    assert json.loads(flags) == []
+    assert subject == "Note 1"
+    assert (trash, trash_uid, in_vault, entry, undone) == ("Trash", 1, 0, None, None)
+    with writer._server.connect() as reader:
+        reader.examine("Trash")
+        assert reader.search_all_uids() == [1]
+
+
+def test_a_plain_delete_keeps_the_bytes_of_unarchived_mail(
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+    tmp_path: Path,
+) -> None:
+    """Mail that was cached but never archived gets a copy in the vault bin (#33)."""
+    bodies = BodyCache(tmp_path / "bodies")
+    bodies.put(ACCOUNT, "INBOX", 1700000001, 1, note(1))
+    done = plain_delete(writer, cache, vault, vault_db, copies(cache), TRASH, bodies=bodies)
+    assert len(done.kept) == 1
+    entry = vault_bin.entry(vault_db, done.kept[0])
+    assert entry is not None
+    assert entry.reason is vault_bin.Reason.DELETED
+    assert entry.sha256 == hashlib.sha256(note(1)).hexdigest()
+    assert entry.path.startswith(f"{MAILDIR}/{ACCOUNT}/INBOX/cur/")
+    assert (vault.root / entry.location).read_bytes() == note(1)
+    assert deleted_rows(vault_db)[0][8] == entry.id
+
+
+def test_a_plain_delete_of_archived_mail_keeps_no_copy(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+    tmp_path: Path,
+) -> None:
+    """The vault file is the copy, so the bin gets none, and no vault file is touched."""
+    archive(server, cache, vault, vault_db)
+    before = files(vault)
+    bodies = BodyCache(tmp_path / "bodies")
+    bodies.put(ACCOUNT, "INBOX", 1700000001, 1, note(1))
+    done = plain_delete(writer, cache, vault, vault_db, copies(cache), TRASH, bodies=bodies)
+    assert done.kept == ()
+    assert done.in_vault == 1
+    assert deleted_rows(vault_db)[0][7] == 1  # in_vault
+    assert files(vault) == before
+    assert doctor(vault, vault_db).problems == 0
+
+
+def test_a_plain_delete_without_cached_bytes_still_happens(
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+    tmp_path: Path,
+) -> None:
+    """Nothing to copy doesn't stop the delete: it is the user's own choice (D9)."""
+    done = plain_delete(
+        writer, cache, vault, vault_db, copies(cache), TRASH, bodies=BodyCache(tmp_path / "b")
+    )
+    assert done.kept == ()
+    assert len(deleted_rows(vault_db)) == 1
+
+
+def test_a_delete_writes_down_only_what_really_moved(
+    tmp_path: Path, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """On a server without MOVE, a message the ``UID COPY`` didn't name is left where it was,
+    nothing says it was deleted, and the delete can't be undone (D9, invariant 1)."""
+    server = FakeImapServer(without={"MOVE"})
+    server.add_folder("Trash", special_use="\\Trash")
+    for number in (1, 2):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    with closing(connect(tmp_path / "c.db", CACHE)) as cache:
+        sync(server, cache)
+        # Another client takes UID 2 away, which this cache hasn't heard about yet.
+        server.expunge("INBOX", [2])
+        with attach_vault(cache, vault), server.connect_writable() as writer:
+            chosen = copies(cache, (1, 2))
+            done = plain_delete(writer, cache, vault, vault_db, chosen, TRASH)
+        assert done.uids == (1,)
+        assert len(done.rows) == 1
+        assert [row[2] for row in deleted_rows(vault_db)] == [1]  # UID 1 alone.
+        assert not done.undo.undoable
+        present = dict(
+            cache.execute(
+                "SELECT s.uid, s.present FROM server_messages s "
+                "JOIN folders f ON f.id = s.folder_id WHERE f.name = 'INBOX'"
+            ).fetchall()
+        )
+        assert present == {1: 0, 2: 1}  # UID 2 still reads as the server's.
+
+
+# --- What a write leaves the cache saying -------------------------------------------------------
+
+
+def test_a_move_leaves_the_mail_reading_as_the_servers(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+) -> None:
+    """Taking the row out of the folder it left is not enough: every way state looks for a
+    vault copy on the server needs a present row, so the copy would read as only copy while
+    the mail is sitting in another folder. The row the move writes where the mail went says
+    where it is, and the dirty mark stops "only copy" until the next complete sweep anyway
+    (D9, invariant 3)."""
+    archive(server, cache, vault, vault_db)
+    assert sweep(cache) == (1, 0)  # A complete sweep stands, so only copy is sayable at all.
+    assert vault_states(cache, (1, 2)) == {
+        1: MessageState(Place.IN_VAULT),
+        2: MessageState(Place.IN_VAULT),
+    }
+    done = move_messages(writer, cache, copies(cache), ARCHIVE)
+    assert done.new_uids == {1: 1}
+    assert vault_states(cache, (1, 2)) == {
+        1: MessageState(Place.IN_VAULT),
+        2: MessageState(Place.IN_VAULT),
+    }
+    assert present_uids(cache, "INBOX") == [2, 3]
+    assert present_uids(cache, "Archive") == [1]  # Listed where it went, at its new UID.
+    assert sweep(cache) == (1, 1)
+
+
+def test_a_plain_delete_leaves_the_mail_reading_as_a_server_copy_in_trash(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+) -> None:
+    """Mail in the server's Trash still counts as on the server, so its row says "server copy
+    in Trash" and not "only copy" (D9, invariant 3; D10). The Trash UID from COPYUID is what
+    says so, so the row says it at once rather than after the next sync."""
+    archive(server, cache, vault, vault_db)
+    done = plain_delete(writer, cache, vault, vault_db, copies(cache), TRASH)
+    assert done.uids == (1,)
+    assert vault_states(cache, (1, 2)) == {
+        1: MessageState(Place.IN_VAULT, Detail.SERVER_COPY_IN_TRASH),
+        2: MessageState(Place.IN_VAULT),
+    }
+    assert present_uids(cache, "INBOX") == [2, 3]
+    assert present_uids(cache, "Trash") == [1]
+    assert sweep(cache) == (1, 1)
+
+
+def test_a_write_to_a_retired_uid_is_refused_rather_than_written_down(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+) -> None:
+    """Another client has taken the message away since the sync, so the UID MOVE names nothing
+    and the server answers OK with no COPYUID. Nothing is claimed on that: the delete is
+    refused, the deleted-mail bin gets no row, Trash gets no mail, and the row stays in the
+    list for the next sync to settle."""
+    server.expunge("INBOX", [1])
+    with pytest.raises(WriteRefused, match="moved nothing"):
+        plain_delete(writer, cache, vault, vault_db, copies(cache), TRASH)
+    assert deleted_rows(vault_db) == []
+    assert present_uids(cache, "INBOX") == [1, 2, 3]
+    assert present_uids(cache, "Trash") == []
+    assert sweep(cache) == (1, 0)  # Nothing moved, so nothing dirtied the sweep.
+    with server.connect() as reader:
+        reader.examine("Trash")
+        assert reader.search_all_uids() == []
+
+
+def test_a_move_to_a_retired_uid_is_refused(
+    cache: sqlite3.Connection, server: FakeImapServer, writer: FakeWritableImapSession
+) -> None:
+    """The same for a plain move: MoveResult.uids is the UIDs asked for, so only COPYUID can
+    say the message was really there."""
+    server.expunge("INBOX", [1])
+    with pytest.raises(WriteRefused, match="moved nothing"):
+        move_messages(writer, cache, copies(cache), ARCHIVE)
+    assert present_uids(cache, "INBOX") == [1, 2, 3]
+    assert present_uids(cache, "Archive") == []
+
+
+# --- Undo ---------------------------------------------------------------------------------------
+
+
+def test_undo_reverses_a_flag_change(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+) -> None:
+    """The flag goes back on the server, in the cache and in the file's name."""
+    archive(server, cache, vault, vault_db)
+    before = files(vault)
+    done = change_flags(
+        writer, cache, copies(cache), add={"\\Seen"}, vault=vault, vault_db=vault_db
+    )
+    said = undo(writer, cache, done.undo, vault=vault, vault_db=vault_db)
+    assert "unread" in said
+    assert flags_in_cache(cache, 1) == frozenset()
+    with server.connect() as reader:
+        reader.examine("INBOX")
+        assert reader.fetch_flags([1])[0].flags == frozenset()
+    assert files(vault) == before
+
+
+def test_undo_reverses_a_move(
+    cache: sqlite3.Connection, server: FakeImapServer, writer: FakeWritableImapSession
+) -> None:
+    """The mail goes back to the folder it was moved out of, by its COPYUID."""
+    done = move_messages(writer, cache, copies(cache), ARCHIVE)
+    said = undo(writer, cache, done.undo)
+    assert "back to INBOX" in said
+    with server.connect() as reader:
+        reader.examine("Archive")
+        assert reader.search_all_uids() == []
+        reader.examine("INBOX")
+        assert len(reader.search_all_uids()) == 3
+
+
+def test_undo_reverses_a_delete_and_marks_the_record(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+) -> None:
+    """Deleted mail comes back from Trash by its COPYUID, and the record says it was undone."""
+    done = plain_delete(writer, cache, vault, vault_db, copies(cache), TRASH)
+    undo(writer, cache, done.undo, vault=vault, vault_db=vault_db)
+    assert deleted_rows(vault_db)[0][9] is not None  # undone_at
+    with server.connect() as reader:
+        reader.examine("Trash")
+        assert reader.search_all_uids() == []
+        reader.examine("INBOX")
+        assert len(reader.search_all_uids()) == 3
+
+
+def test_undo_is_refused_when_the_mail_isnt_in_trash_any_more(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+) -> None:
+    """Trash was emptied in webmail between the ``#`` and the ``u``, so the move back names no
+    message. A UID MOVE like that is a tagged OK with no COPYUID, so the reply alone would read
+    as success: the user would be told the mail is back, the row would return to the list under
+    a UID that names nothing, and the record of the delete -- its only trace -- would be marked
+    undone. Instead the undo says so and leaves all three alone."""
+    done = plain_delete(writer, cache, vault, vault_db, copies(cache), TRASH)
+    (reversal,) = done.undo.reversals
+    server.expunge("Trash", [reversal.uid])
+    with pytest.raises(WriteRefused, match="moved nothing"):
+        undo(writer, cache, done.undo, vault=vault, vault_db=vault_db)
+    assert deleted_rows(vault_db)[0][9] is None  # undone_at: the record still stands.
+    assert present_uids(cache, "INBOX") == [2, 3]
+    with server.connect() as reader:
+        reader.examine("INBOX")
+        assert reader.search_all_uids() == [2, 3]
+
+
+def test_undo_gives_the_row_the_uid_the_server_gave_it_back(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+) -> None:
+    """Mail put back out of Trash gets a new UID where it returns, so the row takes it from the
+    undo's own COPYUID; listing the row under the UID it had before would point the next write
+    on it at a UID that names nothing. The row the delete wrote in Trash goes out of that
+    folder's list in the same step, and the vault copy reads as the server's again."""
+    archive(server, cache, vault, vault_db)
+    done = plain_delete(writer, cache, vault, vault_db, copies(cache), TRASH)
+    assert present_uids(cache, "Trash") == [1]
+    undo(writer, cache, done.undo, vault=vault, vault_db=vault_db)
+    with server.connect() as reader:
+        reader.examine("INBOX")
+        assert reader.search_all_uids() == [2, 3, 4]
+    assert present_uids(cache, "INBOX") == [2, 3, 4]
+    assert present_uids(cache, "Trash") == []
+    # Matched by identity, which the move didn't change: no longer in Trash, and not only copy.
+    assert vault_states(cache, (1,)) == {1: MessageState(Place.IN_VAULT)}
+
+
+def test_undo_refuses_a_renumbered_folder(
+    cache: sqlite3.Connection, server: FakeImapServer, writer: FakeWritableImapSession
+) -> None:
+    """A folder the server renumbered since the write makes the UID another message's."""
+    done = move_messages(writer, cache, copies(cache), ARCHIVE)
+    server.reset_uidvalidity("Archive")
+    with server.connect_writable() as fresh:
+        with pytest.raises(WriteRefused, match="renumbered"):
+            undo(fresh, cache, done.undo)
+
+
+def test_undo_refuses_what_it_cant_put_back(
+    cache: sqlite3.Connection, writer: FakeWritableImapSession
+) -> None:
+    """A move the server gave no COPYUID for can't be undone, and says why."""
+    server = FakeImapServer(without={"UIDPLUS"})
+    server.add_folder("Archive", special_use="\\Archive")
+    done = move_messages(writer, cache, copies(cache), ARCHIVE)
+    broken = type(done.undo)(
+        kind="move", account=ACCOUNT, words="Moved it", undo_words="back", reversals=()
+    )
+    with pytest.raises(WriteRefused, match="nothing to undo"):
+        undo(writer, cache, broken)
+
+
+def test_the_undo_stack_keeps_the_newest(cache: sqlite3.Connection) -> None:
+    """It is a stack with a limit: pushing past it drops the oldest."""
+    stack = UndoStack(limit=2)
+    assert stack.last is None
+    assert stack.pop() is None
+    for number in range(3):
+        stack.push(
+            type(
+                "Step",
+                (),
+                {},
+            )
+            if False
+            else _step(f"{number}")
+        )
+    assert len(stack) == 2
+    assert stack.last is not None
+    assert stack.last.words == "2"
+    stack.clear()
+    assert len(stack) == 0
+    with pytest.raises(ValueError, match="at least one write"):
+        UndoStack(limit=0)
+
+
+def _step(words: str):
+    """One write for the stack's own tests."""
+    from mail_archive.core.writes import Reversal, Undoable
+
+    return Undoable(
+        kind="flags",
+        account=ACCOUNT,
+        words=words,
+        undo_words=words,
+        reversals=(Reversal(account=ACCOUNT, folder="INBOX", uidvalidity=1, uid=1),),
+    )
+
+
+# --- APPEND -------------------------------------------------------------------------------------
+
+
+def test_append_adds_a_message_and_reports_its_uid(writer: FakeWritableImapSession) -> None:
+    """What the outbox, drafts and restore need: the bytes as they are, and the new UID."""
+    result = append_message(writer, "Archive", PLAIN, flags=["\\Seen"], internal_date=WHEN)
+    assert result.uid is not None
+    with writer._server.connect() as reader:
+        reader.examine("Archive")
+        assert reader.fetch_messages([result.uid])[0].data == PLAIN
+        assert reader.fetch_flags([result.uid])[0].flags == {"\\Seen"}
+
+
+def test_append_to_a_folder_that_isnt_there_is_refused(
+    writer: FakeWritableImapSession,
+) -> None:
+    """A folder the server doesn't have gives a reason, not a traceback."""
+    with pytest.raises(WriteRefused, match="refused to add"):
+        append_message(writer, "No/Such", PLAIN, internal_date=WHEN)

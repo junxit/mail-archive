@@ -8,6 +8,7 @@ import pytest
 from mail_archive.core.imap import ImapError
 from mail_archive.core.imap_guard import (
     ALLOWED_COMMANDS,
+    WRITE_COMMANDS,
     GuardedConnection,
     ReadOnlyViolation,
     WireGuard,
@@ -566,3 +567,93 @@ def test_the_guard_checks_the_first_command() -> None:
     assert server.commands == ["CAPABILITY"]
     with pytest.raises(ReadOnlyViolation):
         connection.send(b"A1 EXPUNGE\r\n")
+
+
+# --- The write allowlist (#9) ------------------------------------------------------------
+
+# Each command the writable connection may send, with the name check_command() reports.
+WRITES = [
+    (b'A1 SELECT "INBOX"', "SELECT"),
+    (b'A1 SELECT "INBOX" (CONDSTORE)', "SELECT"),
+    (b"A1 UID STORE 1:3 +FLAGS.SILENT (\\Seen)", "UID STORE"),
+    (b"A1 UID STORE 7 -FLAGS.SILENT (\\Flagged)", "UID STORE"),
+    (b"A1 UID STORE 7 +X-GM-LABELS.SILENT (Receipts)", "UID STORE"),
+    (b'A1 UID MOVE 1:3 "Trash"', "UID MOVE"),
+    (b'A1 UID COPY 1:3 "Archive"', "UID COPY"),
+    (b"A1 UID EXPUNGE 1:3", "UID EXPUNGE"),
+    (b'A1 APPEND "INBOX" (\\Seen) {12}', "APPEND"),
+]
+
+# The lines that stay refused on the write allowlist: a plain EXPUNGE, CLOSE, the writes by
+# sequence number, the folder commands, and a FETCH that marks mail read.
+STILL_REFUSED = {
+    "EXPUNGE": b"A1 EXPUNGE",
+    "CLOSE": b"A1 CLOSE",
+    "STORE by sequence number": b"A1 STORE 1 +FLAGS (\\Deleted)",
+    "COPY by sequence number": b'A1 COPY 1 "Archive"',
+    "MOVE by sequence number": b'A1 MOVE 1 "Trash"',
+    "DELETE": b'A1 DELETE "Projects"',
+    "CREATE": b'A1 CREATE "Projects"',
+    "RENAME": b'A1 RENAME "a" "b"',
+    "SETACL": b'A1 SETACL "INBOX" "someone" "lrswipkxtecda"',
+    "UID REPLACE": b'A1 UID REPLACE 1 "INBOX" {12}',
+    "FETCH BODY[] without PEEK": b"A1 UID FETCH 1 (BODY[])",
+    "FETCH RFC822": b"A1 UID FETCH 1 RFC822",
+}
+
+
+@pytest.mark.parametrize(("line", "name"), WRITES, ids=[line.decode() for line, _ in WRITES])
+def test_the_write_allowlist_passes_the_writes(line: bytes, name: str) -> None:
+    """Each write the session makes passes on the write allowlist, and the guard sends it."""
+    assert check_command(line, WRITE_COMMANDS) == name
+    assert WireGuard(WRITE_COMMANDS).outgoing(line + b"\r\n") == line + b"\r\n"
+
+
+def test_every_write_command_has_a_test() -> None:
+    """The write allowlist is exactly the read-only one plus what the tests above let through."""
+    assert WRITE_COMMANDS == ALLOWED_COMMANDS | {name for _, name in WRITES}
+
+
+@pytest.mark.parametrize("line", STILL_REFUSED.values(), ids=STILL_REFUSED.keys())
+def test_the_write_allowlist_still_refuses_the_rest(line: bytes) -> None:
+    """A plain EXPUNGE, CLOSE, a write by sequence number and a FETCH that marks mail read are
+    refused on the write allowlist too (D9, invariant 2)."""
+    with pytest.raises(ReadOnlyViolation):
+        check_command(line, WRITE_COMMANDS)
+    with pytest.raises(ReadOnlyViolation):
+        WireGuard(WRITE_COMMANDS).outgoing(line + b"\r\n")
+
+
+def test_a_refused_expunge_says_why_it_isnt_uid_scoped() -> None:
+    """The refusal names UID EXPUNGE, so a bug that sent one reads what to send instead."""
+    with pytest.raises(ReadOnlyViolation, match="UID EXPUNGE"):
+        check_command(b"A1 EXPUNGE", WRITE_COMMANDS)
+    with pytest.raises(ReadOnlyViolation, match="expunges a folder it closes"):
+        check_command(b"A1 CLOSE", WRITE_COMMANDS)
+
+
+def test_the_read_only_allowlist_is_the_default() -> None:
+    """A guard built without an allowlist is the read-only one, and each refusal names it."""
+    guard = WireGuard()
+    assert guard.allowed is None
+    assert guard.allowlist == ALLOWED_COMMANDS
+    assert WireGuard(WRITE_COMMANDS).allowlist == WRITE_COMMANDS
+    with pytest.raises(ReadOnlyViolation, match="read-only allowlist"):
+        check_command(b"A1 XYZZY")
+    with pytest.raises(ReadOnlyViolation, match="write allowlist"):
+        check_command(b"A1 XYZZY", WRITE_COMMANDS)
+
+
+def test_a_guarded_connection_takes_its_classs_allowlist() -> None:
+    """A connection class chooses its allowlist, and writes_allowed says which it got."""
+
+    class Writable(_Connection):
+        commands = WRITE_COMMANDS
+
+    read_only = _Connection(ScriptedServer())
+    assert read_only.writes_allowed is False
+    writable = Writable(ScriptedServer())
+    assert writable.writes_allowed is True
+    writable.send(b"A1 UID STORE 1 +FLAGS.SILENT (\\Seen)\r\n")
+    with pytest.raises(ReadOnlyViolation):
+        writable.send(b"A1 EXPUNGE\r\n")

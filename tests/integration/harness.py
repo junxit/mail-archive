@@ -36,7 +36,9 @@ import pytest
 from mail_archive.core.imap_adapter import (
     PasswordLogin,
     ReadOnlyImapSession,
+    WritableImapSession,
     connect,
+    connect_writable,
     verified_context,
 )
 
@@ -153,6 +155,25 @@ def open_session(
     )
 
 
+def open_writable_session(user: str, *, password: str = PASSWORD) -> WritableImapSession:
+    """Open a writable session, the way the TUI's write actions do (#9).
+
+    Args:
+        user: Who to log in as.
+        password: The password to log in with.
+
+    Returns:
+        The session.
+    """
+    return connect_writable(
+        HOST,
+        IMAPS_PORT,
+        login=PasswordLogin(user, password),
+        ssl_context=context(),
+        timeout=_TIMEOUT,
+    )
+
+
 class DovecotContractServer:
     """Dovecot, as a server for the contract suite (``tests/contract/servers.py``).
 
@@ -176,6 +197,14 @@ class DovecotContractServer:
             The session.
         """
         return open_session(self.user)
+
+    def connect_writable(self) -> WritableImapSession:
+        """Open a session as the user that may also change mail (#9).
+
+        Returns:
+            The session.
+        """
+        return open_writable_session(self.user)
 
     def create_folder(self, name: str) -> None:
         """Create a folder.

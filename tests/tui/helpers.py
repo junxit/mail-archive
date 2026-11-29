@@ -39,6 +39,7 @@ def app_on(
     live: bool = False,
     theme: str | None = None,
     index: bool = False,
+    mark_read: bool = False,
 ) -> MailArchiveApp:
     """Make the app on a demo mailbox, as ``mail-archive --demo`` does, with a fixed clock and
     UTC dates.
@@ -52,6 +53,10 @@ def app_on(
         index: Index the vault files not indexed yet at the start (#94), which ``mail-archive
             --demo`` does. Off by default, as the demo archives without indexing: so that the
             tests of indexing, searching and opening find the bodies as the demo left them.
+        mark_read: Set ``\\Seen`` on the server for each message opened (#9, D21), which a run
+            of your own does. Off by default: it would change the mail under a test that only
+            moves the cursor, and the session's demo, whose servers most tests share, is for
+            reading. ``tests/tui/test_writes.py`` turns it on, on a demo of its own.
 
     Returns:
         The app, not yet running.
@@ -60,6 +65,7 @@ def app_on(
     config = config_of(chosen)
     if theme is not None:
         config = dataclasses.replace(config, theme=theme)
+    config = dataclasses.replace(config, mark_read_on_open=mark_read)
     return MailArchiveApp(chosen, config, now=lambda: NOW, tz=UTC, live=live, index=index)
 
 

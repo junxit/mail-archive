@@ -56,7 +56,9 @@ import sqlite3
 import sys
 import unicodedata
 from collections.abc import Callable, Iterator, Sequence
+from contextlib import closing
 from datetime import date, datetime, time, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Literal, TextIO
 
@@ -87,7 +89,7 @@ from mail_archive.core import bin as vault_bin
 from mail_archive.core.bin import REASON_WORDS, BinCheck, BinError, Entry
 from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError, is_corrupt, read_transaction
 from mail_archive.core.db import connect as connect_database
-from mail_archive.core.imap import ImapError, ImapSession
+from mail_archive.core.imap import ImapError, ImapSession, WritableSession
 from mail_archive.core.jobs import ArchiveProgress, ArchiveResult, run_archive, start_archive
 from mail_archive.core.links import Linked, LinkProgress, link_by_bytes, mark_renumbered
 from mail_archive.core.logs import configure_logging
@@ -142,6 +144,7 @@ from mail_archive.core.vault import (
     retired_accounts,
     vault_lock,
 )
+from mail_archive.core.writes import flags_for_vault
 from mail_archive.credentials import CredentialError, Keychain, get_password
 from mail_archive.demo import (
     DEFAULT_SEED,
@@ -649,6 +652,7 @@ def _backends(args: argparse.Namespace) -> Iterator[Backends]:
             config_required=False,
             data_dir=data_dir(),
             open_session=open_session,
+            open_writable_session=open_writable_session,
             read_password=get_password,
             describe_server=describe_server,
             passwords=Keychain(),
@@ -868,6 +872,33 @@ def open_session(account: Account, *, password: str | None = None) -> ImapSessio
     return connect(account.host, account.port, tls=account.tls, login=login)
 
 
+def open_writable_session(account: Account) -> WritableSession:
+    """Log in to an account's IMAP server with the writes the TUI's actions need (#9): the
+    writable session factory of a run that isn't a demo
+    (:attr:`~mail_archive.backends.Backends.open_writable_session`).
+
+    It is a factory of its own, apart from :func:`open_session`, so sync and archive can't open
+    a session that writes (docs/decisions.md, D9). The password is fetched for the login and
+    not kept.
+
+    Args:
+        account: The account.
+
+    Returns:
+        The session. Use it in a ``with`` block, which logs out at the end.
+
+    Raises:
+        CredentialError: If the password can't be had.
+        ImapError: If the server can't be reached, its certificate doesn't verify, or it
+            refuses the login.
+    """
+    # Imported here, so that commands that never connect don't pay for loading IMAPClient.
+    from mail_archive.core.imap_adapter import PasswordLogin, connect_writable
+
+    login = PasswordLogin(account.username, get_password(account))
+    return connect_writable(account.host, account.port, tls=account.tls, login=login)
+
+
 def describe_server(account: Account) -> str:
     """Say what :func:`open_session` logs in to for an account: its server, port and TLS, as
     ``imap.example.com:993 with TLS`` (:attr:`~mail_archive.backends.Backends.describe_server`).
@@ -985,6 +1016,9 @@ def _sync_account(
 ) -> Literal["ok", "partial", "failed"]:
     """Sync one account and print what happened.
 
+    A flag change it finds, such as one made in webmail, renames the vault file of the copy
+    whose flags it is, so the name follows the server's flags (D2, #9).
+
     After a complete sweep, still holding the account's lock and its session, it links the
     archived mail that only its bytes could place to the server's rows that hold them (#78),
     then records in ``vault.db`` which of the account's archived messages the server no longer
@@ -995,10 +1029,19 @@ def _sync_account(
     """
     print(f"Syncing {account.id} ({account.host})")
     gone_note: str | None = None
+    changes: list[tuple[str, int, int, frozenset[str]]] = []
     try:
         with account_lock(backends.data_dir / LOCK_DIR, account.id):
             with backends.open_session(account) as session:
-                result = sync_account(session, cache, account.id, folder=folder, progress=progress)
+                result = sync_account(
+                    session,
+                    cache,
+                    account.id,
+                    folder=folder,
+                    progress=progress,
+                    flags_changed=partial(_flag_changed, changes),
+                )
+                _rename_for_flags(backends, vault_root, cache, account.id, changes)
                 if result.swept:
                     gone_note = _after_sweep(
                         backends, vault_root, cache, account.id, session, progress
@@ -1038,6 +1081,68 @@ def _sync_account(
         warning = safe_line(result.incomplete)
         print(f"mail-archive: warning: {account.id}: {warning}", file=sys.stderr)
     return "ok"
+
+
+def _flag_changed(
+    changes: list[tuple[str, int, int, frozenset[str]]],
+    folder: str,
+    uidvalidity: int,
+    uid: int,
+    flags: frozenset[str],
+) -> None:
+    """Note a flag change the sync made, for the renames after it (#9).
+
+    Args:
+        changes: Where to note it.
+        folder: The folder, as the server lists it.
+        uidvalidity: Its UIDVALIDITY.
+        uid: The message's UID there.
+        flags: Its flags now.
+    """
+    changes.append((folder, uidvalidity, uid, flags))
+
+
+def _rename_for_flags(
+    backends: Backends,
+    vault_root: Path,
+    cache: sqlite3.Connection,
+    account: str,
+    changes: Sequence[tuple[str, int, int, frozenset[str]]],
+) -> None:
+    """Rename the vault files of the copies whose flags this sync found changed (D2, #9).
+
+    The bytes never change. While another command holds the vault, or the vault can't be
+    written, the renames wait for a later flag change, and a warning says so.
+
+    Args:
+        backends: What the run works on.
+        vault_root: The vault's directory, from the config.
+        cache: The header cache.
+        account: The account id.
+        changes: ``(folder, uidvalidity, uid, flags)`` for each message whose flags changed.
+    """
+    if not changes or not (vault_root / MARKER).is_file():
+        return
+    try:
+        vault = open_vault(vault_root, check_mounts=backends.check_mounts)
+        with (
+            vault_lock(backends.data_dir / LOCK_DIR, vault),
+            closing(vault.open_db()) as vault_db,
+            attach_vault(cache, vault),
+        ):
+            flags_for_vault(vault, vault_db, cache, account, changes)
+    except VaultBusy:
+        print(
+            f"mail-archive: warning: {account}: the vault is in use, so its file names wait for "
+            "a later flag change",
+            file=sys.stderr,
+        )
+    except (VaultError, DatabaseError, OSError, sqlite3.Error) as error:
+        print(
+            f"mail-archive: warning: {account}: couldn't write the flags into its vault file "
+            f"names: {safe_line(str(error))}",
+            file=sys.stderr,
+        )
 
 
 def _after_sweep(

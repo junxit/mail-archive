@@ -17,8 +17,11 @@ work on the folder it opened.
 
 **Read-only.** No call changes mail on the server. Folders open with ``EXAMINE``, and messages
 are fetched with ``BODY.PEEK``, so not even ``\\Seen`` changes. On a real server the wire guard
-in :mod:`mail_archive.core.imap_guard` enforces this. Writing comes in Phase 2, through a
-separate class (docs/decisions.md, D9, invariant 7).
+in :mod:`mail_archive.core.imap_guard` enforces this.
+
+**Writing** is :class:`WritableSession`, a separate protocol with its own factory (#9), so sync
+and archive, which take an :class:`ImapSession`, can't reach one (docs/decisions.md, D9,
+invariants 1 and 7).
 
 **Waiting for mail.** :meth:`ImapSession.idle` waits, with ``IDLE`` (RFC 2177), until the server
 reports a change to the open folder, and :meth:`ImapSession.abort` lets another thread end a
@@ -45,13 +48,16 @@ from types import TracebackType
 from typing import Protocol, Self, runtime_checkable
 
 from mail_archive.core.models import (
+    AppendResult,
     FlagRow,
     FolderInfo,
     FolderStatus,
     HeaderRow,
     IdentityRow,
+    MoveResult,
     RawMessage,
     SelectInfo,
+    StoreResult,
 )
 from mail_archive.core.text import replace_surrogates
 
@@ -364,6 +370,230 @@ class ImapSession(Protocol):
             traceback: Its traceback, if any.
         """
         ...
+
+
+#: Why a server can't be written to at all, for :meth:`WritableSession.why_no_move` and the
+#: notes the TUI shows. A session on such a server still reads.
+NO_UIDPLUS = (
+    "the server offers neither MOVE nor UIDPLUS, so mail can't be moved or deleted by UID; a "
+    "plain EXPUNGE is never sent (D9)"
+)
+
+
+@runtime_checkable
+class WritableSession(ImapSession, Protocol):
+    """A logged-in IMAP connection that may also change mail, as #9's writes need (D9).
+
+    It reads everything an :class:`ImapSession` reads, and adds the few writes the app makes.
+    It is a separate class, opened by a separate factory
+    (:func:`mail_archive.core.imap_adapter.connect_writable`,
+    :meth:`mail_archive.demo.fake_server.FakeImapServer.connect_writable`), so sync and archive,
+    which take an :class:`ImapSession`, never get one: nothing automatic can write (D9,
+    invariant 1).
+
+    **What it offers, and nothing more:** a read-write :meth:`select`, :meth:`store_flags`,
+    :meth:`store_labels` on Gmail, :meth:`move` and :meth:`append`. Every write names UIDs, so
+    another client's expunge can't shift it onto another message, and the app never sends a
+    plain ``EXPUNGE`` (D9, invariant 2); the wire guard refuses one, and ``CLOSE``, which would
+    expunge a folder as it closed.
+
+    **Opening a folder.** The writes work on the folder :meth:`select` opened, as the reads
+    work on the folder :meth:`~ImapSession.examine` opened; either call replaces the other's
+    folder, and a later ``examine`` leaves nothing open for writing. A write without a folder
+    open for writing raises :class:`ImapCommandError` without sending anything.
+
+    **What the server has to offer.** :meth:`why_no_move` says whether :meth:`move` can work:
+    it needs MOVE, or UIDPLUS for the ``UID COPY`` fallback. :meth:`append` reports the new UID
+    only under UIDPLUS, and a ``STORE``'s MODSEQ only under CONDSTORE.
+    """
+
+    def select(self, folder: str) -> SelectInfo:
+        """Open a folder read-write with ``SELECT``, so that the writes below can work on it.
+
+        As in IMAP, a failed ``SELECT`` leaves no folder open.
+
+        Args:
+            folder: The folder's name.
+
+        Returns:
+            What the server said about the folder it opened, with ``read_only`` False.
+
+        Raises:
+            ImapCommandError: If the folder doesn't exist, can't be opened, or the server
+                answered ``[READ-ONLY]``, as for a folder this login may only read. Nothing is
+                then open, and nothing was written.
+        """
+        ...
+
+    def store_flags(self, uids: Iterable[int], flags: Iterable[str], *, add: bool) -> StoreResult:
+        """Add or take away flags on messages of the open folder.
+
+        Sends ``UID STORE <set> +FLAGS.SILENT (...)``, or ``-FLAGS.SILENT`` to take them away.
+        ``.SILENT`` keeps the server from sending every message's whole flag list back; under
+        CONDSTORE it still reports each MODSEQ, which the result carries so the caller can tell
+        its own change from another client's.
+
+        Args:
+            uids: The UIDs, in any order. Repeats are stored once.
+            flags: The flags, such as ``\\Seen``. An empty set sends nothing.
+            add: True to add them, False to take them away.
+
+        Returns:
+            What the server reported.
+
+        Raises:
+            ImapCommandError: If no folder is open, the folder is read-only, or the server
+                refuses the store.
+            ValueError: If a UID is below 1, or a flag can't be sent: one holding a space, a
+                control character, a quote, a backslash other than a leading one, or a
+                character outside ASCII.
+        """
+        ...
+
+    def store_labels(self, uids: Iterable[int], labels: Iterable[str], *, add: bool) -> StoreResult:
+        """Add or take away Gmail labels on messages of the open folder.
+
+        Sends ``UID STORE <set> +X-GM-LABELS.SILENT (...)``. On Gmail a folder other than All
+        Mail, Trash or Spam is a view over a label, so moving mail between them is a label
+        change rather than a move (D2).
+
+        Args:
+            uids: The UIDs, in any order.
+            labels: The labels, such as ``\\Inbox`` or ``Receipts``. An empty set sends
+                nothing.
+            add: True to add them, False to take them away.
+
+        Returns:
+            What the server reported.
+
+        Raises:
+            ImapCommandError: If the server doesn't offer ``X-GM-EXT-1``, no folder is open,
+                the folder is read-only, or the server refuses the store.
+            ValueError: If a UID is below 1, or a label can't be sent.
+        """
+        ...
+
+    def move(self, uids: Iterable[int], folder: str) -> MoveResult:
+        """Move messages out of the open folder into another one.
+
+        Sends ``UID MOVE`` where the server offers MOVE (RFC 6851). Otherwise, and only where
+        it offers UIDPLUS, it sends ``UID COPY``, then ``UID STORE +FLAGS.SILENT (\\Deleted)``
+        and ``UID EXPUNGE`` of those UIDs alone (RFC 4315). Never a plain ``EXPUNGE``.
+
+        Args:
+            uids: The UIDs, in any order. Repeats are moved once. None of them moves nothing
+                and sends no command.
+            folder: Where to move them.
+
+        Returns:
+            What it did, with the ``COPYUID`` where the server sent one.
+
+        Raises:
+            ImapCommandError: If the server offers neither MOVE nor UIDPLUS
+                (:data:`NO_UIDPLUS`), no folder is open, the folder is read-only, the
+                destination doesn't exist, or the server refuses a command.
+            ValueError: If a UID is below 1.
+        """
+        ...
+
+    def append(
+        self,
+        folder: str,
+        raw: bytes,
+        *,
+        flags: Iterable[str] = (),
+        internal_date: datetime | None = None,
+    ) -> AppendResult:
+        """Add a message to a folder with ``APPEND``, as the outbox, drafts and restore do.
+
+        The bytes go on the wire as they are, in a synchronizing literal. A message holding a
+        bare CR or a bare LF, which isn't a valid message, raises rather than reach the server
+        rewritten, so what the server holds is always what was passed (#18, #20, #31).
+
+        The folder it opened, if any, stays open: ``APPEND`` names its own folder.
+
+        Args:
+            folder: The folder to add it to.
+            raw: The message's bytes, with CRLF line endings.
+            flags: The flags to give it.
+            internal_date: The INTERNALDATE to give it, which must have a time zone; None lets
+                the server use the current time.
+
+        Returns:
+            The new UID, under UIDPLUS.
+
+        Raises:
+            ImapCommandError: If the folder doesn't exist, or the server refuses the append.
+            ValueError: If ``raw`` is empty, holds a bare CR or a bare LF, ``internal_date``
+                has no time zone, or a flag can't be sent.
+        """
+        ...
+
+    def why_no_move(self) -> str | None:
+        """Say why this server can't move or delete mail, if it can't.
+
+        It answers from the server's capabilities, so it sends nothing.
+
+        Returns:
+            :data:`NO_UIDPLUS` when the server offers neither MOVE nor UIDPLUS, else None.
+        """
+        ...
+
+
+# What an APPEND's message may not hold: a line break that isn't a CRLF. A server counts the
+# literal's octets, so such bytes would reach it as they are; but a message with one isn't a
+# valid message, and imaplib's own append() rewrites them, so the caller is told rather than
+# have the server hold bytes nobody chose.
+_BARE_BREAK = re.compile(rb"\r(?!\n)|(?<!\r)\n")
+
+
+# What a flag or a Gmail label may not hold: IMAP's atom-specials, less the leading backslash
+# of a system flag, and the space, which str.isprintable() counts as printable. With
+# non-printable characters refused too, no flag can end the list it goes in, or start another
+# command.
+_FLAG_SPECIALS = frozenset('(){%*"\\] ')
+
+
+def check_flag(flag: str) -> str:
+    """Check a flag or a Gmail label, as every session checks them alike.
+
+    Args:
+        flag: The flag, such as ``\\Seen``, ``$Forwarded`` or a label's name.
+
+    Returns:
+        The flag, unchanged.
+
+    Raises:
+        ValueError: If it can't be sent as an IMAP atom: empty, or holding white space, a
+            control character, a quote, a bracket, a brace, ``%``, ``*``, a backslash other
+            than a leading one, or a character outside ASCII.
+    """
+    body = flag[1:] if flag.startswith("\\") else flag
+    if not body or not body.isascii() or not body.isprintable() or _FLAG_SPECIALS & set(body):
+        raise ValueError(f"not a flag or label a session can send: {flag!r}")
+    return flag
+
+
+def check_appended(raw: bytes) -> bytes:
+    """Check the bytes an ``APPEND`` is to carry, as every session checks them alike.
+
+    Args:
+        raw: The message's bytes.
+
+    Returns:
+        The bytes, unchanged.
+
+    Raises:
+        ValueError: If they are empty, or hold a bare CR or a bare LF.
+    """
+    if not raw:
+        raise ValueError("an APPEND needs a message, not no bytes")
+    if _BARE_BREAK.search(raw):
+        raise ValueError(
+            "the message holds a bare CR or a bare LF, so it isn't a valid message; APPEND "
+            "would send bytes the server reads differently"
+        )
+    return bytes(raw)
 
 
 # Line folding (RFC 5322 §2.2.3): a line break followed by white space.

@@ -20,6 +20,11 @@ then records which archived messages the server no longer has
 (:func:`~mail_archive.core.state.record_server_gone`), which only a complete sweep may do
 (D9, invariant 3).
 
+A flag change the sync found, such as one made in webmail, renames the vault file of the copy
+whose flags it is, under the vault's lock, so the name follows the server's flags (D2, #9). The
+bytes never change. While another command holds the vault the renames wait: a later flag change,
+or ``doctor``, says so.
+
 Sync reads the server only through the read-only session (D9, invariant 7).
 """
 
@@ -50,6 +55,7 @@ from mail_archive.core.sync import (
     sync_account,
 )
 from mail_archive.core.vault import MARKER, VaultBusy, VaultError, open_vault, vault_lock
+from mail_archive.core.writes import flags_for_vault
 from mail_archive.credentials import CredentialError
 from mail_archive.tui.text import count, one_line
 from mail_archive.tui.work import Reporter
@@ -126,11 +132,17 @@ def sync(
                 return
             name = one_line(account.name) or account.id
             found: list[str] = []
+            changes: list[FlagChange] = []
             try:
                 with sessions(account) as session:
                     result = sync_account(
-                        session, cache, account.id, progress=_shower(reporter, name)
+                        session,
+                        cache,
+                        account.id,
+                        progress=_shower(reporter, name),
+                        flags_changed=partial(_collect, changes),
                     )
+                    _rename_for_flags(backends, vault_root, cache, account.id, changes)
                     if result.swept:
                         found = _after_sweep(
                             reporter, backends, vault_root, cache, name, account.id, session
@@ -201,6 +213,68 @@ def _report(
         reporter.note(f"Synced {name}: {'; '.join([', '.join(said), *found])}.")
     if not result.swept and result.incomplete is not None:
         reporter.note(f"{name}: {result.incomplete}", "warning")
+
+
+#: One message whose flags a sync changed: its folder, UIDVALIDITY, UID and flags now.
+type FlagChange = tuple[str, int, int, frozenset[str]]
+
+
+def _collect(
+    changes: list[FlagChange], folder: str, uidvalidity: int, uid: int, flags: frozenset[str]
+) -> None:
+    """Note a flag change the sync made, for the renames after it.
+
+    Args:
+        changes: Where to note it.
+        folder: The folder, as the server lists it.
+        uidvalidity: Its UIDVALIDITY.
+        uid: The message's UID there.
+        flags: Its flags now.
+    """
+    changes.append((folder, uidvalidity, uid, flags))
+
+
+def _rename_for_flags(
+    backends: Backends,
+    vault_root: Path,
+    cache: sqlite3.Connection,
+    account: str,
+    changes: Sequence[FlagChange],
+) -> None:
+    """Rename the vault files of the copies whose flags this sync found changed (D2, #9).
+
+    Nothing is said about it: the names follow the flags, which the sync's own summary counts.
+    While another command holds the vault, or the vault can't be written, the renames wait for
+    a later flag change; what is written down of each copy stays as it was either way.
+
+    Args:
+        backends: What the run works on.
+        vault_root: The vault's directory, from the config.
+        cache: The header cache.
+        account: The account id.
+        changes: ``(folder, uidvalidity, uid, flags)`` for each message whose flags changed.
+    """
+    if not changes or not (vault_root / MARKER).is_file():
+        return
+    try:
+        vault = open_vault(vault_root, check_mounts=backends.check_mounts)
+        with (
+            vault_lock(backends.data_dir / LOCK_DIR, vault),
+            closing(vault.open_db()) as vault_db,
+            attach_vault(cache, vault),
+        ):
+            renamed = flags_for_vault(vault, vault_db, cache, account, changes)
+    except VaultBusy:
+        logger.info(
+            "the vault is in use, so the names of %s's vault files wait for a later flag change",
+            account,
+        )
+        return
+    except (VaultError, DatabaseError, OSError, sqlite3.Error) as error:
+        logger.warning("couldn't write %s's flags into its vault file names: %s", account, error)
+        return
+    if renamed:
+        logger.info("renamed %d of %s's vault files for their flags", len(renamed), account)
 
 
 def _after_sweep(
