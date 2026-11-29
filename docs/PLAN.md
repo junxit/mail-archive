@@ -1408,9 +1408,10 @@ message from a label folder only removes the label, so the mail stays in All Mai
     Dragging the thumb, or clicking the bar, which puts the thumb's middle there, takes the view
     to the message at that place, as far into its card as the place says, in one move: where
     the cards shown are those the view there would show, it scrolls there; else it shows the
-    21 around the message in their place, as at first, rather than 5 more at a time. A drag that
-    reaches the bar's first or last row goes to that end. The view goes once a frame at most, to
-    the last place asked for, and isn't held there, so a read of the mail keeps what is in view.
+    21 around the message, as at first, rather than 5 more at a time, and keeps as they are the
+    cards of the messages those share with the cards shown. A drag that reaches the bar's first
+    or last row goes to that end. The view goes once a frame at most, to the last place asked
+    for, and isn't held there, so a read of the mail keeps what is in view.
     The mouse wheel and the keys scroll as before, and a conversation of 21 at most, which has
     a card for each message, has Textual's own bar. Textual draws the frame that lays out
     changed cards before the view can be put in place, after it: so a move of the thumb, a

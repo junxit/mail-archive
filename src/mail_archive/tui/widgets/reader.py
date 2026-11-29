@@ -903,10 +903,10 @@ class ReaderPane(VerticalScroll):
         top of the view can be at; at the bar's top, the top of the pane, and at its bottom,
         the end of the conversation. Where the cards shown are those that the view there would
         show (:meth:`_changes_at`), it scrolls there. Else the view shows the cards around the
-        message in place of those shown, as many as it shows at first
-        (:meth:`ThreadView.show`), rather than more at a time as it nears them; and once they
-        are laid out, the message's card is put where the place says, the view scrolled about
-        there at once (:meth:`_scroll_ahead`).
+        message, as many as it shows at first, rather than more at a time as it nears them,
+        those it shares with the cards shown kept as they are (:meth:`ThreadView.around`); and
+        once they are laid out, the message's card is put where the place says, the view
+        scrolled about there at once (:meth:`_scroll_ahead`).
 
         Nothing is held there: the view is where the user took it, as when scrolled, so that a
         read of the mail keeps what is in view rather than the current message (#165).
@@ -926,7 +926,7 @@ class ReaderPane(VerticalScroll):
             self.scroll_to(y=y, animate=False, immediate=True)
             return
         measured = self._measure(view)
-        view.show(view.rows, view.current, near=place)
+        view.around(place)
         self._fill_shown()
         if ratio <= 0:  # Nothing above the cards moves as they are laid out.
             self.scroll_home(animate=False, immediate=True)

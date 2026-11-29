@@ -28,7 +28,8 @@ message, and forgets those of the messages it no longer shows.
 The reader's scroll bar stands for the whole of a conversation longer than :data:`SHOWN_CARDS`
 (#134), though few of its messages have cards: a :class:`ConversationBar`, whose thumb's size is
 the share of the messages in view, and whose place is where they are among them. Dragged, or
-clicked, it takes the view to the messages at that place, their cards shown in one move.
+clicked, it takes the view to the messages at that place, their cards shown in one move, and
+the cards of the messages still shown kept as they are (:meth:`ThreadView.around`).
 
 A card keeps its body's widgets while the reader opens the conversation's other messages, so
 opening one more costs only its own card. The cards are kept from one conversation to the next
@@ -394,10 +395,7 @@ class ThreadView(Vertical):
         keys = {(row.kind, row.id) for row in self.rows}
         self._opened = {key: opened for key, opened in self._opened.items() if key in keys}
         self.current = current
-        middle = current if near is None else near
-        # As many as the view shows at most, so that a step from near an end, as from the
-        # newest, reuses cards rather than shows more (#133).
-        first = max(0, min(middle - AROUND, len(self.rows) - SHOWN_CARDS))
+        first = self._first_around(current if near is None else near)
         wanted = self.rows[first : first + SHOWN_CARDS]
         kept = [child for child in self.children if isinstance(child, MessageCard)]
         for place, (card, row) in enumerate(zip(kept, wanted, strict=False), start=first):
@@ -437,6 +435,32 @@ class ThreadView(Vertical):
         if spares:  # After the cards shown, and not awaited with them.
             self.mount_all(spares, before=self._below)
         return mounted
+
+    def around(self, place: int) -> None:
+        """Show the cards around a message, as many as :meth:`show` shows at first, as a move
+        of the reader's scroll bar does (#134). Where they share messages with the cards shown,
+        the cards of those stay as they are, and only those at either end are hidden or shown,
+        none opened yet, so that only theirs are filled and laid out again; else they take the
+        place of them all, as :meth:`show` puts them.
+
+        Args:
+            place: The message's place among the rows.
+        """
+        first = self._first_around(place)
+        end = min(len(self.rows), first + SHOWN_CARDS)
+        shown_end = self.first + len(self.cards)
+        if not (self.cards and first < shown_end and self.first < end):
+            self.show(self.rows, self.current, near=place)
+            return
+        self.drop(max(0, first - self.first), max(0, shown_end - end))
+        self.extend(max(0, self.first - first), max(0, end - self.first - len(self.cards)))
+
+    def _first_around(self, place: int) -> int:
+        """The place of the first message to show a card for, to show :data:`SHOWN_CARDS`
+        around one: :data:`AROUND` on either side where there are as many, and more on the
+        other side near either end, so that a step from near an end, as from the newest, reuses
+        cards rather than shows more (#133)."""
+        return max(0, min(place - AROUND, len(self.rows) - SHOWN_CARDS))
 
     def extend(self, before: int = 0, after: int = 0) -> None:
         """Show cards for more of the messages, none opened yet: some before the first card

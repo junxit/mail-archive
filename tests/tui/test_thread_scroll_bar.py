@@ -249,6 +249,32 @@ async def test_however_far_the_thumb_is_dragged_it_follows_the_mouse_with_few_ca
         assert not timings.slowest or max(timings.slowest)[0] < SLOWEST, timings.worst()
 
 
+async def test_a_short_move_keeps_the_cards_of_the_messages_still_shown(
+    long_mailbox: Backends, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dragged from the bottom of the bar to its middle, the thumb shows cards around the
+    messages there in place of all those shown; dragged on two rows, some 16 messages on, it
+    keeps the cards of the messages it still shows as they were, filled, and hides and shows
+    only those at either end, so that only theirs are laid out again (ThreadView.around)."""
+    app = app_of(long_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        await opened(pilot, conversation_at(app, LONG))
+        view, bar = thread_view(app), bar_of(app)
+        middle = bar.size.height // 2
+        shows = counted(monkeypatch, "show")
+        await drag(pilot, bar.size.height - 1, middle)
+        assert shows == [1]
+        before = {(card.row.kind, card.row.id): card for card in view.cards}
+        first = view.first
+        await drag(pilot, middle, middle + 2)
+        assert shows == [1] and view.first > first, (shows, first, view.first)
+        kept = [card for card in view.cards if (card.row.kind, card.row.id) in before]
+        assert kept and len(kept) < len(view.cards) <= SHOWN_CARDS
+        assert all(card is before[card.row.kind, card.row.id] for card in kept)
+        assert all(card.filled for card in view.cards)
+
+
 async def test_a_click_on_the_bar_takes_the_view_there_in_one_move(
     long_mailbox: Backends, monkeypatch: pytest.MonkeyPatch
 ) -> None:
