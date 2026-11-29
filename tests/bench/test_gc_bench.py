@@ -15,11 +15,8 @@ thread is running.
 CI's bench job runs them (``uv run pytest -m bench``).
 """
 
-import asyncio
 import gc
-import json
 import statistics
-import sys
 import tracemalloc
 from pathlib import Path
 from typing import Any
@@ -31,6 +28,7 @@ from mail_archive.tui.widgets.reader import ReaderPane
 from mail_archive.tui.widgets.thread import ThreadView
 from tests.bench import gc_pauses
 from tests.bench.gc_pauses import LENGTH, app_of, conversation_rows, made_backends, made_server
+from tests.bench.tooling import run_apart, versions
 from tests.tui.helpers import SIZE, settle
 
 pytestmark = pytest.mark.bench
@@ -62,12 +60,11 @@ READ_SHARE = 0.80
 #: How much memory may grow while 50 conversations open and close: the list's bound.
 GROWTH_LIMIT = 2 * 1024 * 1024
 
-#: The repository's root, where ``python -m tests...`` finds the tests' modules.
-ROOT = Path(__file__).resolve().parents[2]
-
 
 async def timed_apart(root: Path, *options: str) -> dict[str, Any]:
-    """Run :mod:`tests.bench.gc_pauses` in a process of its own, in a new directory.
+    """Run :mod:`tests.bench.gc_pauses` in a process of its own, in a new directory. If it is
+    still running after :data:`~tests.bench.tooling.TIMEOUT`, it is killed, and the bench fails
+    saying so (:func:`~tests.bench.tooling.run_apart`).
 
     Args:
         root: The directory to make; the mailbox goes in it.
@@ -77,19 +74,7 @@ async def timed_apart(root: Path, *options: str) -> dict[str, Any]:
         What it timed.
     """
     root.mkdir()
-    process = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-m",
-        "tests.bench.gc_pauses",
-        str(root),
-        *options,
-        cwd=ROOT,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    out, err = await asyncio.wait_for(process.communicate(), timeout=600)
-    assert process.returncode == 0, err.decode()
-    return json.loads(out.decode().splitlines()[-1])
+    return await run_apart("-m", "tests.bench.gc_pauses", str(root), *options)
 
 
 def longest(found: dict[str, Any], among: tuple[str, ...] | None = None) -> tuple[float, str]:
@@ -120,7 +105,7 @@ async def test_the_ui_threads_full_collections_take_under_15_ms(
     tuned = await timed_apart(tmp_path / "tuned")
     untuned = await timed_apart(tmp_path / "untuned", "--untuned")
     with capsys.disabled():
-        print(f"\n  full collections on the UI thread, Python {tuned['python'].split()[0]}:")
+        print(f"\n  full collections on the UI thread, {versions()}:")
         for title, found in (("as before #115", untuned), ("now", tuned)):
             print(f"    {title}:")
             for line in gc_pauses.summary(found):

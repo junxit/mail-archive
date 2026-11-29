@@ -1,0 +1,89 @@
+"""The benchmarks' own tooling, in the fast suite (#166): a bench's process of its own is never
+left running, the benches name SQLite's version, and their corpora journal what they archive.
+
+None of these is a benchmark, so they carry no ``bench`` marker.
+"""
+
+import os
+import platform
+import re
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from mail_archive.core.vault import open_vault
+from tests.bench import list_corpus, search_corpus
+from tests.bench.tooling import run_apart, versions
+
+
+async def test_a_process_still_running_at_its_timeout_is_killed_and_the_bench_says_so() -> None:
+    """A bench's process of its own that outlives its timeout is killed, and the bench fails
+    saying so, with its pid, which is gone afterwards."""
+    with pytest.raises(pytest.fail.Exception) as failed:
+        await run_apart("-c", "import time; time.sleep(600)", timeout=0.5)
+    said = str(failed.value)
+    assert "was still running after 0.5 s, so it was killed" in said
+    found = re.search(r"\(pid (\d+)\)", said)
+    assert found is not None
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(found.group(1)), 0)
+
+
+async def test_a_process_of_its_own_gives_the_last_line_it_printed() -> None:
+    """What a bench's process of its own prints last is read as JSON; what comes before it isn't
+    read at all."""
+    found = await run_apart("-c", "print('starting'); print('{\"took\": 1.5}')")
+    assert found == {"took": 1.5}
+
+
+async def test_a_process_of_its_own_that_fails_fails_the_bench_with_what_it_said() -> None:
+    """A process that exits with an error fails the bench, which shows its stderr."""
+    with pytest.raises(AssertionError, match="it broke"):
+        await run_apart("-c", "import sys; sys.exit('it broke')")
+
+
+def test_the_benches_name_sqlites_version_beside_pythons() -> None:
+    """What the benches print beside their numbers names SQLite's version, which changes how a
+    query is planned and how locks are taken, as well as Python's."""
+    assert versions() == f"Python {platform.python_version()}, SQLite {sqlite3.sqlite_version}"
+
+
+def journaled(vault_db: sqlite3.Connection) -> tuple[int, int]:
+    """Count a vault's rows, and those the journal links to a done item of a finished archive
+    job, from the place each row says it was archived from.
+
+    Args:
+        vault_db: ``vault.db``.
+
+    Returns:
+        The rows, and the rows journaled so.
+    """
+    (rows,) = vault_db.execute("SELECT count(*) FROM messages").fetchone()
+    (linked,) = vault_db.execute(
+        "SELECT count(DISTINCT m.id) FROM messages m JOIN folders f ON f.id = m.folder_id "
+        "JOIN job_items i ON i.message = m.id AND i.folder = f.name "
+        "AND i.uidvalidity = m.uidvalidity AND i.uid = m.uid AND i.state = 'done' "
+        "JOIN jobs j ON j.id = i.job_id AND j.kind = 'archive' AND j.state = 'done' "
+        "AND j.account = m.account"
+    ).fetchone()
+    return rows, linked
+
+
+def test_the_list_corpus_journals_every_vault_row_it_writes(tmp_path: Path) -> None:
+    """The list benchmark's corpus records each vault row it writes straight into ``vault.db``
+    in the archive journal, as the archive job would, so that the journal's lookups are
+    measured as they run."""
+    corpus = list_corpus.build_corpus(tmp_path, size=200)
+    with closing(open_vault(corpus.backends.default_vault).open_db()) as vault_db:
+        rows, linked = journaled(vault_db)
+    assert rows > 0 and linked == rows
+
+
+def test_the_search_corpus_journals_every_vault_row_it_writes(tmp_path: Path) -> None:
+    """The search benchmark's corpus does the same."""
+    vault = search_corpus.build_corpus(tmp_path, size=200)
+    with closing(vault.open_db()) as vault_db:
+        rows, linked = journaled(vault_db)
+    assert rows > 0 and linked == rows

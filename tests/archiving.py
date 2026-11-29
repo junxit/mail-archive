@@ -6,7 +6,15 @@ Every message comes from ``tests.messages`` or the demo generator; none is real 
 import sqlite3
 from pathlib import Path
 
-from mail_archive.core.jobs import ArchiveResult, run_archive, start_archive
+from mail_archive.core.db import transaction
+from mail_archive.core.jobs import (
+    ARCHIVE,
+    ArchiveResult,
+    ItemState,
+    JobState,
+    run_archive,
+    start_archive,
+)
 from mail_archive.core.models import SPECIAL_USE
 from mail_archive.core.sync import AccountResult, sync_account
 from mail_archive.core.vault import MAILDIR, Vault, parse_file_name
@@ -68,6 +76,47 @@ def archive(
         return None
     with server.connect() as session:
         return run_archive(session, vault, vault_db, plan, **options)
+
+
+def journal(vault_db: sqlite3.Connection, account: str = ACCOUNT, *, delimiter: str | None) -> int:
+    """Record an account's vault rows in the archive journal, as the archive job records what it
+    archives: one finished job, with an item for each row, done, from the place the row says it
+    was archived from, and linked to the row.
+
+    For the benchmarks' corpora, which write their vault rows straight into ``vault.db``: with
+    no journal, every lookup of it finds nothing at once, which understates what it costs (#166).
+
+    Args:
+        vault_db: ``vault.db``.
+        account: The account id.
+        delimiter: The server's hierarchy delimiter, which each item records.
+
+    Returns:
+        How many items it recorded.
+    """
+    with transaction(vault_db):
+        (when,) = vault_db.execute(
+            "SELECT coalesce(max(archived_at), 0) FROM messages WHERE account = ?", (account,)
+        ).fetchone()
+        job = vault_db.execute(
+            "INSERT INTO jobs (kind, account, params, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (ARCHIVE, account, '{"after":null,"before":null,"folder":null}', when, when),
+        ).lastrowid
+        items = vault_db.execute(
+            "INSERT INTO job_items (job_id, folder, delimiter, uidvalidity, uid, gm_msgid, size, "
+            "internal_date, labels, state, message) "
+            "SELECT ?, f.name, ?, m.uidvalidity, m.uid, m.gm_msgid, "
+            "coalesce(m.rfc822_size, m.size), m.internal_date, m.labels, ?, m.id "
+            "FROM messages m JOIN folders f ON f.id = m.folder_id "
+            "WHERE m.account = ? AND m.uid IS NOT NULL ORDER BY m.id",
+            (job, delimiter, ItemState.DONE, account),
+        ).rowcount
+        vault_db.execute(
+            "UPDATE jobs SET state = ?, updated_at = ?, finished_at = ? WHERE id = ?",
+            (JobState.DONE, when, when, job),
+        )
+    return items
 
 
 def vault_files(vault: Vault) -> dict[str, bytes]:

@@ -8,10 +8,10 @@ corpus loses one archived message in fifty; the vault-heavy one, as after Phase 
 server, eight in ten.
 
 The archived messages' vault rows are written straight into ``vault.db``, as the archive job
-would record them, without their files: fsyncing 30,000 files would take most of the bench
-job, and search never reads a file. Their bodies go through
-:func:`~mail_archive.core.search.index_body`, as :func:`~mail_archive.core.search.index_vault`
-would send them.
+would record them, with the journal's item for each (#166), but without their files: fsyncing
+30,000 files would take most of the bench job, and search never reads a file. Their bodies go
+through :func:`~mail_archive.core.search.index_body`, as
+:func:`~mail_archive.core.search.index_vault` would send them.
 """
 
 import hashlib
@@ -32,6 +32,7 @@ from mail_archive.core.vault import (
 )
 from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.demo.generator import AccountShape, account_spec, generate
+from tests.archiving import journal
 
 #: The corpus's account id.
 ACCOUNT = "work"
@@ -114,6 +115,7 @@ def build_corpus(root: Path, *, size: int = SIZE, seed: int = 2026, gone: int = 
                             internal_date,
                         ),
                     )
+            journal(vault_db, ACCOUNT, delimiter=".")
             with attach_vault(cache, vault):
                 with transaction(cache):
                     for name, uid, raw in archived:

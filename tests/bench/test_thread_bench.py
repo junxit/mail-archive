@@ -18,7 +18,6 @@ CI's bench job runs it (``uv run pytest -m bench``).
 """
 
 import asyncio
-import platform
 import statistics
 from collections.abc import Iterator
 from pathlib import Path
@@ -27,6 +26,7 @@ import pytest
 
 from mail_archive.backends import Backends
 from mail_archive.tui.app import MailArchiveApp
+from tests.bench.tooling import versions
 from tests.tui.helpers import SIZE, laid_out, settle
 from tests.tui.test_conversations import app_of, made_backends
 from tests.tui.test_long_conversations import (
@@ -106,7 +106,7 @@ async def test_each_j_and_k_step_through_a_300_message_conversation_takes_under_
     with capsys.disabled():
         print(
             f"\n  {len(steps)} j and k steps through {LONG} messages, the UI thread's time,"
-            f" Python {platform.python_version()}: median {statistics.median(spent) * 1000:.1f}"
+            f" {versions()}: median {statistics.median(spent) * 1000:.1f}"
             f" ms, 95th percentile {spent[round(len(spent) * 0.95) - 1] * 1000:.1f} ms,"
             f" slowest {said}"
         )
