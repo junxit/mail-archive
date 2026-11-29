@@ -38,8 +38,12 @@ REFERENCE_LINES = tuple(
 REFERENCE_WIDTH = 70
 
 #: How long :func:`reference_work` takes on CI's typical runner, in seconds of the thread's own
-#: CPU time. PROVISIONAL: set from CI's bench jobs (#202).
-TYPICAL_REFERENCE = 0.00115
+#: CPU time, by its median beside the j/k steps (#202): 1.14 ms on 2026-11-29 on a runner that
+#: ran the steps as main's typical bench jobs had (a slowest step of 38.2 ms, against 34.8 to
+#: 39.7), and 1.71 to 1.76 ms on the slower runners that ran every step about 1.3 to 1.5 times
+#: as long. A bench scales a bound set for the typical runner to the one it runs on by how long
+#: the reference takes there (:meth:`Reference.scaled`).
+TYPICAL_REFERENCE = 0.00114
 
 
 def reference_work() -> None:
