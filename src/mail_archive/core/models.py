@@ -344,12 +344,14 @@ class HeaderRow:
 
 @dataclass(frozen=True, slots=True)
 class IdentityRow:
-    """What identifies one message, from a minimal ``UID FETCH``, and nothing more.
+    """What identifies one message, from a minimal ``UID FETCH``, and what threads it.
 
     Sync asks for it when a message's header row can't be read, so the message still counts as
     on the server (docs/PLAN.md §5.5). It holds what
     :func:`~mail_archive.core.identity.message_identity` needs, and the UID, which shows where
-    the message is.
+    the message is; and what its whole header says for threading it into its conversation
+    until a header row of it reads (#136), as
+    :func:`~mail_archive.core.imap.threading_fields` reads it.
 
     Attributes:
         uid: The message's UID in the open folder.
@@ -358,12 +360,27 @@ class IdentityRow:
             whole header (:func:`~mail_archive.core.imap.first_message_id`), as in its header
             rows and its vault copy; None if the message has none, or its first is empty.
         gm_msgid: Gmail's X-GM-MSGID, the message's identity across folders; None elsewhere.
+        in_reply_to: The first In-Reply-To field, unfolded, or None if missing or empty.
+        references: The first References field, unfolded, or None if missing or empty.
+        date: The Date field, the sender's claim (docs/decisions.md, D18), or None if it is
+            missing or can't be read. A date without a zone is taken as UTC.
     """
 
     uid: int
     size: int
     message_id: str | None = None
     gm_msgid: int | None = None
+    in_reply_to: str | None = None
+    references: str | None = None
+    date: datetime | None = None
+
+    def __post_init__(self) -> None:
+        """Check the date.
+
+        Raises:
+            ValueError: If ``date`` has no time zone.
+        """
+        _require_aware(self.date, "date")
 
 
 @dataclass(frozen=True, slots=True)

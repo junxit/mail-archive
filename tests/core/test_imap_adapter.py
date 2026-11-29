@@ -16,7 +16,7 @@ import sqlite3
 import ssl
 import sys
 from collections.abc import Callable, Iterator
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import imapclient
@@ -1797,6 +1797,40 @@ def test_an_identity_reply_reads_the_header_as_the_vault_does(
         message_id_of(header + b"Hello.\r\n") for header in headers
     ]
     assert "left out" not in caplog.text
+
+
+def test_an_identity_reply_reads_what_threads_the_message_from_its_header(
+    server: ScriptedServer, session: ReadOnlyImapSession
+) -> None:
+    """The whole header gives a minimal row what threads it (#136): the first In-Reply-To and
+    References fields, unfolded, and the Date, as indexing reads a vault file's (#103). An
+    empty field means none, and so does a Date that can't be read; nothing is asked of
+    ENVELOPE, so a message whose envelope can't be read still threads."""
+    threaded = (
+        b"Date: Thu, 24 Sep 2026 11:12:00 +0200\r\n"
+        b"In-Reply-To: <menu-september@lea.example.net>\r\n"
+        b"In-Reply-To: <a-second@lea.example.net>\r\n"
+        b"References: <menu-august@lea.example.net>\r\n <menu-september@lea.example.net>\r\n"
+        b"Message-ID: <menu-october@lea.example.net>\r\n\r\n"
+    )
+    unread = b"Date: the day after tomorrow\r\nIn-Reply-To:\r\nReferences: \r\n\r\n"
+    server.replies["UID FETCH"] = reply(
+        identity_reply(1, 3, header=literal(threaded))
+        + identity_reply(2, 4, header=literal(unread))
+    )
+    session.examine("INBOX")
+    assert session.fetch_identities([3, 4]) == [
+        IdentityRow(
+            3,
+            99,
+            "<menu-october@lea.example.net>",
+            in_reply_to="<menu-september@lea.example.net>",
+            references="<menu-august@lea.example.net> <menu-september@lea.example.net>",
+            date=datetime(2026, 9, 24, 9, 12, tzinfo=UTC),
+        ),
+        IdentityRow(4, 99, None),
+    ]
+    assert b"ENVELOPE" not in bytes(server.received)
 
 
 def test_gmail_items_are_fetched_and_decoded(monkeypatch: pytest.MonkeyPatch) -> None:

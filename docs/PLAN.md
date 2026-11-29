@@ -655,9 +655,14 @@ each folder in an account:
    Dovecot reads `BODY[HEADER]` from the message itself, as its source reads. A minimal row holds
    no flags, dates or addresses, flag changes leave it alone, the hourly flags fetch (step 4)
    doesn't ask for its flags, and only the daily retry (step 6) fetches it again;
-   `migrations/cache/0002_unreadable_headers.sql` says what it holds. Its identity is computed
-   as any row's is, so it matches the message's other rows and its vault copy. Sync's output
-   says how many such messages each folder holds, on every run.
+   `migrations/cache/0002_unreadable_headers.sql` says what it holds. Beside that it keeps what
+   the header says for threading the message (#136): its first In-Reply-To and References
+   fields, unfolded, and its Date, read from the same whole header with `threading_fields()`
+   (`core/imap.py`), as indexing reads a vault file's (#103), never from `ENVELOPE`; columns of
+   their own keep them, which a header row leaves empty
+   (`migrations/cache/0010_minimal_row_threads.sql`). Its identity is computed as any row's is,
+   so it matches the message's other rows and its vault copy. Sync's output says how many such
+   messages each folder holds, on every run.
 4. **Flag changes.** `UID FETCH 1:* (FLAGS) (CHANGEDSINCE <modseq>)` when the server has CONDSTORE,
    from the HIGHESTMODSEQ the cache holds. Without it, `STATUS` can't see flag changes, so every
    message's flags are fetched once an hour, even when `STATUS` shows nothing changed.
@@ -668,7 +673,8 @@ each folder in an account:
    rows of the folder's minimal rows (step 3) again, in batches of 500, once steps 3 to 5 are
    done. A header row that reads now, and can be stored, replaces its minimal row in place, as
    long as it gives the message the same identity, so the row still matches the message's other
-   rows and its vault copy. It isn't new mail, so it isn't counted as new. A header row that
+   rows and its vault copy; its own columns take over from what the minimal row kept for
+   threading (step 3), which it clears. It isn't new mail, so it isn't counted as new. A header row that
    still can't be read or stored, or that would give the message another identity, leaves its
    minimal row as it was, and so does a fetch the server refuses, which doesn't fail the folder:
    the message stays present, and the folder's result is the same as if no retry had been due. A
@@ -803,7 +809,16 @@ threads touched. A thread keeps its id across syncs: a message that joins it tak
 JWZ joins two threads, the joined one keeps the id of the one whose root is older; and a thread
 JWZ splits keeps it for the part with its oldest message. No id is given twice: the id of a
 thread that a join removes, the newest's too, names no later one. A row whose headers are written
-again, as the daily retry writes them, is threaded again, and gets its thread back. Explorer
+again, as the daily retry writes them, is threaded again, and gets its thread back. A minimal row
+(step 3) threads by what its own header says, its In-Reply-To, References and Date (#136), so a
+reply whose header row can't be read is in the conversation it answers after the sync, rather
+than once the retry reads it; then the header row takes over, in the same thread. One whose
+header names no ID that can be read threads by its Message-ID alone, as every minimal row did
+before. On Gmail a minimal row lacks the X-GM-THRID that is a conversation there, so it still
+takes the thread of its message's other rows, else threads by JWZ with the account's other rows
+that have none, never into Gmail's conversations. Minimal rows cached before #136 kept no such
+headers, so they stay apart until the retry reads them or a new `cache.db` fetches them again.
+Explorer
 (#11), saved views (#12), compose (#19) and the chat view (#22) key on the thread id with its
 account (`ThreadKey`). Mail only in the vault (#103), which the header cache has no row for, as
 a message that left the server before this `cache.db` was made, is threaded by its own file's

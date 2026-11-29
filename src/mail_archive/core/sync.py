@@ -36,11 +36,12 @@ completing for as long as it stays on the server. So sync asks again for only wh
 message's identity and presence need
 (:meth:`~mail_archive.core.imap.ImapSession.fetch_identities`), and stores a minimal row marked
 ``unreadable_headers``: where the message is, its identity, Message-ID and size, and nothing
-else (``migrations/cache/0002_unreadable_headers.sql`` says what it holds). Its identity comes
-from :func:`~mail_archive.core.identity.message_identity` with the same RFC822.SIZE and
-Message-ID as any other row for the message, so it matches that message's other rows and its
-vault copy. Flag changes leave it alone. :attr:`FolderResult.unreadable` counts a folder's
-minimal rows on every sync, so the CLI can say how many there are.
+else (``migrations/cache/0002_unreadable_headers.sql`` says what it holds) beyond what its
+header says for threading it into its conversation (#136, ``0010_minimal_row_threads.sql``).
+Its identity comes from :func:`~mail_archive.core.identity.message_identity` with the same
+RFC822.SIZE and Message-ID as any other row for the message, so it matches that message's other
+rows and its vault copy. Flag changes leave it alone. :attr:`FolderResult.unreadable` counts a
+folder's minimal rows on every sync, so the CLI can say how many there are.
 
 **Identity.** Every row, header row or minimal row, takes the message's first Message-ID
 field, read as the vault reads it from the message's bytes: a header row from the header
@@ -486,6 +487,30 @@ def _int64(value: int | None) -> int | None:
     return value
 
 
+def _threading_values(row: IdentityRow) -> dict[str, object]:
+    """Turn what an identity row's header says for threading into a minimal row's values.
+
+    That is its In-Reply-To, References and Date (#136, cache migration 0010). None of them may
+    cost the message its minimal row, which lets its folder's sweep complete, so a value SQLite
+    can't store, such as text that isn't valid Unicode, is left out, as a field that can't be
+    read is.
+
+    Args:
+        row: The identity row.
+
+    Returns:
+        The values of the columns only a minimal row fills (:data:`_MINIMAL_ONLY`).
+    """
+    date = None if row.date is None else int(row.date.timestamp())
+    values: dict[str, object] = {}
+    for column, value in zip(_MINIMAL_ONLY, (row.in_reply_to, row.references, date), strict=True):
+        try:
+            values[column] = _storable({column: value})[column]
+        except _UNSTORABLE:
+            values[column] = None
+    return values
+
+
 def _json(values: Iterable[object]) -> str:
     """Write a list as compact JSON, keeping non-ASCII characters as they are.
 
@@ -562,12 +587,14 @@ INSERT INTO server_messages (
     account, folder_id, uidvalidity, uid, identity, message_id, gm_msgid, gm_thrid, labels,
     flags, internal_date, size, subject, from_name, from_address, to_names, to_addresses,
     cc_names, cc_addresses, date, has_attachment, in_reply_to, refs, list_unsubscribe,
-    precedence, auto_submitted, unreadable_headers, renumbered
+    precedence, auto_submitted, unreadable_headers, minimal_in_reply_to, minimal_refs,
+    minimal_date, renumbered
 ) VALUES (
     :account, :folder_id, :uidvalidity, :uid, :identity, :message_id, :gm_msgid, :gm_thrid,
     :labels, :flags, :internal_date, :size, :subject, :from_name, :from_address, :to_names,
     :to_addresses, :cc_names, :cc_addresses, :date, :has_attachment, :in_reply_to, :refs,
-    :list_unsubscribe, :precedence, :auto_submitted, :unreadable_headers, :renumbered
+    :list_unsubscribe, :precedence, :auto_submitted, :unreadable_headers, :minimal_in_reply_to,
+    :minimal_refs, :minimal_date, :renumbered
 )
 ON CONFLICT (folder_id, uidvalidity, uid) DO UPDATE SET
     identity = excluded.identity,
@@ -593,6 +620,9 @@ ON CONFLICT (folder_id, uidvalidity, uid) DO UPDATE SET
     precedence = excluded.precedence,
     auto_submitted = excluded.auto_submitted,
     unreadable_headers = excluded.unreadable_headers,
+    minimal_in_reply_to = excluded.minimal_in_reply_to,
+    minimal_refs = excluded.minimal_refs,
+    minimal_date = excluded.minimal_date,
     renumbered = max(renumbered, excluded.renumbered),
     present = 1,
     superseded = 0,
@@ -622,6 +652,11 @@ _HEADER_ONLY = (
     "auto_submitted",
 )
 
+# The columns that only a minimal row fills: what its whole header says for threading it, the
+# first In-Reply-To and References fields and the Date (0010). A header row leaves them NULL,
+# since its in_reply_to, refs and date say the same.
+_MINIMAL_ONLY = ("minimal_in_reply_to", "minimal_refs", "minimal_date")
+
 # Changes a present message's flags and, on Gmail, labels, counting only real changes. A minimal
 # row has neither, and keeps it that way: it holds only what the minimal fetch returned.
 _UPDATE_FLAGS = """
@@ -635,7 +670,8 @@ WHERE folder_id = :folder_id AND uidvalidity = :uidvalidity AND uid = :uid AND p
 # what a header row fetched afresh would be. Only a present minimal row changes, and only when the
 # header row gives the message the same identity, so a retry can't add a message, bring back one
 # no longer present, or give one another identity than its other rows and its vault copy have.
-# The row is threaded again, now that its References can be read (0007).
+# The row is threaded again, by what the header row says (0007), which takes over from what the
+# minimal fetch read for threading it (0010).
 _READ_AGAIN = """
 UPDATE server_messages SET
     message_id = :message_id,
@@ -660,6 +696,9 @@ UPDATE server_messages SET
     precedence = :precedence,
     auto_submitted = :auto_submitted,
     unreadable_headers = 0,
+    minimal_in_reply_to = NULL,
+    minimal_refs = NULL,
+    minimal_date = NULL,
     thread = NULL
 WHERE folder_id = :folder_id AND uidvalidity = :uidvalidity AND uid = :uid AND present = 1
     AND unreadable_headers = 1 AND identity IS :identity
@@ -1472,6 +1511,7 @@ class _AccountSync:
         envelope = row.envelope
         sender = envelope.from_[0] if envelope.from_ else None
         return {
+            **dict.fromkeys(_MINIMAL_ONLY),
             "account": self.account,
             "folder_id": folder_id,
             "uidvalidity": uidvalidity,
@@ -1507,7 +1547,8 @@ class _AccountSync:
         """Turn an identity row into the values of a minimal row.
 
         The identity is computed as for a header row, from RFC822.SIZE and the Message-ID, so
-        a minimal row matches the message's other rows and its vault copy.
+        a minimal row matches the message's other rows and its vault copy. What its header says
+        for threading it goes in columns of its own (:func:`_threading_values`).
 
         Args:
             folder_id: The folder's id in the cache.
@@ -1534,6 +1575,7 @@ class _AccountSync:
             "gm_msgid": row.gm_msgid,
             "size": _int64(row.size),
             "unreadable_headers": 1,
+            **_threading_values(row),
         }
 
     def _apply_flags(

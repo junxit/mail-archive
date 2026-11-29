@@ -12,7 +12,7 @@ import itertools
 import logging
 import random
 import sqlite3
-from collections.abc import Iterator, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -36,10 +36,12 @@ from mail_archive.core.conversations import (
 )
 from mail_archive.core.db import CACHE, connect
 from mail_archive.core.identity import message_identity
+from mail_archive.core.imap import first_message_id
+from mail_archive.core.models import HeaderRow
 from mail_archive.core.search import BodyKey, index_body, read_document
 from mail_archive.core.sync import sync_account
 from mail_archive.core.vault import message_id_of
-from mail_archive.demo.fake_server import FakeImapServer
+from mail_archive.demo.fake_server import FakeImapServer, FakeImapSession
 from mail_archive.demo.generator import AccountShape, GeneratedMessage, generate
 from tests.messages import crlf
 
@@ -366,10 +368,64 @@ def deliver(
     return server.add_message(folder, raw, internal_date=when, **options)  # type: ignore[arg-type]
 
 
-def sync(server: FakeImapServer, cache: sqlite3.Connection) -> None:
-    """Sweep the account, as sync does, threading as it goes."""
+class Unreadable:
+    """A fake session that can't read the header rows of some messages, as the adapter leaves
+    out a reply it can't parse, so that sync gives each a minimal row from the minimal fetch."""
+
+    def __init__(self, session: FakeImapSession, message_ids: Collection[str]) -> None:
+        """Wrap a session.
+
+        Args:
+            session: The fake session.
+            message_ids: The Message-IDs, as written, of the messages whose header rows can't
+                be read.
+        """
+        self._session = session
+        self._unreadable = set(message_ids)
+
+    def __getattr__(self, name: str) -> object:
+        """Pass any other call to the fake session.
+
+        Args:
+            name: The attribute.
+
+        Returns:
+            The fake session's attribute.
+        """
+        return getattr(self._session, name)
+
+    def fetch_headers(self, uids: Iterable[int]) -> list[HeaderRow]:
+        """Fetch header rows, leaving out those that can't be read.
+
+        Args:
+            uids: The UIDs.
+
+        Returns:
+            The rows.
+        """
+        rows = self._session.fetch_headers(uids)
+        return [row for row in rows if row.message_id not in self._unreadable]
+
+
+def unreadable(*names: str) -> set[str]:
+    """The Message-IDs of :func:`note`'s messages of some names."""
+    return {f"<{name}@example.com>" for name in names}
+
+
+def sync(
+    server: FakeImapServer, cache: sqlite3.Connection, *, unreadable: Collection[str] = ()
+) -> None:
+    """Sweep the account, as sync does, threading as it goes.
+
+    Args:
+        server: The fake server.
+        cache: The header cache.
+        unreadable: The Message-IDs, as written, of the messages whose header rows can't be
+            read, which get minimal rows.
+    """
     with server.connect() as session:
-        assert sync_account(session, cache, ACCOUNT).swept
+        reading = Unreadable(session, unreadable) if unreadable else session
+        assert sync_account(reading, cache, ACCOUNT).swept  # type: ignore[arg-type]
 
 
 def threads_by_message(cache: sqlite3.Connection) -> dict[str, int]:
@@ -583,15 +639,20 @@ def server_for(messages: Sequence[GeneratedMessage]) -> FakeImapServer:
     return server
 
 
+@pytest.mark.parametrize("unreadable_share", [0, 0.25], ids=["header-rows", "minimal-rows-too"])
 def test_threading_as_mail_arrives_gives_what_threading_it_all_at_once_does(
-    cache: sqlite3.Connection,
+    cache: sqlite3.Connection, unreadable_share: float
 ) -> None:
     """The demo generator's mail, conversations across folders, duplicate Message-IDs and all,
     delivered in a shuffled order over several syncs: each sync threads only what it touches,
-    and the threads are those that threading all of it at once finds, with the same ids."""
+    and the threads are those that threading all of it at once finds, with the same ids. That
+    holds too when some of the header rows can't be read, and those messages thread by their
+    minimal rows' own headers (#136)."""
     messages = list(generate(AccountShape.IMAP, seed=3, size=400))
     r = random.Random(10)  # noqa: S311 - test data
     r.shuffle(messages)
+    ids = sorted({each for message in messages if (each := first_message_id(message.raw))})
+    unread = set(r.sample(ids, int(len(ids) * unreadable_share)))
     server = server_for(messages)
     start = 0
     while start < len(messages):
@@ -604,17 +665,161 @@ def test_threading_as_mail_arrives_gives_what_threading_it_all_at_once_does(
                 internal_date=message.internal_date,
             )
         start += len(batch)
-        sync(server, cache)
+        sync(server, cache, unreadable=unread)
 
     before = partition(cache)
     threads = {thread_id for (thread_id,) in cache.execute("SELECT thread FROM server_messages")}
     assert None not in threads
     assert len(threads) < len(messages)  # Conversations hold more than one message.
+    (minimal,) = cache.execute(
+        "SELECT count(*) FROM server_messages WHERE unreadable_headers = 1"
+    ).fetchone()
+    assert (minimal > 0) == bool(unread)
 
     again = rethread(cache, ACCOUNT)
 
     assert again.rows == 0  # Every row keeps its thread id.
     assert partition(cache) == before
+
+
+# --- Minimal rows, threaded by their own header (#136) -----------------------------------------
+
+
+def minimal(cache: sqlite3.Connection, name: str) -> bool:
+    """Say whether a message's present row, by its Message-ID's name, is a minimal row."""
+    (flag,) = cache.execute(
+        "SELECT unreadable_headers FROM server_messages WHERE present = 1 AND message_id = ?",
+        (f"<{name}@example.com>",),
+    ).fetchone()
+    return bool(flag)
+
+
+def recomputed_alike(cache: sqlite3.Connection) -> bool:
+    """Say whether a full recompute finds the threads the updates made, with the same ids."""
+    before = partition(cache)
+    return rethread(cache, ACCOUNT).rows == 0 and partition(cache) == before
+
+
+@pytest.mark.parametrize(
+    ("reply", "order"),
+    [
+        pytest.param(note("answer", references=["question"]), "after", id="references"),
+        pytest.param(note("answer", in_reply_to="question"), "after", id="in-reply-to"),
+        pytest.param(note("answer", references=["question"]), "together", id="one-sync"),
+        pytest.param(note("answer", references=["question"]), "before", id="before-its-parent"),
+    ],
+)
+def test_a_reply_whose_header_row_cant_be_read_joins_its_conversation(
+    cache: sqlite3.Connection, reply: bytes, order: str
+) -> None:
+    """A reply whose header row can't be read gets a minimal row, which threads by what its
+    own header names, References or In-Reply-To: it is in the conversation it answers after
+    the sync, whether that sync reads the message it answers too, or one before or after it
+    does, and a full recompute finds the same threads, with the same ids."""
+    server = plain_server()
+    deliver(server, "INBOX", note("other", subject="Something else"), 1)
+    if order != "before":
+        deliver(server, "INBOX", note("question"), 0)
+    if order == "after":
+        sync(server, cache)
+    deliver(server, "Sent", reply, 5)
+    sync(server, cache, unreadable=unreadable("answer"))
+    if order == "before":
+        deliver(server, "INBOX", note("question"), 0)
+        sync(server, cache, unreadable=unreadable("answer"))
+
+    assert minimal(cache, "answer") and not minimal(cache, "question")
+    found = threads_by_message(cache)
+    assert found["answer"] == found["question"] != found["other"]
+    assert recomputed_alike(cache)
+
+
+#: A reply whose References and In-Reply-To name no ID that can be read.
+NAMES_NO_ID = crlf(
+    "Date: Mon, 21 Sep 2026 08:00:00 +0000\n"
+    "From: Ines Moreau <ines@example.com>\n"
+    "Subject: Re: Plans for Friday\n"
+    "Message-ID: <answer@example.com>\n"
+    "References: question@example.com <>\n"
+    "In-Reply-To: Tobias's message of Monday\n"
+    "\n"
+    "answer.\n"
+)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [note("answer", subject="Re: Plans for Friday"), NAMES_NO_ID],
+    ids=["names-none", "names-none-readable"],
+)
+def test_a_minimal_row_whose_header_names_no_id_is_a_conversation_of_its_own(
+    cache: sqlite3.Connection, reply: bytes
+) -> None:
+    """A minimal row whose header has no References or In-Reply-To, or none that holds an ID
+    that can be read, is a conversation of its own, as every minimal row was before #136, its
+    subject a reply's though it is."""
+    server = plain_server()
+    deliver(server, "INBOX", note("question"), 0)
+    deliver(server, "INBOX", reply, 5)
+
+    sync(server, cache, unreadable=unreadable("answer"))
+
+    assert minimal(cache, "answer")
+    found = threads_by_message(cache)
+    assert found["answer"] != found["question"]
+    (rows,) = cache.execute(
+        "SELECT count(*) FROM server_messages WHERE thread = ?", (found["answer"],)
+    ).fetchone()
+    assert rows == 1
+    assert recomputed_alike(cache)
+
+
+def test_once_the_retry_reads_a_minimal_replys_header_row_its_thread_is_unchanged(
+    cache: sqlite3.Connection,
+) -> None:
+    """The daily retry's header row takes over from what the minimal fetch read: the reply,
+    threaded again by its header row, stays in its conversation, with the same thread id, and
+    keeps none of what the minimal fetch read. Its parent's thread is unchanged, and so is that
+    of a reply to it, which named both."""
+    server = plain_server()
+    deliver(server, "INBOX", note("question"), 0)
+    deliver(server, "INBOX", note("answer", references=["question"]), 5)
+    deliver(server, "INBOX", note("thanks", references=["question", "answer"]), 9)
+    sync(server, cache, unreadable=unreadable("answer"))
+    before = threads_by_message(cache)
+    assert minimal(cache, "answer")
+    assert before["question"] == before["answer"] == before["thanks"]
+
+    deliver(server, "INBOX", note("later", subject="Something else"), 20)  # INBOX is examined.
+    sync(server, cache)
+
+    assert not minimal(cache, "answer")
+    held = cache.execute(
+        "SELECT minimal_in_reply_to, minimal_refs, minimal_date FROM server_messages "
+        "WHERE message_id = '<answer@example.com>'"
+    ).fetchone()
+    assert held == (None, None, None)
+    after = threads_by_message(cache)
+    assert after["question"] == after["answer"] == after["thanks"] == before["question"]
+    assert after["later"] != before["question"]
+    assert recomputed_alike(cache)
+
+
+def test_on_gmail_a_minimal_reply_stays_apart_from_gmails_conversation(
+    cache: sqlite3.Connection,
+) -> None:
+    """On Gmail a conversation is Gmail's X-GM-THRID, which a minimal row lacks and JWZ never
+    joins, so a minimal reply stays a conversation of its own there, as before #136, until the
+    daily retry reads its header row (Known limits)."""
+    server = FakeImapServer(gmail=True)
+    deliver(server, "INBOX", note("question"), 0, gm_thrid=7)
+    deliver(server, "INBOX", note("answer", references=["question"]), 5, gm_thrid=7)
+
+    sync(server, cache, unreadable=unreadable("answer"))
+
+    found = threads_by_message(cache)
+    assert minimal(cache, "answer") and found["answer"] != found["question"]
+    assert recomputed_alike(cache)
 
 
 # --- Mail only in the vault (#103) --------------------------------------------------------------

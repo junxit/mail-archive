@@ -526,9 +526,11 @@ from there.
   mail-archive can't read, or with something it can't store, such as a number too large. Such a
   message still counts as on the server: sync fetches just its size and its header, reads its
   Message-ID from that (on Gmail, it fetches its X-GM-MSGID too), which is enough to identify
-  it, and caches only that, so the sweep can complete. The cache has no subject, sender, date or
-  flags for it. A message that can't be read even that far fails its folder, so no sweep
-  completes while it stays on the server.
+  it, and caches only that and what the header says for threading it, its References,
+  In-Reply-To and Date. So the sweep can complete, and a reply among such messages still shows
+  in the conversation it answers, except on Gmail, whose conversations come from Gmail. The
+  cache has no subject, sender, arrival date or flags for it. A message that can't be read even
+  that far fails its folder, so no sweep completes while it stays on the server.
   - **Asked again daily.** Once a day at most, a sync that has to open the folder anyway,
     because something changed there or its hourly flags fetch is due, asks for those headers
     again, and a message whose headers can be read now gets them. A sync that doesn't open the
@@ -565,8 +567,8 @@ uv run mail-archive archive --account work --after 2024-01-01 --before 2025-01-0
 ```
 
 Archive works from the header cache, so run `sync` first; it saves what that sync found. A
-message whose headers sync couldn't read has no date in the header cache, so `--after` and
-`--before` leave it out; an archive of its account or folder saves it. Each message becomes one
+message whose headers sync couldn't read has no arrival date in the header cache, so `--after`
+and `--before` leave it out; an archive of its account or folder saves it. Each message becomes one
 file holding exactly the bytes the server sent, which is read back from the disk and checked as
 soon as it is written, before the vault records it. It prints what it saved in each folder, then a summary, and
 on a terminal it shows its progress. It exits with 0 when it saved everything, 2 when it finished

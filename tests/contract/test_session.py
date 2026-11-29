@@ -337,7 +337,10 @@ def test_fetch_identities_agrees_with_fetch_headers(
 
     So a minimal row matches the message's header rows in other folders, on any server. That
     holds for a message with two Message-ID fields too: both rows take the first, whichever one
-    the server's ENVELOPE reports.
+    the server's ENVELOPE reports. What threads it is the same too (#136): the identity row
+    reads its In-Reply-To, References and Date from the whole header, the header row its
+    References from its section and the others from ENVELOPE, so a minimal row is threaded as
+    the header row that the daily retry reads will be.
     """
     raws = [PLAIN, NEWSLETTER, INVOICE, FOLDED_ID, NO_ID, TWO_IDS]
     uids = [server.append("INBOX", raw, internal_date=WHEN) for raw in raws]
@@ -353,7 +356,16 @@ def test_fetch_identities_agrees_with_fetch_headers(
         ) == message_identity(
             gm_msgid=header.gm_msgid, message_id=header.message_id, size=header.size
         )
+        assert (identity.in_reply_to, identity.references, identity.date) == (
+            header.envelope.in_reply_to,
+            header.references,
+            header.envelope.date,
+        )
     assert headers[-1].message_id == "<first-of-two@example.com>"
+    reply = identities[raws.index(NEWSLETTER)]
+    assert reply.in_reply_to == "<menu-september@lea.example.net>"
+    assert reply.references == "<menu-august@lea.example.net> <menu-september@lea.example.net>"
+    assert reply.date == datetime(2026, 9, 24, 11, 12, tzinfo=timezone(timedelta(hours=2)))
 
 
 def test_a_message_has_one_identity_in_its_rows_and_its_vault_copy(
@@ -434,7 +446,9 @@ def test_a_message_with_no_body_and_no_blank_line_gets_an_identity_row(
     assert first == again
     (header,) = first
     assert header.message_id == header.envelope.message_id == "<no-body@example.com>"
-    expected = IdentityRow(uid, header.size, "<no-body@example.com>", header.gm_msgid)
+    expected = IdentityRow(
+        uid, header.size, "<no-body@example.com>", header.gm_msgid, date=header.envelope.date
+    )
     assert [session.fetch_identities([uid]) for _ in range(2)] == [[expected], [expected]]
 
 

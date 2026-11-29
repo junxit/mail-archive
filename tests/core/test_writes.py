@@ -54,6 +54,8 @@ from mail_archive.core.writes import (
 )
 from mail_archive.demo.fake_server import FakeImapServer, FakeWritableImapSession
 from tests.archiving import ACCOUNT, archive, sync
+from tests.core import test_conversations
+from tests.core.test_conversations import Unreadable
 from tests.messages import PLAIN, note
 
 WHEN = datetime(2026, 9, 24, 7, 30, tzinfo=UTC)
@@ -545,6 +547,33 @@ def test_a_move_takes_the_row_out_of_the_folders_list(
         "WHERE f.name = 'INBOX' AND s.uid = 1"
     ).fetchone()
     assert present == 0
+
+
+def test_a_moved_minimal_row_keeps_what_its_header_says_for_threading_it(
+    tmp_path: Path, server: FakeImapServer, vault: Vault, writer: FakeWritableImapSession
+) -> None:
+    """A message whose header row sync couldn't read moves as any does: the row written where
+    it went is a minimal row too, with what the message's header says for threading it, and
+    the thread that gave it, its parent's (#136)."""
+    reply = test_conversations.note("reply", references=["note-1"])
+    server.add_message("INBOX", reply, internal_date=WHEN)
+    with closing(connect(tmp_path / "minimal.db", CACHE)) as cache:
+        with server.connect() as session:
+            reading = Unreadable(session, {"<reply@example.com>"})
+            assert sync_account(reading, cache, ACCOUNT).swept  # type: ignore[arg-type]
+        with attach_vault(cache, vault):
+            done = move_messages(writer, cache, copies(cache, (4,)), ARCHIVE)
+        left, went = cache.execute(
+            "SELECT unreadable_headers, minimal_in_reply_to, minimal_refs, minimal_date, thread "
+            "FROM server_messages WHERE message_id = '<reply@example.com>' ORDER BY id"
+        ).fetchall()
+        (parent,) = cache.execute(
+            "SELECT thread FROM server_messages WHERE message_id = '<note-1@example.com>'"
+        ).fetchone()
+    assert done.new_uids == {4: 1}
+    assert went == left
+    assert left[:3] == (1, None, "<note-1@example.com>")
+    assert left[3] is not None and left[4] == parent is not None
 
 
 def test_a_move_to_the_folder_it_is_in_is_refused(

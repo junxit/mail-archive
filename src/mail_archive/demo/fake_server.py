@@ -76,6 +76,7 @@ from mail_archive.core.imap import (
     iter_header_fields,
     message_id_fields,
     parse_date,
+    threading_fields,
     unfold,
 )
 from mail_archive.core.models import (
@@ -1204,10 +1205,11 @@ class FakeImapServer:
         does.
 
         The Message-ID comes from the header alone, as ``BODY.PEEK[HEADER]`` gives it, without
-        parsing the rest of the message: the first Message-ID field, as in a header row.
-        :func:`~mail_archive.core.imap.first_message_id` stops at the blank line that ends the
-        header, so reading the message's bytes reads just what ``BODY.PEEK[HEADER]`` returns,
-        the whole message when it has no blank line.
+        parsing the rest of the message: the first Message-ID field, as in a header row; and so
+        do its In-Reply-To, References and Date, as the adapter reads them
+        (:func:`~mail_archive.core.imap.threading_fields`). Both readers stop at the blank line
+        that ends the header, so reading the message's bytes reads just what
+        ``BODY.PEEK[HEADER]`` returns, the whole message when it has no blank line.
 
         Args:
             session: The session.
@@ -1219,15 +1221,21 @@ class FakeImapServer:
         if not uids:
             return []
         gmail = "X-GM-EXT-1" in self._capabilities
-        return [
-            IdentityRow(
-                uid=uid,
-                size=len(message.raw),
-                message_id=first_message_id(message.raw),
-                gm_msgid=message.gm_msgid if gmail else None,
+        rows = []
+        for uid, message in self._fetched(session, uids):
+            threading = threading_fields(message.raw)
+            rows.append(
+                IdentityRow(
+                    uid=uid,
+                    size=len(message.raw),
+                    message_id=first_message_id(message.raw),
+                    gm_msgid=message.gm_msgid if gmail else None,
+                    in_reply_to=threading.in_reply_to,
+                    references=threading.references,
+                    date=threading.date,
+                )
             )
-            for uid, message in self._fetched(session, uids)
-        ]
+        return rows
 
     def _fetch_flags(self, session: FakeImapSession, uids: tuple[int, ...]) -> list[FlagRow]:
         """Build flag rows, as ``UID FETCH (FLAGS)`` does.

@@ -15,7 +15,7 @@ import subprocess
 import sys
 import textwrap
 from collections.abc import Callable, Iterable, Iterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -2077,6 +2077,65 @@ def test_a_row_fetched_again_unreadable_becomes_a_minimal_row(
     assert after["id"] == before["id"]
     assert (after["unreadable_headers"], after["identity"]) == (1, before["identity"])
     assert {column: after[column] for column in HEADER_ONLY} == dict.fromkeys(HEADER_ONLY)
+    assert after["minimal_date"] == before["date"]  # What its own header says, kept beside.
+
+
+#: The columns that only a minimal row fills: what its header says for threading it (#136).
+MINIMAL_ONLY = ("minimal_in_reply_to", "minimal_refs", "minimal_date")
+
+
+def test_a_minimal_row_keeps_what_its_header_says_for_threading_it(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A minimal row keeps what the message's whole header says for threading it into its
+    conversation (#136): its first In-Reply-To and References fields, unfolded, and its Date,
+    in Unix seconds, in columns of their own. A header row leaves those empty, since its own
+    in_reply_to, refs and date say the same; so does a minimal row whose header has none."""
+    server = plain_server()
+    server.add_message("INBOX", PLAIN, internal_date=WHEN)
+    server.add_message("INBOX", NEWSLETTER, internal_date=WHEN)
+    server.add_message("INBOX", NO_MESSAGE_ID, internal_date=WHEN)
+
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2, 3})).swept
+
+    header, reply, bare = messages(cache, "INBOX")
+    assert (header["unreadable_headers"], reply["unreadable_headers"]) == (0, 1)
+    sent = datetime(2026, 9, 24, 9, 12, tzinfo=UTC)  # 11:12 +0200, as NEWSLETTER says.
+    assert {column: reply[column] for column in MINIMAL_ONLY} == {
+        "minimal_in_reply_to": "<menu-september@lea.example.net>",
+        "minimal_refs": "<menu-august@lea.example.net> <menu-september@lea.example.net>",
+        "minimal_date": int(sent.timestamp()),
+    }
+    assert {column: reply[column] for column in HEADER_ONLY} == dict.fromkeys(HEADER_ONLY)
+    for row in (header, bare):
+        assert {column: row[column] for column in MINIMAL_ONLY} == dict.fromkeys(MINIMAL_ONLY)
+
+
+def test_what_threads_a_minimal_row_never_costs_the_message_its_row(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """What a minimal row keeps for threading it can't keep its folder's sweep from completing:
+    text that can't be stored, as an unpaired surrogate can't, is left out, as a field that
+    can't be read is, and the rest is kept, a Date at the end of datetime's range included."""
+    server = plain_server()
+    server.add_message("INBOX", NEWSLETTER, internal_date=WHEN)
+    late = datetime(9999, 12, 31, 23, 0, tzinfo=timezone(-timedelta(hours=23)))
+
+    def rewrite(row: IdentityRow) -> IdentityRow:
+        return dataclasses.replace(row, references=f"<a@example.com>{chr(0xD800)}", date=late)
+
+    result = run(
+        server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={1}, identities=rewrite)
+    )
+
+    assert result.swept and not failed(result)
+    (row,) = messages(cache, "INBOX")
+    assert row["unreadable_headers"] == 1
+    assert {column: row[column] for column in MINIMAL_ONLY} == {
+        "minimal_in_reply_to": "<menu-september@lea.example.net>",
+        "minimal_refs": None,
+        "minimal_date": int(late.timestamp()),
+    }
 
 
 # --- Minimal rows read again: the daily retry -----------------------------------------------
@@ -2179,6 +2238,10 @@ def test_a_minimal_row_whose_headers_now_read_becomes_a_header_row(
     )
     assert after["identity"] == before["identity"] == identity
     assert after["subject"] == subject
+    # What the minimal fetch read for threading it gives way to the header row's own (#136).
+    assert (before["minimal_date"] is None) == (parse_header_fields(raw).get("date") is None)
+    assert {column: after[column] for column in MINIMAL_ONLY} == dict.fromkeys(MINIMAL_ONLY)
+    assert after["date"] == before["minimal_date"]
     assert folder_row(cache, folder)["last_header_retry"] == stamp(clock)
     assert f"read the header row of UID 2 of {folder}" in caplog.text
     clean = connect(tmp_path / "clean.db", CACHE)
