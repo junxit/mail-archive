@@ -133,7 +133,7 @@ import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, tzinfo
-from functools import partial
+from functools import partial, wraps
 from typing import Any, ClassVar
 
 from rich.text import Text
@@ -142,6 +142,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingsMap, BindingType
 from textual.containers import Horizontal, Vertical
 from textual.css.query import NoMatches
+from textual.message import Message
 from textual.screen import Screen
 from textual.timer import Timer
 from textual.widget import Widget
@@ -272,6 +273,34 @@ class MainScreen(Screen[None], inherit_bindings=False):
     the key table's are the only ones."""
 
     AUTO_FOCUS = "MessageList"
+
+
+def _needs_panes[M: Message](
+    handler: Callable[[MailArchiveApp, M], None],
+) -> Callable[[MailArchiveApp, M], None]:
+    """Run one of the app's handlers of its panes' news only while the panes are mounted (#179):
+    from the app's mount until its run begins to end. News that comes at another time is
+    dropped, as there is nothing to show it in.
+
+    None comes before the mount: Textual mounts every pane before the app takes its first
+    message, and the list announces a row only once it has read one, which is after it. But as
+    a run under a Pilot ends, Textual takes the main screen's widgets down while the app still
+    takes what it has queued, so the list's news of a row can come once the reader has gone. A
+    run of its own stops taking messages first.
+
+    Args:
+        handler: The handler, which queries the panes.
+
+    Returns:
+        The handler, run only while the panes are mounted.
+    """
+
+    @wraps(handler)
+    def kept(app: MailArchiveApp, message: M) -> None:
+        if app._panes_mounted:
+            handler(app, message)
+
+    return kept
 
 
 class MailArchiveApp(App[None]):
@@ -514,6 +543,12 @@ class MailArchiveApp(App[None]):
         if self._frozen:
             self._frozen = False
             gc.unfreeze()
+
+    @property
+    def _panes_mounted(self) -> bool:
+        """Whether the panes are mounted: from the mount, which lays them out, until the run
+        begins to end, when Textual takes them down (#179)."""
+        return self._mounted and self.is_running
 
     def _freeze(self) -> None:
         """Collect the garbage, then freeze what is left, so that no later collection walks it
@@ -913,23 +948,27 @@ class MailArchiveApp(App[None]):
 
     # --- What the panes say ---------------------------------------------------------------
 
+    @_needs_panes
     def on_sidebar_opened(self, event: Sidebar.Opened) -> None:
         """Open the folder the sidebar's cursor landed on, unless it is open already, as after
         the sidebar was read again, and no view hides it."""
         if not self._shows(event.folder) or self._view_shown() is not None:
             self.open_folder(event.folder)
 
+    @_needs_panes
     def on_sidebar_inboxes_opened(self, event: Sidebar.InboxesOpened) -> None:
         """Open All Inboxes when the sidebar's cursor lands on it, unless it is open already."""
         if not isinstance(self.folder, AllInboxes) or self._view_shown() is not None:
             self.open_folder(event.inboxes)
 
+    @_needs_panes
     def on_sidebar_view_opened(self, event: Sidebar.ViewOpened) -> None:
         """Run the view the sidebar's cursor landed on, unless it is shown already."""
         shown = self._view_shown()
         if shown is None or shown.id != event.view.id:
             self.open_view(event.view)
 
+    @_needs_panes
     def on_sidebar_account_opened(self, event: Sidebar.AccountOpened) -> None:
         """Open the last folder of the account whose row the sidebar's cursor landed on, the
         cursor staying there, unless that folder is open already."""
@@ -949,10 +988,12 @@ class MailArchiveApp(App[None]):
         """The saved view the list shows, if it shows one."""
         return self._search.view if self._search is not None else None
 
+    @_needs_panes
     def on_scope_switch_changed(self, event: ScopeSwitch.Changed) -> None:
         """Show the scope that was clicked."""
         self.set_scope(event.scope)
 
+    @_needs_panes
     def on_message_list_highlighted(self, event: MessageList.Highlighted) -> None:
         """Show the cursor's message in the reader: its banner at once, its headers once read,
         and its body once opened; or, for a conversation's row, the thread view (#10)."""
@@ -1002,6 +1043,8 @@ class MailArchiveApp(App[None]):
         )
         try:
             result = await worker.wait()
+        except WorkerCancelled:  # The run is ending: there is nothing to show it in.
+            return
         except WorkerFailed as failed:  # A bug: said in the reader, never as a traceback.
             result = Problem(f"it couldn't be read ({type(failed.error).__name__})")
         reader.show_body(row, result)
@@ -1144,6 +1187,7 @@ class MailArchiveApp(App[None]):
         if reader.row is row:
             reader.show(row, details, self._folder_label(row))
 
+    @_needs_panes
     def on_message_list_selection_changed(self, event: MessageList.SelectionChanged) -> None:
         """Show how many messages are selected, unless Explorer's tree shows in the list's
         place, whose groups the status bar counts then."""
@@ -2171,6 +2215,7 @@ class MailArchiveApp(App[None]):
         box.display = True
         box.focus()
 
+    @_needs_panes
     def on_input_submitted(self, event: Input.Submitted) -> None:
         """Run the search typed, and show what it finds in the list."""
         if event.input is not self.query_one(SearchBox):
@@ -2567,6 +2612,7 @@ class MailArchiveApp(App[None]):
         self._keep_position(folder, dataclasses.replace(position, days=days, path=path, rows=rows))
         self._explore()
 
+    @_needs_panes
     def on_explorer_tree_moved(self, event: ExplorerTree.Moved) -> None:
         """Keep the group the tree's cursor is on as Explorer's place, and show it in the bar."""
         folder = self.folder
@@ -2580,6 +2626,7 @@ class MailArchiveApp(App[None]):
                 self._keep_position(folder, kept)
         self._show_bar()
 
+    @_needs_panes
     def on_explorer_tree_opened(self, event: ExplorerTree.Opened) -> None:
         """List a group's messages, in the tree's place: the List's rows, kept to the group."""
         folder = self.folder
@@ -2599,6 +2646,7 @@ class MailArchiveApp(App[None]):
             messages.focus()
         self._show_bar()
 
+    @_needs_panes
     def on_explorer_tree_selection_changed(self, event: ExplorerTree.SelectionChanged) -> None:
         """Show how many groups are selected."""
         if self._tree_shown():
