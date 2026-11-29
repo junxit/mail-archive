@@ -23,8 +23,8 @@ the sweep's one per folder (D15).
 **Timing.** An ``IDLE`` is re-issued every :data:`IDLE_SECONDS`, 29 minutes, as RFC 2177 asks,
 since a server may log out a client that has been idle for 30. A connection that drops, or can't
 be made, is tried again after a wait that doubles from :data:`FIRST_BACKOFF` up to
-:data:`MAX_BACKOFF`, and starts over once an ``IDLE`` has ended as it should. A password that
-can't be had, or a server without ``IDLE``, ends the watching instead: trying again wouldn't
+:data:`MAX_BACKOFF`, and starts over once an ``IDLE`` has ended as it should. A server without
+``IDLE``, or Gmail's All Mail hidden from IMAP, ends the watching instead: trying again wouldn't
 help.
 
 **A refused login (#112)** doesn't end it, but the watcher never logs in again on its own, since
@@ -33,6 +33,12 @@ and waits, until a sweep that borrows the connection logs in: then it takes that
 watches again. Which logins a sweep tries is the caller's to say, through the ``open_session``
 it gives :meth:`AccountWatcher.lend`, as :class:`~mail_archive.core.logins.RefusedLogins`
 decides.
+
+**A password that can't be had (#126)**, as when the keychain has none for the account, or its
+``password_cmd`` fails, doesn't end it either. The watcher reports :class:`NoPassword` and waits
+the same way, reading the password no more on its own, since each sweep reads it anyway: the
+first sweep whose login works lends it the connection. Where passwords come from isn't core's to
+know, so the errors that say one can't be had are the caller's to name, as ``no_password``.
 
 **Locking.** The watcher's folder sync holds the account's sync lock
 (:func:`~mail_archive.core.sync.account_lock`), and yields to any other sync that holds it, in
@@ -142,6 +148,21 @@ class Refused:
 
 
 @dataclass(frozen=True, slots=True)
+class NoPassword:
+    """The account's password can't be had, as when the keychain has none for it, or its
+    ``password_cmd`` fails: the watcher waits, reading it no more on its own, until a sweep that
+    borrows the connection logs in (#126).
+
+    Attributes:
+        account: The account id.
+        reason: Why, as reading the password said. Untrusted text.
+    """
+
+    account: str
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
 class FolderSynced:
     """The watcher synced the folder it watches.
 
@@ -173,7 +194,7 @@ class Ended:
 
 
 #: What a watcher reports.
-type LiveEvent = Watching | Offline | Refused | FolderSynced | Ended
+type LiveEvent = Watching | Offline | Refused | NoPassword | FolderSynced | Ended
 
 
 class _Stopping(Exception):
@@ -201,6 +222,7 @@ class AccountWatcher:
         data_dir: Path,
         report: Callable[[LiveEvent], object],
         *,
+        no_password: tuple[type[Exception], ...] = (),
         idle_seconds: float = IDLE_SECONDS,
         retry_seconds: float = RETRY_SECONDS,
         first_backoff: float = FIRST_BACKOFF,
@@ -211,10 +233,14 @@ class AccountWatcher:
         Args:
             account: The account id.
             open_session: Logs in to the account's server, read-only. It raises
-                ``ImapError`` when it can't, and may raise others, such as a password that
-                can't be had.
+                ``ImapError`` when it can't, one of ``no_password`` when the account's
+                password can't be had, and may raise others.
             data_dir: The app data dir, which holds ``cache.db`` and the lock files.
             report: Told each event.
+            no_password: What ``open_session`` raises when the account's password can't be
+                had, as the TUI's ``CredentialError``, which core doesn't import: after one,
+                the watcher waits for a sweep's login, as after a refused one (#126). Any
+                other error but ``ImapError`` ends the watching.
             idle_seconds: How long one ``IDLE`` lasts.
             retry_seconds: How soon a folder sync that a lock kept out tries again.
             first_backoff: The first wait before reconnecting.
@@ -222,6 +248,7 @@ class AccountWatcher:
         """
         self.account = account
         self._open_session = open_session
+        self._no_password = no_password
         self._cache_path = data_dir / CACHE_FILE
         self._lock_dir = data_dir / LOCK_DIR
         self._report = report
@@ -385,6 +412,19 @@ class AccountWatcher:
                 reason = str(error)
                 logger.info("watching %s waits for a login: %s", self.account, safe_line(reason))
                 self._report(Refused(self.account, reason))
+            except self._no_password as error:
+                # The password can't be had (#126). Each sweep reads it anyway, so the watcher
+                # reads it no more, and waits for a sweep's login, whose connection it then takes.
+                if self._stopping:
+                    raise _Stopping from None
+                wait = None
+                self._watching = False
+                # Only the kind in the log, as run() logs an error it doesn't know (D16).
+                kind = type(error).__name__
+                logger.info(
+                    "watching %s waits for a login, without a password: %s", self.account, kind
+                )
+                self._report(NoPassword(self.account, str(error) or kind))
             except (ImapConnectionError, ImapCommandError) as error:
                 # Gone, timed out, or a refused EXAMINE or IDLE: start over on a new connection.
                 if self._stopping:

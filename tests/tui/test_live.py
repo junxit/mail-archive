@@ -39,7 +39,7 @@ from mail_archive.core.imap import (
     ImapSession,
 )
 from mail_archive.core.listing import SERVER
-from mail_archive.core.live import Watching
+from mail_archive.core.live import Ended, NoPassword, Refused, Watching
 from mail_archive.core.logins import REREAD_AFTER
 from mail_archive.core.opening import Origin
 from mail_archive.core.state import Place
@@ -322,6 +322,11 @@ WORK_REFUSED = (
 AUTHENTICATION_FAILED = "[AUTHENTICATIONFAILED] Authentication failed."
 UNAVAILABLE = "[UNAVAILABLE] Temporary authentication failure."
 
+#: What reading work's password says while the keychain has none for it, and what the note of
+#: work's watcher, waiting for it, says then (#126).
+WORK_MISSING = "the keychain has no password for account 'work'"
+WORK_NO_PASSWORD = f"Work: no live updates: {WORK_MISSING}"
+
 
 class Logins:
     """The run's reading of passwords and logging in, as a test stands them in: each account's
@@ -330,6 +335,8 @@ class Logins:
 
     Attributes:
         passwords: Each account's password, by id; :data:`TAKEN` for one not there.
+        missing: The accounts whose password can't be had, as when the keychain has none for
+            them: reading it raises a ``CredentialError`` (#126).
         refused: The passwords the servers refuse.
         unavailable: Whether the servers fail those logins only for now instead, as when their
             check of logins is down (RFC 5530's ``[UNAVAILABLE]``).
@@ -337,15 +344,16 @@ class Logins:
             the login's thread: a test can hold a login there, as a slow server does (#156).
     """
 
-    def __init__(self, demo: DemoMailbox, *, refused: str) -> None:
-        """Stand in for a demo's logins, with one account's password refused.
+    def __init__(self, demo: DemoMailbox, *, refused: str | None = None) -> None:
+        """Stand in for a demo's logins, with one account's password refused, if any.
 
         Args:
             demo: The demo, whose servers the logins reach.
-            refused: The account whose password is :data:`REFUSED`.
+            refused: The account whose password is :data:`REFUSED`; None for none.
         """
         self.demo = demo
-        self.passwords = {refused: REFUSED}
+        self.passwords: dict[str, str] = {} if refused is None else {refused: REFUSED}
+        self.missing: set[str] = set()
         self.refused = {REFUSED}
         self.unavailable = False
         self.hold: Callable[[Account], None] | None = None
@@ -360,9 +368,12 @@ class Logins:
         )
 
     def read(self, account: Account) -> str:
-        """Read an account's password, as from the keychain, counting the reads (#152)."""
+        """Read an account's password, as from the keychain, counting the reads (#152), or say
+        that the keychain has none for it (#126)."""
         with self._lock:
             self._reads.append(account.id)
+        if account.id in self.missing:
+            raise CredentialError(f"the keychain has no password for account {account.id!r}")
         return self.passwords.get(account.id, TAKEN)
 
     def reads(self, account: str) -> int:
@@ -574,6 +585,90 @@ async def test_a_changed_password_is_tried_and_neither_reaches_the_log(
         assert not [text for text in shown if text in logged], record.getMessage()
 
 
+# --- A password that can't be had (#126) ---------------------------------------------------------
+
+
+def no_live_updates(app: MailArchiveApp) -> list[str]:
+    """What the notifications have said of accounts without live updates."""
+    return [text for text in notes(app) if "no live updates" in text]
+
+
+@pytest.mark.parametrize("how", ["periodic", "ctrl+r"])
+async def test_once_a_missing_password_is_back_a_syncs_login_watches_the_account_again(
+    demo: DemoMailbox, how: str
+) -> None:
+    """With work's password missing as the TUI starts, its watcher says so once, and waits,
+    reading the password no more on its own (#126). Once the password is back, the first sync
+    whose login works, the periodic one or ctrl+r's, lends the watcher its connection: work is
+    watched again with no second login, and its new mail comes in without a key."""
+    logins = Logins(demo)
+    logins.missing.add("work")
+    app = live_app(demo, backends=logins.backends())
+    async with app.run_test(size=SIZE) as pilot:
+        assert app.live is not None
+        live, status = app.live, app.query_one(StatusBar)
+        await until(lambda: no_live_updates(app) == [WORK_NO_PASSWORD], "the note of work")
+        await until(lambda: "sync" not in app.jobs, "the first sync")
+        reads = logins.reads("work")
+        await pilot.pause(2 * live.first_backoff)  # A watcher that tried again would have read.
+        assert logins.reads("work") == reads and logins.tried("work") == []
+        assert [thread.is_alive() for thread in live.threads()] == [True, True]
+        assert status.live is None
+        logins.missing.clear()  # As once the keychain is unlocked.
+        if how == "periodic":
+            live.sync_all()  # What the periodic sync's timer runs, every sync_minutes.
+        else:
+            await pilot.press("ctrl+r")
+        await until(lambda: status.live == "live", "work watched again")
+        assert logins.tried("work") == [TAKEN]
+        await until(lambda: "sync" not in app.jobs, "the sync")
+        demo.servers["work"].add_message("INBOX", note(906))  # No sync runs now: only IDLE.
+        cache_path = demo.backends.data_dir / CACHE_FILE
+        await until(lambda: "Note 906" in subjects(cache_path, "work", "INBOX"), "work's new mail")
+        await pilot.pause()
+        assert logins.tried("work") == [TAKEN]
+        assert no_live_updates(app) == [WORK_NO_PASSWORD]
+
+
+async def test_a_server_without_idle_ends_its_watcher_and_no_sync_starts_it_again(
+    demo: DemoMailbox,
+) -> None:
+    """A server without IDLE ends its account's watcher, which says so once, since trying again
+    wouldn't help: the syncs after it, the periodic one and ctrl+r's, log in to the account and
+    bring its mail in, but none starts the watching again, as one does once a missing password
+    is back (#126)."""
+    backends = demo.backends
+    account = make_account({"id": "plain", "email": "me@plain.test", "host": "imap.plain.test"})
+    add_account(account, backends.config_path, default_vault=backends.default_vault, required=True)
+    demo.servers["plain"] = server = FakeImapServer(without={"IDLE"})
+    app = live_app(demo)
+    said = (
+        "plain: no live updates: the server doesn't offer IDLE, so new mail shows at each sync "
+        "instead"
+    )
+    async with app.run_test(size=SIZE) as pilot:
+        assert app.live is not None
+        live, cache_path = app.live, backends.data_dir / CACHE_FILE
+        await until(lambda: no_live_updates(app) == [said], "the note of plain")
+        await until(lambda: "sync" not in app.jobs, "the first sync")
+        for number, how in [(907, "periodic"), (908, "ctrl+r")]:
+            server.add_message("INBOX", note(number))
+            if how == "periodic":
+                live.sync_all()  # What the periodic sync's timer runs, every sync_minutes.
+            else:
+                await pilot.press("ctrl+r")
+            subject = f"Note {number}"
+            await until(lambda s=subject: s in subjects(cache_path, "plain", "INBOX"), subject)
+            await until(lambda: "sync" not in app.jobs, f"{how}'s sync")
+        await pilot.pause()
+        (thread,) = [one for one in live.threads() if one.name == "live:plain"]
+        assert len(live.threads()) == 3 and not thread.is_alive()
+        assert isinstance(live._states["plain"], Ended)
+        assert server.calls.count("idle") == 0
+        assert app.query_one(StatusBar).live is None
+        assert no_live_updates(app) == [said]
+
+
 def frames_of(error: BaseException) -> list[FrameType]:
     """Every frame that the traceback of an error, or of an error it chains, keeps."""
     frames: list[FrameType] = []
@@ -680,15 +775,22 @@ async def test_watchers_leave_the_pool_its_threads_however_many_accounts(
         assert any(text.startswith("Archived 1 message from Personal") for text in notes(app))
 
 
-async def test_quitting_ends_every_watchers_thread_within_a_second(demo: DemoMailbox) -> None:
+@pytest.mark.parametrize("why", ["refused", "missing"])
+async def test_quitting_ends_every_watchers_thread_within_a_second(
+    demo: DemoMailbox, why: str
+) -> None:
     """Quitting ends each watcher's thread within a second of the key: the one in IDLE, and the
-    one that waits for a login, its own refused (#112)."""
-    logins = Logins(demo, refused="work")
+    one that waits for a login, its own refused (#112), or its password missing (#126)."""
+    logins = Logins(demo, refused="work") if why == "refused" else Logins(demo)
+    if why == "missing":
+        logins.missing.add("work")
+    waits = Refused if why == "refused" else NoPassword
     app = live_app(demo, backends=logins.backends())
     async with app.run_test(size=SIZE) as pilot:
-        await refused(app)
         assert app.live is not None
         live = app.live
+        await until(lambda: isinstance(live._states.get("work"), waits), "work's watcher waiting")
+        await until(lambda: "sync" not in app.jobs, "the first sync")
         await until(lambda: isinstance(live._states.get("personal"), Watching), "personal's IDLE")
         threads = live.threads()
         assert [thread.is_alive() for thread in threads] == [True, True]

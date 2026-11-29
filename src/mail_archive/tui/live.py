@@ -32,6 +32,11 @@
   reads its config again, as an account added has it do.
   The refusal is said once, in a notification that says ``ctrl+r`` tries again; the watcher
   waits meanwhile, and watches again once a sweep's login works.
+- **A password that can't be had (#126)**, as when the keychain has none for the account, or
+  its ``password_cmd`` fails, has the watcher say once that the account has no live updates,
+  and why; it then waits as for a refused login, reading the password no more on its own,
+  until a sync's login works, the periodic one's or ``ctrl+r``'s: it takes that connection, and
+  the status bar says ``live`` again once every account is watched.
 - **The reader's logins (#125)** go through the same one, the app's :class:`Logins`, which it
   holds rather than the live updates, as a run without them opens mail too. While an account's
   login is refused, opening mail that is neither archived nor cached logs in to nothing, and the
@@ -75,10 +80,12 @@ from mail_archive.core.live import (
     Ended,
     FolderSynced,
     LiveEvent,
+    NoPassword,
     Offline,
     Watching,
 )
 from mail_archive.core.logins import Refusal, RefusedLogins
+from mail_archive.credentials import CredentialError
 from mail_archive.tui import syncing
 from mail_archive.tui.keys import display
 from mail_archive.tui.text import fit, one_line
@@ -315,6 +322,7 @@ class LiveUpdates:
             partial(self._logins.log_in, account),
             app.backends.data_dir,
             partial(_post, app),
+            no_password=(CredentialError,),  # Then it waits for a sync's login (#126).
             idle_seconds=self.idle_seconds,
             retry_seconds=self.retry_seconds,
             first_backoff=self.first_backoff,
@@ -410,7 +418,7 @@ class LiveUpdates:
                 self.sweep_soon(event.account)
             return
         self._states[event.account] = event
-        if isinstance(event, Ended) and event.reason is not None:
+        if isinstance(event, Ended | NoPassword) and event.reason is not None:
             self._app.notify(
                 one_line(f"{_name(self._app, event.account)}: no live updates: {event.reason}"),
                 severity="warning",

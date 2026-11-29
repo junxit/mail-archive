@@ -21,6 +21,7 @@ from mail_archive.core.live import (
     Ended,
     FolderSynced,
     LiveEvent,
+    NoPassword,
     Offline,
     Refused,
     Watching,
@@ -30,6 +31,14 @@ from mail_archive.demo.fake_server import FakeImapServer
 from tests.messages import note
 
 ACCOUNT = "work"
+
+#: What reading the account's password says while the keychain has none for it (#126).
+MISSING = "the keychain has no password for account 'work'"
+
+
+class PasswordError(Exception):
+    """A password that can't be had, as the TUI's ``CredentialError`` says, which core doesn't
+    import (#126)."""
 
 
 class Events:
@@ -77,13 +86,18 @@ def until(condition: Callable[[], bool], what: str, seconds: float = 10.0) -> No
 
 @contextmanager
 def watching(
-    open_session: Callable[[], ImapSession], data_dir: Path, **timings: float
+    open_session: Callable[[], ImapSession],
+    data_dir: Path,
+    *,
+    no_password: tuple[type[Exception], ...] = (),
+    **timings: float,
 ) -> Iterator[tuple[AccountWatcher, Events]]:
     """Run a watcher on a thread, and stop it afterwards.
 
     Args:
         open_session: How it connects.
         data_dir: Its app data dir.
+        no_password: What ``open_session`` raises when the password can't be had.
         **timings: Its timings, short ones by default.
 
     Yields:
@@ -91,7 +105,9 @@ def watching(
     """
     events = Events()
     timings = {"retry_seconds": 0.2, "first_backoff": 0.05, "max_backoff": 0.4, **timings}
-    watcher = AccountWatcher(ACCOUNT, open_session, data_dir, events, **timings)
+    watcher = AccountWatcher(
+        ACCOUNT, open_session, data_dir, events, no_password=no_password, **timings
+    )
     thread = threading.Thread(target=watcher.run)
     thread.start()
     try:
@@ -323,21 +339,64 @@ def test_mail_gone_asks_for_a_sweep(server: FakeImapServer, tmp_path: Path) -> N
         assert subjects(tmp_path) == []
 
 
-def test_a_password_that_cant_be_had_ends_the_watching(tmp_path: Path) -> None:
-    """A password that can't be had ends the watching, saying why, rather than trying again."""
+def test_another_error_as_it_logs_in_ends_the_watching(tmp_path: Path) -> None:
+    """An error that logging in raises, of a kind that doesn't say the password can't be had,
+    ends the watching, saying why, rather than trying again."""
     tries = 0
-    error = RuntimeError("no password in the keychain")
+    error = RuntimeError("the keychain's backend broke")
 
     def open_session() -> ImapSession:
         nonlocal tries
         tries += 1
         raise error
 
-    with watching(open_session, tmp_path) as (_, events):
+    with watching(open_session, tmp_path, no_password=(PasswordError,)) as (_, events):
         (ended,) = events.wait_for(Ended)
         assert ended.reason == str(error)
         time.sleep(0.2)
     assert tries == 1
+
+
+def test_a_password_that_cant_be_had_waits_for_a_sweeps_login(
+    server: FakeImapServer, tmp_path: Path
+) -> None:
+    """A password that can't be had, as when the keychain has none for the account, doesn't end
+    the watching (#126): the watcher says why, and waits, reading the password no more on its
+    own, since each sweep reads it anyway. A sweep whose own read fails leaves it waiting; once
+    a sweep's login works, the watcher takes that connection, with no login of its own, and new
+    mail is synced as it arrives."""
+    reads = 0
+    logins: list[ImapSession] = []
+
+    def unreadable() -> ImapSession:
+        nonlocal reads
+        reads += 1
+        raise PasswordError(MISSING)
+
+    def works() -> ImapSession:
+        logins.append(server.connect())
+        return logins[-1]
+
+    with watching(unreadable, tmp_path, no_password=(PasswordError,), max_backoff=0.05) as (
+        watcher,
+        events,
+    ):
+        assert events.wait_for(NoPassword) == [NoPassword(ACCOUNT, MISSING)]
+        time.sleep(0.3)  # Several of the longest waits before reconnecting.
+        assert reads == 1 and events.of(Watching) == [] and events.of(Ended) == []
+        with pytest.raises(PasswordError), watcher.lend():  # The watcher's own way: unreadable.
+            pass
+        time.sleep(0.2)
+        assert reads == 2 and events.of(Watching) == []
+        with closing(connect(tmp_path / CACHE_FILE, CACHE)) as cache, watcher.lend(works) as lent:
+            assert sync_account(lent, cache, ACCOUNT).swept
+        events.wait_for(Watching)
+        server.add_message("INBOX", note(2))
+        until(lambda: subjects(tmp_path) == ["Note 1", "Note 2"], "the new mail")
+        assert watcher._session is logins[0]
+    assert (reads, len(logins)) == (2, 1)
+    assert events.of(NoPassword) == [NoPassword(ACCOUNT, MISSING)]
+    assert events.of(Ended) == [Ended(ACCOUNT, None)]
 
 
 def test_after_a_refused_login_the_watcher_waits_for_a_sweeps_login(
