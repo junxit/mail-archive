@@ -33,6 +33,7 @@ from mail_archive.core.writes import (
     ServerCopy,
     UndoStack,
     WriteRefused,
+    change_flags,
     flags_for_vault,
     move_messages,
     server_copy,
@@ -84,9 +85,33 @@ class Gmail:
             found.append(copy)
         return found
 
-    def move(self, target: MoveFolder = RECEIPTS, *uids: int) -> Moved:
-        """Move messages out of INBOX, as ``m`` does from the INBOX view."""
-        return move_messages(self.writer, self.cache, self.copies(*uids), target, source=INBOX)
+    def move(self, target: MoveFolder = RECEIPTS, *uids: int, source: MoveFolder = INBOX) -> Moved:
+        """Move messages out of a view, as ``m`` does from it; out of INBOX by default."""
+        return move_messages(self.writer, self.cache, self.copies(*uids), target, source=source)
+
+    def mark_read(self, uid: int) -> None:
+        """Mark one message read, as opening it in the TUI does (D21)."""
+        change_flags(self.writer, self.cache, self.copies(uid), add={"\\Seen"})
+
+    def sync(self) -> None:
+        """Sync as the sync job does: the vault files of the messages whose flags it found
+        changed are renamed afterwards (D2)."""
+        changes: list[tuple[str, int, int, frozenset[str]]] = []
+        with self.server.connect() as reader:
+            sync_account(
+                reader,
+                self.cache,
+                ACCOUNT,
+                flags_changed=lambda *change: changes.append(change),  # noqa: B023
+            )
+        flags_for_vault(self.vault, self.vault_db, self.cache, ACCOUNT, changes)
+
+    def letters(self, uid: int = 1) -> str:
+        """The flag letters in the name of the vault file one message was archived to (D2)."""
+        (name,) = self.vault_db.execute(
+            "SELECT file_name FROM messages WHERE gm_msgid = ?", (self.copies(uid)[0].gm_msgid,)
+        ).fetchone()
+        return parse_file_name(name).letters  # type: ignore[union-attr]
 
     def row(self, uid: int = 1) -> tuple[bool, frozenset[str], frozenset[str]]:
         """What the cache says of one message: whether it is listed, its labels, its flags."""
@@ -323,6 +348,41 @@ def test_a_move_into_starred_leaves_the_flag_to_the_sync_that_renames_the_file(
     renamed = flags_for_vault(gmail.vault, gmail.vault_db, gmail.cache, ACCOUNT, changes)
     assert parse_file_name(renamed[0].now).letters == "F"  # type: ignore[union-attr]
     assert gmail.row(1) == (True, frozenset(), {"\\Flagged"})
+
+
+@pytest.mark.parametrize(
+    ("starred", "target", "source", "flags", "letters"),
+    [
+        (False, STARRED, INBOX, {"\\Flagged"}, "F"),
+        (True, RECEIPTS, STARRED, set(), ""),
+    ],
+    ids=["into Starred", "out of Starred"],
+)
+def test_the_flag_left_to_sync_arrives_after_a_flag_change_made_first(
+    gmail: Gmail,
+    starred: bool,
+    target: MoveFolder,
+    source: MoveFolder,
+    flags: set[str],
+    letters: str,
+) -> None:
+    """A move into or out of Starred leaves the flag to the next sync, and another message is
+    marked read before that sync, as opening it does (D21). The server changed since the cache
+    last read it, so the mark-read's SELECT finds the cache behind, and its MODSEQ doesn't
+    become the cache's: if it did, the next sync would take the quick return, every later
+    CHANGEDSINCE would start after the move, and the flag, the Starred list and the vault
+    file's F would never follow the server's (D2)."""
+    if starred:
+        gmail.server.set_flags(ALL_MAIL, 1, ["\\Flagged"])  # Starred in webmail, and synced.
+        gmail.sync()
+        assert (gmail.row(1)[2], gmail.letters(1)) == ({"\\Flagged"}, "F")
+    gmail.move(target, source=source)
+    gmail.mark_read(2)
+    gmail.sync()
+    assert gmail.row(1)[2] == flags
+    assert gmail.letters(1) == letters
+    gmail.sync()  # And it stays so.
+    assert (gmail.row(1)[2], gmail.letters(1)) == (flags, letters)
 
 
 # --- Undo it refuses ----------------------------------------------------------------------------

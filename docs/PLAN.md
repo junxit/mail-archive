@@ -1008,9 +1008,10 @@ at once, and renames the message's vault file through the one rename in `vault.p
 same step, never replacing a file and never touching the bytes (D2); a file that stands for
 several copies keeps the flags of the folder it was first archived from, so a change on another
 copy renames nothing. A `STORE`'s MODSEQ goes into the folder's cached HIGHESTMODSEQ, but only
-while the cache was in step with the server before the write, so the next `CHANGEDSINCE` asks
-for other clients' changes and not for its own, and never skips one made earlier with a smaller
-mod-sequence. A plain delete (`#`) moves the mail to the Trash folder SPECIAL-USE names, writes
+while the cache was in step with the server before the write: when the HIGHESTMODSEQ the
+write's own `SELECT` reports is the cache's, and no sync is part way through the folder. So the
+next `CHANGEDSINCE` asks for other clients' changes and not for its own, and never skips one
+made earlier with a smaller mod-sequence (#176; a `stale` check alone let one through). A plain delete (`#`) moves the mail to the Trash folder SPECIAL-USE names, writes
 it down in the deleted-mail bin (`vault.db`'s `deleted_mail`, vault migration 0009) with the
 Trash UID from `COPYUID`, and puts a copy of the bytes in the vault bin
 (`bin.put_bytes`, #33) when they were cached but never archived; it touches no vault file, and
@@ -1066,9 +1067,19 @@ new labels, so it leaves one view's list and joins the other's at once, and its 
 keeps reading as the server's. Taking it out of the list instead, as #9 did, kept it out after
 the next sweep too, which searches All Mail again only when mail arrives or leaves, and its
 vault copy then read as only copy, which invariant 3 forbids. A flag, as Starred's, is left to
-the next sync, which finds it as a change and renames the vault file to match (D2). The undo's
-own stores are read the same way: one none of whose stores names the message is refused, and
-the row stays as the move left it.
+the next sync, which finds it as a change and renames the vault file to match (D2); a flag
+change made first can't hide it, since a write moves the folder's cached HIGHESTMODSEQ only
+while its own `SELECT` shows the cache in step. The undo's own stores are read the same way:
+one none of whose stores names the message is refused, and the row stays as the move left it.
+
+The rule rests on the server sending the untagged `FETCH` for what a `.SILENT` store changed,
+as Dovecot does; RFC 7162 requires it only of a store with `UNCHANGEDSINCE` (§3.1.3), and
+what Gmail sends for a label store is unobserved. If Gmail sends none, every label move and its
+undo still happens on the server, but reads as the third row: the app says the server changed
+nothing, writes nothing down, and the list trails the server until the next sync. If it sends
+one for flag stores and none for label stores, a move into Starred is confirmed by its flag
+store alone, so its undo takes `\Flagged` away, leaves `\Inbox` off, and says it put the
+message back as it was.
 
 Undo keeps its steps in memory for the run: each one opens its folder read-write, checks the
 UIDVALIDITY the write saw, and re-flags or moves the mail back by the UID the server gave it; a

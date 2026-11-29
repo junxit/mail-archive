@@ -13,8 +13,9 @@ message the user didn't name (D9, invariant 2).
   (:func:`~mail_archive.core.vault.rename_for_flags`, D2) -- for the messages the server said
   it stored, which under CONDSTORE are the ones its untagged ``FETCH`` reported a MODSEQ for
   (:func:`_confirmed`). The ``STORE``'s MODSEQ goes into the folder's cached HIGHESTMODSEQ, but
-  only when the cache was in step with the server before the write, so the next sync asks
-  ``CHANGEDSINCE`` for other clients' changes and not for its own.
+  only when the cache was in step with the server before the write, as the write's own
+  ``SELECT`` reports it, so the next sync asks ``CHANGEDSINCE`` for other clients' changes and
+  not for its own, and never skips one the cache hasn't read.
 - :func:`move_messages` moves mail to another folder. On Gmail a folder other than All Mail,
   Trash or Spam is a view over a label, so a move between two of those is a label change
   (``±X-GM-LABELS``) rather than a move (D2), written down for the messages its stores named,
@@ -65,7 +66,7 @@ from mail_archive.core.body_cache import BodyCache
 from mail_archive.core.db import transaction
 from mail_archive.core.imap import ImapCommandError, ImapError, WritableSession
 from mail_archive.core.listing import SERVER, VAULT
-from mail_archive.core.models import AppendResult, normalize_flags
+from mail_archive.core.models import AppendResult, SelectInfo, normalize_flags
 from mail_archive.core.state import VAULT_SCHEMA
 from mail_archive.core.vault import (
     MAILDIR,
@@ -590,7 +591,7 @@ def change_flags(
     folder, uids = _one_folder(copies)
     added, removed = _one_change(add, remove)
     account = copies[0].account
-    _open(session, folder, copies[0].uidvalidity)
+    opened = _open(session, folder, copies[0].uidvalidity)
     stored: Mapping[int, int] = {}
     try:
         if added:
@@ -609,7 +610,7 @@ def change_flags(
         raise WriteRefused(_NOTHING_STORED)
     kept = tuple(copy.uid for copy in changed)
     now = {copy.uid: (copy.flags | added) - removed for copy in changed}
-    _write_flags(cache, changed, now, stored)
+    _write_flags(cache, changed, now, stored, before=opened.highest_modseq)
     renamed = _rename(vault, vault_db, changed, now)
     return FlagsChanged(
         uids=kept,
@@ -666,18 +667,26 @@ def _write_flags(
     copies: Sequence[ServerCopy],
     now: Mapping[int, frozenset[str]],
     modseqs: Mapping[int, int],
+    *,
+    before: int | None,
 ) -> None:
     """Write new flags to the header cache, so the list shows them without waiting for a sync.
 
     The folder's cached HIGHESTMODSEQ takes the ``STORE``'s greatest MODSEQ, but only while the
-    cache was in step with the server before the write: otherwise another client's change with
-    a smaller mod-sequence would be skipped by the next ``CHANGEDSINCE``.
+    cache was in step with the server before the write: when the HIGHESTMODSEQ the write's own
+    ``SELECT`` reported is the one the cache holds, and no sync is part way through the folder.
+    Otherwise the server has a change the cache hasn't read, such as another client's, or the
+    flag of a Gmail label move, which is left to sync (:func:`_move_by_label`). Its
+    mod-sequence is smaller, so the next sync would take the quick return, and every later
+    ``CHANGEDSINCE`` would start after it: it would never be read.
 
     Args:
         cache: The header cache.
         copies: The messages.
         now: Each UID's flags afterwards.
         modseqs: The MODSEQs the ``STORE`` reported.
+        before: The folder's HIGHESTMODSEQ as the ``SELECT`` before the write reported it, or
+            None when it reported none.
     """
     rows = [
         {"id": copy.row, "flags": json.dumps(sorted(now[copy.uid]))}
@@ -687,11 +696,11 @@ def _write_flags(
     highest = max(modseqs.values()) if modseqs else None
     with transaction(cache):
         cache.executemany("UPDATE server_messages SET flags = :flags WHERE id = :id", rows)
-        if highest is not None:
+        if highest is not None and before is not None:
             cache.execute(
                 "UPDATE folders SET highest_modseq = ? WHERE account = ? AND name = ? "
-                "AND highest_modseq IS NOT NULL AND highest_modseq < ? AND stale = 0",
-                (highest, copies[0].account, copies[0].folder, highest),
+                "AND highest_modseq = ? AND highest_modseq < ? AND stale = 0",
+                (highest, copies[0].account, copies[0].folder, before, highest),
             )
 
 
@@ -949,6 +958,14 @@ def _confirmed(named: Collection[int], *, owed: bool) -> set[int] | None:
     is left as the move left it. Without CONDSTORE nothing is named or owed, so every store took
     every message, as the server's word has it.
 
+    This rests on the server sending the untagged ``FETCH`` for what a ``.SILENT`` store
+    changed, as Dovecot does and RFC 7162's Example 14 shows; the RFCs require it only of a store
+    with ``UNCHANGEDSINCE`` (section 3.1.3), and Gmail's answer is unobserved. A server that
+    sends none makes every message read as **None did**: the move or undo happens on the server,
+    is refused all the same, and the list trails the server until the next sync. One that sends
+    it for flag stores and not label stores confirms a move into Starred by its flag store
+    alone, so its undo takes ``\\Flagged`` away but doesn't put ``\\Inbox`` back.
+
     Args:
         named: The UIDs the server's per-message reply named.
         owed: Whether the server advertises the capability that makes it name them.
@@ -1014,6 +1031,8 @@ def _move_by_label(
 
     A flag, as Starred's, isn't written: the next sync finds it as a change and renames the
     vault file to match (D2), where a flag written now would read to it as no change at all.
+    It finds it because no write moves the cache's HIGHESTMODSEQ past a change the cache hasn't
+    read, a flag change made in between included (:func:`_write_flags`).
 
     Args:
         session: The session, with the folder the rows are synced from open for writing.
@@ -1901,13 +1920,16 @@ def _one_change(add: Iterable[str], remove: Iterable[str]) -> tuple[frozenset[st
     return added, removed
 
 
-def _open(session: WritableSession, folder: str, uidvalidity: int) -> None:
+def _open(session: WritableSession, folder: str, uidvalidity: int) -> SelectInfo:
     """Open a folder read-write, and refuse to write once the server has renumbered it.
 
     Args:
         session: The session.
         folder: The folder.
         uidvalidity: The UIDVALIDITY the caller's UIDs belong to.
+
+    Returns:
+        What the server said about the folder as it opened it, its HIGHESTMODSEQ included.
 
     Raises:
         WriteRefused: If the folder can't be opened read-write, or its UIDVALIDITY has
@@ -1924,3 +1946,4 @@ def _open(session: WritableSession, folder: str, uidvalidity: int) -> None:
             f"the server renumbered {folder} since this mail was listed, so its UIDs may name "
             "other messages now; sync, then try again."
         )
+    return info

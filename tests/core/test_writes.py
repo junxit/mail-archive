@@ -286,6 +286,23 @@ def test_a_stale_cache_keeps_its_modseq(
     assert after == before
 
 
+def test_a_cache_behind_the_server_keeps_its_modseq_and_the_next_sync_catches_up(
+    cache: sqlite3.Connection, server: FakeImapServer, writer: FakeWritableImapSession
+) -> None:
+    """Another client flagged message 2 since the sync, so the HIGHESTMODSEQ the write's SELECT
+    reports isn't the cache's: the cache is behind, though no sync has marked it stale. The
+    STORE's MODSEQ isn't written, so the next sync asks CHANGEDSINCE what the cache last read,
+    and the other client's flag arrives; written, it would have been skipped for good (#176)."""
+    server.set_flags("INBOX", 2, ["\\Flagged"])
+    (before,) = cache.execute("SELECT highest_modseq FROM folders WHERE name = 'INBOX'").fetchone()
+    change_flags(writer, cache, copies(cache), add={"\\Seen"})
+    (after,) = cache.execute("SELECT highest_modseq FROM folders WHERE name = 'INBOX'").fetchone()
+    assert after == before
+    sync(server, cache)
+    assert flags_in_cache(cache, 2) == {"\\Flagged"}
+    assert flags_in_cache(cache, 1) == {"\\Seen"}
+
+
 def test_a_flag_change_on_a_shared_file_renames_nothing(
     cache: sqlite3.Connection,
     server: FakeImapServer,
