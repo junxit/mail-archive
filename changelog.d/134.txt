@@ -1,6 +1,6 @@
 - Added: a long conversation's scroll bar stands for all its messages: the thumb's size is the share in view, its place where they are among them (#134)
 - Added: dragging the thumb, or clicking the bar, takes the view to the messages at that place in one move, with no more cards shown than before (#134)
 - Fixed: a step, a move of the bar or a scroll that changes the cards shown draws its first frame with them about in place, not at the old scroll (#134)
-- Added: Pilot tests cover the thumb's size and place, drags to either end, a click, a read after a drag, and steps' and scrolls' first frames (#134)
+- Added: Pilot tests cover the thumb's size and place, drags, seeded clicks, reads with other messages, and steps' and scrolls' first frames (#134)
 - Added: a benchmark times each move of the thumb through a 300-message conversation, with no callback over 50 ms, in CI's bench job (#134)
 - Changed: docs/PLAN.md §6.1, README.md and the reader's and thread view's docstrings say how the scroll bar stands for a conversation (#134)

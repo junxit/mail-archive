@@ -336,18 +336,27 @@ class ThreadView(Vertical):
     """
 
     def __init__(
-        self, *, glyphs: Glyphs = UNICODE, tz: tzinfo | None = None, **options: Any
+        self,
+        *,
+        glyphs: Glyphs = UNICODE,
+        tz: tzinfo | None = None,
+        changed: Callable[[], object] | None = None,
+        **options: Any,
     ) -> None:
         """Make an empty view.
 
         Args:
             glyphs: The glyph set.
             tz: The zone dates are shown in; None for the local one.
+            changed: Called each time the cards shown or the messages change, before they are
+                laid out again: as for the reader's scroll bar, which stands for them, to be
+                drawn again (#134).
             **options: Textual's widget options.
         """
         super().__init__(**options)
         self.glyphs = glyphs
         self._tz = tz
+        self._changed = changed
         self.rows: list[Row] = []
         self.cards: list[MessageCard] = []
         self.first = 0
@@ -568,13 +577,16 @@ class ThreadView(Vertical):
             self.mount(card, before=before, after=after)
 
     def _draw_lines(self) -> None:
-        """Say how many messages there are above the cards shown and below them, if any."""
+        """Say how many messages there are above the cards shown and below them, if any, as
+        each change of the cards shown or of the messages does; and say they changed."""
         above = self.first
         below = len(self.rows) - self.first - len(self.cards)
         self._above.update(Text(f"{count(above, 'more message')} above", style="dim italic"))
         self._above.display = above > 0
         self._below.update(Text(f"{count(below, 'more message')} below", style="dim italic"))
         self._below.display = below > 0
+        if self._changed is not None:
+            self._changed()
 
     def update(self, rows: Sequence[Row], current: int) -> None:
         """Show the same messages' rows again, as with other states, in their cards: only the
@@ -707,6 +719,7 @@ class ConversationBar(ScrollBar):
         # Where a drag of the thumb began: the mouse's row on the screen, the thumb's place along
         # the bar, and how many rows it travels; None while the bar is Textual's own.
         self._grab: tuple[float, float, float] | None = None
+        self._moved = False  # Whether the drag has left the row it began on.
         self._pressed = 0  # The row of the bar the mouse was last pressed on.
 
     def _render_bar(self, scrollbar_style: Style) -> RenderableType:
@@ -738,6 +751,7 @@ class ConversationBar(ScrollBar):
     def _on_mouse_capture(self, event: events.MouseCapture) -> None:
         """Note where a drag of the thumb begins; Textual's handler, next, grabs the thumb."""
         span = self.drawn
+        self._moved = False
         if span is None:
             self._grab = None
         else:
@@ -750,16 +764,18 @@ class ConversationBar(ScrollBar):
     def _on_mouse_move(self, event: events.MouseMove) -> None:
         """Take the view to where the thumb is dragged: as far along the bar as the mouse has
         moved since the drag began, and to an end of the conversation once the mouse reaches
-        that end of the bar, since a thumb's top can be a fraction of a row from the cell the
-        mouse grabbed it by. While the bar is Textual's own, Textual's handler, next, scrolls
-        as for any scroll bar."""
+        that end of the bar from another row, since a thumb's top can be a fraction of a row
+        from the cell the mouse grabbed it by; a drag that has yet to leave that end's row keeps
+        its place. While the bar is Textual's own, Textual's handler, next, scrolls as for any
+        scroll bar."""
         if not self.grabbed or self._grab is None or self.drawn is None:
             return
         began, place, room = self._grab
         y = event.pointer_screen_y
-        if y < began and y < self.region.y + 1:
+        self._moved = self._moved or int(y) != int(began)
+        if y < self.region.y + 1 and (y < began or self._moved):
             self._go_to(0.0)
-        elif y > began and y >= self.region.bottom - 1:
+        elif y >= self.region.bottom - 1 and (y > began or self._moved):
             self._go_to(1.0)
         elif room > 0:
             self._go_to(place + (y - began) / room)

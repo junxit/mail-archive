@@ -10,6 +10,7 @@ conversations of 300 and 100 messages, whose cards are all as tall.
 
 import dataclasses
 import math
+import random
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -335,6 +336,129 @@ async def test_a_read_of_the_mail_after_a_drag_keeps_the_messages_in_view(
         kept = view.card(card.row)
         assert kept is not None and below_top(app, kept) == offset
         assert view.current == LONG - 2 and view.current_card is None  # The newest, not shown.
+
+
+async def test_each_click_draws_the_thumb_where_it_took_the_view(long_mailbox: Backends) -> None:
+    """Clicked at 80 rows in a seeded order, the bar draws its thumb at the row clicked each
+    time, for where the click took the view: a move whose cards lay out to the scroll and the
+    height the last ones did changes nothing Textual draws the bar again for, so the thread view
+    has it drawn again whenever its cards change (6 of these 80 clicks left the thumb behind)."""
+    app = app_of(long_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        await opened(pilot, conversation_at(app, LONG))
+        reader, bar = app.query_one(ReaderPane), bar_of(app)
+        last = bar.size.height - 1
+        order = random.Random(134)  # noqa: S311 - test data, not secrets
+        behind = []
+        for _ in range(80):
+            row = order.randrange(0, last + 1)
+            await pilot.click(bar, offset=(0, row))
+            await settle(pilot)
+            if row not in thumb(app) or bar.drawn != reader._span():
+                behind.append((row, thumb(app), bar.drawn, reader._span()))
+        assert not behind, behind
+
+
+async def test_a_read_of_the_mail_with_other_messages_draws_the_bar_for_them(
+    long_mailbox: Backends,
+) -> None:
+    """Dragged to the middle, then read again with the 100 oldest messages gone, and again with
+    one more than at first, as a sync could find them, the bar is drawn for the messages the
+    view then shows, 200 and then 301, though the view keeps the card in view where it was
+    (#165), so that it doesn't scroll."""
+    app = app_of(long_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        await opened(pilot, conversation_at(app, LONG))
+        reader, bar = app.query_one(ReaderPane), bar_of(app)
+        await drag(pilot, bar.size.height - 1, bar.size.height // 2)
+        assert reader.row is not None
+        row = reader.row
+        members = [dataclasses.replace(each) for each in reader.members]  # Oldest first.
+        newest = members[-1]
+        one_more = dataclasses.replace(newest, id=newest.id + 100_000)
+        for shown, edges in (
+            (members[100:], row.members[100:]),
+            ([*members, one_more], (*row.members, row.members[-1])),
+        ):
+            again = dataclasses.replace(row, members=edges)
+            reader.show_conversation(again)
+            await reader.show_thread(again, shown)
+            await settle(pilot)
+            assert bar.drawn is not None and bar.drawn == reader._span(), bar.drawn
+            assert bar.drawn.total == len(shown)
+
+
+async def test_a_read_of_the_mail_right_after_a_jump_ahead_keeps_the_text_in_view(
+    long_mailbox: Backends,
+) -> None:
+    """Scrolled up to where the view shows cards above, which jumps ahead to where the text in
+    view will be before they are laid out, then read again with one message fewer in the frame
+    that follows, the view keeps that text where it was: what is in view is the place still to
+    be put back, not the new scroll against the cards' old layout."""
+    app = app_of(long_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        await opened(pilot, conversation_at(app, LONG))
+        reader, view, bar = app.query_one(ReaderPane), thread_view(app), bar_of(app)
+        await drag(pilot, bar.size.height - 1, bar.size.height // 2)
+        screen = reader.scrollable_content_region.height
+        top = round(reader.scroll_y) - screen
+        for _ in range(40):  # Up a screen at a time till the next one shows cards above.
+            y = reader._content_y(view)
+            assert y is not None
+            if view.first > 0 and y > top - screen:
+                break
+            reader.scroll_to(y=top, animate=False, immediate=True)
+            await settle(pilot)
+            top = round(reader.scroll_y) - screen
+        reader.scroll_to(y=top, animate=False, immediate=True)
+        seen = next(card for card in view.cards if below_top(app, card) >= 0)
+        message, offset = seen.row, below_top(app, seen)  # Its card can take another message.
+        first = view.first
+        reader._cover()  # As its callback after this frame runs: cards above, the jump ahead.
+        assert view.first < first
+        assert reader.row is not None
+        again = dataclasses.replace(reader.row, members=reader.row.members[:-1])
+        members = [dataclasses.replace(each) for each in reader.members][:-1]  # Newest gone.
+        reader.show_conversation(again)
+        await reader.show_thread(again, members)
+        await settle(pilot)
+        kept = view.card(message)
+        assert kept is not None, message
+        assert below_top(app, kept) == offset, (offset, below_top(app, kept))
+
+
+async def test_a_drag_back_to_the_bars_end_row_reaches_that_end(long_mailbox: Backends) -> None:
+    """Grabbed on the bar's first row a little way down the conversation, where the thumb is
+    still drawn there, dragged down and back up to that row, the thumb takes the view to the top,
+    as a drag from lower down does; and grabbed on the last row a little way up, dragged up and
+    back down to it, to the end."""
+    app = app_of(long_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        await opened(pilot, conversation_at(app, LONG))
+        reader, view, bar = app.query_one(ReaderPane), thread_view(app), bar_of(app)
+        last = bar.size.height - 1
+        for end, back, rows in ((0, 3, 30), (last, last - 3, -6)):
+            await pilot.click(bar, offset=(0, end))
+            await settle(pilot)
+            reader.scroll_to(y=reader.scroll_y + rows, animate=False, immediate=True)
+            await settle(pilot)
+            assert end in thumb(app) and 0 < reader.scroll_y < reader.max_scroll_y, thumb(app)
+            await pilot.mouse_down(bar, offset=(0, end))
+            await pilot.hover(bar, offset=(0, back))
+            await settle(pilot)
+            await pilot.hover(bar, offset=(0, end))
+            await settle(pilot)
+            await pilot.mouse_up(bar, offset=(0, end))
+            await settle(pilot)
+            if end == 0:
+                assert view.first == 0 and reader.scroll_y == 0
+            else:
+                assert view.first + len(view.cards) == LONG
+                assert reader.scroll_y == reader.max_scroll_y
 
 
 async def test_a_step_that_shows_cards_above_draws_its_first_frame_in_place(

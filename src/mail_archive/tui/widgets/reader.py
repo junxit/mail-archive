@@ -227,7 +227,9 @@ class ReaderPane(VerticalScroll):
         yield body
         yield Static(Text(), id="reader-links")
         yield Static(Text(), id="reader-attachments")
-        thread = ThreadView(glyphs=self.glyphs, tz=self._tz, id="reader-thread")
+        thread = ThreadView(
+            glyphs=self.glyphs, tz=self._tz, changed=self._redraw_bar, id="reader-thread"
+        )
         thread.display = False
         self._thread_view = thread
         yield thread
@@ -404,14 +406,27 @@ class ReaderPane(VerticalScroll):
             self._cover_later()
 
     def _card_in_view(self) -> tuple[tuple[int, int], int] | None:
-        """The card held in view, else the first card in view: its message, and how far its
-        top is below the view's."""
+        """The card held in view, else the card of the text still to be put back in view, else
+        the first card in view: its message, and how far its top is below the view's.
+
+        Text still to be put back (:meth:`keep_place`, :meth:`_go`) says where it is to be, not
+        where the view is: the view can have jumped ahead to about there before the cards are
+        laid out again (#134), so that their layout doesn't yet say what is in view.
+        """
+        pending = self._anchor if self._held is None else None
+        if pending is not None and pending[0].is_attached:
+            widget, offset = pending
+            card = _card_of(widget)
+            if card is None:
+                return None
+            if widget is not card:  # Where it is in its card, which the change didn't move.
+                y, within = self._content_y(card), self._content_y(widget)
+                if y is None or within is None:
+                    return None
+                offset -= within - y
+            return (card.row.kind, card.row.id), offset
         found = self._held or self._in_view()
-        if found is None:
-            return None
-        card = next(
-            (each for each in found[0].ancestors_with_self if isinstance(each, MessageCard)), None
-        )
+        card = _card_of(found[0]) if found is not None else None
         y = self._content_y(card) if card is not None else None
         if card is None or y is None:
             return None
@@ -704,9 +719,7 @@ class ReaderPane(VerticalScroll):
         if measured is None or anchor is None:
             return
         widget, offset = anchor
-        card = next(
-            (each for each in widget.ancestors_with_self if isinstance(each, MessageCard)), None
-        )
+        card = _card_of(widget)
         if card is None or card not in view.cards:
             return
         # Where the text is in its card, which the cards shown and hidden around it don't
@@ -814,6 +827,17 @@ class ReaderPane(VerticalScroll):
             self._vertical_scrollbar = bar
             self.app._start_widget(self, bar)  # As Textual's own property starts its bars.
         return self._vertical_scrollbar
+
+    def _redraw_bar(self) -> None:
+        """Have the scroll bar drawn again in the next frame, once the thread view's cards or
+        messages, which its thumb stands for, have changed and are laid out again.
+
+        Textual draws a bar again only as the scroll, the height of what the pane holds, a
+        grab or the mouse over it changes: a move, or a read of the mail, whose cards lay out
+        to the scroll and the height the last ones did changes none of them.
+        """
+        if self._vertical_scrollbar is not None:
+            self._vertical_scrollbar.refresh()
 
     def _span(self) -> Span | None:
         """Where the view is among a long conversation's messages, for the scroll bar to stand
@@ -1261,6 +1285,13 @@ class ReaderPane(VerticalScroll):
 def _card_y(card: MessageCard) -> int:
     """Where a card's top is in the thread view's layout, for finding a row's card (#134)."""
     return card.virtual_region.y
+
+
+def _card_of(widget: Widget) -> MessageCard | None:
+    """The card a widget is in, or is; None for one in no card, such as the headers."""
+    return next(
+        (each for each in widget.ancestors_with_self if isinstance(each, MessageCard)), None
+    )
 
 
 def _problem_text(problem: Problem) -> Text:

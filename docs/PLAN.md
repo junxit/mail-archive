@@ -1404,14 +1404,17 @@ message from a label folder only removes the label, so the mail stays in All Mai
   - **Scroll bar (#134).** For a conversation of more than 21 messages, the reader's scroll
     bar stands for all of them, not for the cards shown (`ConversationBar`, in Textual's bar's
     place): its thumb's size is the share of the messages in view, a row at least, and its
-    place is where they are among them, as the cards in view say each time it is drawn.
-    Dragging the thumb, or clicking the bar, which puts the thumb's middle there, takes the view
-    to the message at that place, as far into its card as the place says, in one move: where
-    the cards shown are those the view there would show, it scrolls there; else it shows the
-    21 around the message, as at first, rather than 5 more at a time, and keeps as they are the
-    cards of the messages those share with the cards shown. A drag that reaches the bar's first
-    or last row goes to that end. The view goes once a frame at most, to the last place asked
-    for, and isn't held there, so a read of the mail keeps what is in view.
+    place is where they are among them, as the cards in view say each time it is drawn: as the
+    view scrolls, as what the pane holds grows or shrinks, and as the cards shown or the
+    messages change, which can leave both as they were. Dragging the thumb, or clicking the
+    bar, which puts the thumb's middle there, takes the view to the message at that place, as
+    far into its card as the place says, in one move: where the cards shown are those the view
+    there would show, it scrolls there; else it shows the 21 around the message, as at first,
+    rather than 5 more at a time, and keeps as they are the cards of the messages those share
+    with the cards shown. A drag that reaches the bar's first or last row from another row goes
+    to that end. The view goes once a frame at most, to the last place asked for, and isn't
+    held there, so a read of the mail keeps what is in view: while the view is still to be put
+    in place, what is in view is the text it is to put back.
     The mouse wheel and the keys scroll as before, and a conversation of 21 at most, which has
     a card for each message, has Textual's own bar. Textual draws the frame that lays out
     changed cards before the view can be put in place, after it: so a move of the thumb, a
