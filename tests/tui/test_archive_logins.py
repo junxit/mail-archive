@@ -23,7 +23,7 @@ from textual.pilot import Pilot
 
 from mail_archive.config import Account, Config
 from mail_archive.core.imap import ImapSession
-from mail_archive.core.logins import LoginRefused
+from mail_archive.core.logins import REREAD_AFTER, LoginRefused
 from mail_archive.core.vault import open_vault
 from mail_archive.credentials import CredentialError
 from mail_archive.demo import MIN_SIZE
@@ -34,7 +34,7 @@ from mail_archive.tui.archiving import ArchiveRequest
 from mail_archive.tui.widgets.sidebar import AllInboxes, Sidebar
 from mail_archive.tui.work import Job, Reporter
 from tests.conftest import DEMO_SEED
-from tests.core.test_logins import candidates
+from tests.core.test_logins import Clock, candidates
 from tests.tui.helpers import SIZE, app_on, config_of, settle
 from tests.tui.test_actions import Recorder, to_folder, vault_rows
 from tests.tui.test_live import (
@@ -197,12 +197,14 @@ async def test_the_next_archive_logs_in_once_the_refusal_is_over(
     demo: DemoMailbox, how: str
 ) -> None:
     """While work's login is refused, e archives nothing of work's. Once ctrl+r's sweep logs in,
-    as once the provider lets the account in again, or once the keychain's password changes, the
-    next e logs in once, with the password that works, and archives work's INBOX (#151).
+    as once the provider lets the account in again, or once the keychain's password changes and
+    the last read's wait is over (#152), the next e logs in once, with the password that works,
+    and archives work's INBOX (#151).
 
     The app runs without live updates, so every login here is one the archive or ctrl+r made."""
-    logins = Logins(demo, refused="work")
+    logins, clock = Logins(demo, refused="work"), Clock()
     app = app_on(demo, backends=logins.backends())
+    app.logins.refused.clock = clock
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot)
         rows = len(vault_rows(demo, "work"))
@@ -221,6 +223,7 @@ async def test_the_next_archive_logs_in_once_the_refusal_is_over(
             assert "work" not in app.logins.refused
         else:
             logins.passwords["work"] = CHANGED  # The keychain has the new password.
+            clock.advance(REREAD_AFTER)
         tried = len(logins.tried("work"))
         await pilot.press("e")
         said = await archive_ended(pilot, app)

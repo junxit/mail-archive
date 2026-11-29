@@ -343,8 +343,12 @@ The TUI:
   notification says so once, and the status bar names the account. Syncs on their own then pass
   the account over without logging in, so that a provider that locks accounts after failed
   logins isn't given more. Each still reads the password, from the keychain or the
-  `password_cmd`, logging in to nothing, and logs in once it differs from the one refused.
-  `ctrl+r` tries the account again at once. Once a login works, the account is watched again.
+  `password_cmd`, logging in to nothing, and logs in once it differs from the one refused. A
+  read that finds the refused password stands for 30 seconds: messages opened one after
+  another, a conversation's too, read it once rather than once each, and a password you change
+  outside the TUI is tried by the first login once those 30 seconds are over. `ctrl+r` reads it
+  and tries the account again at once, and adding an account has the next login read it again
+  too. Once a login works, the account is watched again.
   Opening mail doesn't log in with the refused password either: a message that is only on the
   server says the login was refused and that `ctrl+r` tries again, while archived mail, and
   mail the TUI keeps from an earlier fetch, open as ever. Nor does `e`: an account whose login

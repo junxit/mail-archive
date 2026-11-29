@@ -40,6 +40,7 @@ from mail_archive.core.imap import (
 )
 from mail_archive.core.listing import SERVER
 from mail_archive.core.live import Watching
+from mail_archive.core.logins import REREAD_AFTER
 from mail_archive.core.opening import Origin
 from mail_archive.core.state import Place
 from mail_archive.core.sync import LOCK_DIR
@@ -55,7 +56,7 @@ from mail_archive.tui.widgets.reader import ReaderPane
 from mail_archive.tui.widgets.status_bar import StatusBar
 from mail_archive.tui.work import Job
 from tests.conftest import DEMO_SEED
-from tests.core.test_logins import candidates
+from tests.core.test_logins import Clock, candidates
 from tests.messages import note
 from tests.tui.helpers import SIZE, app_on, screen_text, settle
 
@@ -350,6 +351,7 @@ class Logins:
         self.hold: Callable[[Account], None] | None = None
         self._lock = threading.Lock()
         self._tried: list[tuple[str, str]] = []
+        self._reads: list[str] = []
 
     def backends(self) -> Backends:
         """The demo's backends, with these logins."""
@@ -358,8 +360,15 @@ class Logins:
         )
 
     def read(self, account: Account) -> str:
-        """Read an account's password, as from the keychain."""
+        """Read an account's password, as from the keychain, counting the reads (#152)."""
+        with self._lock:
+            self._reads.append(account.id)
         return self.passwords.get(account.id, TAKEN)
+
+    def reads(self, account: str) -> int:
+        """How many times an account's password has been read."""
+        with self._lock:
+            return self._reads.count(account)
 
     def open_session(self, account: Account, *, password: str | None = None) -> ImapSession:
         """Log in with a password, the account's own by default, or refuse it."""
@@ -466,6 +475,50 @@ async def test_ctrl_r_tries_a_refused_login_again(demo: DemoMailbox) -> None:
         assert len(refusals(app)) == 2
 
 
+async def test_ctrl_r_reads_a_refused_password_again_while_its_last_read_stands(
+    demo: DemoMailbox,
+) -> None:
+    """While the last read of work's refused password stands, an automatic sync passes work
+    over without reading it, but ctrl+r reads it again and tries the login: refused once more,
+    it is said again (#152)."""
+    logins, clock = Logins(demo, refused="work"), Clock()
+    app = live_app(demo, backends=logins.backends())
+    app.logins.refused.clock = clock
+    async with app.run_test(size=SIZE) as pilot:
+        await refused(app)
+        reads = logins.reads("work")
+        assert app.start_sync(app.config.accounts, automatic=True)  # As every sync_minutes.
+        await until(lambda: "sync" not in app.jobs, "the automatic sync")
+        assert logins.reads("work") == reads and logins.tried("work") == [REFUSED]
+        await pilot.press("ctrl+r")
+        await until(lambda: "sync" not in app.jobs, "ctrl+r's sync")
+        await pilot.pause()
+        assert logins.reads("work") == reads + 1
+        assert logins.tried("work") == [REFUSED, REFUSED]
+        assert refusals(app) == [WORK_REFUSED, WORK_REFUSED]
+
+
+async def test_an_account_added_again_has_its_password_read_at_once(demo: DemoMailbox) -> None:
+    """Adding an account reads the config again, which can change where a password comes from,
+    as adding work again does, once another terminal has removed it: so work's next login reads
+    its password at once, though the wait since its last read isn't over, and tries the one the
+    keychain has now (#152)."""
+    logins, clock = Logins(demo, refused="work"), Clock()
+    app = live_app(demo, backends=logins.backends())
+    app.logins.refused.clock = clock
+    async with app.run_test(size=SIZE):
+        status = await refused(app)
+        logins.passwords["work"] = CHANGED  # Changed outside, within the last read's wait.
+        assert app.start_sync(app.config.accounts, automatic=True)
+        await until(lambda: "sync" not in app.jobs, "the automatic sync")
+        assert logins.tried("work") == [REFUSED]  # Passed over, from the last read.
+        (work,) = remove(demo, "work")  # As account remove does, in another terminal.
+        await add(app, work)
+        assert app.start_sync(app.config.accounts, automatic=True)
+        await until(lambda: status.live == "live", "work watched again")
+        assert logins.tried("work") == [REFUSED, CHANGED] and "work" not in app.logins.refused
+
+
 @pytest.mark.parametrize(
     ("name", "said"),
     [
@@ -501,15 +554,17 @@ async def test_a_long_names_refusal_leaves_the_key_hints_their_room(
 async def test_a_changed_password_is_tried_and_neither_reaches_the_log(
     demo: DemoMailbox, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Once work's password changes, the next periodic sync logs in with the new one, which
-    the server takes, and work is watched again; no log record holds either password, or a
-    digest of either, keyed or not (D16)."""
+    """Once work's password changes, the first periodic sync once the wait since the last read
+    is over logs in with the new one, which the server takes, and work is watched again; no log
+    record holds either password, or a digest of either, keyed or not (D16, #152)."""
     caplog.set_level(logging.DEBUG)
-    logins = Logins(demo, refused="work")
+    logins, clock = Logins(demo, refused="work"), Clock()
     app = live_app(demo, sync_seconds=0.3, backends=logins.backends())
+    app.logins.refused.clock = clock
     async with app.run_test(size=SIZE):
         status = await refused(app)
         logins.passwords["work"] = CHANGED
+        clock.advance(REREAD_AFTER)
         await until(lambda: status.live == "live", "work watched again")
         assert logins.tried("work") == [REFUSED, CHANGED]
     shown = candidates(app.logins.refused, REFUSED) + candidates(app.logins.refused, CHANGED)

@@ -27,6 +27,9 @@
   the automatic syncs no longer log in to the account, until its password changes: each reads
   the password, as a sync does, but logs in only with another one than the server refused, so
   an account with no connection to borrow is passed over. ``ctrl+r`` tries the account again.
+  A read that finds the refused password stands for the logins after it for half a minute,
+  which read nothing (#152); ``ctrl+r`` reads it anyway, and the app forgets the reads as it
+  reads its config again, as an account added has it do.
   The refusal is said once, in a notification that says ``ctrl+r`` tries again; the watcher
   waits meanwhile, and watches again once a sweep's login works.
 - **The reader's logins (#125)** go through the same one, the app's :class:`Logins`, which it
