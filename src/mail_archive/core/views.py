@@ -20,6 +20,16 @@ letter case. Its query, as typed, which must parse when it is saved
 read, says why when it runs. Both are the user's text, but a vault can come from elsewhere, so
 the TUI draws them through ``safe_line()``, as Rich ``Text`` (D20).
 
+**Unique names (#135).** Two names are one view's when they differ only in letter case, in any
+script, or in how an accent is encoded: ``Äpfel`` and ``äpfel``, or ``é`` composed and
+decomposed. A name is kept as typed; only the comparison folds (:func:`_folded`). SQLite's
+``NOCASE`` folds ASCII letters alone, so the rule isn't in the schema (vault migration 0010):
+:func:`add_view` and :func:`change_view` compare the name with every other view's inside the
+write transaction that saves it, which holds ``vault.db``'s write lock from its start, so no
+other writer can save a name between the look and the write. Views that already clash, as a
+``vault.db`` an earlier release wrote can hold, are kept as they are; only a new clash is
+refused.
+
 Nothing here imports Textual (D6).
 
 Typical usage example:
@@ -31,6 +41,7 @@ Typical usage example:
 """
 
 import sqlite3
+import unicodedata
 from dataclasses import dataclass
 
 from mail_archive.core.db import transaction
@@ -119,17 +130,13 @@ def add_view(vault_db: sqlite3.Connection, name: str, query: str) -> View:
 
     Raises:
         ViewError: If it can't be saved as given (:func:`check_view`), or another view has the
-            name.
+            name, in any letter case.
         sqlite3.Error: If ``vault.db`` can't be written.
     """
     name, query = check_view(name, query)
-    try:
-        with transaction(vault_db):
-            cursor = vault_db.execute(
-                "INSERT INTO views (name, query) VALUES (?, ?)", (name, query)
-            )
-    except sqlite3.IntegrityError:
-        raise ViewError(f'There is a view called "{name}" already.') from None
+    with transaction(vault_db):
+        _refuse_a_taken_name(vault_db, name)
+        cursor = vault_db.execute("INSERT INTO views (name, query) VALUES (?, ?)", (name, query))
     return View(cursor.lastrowid or 0, name, query)  # An INSERT always gives a row id.
 
 
@@ -146,20 +153,22 @@ def change_view(vault_db: sqlite3.Connection, view_id: int, name: str, query: st
         The view as saved.
 
     Raises:
-        ViewError: If it can't be saved as given, another view has the name, or it is gone, as
-            when another window deleted it.
+        ViewError: If it can't be saved as given, another view has the name in any letter case,
+            or it is gone, as when another window deleted it. A view that keeps its name exactly
+            as it is, as when only its query changes, isn't refused for it, even where that name
+            already clashes with another view's.
         sqlite3.Error: If ``vault.db`` can't be written.
     """
     name, query = check_view(name, query)
-    try:
-        with transaction(vault_db):
-            cursor = vault_db.execute(
-                "UPDATE views SET name = ?, query = ? WHERE id = ?", (name, query, view_id)
-            )
-    except sqlite3.IntegrityError:
-        raise ViewError(f'There is a view called "{name}" already.') from None
-    if cursor.rowcount == 0:
-        raise ViewError("That view is gone: it was deleted elsewhere.")
+    with transaction(vault_db):
+        row = vault_db.execute("SELECT name FROM views WHERE id = ?", (view_id,)).fetchone()
+        if row is None:
+            raise ViewError("That view is gone: it was deleted elsewhere.")
+        if name != row[0]:
+            _refuse_a_taken_name(vault_db, name, view_id)
+        vault_db.execute(
+            "UPDATE views SET name = ?, query = ? WHERE id = ?", (name, query, view_id)
+        )
     return View(view_id, name, query)
 
 
@@ -179,3 +188,45 @@ def delete_view(vault_db: sqlite3.Connection, view_id: int) -> bool:
     with transaction(vault_db):
         cursor = vault_db.execute("DELETE FROM views WHERE id = ?", (view_id,))
     return cursor.rowcount > 0
+
+
+def _folded(name: str) -> str:
+    """Fold a view's name for comparing: two names that fold alike are one view's.
+
+    This is its canonical caseless form (the Unicode Standard, section 3.13): decomposed (NFD),
+    casefolded, then decomposed again, since casefolding can leave a string out of its normal
+    form. So letter case doesn't count, in any script, nor whether an accent is composed or
+    decomposed; and casefolding is full, so ``Straße`` and ``STRASSE`` are one name too.
+    Folder names fold so as well (:func:`~mail_archive.core.vault.fold_key`), and also drop
+    the format characters HFS+ ignores; a view's name keeps them, since a zero-width joiner
+    or non-joiner changes what the sidebar shows.
+
+    Args:
+        name: The name.
+
+    Returns:
+        Its folded form, only ever compared, never stored.
+    """
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold())
+
+
+def _refuse_a_taken_name(
+    vault_db: sqlite3.Connection, name: str, view_id: int | None = None
+) -> None:
+    """Refuse a name if another view has it, in any letter case (:func:`_folded`).
+
+    Call it inside the write transaction that saves the name: no other connection can then
+    save one like it between this look and that write. Every name is read, as views are few.
+
+    Args:
+        vault_db: ``vault.db``'s own connection, in a write transaction.
+        name: The name to save, checked (:func:`check_view`).
+        view_id: The view that is to have it, which isn't another; None for a new view.
+
+    Raises:
+        ViewError: If another view has the name.
+    """
+    folded = _folded(name)
+    others = vault_db.execute("SELECT name FROM views WHERE id IS NOT ?", (view_id,)).fetchall()
+    if any(_folded(other) == folded for (other,) in others):
+        raise ViewError(f'There is a view called "{name}" already.')

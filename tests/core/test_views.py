@@ -1,6 +1,8 @@
 """Saved views (#12): named queries kept in vault.db, so they survive a restart and travel with
-the vault, with the defaults a new vault.db starts with."""
+the vault, with the defaults a new vault.db starts with; their names unique ignoring letter case
+in any script (#135)."""
 
+import re
 import shutil
 import sqlite3
 from collections.abc import Iterator
@@ -9,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from mail_archive.core.db import CACHE, VAULT, connect, load_migrations, migrate
+from mail_archive.core.db import CACHE, VAULT, connect, load_migrations, migrate, schema_version
 from mail_archive.core.state import attach_vault
 from mail_archive.core.vault import Vault, open_vault
 from mail_archive.core.views import (
@@ -163,3 +165,182 @@ def test_the_views_migration_adds_the_defaults_to_an_existing_vault_db(tmp_path:
         tables = {row[0] for row in vault_db.execute("SELECT name FROM sqlite_schema")}
         assert "views" not in tables
         assert vault_db.execute("SELECT account FROM retired_accounts").fetchall() == [("old",)]
+
+
+# --- Names unique ignoring letter case in any script (#135) -------------------------------------
+
+#: A capital and a small a with a diaeresis, each one code point.
+CAPITAL_A_UMLAUT, SMALL_A_UMLAUT = chr(0x00C4), chr(0x00E4)
+#: An e acute composed, one code point (U+00E9), and decomposed: an e, then a combining acute
+#: accent (U+0301).
+COMPOSED_E_ACUTE, DECOMPOSED_E_ACUTE = chr(0x00E9), "e" + chr(0x0301)
+#: "Apfel" with a capital A umlaut, which the tests save first.
+APFEL = CAPITAL_A_UMLAUT + "pfel"
+#: The defaults' names.
+DEFAULT_NAMES = [name for name, _ in DEFAULTS]
+
+
+def spelled(*code_points: int) -> str:
+    """Spell a word from its code points, so that no letter's script is in doubt."""
+    return "".join(map(chr, code_points))
+
+
+def names_in(vault_db: sqlite3.Connection) -> list[str]:
+    """Read the views' names from vault.db, in their order."""
+    return [row[0] for row in vault_db.execute("SELECT name FROM views ORDER BY id")]
+
+
+def starred_in(vault_db: sqlite3.Connection) -> int:
+    """Find the default view Starred."""
+    return vault_db.execute("SELECT id FROM views WHERE name = 'Starred'").fetchone()[0]
+
+
+def view_names_migration() -> int:
+    """Find the number of the vault migration that leaves views' names to core/views.py."""
+    return next(each.number for each in load_migrations(VAULT) if each.name == "view_names")
+
+
+@pytest.mark.parametrize(
+    ("saved", "again"),
+    [
+        (APFEL, SMALL_A_UMLAUT + "pfel"),
+        (chr(0x00C9) + "mile", COMPOSED_E_ACUTE + "mile"),
+        # Greek: "odos" in capitals, then in small letters, which end in a final sigma.
+        (spelled(0x039F, 0x0394, 0x039F, 0x03A3), spelled(0x03BF, 0x03B4, 0x03BF, 0x03C2)),
+        # Cyrillic: "pisma", then in capitals.
+        (
+            spelled(0x041F, 0x0438, 0x0441, 0x044C, 0x043C, 0x0430),
+            spelled(0x041F, 0x0418, 0x0421, 0x042C, 0x041C, 0x0410),
+        ),
+        # German's sharp s, which casefold() folds to ss, as capitals spell it.
+        ("Stra" + chr(0x00DF) + "e", "STRASSE"),
+    ],
+    ids=["umlaut", "acute", "greek", "cyrillic", "sharp-s"],
+)
+def test_a_name_another_view_has_in_another_case_is_refused_in_any_script(
+    vault: Vault, saved: str, again: str
+) -> None:
+    """With a view named Äpfel, saving one named äpfel is refused, as starred is beside Starred;
+    so in any script, a final sigma and the sharp s too. The view saved keeps its name as
+    typed."""
+    with closing(vault.open_db()) as vault_db:
+        add_view(vault_db, saved, "from:me")
+        clash = re.escape(f'There is a view called "{again}" already.')
+        with pytest.raises(ViewError, match=clash):
+            add_view(vault_db, again, "is:unread")
+        assert names_in(vault_db) == [*DEFAULT_NAMES, saved]
+
+
+@pytest.mark.parametrize(
+    "renamed", [CAPITAL_A_UMLAUT + "PFEL", SMALL_A_UMLAUT + "PFEL"], ids=["capitals", "small-a"]
+)
+def test_renaming_another_view_to_a_name_in_another_case_is_refused(
+    vault: Vault, renamed: str
+) -> None:
+    """With a view named Äpfel, renaming Starred to ÄPFEL is refused, and to äPFEL, which
+    SQLite's NOCASE, folding ASCII letters alone, took for another name. Äpfel itself can take
+    either."""
+    with closing(vault.open_db()) as vault_db:
+        apfel = add_view(vault_db, APFEL, "from:me")
+        clash = re.escape(f'There is a view called "{renamed}" already.')
+        with pytest.raises(ViewError, match=clash):
+            change_view(vault_db, starred_in(vault_db), renamed, "is:starred")
+        assert names_in(vault_db) == [*DEFAULT_NAMES, APFEL]
+        assert change_view(vault_db, apfel.id, renamed, "from:me") == View(
+            apfel.id, renamed, "from:me"
+        )
+        assert names_in(vault_db) == [*DEFAULT_NAMES, renamed]
+
+
+@pytest.mark.parametrize(
+    ("saved", "again"),
+    [
+        ("Caf" + COMPOSED_E_ACUTE, "Caf" + DECOMPOSED_E_ACUTE),
+        ("Caf" + DECOMPOSED_E_ACUTE, "Caf" + COMPOSED_E_ACUTE),
+        ("Caf" + COMPOSED_E_ACUTE, "CAFE" + chr(0x0301)),
+    ],
+    ids=["composed-first", "decomposed-first", "decomposed-capitals"],
+)
+def test_an_accent_composed_and_decomposed_is_one_name(
+    vault: Vault, saved: str, again: str
+) -> None:
+    """A name with a composed é (U+00E9) and the same name with e and a combining acute accent
+    (U+0301) clash, whichever is saved first, in capitals too, as a new view's name and as
+    another view's new name. The view saved keeps its name as typed, composed or not."""
+    with closing(vault.open_db()) as vault_db:
+        add_view(vault_db, saved, "from:me")
+        with pytest.raises(ViewError, match="already"):
+            add_view(vault_db, again, "is:unread")
+        with pytest.raises(ViewError, match="already"):
+            change_view(vault_db, starred_in(vault_db), again, "is:starred")
+        assert names_in(vault_db) == [*DEFAULT_NAMES, saved]
+
+
+def test_views_that_clash_once_folded_are_kept_and_a_third_is_refused(
+    cache: sqlite3.Connection, vault: Vault
+) -> None:
+    """A vault.db that an earlier release wrote can hold Äpfel and äpfel, which its index,
+    folding ASCII letters alone, let by. It migrates, keeps both as they are, and refuses a
+    third; each can still be changed under its own name, but not given another that clashes."""
+    small = SMALL_A_UMLAUT + "pfel"
+    clashing = [(APFEL, "from:obst"), (small, "from:markt")]
+    with closing(sqlite3.connect(vault.db_path, autocommit=True)) as earlier:
+        migrate(earlier, load_migrations(VAULT), view_names_migration() - 1)
+        earlier.executemany("INSERT INTO views (name, query) VALUES (?, ?)", clashing)
+    with closing(vault.open_db()) as vault_db:
+        assert schema_version(vault_db) == len(load_migrations(VAULT))
+        assert shown(cache, vault) == [*DEFAULTS, *clashing]
+        first, second = (view.id for view in views_of(cache, vault)[-2:])
+        with pytest.raises(ViewError, match="already"):
+            add_view(vault_db, CAPITAL_A_UMLAUT + "PFEL", "is:unread")
+        assert change_view(vault_db, second, small, "from:markt after:1y") == View(
+            second, small, "from:markt after:1y"
+        )
+        with pytest.raises(ViewError, match="already"):
+            change_view(vault_db, second, CAPITAL_A_UMLAUT + "PFEL", "from:markt")
+        assert change_view(vault_db, first, "Birnen", "from:obst").name == "Birnen"
+        assert shown(cache, vault) == [
+            *DEFAULTS,
+            ("Birnen", "from:obst"),
+            (small, "from:markt after:1y"),
+        ]
+
+
+def test_the_view_names_migration_round_trips(tmp_path: Path) -> None:
+    """Up keeps every view, clashing ones too, and drops views_by_name, whose NOCASE folds ASCII
+    letters alone; Down keeps every view and puts the index back, so that a name in another
+    ASCII case is refused again."""
+    migrations = load_migrations(VAULT)
+    number = view_names_migration()
+    with closing(sqlite3.connect(tmp_path / "vault.db", autocommit=True)) as vault_db:
+
+        def indexes() -> list[str]:
+            """Name the views table's indexes."""
+            return [
+                row[0]
+                for row in vault_db.execute(
+                    "SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'views'"
+                )
+            ]
+
+        def rows() -> list[tuple[int, str, str]]:
+            """Read every view."""
+            return vault_db.execute("SELECT id, name, query FROM views ORDER BY id").fetchall()
+
+        migrate(vault_db, migrations, number - 1)
+        vault_db.executemany(
+            "INSERT INTO views (name, query) VALUES (?, ?)",
+            [(APFEL, "from:obst"), (SMALL_A_UMLAUT + "pfel", "from:markt")],
+        )
+        kept = rows()
+        assert indexes() == ["views_by_name"]
+        migrate(vault_db, migrations, number)
+        assert indexes() == []
+        assert rows() == kept
+        migrate(vault_db, migrations, number - 1)
+        assert indexes() == ["views_by_name"]
+        assert rows() == kept
+        with pytest.raises(sqlite3.IntegrityError):
+            vault_db.execute("INSERT INTO views (name, query) VALUES ('STARRED', 'is:starred')")
+        migrate(vault_db, migrations, number)
+        assert rows() == kept
