@@ -61,7 +61,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, tzinfo
 from enum import StrEnum
 
-from mail_archive.core.conversations import VAULT_THREAD, own_copies
+from mail_archive.core.conversations import VAULT_THREAD, VAULT_THREAD_TABLE, own_copies
 from mail_archive.core.db import read_transaction
 from mail_archive.core.listing import (
     SERVER,
@@ -535,6 +535,11 @@ def _by_date(
 #: A copy's come from its own body, else from its row of the header cache, so each is joined.
 _VAULT_SHOWN_ROWS = f"{VAULT_SCHEMA}.messages v {VAULT_SHOWN_JOINS}"
 
+#: Those rows with each one's thread as ``vt.value``, worked out once for each row (#160), for a
+#: statement that reads it in several places, as the List's leader of a conversation does. It is
+#: joined last, as the joins above bring the folder ``vf`` that it reads with the rest.
+_VAULT_THREADED_ROWS = f"{_VAULT_SHOWN_ROWS} CROSS JOIN {VAULT_THREAD_TABLE} vt"
+
 
 def _by_address(
     cache: sqlite3.Connection, side: _Side
@@ -757,29 +762,33 @@ def _vault_walk(
         The walk.
     """
     params = dict(vault.params)
-    key = "'v' || v.id" if source.retired else f"coalesce('t' || {VAULT_THREAD}, 'v' || v.id)"
+    rows, thread = _VAULT_SHOWN_ROWS, VAULT_THREAD
     tests = ["1"]
     if not source.retired and not local:
+        # The List's leader reads the copy's thread as vt.value, worked out once for each row
+        # (#160); so do the key and the test of the folder's server rows here.
+        rows, thread = _VAULT_THREADED_ROWS, "vt.value"
         led = _vault_side(source, only_off_server=scope is Scope.ALL, conversations=True)
         tests = [led.leader if led is not None else "1"]
         if server is not None:
             shown = " AND ".join(
                 [
                     "s2.folder_id = :server_folder",
-                    f"s2.thread = {VAULT_THREAD}",
+                    f"s2.thread = {thread}",
                     "s2.present = 1",
                     *_server_view(source, "s2"),
                     "(v.internal_date IS NULL OR s2.internal_date >= v.internal_date)",
                 ]
             )
             tests.append(
-                f"({VAULT_THREAD} IS NULL OR NOT EXISTS "  # noqa: S608 - built from constants
+                f"({thread} IS NULL OR NOT EXISTS "  # noqa: S608 - built from constants
                 f"(SELECT 1 FROM server_messages s2 WHERE {shown}))"
             )
             params.update(server.params)
+    key = "'v' || v.id" if source.retired else f"coalesce('t' || {thread}, 'v' || v.id)"
     statement = (
         f"SELECT v.internal_date, {key}, v.id, {VAULT_SUBJECT} "  # noqa: S608 - constants
-        f"FROM {_VAULT_SHOWN_ROWS} WHERE {vault.where} AND {' AND '.join(tests)}"
+        f"FROM {rows} WHERE {vault.where} AND {' AND '.join(tests)}"
     )
     return _Walk(statement, "v", key, params)
 
