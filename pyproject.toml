@@ -29,11 +29,11 @@ classifiers = [
 # added by the change that first imports it (docs/decisions.md, D5).
 dependencies = [
     "dnspython==2.9.2",
-    "filelock==4.3.1",
+    "filelock==4.3.2",
     "imapclient==4.3.0",
     "inscriptis==2.7.7",
     "keyring==25.7.0",
-    "platformdirs==4.14.8",
+    "platformdirs==4.14.9",
     "textual==8.2.8",
     "tomlkit==0.15.3",
 ]
