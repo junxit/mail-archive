@@ -142,16 +142,18 @@ class BinScreen(ModalScreen[None]):
         tz: The zone its dates are shown in; None for the local one (D18).
     """
 
-    # As wide as the keys screen, so a vault path shows whole on its own line.
+    # As wide as the keys screen, so a vault path shows whole on its own line. The list scrolls
+    # within 60% of the terminal's rows, so that down to 24 rows the total and the keys fit
+    # below it, and the entry under the cursor never sits past the box's edge. So the box needn't
+    # keep a scroll bar's place, and at 80 columns the keys fit on one line (#226).
     DEFAULT_CSS = """
     BinScreen { align: center middle; }
     BinScreen > VerticalScroll {
         width: 100; max-width: 100%; height: auto; max-height: 90%;
         border: round $accent; background: $surface; padding: 0 1;
-        scrollbar-gutter: stable;
     }
     BinScreen OptionList {
-        height: auto; max-height: 28; border: none; background: transparent;
+        height: auto; max-height: 60vh; border: none; background: transparent;
     }
     BinScreen #bin-total { margin-top: 1; }
     BinScreen #bin-keys { margin-top: 1; }

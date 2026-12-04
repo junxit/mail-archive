@@ -29,7 +29,7 @@ from mail_archive.tui.text import size
 from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.work import Job, Reporter
 from tests.core.test_bin import Crash, crash, out_of_sight
-from tests.tui.helpers import SIZE, app_on, config_of, screen_text, settle
+from tests.tui.helpers import NARROW_SIZE, SIZE, app_on, config_of, screen_text, settle
 from tests.tui.test_actions import Recorder, notes, until
 from tests.tui.test_removal import entries, to_row, to_scope
 
@@ -443,8 +443,12 @@ async def test_a_hostile_path_and_subject_never_reach_the_terminal(
     assert "Mallory <m@example.com>: red[31m" in shown
 
 
-def test_the_vault_bin_screen(demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool]) -> None:
-    """The bin screen over the main screen, with two entries (acceptance criterion 1)."""
+@pytest.mark.parametrize("size", [NARROW_SIZE, SIZE], ids=["80x24", "120x40"])
+def test_the_vault_bin_screen(
+    size: tuple[int, int], demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool]
+) -> None:
+    """The bin screen over the main screen, with two entries (acceptance criterion 1); at 80
+    columns, a row's sender and subject wrap, and the keys still fit on their line (#226)."""
     remove_rows(demo_mailbox, REMOVED[1], REMOVED[0])
 
     async def show_the_bin(pilot: Pilot[None]) -> None:
@@ -453,7 +457,49 @@ def test_the_vault_bin_screen(demo_mailbox: DemoMailbox, snap_compare: Callable[
         await settle(pilot)
         await open_bin(pilot, app)
 
-    assert snap_compare(app_on(demo_mailbox), terminal_size=SIZE, run_before=show_the_bin)
+    assert snap_compare(app_on(demo_mailbox), terminal_size=size, run_before=show_the_bin)
+
+
+@pytest.mark.parametrize(
+    ("key", "question"), [("enter", ConfirmRestore), ("P", ConfirmPurge)], ids=["restore", "purge"]
+)
+def test_the_bin_screens_questions(
+    key: str, question: type, demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool]
+) -> None:
+    """``Enter`` on the newest entry, and ``P``, at 80×24: each question shows whole, down to
+    its keys (#226)."""
+    remove_rows(demo_mailbox, REMOVED[1], REMOVED[0])
+
+    async def ask(pilot: Pilot[None]) -> None:
+        app = pilot.app
+        assert isinstance(app, MailArchiveApp)
+        await settle(pilot)
+        await open_bin(pilot, app)
+        await pilot.press(key)
+        await asked(pilot, app, question)
+
+    assert snap_compare(app_on(demo_mailbox), terminal_size=NARROW_SIZE, run_before=ask)
+
+
+async def test_at_24_rows_a_long_bin_keeps_its_total_keys_and_cursor_in_view(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """At 80×24, a bin longer than the box has room for scrolls within its list: the total and
+    the keys stay in view below it, each on one line, and so does the entry under the cursor,
+    the oldest included (#226)."""
+    made = remove_rows(demo_mailbox, *ages_ago(*range(1, 9)))  # Newest first, as listed.
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=NARROW_SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await open_bin(pilot, app)
+        for _ in made[1:]:
+            await pilot.press("down")
+        await settle(pilot)
+        shown = screen_text(app)
+    assert any(f"{len(made)} entries, " in line for line in shown)
+    assert any(screen_bin._KEYS in line for line in shown)
+    assert any(made[-1].path in line for line in shown)
+    assert not any(made[0].path in line for line in shown)  # More than fits: the list scrolled.
 
 
 # --- Putting one back -------------------------------------------------------------------------
