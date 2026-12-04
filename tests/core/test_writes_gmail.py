@@ -24,15 +24,22 @@ from pathlib import Path
 
 import pytest
 
-from mail_archive.core.db import CACHE, connect, transaction
+from mail_archive.core.db import CACHE, connect
 from mail_archive.core.imap import ImapCommandError, ImapConnectionError
 from mail_archive.core.listing import SERVER, account_folders, server_ids
-from mail_archive.core.models import FlagRow, MoveResult
-from mail_archive.core.state import Detail, MessageState, Place, attach_vault, vault_row_states
+from mail_archive.core.models import FlagRow, FolderStatus, MoveResult
+from mail_archive.core.state import (
+    Detail,
+    MessageState,
+    Place,
+    ServerGone,
+    attach_vault,
+    record_server_gone,
+    vault_row_states,
+)
 from mail_archive.core.sync import sync_account
 from mail_archive.core.vault import Vault, open_vault, parse_file_name
 from mail_archive.core.writes import (
-    _COPY_ROW,
     Moved,
     MoveFolder,
     ServerCopy,
@@ -783,26 +790,63 @@ def restored(gmail: Gmail, place: MoveFolder, view: MoveFolder) -> tuple[ServerC
 
 
 @RESTORES
-def test_a_move_out_of_trash_or_spam_into_a_view_lists_no_row_in_the_views_folder(
+def test_a_move_out_of_trash_or_spam_into_a_view_keeps_the_mail_reading_as_the_servers(
     gmail: Gmail, moves: list[tuple[str | None, str]], place: MoveFolder, view: MoveFolder
 ) -> None:
-    """Out of Trash or Spam into a view is a real move. Sync never sweeps a view's own folder,
-    so a row written there would be one that no list of the view reads, the next sync drops,
-    and a search finds; and a move from it to All Mail would leave an undo that moves the
-    mail out of All Mail into the view (#233). So none is written. The account is marked
-    dirty, as after any move, so nothing reads as only copy, and the next sync lists the
-    message in All Mail and the view, its vault copy in your vault."""
+    """Out of Trash or Spam into a view is a real move. Its row goes into the view's own folder,
+    under the UID COPYUID gave it there, though sync never sweeps that folder: no list of the
+    view reads it, but until the next sync, which drops it and finds the mail in All Mail, it
+    is the message's one present row, so its vault copy reads as the server's (D9, invariant
+    3). The account is marked dirty too, as after any move."""
     copy, moved = restored(gmail, place, view)
     assert moved.how == "move"
     assert moves[-1] == (place.name, view.name)
-    assert gmail.present_in(view.name) == []
+    assert gmail.present_in(view.name) == list(moved.new_uids.values())
     assert gmail.sweep() == (1, 1)
-    assert Place.ONLY_COPY not in {state.place for state in gmail.places()}
+    assert gmail.places() == [IN_VAULT, IN_VAULT]
     gmail.sync()
+    assert gmail.present_in(view.name) == []
     assert gmail.sweep() == (1, 0)
     assert gmail.places() == [IN_VAULT, IN_VAULT]
     assert {ALL_MAIL, view.name} <= gmail.lists_of(copy.gm_msgid)
     assert into_a_view(moves) == []
+
+
+@pytest.mark.parametrize("place", [TRASH, SPAM], ids=["Trash", "Spam"])
+def test_a_sweep_that_ends_just_after_a_move_out_of_trash_or_spam_leaves_the_mail_on_the_server(
+    gmail: Gmail, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, place: MoveFolder
+) -> None:
+    """A sweep runs on a connection of its own while m moves a message out of Trash or Spam into
+    INBOX, as the TUI's live sweeps run beside its writes. The sweep's last round reads the
+    source folder's STATUS just before the move, so it sees nothing move, and completes after
+    the move is written down, clearing the dirty mark the move set. The row the move wrote in
+    INBOX's own folder is then what keeps the message on the server: without it, its vault copy
+    read as only copy, and was recorded gone, while Gmail had the mail (D9, invariant 3)."""
+    out = gmail.move(place, source=INBOX)
+    gmail.sync()
+    assert gmail.sweep() == (1, 0)
+    copy = gmail.copy_in(place.name, out.new_uids[1])
+    moved: list[Moved] = []
+    with (
+        closing(connect(tmp_path / "cache.db", CACHE)) as writing,
+        gmail.server.connect() as reader,
+    ):
+        real = reader.status
+
+        def status(name: str) -> FolderStatus:
+            found = real(name)
+            if name == place.name and not moved:  # Just after the sweep read its STATUS.
+                moved.append(move_messages(gmail.writer, writing, [copy], INBOX, source=place))
+            return found
+
+        monkeypatch.setattr(reader, "status", status)
+        assert sync_account(reader, gmail.cache, ACCOUNT).swept
+    assert moved
+    assert gmail.sweep() == (1, 0)  # The sweep cleared the dirty mark the move set.
+    assert gmail.places() == [IN_VAULT, IN_VAULT]
+    assert record_server_gone(gmail.cache, gmail.vault_db, ACCOUNT) == ServerGone()
+    gmail.sync()
+    assert gmail.places() == [IN_VAULT, IN_VAULT]
 
 
 @RESTORES
@@ -810,48 +854,37 @@ def test_its_undo_puts_the_mail_back_from_the_views_folder(
     gmail: Gmail, moves: list[tuple[str | None, str]], place: MoveFolder, view: MoveFolder
 ) -> None:
     """Its undo moves the mail out of the view's folder, by the UID the move's COPYUID gave it
-    there, back into Trash or Spam: never out of All Mail. Its row there is listed again,
-    under the UID it came back under."""
+    there, back into Trash or Spam: never out of All Mail. Its row there is listed again, under
+    the UID it came back under, and the one in the view's folder is taken out."""
     copy, moved = restored(gmail, place, view)
     assert undo(gmail.writer, gmail.cache, moved.undo) == f"Moved it back to {place.name}."
     assert moves[-1] == (view.name, place.name)
     assert gmail.present_in(place.name) == [gmail.server._by_msgid[copy.gm_msgid].uids[place.name]]
+    assert gmail.present_in(view.name) == []
     assert into_a_view(moves) == []
 
 
+@RESTORES
 def test_undo_never_moves_mail_out_of_all_mail_into_a_view(
-    gmail: Gmail, moves: list[tuple[str | None, str]]
+    gmail: Gmail, moves: list[tuple[str | None, str]], place: MoveFolder, view: MoveFolder
 ) -> None:
-    """A cache.db written before #233 may still hold a row in INBOX's own folder, from a move
-    out of Trash into INBOX, until the next sync drops it, and a search finds it. Moving that
-    row to All Mail is a real move, out of INBOX's folder. Undoing it would move the mail back
-    out of All Mail into INBOX, which Gmail might take as a delete (D9, invariant 1), so the
-    undo is refused, with nothing sent, and says why."""
-    copy, moved = restored(gmail, TRASH, INBOX)
-    (inbox_uid,) = moved.new_uids.values()
-    (folder_id,) = gmail.cache.execute(
-        "SELECT id FROM folders WHERE account = ? AND name = 'INBOX'", (ACCOUNT,)
-    ).fetchone()
-    with transaction(gmail.cache):  # The row the move wrote there before #233.
-        gmail.cache.execute(
-            _COPY_ROW,
-            {
-                "row": copy.row,
-                "folder_id": folder_id,
-                "uidvalidity": moved.uidvalidity,
-                "uid": inbox_uid,
-            },
-        )
+    """The row a move out of Trash or Spam wrote in a view's own folder is there until the next
+    sync, and a search finds it, listed in the view. m from it to All Mail is a real move, out
+    of the view's folder. Undoing it would move the mail back out of All Mail into the view,
+    which Gmail might take as a delete (D9, invariant 1), so the undo is refused, with nothing
+    sent, and says why."""
+    _, moved = restored(gmail, place, view)
+    (in_view,) = moved.new_uids.values()
     archived = move_messages(
-        gmail.writer, gmail.cache, [gmail.copy_in("INBOX", inbox_uid)], ALL, source=INBOX
+        gmail.writer, gmail.cache, [gmail.copy_in(view.name, in_view)], ALL, source=view
     )
-    assert moves[-1] == ("INBOX", ALL_MAIL)
+    assert moves[-1] == (view.name, ALL_MAIL)
     gmail.server.calls.clear()
     with pytest.raises(WriteRefused) as refused:
         undo(gmail.writer, gmail.cache, archived.undo)
     assert str(refused.value) == (
-        "putting it back would move it out of [Gmail]/All Mail into INBOX, which mail-archive "
-        "never does on Gmail; nothing was changed."
+        f"putting it back would move it out of [Gmail]/All Mail into {view.name}, which "
+        "mail-archive never does on Gmail; nothing was changed."
     )
     assert on_the_wire(gmail) == []
     assert into_a_view(moves) == []

@@ -1107,10 +1107,13 @@ reads as only copy until the next complete sweep. What did move is written both 
 row it had goes out of its folder's list, and a row for it goes into the folder it went to,
 under the UID `COPYUID` gave. Both matter for state: every way `VAULT_ON_SERVER` looks for a
 vault copy on the server needs a present row, so taking the old row out on its own would make
-the copy read "only copy" while the mail sits in Trash, which invariant 3 forbids. A row goes
-only into a folder sync sweeps, though: on Gmail a move out of Trash or Spam into a view writes
-none in the view's own folder, whose rows no list of the view reads and every sync drops, and
-the `dirty` mark holds off "only copy" until the next sweep finds the mail in All Mail (#233).
+the copy read "only copy" while the mail sits in Trash, which invariant 3 forbids. On Gmail a
+move out of Trash or Spam into a view writes its row in the view's own folder, which sync
+doesn't sweep: no list of the view reads it, and the next sync drops it, keeping the account
+dirty until its sweep has found the mail in All Mail. Until then it is the message's one
+present row, and the `dirty` mark the move set can't stand in for it, since a sweep that read
+the source folder's `STATUS` just before the move completes after it and clears the mark
+(#233).
 
 For a flag change, a UID the `STORE` reported no mod-sequence for is refused under CONDSTORE,
 and neither the cache's flags nor the vault file's name is written for it: the server answers
@@ -1152,8 +1155,8 @@ or `+FLAGS (\Flagged)` into Starred, and takes nothing away, as Gmail's "Label a
 `UID MOVE` or `UID COPY` ever takes mail out of All Mail to put it in a view, undo included:
 where the rows are decides, whatever folder the caller says they were listed in, and an undo
 whose put-back would be one is refused with nothing sent (`writes._into_a_view`; only a row in
-a view's own folder, which a move out of Trash wrote there before #233 and the next sync drops,
-could lead to one). What Gmail does with such a move is unobserved, and were it to take the
+a view's own folder, which a move out of Trash or Spam writes there and the next sync drops,
+can lead to one). What Gmail does with such a move is unobserved, and were it to take the
 mail out of All Mail as a delete, `m` or `u` would delete mail without `#`'s question or its
 record in the deleted-mail bin (invariant 1). The store is read, and the row written down, as
 the table says; the note says the mail was labeled, not moved, and undo takes that label away

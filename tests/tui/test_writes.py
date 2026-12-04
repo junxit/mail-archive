@@ -15,14 +15,14 @@ from pathlib import Path
 import pytest
 from textual.pilot import Pilot
 
-from mail_archive.core.db import CACHE, CACHE_FILE, connect, transaction
+from mail_archive.core.db import CACHE, CACHE_FILE, connect
 from mail_archive.core.imap import ImapCommandError
 from mail_archive.core.listing import SERVER as SERVER_ROW
 from mail_archive.core.listing import Folder, Row
 from mail_archive.core.models import MoveResult
 from mail_archive.core.state import MessageState, Place
 from mail_archive.core.vault import MAILDIR, open_vault, sha256_file
-from mail_archive.core.writes import _COPY_ROW, NOT_IN_VAULT
+from mail_archive.core.writes import NOT_IN_VAULT
 from mail_archive.demo.fake_server import FakeWritableImapSession
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui import writing
@@ -443,11 +443,11 @@ async def test_a_move_out_of_trash_into_inbox_leaves_no_undo_out_of_all_mail(
     demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The review's path to a UID MOVE out of All Mail into a view (#233): # on an INBOX
-    message, then m from Trash to INBOX, a real move. That move wrote a row in INBOX's own
-    folder, which a search found, listed in INBOX; m from it to All Mail was a real move, and u
-    then moved the mail back out of All Mail into INBOX. The move out of Trash writes no such
-    row now. A cache.db written before may hold one until its next sync, so the rest of the path
-    runs on one put there as it was: u refuses, with nothing sent, and says why."""
+    message, then m from Trash to INBOX, a real move. That move writes a row in INBOX's own
+    folder, which keeps the message on the server until the next sync drops it, and which a
+    search finds, listed in INBOX; m from it to All Mail is a real move, out of INBOX's folder.
+    u would then move the mail back out of All Mail into INBOX, so it refuses, with nothing
+    sent, and says why."""
     sent: list[tuple[str | None, str]] = []
     real = FakeWritableImapSession.move
 
@@ -490,28 +490,12 @@ async def test_a_move_out_of_trash_into_inbox_leaves_no_undo_out_of_all_mail(
         assert sent[-1] == ("[Gmail]/Trash", "INBOX")
         assert any(note.startswith("Moved it to INBOX: ") for note in notes(app)), notes(app)
         in_inbox = (
-            "SELECT s.id FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+            "SELECT s.uid FROM server_messages s JOIN folders f ON f.id = s.folder_id "
             "WHERE f.account = ? AND f.name = 'INBOX' AND s.present = 1"
         )
-        assert cached(demo, in_inbox, GMAIL) == []
-        # The row the move out of Trash wrote in INBOX's own folder before #233.
-        server = demo.servers[GMAIL]
-        with server.connect() as session:
-            validity = session.examine("INBOX").uidvalidity
-        ((inbox,),) = cached(
-            demo, "SELECT id FROM folders WHERE account = ? AND name = 'INBOX'", GMAIL
-        )
-        with closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
-            with transaction(cache):
-                cache.execute(
-                    _COPY_ROW,
-                    {
-                        "row": trashed[0][0],
-                        "folder_id": inbox,
-                        "uidvalidity": validity,
-                        "uid": server._by_msgid[gm_msgid].uids["INBOX"],
-                    },
-                )
+        assert cached(demo, in_inbox, GMAIL) == [
+            (demo.servers[GMAIL]._by_msgid[gm_msgid].uids["INBOX"],)
+        ]
         await pilot.press("slash", *f'subject:"{subject}"', "enter")
         await settle(pilot)
         search = app._search

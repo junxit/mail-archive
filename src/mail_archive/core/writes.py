@@ -22,7 +22,7 @@ message the user didn't name (D9, invariant 2).
   by the same rule (:func:`_confirmed`). One from All Mail itself, where a search's hit is
   listed, only adds the target view's label, so no ``UID MOVE`` ever takes mail out of All Mail
   to put it in a view, and no undo does either (#233). Anything touching Trash or Spam is a
-  real ``UID MOVE``; one into a view writes no row there, since sync doesn't sweep its folder.
+  real ``UID MOVE``.
 - :func:`plain_delete` is `#`: the user's explicit choice, which needs no vault copy (D9,
   invariant 1). It moves the mail to the Trash folder SPECIAL-USE names, records it in the
   deleted-mail bin (``vault.db``'s ``deleted_mail``, vault migration 0009) with the Trash UID
@@ -1392,8 +1392,8 @@ def _mark_moved(
     - the account is marked dirty, as sync does when it finds mail gone
       (:meth:`~mail_archive.core.sync._Sync._mark_dirty`), so that until a sweep completes
       nothing can be called only copy. It covers what the first can't: a move the server gave
-      no ``COPYUID`` for, a destination this cache has never listed, and one sync doesn't
-      sweep, as a Gmail view's own folder (:func:`_list_at_destination`).
+      no ``COPYUID`` for, and a destination this cache has never listed. It isn't enough
+      alone: a sweep already in its last round when the move is written down can clear it.
 
     Args:
         cache: The header cache.
@@ -1421,10 +1421,15 @@ def _list_at_destination(
     move. A folder this cache has never listed has no row to hang one on, so those messages
     are left to the next sync, which the dirty mark waits for.
 
-    So is a folder sync doesn't sweep, as a Gmail view's own folder, where a move out of Trash
-    or Spam puts mail (#233). No list of the view reads rows there, and every sync drops them;
-    yet a search finds one, and a move from it to All Mail would leave an undo that moves the
-    mail out of All Mail into the view.
+    A Gmail view's own folder, where a move out of Trash or Spam puts mail, gets one too,
+    though sync doesn't sweep it: no list of the view reads it, and the next sync drops it,
+    keeping the account dirty until its sweep has found the message in All Mail. Until then it
+    is the one present row the message has, and the dirty mark the move set can't stand in for
+    it: a sweep that read the source folder's ``STATUS`` just before the move completes after
+    it and clears the mark, so without the row the vault copy would read as only copy while
+    Gmail has the mail (D9, invariant 3). A move from that row to All Mail can't be undone back
+    into the view: undo refuses to move mail out of All Mail into a view (:func:`_into_a_view`,
+    #233).
 
     Args:
         cache: The header cache.
@@ -1432,7 +1437,7 @@ def _list_at_destination(
         destination: Where they went.
     """
     folder_id = cache.execute(
-        "SELECT id FROM folders WHERE account = ? AND name = ? AND swept = 1",
+        "SELECT id FROM folders WHERE account = ? AND name = ?",
         (copies[0].account, destination.folder),
     ).fetchone()
     if folder_id is None:
@@ -1843,9 +1848,10 @@ def _into_a_view(session: WritableSession, cache: sqlite3.Connection, reversal: 
     mail out of All Mail as a delete, it would delete mail without ``#``'s question or its
     record (D9, invariant 1). :func:`move_messages` never makes one, since a move out of All
     Mail into a view only labels the mail, but an undo could. A row in a view's own folder,
-    which a move out of Trash or Spam wrote there before #233 and the next sync drops, can be
-    moved to All Mail, a real move, and putting that back would be one. The folders are told
-    apart as the header cache lists them; one it doesn't list counts as a view.
+    which a move out of Trash or Spam writes there and the next sync drops
+    (:func:`_list_at_destination`), can be moved to All Mail, a real move out of the view's
+    folder, and putting that back would be one. The folders are told apart as the header
+    cache lists them; one it doesn't list counts as a view.
 
     Args:
         session: The session.
