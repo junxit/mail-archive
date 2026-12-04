@@ -17,6 +17,10 @@ on, and a password read, as in a keychain prompt, holds up no login but its own.
 While the refusal stands, a read that finds the refused password stands for a while, so that
 messages opened one after another, a conversation's too, read it once, not once each (#152).
 The tests set the clock it is timed on.
+
+Once a login of the account works, ctrl+r's or a sync's with a changed password, what the reader
+shows as refused opens again with no key (#155): the message, or each of a conversation's
+messages that the refusal kept from opening, once, and nothing for a row the reader has left.
 """
 
 import dataclasses
@@ -24,6 +28,7 @@ import inspect
 import logging
 import threading
 import time
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 from typing import NoReturn
@@ -31,6 +36,7 @@ from typing import NoReturn
 import pytest
 
 from mail_archive import cli
+from mail_archive.backends import Backends
 from mail_archive.config import Account
 from mail_archive.core import imap_adapter, listing, ui_state
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
@@ -38,21 +44,24 @@ from mail_archive.core.imap import ImapLoginError, ImapSession
 from mail_archive.core.listing import Row, Scope
 from mail_archive.core.live import Watching
 from mail_archive.core.logins import REREAD_AFTER
-from mail_archive.core.opening import Origin, Unavailable, locate
+from mail_archive.core.opening import Origin, Unavailable, Where, locate
 from mail_archive.core.state import Place, attach_vault
 from mail_archive.core.vault import open_vault
 from mail_archive.demo import MIN_SIZE
+from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.widgets.message_list import MessageList
-from mail_archive.tui.widgets.reader import Problem, ReaderPane
+from mail_archive.tui.widgets.reader import Loaded, Problem, ReaderPane
+from mail_archive.tui.widgets.sidebar import Sidebar
 from mail_archive.tui.widgets.status_bar import StatusBar
+from tests.archiving import archive
 from tests.conftest import DEMO_SEED
 from tests.core.test_logins import Clock, candidates, watched
 from tests.messages import note
 from tests.tui.helpers import SIZE, app_on, settle
 from tests.tui.test_actions import to_folder
-from tests.tui.test_conversations import LENGTH, app_of, garden_server, made_backends
+from tests.tui.test_conversations import LENGTH, app_of, cards, garden_server, made_backends
 from tests.tui.test_live import (
     CHANGED,
     REFUSED,
@@ -230,7 +239,8 @@ async def test_once_a_login_works_server_mail_opens_through_one_login(
     """While work's login is refused, its server-only mail doesn't open. Once ctrl+r's login
     works, as once the provider lets the account in again, or once the password changes and the
     last read's wait is over, it opens through one new login, the reader's own, which the next
-    message opens through too (#125, #152)."""
+    message opens through too (#125, #152): after ctrl+r, the reader's login is the one that
+    opens again by itself the message it showed as refused (#155)."""
     logins, clock = Logins(demo, refused="work"), Clock()
     app = live_app(demo, backends=logins.backends())
     app.logins.refused.clock = clock
@@ -238,21 +248,24 @@ async def test_once_a_login_works_server_mail_opens_through_one_login(
         status = await work_refused(app)
         await to_folder(pilot, app, "work", "INBOX")
         first, second, third = listed(app, Place.SERVER_ONLY)[:3]
-        assert refused_here(await open_row(app, first))
+        reader = await open_row(app, first)
+        assert refused_here(reader)
         if how == "ctrl+r":
             logins.refused.clear()  # The provider lets the account in again.
             await pilot.press("ctrl+r")
             await until(lambda: status.live == "live", "work watched again")
             await until(lambda: "sync" not in app.jobs, "ctrl+r's sync")
+            await until(lambda: reader.loaded is not None, "the first, opened again")
+            assert logins.tried("work") == [REFUSED, REFUSED, REFUSED]  # ctrl+r's, the reader's.
         else:
             logins.passwords["work"] = CHANGED
             clock.advance(REREAD_AFTER)
-        tried = logins.tried("work")
-        assert tried == ([REFUSED, REFUSED] if how == "ctrl+r" else [REFUSED])
+            assert logins.tried("work") == [REFUSED]
+        before = logins.tried("work")
         for key in (second, third):
             reader = await open_row(app, key)
             assert reader.loaded is not None and reader.loaded.opened.origin is Origin.SERVER
-        assert logins.tried("work") == [*tried, logins.passwords["work"]]
+        assert logins.tried("work") == before + ([] if how == "ctrl+r" else [CHANGED])
 
 
 def cache_one(demo: DemoMailbox, app: MailArchiveApp) -> Key:
@@ -344,7 +357,8 @@ async def test_without_live_updates_ctrl_r_tries_the_readers_refused_login(
 ) -> None:
     """A run without live updates logs the reader in through the same refused logins: its
     refusal is said once, the next message logs in to nothing, and ctrl+r's sync tries the login
-    again; once that works, the reader's mail opens (#125)."""
+    again; once that works, the message the reader shows opens again by itself (#155), through
+    a login of the reader's own, which the reader's other mail opens through too (#125)."""
     logins = Logins(demo, refused="work")
     app = app_on(demo, backends=logins.backends())
     async with app.run_test(size=SIZE) as pilot:
@@ -352,13 +366,16 @@ async def test_without_live_updates_ctrl_r_tries_the_readers_refused_login(
         await to_folder(pilot, app, "work", "INBOX")
         first, second = listed(app, Place.SERVER_ONLY)[:2]
         for key in (first, second):
-            assert refused_here(await open_row(app, key))
+            reader = await open_row(app, key)
+            assert refused_here(reader)
         assert logins.tried("work") == [REFUSED]
         assert refusals(app) == [WORK_REFUSED]
         logins.refused.clear()  # The provider lets the account in again.
         await pilot.press("ctrl+r")
         await until(lambda: "sync" not in app.jobs, "ctrl+r's sync")
-        assert logins.tried("work") == [REFUSED, REFUSED] and "work" not in app.logins.refused
+        await until(lambda: reader.loaded is not None, "the second, opened again")
+        assert shows(reader, second) and "work" not in app.logins.refused
+        assert logins.tried("work") == [REFUSED, REFUSED, REFUSED]  # ctrl+r's, the reader's.
         reader = await open_row(app, first)
         assert reader.loaded is not None and reader.loaded.opened.origin is Origin.SERVER
         assert logins.tried("work") == [REFUSED, REFUSED, REFUSED]
@@ -607,3 +624,277 @@ async def test_a_conversations_messages_read_a_refused_password_once(tmp_path: P
             messages.move_to(0)  # The conversation, opened again.
         await settle(pilot, seconds=30)
         assert reads == ["work"] * 3 and tried == ["work"]
+
+
+# --- Opened again once the refusal ends (#155) ---------------------------------------------------
+
+
+def where_of(demo: DemoMailbox, key: Key) -> Where:
+    """Where a message of the open folder's list is on its server, as the reader finds it.
+
+    Returns:
+        Where it is, with its folder and UID.
+    """
+    with closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        with attach_vault(cache, open_vault(demo.vault_root)):
+            where = locate(cache, *key)
+    assert where is not None and where.folder is not None and where.uid is not None
+    return where
+
+
+def fetched(server: FakeImapServer) -> list[tuple[str | None, tuple[int, ...]]]:
+    """Each whole message a server has sent, as the reader fetches one: its folder and UID."""
+    return [(call.folder, call.uids) for call in server.calls.matching("fetch_messages")]
+
+
+def unread_server_only(app: MailArchiveApp) -> Key:
+    """An unread message that the open folder's list shows alone, only on the server, but the
+    one the reader shows: opening it marks it read (D21)."""
+    keys = set(listed(app, Place.SERVER_ONLY))
+    return next(
+        (row.kind, row.id)
+        for row in rows_shown(app)
+        if row is not None and row.unread and (row.kind, row.id) in keys
+    )
+
+
+@pytest.mark.parametrize("how", ["ctrl+r", "password"])
+async def test_a_message_shown_as_refused_opens_by_itself_once_a_login_works(
+    demo: DemoMailbox, how: str
+) -> None:
+    """The reader shows an unread message of work's that is only on the server as refused. Once
+    a login of work's works, ctrl+r's, as once the provider lets the account in again, or the
+    periodic sync's, once the password has changed and the last read's wait is over, the
+    message opens with no key in between: fetched once, through one login of the reader's own,
+    and marked read once, as the first open would have done had it worked (#155, D21)."""
+    logins, clock = Logins(demo, refused="work"), Clock()
+    app = live_app(demo, backends=logins.backends())
+    app.config = dataclasses.replace(app.config, mark_read_on_open=True)
+    app.logins.refused.clock = clock
+    server = demo.servers["work"]
+
+    def stored() -> list[tuple[int, ...]]:
+        return [call.uids for call in server.calls.matching("store_flags")]
+
+    async with app.run_test(size=SIZE) as pilot:
+        await work_refused(app)
+        await to_folder(pilot, app, "work", "INBOX")
+        key = unread_server_only(app)
+        reader = await open_row(app, key)
+        assert refused_here(reader)
+        where = where_of(demo, key)
+        server.calls.clear()
+        if how == "ctrl+r":
+            logins.refused.clear()  # The provider lets the account in again.
+            await pilot.press("ctrl+r")
+        else:
+            logins.passwords["work"] = CHANGED  # The keychain has the new password,
+            clock.advance(REREAD_AFTER)  # read once the last read's wait is over (#152),
+            assert app.start_sync(app.config.accounts, automatic=True)  # as every sync_minutes.
+        await until(lambda: shows(reader, key) and reader.loaded is not None, "the message")
+        assert WORK_PROBLEM not in says(app)
+        await until(lambda: stored() == [(where.uid,)], "the message marked read")
+        await until(lambda: not app.jobs, "the sync, and the write")
+        await settle(pilot)
+        assert shows(reader, key) and reader.loaded is not None
+        assert fetched(server) == [(where.folder, (where.uid,))] and stored() == [(where.uid,)]
+        password = REFUSED if how == "ctrl+r" else CHANGED
+        assert logins.tried("work") == [REFUSED, password, password]  # The sync's, the reader's.
+        assert refusals(app) == [WORK_REFUSED]
+
+
+def archive_garden(backends: Backends, server: FakeImapServer, numbers: range) -> None:
+    """Archive some of the made conversation's messages, by their numbers, before the app
+    starts, as an archive another connection made would."""
+    with closing(connect(backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        ids = [
+            cache.execute(
+                "SELECT id FROM server_messages WHERE message_id = ?",
+                (f"<garden-{number}@example.com>",),
+            ).fetchone()[0]
+            for number in numbers
+        ]
+        vault = open_vault(backends.default_vault, create=True, check_mounts=False)
+        with closing(vault.open_db()) as vault_db:
+            done = archive(server, cache, vault, vault_db, "work", select={"ids": ids})
+    assert done is not None and done.total == len(ids)
+
+
+async def test_a_conversation_opens_each_refused_message_again_and_no_more(tmp_path: Path) -> None:
+    """The thread view shows a conversation of 50 messages while the account's login is
+    refused: the ten in the vault open from there, and the other 40, only on the server, show as
+    refused. Once ctrl+r's login works, each of the 40 opens again with no key, once, through
+    one login, the reader's own, and none of the ten is opened again: 40 fetches, fewer than the
+    conversation's 50 messages (#155).
+
+    ctrl+r's sync waits at the server meanwhile, and the poll is off: the end of either reads
+    the conversation again (#165), which would cut the opening short, as it does any, and open
+    the message under way a second time."""
+    server = garden_server()
+    garden = made_backends(tmp_path / "garden", server)
+    archive_garden(garden, server, range(0, LENGTH - 1, 5))  # Ten, but not the row's own.
+    refusing, tried = True, []
+
+    def log_in(account: Account, *, password: str | None = None) -> ImapSession:
+        del password
+        tried.append(account.id)
+        if refusing:
+            raise ImapLoginError(f"{account.host} refused the login: [AUTHENTICATIONFAILED] no")
+        return server.connect()
+
+    app = app_of(dataclasses.replace(garden, open_session=log_in, read_password=lambda _: REFUSED))
+    app.poll_seconds = 3600.0
+    reached, released = threading.Event(), threading.Event()
+
+    def hold() -> None:  # Longer than the test waits for the opens, so its own wait says so.
+        reached.set()
+        assert released.wait(60), "the test never let ctrl+r's sync go"
+
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        reader = app.query_one(ReaderPane)
+        assert reader.in_conversation and len(reader.members) == LENGTH
+
+        def results() -> list[Loaded | Problem | None]:
+            return [reader._opened.get((one.kind, one.id)) for one in reader.members]
+
+        def origins() -> list[Origin]:
+            return [one.opened.origin for one in results() if isinstance(one, Loaded)]
+
+        refused = [one for one in results() if isinstance(one, Problem)]
+        assert len(refused) == LENGTH - 10 and {one.refused for one in refused} == {"work"}
+        assert origins() == [Origin.VAULT] * 10 and tried == ["work"]
+        refusing = False  # The provider lets the account in again.
+        server.calls.clear()
+        server.before("list_folders", hold)  # ctrl+r's sync, once its login has worked.
+        try:
+            await pilot.press("ctrl+r")
+            await until(reached.is_set, "ctrl+r's sync at the server")
+            await until(lambda: len(origins()) == LENGTH, "every message opened", seconds=30)
+            assert len(fetched(server)) == LENGTH - 10
+        finally:
+            released.set()
+        await until(lambda: "sync" not in app.jobs, "ctrl+r's sync")
+        await settle(pilot, seconds=30)
+        assert sorted(origins()) == sorted([Origin.SERVER] * (LENGTH - 10) + [Origin.VAULT] * 10)
+        assert len(fetched(server)) == len(set(fetched(server))) == LENGTH - 10  # Each once.
+        assert tried == ["work"] * 3  # Refused; then ctrl+r's, and the reader's own.
+        assert all(card.filled for card in cards(app)) and WORK_PROBLEM not in says(app)
+
+
+@pytest.mark.parametrize("to", [Place.SERVER_ONLY, Place.IN_VAULT])
+async def test_a_row_left_before_the_refusal_ends_isnt_opened_again(
+    demo: DemoMailbox, to: Place
+) -> None:
+    """The reader shows a message of work's that is only on the server as refused, then moves on
+    to another before ctrl+r's login ends the refusal: nothing is opened for the row left
+    behind, which isn't fetched. The message the reader shows then opens again if it too showed
+    as refused, and one in the vault, open already, isn't opened again (#155)."""
+    logins = Logins(demo, refused="work")
+    app = live_app(demo, backends=logins.backends())
+    server = demo.servers["work"]
+    async with app.run_test(size=SIZE) as pilot:
+        await work_refused(app)
+        await to_folder(pilot, app, "work", "INBOX")
+        assert refused_here(await open_row(app, listed(app, Place.SERVER_ONLY)[0]))
+        shown = listed(app, to)[0]
+        reader = await open_row(app, shown)
+        reopened = to is Place.SERVER_ONLY
+        assert refused_here(reader) is reopened
+        server.calls.clear()
+        logins.refused.clear()  # The provider lets the account in again.
+        await pilot.press("ctrl+r")
+        await until(lambda: "sync" not in app.jobs, "ctrl+r's sync")
+        await until(lambda: reader.loaded is not None, "the message shown, open")
+        await settle(pilot)
+        assert shows(reader, shown) and reader.loaded is not None
+        where = where_of(demo, shown)
+        assert fetched(server) == ([(where.folder, (where.uid,))] if reopened else [])
+        assert logins.tried("work") == [REFUSED, REFUSED, *([REFUSED] if reopened else [])]
+
+
+async def test_keys_answer_while_the_login_that_opens_it_again_is_made(demo: DemoMailbox) -> None:
+    """Once ctrl+r's login ends work's refusal, the reader's own login, which opens again the
+    message it showed as refused, is held at the server: meanwhile the reader says it is
+    fetching the message, and the UI thread is free, as keys answer at once. Once the server
+    answers, the message shows (#155, D6)."""
+    logins = Logins(demo, refused="work")
+    app = live_app(demo, backends=logins.backends())
+    reached, released = threading.Event(), threading.Event()
+
+    def hold(account: Account) -> None:
+        if account.id == "work" and "work" not in app.logins.refused:  # Once the refusal ends.
+            reached.set()
+            assert released.wait(30), "the test never let the reader's login go"
+
+    async with app.run_test(size=SIZE) as pilot:
+        await work_refused(app)
+        await to_folder(pilot, app, "work", "INBOX")
+        key = listed(app, Place.SERVER_ONLY)[0]
+        reader = await open_row(app, key)
+        assert refused_here(reader)
+        logins.hold = hold
+        logins.refused.clear()  # The provider lets the account in again.
+        try:
+            await pilot.press("ctrl+r")
+            await until(reached.is_set, "the reader's login at the server")
+            await until(lambda: FETCHING in says(app), "the reader fetching it")
+            assert reader.problem is None and logins.tried("work") == [REFUSED] * 3
+            for step, pane in (("l", MessageList), ("h", Sidebar)):
+                pressed = time.monotonic()
+                await pilot.press(step)
+                await until(lambda p=pane: isinstance(app.focused, p), f"{step} to move")
+                assert time.monotonic() - pressed < 1
+        finally:
+            released.set()
+        await until(lambda: reader.loaded is not None, "the message")
+        assert shows(reader, key) and reader.loaded.opened.origin is Origin.SERVER
+        assert logins.tried("work") == [REFUSED] * 3
+
+
+async def test_a_refusal_that_ends_while_a_message_opens_still_opens_it_again(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ctrl+r's login ends work's refusal while the reader's open of a message of work's, which
+    the refusal kept from the server, is still on its thread worker: the news of the login
+    comes first, and finds nothing shown as refused. Once the reader is given the message's
+    refusal, it opens the message again, as the refusal is over (#155)."""
+    logins = Logins(demo, refused="work")
+    app = live_app(demo, backends=logins.backends())
+    read, reached, released = app._read_message, threading.Event(), threading.Event()
+    armed = False
+
+    def held(where: Where, wanted: Callable[[], bool]) -> Loaded | Problem | None:
+        result = read(where, wanted)
+        if armed and isinstance(result, Problem) and not released.is_set():
+            reached.set()
+            assert released.wait(30), "the test never let the open go"
+        return result
+
+    monkeypatch.setattr(app, "_read_message", held)
+    async with app.run_test(size=SIZE) as pilot:
+        await work_refused(app)
+        await to_folder(pilot, app, "work", "INBOX")
+        await settle(pilot)
+        key = listed(app, Place.SERVER_ONLY)[0]
+        reader = app.query_one(ReaderPane)
+        armed = True
+        index, row = next(
+            (n, row)
+            for n, row in enumerate(rows_shown(app))
+            if row is not None and (row.kind, row.id) == key
+        )
+        app.query_one(MessageList).move_to(index)
+        try:
+            await until(reached.is_set, "the open, refused, on its thread worker")
+            logins.refused.clear()  # The provider lets the account in again.
+            await pilot.press("ctrl+r")
+            await until(lambda: "sync" not in app.jobs, "ctrl+r's sync, and its login's news")
+            assert "work" not in app.logins.refused
+            assert reader.row is row and reader.problem is None and reader.loaded is None
+        finally:
+            released.set()
+        await until(lambda: reader.loaded is not None, "the message, opened again")
+        # The same row, not one the list announced again: the refusal opened it again.
+        assert reader.row is row and reader.loaded.opened.origin is Origin.SERVER
+        assert logins.tried("work") == [REFUSED] * 3

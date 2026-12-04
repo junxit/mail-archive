@@ -62,7 +62,10 @@ thread (:func:`~mail_archive.core.opening.locate`), then reads it on a thread wo
 vault file, the On Demand cache, or the server through :attr:`MailArchiveApp.foreground`, a
 connection per account apart from sync's (D6), and indexes it for search on the data thread.
 That connection logs in through :attr:`MailArchiveApp.logins`, as the syncs do, so never with a
-password the account's server refused before (#125).
+password the account's server refused before (#125). Once a login of the account works, as
+``ctrl+r``'s does, or a sync's with a changed password, what the reader shows as refused opens
+again by itself, from the row it has: a message, or a conversation's messages that the refusal
+kept from opening, and nothing else (#155).
 A conversation's row (#10) opens the thread view: its messages are read on the data thread,
 then opened the same way, one after another, the current one first; ``right`` and ``left``
 show and hide them in the list, and ``j`` and ``k`` step through them in the reader.
@@ -1066,6 +1069,7 @@ class MailArchiveApp(App[None]):
         except WorkerFailed as failed:  # A bug: said in the reader, never as a traceback.
             result = Problem(f"it couldn't be read ({type(failed.error).__name__})")
         reader.show_body(row, result)
+        self._open_again_if_over(result)
         if isinstance(result, Loaded) and not where.indexed and wanted():
             try:
                 await self.data.call(index_opened, where, result.opened.raw)
@@ -1140,6 +1144,7 @@ class MailArchiveApp(App[None]):
             except WorkerFailed as failed:  # A bug: said in its card, never as a traceback.
                 result = Problem(f"it couldn't be read ({type(failed.error).__name__})")
             reader.show_message(row, member, result)
+            self._open_again_if_over(result)
             if isinstance(result, Loaded) and not where.indexed and wanted():
                 try:
                     await self.data.call(index_opened, where, result.opened.raw)
@@ -1181,7 +1186,7 @@ class MailArchiveApp(App[None]):
             if not listed and error.offline:  # Only on a server that nothing reads.
                 return Problem("its account isn't in the config file, so its server isn't read")
             if error.refused:  # Now, or before: then nothing logged in (#125).
-                return Problem(self.logins.problem(where.account))
+                return Problem(self.logins.problem(where.account), refused=where.account)
             return Problem(str(error), offline=error.offline)
         try:
             rendered = render(opened.raw, prefer_html=self.config.prefer_html)
@@ -2095,11 +2100,45 @@ class MailArchiveApp(App[None]):
 
     def on_live_changed(self, message: LiveChanged) -> None:
         """Take in what an account's watcher reports (#13), or what a login changed (#112),
-        which is said with live updates or without (#125)."""
-        if isinstance(message.event, Refusal):
-            self.logins.changed(message.event)
+        which is said with live updates or without (#125); and once a login has ended an
+        account's refusal, open again what the reader shows as refused for it (#155)."""
+        event = message.event
+        if isinstance(event, Refusal):
+            self.logins.changed(event)
+            if event.reason is None:
+                self._open_again(event.account)
         if self.live is not None:
-            self.live.changed(message.event)
+            self.live.changed(event)
+
+    def _open_again(self, account: str) -> None:
+        """Open again what the reader shows as refused for an account, whose refusal a login has
+        just ended (#155): the message it shows, or the conversation's messages that the
+        refusal kept from opening, from the row it has, through the same open as a row the
+        list announces, on the data thread and thread workers (D6). The list isn't read again,
+        and nothing else opens again: not what opened, nor another account's mail; and nothing
+        opens for a row the reader has left, or once the run is ending (#179)."""
+        if not self._panes_mounted:
+            return
+        reader = self.query_one(ReaderPane)
+        row = reader.row
+        if row is None or not reader.forget_refused(account):
+            return
+        opening = (
+            self._open_conversation(row) if reader.in_conversation else self._open_message(row)
+        )
+        self.run_worker(opening, group="opening", exclusive=True, exit_on_error=False)
+
+    def _open_again_if_over(self, result: Loaded | Problem | None) -> None:
+        """Open again what the reader was just given, if it is a refusal of its account's login
+        that a login has ended since (#155): one that worked while the message was being opened,
+        whose news came first, found nothing to open again.
+
+        Args:
+            result: What opening a message gave.
+        """
+        account = result.refused if isinstance(result, Problem) else None
+        if account is not None and account not in self.logins.refused:
+            self._open_again(account)
 
     def _open_screen[S: Screen[Any]](self, kind: type[S]) -> S | None:
         """The screen of a kind on the stack, the topmost, if one is open."""

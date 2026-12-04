@@ -1,0 +1,4 @@
+- Fixed: once a login of an account works, ctrl+r's or a sync's, the message the reader shows as refused opens again by itself, with no key (#155)
+- Fixed: a conversation opens again only the messages the refusal kept from opening, each once; nothing opens for a row the reader has left (#155)
+- Fixed: a refusal that ends while a message is still being opened opens that message again too, once the reader is given its refusal (#155)
+- Changed: README.md and docs/PLAN.md (§5.5 step 9 and §6.1) say that what the reader shows as refused opens again once a login works (#155)
