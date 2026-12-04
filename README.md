@@ -343,7 +343,9 @@ The TUI:
   what went wrong, and only once. The status bar says `live` while every account is watched, and
   names an account that is offline while the TUI reconnects to it, which it does on its own,
   after a wait that grows to 5 minutes. A server without IDLE gets a notification, and its new
-  mail comes with each sync.
+  mail comes with each sync. An account whose password can't be had, as when the keychain is
+  locked or has none for it, or its `password_cmd` fails, gets one too, and is watched again
+  once a sync logs in to it, on its own or with `ctrl+r`.
 - **A refused login isn't tried again on its own.** When a server refuses an account's login, a
   notification says so once, and the status bar names the account. Syncs on their own then pass
   the account over without logging in, so that a provider that locks accounts after failed

@@ -1,0 +1,3 @@
+- Fixed: an account whose password couldn't be had, as with the keychain locked, is watched again once a sync logs in, not only when the TUI starts again (#126)
+- Changed: `AccountWatcher` takes `no_password`, the errors that say a password can't be had, and reports `NoPassword` as it waits for a sweep's login (#126)
+- Changed: README.md and docs/PLAN.md (§5.5 step 9) say a password that can't be had holds an account's live updates only until a sync logs in (#126)

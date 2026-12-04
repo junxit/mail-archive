@@ -703,8 +703,12 @@ each folder in an account:
    UIDVALIDITY, UIDNEXT, EXISTS or HIGHESTMODSEQ other than the folder's row in the cache, so a
    quiet sweep costs the watcher no `LIST` or `STATUS` (D15). An `IDLE` is re-issued every 29
    minutes. A dropped connection is tried again after 1 second, then a wait that doubles up to 5
-   minutes, and starts over once an `IDLE` ends as it should; a password that can't be had, or a
-   server without `IDLE`, ends the watching, and the periodic sync carries on. Every
+   minutes, and starts over once an `IDLE` ends as it should; a server without `IDLE` ends the
+   watching, and the periodic sync carries on. A password that can't be had (#126), as when the
+   keychain has none for the account, or the `password_cmd` fails, is said once; the watcher then
+   waits as after a refused login (below), reading the password no more on its own, since each
+   sweep reads it anyway, and watches again on the connection of the first sweep whose login
+   works, the periodic one's or `ctrl+r`'s, with no login of its own. Every
    `sync_minutes` (5 by default), and once as it starts, the TUI sweeps every account, as
    `ctrl+r` does, quietly, on the same connection. Both yield to another sync's lock: the sweep
    leaves that account to it, and the watcher tries again 10 seconds later. A folder sync that
