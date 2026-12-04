@@ -1664,20 +1664,33 @@ def test_fetch_identities_asks_for_what_identifies_a_message(
     assert b" UID FETCH 3:4 (RFC822.SIZE BODY.PEEK[HEADER])\r\n" in sent
 
 
-def test_fetch_identities_on_gmail_asks_for_x_gm_msgid(monkeypatch: pytest.MonkeyPatch) -> None:
-    """With X-GM-EXT-1 the minimal fetch asks for X-GM-MSGID, the identity there, and needs it."""
+def test_fetch_identities_on_gmail_asks_for_the_gmail_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With X-GM-EXT-1 the minimal fetch asks for X-GM-MSGID, the identity there, which it
+    needs, and for X-GM-THRID, the conversation there (#242), which it can do without: a reply
+    that lacks it, or holds something other than a number for it, gives a row without it,
+    rather than no row."""
     server = ScriptedServer(after_login=AFTER_LOGIN + " X-GM-EXT-1")
     monkeypatch.setattr(socket, "create_connection", server.accept)
+    header = b"BODY[HEADER] {2}\r\n\r\n"
     server.replies["UID FETCH"] = reply(
         b"* 1 FETCH (UID 3 RFC822.SIZE 12 X-GM-MSGID 1800000000000000001 "
-        b"BODY[HEADER] {2}\r\n\r\n)\r\n"
-        b"* 2 FETCH (UID 4 RFC822.SIZE 12 BODY[HEADER] {2}\r\n\r\n)\r\n"
+        b"X-GM-THRID 1800000000000000002 %s)\r\n"
+        b"* 2 FETCH (UID 4 RFC822.SIZE 12 X-GM-THRID 1800000000000000002 %s)\r\n"
+        b"* 3 FETCH (UID 5 RFC822.SIZE 12 X-GM-MSGID 1800000000000000003 %s)\r\n"
+        b'* 4 FETCH (UID 6 RFC822.SIZE 12 X-GM-MSGID 1800000000000000004 X-GM-THRID "7" %s)\r\n'
+        b"* 5 FETCH (UID 7 RFC822.SIZE 12 X-GM-MSGID 1800000000000000005 X-GM-THRID NIL %s)\r\n"
+        % (header, header, header, header, header)
     )
     with ReadOnlyImapSession(plain_client()) as session:
         session.examine("INBOX")
-        rows = session.fetch_identities([3, 4])
-    assert rows == [IdentityRow(3, 12, None, 1_800_000_000_000_000_001)]
-    assert b"(RFC822.SIZE BODY.PEEK[HEADER] X-GM-MSGID)" in server.received
+        rows = session.fetch_identities([3, 4, 5, 6, 7])
+    assert rows == [
+        IdentityRow(3, 12, None, 1_800_000_000_000_000_001, 1_800_000_000_000_000_002),
+        IdentityRow(5, 12, None, 1_800_000_000_000_000_003),
+        IdentityRow(6, 12, None, 1_800_000_000_000_000_004),
+        IdentityRow(7, 12, None, 1_800_000_000_000_000_005),
+    ]
+    assert b"(RFC822.SIZE BODY.PEEK[HEADER] X-GM-MSGID X-GM-THRID)" in server.received
 
 
 def identity_reply(

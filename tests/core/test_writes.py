@@ -26,7 +26,7 @@ from mail_archive.core.state import (
     attach_vault,
     vault_row_states,
 )
-from mail_archive.core.sync import sync_account
+from mail_archive.core.sync import MINIMAL_FETCH, sync_account
 from mail_archive.core.vault import (
     MAILDIR,
     Vault,
@@ -554,7 +554,8 @@ def test_a_moved_minimal_row_keeps_what_its_header_says_for_threading_it(
 ) -> None:
     """A message whose header row sync couldn't read moves as any does: the row written where
     it went is a minimal row too, with what the message's header says for threading it, and
-    the thread that gave it, its parent's (#136)."""
+    the thread that gave it, its parent's (#136); and with the version of the minimal fetch
+    that read it (#242), so the retry doesn't fetch it again."""
     reply = test_conversations.note("reply", references=["note-1"])
     server.add_message("INBOX", reply, internal_date=WHEN)
     with closing(connect(tmp_path / "minimal.db", CACHE)) as cache:
@@ -564,7 +565,8 @@ def test_a_moved_minimal_row_keeps_what_its_header_says_for_threading_it(
         with attach_vault(cache, vault):
             done = move_messages(writer, cache, copies(cache, (4,)), ARCHIVE)
         left, went = cache.execute(
-            "SELECT unreadable_headers, minimal_in_reply_to, minimal_refs, minimal_date, thread "
+            "SELECT unreadable_headers, minimal_in_reply_to, minimal_refs, minimal_date, thread, "
+            "minimal_gm_thrid, minimal_fetch "
             "FROM server_messages WHERE message_id = '<reply@example.com>' ORDER BY id"
         ).fetchall()
         (parent,) = cache.execute(
@@ -574,6 +576,7 @@ def test_a_moved_minimal_row_keeps_what_its_header_says_for_threading_it(
     assert went == left
     assert left[:3] == (1, None, "<note-1@example.com>")
     assert left[3] is not None and left[4] == parent is not None
+    assert left[5:] == (None, MINIMAL_FETCH)  # No X-GM-THRID off Gmail.
 
 
 def test_a_move_to_the_folder_it_is_in_is_refused(

@@ -822,6 +822,59 @@ def test_the_minimal_row_threads_migration_keeps_them_to_minimal_rows(
     assert_consistent(blank)
 
 
+#: What 0011 lets a minimal row keep (#242), by column: its X-GM-THRID, and which version of
+#: the minimal fetch read it.
+GMAIL_THREADING = {"minimal_gm_thrid": 1_800_000_000_000_000_002, "minimal_fetch": 1}
+
+
+def test_the_minimal_row_gmail_threads_migration_keeps_them_to_minimal_rows(
+    blank: sqlite3.Connection,
+) -> None:
+    """0011 keeps every row as it was, a minimal row as one cached before it, with no X-GM-THRID
+    and no version of the minimal fetch, and adds the columns for both, each of which a header
+    row must leave empty (#242). Its Down section drops them, and the rows that held an
+    X-GM-THRID lose their threads, for the next update to thread them as 0010 does; every other
+    row stays as it was, a version of the minimal fetch apart."""
+    migrations = load_migrations(CACHE)
+    migrate(blank, migrations, 10)
+    blank.execute("INSERT INTO accounts (id) VALUES ('work')")
+    blank.execute(FOLDER, (1, "[Gmail]/All Mail", 7))
+    blank.execute("INSERT INTO threads (id, account) VALUES (3, 'work')")
+    blank.execute(HEADER_ROW, (10, 1, 1))
+    blank.execute(MINIMAL_ROW, (11, 1, 2))
+    blank.execute("UPDATE server_messages SET thread = 3")
+    blank.execute("UPDATE server_messages SET minimal_refs = '<a@example.com>' WHERE id = 11")
+    kept = blank.execute("SELECT * FROM server_messages ORDER BY id").fetchall()
+
+    migrate(blank, migrations, 11)
+
+    assert blank.execute("SELECT * FROM server_messages ORDER BY id").fetchall() == [
+        (*row, None, None) for row in kept
+    ]
+    blank.execute(MINIMAL_ROW, (12, 1, 3))
+    blank.execute(
+        "UPDATE server_messages SET thread = 3, minimal_gm_thrid = :minimal_gm_thrid, "
+        "minimal_fetch = :minimal_fetch WHERE id = 12",
+        GMAIL_THREADING,
+    )
+    blank.execute(MINIMAL_ROW, (13, 1, 4))
+    blank.execute("UPDATE server_messages SET thread = 3, minimal_fetch = 1 WHERE id = 13")
+    for column, value in GMAIL_THREADING.items():
+        with pytest.raises(sqlite3.IntegrityError, match=f"unreadable_headers = 1 OR {column}"):
+            blank.execute(f"UPDATE server_messages SET {column} = ? WHERE id = 10", (value,))  # noqa: S608
+    assert_consistent(blank)
+
+    migrate(blank, migrations, 10)
+
+    assert blank.execute("SELECT * FROM server_messages WHERE id < 12 ORDER BY id").fetchall() == (
+        kept
+    )
+    assert blank.execute(
+        "SELECT id, thread FROM server_messages WHERE id >= 12 ORDER BY id"
+    ).fetchall() == [(12, None), (13, 3)]
+    assert_consistent(blank)
+
+
 def test_opening_again_changes_nothing(tmp_path: Path) -> None:
     """A migrated database is left alone, with no write lock taken."""
     connect(tmp_path / "cache.db", CACHE).close()

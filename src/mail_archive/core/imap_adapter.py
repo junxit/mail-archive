@@ -1195,7 +1195,7 @@ class ReadOnlyImapSession:
         """
         items = ["RFC822.SIZE", _HEADER_ITEM]
         if self._gmail:
-            items.append("X-GM-MSGID")
+            items += ["X-GM-MSGID", "X-GM-THRID"]
         return self._rows(_wanted(uids), items, self._identity_row)
 
     def fetch_flags(self, uids: Iterable[int]) -> list[FlagRow]:
@@ -1611,7 +1611,9 @@ class ReadOnlyImapSession:
         two gets the first. The whole header holds every field, so the row doesn't depend on
         which fields a server's ``HEADER.FIELDS`` takes for Message-ID, nor on what it answers
         for a message that has none of the fields asked for. Its In-Reply-To, References and
-        Date come from that header too (:func:`~mail_archive.core.imap.threading_fields`).
+        Date come from that header too (:func:`~mail_archive.core.imap.threading_fields`). On
+        Gmail its X-GM-THRID threads it (#242), but a row can do without it, so one that is
+        missing or malformed is left out of the row, rather than the message.
 
         Args:
             uid: The message's UID.
@@ -1621,16 +1623,18 @@ class ReadOnlyImapSession:
             The row.
 
         Raises:
-            _Unreadable: If an item is missing or malformed, the header included.
+            _Unreadable: If an item the row needs is missing or malformed, the header included.
         """
         size = _size(reply.get(b"RFC822.SIZE"))
         header = _whole_header(reply, size)
         threading = threading_fields(header)
+        thrid = reply.get(b"X-GM-THRID")
         return IdentityRow(
             uid=uid,
             size=size,
             message_id=first_message_id(header),
             gm_msgid=_gmail_id(reply.get(b"X-GM-MSGID")) if self._gmail else None,
+            gm_thrid=thrid if self._gmail and isinstance(thrid, int) else None,
             in_reply_to=threading.in_reply_to,
             references=threading.references,
             date=threading.date,

@@ -1209,7 +1209,8 @@ class FakeImapServer:
         do its In-Reply-To, References and Date, as the adapter reads them
         (:func:`~mail_archive.core.imap.threading_fields`). Both readers stop at the blank line
         that ends the header, so reading the message's bytes reads just what
-        ``BODY.PEEK[HEADER]`` returns, the whole message when it has no blank line.
+        ``BODY.PEEK[HEADER]`` returns, the whole message when it has no blank line. In Gmail
+        mode the X-GM-MSGID and the X-GM-THRID come along, as in a header row.
 
         Args:
             session: The session.
@@ -1230,6 +1231,7 @@ class FakeImapServer:
                     size=len(message.raw),
                     message_id=first_message_id(message.raw),
                     gm_msgid=message.gm_msgid if gmail else None,
+                    gm_thrid=message.gm_thrid if gmail else None,
                     in_reply_to=threading.in_reply_to,
                     references=threading.references,
                     date=threading.date,

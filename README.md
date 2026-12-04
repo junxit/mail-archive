@@ -535,21 +535,24 @@ from there.
 - **Headers that can't be read.** Now and then a server describes a message in a way
   mail-archive can't read, or with something it can't store, such as a number too large. Such a
   message still counts as on the server: sync fetches just its size and its header, reads its
-  Message-ID from that (on Gmail, it fetches its X-GM-MSGID too), which is enough to identify
-  it, and caches only that and what the header says for threading it, its References,
-  In-Reply-To and Date. So the sweep can complete, and a reply among such messages still shows
-  in the conversation it answers, except on Gmail, whose conversations come from Gmail. The
-  cache has no subject, sender, arrival date or flags for it. A message that can't be read even
-  that far fails its folder, so no sweep completes while it stays on the server.
+  Message-ID from that (on Gmail, it fetches its X-GM-MSGID and X-GM-THRID too), which is
+  enough to identify it, and caches only that and what threads it: the header's References,
+  In-Reply-To and Date, and on Gmail the X-GM-THRID, Gmail's conversation. So the sweep can
+  complete, and a reply among such messages still shows in the conversation it answers, on Gmail
+  too. The cache has no subject, sender, arrival date or flags for it. A message that can't be
+  read even that far fails its folder, so no sweep completes while it stays on the server.
   - **Asked again daily.** Once a day at most, a sync that has to open the folder anyway,
     because something changed there or its hourly flags fetch is due, asks for those headers
-    again, and a message whose headers can be read now gets them. A sync that doesn't open the
-    folder never asks, so a quiet one still costs one `STATUS` per folder.
+    again, and a message whose headers can be read now gets them. One that still can't be read,
+    and was cached by an earlier version of mail-archive, which kept less of it, is fetched as
+    above once more, so it joins its conversation without deleting `cache.db`. A sync that
+    doesn't open the folder never asks, so a quiet one still costs one `STATUS` per folder.
   - **How you can tell.** Each sync names the folders that hold such messages, with how many.
     When a message's headers are read at last, its folder's count goes down by one, and an INFO
     line in the log names its UID.
   - **In the log.** Each such message's UID is named when the message is first found. After
-    that, each daily retry adds one line for the folder, saying how many it read, and a message
+    that, each daily retry adds one line for the folder, saying how many it read, and one more
+    when it fetches again those an earlier version cached, saying how many it filled; a message
     the server still describes in a way mail-archive can't read gets a warning each time it is
     asked for, so once a day. `--verbose` also names each one that sync still can't read or
     store.

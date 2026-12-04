@@ -37,16 +37,20 @@ its id for the part with its oldest message. No id is given twice: the id of a t
 join removes, the newest's too, names no later one.
 
 **Gmail** gives every message the X-GM-THRID of its conversation, so a Gmail row is threaded
-by that alone, never by JWZ, and its thread keeps the X-GM-THRID beside its id. A row without
-one, as a row whose headers sync couldn't read, takes the thread of the message's other rows,
-or goes through JWZ with the account's other such rows.
+by that alone, never by JWZ, and its thread keeps the X-GM-THRID beside its id
+(:func:`_by_gmail`). A row whose headers sync couldn't read has it too, as the minimal fetch
+reads it (#242). A row without one, as such a row whose X-GM-THRID couldn't be read, takes the
+thread of the message's other rows, or goes through JWZ with the account's other such rows. A
+row that leaves JWZ's threads for Gmail's, as a minimal row does once the minimal fetch reads
+its X-GM-THRID, has the JWZ threads it was in worked out again without it.
 
-**Minimal rows** (#136), whose header rows sync couldn't read, thread by what the message's
-own header says, which the minimal fetch reads: its In-Reply-To, References and Date, kept
-beside the row (cache migration 0010). So a reply joins the conversation it answers at once,
-rather than once the daily retry reads its header row, which then takes over and gives it the
-same thread. One whose header names no ID that can be read threads by its Message-ID alone, as
-every minimal row did before.
+**Minimal rows** (#136), whose header rows sync couldn't read, thread by what the minimal fetch
+reads of the message: its header's In-Reply-To, References and Date, and on Gmail its
+X-GM-THRID, kept beside the row (cache migrations 0010 and 0011). So a reply joins the
+conversation it answers at once, rather than once the daily retry reads its header row, which
+then takes over and gives it the same thread. One whose header names no ID that can be read
+threads by its Message-ID alone, as every minimal row did before. A minimal row cached before
+the minimal fetch read all of that gets it when the daily retry fetches it again (#242).
 
 **Keeping threads.** :func:`update` threads the rows that have none yet, which sync calls after
 each folder. It recomputes only the threads they touch: a row that is a copy of a message
@@ -659,11 +663,17 @@ class _Row(NamedTuple):
     body: bool = False
 
 
+#: A header cache row's X-GM-THRID, Gmail's conversation: a header row's own, else what the
+#: minimal fetch read of it for a minimal row (#242), which keeps it in a column of its own,
+#: since 0002 keeps its gm_thrid NULL (cache migration 0011).
+_GM_THRID = "coalesce(gm_thrid, minimal_gm_thrid)"
+
 #: What threading reads of a header cache row. A minimal row's In-Reply-To, References and Date
-#: are what its own header says (#136), kept in columns of their own, since a minimal row leaves
-#: a header row's NULL (cache migrations 0002 and 0010); a header row leaves its own NULL.
+#: are what its own header says (#136), and its X-GM-THRID what the minimal fetch read (#242),
+#: kept in columns of their own, since a minimal row leaves a header row's NULL (cache
+#: migrations 0002, 0010 and 0011); a header row leaves its own NULL.
 _COLUMNS = (
-    "id, identity, message_id, gm_thrid, coalesce(in_reply_to, minimal_in_reply_to), "
+    f"id, identity, message_id, {_GM_THRID}, coalesce(in_reply_to, minimal_in_reply_to), "
     "coalesce(refs, minimal_refs), subject, internal_date, coalesce(date, minimal_date), "
     "unreadable_headers, thread"
 )
@@ -884,7 +894,12 @@ def _update(cache: sqlite3.Connection, account: str, *, retired: bool = False) -
         # one, as sync does for every other account. It records no sweep, so its copies read
         # as they did (state.VAULT_SWEPT).
         cache.execute("INSERT INTO accounts (id) VALUES (?) ON CONFLICT DO NOTHING", (account,))
-    changed = _by_gmail(cache, account, [row for row in unthreaded if row.gm_thrid is not None])
+    gmail = [row for row in unthreaded if row.gm_thrid is not None]
+    changed = _by_gmail(cache, account, gmail)
+    # A row that joins a Gmail conversation may leave a JWZ thread, as a minimal row does once
+    # the minimal fetch reads its X-GM-THRID (#242), and may have held that thread's messages
+    # together, so the JWZ threads it was in are worked out again without it.
+    held = _naming(cache, account, _held_by(gmail))
     # The vault copies that the new rows are copies of are in the rows' threads now, so the
     # threads they leave are worked out again without them.
     leaving = _leave(cache, unthreaded)
@@ -902,12 +917,12 @@ def _update(cache: sqlite3.Connection, account: str, *, retired: bool = False) -
     moved = [row for row in rest if row.id in threads]
     changed += _write_rows(cache, [(threads[row.id], row) for row in moved])[0]
     left = [*(row for row in rest if row.id not in threads), *copies]
-    if not left and not leaving:
+    if not left and not leaving and not held:
         return Threaded(changed)
     # Every thread that names an ID the new rows name, and every thread that names an ID those
     # threads' messages name, until no other thread does: JWZ's result for them depends on
     # nothing else.
-    seeds = _threads_of_identities(cache, account, left) | set(leaving.values())
+    seeds = _threads_of_identities(cache, account, left) | set(leaving.values()) | held
     messages, _ = _messages(left)
     involved = seeds | _naming(cache, account, _ids_of(messages))
     members: list[_Row] = []
@@ -916,7 +931,7 @@ def _update(cache: sqlite3.Connection, account: str, *, retired: bool = False) -
         seen |= fresh
         loaded = _read_rows(
             cache,
-            "thread IN (SELECT value FROM json_each(?)) AND gm_thrid IS NULL",
+            f"thread IN (SELECT value FROM json_each(?)) AND {_GM_THRID} IS NULL",  # noqa: S608
             _json(fresh),
         )
         loaded += _threaded_copies(cache, "b.thread IN (SELECT value FROM json_each(?))", fresh)
@@ -1043,6 +1058,19 @@ def _ids_of(messages: Iterable[Message]) -> set[str]:
     return found
 
 
+def _held_by(rows: Iterable[_Row]) -> set[str]:
+    """The Message-IDs by which ``thread_mentions`` names every JWZ thread that some rows were
+    in: a row's own, which each thread it was in names; else, for a row without one, those it
+    refers to, which such a thread names instead."""
+    found: set[str] = set()
+    for row in rows:
+        if row.message_id is not None:
+            found.add(row.message_id)
+        else:
+            found.update(parent_ids(row.refs, row.in_reply_to))
+    return found
+
+
 def _naming(cache: sqlite3.Connection, account: str, ids: Iterable[str]) -> set[int]:
     """The threads whose messages carry or refer to any of some Message-IDs."""
     listed = list(ids)
@@ -1114,7 +1142,8 @@ def _copies(cache: sqlite3.Connection, account: str, rows: Sequence[_Row]) -> di
 
 
 def _by_gmail(cache: sqlite3.Connection, account: str, rows: Sequence[_Row]) -> int:
-    """Thread Gmail rows by their X-GM-THRID, each conversation keeping its thread's id.
+    """Thread Gmail rows by their X-GM-THRID, each conversation keeping its thread's id: any row
+    that has one, a header row's or what the minimal fetch read for a minimal row (#242).
 
     Returns:
         How many rows changed thread.

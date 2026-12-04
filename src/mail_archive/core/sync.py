@@ -36,12 +36,14 @@ completing for as long as it stays on the server. So sync asks again for only wh
 message's identity and presence need
 (:meth:`~mail_archive.core.imap.ImapSession.fetch_identities`), and stores a minimal row marked
 ``unreadable_headers``: where the message is, its identity, Message-ID and size, and nothing
-else (``migrations/cache/0002_unreadable_headers.sql`` says what it holds) beyond what its
-header says for threading it into its conversation (#136, ``0010_minimal_row_threads.sql``).
-Its identity comes from :func:`~mail_archive.core.identity.message_identity` with the same
-RFC822.SIZE and Message-ID as any other row for the message, so it matches that message's other
-rows and its vault copy. Flag changes leave it alone. :attr:`FolderResult.unreadable` counts a
-folder's minimal rows on every sync, so the CLI can say how many there are.
+else (``migrations/cache/0002_unreadable_headers.sql`` says what it holds) beyond what threads
+it into its conversation: what its header says (#136, ``0010_minimal_row_threads.sql``), and on
+Gmail its X-GM-THRID (#242, ``0011_minimal_row_gmail_threads.sql``), with which version of the
+minimal fetch read them (:data:`MINIMAL_FETCH`). Its identity comes from
+:func:`~mail_archive.core.identity.message_identity` with the same RFC822.SIZE and Message-ID as
+any other row for the message, so it matches that message's other rows and its vault copy.
+Flag changes leave it alone. :attr:`FolderResult.unreadable` counts a folder's minimal rows on
+every sync, so the CLI can say how many there are.
 
 **Identity.** Every row, header row or minimal row, takes the message's first Message-ID
 field, read as the vault reads it from the message's bytes: a header row from the header
@@ -58,9 +60,13 @@ rows again. One that reads now, and can be stored, replaces its minimal row in p
 it gives the message the same identity; it isn't new mail, so it isn't counted as new. One that
 still can't be read or stored, or gives another identity, leaves the minimal row as it was, and
 so does a fetch the server refuses: the message stays present, and the folder's result is as if
-no retry had been due. The folder's ``last_header_retry`` says when it last retried, written as
-the retry starts, so a retry that drops the connection waits a day too. A quiet sync never
-examines the folder, so it never retries, and still costs one ``STATUS`` per folder.
+no retry had been due. A minimal row still left that an earlier version of the minimal fetch
+read, as one cached before it kept what threads a message, is fetched again with the minimal
+fetch, which fills what it lacks, in place, as long as the message keeps its identity; so it is
+threaded by its header, without a new ``cache.db`` (#242). The folder's ``last_header_retry``
+says when it last retried, written as the retry starts, so a retry that drops the connection
+waits a day too. A quiet sync never examines the folder, so it never retries, and still costs
+one ``STATUS`` per folder.
 
 **Complete sweeps.** "Only copy" may come only from a complete sweep of the account (decisions
 D9, invariant 3), so :attr:`AccountResult.swept` is set only when all of this holds in one run:
@@ -145,6 +151,14 @@ FULL_FLAGS_INTERVAL = timedelta(hours=1)
 #: How often, at most, a folder fetches the header rows of its minimal rows again, on a sync that
 #: examines the folder anyway.
 HEADER_RETRY_INTERVAL = timedelta(days=1)
+
+#: Which version of the minimal fetch reads what a minimal row holds, which each one keeps
+#: (cache migration 0011): this one reads what threads the message, its header's In-Reply-To,
+#: References and Date (#136) and on Gmail its X-GM-THRID (#242). The daily retry fetches a
+#: minimal row that another version read again with the minimal fetch, and fills what it lacks.
+#: So whatever adds to what the minimal fetch reads raises it, and the rows cached before get
+#: the new columns the same way.
+MINIMAL_FETCH = 1
 
 #: The most rounds of ``STATUS`` an account sweep takes to find a round where nothing moved.
 MAX_SWEEP_ROUNDS = 3
@@ -322,7 +336,8 @@ class HeadersFetchedAgain:
 
     The daily retry reports one per batch, as the fetch of new mail reports
     :class:`HeadersFetched`, whatever the batch's header rows held, and even when the server
-    refused the batch.
+    refused the batch: once the batch is done, the minimal fetch of its rows that an earlier
+    version cached included (#242).
 
     Attributes:
         account: The account id.
@@ -488,22 +503,29 @@ def _int64(value: int | None) -> int | None:
 
 
 def _threading_values(row: IdentityRow) -> dict[str, object]:
-    """Turn what an identity row's header says for threading into a minimal row's values.
+    """Turn what threads an identity row's message into a minimal row's values.
 
-    That is its In-Reply-To, References and Date (#136, cache migration 0010). None of them may
-    cost the message its minimal row, which lets its folder's sweep complete, so a value SQLite
-    can't store, such as text that isn't valid Unicode, is left out, as a field that can't be
-    read is.
+    That is its header's In-Reply-To, References and Date (#136, cache migration 0010), and on
+    Gmail its X-GM-THRID (#242, 0011). None of them may cost the message its minimal row, which
+    lets its folder's sweep complete, so a value SQLite can't store, such as text that isn't
+    valid Unicode, or an X-GM-THRID beyond its integers, is left out, as one that can't be read
+    is.
 
     Args:
         row: The identity row.
 
     Returns:
-        The values of the columns only a minimal row fills (:data:`_MINIMAL_ONLY`).
+        The values of the columns that hold what the minimal fetch read for threading
+        (:data:`_THREADING`).
     """
     date = None if row.date is None else int(row.date.timestamp())
+    try:
+        thrid = _int64(row.gm_thrid)
+    except _OutOfRange:
+        thrid = None
+    read = (row.in_reply_to, row.references, date, thrid)
     values: dict[str, object] = {}
-    for column, value in zip(_MINIMAL_ONLY, (row.in_reply_to, row.references, date), strict=True):
+    for column, value in zip(_THREADING, read, strict=True):
         try:
             values[column] = _storable({column: value})[column]
         except _UNSTORABLE:
@@ -588,13 +610,13 @@ INSERT INTO server_messages (
     flags, internal_date, size, subject, from_name, from_address, to_names, to_addresses,
     cc_names, cc_addresses, date, has_attachment, in_reply_to, refs, list_unsubscribe,
     precedence, auto_submitted, unreadable_headers, minimal_in_reply_to, minimal_refs,
-    minimal_date, renumbered
+    minimal_date, minimal_gm_thrid, minimal_fetch, renumbered
 ) VALUES (
     :account, :folder_id, :uidvalidity, :uid, :identity, :message_id, :gm_msgid, :gm_thrid,
     :labels, :flags, :internal_date, :size, :subject, :from_name, :from_address, :to_names,
     :to_addresses, :cc_names, :cc_addresses, :date, :has_attachment, :in_reply_to, :refs,
     :list_unsubscribe, :precedence, :auto_submitted, :unreadable_headers, :minimal_in_reply_to,
-    :minimal_refs, :minimal_date, :renumbered
+    :minimal_refs, :minimal_date, :minimal_gm_thrid, :minimal_fetch, :renumbered
 )
 ON CONFLICT (folder_id, uidvalidity, uid) DO UPDATE SET
     identity = excluded.identity,
@@ -623,6 +645,8 @@ ON CONFLICT (folder_id, uidvalidity, uid) DO UPDATE SET
     minimal_in_reply_to = excluded.minimal_in_reply_to,
     minimal_refs = excluded.minimal_refs,
     minimal_date = excluded.minimal_date,
+    minimal_gm_thrid = excluded.minimal_gm_thrid,
+    minimal_fetch = excluded.minimal_fetch,
     renumbered = max(renumbered, excluded.renumbered),
     present = 1,
     superseded = 0,
@@ -652,10 +676,14 @@ _HEADER_ONLY = (
     "auto_submitted",
 )
 
-# The columns that only a minimal row fills: what its whole header says for threading it, the
-# first In-Reply-To and References fields and the Date (0010). A header row leaves them NULL,
-# since its in_reply_to, refs and date say the same.
-_MINIMAL_ONLY = ("minimal_in_reply_to", "minimal_refs", "minimal_date")
+# What a minimal row keeps of what the minimal fetch reads for threading it: its whole header's
+# first In-Reply-To and References fields and its Date (0010), and on Gmail its X-GM-THRID
+# (0011). A header row's in_reply_to, refs, date and gm_thrid say the same.
+_THREADING = ("minimal_in_reply_to", "minimal_refs", "minimal_date", "minimal_gm_thrid")
+
+# The columns that only a minimal row fills, and a header row leaves NULL: what threads it, and
+# which version of the minimal fetch read that (MINIMAL_FETCH, 0011).
+_MINIMAL_ONLY = (*_THREADING, "minimal_fetch")
 
 # Changes a present message's flags and, on Gmail, labels, counting only real changes. A minimal
 # row has neither, and keeps it that way: it holds only what the minimal fetch returned.
@@ -671,7 +699,7 @@ WHERE folder_id = :folder_id AND uidvalidity = :uidvalidity AND uid = :uid AND p
 # header row gives the message the same identity, so a retry can't add a message, bring back one
 # no longer present, or give one another identity than its other rows and its vault copy have.
 # The row is threaded again, by what the header row says (0007), which takes over from what the
-# minimal fetch read for threading it (0010).
+# minimal fetch read for threading it (0010, 0011).
 _READ_AGAIN = """
 UPDATE server_messages SET
     message_id = :message_id,
@@ -699,9 +727,28 @@ UPDATE server_messages SET
     minimal_in_reply_to = NULL,
     minimal_refs = NULL,
     minimal_date = NULL,
+    minimal_gm_thrid = NULL,
+    minimal_fetch = NULL,
     thread = NULL
 WHERE folder_id = :folder_id AND uidvalidity = :uidvalidity AND uid = :uid AND present = 1
     AND unreadable_headers = 1 AND identity IS :identity
+"""
+
+# Fills a minimal row that another version of the minimal fetch read (MINIMAL_FETCH, 0011) with
+# what this one reads, in place, as the daily retry fetches it again: a row cached before the
+# minimal fetch kept what threads a message. Only a present minimal row of another version
+# changes, and only when the minimal fetch gives the message the same identity, so what state
+# reads of it never changes (D9, invariant 3): only what threads it, which it is threaded again by.
+_FILL_MINIMAL = """
+UPDATE server_messages SET
+    minimal_in_reply_to = :minimal_in_reply_to,
+    minimal_refs = :minimal_refs,
+    minimal_date = :minimal_date,
+    minimal_gm_thrid = :minimal_gm_thrid,
+    minimal_fetch = :minimal_fetch,
+    thread = NULL
+WHERE folder_id = :folder_id AND uidvalidity = :uidvalidity AND uid = :uid AND present = 1
+    AND unreadable_headers = 1 AND identity IS :identity AND minimal_fetch IS NOT :minimal_fetch
 """
 
 # Finds the row that _READ_AGAIN left as it was, if it is still a present minimal row whose
@@ -1375,14 +1422,17 @@ class _AccountSync:
         identity. It isn't new mail, so nothing counts it as new. A header row that still can't
         be read or stored, or that gives another identity, leaves its minimal row as it was, and
         so does a fetch the server refuses. Either way the message stays present. A row that
-        something else changed during the sync, such as the TUI, is left as it is.
+        something else changed during the sync, such as the TUI, is left as it is. A minimal
+        row left that another version of the minimal fetch read is fetched again with this one
+        (:meth:`_fill_minimal_rows`).
 
         Each batch reports :class:`HeadersFetchedAgain` once it is done, outside any
         transaction, so the progress callback can cancel the retry between batches.
 
         The log names each UID read, and each refusal or other identity, and says how many were
-        read in one line for the folder. A row that still can't be read or stored is named only
-        at DEBUG, since it would otherwise add a line of its own to every day's log.
+        read in one line for the folder, and in one more how many the minimal fetch filled, when
+        it fetched any. A row that still can't be read or stored is named only at DEBUG, since
+        it would otherwise add a line of its own to every day's log.
 
         Args:
             folder_id: The folder's id in the cache.
@@ -1398,7 +1448,7 @@ class _AccountSync:
             self.cache.execute(
                 "UPDATE folders SET last_header_retry = ? WHERE id = ?", (now, folder_id)
             )
-        done = read = 0
+        done = read = asked = filled = 0
         for batch in _batches(uids, self.batch_size):
             try:
                 rows = self.session.fetch_headers(batch)
@@ -1410,11 +1460,99 @@ class _AccountSync:
                 )
             else:
                 read += self._replace_minimal_rows(folder_id, name, uidvalidity, batch, rows)
+            fetched, got = self._fill_minimal_rows(folder_id, name, uidvalidity, batch)
+            asked += fetched
+            filled += got
             done += len(batch)
             self._emit(HeadersFetchedAgain(self.account, name, done, len(uids)))
         logger.info(
             "retried the minimal rows in %s: read %d of %d", safe_line(name), read, len(uids)
         )
+        if asked:
+            logger.info(
+                "fetched the minimal rows an earlier version cached in %s again: filled %d of %d",
+                safe_line(name),
+                filled,
+                asked,
+            )
+
+    def _fill_minimal_rows(
+        self, folder_id: int, name: str, uidvalidity: int, batch: Sequence[int]
+    ) -> tuple[int, int]:
+        """Fetch a batch's minimal rows again with the minimal fetch, where another version read
+        them, and fill what they lack (#242).
+
+        Each minimal row keeps which version of the minimal fetch read it (:data:`MINIMAL_FETCH`,
+        cache migration 0011), which tells one cached before it, as before the minimal fetch
+        kept what threads a message, from one whose header names nothing: the columns of both
+        are empty. A row of another version that the retry left a minimal row is fetched again,
+        and what the minimal fetch reads now fills it in place (:data:`_FILL_MINIMAL`), as long as
+        the message keeps its identity; it is then threaded again. A value that can't be stored
+        is left out, as for any minimal row (:func:`_threading_values`). A row the server leaves
+        out, whose identity row can't be stored, or that would get another identity, stays as
+        it was for the next retry, and so does a batch the server refuses: none of that fails
+        the folder.
+
+        Args:
+            folder_id: The folder's id in the cache.
+            name: Its name.
+            uidvalidity: The UIDVALIDITY the UIDs belong to.
+            batch: The UIDs of the minimal rows the retry asked for, ascending.
+
+        Returns:
+            How many it fetched again, and how many of those it filled.
+
+        Raises:
+            ImapConnectionError: If the connection is gone.
+        """
+        wanted = set(batch)
+        due = [
+            uid
+            for (uid,) in self.cache.execute(
+                "SELECT uid FROM server_messages WHERE folder_id = ? AND uidvalidity = ? "
+                "AND uid BETWEEN ? AND ? AND unreadable_headers = 1 AND present = 1 "
+                "AND minimal_fetch IS NOT ? ORDER BY uid",
+                (folder_id, uidvalidity, batch[0], batch[-1], MINIMAL_FETCH),
+            )
+            if uid in wanted
+        ]
+        if not due:
+            return 0, 0
+        try:
+            rows = self.session.fetch_identities(due)
+        except ImapCommandError as error:
+            logger.warning(
+                "the server refused the minimal fetch again in %s: %s",
+                safe_line(name),
+                safe_line(str(error)),
+            )
+            return len(due), 0
+        values = []
+        for row in rows:
+            try:
+                values.append(_storable(self._identity_values(folder_id, uidvalidity, row)))
+            except _UNSTORABLE as error:
+                logger.debug(
+                    "UID %d of %s keeps its minimal row as it was: what the minimal fetch reads "
+                    "now can't be stored, since %s",
+                    row.uid,
+                    safe_line(name),
+                    _why(error),
+                )
+        filled = 0
+        if values:
+            with transaction(self.cache):
+                for value in values:
+                    if self.cache.execute(_FILL_MINIMAL, value).rowcount:
+                        filled += 1
+                    elif self.cache.execute(_ANOTHER_IDENTITY, value).fetchone():
+                        logger.warning(
+                            "UID %d of %s keeps its minimal row as it was: the minimal fetch "
+                            "gives it another identity",
+                            value["uid"],
+                            safe_line(name),
+                        )
+        return len(due), filled
 
     def _replace_minimal_rows(
         self,
@@ -1547,8 +1685,10 @@ class _AccountSync:
         """Turn an identity row into the values of a minimal row.
 
         The identity is computed as for a header row, from RFC822.SIZE and the Message-ID, so
-        a minimal row matches the message's other rows and its vault copy. What its header says
-        for threading it goes in columns of its own (:func:`_threading_values`).
+        a minimal row matches the message's other rows and its vault copy. What threads it, its
+        header's fields and on Gmail its X-GM-THRID, goes in columns of its own
+        (:func:`_threading_values`), with the version of the minimal fetch that read them
+        (:data:`MINIMAL_FETCH`).
 
         Args:
             folder_id: The folder's id in the cache.
@@ -1560,7 +1700,7 @@ class _AccountSync:
             doesn't is None.
 
         Raises:
-            _OutOfRange: If a number in it doesn't fit in an SQLite integer.
+            _OutOfRange: If a number it needs doesn't fit in an SQLite integer.
         """
         return {
             **dict.fromkeys(_HEADER_ONLY),
@@ -1576,6 +1716,7 @@ class _AccountSync:
             "size": _int64(row.size),
             "unreadable_headers": 1,
             **_threading_values(row),
+            "minimal_fetch": MINIMAL_FETCH,
         }
 
     def _apply_flags(

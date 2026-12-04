@@ -569,6 +569,44 @@ async def test_a_reply_whose_header_row_cant_be_read_shows_in_its_conversation(
         assert messages.rows == 2 + row.messages
 
 
+async def test_on_gmail_a_reply_whose_header_row_cant_be_read_shows_in_its_conversation(
+    tmp_path: Path,
+) -> None:
+    """On Gmail, a reply whose header row sync couldn't read is in its conversation after the
+    sync, by the X-GM-THRID that the minimal fetch reads (#242), though its header names no
+    parent: INBOX, a view of All Mail, lists the conversation once, counting both messages, and
+    the thread view shows both, as many as the row counts."""
+    server = FakeImapServer(gmail=True)
+    server.add_message("INBOX", note("question"), internal_date=START, gm_thrid=7)
+    server.add_message("INBOX", single(0), internal_date=START - timedelta(days=1))
+    backends = made_backends(tmp_path / "gmail", server)
+    answer = note("answer", subject="Re: Plans for Friday")  # It names no parent.
+    when = START + timedelta(hours=1)
+    server.add_message("[Gmail]/Sent Mail", answer, internal_date=when, gm_thrid=7)
+    with closing(connect(backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        with server.connect() as session:
+            reading = Unreadable(session, unreadable("answer"))
+            assert sync_account(reading, cache, "work").swept  # type: ignore[arg-type]
+        held = cache.execute(
+            "SELECT unreadable_headers, minimal_gm_thrid FROM server_messages "
+            "WHERE message_id = '<answer@example.com>'"
+        ).fetchone()
+    assert held == (1, 7)  # A minimal row, with Gmail's conversation.
+    app = app_of(backends)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        messages = app.query_one(MessageList)
+        assert messages.rows == 2  # The conversation, and the note on its own.
+        row = messages.current
+        assert row is not None and row.messages == 2
+        reader = app.query_one(ReaderPane)
+        assert reader.in_conversation and len(reader.members) == row.messages
+        shown = reader.query_one(ThreadView).rows
+        assert len(shown) == row.messages and len(cards(app)) == row.messages
+        text = "\n".join(screen_text(app))
+        assert "question." in text and "answer." in text  # Each card's body.
+
+
 def test_the_made_conversation_is_one_thread(tmp_path: Path) -> None:
     """The made mailbox's conversation is one thread across INBOX and Sent, as sync left it."""
     backends = made_backends(tmp_path / "made", garden_server())

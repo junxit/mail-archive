@@ -7,6 +7,7 @@ is written as a nested tuple, ``(key, children...)``, with None for the stand-in
 replies whose parent never arrived.
 """
 
+import dataclasses
 import hashlib
 import itertools
 import logging
@@ -34,12 +35,12 @@ from mail_archive.core.conversations import (
     update,
     update_indexed,
 )
-from mail_archive.core.db import CACHE, connect
+from mail_archive.core.db import CACHE, connect, load_migrations, migrate
 from mail_archive.core.identity import message_identity
 from mail_archive.core.imap import first_message_id
-from mail_archive.core.models import HeaderRow
+from mail_archive.core.models import HeaderRow, IdentityRow
 from mail_archive.core.search import BodyKey, index_body, read_document
-from mail_archive.core.sync import sync_account
+from mail_archive.core.sync import HEADER_RETRY_INTERVAL, sync_account
 from mail_archive.core.vault import message_id_of
 from mail_archive.demo.fake_server import FakeImapServer, FakeImapSession
 from mail_archive.demo.generator import AccountShape, GeneratedMessage, generate
@@ -370,18 +371,28 @@ def deliver(
 
 class Unreadable:
     """A fake session that can't read the header rows of some messages, as the adapter leaves
-    out a reply it can't parse, so that sync gives each a minimal row from the minimal fetch."""
+    out a reply it can't parse, so that sync gives each a minimal row from the minimal fetch;
+    nor, on Gmail, the X-GM-THRID of some, as the adapter leaves one out that it can't read."""
 
-    def __init__(self, session: FakeImapSession, message_ids: Collection[str]) -> None:
+    def __init__(
+        self,
+        session: FakeImapSession,
+        message_ids: Collection[str],
+        *,
+        threadless: Collection[str] = (),
+    ) -> None:
         """Wrap a session.
 
         Args:
             session: The fake session.
             message_ids: The Message-IDs, as written, of the messages whose header rows can't
                 be read.
+            threadless: The Message-IDs, as written, of the messages whose X-GM-THRID the
+                minimal fetch can't read.
         """
         self._session = session
         self._unreadable = set(message_ids)
+        self._threadless = set(threadless)
 
     def __getattr__(self, name: str) -> object:
         """Pass any other call to the fake session.
@@ -406,6 +417,20 @@ class Unreadable:
         rows = self._session.fetch_headers(uids)
         return [row for row in rows if row.message_id not in self._unreadable]
 
+    def fetch_identities(self, uids: Iterable[int]) -> list[IdentityRow]:
+        """Fetch identity rows, leaving out the X-GM-THRIDs that can't be read.
+
+        Args:
+            uids: The UIDs.
+
+        Returns:
+            The rows.
+        """
+        return [
+            dataclasses.replace(row, gm_thrid=None) if row.message_id in self._threadless else row
+            for row in self._session.fetch_identities(uids)
+        ]
+
 
 def unreadable(*names: str) -> set[str]:
     """The Message-IDs of :func:`note`'s messages of some names."""
@@ -413,7 +438,11 @@ def unreadable(*names: str) -> set[str]:
 
 
 def sync(
-    server: FakeImapServer, cache: sqlite3.Connection, *, unreadable: Collection[str] = ()
+    server: FakeImapServer,
+    cache: sqlite3.Connection,
+    *,
+    unreadable: Collection[str] = (),
+    threadless: Collection[str] = (),
 ) -> None:
     """Sweep the account, as sync does, threading as it goes.
 
@@ -422,9 +451,11 @@ def sync(
         cache: The header cache.
         unreadable: The Message-IDs, as written, of the messages whose header rows can't be
             read, which get minimal rows.
+        threadless: The Message-IDs, as written, of the messages whose X-GM-THRID the minimal
+            fetch can't read.
     """
     with server.connect() as session:
-        reading = Unreadable(session, unreadable) if unreadable else session
+        reading = Unreadable(session, unreadable, threadless=threadless) if unreadable else session
         assert sync_account(reading, cache, ACCOUNT).swept  # type: ignore[arg-type]
 
 
@@ -805,20 +836,203 @@ def test_once_the_retry_reads_a_minimal_replys_header_row_its_thread_is_unchange
     assert recomputed_alike(cache)
 
 
-def test_on_gmail_a_minimal_reply_stays_apart_from_gmails_conversation(
+# --- Minimal rows on Gmail, and those cached before (#242) -------------------------------------
+
+
+def gmail_thread(cache: sqlite3.Connection, thread_id: int) -> int | None:
+    """The X-GM-THRID a thread keeps: Gmail's conversation, or None for a thread JWZ made."""
+    (thrid,) = cache.execute("SELECT gm_thrid FROM threads WHERE id = ?", (thread_id,)).fetchone()
+    return thrid
+
+
+def cached_before(cache: sqlite3.Connection, version: int) -> None:
+    """Leave the header cache's minimal rows as a cache.db made before some migration holds
+    them once migrated, threaded as they were then: 9 for one cached before 0010 kept their
+    headers, 10 for one cached before 0011 kept their X-GM-THRID. The cache goes back to that
+    version, which drops what the later migrations added, and forward again, which adds it
+    empty, as it does to a cache.db that never had it; the rows whose threads that cleared are
+    then threaded by what they hold, as sync threaded them in that version."""
+    migrations = load_migrations(CACHE)
+    migrate(cache, migrations, version)
+    migrate(cache, migrations)
+    update(cache, ACCOUNT)
+
+
+def a_day_later(cache: sqlite3.Connection) -> None:
+    """Move each folder's last retry a day back, as a day passing would: its retry is due."""
+    cache.execute(
+        "UPDATE folders SET last_header_retry = last_header_retry - ?",
+        (int(HEADER_RETRY_INTERVAL.total_seconds()),),
+    )
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [note("answer", references=["question"]), note("answer", subject="Re: Plans for Friday")],
+    ids=["names-its-parent", "names-nothing"],
+)
+def test_on_gmail_a_minimal_reply_joins_its_conversation_by_its_x_gm_thrid(
+    cache: sqlite3.Connection, reply: bytes
+) -> None:
+    """On Gmail a conversation is Gmail's X-GM-THRID, which the minimal fetch reads too (#242):
+    a reply whose header row can't be read joins the conversation Gmail puts it in, by that
+    alone, whatever its header names, as its header row will once the retry reads it; a
+    message that names the same parent but is in another of Gmail's conversations stays apart.
+    A full recompute finds the same threads, with the same ids."""
+    server = FakeImapServer(gmail=True)
+    deliver(server, "INBOX", note("question"), 0, gm_thrid=7)
+    deliver(server, "INBOX", note("aside", references=["question"]), 3, gm_thrid=9)
+    deliver(server, "INBOX", reply, 5, gm_thrid=7)
+
+    sync(server, cache, unreadable=unreadable("answer"))
+
+    assert minimal(cache, "answer")
+    found = threads_by_message(cache)
+    assert found["answer"] == found["question"] != found["aside"]
+    assert gmail_thread(cache, found["answer"]) == 7
+    assert recomputed_alike(cache)
+
+
+def test_on_gmail_a_minimal_reply_whose_x_gm_thrid_cant_be_read_threads_as_before(
     cache: sqlite3.Connection,
 ) -> None:
-    """On Gmail a conversation is Gmail's X-GM-THRID, which a minimal row lacks and JWZ never
-    joins, so a minimal reply stays a conversation of its own there, as before #136, until the
-    daily retry reads its header row (Known limits)."""
+    """A Gmail minimal row whose X-GM-THRID can't be read is kept without it, and threads as
+    every Gmail minimal row did before #242: apart from Gmail's conversations, by JWZ with the
+    account's other rows that have none. A full recompute finds the same threads."""
     server = FakeImapServer(gmail=True)
     deliver(server, "INBOX", note("question"), 0, gm_thrid=7)
     deliver(server, "INBOX", note("answer", references=["question"]), 5, gm_thrid=7)
 
+    sync(server, cache, unreadable=unreadable("answer"), threadless=unreadable("answer"))
+
+    assert minimal(cache, "answer")
+    found = threads_by_message(cache)
+    assert found["answer"] != found["question"]
+    assert gmail_thread(cache, found["answer"]) is None
+    assert recomputed_alike(cache)
+
+
+def test_on_gmail_once_the_retry_reads_a_minimal_replys_header_row_its_thread_is_unchanged(
+    cache: sqlite3.Connection,
+) -> None:
+    """The daily retry's header row, with its own X-GM-THRID, takes over from what the minimal
+    fetch read: the reply stays in Gmail's conversation, with the same thread id, and keeps
+    none of what the minimal fetch read. A full recompute finds the same threads."""
+    server = FakeImapServer(gmail=True)
+    deliver(server, "INBOX", note("question"), 0, gm_thrid=7)
+    deliver(server, "INBOX", note("answer", references=["question"]), 5, gm_thrid=7)
+    sync(server, cache, unreadable=unreadable("answer"))
+    before = threads_by_message(cache)
+    assert minimal(cache, "answer") and before["answer"] == before["question"]
+
+    deliver(server, "INBOX", note("later", subject="Something else"), 20)  # All Mail is examined.
+    sync(server, cache)
+
+    assert not minimal(cache, "answer")
+    held = cache.execute(
+        "SELECT gm_thrid, minimal_gm_thrid, minimal_fetch FROM server_messages "
+        "WHERE message_id = '<answer@example.com>'"
+    ).fetchone()
+    assert held == (7, None, None)
+    after = threads_by_message(cache)
+    assert after["question"] == after["answer"] == before["question"]
+    assert after["later"] != before["question"]
+    assert recomputed_alike(cache)
+
+
+def test_a_minimal_reply_cached_before_0010_joins_its_conversation_once_fetched_again(
+    cache: sqlite3.Connection,
+) -> None:
+    """A minimal row cached before 0010 kept nothing of its header, so a reply threaded by its
+    Message-ID alone, apart from the conversation it answers. The daily retry fetches it again
+    with the minimal fetch, since its header row still can't be read, and it joins that
+    conversation, without a new cache.db (#242); a day later, once the retry reads its header
+    row, its thread is unchanged. A full recompute finds the same threads each time."""
+    server = plain_server()
+    deliver(server, "INBOX", note("question"), 0)
+    deliver(server, "INBOX", note("answer", references=["question"]), 5)
+    sync(server, cache, unreadable=unreadable("answer"))
+    cached_before(cache, 9)
+    apart = threads_by_message(cache)
+    assert minimal(cache, "answer") and apart["answer"] != apart["question"]
+
+    deliver(server, "INBOX", note("later", subject="Something else"), 20)  # INBOX is examined.
     sync(server, cache, unreadable=unreadable("answer"))
 
-    found = threads_by_message(cache)
-    assert minimal(cache, "answer") and found["answer"] != found["question"]
+    assert minimal(cache, "answer")
+    joined = threads_by_message(cache)
+    assert joined["answer"] == joined["question"] == apart["question"] != joined["later"]
+    assert recomputed_alike(cache)
+
+    a_day_later(cache)
+    deliver(server, "INBOX", note("next", subject="Another thing"), 30)
+    sync(server, cache)
+
+    assert not minimal(cache, "answer")
+    after = threads_by_message(cache)
+    assert after["answer"] == after["question"] == joined["question"]
+    assert recomputed_alike(cache)
+
+
+def test_on_gmail_a_minimal_reply_cached_before_0011_joins_its_conversation_once_fetched_again(
+    cache: sqlite3.Connection,
+) -> None:
+    """A Gmail minimal row cached before 0011 kept no X-GM-THRID, so it threaded by JWZ, apart
+    from Gmail's conversation. The daily retry fetches it again with the minimal fetch, and it
+    joins that conversation (#242). A full recompute finds the same threads."""
+    server = FakeImapServer(gmail=True)
+    deliver(server, "INBOX", note("question"), 0, gm_thrid=7)
+    deliver(server, "INBOX", note("answer", references=["question"]), 5, gm_thrid=7)
+    sync(server, cache, unreadable=unreadable("answer"))
+    cached_before(cache, 10)
+    apart = threads_by_message(cache)
+    assert minimal(cache, "answer") and apart["answer"] != apart["question"]
+
+    deliver(server, "INBOX", note("later", subject="Something else"), 20)  # All Mail is examined.
+    sync(server, cache, unreadable=unreadable("answer"))
+
+    assert minimal(cache, "answer")
+    joined = threads_by_message(cache)
+    assert joined["answer"] == joined["question"] == apart["question"]
+    assert gmail_thread(cache, joined["answer"]) == 7
+    assert recomputed_alike(cache)
+
+
+@pytest.mark.parametrize("how", ["header-row", "minimal-fetch"])
+def test_a_row_that_leaves_jwz_for_gmails_conversation_has_its_thread_worked_out_again(
+    cache: sqlite3.Connection, how: str
+) -> None:
+    """On Gmail, minimal rows whose X-GM-THRID can't be read thread by JWZ, together where
+    their headers say so. One that gets its X-GM-THRID, as the retry's header row gives it, or
+    the minimal fetch once the retry fetches again a row cached before it read one (#242), joins
+    Gmail's conversation; and since it held the others together, the JWZ thread it left is
+    worked out again without it, as a full recompute would: here the reply between two others,
+    each then a conversation of its own, the oldest keeping the thread's id."""
+    server = FakeImapServer(gmail=True)
+    deliver(server, "INBOX", note("first"), 0, gm_thrid=7)
+    deliver(server, "INBOX", note("middle", references=["first"]), 5, gm_thrid=7)
+    deliver(server, "INBOX", note("last", in_reply_to="middle"), 9, gm_thrid=7)
+    rows = unreadable("first", "middle", "last")
+    sync(server, cache, unreadable=rows, threadless=rows)
+    before = threads_by_message(cache)
+    assert before["first"] == before["middle"] == before["last"]
+    assert gmail_thread(cache, before["first"]) is None
+    if how == "minimal-fetch":
+        cache.execute(  # As a row cached before 0011 holds it.
+            "UPDATE server_messages SET minimal_fetch = NULL "
+            "WHERE message_id = '<middle@example.com>'"
+        )
+    else:
+        rows = unreadable("first", "last")
+
+    deliver(server, "INBOX", note("later", subject="Something else"), 20)  # All Mail is examined.
+    sync(server, cache, unreadable=rows, threadless=unreadable("first", "last"))
+
+    assert minimal(cache, "middle") == (how == "minimal-fetch")
+    after = threads_by_message(cache)
+    assert gmail_thread(cache, after["middle"]) == 7
+    assert len({after["first"], after["middle"], after["last"]}) == 3
+    assert after["first"] == before["first"]
     assert recomputed_alike(cache)
 
 
