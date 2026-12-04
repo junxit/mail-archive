@@ -1,0 +1,4 @@
+- Changed: the GC benchmark bounds #115's moments by their share of what the app took before #115 in the same job, at most 0.75, not by 15 ms (#240)
+- Fixed: a benchmark's process of its own that times out fails the bench with the end of its stderr, which the timeout used to lose (#240)
+- Fixed: the test of a bench process's timeout fails within seconds if the process isn't killed, rather than passing 600 s later (#240)
+- Changed: the lock benchmark's archive plan gets a timeout of its own, 30 s rather than 600, and the bench prints how long its process ran (#240)

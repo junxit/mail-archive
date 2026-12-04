@@ -5,6 +5,7 @@ the reference a bench scales its bounds by runs none of the app's code (#202).
 None of these is a benchmark, so they carry no ``bench`` marker.
 """
 
+import asyncio
 import os
 import platform
 import re
@@ -21,11 +22,15 @@ from tests.bench.tooling import TYPICAL_REFERENCE, Reference, run_apart, version
 
 async def test_a_process_still_running_at_its_timeout_is_killed_and_the_bench_says_so() -> None:
     """A bench's process of its own that outlives its timeout is killed, and the bench fails
-    saying so, with its pid, which is gone afterwards."""
+    saying so, with its pid, which is gone afterwards, and the end of what it wrote to stderr.
+    Not killed, it would sleep on for 600 s, and the test fails within seconds instead (#240)."""
+    hangs = "import sys, time; print('about to hang', file=sys.stderr, flush=True); time.sleep(600)"
     with pytest.raises(pytest.fail.Exception) as failed:
-        await run_apart("-c", "import time; time.sleep(600)", timeout=0.5)
+        async with asyncio.timeout(10):  # About 1 s, killed; 600 s, not.
+            await run_apart("-c", hangs, timeout=1)
     said = str(failed.value)
-    assert "was still running after 0.5 s, so it was killed" in said
+    assert "was still running after 1 s, so it was killed" in said
+    assert "the end of its stderr:\nabout to hang\n" in said
     found = re.search(r"\(pid (\d+)\)", said)
     assert found is not None
     with pytest.raises(ProcessLookupError):

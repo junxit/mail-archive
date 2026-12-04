@@ -110,8 +110,8 @@ async def run_apart(*argv: str, timeout: float = TIMEOUT) -> dict[str, Any]:
     """Run Python in a process of its own, from the repository's root, and read what it printed.
 
     A process still running after ``timeout`` seconds is killed, and the bench fails saying so,
-    so that none is left running on CI's runner; one left running when the bench stops for
-    another reason, as on Ctrl-C, is killed too.
+    with the end of what it wrote to stderr, so that none is left running on CI's runner; one
+    left running when the bench stops for another reason, as on Ctrl-C, is killed too.
 
     Args:
         *argv: Python's arguments, such as ``"-m", "tests.bench.gc_pauses", ROOT``.
@@ -127,21 +127,26 @@ async def run_apart(*argv: str, timeout: float = TIMEOUT) -> dict[str, Any]:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
+    # One read of all it writes, which the timeout doesn't cancel: a read cancelled part way
+    # loses what it has read, and the timeout's message the end of its stderr (#240).
+    reading = asyncio.create_task(process.communicate())
     try:
-        out, err = await asyncio.wait_for(process.communicate(), timeout=timeout)
-    except TimeoutError:
-        with contextlib.suppress(ProcessLookupError):  # It ended just now.
-            process.kill()
-        _, err = await process.communicate()
-        pytest.fail(
-            f"python {' '.join(argv)} was still running after {timeout:g} s, so it was killed"
-            f" (pid {process.pid}); the end of its stderr:\n"
-            f"{err.decode(errors='replace')[-2000:]}"
-        )
+        await asyncio.wait({reading}, timeout=timeout)
+        if not reading.done():
+            with contextlib.suppress(ProcessLookupError):  # It ended just now.
+                process.kill()
+            _, err = await reading
+            pytest.fail(
+                f"python {' '.join(argv)} was still running after {timeout:g} s, so it was"
+                f" killed (pid {process.pid}); the end of its stderr:\n"
+                f"{err.decode(errors='replace')[-2000:]}"
+            )
+        out, err = reading.result()
     finally:
         if process.returncode is None:  # The bench stopped for another reason.
             with contextlib.suppress(ProcessLookupError):
                 process.kill()
             await process.wait()
+        reading.cancel()  # Done by now, unless the bench stopped for another reason.
     assert process.returncode == 0, err.decode(errors="replace")
     return json.loads(out.decode().splitlines()[-1])

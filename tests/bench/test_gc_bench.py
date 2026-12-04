@@ -3,11 +3,12 @@ walks every object the collector tracks, and its pause falls in whatever callbac
 thread is running.
 
 - The UI thread's full collections at the start, with a 100-message conversation open, and
-  once the list has moved on from it, #115's moments, take under :data:`TARGET`; once all of
-  it has been read and the list has moved on again, they take at most :data:`READ_SHARE` of
-  what the app took before #115. They are timed in a process of the app's own
-  (:mod:`tests.bench.gc_pauses`), then again with the app as it was before #115, for the
-  comparison, which is printed: by #115's moments, and by them all.
+  once the list has moved on from it, #115's moments, take at most :data:`SHARE` of what the
+  app took there before #115; once all of it has been read and the list has moved on again,
+  at most :data:`READ_SHARE` of what it took before #115 at any moment. They are timed in a
+  process of the app's own (:mod:`tests.bench.gc_pauses`), then again with the app as it was
+  before #115, on the same runner, for the comparison, which is printed: by #115's moments,
+  and by them all, each with its bound.
 - Opening and leaving 50 conversations, after the first, grows memory by under 2 MiB, the
   list's scrolling bound (``tests/bench/test_list_bench.py``): what the app freezes at its
   start takes nothing from the mail with it.
@@ -36,10 +37,19 @@ pytestmark = pytest.mark.bench
 #: #115's moments: at the start, with the long conversation open, and once it is left.
 TICKETS = ("start", "open", "left")
 
-#: The longest a full collection may take at #115's moments, by the median of those timed
-#: there, in the UI thread's own CPU time: when #115 added it, about 6 ms on an Apple Silicon
-#: Mac and 7 ms on CI's runners, against 19 and 24 ms before.
-TARGET = 0.015
+#: The most of the app as it was before #115 that a full collection may take at #115's moments,
+#: by the longest median of each, measured in the same job (#240).
+#:
+#: A bound in milliseconds can't hold these moments either. Over 163 bench jobs from
+#: 2026-11-24 to 2026-12-03 the measure ran from 4.7 to 23.0 ms, and the 15 ms bound this
+#: replaces failed four of them, at 15.7 to 23.0 ms, on loaded runners, where the untuned app
+#: took 1.3 to 1.8 times as long as on others of their kind. The share held: 0.28 to 0.35 on
+#: those four, and 0.09 to 0.59 over all 163, set by the kind of runner more than by its load
+#: (0.09 to 0.23 on the fastest, 0.21 to 0.59 on the typical ones). Losing #115's freeze puts
+#: it at about 1, since the app then walks what the untuned one does: 0.97 and 1.05 on a
+#: typical CI runner, 0.99 to 1.19 on a Mac. 0.75 is 1.27 times the most seen, and a lost
+#: freeze about 1.33 times 0.75.
+SHARE = 0.75
 
 #: The most of the app as it was before #115 that a full collection may take once the long
 #: conversation has been read through, which fills the most cards, measured in the same job.
@@ -93,37 +103,37 @@ def longest(found: dict[str, Any], among: tuple[str, ...] | None = None) -> tupl
     return medians[name], name
 
 
-async def test_the_ui_threads_full_collections_take_under_15_ms(
+async def test_the_ui_threads_full_collections_take_a_share_of_what_the_untuned_app_took(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """At the start, with a 100-message conversation open, and once the list has moved on from
-    it, a full collection on the UI thread takes under 15 ms; once the conversation has been
-    read through, and the list has moved on again, it takes at most :data:`READ_SHARE` of what
-    the app took before #115 on the same runner, since how long it takes at all depends on how
-    loaded that runner is. What it took before #115, with nothing frozen, is printed beside
-    them."""
+    it, a full collection on the UI thread takes at most :data:`SHARE` of what the app took
+    there before #115; once the conversation has been read through, and the list has moved on
+    again, at most :data:`READ_SHARE` of what it took before #115 at any moment. Both are
+    measured on the same runner, since how long a collection takes at all depends on what
+    runner it is and how loaded. What it took before #115, with nothing frozen, is printed
+    beside them, with the share each bound reads."""
     tuned = await timed_apart(tmp_path / "tuned")
     untuned = await timed_apart(tmp_path / "untuned", "--untuned")
+    bounds = {"#115's moments": (TICKETS, SHARE), "all the moments": (None, READ_SHARE)}
     with capsys.disabled():
         print(f"\n  full collections on the UI thread, {versions()}:")
         for title, found in (("as before #115", untuned), ("now", tuned)):
             print(f"    {title}:")
             for line in gc_pauses.summary(found):
                 print(f"      {line}")
-        for title, among in (("#115's moments", TICKETS), ("all the moments", None)):
+        for title, (among, bound) in bounds.items():
             (now, at), (before, then) = longest(tuned, among), longest(untuned, among)
             print(
                 f"    the longest by {title}: {now * 1000:.1f} ms ({at}), {before * 1000:.1f} ms"
-                f" ({then}) before, {now / before:.2f} of it"
+                f" ({then}) before, {now / before:.2f} of it, against {bound:.2f}"
             )
-    now, at = longest(tuned, TICKETS)
-    assert now < TARGET, f"{now * 1000:.1f} ms {at}"
-    now, at = longest(tuned)
-    before, then = longest(untuned)
-    assert now < before * READ_SHARE, (
-        f"{now * 1000:.1f} ms {at}, {now / before:.2f} of the {before * 1000:.1f} ms"
-        f" ({then}) before #115"
-    )
+    for among, bound in bounds.values():
+        (now, at), (before, then) = longest(tuned, among), longest(untuned, among)
+        assert now < before * bound, (
+            f"{now * 1000:.1f} ms {at}, {now / before:.2f} of the {before * 1000:.1f} ms"
+            f" ({then}) before #115, against {bound:.2f}"
+        )
 
 
 async def test_memory_stays_flat_as_50_conversations_open_and_close(
