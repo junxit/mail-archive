@@ -1559,12 +1559,15 @@ makes no mailbox, moves no file, and changes nothing on the server.
   the most mail first; by Conversation (#10), newest first, a message without a thread yet, and
   each of a retired account's (D7), on its own, as the List shows them.
 - **Counts** come from set-based SQL, never from loading a level's rows: a statement per side, by
-  ranges of the folder's index by date for dates. The read that finds a group counts all of it
-  (#161): its emails, its unread, and how many of its server rows have a vault copy, by the
-  List's own test (`SERVER_IN_VAULT`), so no group waits for a second read. A vault copy is in
-  the vault. So a group counts the List's rows in it, in the same scope. A sender's domains are
-  counted from its addresses, a statement per side over each row's address read without its
-  body joined, which only a row whose headers sync couldn't read has.
+  ranges of the folder's index by date for dates. For dates, the years run from the first to the
+  last INTERNALDATE of the rows the level lists, and the statement reads the groups' ranges from
+  a JSON list, not a term of a compound SELECT each, of which SQLite takes 500: a wild date,
+  such as year 1, widens the level without breaking it (#162). The read that finds a group counts
+  all of it (#161): its emails, its unread, and how many of its server rows have a vault copy,
+  by the List's own test (`SERVER_IN_VAULT`), so no group waits for a second read. A vault copy
+  is in the vault. So a group counts the List's rows in it, in the same scope. A sender's
+  domains are counted from its addresses, a statement per side over each row's address read
+  without its body joined, which only a row whose headers sync couldn't read has.
 - **Pages** (#161): the tree reads a level a page at a time (`explorer.page`, 100 groups), by
   keyset after the page's last group, and the next page once the cursor or the view comes
   within a screen of it, on the data thread, so a key never waits for one; `End` reads the rest.
