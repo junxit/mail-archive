@@ -32,9 +32,9 @@ wait, or any call, at once. Live updates (:mod:`mail_archive.core.live`) use bot
 can also raise :class:`ImapLoginError`.
 
 The helpers at the end (:func:`decode_text`, :func:`decode_bytes`, :func:`unfold`,
-:func:`parse_date`, :func:`parse_header_fields`, :func:`message_id_fields` and
-:func:`first_message_id`) turn header values as servers send them into model values. Every
-implementation uses them, so they all decode the same way.
+:func:`parse_date`, :func:`parse_header_fields`, :func:`message_id_fields`,
+:func:`first_message_id` and :func:`threading_fields`) turn header values as servers send them
+into model values. Every implementation uses them, so they all decode the same way.
 """
 
 import codecs
@@ -45,7 +45,7 @@ import re
 from collections.abc import Callable, Iterable, Iterator
 from datetime import UTC, datetime, timedelta, timezone
 from types import TracebackType
-from typing import Protocol, Self, runtime_checkable
+from typing import NamedTuple, Protocol, Self, runtime_checkable
 
 from mail_archive.core.models import (
     AppendResult,
@@ -231,7 +231,10 @@ class ImapSession(Protocol):
         Message-ID is the message's first Message-ID field, read from that header as the vault
         reads it from the message's bytes, and as its header rows read it from their section
         (:func:`first_message_id`). So it doesn't depend on which fields a server's
-        ``HEADER.FIELDS`` returns, nor on its answer for a message that has none of them.
+        ``HEADER.FIELDS`` returns, nor on its answer for a message that has none of them. Its
+        In-Reply-To, References and Date, which thread the message until a header row of it
+        reads (#136), come from that header too (:func:`threading_fields`), never from
+        ``ENVELOPE``.
 
         Args:
             uids: The UIDs to fetch, in any order. Repeats are fetched once.
@@ -883,3 +886,43 @@ def first_message_id(header: bytes) -> str | None:
     """
     found = message_id_fields(header)
     return (found[0] or None) if found else None
+
+
+class ThreadingFields(NamedTuple):
+    """What a message's own header says for threading it, beside its Message-ID.
+
+    Attributes:
+        in_reply_to: The first In-Reply-To field, unfolded, or None if missing or empty.
+        references: The first References field, unfolded, or None if missing or empty.
+        date: The Date field, read by :func:`parse_date`, or None if missing or unreadable.
+    """
+
+    in_reply_to: str | None
+    references: str | None
+    date: datetime | None
+
+
+def threading_fields(header: bytes) -> ThreadingFields:
+    """Read what threads a message from its header's bytes, where no header row says it.
+
+    Mail the header cache has no header row of is threaded by these, with its first Message-ID
+    field (:func:`first_message_id`): a vault copy by its own file's (#103), which indexing
+    keeps, and a message whose header row can't be read by the whole header that
+    :meth:`ImapSession.fetch_identities` returns (#136). A header row reads its References the
+    same way, from its ``HEADER.FIELDS`` section, and its In-Reply-To and Date from
+    ``ENVELOPE``. Each is the first field of its name, matched loosely
+    (:func:`parse_header_fields`).
+
+    Args:
+        header: The header lines, or the whole message: reading stops at the blank line that
+            ends the header.
+
+    Returns:
+        The fields. Untrusted text (docs/decisions.md, D20).
+    """
+    fields = parse_header_fields(header)
+    return ThreadingFields(
+        in_reply_to=fields.get("in-reply-to") or None,
+        references=fields.get("references") or None,
+        date=parse_date(fields.get("date")),
+    )

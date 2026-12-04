@@ -78,7 +78,7 @@ from typing import Literal
 from mail_archive.core.conversations import VAULT_THREAD_TABLE, own_copies
 from mail_archive.core.db import cache_transaction, read_transaction
 from mail_archive.core.identity import normalize_address
-from mail_archive.core.imap import parse_header_fields
+from mail_archive.core.imap import threading_fields
 from mail_archive.core.state import (
     ANY_BACKED_UP,
     SERVER_BACKED_UP,
@@ -741,10 +741,11 @@ def read_document(raw: bytes, *, html: Callable[[str], str] | None = None) -> Do
         texts.append(text)
         length += len(text)
     # Read from the header's bytes, as sync reads a header row's, so that both thread alike
-    # (#103).
+    # (#103), and as the minimal fetch reads a minimal row's (#136). Its Date stays the one the
+    # email package reads (_date_header()).
     end = _HEADER_END.search(raw)
     header = raw if end is None else raw[: end.end()]
-    fields = parse_header_fields(header)
+    threading = threading_fields(header)
     return Document(
         subject=_header(message, "subject"),
         from_name=None if sender is None else sender[0],
@@ -754,8 +755,8 @@ def read_document(raw: bytes, *, html: Callable[[str], str] | None = None) -> Do
         has_attachment=any(_is_attachment(part) for part in parts),
         body=replace_surrogates("\n".join(texts)[:MAX_BODY_TEXT]),
         message_id=message_id_of(header),
-        in_reply_to=fields.get("in-reply-to") or None,
-        references=fields.get("references") or None,
+        in_reply_to=threading.in_reply_to,
+        references=threading.references,
     )
 
 

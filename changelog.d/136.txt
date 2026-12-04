@@ -1,0 +1,5 @@
+- Changed: a reply whose header row sync couldn't read joins the conversation it answers after the sync, threaded by its own header, not after the daily retry (#136)
+- Added: cache migration 0010 keeps a minimal row's In-Reply-To, References and Date, from the whole header the minimal fetch returns, beside the row (#136)
+- Changed: `IdentityRow` carries those fields, which the adapter and the fake server read with `threading_fields()`, as indexing now reads a vault file's (#136)
+- Changed: the daily retry's header row takes over from them, and a moved minimal row keeps them, in the folder it went to (#136)
+- Changed: README.md and docs/PLAN.md §5.5 say what a minimal row keeps for threading, and how it threads, Gmail apart (#136)

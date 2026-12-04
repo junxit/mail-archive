@@ -32,6 +32,7 @@ from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.widgets.reader import ReaderPane
 from mail_archive.tui.widgets.thread import MessageCard, ThreadView
 from tests.archiving import archive
+from tests.core.test_conversations import Unreadable, note, unreadable
 from tests.messages import crlf
 from tests.tui.helpers import NOW, SIZE, app_on, screen_text, settle
 from tests.tui.test_actions import notes, until
@@ -524,6 +525,48 @@ async def test_with_a_new_cache_db_an_archived_conversation_shows_once_after_a_s
                 assert len(reader.members) == len(reader.query_one(ThreadView).rows)
                 assert len(reader.members) == row.messages
         assert not any("thread" in note for note in notes(app))
+
+
+async def test_a_reply_whose_header_row_cant_be_read_shows_in_its_conversation(
+    tmp_path: Path,
+) -> None:
+    """A reply whose header row sync couldn't read, and whose References name the message it
+    answers, is in that message's conversation after the sync, by its own header (#136):
+    INBOX lists the conversation once, counting both messages, the row shows both when it
+    expands, and the thread view shows both, as many as the row counts."""
+    server = FakeImapServer()
+    server.add_folder("Sent", special_use="\\Sent")
+    server.add_message("INBOX", note("question"), internal_date=START)
+    server.add_message("INBOX", single(0), internal_date=START - timedelta(days=1))
+    backends = made_backends(tmp_path / "minimal", server)
+    answer = note("answer", references=["question"])
+    server.add_message("Sent", answer, internal_date=START + timedelta(hours=1))
+    with closing(connect(backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        with server.connect() as session:
+            reading = Unreadable(session, unreadable("answer"))
+            assert sync_account(reading, cache, "work").swept  # type: ignore[arg-type]
+        (flag,) = cache.execute(
+            "SELECT unreadable_headers FROM server_messages "
+            "WHERE message_id = '<answer@example.com>'"
+        ).fetchone()
+    assert flag == 1  # A minimal row.
+    app = app_of(backends)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        messages = app.query_one(MessageList)
+        assert messages.rows == 2  # The conversation, and the note on its own.
+        row = messages.current
+        assert row is not None and row.messages == 2
+        reader = app.query_one(ReaderPane)
+        assert reader.in_conversation and len(reader.members) == row.messages
+        shown = reader.query_one(ThreadView).rows
+        assert len(shown) == row.messages and len(cards(app)) == row.messages
+        assert {each.place for each in shown} == {"INBOX", "Sent"}
+        text = "\n".join(screen_text(app))
+        assert "question." in text and "answer." in text  # Each card's body.
+        assert messages.expand_conversation()
+        await settle(pilot)
+        assert messages.rows == 2 + row.messages
 
 
 def test_the_made_conversation_is_one_thread(tmp_path: Path) -> None:

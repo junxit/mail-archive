@@ -85,6 +85,7 @@ from mail_archive.core.imap import (
     first_message_id,
     parse_date,
     parse_header_fields,
+    threading_fields,
     unfold,
 )
 from mail_archive.core.imap_guard import WRITE_COMMANDS, GuardedConnection
@@ -1609,7 +1610,8 @@ class ReadOnlyImapSession:
         field is the row's, read as the vault reads it from the message's bytes: a message with
         two gets the first. The whole header holds every field, so the row doesn't depend on
         which fields a server's ``HEADER.FIELDS`` takes for Message-ID, nor on what it answers
-        for a message that has none of the fields asked for.
+        for a message that has none of the fields asked for. Its In-Reply-To, References and
+        Date come from that header too (:func:`~mail_archive.core.imap.threading_fields`).
 
         Args:
             uid: The message's UID.
@@ -1623,11 +1625,15 @@ class ReadOnlyImapSession:
         """
         size = _size(reply.get(b"RFC822.SIZE"))
         header = _whole_header(reply, size)
+        threading = threading_fields(header)
         return IdentityRow(
             uid=uid,
             size=size,
             message_id=first_message_id(header),
             gm_msgid=_gmail_id(reply.get(b"X-GM-MSGID")) if self._gmail else None,
+            in_reply_to=threading.in_reply_to,
+            references=threading.references,
+            date=threading.date,
         )
 
     def _flag_row(self, uid: int, reply: dict[bytes, object]) -> FlagRow:

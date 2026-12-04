@@ -41,6 +41,13 @@ by that alone, never by JWZ, and its thread keeps the X-GM-THRID beside its id. 
 one, as a row whose headers sync couldn't read, takes the thread of the message's other rows,
 or goes through JWZ with the account's other such rows.
 
+**Minimal rows** (#136), whose header rows sync couldn't read, thread by what the message's
+own header says, which the minimal fetch reads: its In-Reply-To, References and Date, kept
+beside the row (cache migration 0010). So a reply joins the conversation it answers at once,
+rather than once the daily retry reads its header row, which then takes over and gives it the
+same thread. One whose header names no ID that can be read threads by its Message-ID alone, as
+every minimal row did before.
+
 **Keeping threads.** :func:`update` threads the rows that have none yet, which sync calls after
 each folder. It recomputes only the threads they touch: a row that is a copy of a message
 already threaded, as after a move, takes its thread at once; the others are threaded with the
@@ -652,8 +659,12 @@ class _Row(NamedTuple):
     body: bool = False
 
 
+#: What threading reads of a header cache row. A minimal row's In-Reply-To, References and Date
+#: are what its own header says (#136), kept in columns of their own, since a minimal row leaves
+#: a header row's NULL (cache migrations 0002 and 0010); a header row leaves its own NULL.
 _COLUMNS = (
-    "id, identity, message_id, gm_thrid, in_reply_to, refs, subject, internal_date, date, "
+    "id, identity, message_id, gm_thrid, coalesce(in_reply_to, minimal_in_reply_to), "
+    "coalesce(refs, minimal_refs), subject, internal_date, coalesce(date, minimal_date), "
     "unreadable_headers, thread"
 )
 
@@ -716,8 +727,9 @@ def _key(row: _Row) -> str:
 
 
 def _best(group: Sequence[_Row]) -> _Row:
-    """The row of a message whose headers thread it: a header row says what a minimal row
-    can't, its References and its subject."""
+    """The row of a message whose headers thread it: a header row, which says what a minimal
+    row can't, its subject, else the first row. A minimal row's own header says its References
+    and In-Reply-To (#136), as every other row of the message would."""
     return next((row for row in group if not row.unreadable), group[0])
 
 
@@ -1069,8 +1081,9 @@ def _copies(cache: sqlite3.Connection, account: str, rows: Sequence[_Row]) -> di
     """Find the rows that are copies of a message already threaded, with its thread.
 
     A copy takes its message's thread at once, as after a move, when that thread is Gmail's, or
-    when the copy adds nothing to what threaded it: it is a minimal row, or a header row of the
-    message is threaded already. Any other copy goes through JWZ with the message's thread.
+    when the copy adds nothing to what threaded it: it is a minimal row, whose header names what
+    the message's other rows do (#136), or a header row of the message is threaded already. Any
+    other copy goes through JWZ with the message's thread.
 
     Returns:
         Each such row's thread, by its id.
