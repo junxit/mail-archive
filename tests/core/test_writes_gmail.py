@@ -644,12 +644,26 @@ def test_m_from_all_mail_to_a_view_the_list_shows_it_in_already_sends_nothing(
         gmail.server.set_flags(ALL_MAIL, 1, ["\\Flagged"])  # Starred in webmail, and synced.
         gmail.sync()
     gmail.server.calls.clear()
-    said = f"it is in {target.name} already, as far as the list knows, so nothing was changed."
     with pytest.raises(WriteRefused) as refused:
         gmail.move(target, source=ALL)
-    assert str(refused.value) == said
+    assert str(refused.value) == (
+        f"it is in {target.name} already, as far as the list knows, so nothing was changed; "
+        "if it isn't, sync, then try again."
+    )
     assert on_the_wire(gmail) == []
     assert gmail.row(1)[:2] == (True, {"\\Inbox"})
+
+
+def test_a_view_the_list_is_out_of_date_about_is_refused_until_a_sync(gmail: Gmail) -> None:
+    """Webmail took the message out of INBOX since the last sync, so the list still shows it
+    there and m to INBOX is refused, as the list has it; the refusal says to sync, as the other
+    refusals of a list out of date do, and after a sync the same m labels it."""
+    gmail.relabel(1, [])
+    with pytest.raises(WriteRefused, match="sync, then try again"):
+        gmail.move(INBOX, source=ALL)
+    gmail.sync()
+    assert gmail.move(INBOX, source=ALL).undo.words == "Labeled it INBOX"
+    assert gmail.labels(1) == {"\\Inbox"}
 
 
 @pytest.mark.parametrize("source", [ALL, INBOX], ids=["from All Mail", "from INBOX"])

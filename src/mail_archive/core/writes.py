@@ -1162,7 +1162,10 @@ def _not_in_view(copies: Sequence[ServerCopy], view: MoveFolder) -> list[ServerC
     changes nothing is unobserved, and were it to name the message with a MODSEQ all the same,
     the label would read as put on by ``m``, and undo would take away a label the message had
     before. So a message whose row carries it, as the view's list reads rows, gets no store.
-    A row the list is out of date about is left to the store's own reply (:func:`_confirmed`).
+    A row that lacks it while the server has it is left to the store's own reply
+    (:func:`_confirmed`); one that carries it while the server no longer does, as after
+    webmail took it off since the last sync, is refused like the others, and the refusal says
+    to sync, as the other refusals of a list out of date do.
 
     Args:
         copies: The messages, in All Mail.
@@ -1177,9 +1180,10 @@ def _not_in_view(copies: Sequence[ServerCopy], view: MoveFolder) -> list[ServerC
     """
     wanted = [copy for copy in copies if not _in_view(copy, view)]
     if not wanted:
-        what = "it is" if len(copies) == 1 else "they are"
+        what, isnt = ("it is", "it isn't") if len(copies) == 1 else ("they are", "they aren't")
         raise WriteRefused(
-            f"{what} in {view.name} already, as far as the list knows, so nothing was changed."
+            f"{what} in {view.name} already, as far as the list knows, so nothing was changed; "
+            f"if {isnt}, sync, then try again."
         )
     return wanted
 
