@@ -35,7 +35,7 @@ from mail_archive.tui.screens.removal import ConfirmLastCopy, ConfirmRemoval
 from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.work import Job, Reporter
 from tests.core.test_bin import Crash, crash
-from tests.core.test_removal import twin_of
+from tests.core.test_removal import rewrite, twin_of
 from tests.tui.helpers import SIZE, app_on, config_of, screen_text, settle
 from tests.tui.test_actions import Recorder, notes, until
 from tests.tui.test_retired import open_in_sidebar
@@ -626,6 +626,38 @@ def test_two_files_each_kept_by_the_other_are_never_both_removed_on_one_question
     assert run_removal(demo_mailbox, confirmed(VAULT, only, of_only)) == [(CHANGED, "warning")]
     assert in_vault(demo_mailbox, only)
     assert [entry.message_row for entry in entries(demo_mailbox)] == [twin]
+
+
+def test_a_twin_rewritten_since_the_question_keeps_nothing_and_takes_two_questions(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """Another file that held the message's bytes when the one question was asked, rewritten to
+    other bytes of the same length before the job, as another program may (#150): the job,
+    which reads the plan again, removes nothing and says to ask again. Asked again, the question
+    no longer says another file stays but that it will ask again, the second names the last
+    copy, and once both are said yes to, the message is removed."""
+    only = work_rows(demo_mailbox, Place.ONLY_COPY)[0]
+    _, twin = twin_of(open_vault(demo_mailbox.vault_root), only)
+    asked = plan_of(demo_mailbox, VAULT, only)
+    once = ConfirmRemoval(confirmed(VAULT, only, asked))._what_happens().plain
+    rewrite(twin, -1)
+    again = plan_of(demo_mailbox, VAULT, only)
+    twice = ConfirmRemoval(confirmed(VAULT, only, again))._what_happens().plain
+
+    assert (asked.loss, asked.kept, asked.asks_twice) == (Loss.LAST, True, False)
+    assert "Another file of your vault holds the same bytes, and stays." in once
+    assert "asked again" not in once
+    assert (again.loss, again.kept, again.asks_twice) == (Loss.LAST, False, True)
+    assert "holds the same bytes" not in twice
+    assert "It is, or may be, the last copy, so you'll be asked again." in twice
+    assert last_copy(confirmed(VAULT, only, again))[0] == "This is the last copy of this message."
+
+    assert run_removal(demo_mailbox, confirmed(VAULT, only, asked)) == [(CHANGED, "warning")]
+    assert entries(demo_mailbox) == [] and in_vault(demo_mailbox, only)
+    ((said, _),) = run_removal(demo_mailbox, confirmed(VAULT, only, again))
+    assert said.startswith("Removed from your vault: ")
+    assert [entry.message_row for entry in entries(demo_mailbox)] == [only]
+    assert twin.is_file()
 
 
 # --- A removal a crash or an error cut short, through the app (#147) --------------------------
