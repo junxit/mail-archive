@@ -633,8 +633,8 @@ each folder in an account:
    section isn't whole, or can't be stored, because it holds a number too large or text that
    isn't valid Unicode, such as an unpaired surrogate, gets a minimal row instead. Each row is
    checked before its batch is written, so it costs only its own message. One more `UID FETCH
-   <those UIDs> (RFC822.SIZE BODY.PEEK[HEADER])`, with `X-GM-MSGID` on Gmail, gets what its
-   identity and presence need: the message's whole header, which its first Message-ID field is
+   <those UIDs> (RFC822.SIZE BODY.PEEK[HEADER])`, with `X-GM-MSGID X-GM-THRID` on Gmail, gets what
+   its identity and presence need: the message's whole header, which its first Message-ID field is
    read from as the vault reads it, so no server's choice of fields decides it. The row,
    written with its batch, is marked `unreadable_headers`. A header that ends in the blank line
    that ends a header is whole, and so is one exactly as long as the message's RFC822.SIZE,
@@ -657,13 +657,19 @@ each folder in an account:
    no flags, dates or addresses, flag changes leave it alone, the hourly flags fetch (step 4)
    doesn't ask for its flags, and only the daily retry (step 6) fetches it again;
    `migrations/cache/0002_unreadable_headers.sql` says what it holds. Beside that it keeps what
-   the header says for threading the message (#136): its first In-Reply-To and References
+   threads the message: what the header says (#136), its first In-Reply-To and References
    fields, unfolded, and its Date, read from the same whole header with `threading_fields()`
-   (`core/imap.py`), as indexing reads a vault file's (#103), never from `ENVELOPE`; columns of
-   their own keep them, which a header row leaves empty
-   (`migrations/cache/0010_minimal_row_threads.sql`). Its identity is computed as any row's is,
-   so it matches the message's other rows and its vault copy. Sync's output says how many such
-   messages each folder holds, on every run.
+   (`core/imap.py`), as indexing reads a vault file's (#103), never from `ENVELOPE`; and on
+   Gmail its X-GM-THRID (#242), which, unlike the X-GM-MSGID, it can do without, so one that
+   can't be read or stored is left out, not the row. Columns of their own keep them, which a
+   header row leaves empty (`migrations/cache/0010_minimal_row_threads.sql` and
+   `0011_minimal_row_gmail_threads.sql`), since 0002 keeps a minimal row's `gm_thrid`, `refs`
+   and the rest NULL. With them it keeps which version of the minimal fetch read them
+   (`MINIMAL_FETCH` in `core/sync.py`): a row whose header names nothing holds them all empty,
+   as a row cached before the minimal fetch read them does, and the version tells the two apart
+   (step 6). Its identity is computed as any row's is, so it matches the message's other rows
+   and its vault copy. Sync's output says how many such messages each folder holds, on every
+   run.
 4. **Flag changes.** `UID FETCH 1:* (FLAGS) (CHANGEDSINCE <modseq>)` when the server has CONDSTORE,
    from the HIGHESTMODSEQ the cache holds. Without it, `STATUS` can't see flag changes, so every
    message's flags are fetched once an hour, even when `STATUS` shows nothing changed.
@@ -680,7 +686,16 @@ each folder in an account:
    minimal row as it was, and so does a fetch the server refuses, which doesn't fail the folder:
    the message stays present, and the folder's result is the same as if no retry had been due. A
    row that something else changed during the sync, as the TUI may once it changes mail, is left
-   as it is. `folders.last_header_retry`, added by `migrations/cache/0003_header_retry.sql`, says
+   as it is. A minimal row left that another version of the minimal fetch read, as one cached
+   before the minimal fetch kept what threads a message (step 3), is then fetched again with the
+   minimal fetch, batch by batch (#242), and what that reads fills the row in place, as long as
+   the message keeps its identity, so what state reads of it never changes; the row is threaded
+   again. So it threads by its header, and on Gmail into Gmail's conversation, without a new
+   `cache.db`, and is fetched so once, since it then holds the current version. One the server
+   leaves out or refuses, or that would get another identity or one that can't be stored, stays
+   as it was for the next retry, which doesn't fail the folder either. Whatever later adds to
+   what the minimal fetch reads raises its version, and the retry fills the new column the same
+   way. `folders.last_header_retry`, added by `migrations/cache/0003_header_retry.sql`, says
    when the folder last retried. It is written as the retry starts, so a retry that drops the
    connection, and so ends the sync, waits a day for the next one too. A quiet sync stops after
    `STATUS`, so it never retries, and still costs one `STATUS` per folder. With CONDSTORE, a
@@ -821,10 +836,13 @@ again, as the daily retry writes them, is threaded again, and gets its thread ba
 reply whose header row can't be read is in the conversation it answers after the sync, rather
 than once the retry reads it; then the header row takes over, in the same thread. One whose
 header names no ID that can be read threads by its Message-ID alone, as every minimal row did
-before. On Gmail a minimal row lacks the X-GM-THRID that is a conversation there, so it still
-takes the thread of its message's other rows, else threads by JWZ with the account's other rows
-that have none, never into Gmail's conversations. Minimal rows cached before #136 kept no such
-headers, so they stay apart until the retry reads them or a new `cache.db` fetches them again.
+before. On Gmail it threads by the X-GM-THRID the minimal fetch reads (#242), into Gmail's
+conversation, as its header row will; one whose X-GM-THRID can't be read takes the thread of its
+message's other rows, else threads by JWZ with the account's other rows that have none. A row
+that leaves JWZ's threads for Gmail's, as such a row does once it gets its X-GM-THRID, has the
+JWZ threads it was in worked out again without it, since it may have held their messages
+together. A minimal row cached before the minimal fetch read all of this gets the rest at the
+daily retry (step 6), without a new `cache.db`, and is threaded again then.
 Explorer
 (#11), saved views (#12), compose (#19) and the chat view (#22) key on the thread id with its
 account (`ThreadKey`). Mail only in the vault (#103), which the header cache has no row for, as

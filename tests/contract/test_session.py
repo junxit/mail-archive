@@ -340,7 +340,8 @@ def test_fetch_identities_agrees_with_fetch_headers(
     the server's ENVELOPE reports. What threads it is the same too (#136): the identity row
     reads its In-Reply-To, References and Date from the whole header, the header row its
     References from its section and the others from ENVELOPE, so a minimal row is threaded as
-    the header row that the daily retry reads will be.
+    the header row that the daily retry reads will be; and on Gmail both read its X-GM-THRID
+    (#242).
     """
     raws = [PLAIN, NEWSLETTER, INVOICE, FOLDED_ID, NO_ID, TWO_IDS]
     uids = [server.append("INBOX", raw, internal_date=WHEN) for raw in raws]
@@ -350,6 +351,7 @@ def test_fetch_identities_agrees_with_fetch_headers(
     assert [row.uid for row in headers] == [row.uid for row in identities] == uids
     for header, identity in zip(headers, identities, strict=True):
         assert (identity.size, identity.gm_msgid) == (header.size, header.gm_msgid)
+        assert identity.gm_thrid == header.gm_thrid
         assert identity.message_id == header.message_id
         assert message_identity(
             gm_msgid=identity.gm_msgid, message_id=identity.message_id, size=identity.size
@@ -447,7 +449,12 @@ def test_a_message_with_no_body_and_no_blank_line_gets_an_identity_row(
     (header,) = first
     assert header.message_id == header.envelope.message_id == "<no-body@example.com>"
     expected = IdentityRow(
-        uid, header.size, "<no-body@example.com>", header.gm_msgid, date=header.envelope.date
+        uid,
+        header.size,
+        "<no-body@example.com>",
+        header.gm_msgid,
+        header.gm_thrid,
+        date=header.envelope.date,
     )
     assert [session.fetch_identities([uid]) for _ in range(2)] == [[expected], [expected]]
 
@@ -602,14 +609,14 @@ def test_gmail_attributes_come_with_the_gmail_capability(
     (flags,) = session.fetch_flags([uid])
     (identity,) = session.fetch_identities([uid])
     if "X-GM-EXT-1" not in session.capabilities():
-        nothing = (row.gm_msgid, row.gm_thrid, row.gm_labels, flags.gm_labels, identity.gm_msgid)
-        assert nothing == (None,) * 5
+        nothing = (row.gm_msgid, row.gm_thrid, row.gm_labels, flags.gm_labels)
+        assert nothing + (identity.gm_msgid, identity.gm_thrid) == (None,) * 6
         return
     assert row.gm_msgid is not None
     assert row.gm_thrid is not None
     assert row.gm_labels is not None
     assert flags.gm_labels == row.gm_labels
-    assert identity.gm_msgid == row.gm_msgid
+    assert (identity.gm_msgid, identity.gm_thrid) == (row.gm_msgid, row.gm_thrid)
     # The same message is in All Mail too, under its own UID but the same X-GM-MSGID.
     all_mail = next(f.name for f in session.list_folders() if f.special_use == "\\All")
     session.examine(all_mail)

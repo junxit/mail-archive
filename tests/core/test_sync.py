@@ -35,6 +35,7 @@ from mail_archive.core.sync import (
     FULL_FLAGS_INTERVAL,
     HEADER_RETRY_INTERVAL,
     MAX_SWEEP_ROUNDS,
+    MINIMAL_FETCH,
     AccountResult,
     FolderFinished,
     FolderStarted,
@@ -47,6 +48,7 @@ from mail_archive.core.sync import (
 )
 from mail_archive.core.vault import message_id_of, vault_identity
 from mail_archive.demo.fake_server import FakeImapServer, FakeImapSession
+from tests.core.test_conversations import cached_before
 from tests.messages import INVOICE, NEWSLETTER, PLAIN, TWO_IDS, crlf, note
 
 ACCOUNT = "work"
@@ -1802,11 +1804,14 @@ def test_a_minimal_row_on_gmail_is_keyed_by_its_x_gm_msgid(
 ) -> None:
     """On Gmail the minimal fetch asks for X-GM-MSGID too, and the identity is that, as ever.
 
-    Its labels aren't fetched, so they are unknown, and NULL.
+    Its labels aren't fetched, so they are unknown, and NULL. Its X-GM-THRID is (#242), which
+    the row keeps beside it, its gm_thrid staying NULL, as every minimal row's does.
     """
     server = FakeImapServer(gmail=True)
-    msgid = 1_800_000_000_000_000_444
-    server.add_message("INBOX", PLAIN, labels={"Receipts"}, gm_msgid=msgid, internal_date=WHEN)
+    msgid, thrid = 1_800_000_000_000_000_444, 1_800_000_000_000_000_440
+    server.add_message(
+        "INBOX", PLAIN, labels={"Receipts"}, gm_msgid=msgid, gm_thrid=thrid, internal_date=WHEN
+    )
 
     assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={1})).swept
 
@@ -1818,6 +1823,8 @@ def test_a_minimal_row_on_gmail_is_keyed_by_its_x_gm_msgid(
         gm_msgid=msgid, message_id=PLAIN_ID, size=len(PLAIN)
     )
     assert (minimal["labels"], minimal["gm_thrid"]) == (None, None)
+    assert (minimal["minimal_gm_thrid"], minimal["minimal_fetch"]) == (thrid, MINIMAL_FETCH)
+    assert [call.uids for call in server.calls.matching("fetch_identities")] == [(1,)]
 
 
 def test_a_header_row_too_big_to_store_still_gets_a_minimal_row(
@@ -2080,8 +2087,9 @@ def test_a_row_fetched_again_unreadable_becomes_a_minimal_row(
     assert after["minimal_date"] == before["date"]  # What its own header says, kept beside.
 
 
-#: The columns that only a minimal row fills: what its header says for threading it (#136).
-MINIMAL_ONLY = ("minimal_in_reply_to", "minimal_refs", "minimal_date")
+#: The columns that only a minimal row fills with what threads it: what its header says (#136),
+#: and on Gmail its X-GM-THRID (#242).
+MINIMAL_ONLY = ("minimal_in_reply_to", "minimal_refs", "minimal_date", "minimal_gm_thrid")
 
 
 def test_a_minimal_row_keeps_what_its_header_says_for_threading_it(
@@ -2090,7 +2098,9 @@ def test_a_minimal_row_keeps_what_its_header_says_for_threading_it(
     """A minimal row keeps what the message's whole header says for threading it into its
     conversation (#136): its first In-Reply-To and References fields, unfolded, and its Date,
     in Unix seconds, in columns of their own. A header row leaves those empty, since its own
-    in_reply_to, refs and date say the same; so does a minimal row whose header has none."""
+    in_reply_to, refs and date say the same; so does a minimal row whose header has none. What
+    tells that one from a row cached before the minimal fetch read any of it is the version of
+    the minimal fetch it keeps (#242), which a header row leaves empty too."""
     server = plain_server()
     server.add_message("INBOX", PLAIN, internal_date=WHEN)
     server.add_message("INBOX", NEWSLETTER, internal_date=WHEN)
@@ -2105,10 +2115,13 @@ def test_a_minimal_row_keeps_what_its_header_says_for_threading_it(
         "minimal_in_reply_to": "<menu-september@lea.example.net>",
         "minimal_refs": "<menu-august@lea.example.net> <menu-september@lea.example.net>",
         "minimal_date": int(sent.timestamp()),
+        "minimal_gm_thrid": None,  # Off Gmail.
     }
     assert {column: reply[column] for column in HEADER_ONLY} == dict.fromkeys(HEADER_ONLY)
     for row in (header, bare):
         assert {column: row[column] for column in MINIMAL_ONLY} == dict.fromkeys(MINIMAL_ONLY)
+    versions = (header["minimal_fetch"], reply["minimal_fetch"], bare["minimal_fetch"])
+    assert versions == (None, MINIMAL_FETCH, MINIMAL_FETCH)
 
 
 def test_what_threads_a_minimal_row_never_costs_the_message_its_row(
@@ -2135,7 +2148,35 @@ def test_what_threads_a_minimal_row_never_costs_the_message_its_row(
         "minimal_in_reply_to": "<menu-september@lea.example.net>",
         "minimal_refs": None,
         "minimal_date": int(late.timestamp()),
+        "minimal_gm_thrid": None,
     }
+    assert row["minimal_fetch"] == MINIMAL_FETCH
+
+
+@pytest.mark.parametrize("thrid", [None, 2**64, -1], ids=["unreadable", "too-large", "negative"])
+def test_a_gmail_minimal_row_whose_x_gm_thrid_cant_be_read_or_stored_is_kept_without_it(
+    cache: sqlite3.Connection, clock: Clock, thrid: int | None
+) -> None:
+    """On Gmail a minimal row keeps its X-GM-THRID (#242), but can do without it: one the
+    adapter couldn't read, and so left out, or one beyond SQLite's integers, is left out of the
+    row, not the message, which keeps the rest, so its folder's sweep completes (D9, invariant
+    3). The row then threads as Gmail's minimal rows did before."""
+    server = FakeImapServer(gmail=True)
+    server.add_message("INBOX", NEWSLETTER, internal_date=WHEN)
+
+    def rewrite(row: IdentityRow) -> IdentityRow:
+        return dataclasses.replace(row, gm_thrid=thrid)
+
+    result = run(
+        server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={1}, identities=rewrite)
+    )
+
+    assert result.swept and not failed(result)
+    (row,) = messages(cache, "[Gmail]/All Mail")
+    assert (row["unreadable_headers"], row["identity"]) == (1, f"gm:{row['gm_msgid']}")
+    assert (row["gm_thrid"], row["minimal_gm_thrid"]) == (None, None)
+    assert row["minimal_refs"] == "<menu-august@lea.example.net> <menu-september@lea.example.net>"
+    assert row["minimal_fetch"] == MINIMAL_FETCH
 
 
 # --- Minimal rows read again: the daily retry -----------------------------------------------
@@ -2238,10 +2279,13 @@ def test_a_minimal_row_whose_headers_now_read_becomes_a_header_row(
     )
     assert after["identity"] == before["identity"] == identity
     assert after["subject"] == subject
-    # What the minimal fetch read for threading it gives way to the header row's own (#136).
+    # What the minimal fetch read for threading it gives way to the header row's own (#136),
+    # the X-GM-THRID on Gmail included (#242).
     assert (before["minimal_date"] is None) == (parse_header_fields(raw).get("date") is None)
     assert {column: after[column] for column in MINIMAL_ONLY} == dict.fromkeys(MINIMAL_ONLY)
     assert after["date"] == before["minimal_date"]
+    assert before["minimal_gm_thrid"] == after["gm_thrid"]
+    assert (before["minimal_fetch"], after["minimal_fetch"]) == (MINIMAL_FETCH, None)
     assert folder_row(cache, folder)["last_header_retry"] == stamp(clock)
     assert f"read the header row of UID 2 of {folder}" in caplog.text
     clean = connect(tmp_path / "clean.db", CACHE)
@@ -2567,6 +2611,217 @@ def test_a_folder_no_longer_listed_forgets_when_it_last_retried(
     assert run(server, cache, clock, doctor=lambda s: Doctored(s, hide={"Archive"})).swept
 
     assert folder_row(cache, "Archive")["last_header_retry"] is None
+
+
+# --- Minimal rows cached before: the minimal fetch again (#242) ------------------------------
+
+
+def minimal_server(*, gmail: bool) -> tuple[FakeImapServer, str]:
+    """A server whose INBOX holds three messages, the second a reply, and the folder sync
+    finds them in: INBOX, or on Gmail All Mail.
+
+    Args:
+        gmail: Make it a Gmail server.
+
+    Returns:
+        The server, and the folder.
+    """
+    server = FakeImapServer(gmail=True) if gmail else plain_server()
+    for message in (note(0), NEWSLETTER, note(2)):
+        server.add_message("INBOX", message, internal_date=WHEN)
+    return server, "[Gmail]/All Mail" if gmail else "INBOX"
+
+
+@pytest.mark.parametrize(
+    ("gmail", "version"),
+    [
+        pytest.param(False, 9, id="before-0010"),
+        pytest.param(True, 9, id="before-0010-gmail"),
+        pytest.param(True, 10, id="before-0011-gmail"),
+    ],
+)
+def test_a_minimal_row_cached_before_gets_what_the_minimal_fetch_reads_at_the_retry(
+    cache: sqlite3.Connection,
+    clock: Clock,
+    caplog: pytest.LogCaptureFixture,
+    gmail: bool,
+    version: int,
+) -> None:
+    """A minimal row cached before the minimal fetch read what threads a message holds none of
+    it: none of its header before 0010, and no X-GM-THRID before 0011. Its columns can't tell it
+    from a row whose header names nothing; the version of the minimal fetch, which it lacks,
+    does (#242). A quiet sync asks nothing for it: one STATUS per folder (D15). The next sync
+    that examines its folder with the retry due asks for its header row, which still can't be
+    read, then for it alone with the minimal fetch, which fills it in place: the same row and
+    identity as a minimal row cached now, the message present, the sweep complete. A day later
+    the retry asks for its header row again, but nothing more."""
+    server, folder = minimal_server(gmail=gmail)
+
+    def doctor(session: FakeImapSession) -> Doctored:
+        return Doctored(session, drop_rows={2})
+
+    assert run(server, cache, clock, doctor=doctor).swept
+    now = the_minimal_row(cache)
+    cached_before(cache, version)
+    before = the_minimal_row(cache)
+    assert (before["minimal_gm_thrid"], before["minimal_fetch"]) == (None, None)
+    assert (before["minimal_refs"] is None) == (version == 9)
+    clock.advance(HEADER_RETRY_INTERVAL)
+    server.calls.clear()
+
+    assert run(server, cache, clock, doctor=doctor).swept
+    commands = [call.command for call in server.calls if call.command is not None]
+    assert commands == ["LIST", *["STATUS"] * (3 if gmail else 5), "LOGOUT"]
+    assert dict(the_minimal_row(cache)) == dict(before)
+
+    server.add_message("INBOX", note(3), internal_date=WHEN)
+    server.calls.clear()
+    with caplog.at_level(logging.INFO, logger="mail_archive"):
+        result = run(server, cache, clock, doctor=doctor)
+
+    assert result.swept and not failed(result)
+    assert [call.uids for call in server.calls.matching("fetch_headers")] == [(4,), (2,)]
+    assert [call.uids for call in server.calls.matching("fetch_identities")] == [(2,)]
+    after = the_minimal_row(cache)
+    assert {key: after[key] for key in after.keys() if key != "thread"} == {
+        key: now[key] for key in now.keys() if key != "thread"
+    }
+    assert after["minimal_refs"] is not None
+    assert (after["minimal_gm_thrid"] is not None) == gmail
+    assert present_in(cache, "<menu-october@lea.example.net>") == [folder]
+    said = f"fetched the minimal rows an earlier version cached in {folder} again: filled 1 of 1"
+    assert said in caplog.text
+
+    clock.advance(HEADER_RETRY_INTERVAL)
+    server.add_message("INBOX", note(4), internal_date=WHEN)
+    server.calls.clear()
+    assert run(server, cache, clock, doctor=doctor).swept
+    assert [call.uids for call in server.calls.matching("fetch_headers")] == [(5,), (2,)]
+    assert server.calls.count("fetch_identities") == 0
+
+
+def another_identity(row: IdentityRow) -> IdentityRow:
+    """Give an identity row another Message-ID, and so another identity off Gmail.
+
+    Args:
+        row: The row.
+
+    Returns:
+        The row, changed.
+    """
+    return dataclasses.replace(row, message_id="<another@example.com>")
+
+
+def unstorable_identity(row: IdentityRow) -> IdentityRow:
+    """Give an identity row a size too large to store, which its identity needs.
+
+    Args:
+        row: The row.
+
+    Returns:
+        The row, changed.
+    """
+    return dataclasses.replace(row, size=2**64)
+
+
+@pytest.mark.parametrize(
+    ("change", "logged"),
+    [
+        pytest.param({"drop_identities": {2}}, None, id="left-out"),
+        pytest.param(
+            {"identities": another_identity},
+            "UID 2 of INBOX keeps its minimal row as it was: the minimal fetch gives it another "
+            "identity",
+            id="another-identity",
+        ),
+        pytest.param({"identities": unstorable_identity}, None, id="unstorable"),
+        pytest.param({}, "the server refused the minimal fetch again in INBOX", id="refused"),
+    ],
+)
+def test_a_minimal_row_cached_before_that_the_minimal_fetch_cant_fill_stays_as_it_was(
+    cache: sqlite3.Connection,
+    clock: Clock,
+    caplog: pytest.LogCaptureFixture,
+    change: dict[str, object],
+    logged: str | None,
+) -> None:
+    """A minimal fetch that leaves the row out, gives it another identity, or one that can't be
+    stored, or that the server refuses, changes nothing: the row stays as it was, its message
+    present, and the folder and the sweep complete. It still lacks what the minimal fetch reads,
+    so the next day's retry asks for it again, and fills it."""
+    server, _ = minimal_server(gmail=False)
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2})).swept
+    cached_before(cache, 9)
+    before = the_minimal_row(cache)
+    server.add_message("INBOX", note(3), internal_date=WHEN)
+    if not change:
+        server.fail("fetch_identities", folder="INBOX", error=ImapCommandError)
+    server.calls.clear()
+
+    with caplog.at_level(logging.WARNING, logger="mail_archive"):
+        result = run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2}, **change))
+
+    assert result.swept and not failed(result)
+    assert [call.uids for call in server.calls.matching("fetch_identities")] == [(2,)]
+    assert dict(the_minimal_row(cache)) == dict(before)
+    assert present_in(cache, "<menu-october@lea.example.net>") == ["INBOX"]
+    assert complete_sweep(cache) == stamp(clock)
+    if logged is not None:
+        assert logged in caplog.text
+    assert LONE_SURROGATE not in caplog.text
+
+    clock.advance(HEADER_RETRY_INTERVAL)
+    server.add_message("INBOX", note(4), internal_date=WHEN)
+    server.calls.clear()
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2})).swept
+    assert [call.uids for call in server.calls.matching("fetch_identities")] == [(2,)]
+    assert the_minimal_row(cache)["minimal_fetch"] == MINIMAL_FETCH
+
+
+def test_a_minimal_fetch_again_that_drops_the_connection_waits_a_day_for_the_next(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A connection that drops during the retry's minimal fetch stops the sync, as it would
+    anywhere: the minimal row stays as it was and its message present, and the next sync syncs
+    the folder again without asking for it, since the retry's stamp is written first."""
+    server, _ = minimal_server(gmail=False)
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2})).swept
+    cached_before(cache, 9)
+    before = the_minimal_row(cache)
+    server.add_message("INBOX", note(3), internal_date=WHEN)
+    server.fail("fetch_identities", folder="INBOX")  # A dropped connection, by default.
+
+    result = run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2}))
+
+    assert failed(result) == {"INBOX"} and not result.swept
+    assert dict(the_minimal_row(cache)) == dict(before)
+    assert folder_row(cache, "INBOX")["last_header_retry"] == stamp(clock)
+
+    server.calls.clear()
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2})).swept
+    assert server.calls.count("fetch_identities") == 0
+    assert present_in(cache, "<menu-october@lea.example.net>") == ["INBOX"]
+
+
+def test_a_minimal_row_cached_before_whose_header_row_now_reads_needs_no_minimal_fetch(
+    cache: sqlite3.Connection, clock: Clock
+) -> None:
+    """A minimal row cached before whose header row the retry reads becomes a header row, as
+    any does, and the minimal fetch isn't asked for it."""
+    server, _ = minimal_server(gmail=False)
+    assert run(server, cache, clock, doctor=lambda s: Doctored(s, drop_rows={2})).swept
+    cached_before(cache, 9)
+    server.add_message("INBOX", note(3), internal_date=WHEN)
+    server.calls.clear()
+
+    assert run(server, cache, clock).swept
+
+    assert [call.uids for call in server.calls.matching("fetch_headers")] == [(4,), (2,)]
+    assert server.calls.count("fetch_identities") == 0
+    (minimal,) = cache.execute(
+        "SELECT count(*) FROM server_messages WHERE unreadable_headers = 1"
+    ).fetchone()
+    assert minimal == 0
 
 
 # --- Gmail ------------------------------------------------------------------------------------

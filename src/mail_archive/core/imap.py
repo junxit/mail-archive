@@ -227,14 +227,15 @@ class ImapSession(Protocol):
 
         Sync uses it for a message whose header row can't be read. One ``UID FETCH`` of
         ``RFC822.SIZE`` and ``BODY.PEEK[HEADER]``, the message's whole header, plus
-        ``X-GM-MSGID`` when the server has ``X-GM-EXT-1``. It never sets ``\\Seen``. A row's
-        Message-ID is the message's first Message-ID field, read from that header as the vault
-        reads it from the message's bytes, and as its header rows read it from their section
-        (:func:`first_message_id`). So it doesn't depend on which fields a server's
+        ``X-GM-MSGID X-GM-THRID`` when the server has ``X-GM-EXT-1``. It never sets ``\\Seen``.
+        A row's Message-ID is the message's first Message-ID field, read from that header as the
+        vault reads it from the message's bytes, and as its header rows read it from their
+        section (:func:`first_message_id`). So it doesn't depend on which fields a server's
         ``HEADER.FIELDS`` returns, nor on its answer for a message that has none of them. Its
         In-Reply-To, References and Date, which thread the message until a header row of it
         reads (#136), come from that header too (:func:`threading_fields`), never from
-        ``ENVELOPE``.
+        ``ENVELOPE``; and on Gmail its X-GM-THRID does (#242), which, unlike the X-GM-MSGID, a
+        row can do without: one that can't be read is left out, not the message.
 
         Args:
             uids: The UIDs to fetch, in any order. Repeats are fetched once.

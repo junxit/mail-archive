@@ -1,0 +1,5 @@
+- Changed: on Gmail, a reply whose header row sync can't read joins its conversation by the X-GM-THRID that the minimal fetch now reads (#242)
+- Added: cache migration 0011 keeps a minimal row's X-GM-THRID beside the row, and which version of the minimal fetch read each minimal row (#242)
+- Changed: the daily retry fetches a minimal row cached before again with the minimal fetch, so it threads by its header without a new `cache.db` (#242)
+- Fixed: a row that leaves a JWZ thread for a Gmail conversation has that thread worked out again, so the update and a full recompute agree (#242)
+- Changed: README.md and docs/PLAN.md §5.5 say what a minimal row keeps on Gmail, and how rows cached before get the rest (#242)

@@ -349,9 +349,9 @@ class IdentityRow:
     Sync asks for it when a message's header row can't be read, so the message still counts as
     on the server (docs/PLAN.md §5.5). It holds what
     :func:`~mail_archive.core.identity.message_identity` needs, and the UID, which shows where
-    the message is; and what its whole header says for threading it into its conversation
-    until a header row of it reads (#136), as
-    :func:`~mail_archive.core.imap.threading_fields` reads it.
+    the message is; and what threads it into its conversation until a header row of it reads:
+    what its whole header says (#136), as :func:`~mail_archive.core.imap.threading_fields`
+    reads it, and on Gmail its X-GM-THRID (#242).
 
     Attributes:
         uid: The message's UID in the open folder.
@@ -360,6 +360,8 @@ class IdentityRow:
             whole header (:func:`~mail_archive.core.imap.first_message_id`), as in its header
             rows and its vault copy; None if the message has none, or its first is empty.
         gm_msgid: Gmail's X-GM-MSGID, the message's identity across folders; None elsewhere.
+        gm_thrid: Gmail's X-GM-THRID, its conversation; None elsewhere, and when it can't be
+            read, since unlike the X-GM-MSGID the row can do without it.
         in_reply_to: The first In-Reply-To field, unfolded, or None if missing or empty.
         references: The first References field, unfolded, or None if missing or empty.
         date: The Date field, the sender's claim (docs/decisions.md, D18), or None if it is
@@ -370,6 +372,7 @@ class IdentityRow:
     size: int
     message_id: str | None = None
     gm_msgid: int | None = None
+    gm_thrid: int | None = None
     in_reply_to: str | None = None
     references: str | None = None
     date: datetime | None = None

@@ -1209,23 +1209,23 @@ def _change_labels(
 # left: the same message, whose headers and flags the move didn't change. `renumbered` stays 0,
 # since the UID is the server's own from COPYUID rather than one this cache worked out, and
 # `thread` comes along, since the message belongs to the conversation it belonged to before,
-# with what a minimal row's header says for threading it (cache migration 0010). A row the
-# cache already has under that UID, from an earlier sweep, is overwritten and present again, as
-# sync's own insert does (sync._INSERT).
+# with what threads a minimal row, and which version of the minimal fetch read it (cache
+# migrations 0010 and 0011). A row the cache already has under that UID, from an earlier sweep,
+# is overwritten and present again, as sync's own insert does (sync._INSERT).
 _COPY_ROW = """
 INSERT INTO server_messages (
     account, folder_id, uidvalidity, uid, identity, message_id, gm_msgid, gm_thrid, labels,
     flags, internal_date, size, subject, from_name, from_address, to_names, to_addresses,
     cc_names, cc_addresses, date, has_attachment, in_reply_to, refs, list_unsubscribe,
     precedence, auto_submitted, unreadable_headers, minimal_in_reply_to, minimal_refs,
-    minimal_date, sha256, thread
+    minimal_date, minimal_gm_thrid, minimal_fetch, sha256, thread
 )
 SELECT
     account, :folder_id, :uidvalidity, :uid, identity, message_id, gm_msgid, gm_thrid, labels,
     flags, internal_date, size, subject, from_name, from_address, to_names, to_addresses,
     cc_names, cc_addresses, date, has_attachment, in_reply_to, refs, list_unsubscribe,
     precedence, auto_submitted, unreadable_headers, minimal_in_reply_to, minimal_refs,
-    minimal_date, sha256, thread
+    minimal_date, minimal_gm_thrid, minimal_fetch, sha256, thread
 FROM server_messages WHERE id = :row
 ON CONFLICT (folder_id, uidvalidity, uid) DO UPDATE SET
     identity = excluded.identity,
@@ -1254,6 +1254,8 @@ ON CONFLICT (folder_id, uidvalidity, uid) DO UPDATE SET
     minimal_in_reply_to = excluded.minimal_in_reply_to,
     minimal_refs = excluded.minimal_refs,
     minimal_date = excluded.minimal_date,
+    minimal_gm_thrid = excluded.minimal_gm_thrid,
+    minimal_fetch = excluded.minimal_fetch,
     sha256 = excluded.sha256,
     thread = excluded.thread,
     present = 1,
