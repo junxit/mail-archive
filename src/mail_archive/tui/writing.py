@@ -11,7 +11,9 @@ actions use: sync and archive take the read-only one (D9, invariants 1 and 7).
   the change at once and rolls it back if the server refuses
   (:meth:`~mail_archive.tui.app.MailArchiveApp.show_flags`), and the message's vault file is
   renamed to match (D2).
-- :func:`move` moves the message to the folder the picker chose (``m``).
+- :func:`move` moves the message to the folder the picker chose (``m``). On Gmail, a message
+  listed under All Mail, as a search's hit is, gets the label of the view chosen instead, and
+  stays where it was (#233).
 - :func:`delete` is a plain delete (``#``): to the server's Trash, written down in the
   deleted-mail bin, with a copy of the bytes in the vault bin when they were cached but never
   archived. Its confirmation has already said whether the vault holds a copy (D9, invariant 1).
@@ -86,8 +88,8 @@ class Change:
         remove: Flags to take away.
         target: Where to move it, for a move or a delete.
         listed: The folder the list showed it in, which on Gmail is the label view it was
-            under rather than the folder its rows are synced from (D2); None to take the
-            folder the message's row names.
+            under rather than the folder its rows are synced from (D2), or for a search's hit
+            All Mail itself (#233); None to take the folder the message's row names.
     """
 
     account: Account

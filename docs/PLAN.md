@@ -1107,7 +1107,13 @@ reads as only copy until the next complete sweep. What did move is written both 
 row it had goes out of its folder's list, and a row for it goes into the folder it went to,
 under the UID `COPYUID` gave. Both matter for state: every way `VAULT_ON_SERVER` looks for a
 vault copy on the server needs a present row, so taking the old row out on its own would make
-the copy read "only copy" while the mail sits in Trash, which invariant 3 forbids.
+the copy read "only copy" while the mail sits in Trash, which invariant 3 forbids. On Gmail a
+move out of Trash or Spam into a view writes its row in the view's own folder, which sync
+doesn't sweep: no list of the view reads it, and the next sync drops it, keeping the account
+dirty until its sweep has found the mail in All Mail. Until then it is the message's one
+present row, and the `dirty` mark the move set can't stand in for it, since a sweep that read
+the source folder's `STATUS` just before the move completes after it and clears the mark
+(#233).
 
 For a flag change, a UID the `STORE` reported no mod-sequence for is refused under CONDSTORE,
 and neither the cache's flags nor the vault file's name is written for it: the server answers
@@ -1141,6 +1147,26 @@ the next sync, which finds it as a change and renames the vault file to match (D
 change made first can't hide it, since a write moves the folder's cached HIGHESTMODSEQ only
 while its own `SELECT` shows the cache in step. The undo's own stores are read the same way:
 one none of whose stores names the message is refused, and the row stays as the move left it.
+
+**From All Mail itself (#233).** A search's hit, a row of All Mail opened in the sidebar and a
+conversation's message are listed under All Mail, the folder sync sweeps (D2), so they have no
+view to leave. `m` from there to a label view is one store, `+X-GM-LABELS` of the view's label
+or `+FLAGS (\Flagged)` into Starred, and takes nothing away, as Gmail's "Label as" does. No
+`UID MOVE` or `UID COPY` ever takes mail out of All Mail to put it in a view, undo included:
+where the rows are decides, whatever folder the caller says they were listed in, and an undo
+whose put-back would be one is refused with nothing sent (`writes._into_a_view`; only a row in
+a view's own folder, which a move out of Trash or Spam writes there and the next sync drops,
+can lead to one). What Gmail does with such a move is unobserved, and were it to take the
+mail out of All Mail as a delete, `m` or `u` would delete mail without `#`'s question or its
+record in the deleted-mail bin (invariant 1). The store is read, and the row written down, as
+the table says; the note says the mail was labeled, not moved, and undo takes that label away
+and nothing else. A message whose row carries the label, or the flag, already, so that the
+view's list shows it, gets no store: the store would change nothing on it, and were Gmail to
+name it all the same, undo would take away a label it had before `m`. When that is every
+message, `m` is refused before anything is sent. So is any label move to a folder that is
+neither a place nor a view, as one only the vault has, which the picker lists too: it has no
+label to add, and from a view the store taking the view's label away would go out alone.
+Moves to Trash and Spam stay real moves, as `#` sends them, and so do moves out of them.
 
 The rule rests on the server sending the untagged `FETCH` for what a `.SILENT` store changed,
 as Dovecot does; RFC 7162 requires it only of a store with `UNCHANGEDSINCE` (§3.1.3), and
@@ -1718,8 +1744,9 @@ server.
   exists, vault file names follow the server's flags. Opening a message marks it read, unless
   `mark_read_on_open = false` (D21). Done in #9.
 - **Moving and deleting.** Move with `m` (`UID MOVE`, or `±X-GM-LABELS` between Gmail's label
-  views). Delete with `#`: the message goes to Trash, and a deleted-mail record keeps where it
-  went. `u` undoes the session's writes, newest first. Done in #9.
+  views, and only `+X-GM-LABELS` from All Mail into one, #233). Delete with `#`: the message
+  goes to Trash, and a deleted-mail record keeps where it went. `u` undoes the session's
+  writes, newest first. Done in #9.
 - **Threads.** JWZ threading with a thread view (quotes and signatures folded, oldest or newest
   first) and thread counts on list rows.
 - **Explorer (`v`).** Browse by Date (year, month, day), Sender (domain, then address) or

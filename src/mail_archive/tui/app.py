@@ -1706,6 +1706,8 @@ class MailArchiveApp(App[None]):
             return
         # The folder the list showed it in, which on Gmail is the label view rather than the
         # folder its rows are synced from: a move between two views is a label change (D2).
+        # A search's hit is listed under All Mail itself, so a move from it to a view only
+        # adds the view's label (#233).
         listed = next((writing.as_target(f) for f in folders if f.name == name), None)
         asked = dataclasses.replace(change, listed=listed)
         self.push_screen(ChooseFolder(change.row, choices), callback=partial(self._move_to, asked))

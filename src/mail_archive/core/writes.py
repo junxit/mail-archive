@@ -19,8 +19,10 @@ message the user didn't name (D9, invariant 2).
 - :func:`move_messages` moves mail to another folder. On Gmail a folder other than All Mail,
   Trash or Spam is a view over a label, so a move between two of those is a label change
   (``±X-GM-LABELS``) rather than a move (D2), written down for the messages its stores named,
-  by the same rule (:func:`_confirmed`); anything touching All Mail, Trash or Spam is a real
-  ``UID MOVE``.
+  by the same rule (:func:`_confirmed`). One from All Mail itself, where a search's hit is
+  listed, only adds the target view's label, so no ``UID MOVE`` ever takes mail out of All Mail
+  to put it in a view, and no undo does either (#233). Anything touching Trash or Spam is a
+  real ``UID MOVE``.
 - :func:`plain_delete` is `#`: the user's explicit choice, which needs no vault copy (D9,
   invariant 1). It moves the mail to the Trash folder SPECIAL-USE names, records it in the
   deleted-mail bin (``vault.db``'s ``deleted_mail``, vault migration 0009) with the Trash UID
@@ -34,6 +36,7 @@ message the user didn't name (D9, invariant 2).
 **Undo.** Each write returns an :class:`Undoable`, a few :class:`Reversal` records that say
 what to do to put the mail back. :func:`undo` applies them: it opens each folder read-write,
 checks that its UIDVALIDITY is still the one the write saw, and moves or re-flags the message.
+On Gmail it refuses to move mail back out of All Mail into a view (:func:`_into_a_view`).
 The stack (:class:`UndoStack`) is in memory and goes with the run: undo across restarts is out
 of scope, and a `#` that can't be undone is still written down in the deleted-mail bin.
 
@@ -83,9 +86,14 @@ from mail_archive.core.vault import (
 
 logger = logging.getLogger(__name__)
 
-#: The Gmail folders a message lives in, rather than is labeled with (D2). A move that names
-#: one of them is a real ``UID MOVE``; a move between two label views is a label change.
+#: The Gmail folders a message lives in, rather than is labeled with (D2). A move to Trash or
+#: Spam is a real ``UID MOVE``; one to a label view, from another or from All Mail, is a label
+#: change.
 GMAIL_LOCATIONS = frozenset({"\\All", "\\Trash", "\\Junk"})
+
+#: The SPECIAL-USE attribute of Gmail's All Mail, where a message lives while it isn't in Trash
+#: or Spam, and whose rows the label views list (D2).
+_ALL_MAIL = "\\All"
 
 #: What the confirmation of a plain delete says when the vault has no copy (D9, invariant 1).
 NOT_IN_VAULT = "This mail isn't in your vault, so deleting it keeps no copy of your own."
@@ -801,20 +809,35 @@ def move_messages(
 ) -> Moved:
     """Move messages of one folder into another, or change their Gmail labels (D2).
 
+    On Gmail a folder other than All Mail, Trash or Spam is a view over a label, not a place,
+    so no move takes mail out of All Mail to put it in one (#233). What Gmail does with such a
+    ``UID MOVE`` is unobserved, and were it to take the mail out of All Mail as a delete, ``m``
+    would delete mail without ``#``'s question or its record (D9, invariant 1). So:
+
+    - a move between two views changes labels: the target's goes on, the source's comes off;
+    - a move from All Mail itself, where a search's hit, a row of All Mail opened in the
+      sidebar and a conversation's message are listed, only adds the target view's label, or
+      for Starred its flag, as Gmail's "Label as" does. The mail stays in every view it was in,
+      and undo takes that label away. A message the list shows in that view already is left
+      out (:func:`_not_in_view`);
+    - a move to or from Trash or Spam is a real ``UID MOVE``, as ``#`` sends one.
+
     Args:
         session: A writable session on the account's server.
         cache: The header cache.
         copies: The messages, all of one account and folder.
         target: Where they go.
-        source: The folder they are in, when the caller knows its Gmail label; None takes the
-            name and SPECIAL-USE the copies carry.
+        source: The folder they are listed in, when the caller knows its Gmail label; None
+            takes the name and SPECIAL-USE the copies carry.
 
     Returns:
         What it did, and how to undo it.
 
     Raises:
         ValueError: If ``copies`` is empty or names more than one folder.
-        WriteRefused: If the target is the folder they are in, the server can't move mail, it
+        WriteRefused: If the target is the folder they are in; on Gmail, a folder that is
+            neither a place nor a view, as one only the vault has, or from All Mail, a view
+            the list shows all of them in already; the server can't move mail, it
             renumbered the folder since the rows were read, it refused the write, or it took
             the command and moved nothing, as it answers for a UID that no longer names a
             message: a ``COPYUID`` naming none of them, or on Gmail, under CONDSTORE, label
@@ -826,9 +849,21 @@ def move_messages(
         raise WriteRefused("that is the folder it is in already, so nothing was moved.")
     capabilities = session.capabilities()
     gmail = "X-GM-EXT-1" in capabilities
-    by_label = gmail and not here.location and not target.location
+    # Where the mail is decides, not only where it is listed: mail in All Mail never leaves it
+    # for a view, whatever the caller says it was listed in.
+    in_all_mail = gmail and copies[0].special_use == _ALL_MAIL
+    by_label = gmail and not target.location and (in_all_mail or not here.location)
     if not by_label and (why := session.why_no_move()) is not None:
         raise WriteRefused(why)
+    if by_label and target.label is None and target.flag is None:
+        # No place and no view, as a folder only the vault has, so there is no label to add,
+        # and the source's coming off alone would leave the mail in no view at all.
+        raise WriteRefused(f"{target.name} isn't a label on the server, so nothing was changed.")
+    if by_label and here.location:
+        # From All Mail itself there is no view to leave, so nothing is taken away: All Mail
+        # as the rows name it has no label or flag to take.
+        here = copies[0].source
+        copies = _not_in_view(copies, target)
     _open(session, folder, copies[0].uidvalidity)
     if by_label:
         return _move_by_label(
@@ -939,9 +974,10 @@ def _confirmed(named: Collection[int], *, owed: bool) -> set[int] | None:
 
     **A Gmail label move** (:func:`_move_by_label`) sends up to four stores, ``+X-GM-LABELS``
     of the target's label, ``+FLAGS`` into Starred, ``-X-GM-LABELS`` of the source's label and
-    ``-FLAGS`` out of Starred, and this rule reads each one's reply on its own. A store with
-    nothing to change on a message draws no new mod-sequence for it (RFC 7162 section 3.1.11),
-    so it names the messages it changed. For each message:
+    ``-FLAGS`` out of Starred, or from All Mail itself one of the first two alone (#233), and
+    this rule reads each one's reply on its own. A store with nothing to change on a message
+    draws no new mod-sequence for it (RFC 7162 section 3.1.11), so it names the messages it
+    changed. For each message:
 
     - **Every store named it.** It moved. Its row takes its new labels; undo reverses every
       store.
@@ -1019,7 +1055,13 @@ def _move_by_label(
     *,
     owed: bool,
 ) -> Moved:
-    """Move Gmail mail between two label views, and write down what the server confirmed (D2).
+    """Move Gmail mail between two label views, or label mail in All Mail with a view's label,
+    and write down what the server confirmed (D2).
+
+    From a view, the target's label goes on and the view's comes off. From All Mail itself
+    (#233), ``here`` is All Mail, which has neither a label nor a flag, so only the target's
+    goes on: the mail stays in every view it was in, the words say it was labeled rather than
+    moved, and undo takes that one label off.
 
     Each store's reply is read by :func:`_confirmed`, as its table has it for a label move. A
     message a store named moved: its row takes its new labels, so it leaves the list of the
@@ -1038,7 +1080,7 @@ def _move_by_label(
         session: The session, with the folder the rows are synced from open for writing.
         cache: The header cache.
         copies: The messages, all of one account and folder.
-        here: The view they are listed in.
+        here: The view they are listed in, or All Mail itself, as a location (#233).
         target: The view they go to.
         owed: Whether the server advertises CONDSTORE, which owes each store's MODSEQs.
 
@@ -1077,12 +1119,25 @@ def _move_by_label(
         for copy in moved
     )
     count = len(moved)
-    # Undo reverses what the stores changed. That puts the mail back in the view it left,
-    # unless the label or flag of that view was gone before the move; then undo leaves it out
-    # of that view, as it was, and its words mustn't say otherwise.
-    listed = {here.label, here.flag} - {None}
-    returns = all(listed <= r.add_labels | r.add_flags for r in reversals)
+    what = "it" if count == 1 else f"{count:,} messages"
     them = "it" if count == 1 else "them"
+    if here.location:
+        # From All Mail nothing came off, so nothing moved: the mail is in every view it was
+        # in and in the target's too, and undo takes off the one label it put on (#233).
+        words = f"Labeled {what} {target.name}"
+        back = f"Took the {target.name} label off {them}"
+    else:
+        # Undo reverses what the stores changed. That puts the mail back in the view it left,
+        # unless the label or flag of that view was gone before the move; then undo leaves it
+        # out of that view, as it was, and its words mustn't say otherwise.
+        listed = {here.label, here.flag} - {None}
+        returns = all(listed <= r.add_labels | r.add_flags for r in reversals)
+        words = f"Moved {what} to {target.name}"
+        back = (
+            f"Moved {them} back to {here.name}"
+            if returns
+            else f"Put {them} back as {'it was' if count == 1 else 'they were'}"
+        )
     return Moved(
         uids=tuple(sorted(copy.uid for copy in moved)),
         target=target.name,
@@ -1092,13 +1147,66 @@ def _move_by_label(
         undo=Undoable(
             kind="move",
             account=account,
-            words=f"Moved {'it' if count == 1 else f'{count:,} messages'} to {target.name}",
-            undo_words=f"Moved {them} back to {here.name}"
-            if returns
-            else f"Put {them} back as {'it was' if count == 1 else 'they were'}",
+            words=words,
+            undo_words=back,
             reversals=reversals,
         ),
     )
+
+
+def _not_in_view(copies: Sequence[ServerCopy], view: MoveFolder) -> list[ServerCopy]:
+    """Leave out the messages a Gmail view's list shows already, before labeling mail in All
+    Mail with the view's label (#233).
+
+    Its label, or Starred's flag, would change nothing on them. Gmail's answer to a store that
+    changes nothing is unobserved, and were it to name the message with a MODSEQ all the same,
+    the label would read as put on by ``m``, and undo would take away a label the message had
+    before. So a message whose row carries it, as the view's list reads rows, gets no store.
+    A row that lacks it while the server has it is left to the store's own reply
+    (:func:`_confirmed`); one that carries it while the server no longer does, as after
+    webmail took it off since the last sync, is refused like the others, and the refusal says
+    to sync, as the other refusals of a list out of date do.
+
+    Args:
+        copies: The messages, in All Mail.
+        view: The view they are to be labeled with.
+
+    Returns:
+        The others, in the order given.
+
+    Raises:
+        WriteRefused: If the list shows every one of them in the view already. Nothing was
+            sent.
+    """
+    wanted = [copy for copy in copies if not _in_view(copy, view)]
+    if not wanted:
+        what, isnt = ("it is", "it isn't") if len(copies) == 1 else ("they are", "they aren't")
+        raise WriteRefused(
+            f"{what} in {view.name} already, as far as the list knows, so nothing was changed; "
+            f"if {isnt}, sync, then try again."
+        )
+    return wanted
+
+
+def _in_view(copy: ServerCopy, view: MoveFolder) -> bool:
+    """Say whether a Gmail view's list shows a message already.
+
+    It does when the message's row carries the view's label, or for Starred its flag, as
+    :mod:`~mail_archive.core.listing` reads rows into a view. A row whose labels were never
+    read carries none.
+
+    Args:
+        copy: The message, in All Mail.
+        view: The view.
+
+    Returns:
+        Whether it does; False for a folder that is no view.
+    """
+    if view.label is None and view.flag is None:
+        return False
+    labeled = view.label is None or (copy.labels is not None and view.label in copy.labels)
+    flagged = view.flag is None or view.flag in copy.flags
+    return labeled and flagged
 
 
 def _relabel(
@@ -1109,7 +1217,8 @@ def _relabel(
     The target's label goes on before the source's comes off, so the mail is never listed in
     neither folder, not even for the moment between the two commands. Gmail's Starred folder
     is a view of the ``\\Flagged`` flag rather than of a label, so it is moved into and out of
-    with a flag store.
+    with a flag store. All Mail has neither a label nor a flag, so from it only the target's
+    store goes out (#233).
 
     Args:
         session: The session, with the folder the rows are synced from open for writing.
@@ -1283,7 +1392,8 @@ def _mark_moved(
     - the account is marked dirty, as sync does when it finds mail gone
       (:meth:`~mail_archive.core.sync._Sync._mark_dirty`), so that until a sweep completes
       nothing can be called only copy. It covers what the first can't: a move the server gave
-      no ``COPYUID`` for, and a destination this cache has never listed.
+      no ``COPYUID`` for, and a destination this cache has never listed. It isn't enough
+      alone: a sweep already in its last round when the move is written down can clear it.
 
     Args:
         cache: The header cache.
@@ -1310,6 +1420,16 @@ def _list_at_destination(
     message is the same one, and its headers and flags came off the server unchanged by the
     move. A folder this cache has never listed has no row to hang one on, so those messages
     are left to the next sync, which the dirty mark waits for.
+
+    A Gmail view's own folder, where a move out of Trash or Spam puts mail, gets one too,
+    though sync doesn't sweep it: no list of the view reads it, and the next sync drops it,
+    keeping the account dirty until its sweep has found the message in All Mail. Until then it
+    is the one present row the message has, and the dirty mark the move set can't stand in for
+    it: a sweep that read the source folder's ``STATUS`` just before the move completes after
+    it and clears the mark, so without the row the vault copy would read as only copy while
+    Gmail has the mail (D9, invariant 3). A move from that row to All Mail can't be undone back
+    into the view: undo refuses to move mail out of All Mail into a view (:func:`_into_a_view`,
+    #233).
 
     Args:
         cache: The header cache.
@@ -1682,10 +1802,17 @@ def _reverse(
         now: When it was undone.
 
     Raises:
-        WriteRefused: If the folder was renumbered, the server refused, it took the move back
-            and moved nothing, as it answers once the message it names is gone, or, for a
-            Gmail label move under CONDSTORE, none of the undo's stores named the message.
+        WriteRefused: If putting the mail back would move it out of Gmail's All Mail into a
+            view (:func:`_into_a_view`), the folder was renumbered, the server refused, it took
+            the move back and moved nothing, as it answers once the message it names is gone,
+            or, for a Gmail label move under CONDSTORE, none of the undo's stores named the
+            message.
     """
+    if reversal.move_to is not None and _into_a_view(session, cache, reversal):
+        raise WriteRefused(
+            f"putting it back would move it out of {reversal.folder} into {reversal.move_to}, "
+            "which mail-archive never does on Gmail; nothing was changed."
+        )
     _open(session, reversal.folder, reversal.uidvalidity)
     moved_to: tuple[int, int] | None = None
     named: set[int] = set()
@@ -1712,6 +1839,38 @@ def _reverse(
         if confirmed is not None and reversal.uid not in confirmed:
             raise WriteRefused(_NOT_PUT_BACK)
     _undo_records(cache, reversal, vault, vault_db, now, moved_to=moved_to)
+
+
+def _into_a_view(session: WritableSession, cache: sqlite3.Connection, reversal: Reversal) -> bool:
+    """Say whether putting mail back would move it out of Gmail's All Mail into a view (#233).
+
+    No write sends that move: what Gmail does with one is unobserved, and were it to take the
+    mail out of All Mail as a delete, it would delete mail without ``#``'s question or its
+    record (D9, invariant 1). :func:`move_messages` never makes one, since a move out of All
+    Mail into a view only labels the mail, but an undo could. A row in a view's own folder,
+    which a move out of Trash or Spam writes there and the next sync drops
+    (:func:`_list_at_destination`), can be moved to All Mail, a real move out of the view's
+    folder, and putting that back would be one. The folders are told apart as the header
+    cache lists them; one it doesn't list counts as a view.
+
+    Args:
+        session: The session.
+        cache: The header cache.
+        reversal: A reversal that moves mail back.
+
+    Returns:
+        Whether it would.
+    """
+    if "X-GM-EXT-1" not in session.capabilities():
+        return False
+    uses = dict(
+        cache.execute(
+            "SELECT name, special_use FROM folders WHERE account = ? AND name IN (?, ?)",
+            (reversal.account, reversal.folder, reversal.move_to),
+        ).fetchall()
+    )
+    into = uses.get(reversal.move_to)
+    return uses.get(reversal.folder) == _ALL_MAIL and into not in GMAIL_LOCATIONS
 
 
 #: Why the undo of a Gmail label move didn't happen: under CONDSTORE none of its stores reported

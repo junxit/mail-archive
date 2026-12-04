@@ -7,13 +7,16 @@ does too. ``writes._confirmed`` reads each reply; these tests hold the move and 
 rule, case by case, and check that no answer, whole or partial, makes a vault copy read as only
 copy while the server has the mail (D9, invariant 3).
 
+``m`` from All Mail itself, where a search's hit is listed, adds the target view's label and
+takes none away, so no ``UID MOVE`` ever takes mail out of All Mail to put it in a view (#233).
+
 Every message comes from ``tests.messages``; none is real mail.
 """
 
 import contextlib
 import json
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -22,9 +25,18 @@ from pathlib import Path
 import pytest
 
 from mail_archive.core.db import CACHE, connect
-from mail_archive.core.listing import SERVER
-from mail_archive.core.models import FlagRow
-from mail_archive.core.state import Detail, MessageState, Place, attach_vault, vault_row_states
+from mail_archive.core.imap import ImapCommandError, ImapConnectionError
+from mail_archive.core.listing import SERVER, account_folders, server_ids
+from mail_archive.core.models import FlagRow, FolderStatus, MoveResult
+from mail_archive.core.state import (
+    Detail,
+    MessageState,
+    Place,
+    ServerGone,
+    attach_vault,
+    record_server_gone,
+    vault_row_states,
+)
 from mail_archive.core.sync import sync_account
 from mail_archive.core.vault import Vault, open_vault, parse_file_name
 from mail_archive.core.writes import (
@@ -49,6 +61,14 @@ ALL_MAIL = "[Gmail]/All Mail"
 INBOX = MoveFolder("INBOX", label="\\Inbox")
 RECEIPTS = MoveFolder("Receipts", label="Receipts")
 STARRED = MoveFolder("[Gmail]/Starred", special_use="\\Flagged", flag="\\Flagged")
+IMPORTANT = MoveFolder("[Gmail]/Important", special_use="\\Important", label="\\Important")
+TRASH = MoveFolder("[Gmail]/Trash", special_use="\\Trash")
+SPAM = MoveFolder("[Gmail]/Spam", special_use="\\Junk")
+
+#: All Mail as a move's source, as ``action_move()`` builds it (``writing.as_target()``) for a
+#: search's hit or a row of All Mail opened in the sidebar: a folder sync sweeps, so it has no
+#: label or flag of its own (#233).
+ALL = MoveFolder(ALL_MAIL, special_use="\\All")
 
 IN_VAULT = MessageState(Place.IN_VAULT)
 
@@ -85,9 +105,62 @@ class Gmail:
             found.append(copy)
         return found
 
-    def move(self, target: MoveFolder = RECEIPTS, *uids: int, source: MoveFolder = INBOX) -> Moved:
-        """Move messages out of a view, as ``m`` does from it; out of INBOX by default."""
+    def move(
+        self, target: MoveFolder = RECEIPTS, *uids: int, source: MoveFolder | None = INBOX
+    ) -> Moved:
+        """Move messages out of a view, as ``m`` does from it; out of INBOX by default, and with
+        None out of the folder the rows are synced from, All Mail."""
         return move_messages(self.writer, self.cache, self.copies(*uids), target, source=source)
+
+    def lists(self, uid: int = 1) -> set[str]:
+        """The folders whose lists show one All Mail message, as the sidebar's folders read
+        their rows: on a view, All Mail's rows with its label or flag (D2)."""
+        (row,) = self.cache.execute(
+            "SELECT s.id FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+            "WHERE f.name = ? AND s.uid = ?",
+            (ALL_MAIL, uid),
+        ).fetchone()
+        return {
+            folder.name
+            for folder in account_folders(self.cache, ACCOUNT)
+            if folder.source is not None and row in server_ids(self.cache, folder.source)
+        }
+
+    def lists_of(self, gm_msgid: int | None) -> set[str]:
+        """The folders whose lists show a message, by its X-GM-MSGID, whatever its UIDs."""
+        rows = {
+            row
+            for (row,) in self.cache.execute(
+                "SELECT id FROM server_messages WHERE gm_msgid = ? AND present = 1", (gm_msgid,)
+            )
+        }
+        return {
+            folder.name
+            for folder in account_folders(self.cache, ACCOUNT)
+            if folder.source is not None and rows & set(server_ids(self.cache, folder.source))
+        }
+
+    def copy_in(self, folder: str, uid: int) -> ServerCopy:
+        """The server copy of a present row of any folder the cache has, by its UID there."""
+        (row,) = self.cache.execute(
+            "SELECT s.id FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+            "WHERE f.name = ? AND s.uid = ? AND s.present = 1",
+            (folder, uid),
+        ).fetchone()
+        copy = server_copy(self.cache, SERVER, row)
+        assert copy is not None
+        return copy
+
+    def present_in(self, folder: str) -> list[int]:
+        """The UIDs of the present rows the cache holds in a folder of its own, ascending."""
+        return [
+            uid
+            for (uid,) in self.cache.execute(
+                "SELECT s.uid FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+                "WHERE f.name = ? AND s.present = 1 ORDER BY s.uid",
+                (folder,),
+            )
+        ]
 
     def mark_read(self, uid: int) -> None:
         """Mark one message read, as opening it in the TUI does (D21)."""
@@ -191,6 +264,31 @@ def gmail(tmp_path: Path) -> Iterator[Gmail]:
     """A Gmail account with two messages in INBOX, synced and archived, under CONDSTORE."""
     with gmail_account(tmp_path) as account:
         yield account
+
+
+#: Where a Gmail message lives, rather than is labeled with (D2).
+LOCATIONS = {ALL_MAIL, TRASH.name, SPAM.name}
+
+
+@pytest.fixture
+def moves(gmail: Gmail, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str | None, str]]:
+    """Each move the writable session sends, a ``UID MOVE`` or its ``UID COPY`` fallback, as
+    the folder it takes the mail out of and the one it puts it in. The call log names only the
+    first, and what #233 forbids takes both: out of All Mail, into a view."""
+    sent: list[tuple[str | None, str]] = []
+    real = gmail.writer.move
+
+    def move(uids: Iterable[int], folder: str) -> MoveResult:
+        sent.append((gmail.writer._selected, folder))
+        return real(uids, folder)
+
+    monkeypatch.setattr(gmail.writer, "move", move)
+    return sent
+
+
+def into_a_view(moves: list[tuple[str | None, str]]) -> list[tuple[str | None, str]]:
+    """The moves that took mail out of All Mail into a view, which no write may send (#233)."""
+    return [(out, into) for out, into in moves if out == ALL_MAIL and into not in LOCATIONS]
 
 
 # --- Every store named it -----------------------------------------------------------------------
@@ -355,8 +453,9 @@ def test_a_move_into_starred_leaves_the_flag_to_the_sync_that_renames_the_file(
     [
         (False, STARRED, INBOX, {"\\Flagged"}, "F"),
         (True, RECEIPTS, STARRED, set(), ""),
+        (False, STARRED, ALL, {"\\Flagged"}, "F"),
     ],
-    ids=["into Starred", "out of Starred"],
+    ids=["into Starred", "out of Starred", "into Starred from All Mail"],
 )
 def test_the_flag_left_to_sync_arrives_after_a_flag_change_made_first(
     gmail: Gmail,
@@ -443,6 +542,354 @@ def test_a_label_move_without_condstore_stands_on_the_servers_word(tmp_path: Pat
         ]
 
 
+# --- From All Mail itself (#233) ----------------------------------------------------------------
+
+
+def on_the_wire(gmail: Gmail) -> list[str]:
+    """The IMAP commands the sessions have sent since the calls were last cleared."""
+    return [call.command for call in gmail.server.calls if call.command is not None]
+
+
+@pytest.mark.parametrize("source", [ALL, None], ids=["All Mail", "the rows' own folder"])
+@pytest.mark.parametrize(
+    ("target", "store", "labels", "flags"),
+    [
+        (RECEIPTS, "store_labels", {"\\Inbox", "Receipts"}, set()),
+        (IMPORTANT, "store_labels", {"\\Inbox", "\\Important"}, set()),
+        (STARRED, "store_flags", {"\\Inbox"}, {"\\Flagged"}),
+    ],
+    ids=["a label", "a system label", "Starred"],
+)
+def test_m_from_all_mail_adds_the_views_label_and_takes_nothing_away(
+    gmail: Gmail,
+    source: MoveFolder | None,
+    target: MoveFolder,
+    store: str,
+    labels: set[str],
+    flags: set[str],
+) -> None:
+    """A search's hit is listed under All Mail, the folder sync sweeps (D2), as is a row of All
+    Mail opened in the sidebar, so it has no view to leave. m to a label view is one store on
+    All Mail, of the view's label or, for Starred, its flag, and never a UID MOVE or UID COPY
+    out of All Mail, which Gmail might take as a delete. The message keeps INBOX, its row stays
+    present with its new labels, and the note says it was labeled, not moved."""
+    gmail.server.calls.clear()
+    done = gmail.move(target, source=source)
+    assert on_the_wire(gmail) == ["SELECT", "UID STORE"]
+    (stored,) = gmail.server.calls.matching("UID STORE")
+    assert (stored.method, stored.folder, stored.uids) == (store, ALL_MAIL, (1,))
+    assert (done.how, done.uids, done.target) == ("labels", (1,), target.name)
+    assert done.undo.words == f"Labeled it {target.name}"
+    found = gmail.on_server(1)
+    assert found is not None
+    assert (found.gm_labels, found.flags) == (labels, flags)
+    # A flag, as Starred's, is the next sync's to write, as after any move into Starred.
+    assert gmail.row(1) == (True, labels, frozenset())
+    assert gmail.sweep() == (1, 0)
+    assert gmail.places() == [IN_VAULT, IN_VAULT]
+
+
+@pytest.mark.parametrize("target", [RECEIPTS, STARRED], ids=["a label", "Starred"])
+def test_undo_takes_the_label_away_and_nothing_else(gmail: Gmail, target: MoveFolder) -> None:
+    """Undo is the one store's reverse, on All Mail, where the message stayed: the label, or
+    Starred's flag, comes off, nothing is moved or put back, and the message and its row are
+    as they were, in INBOX."""
+    done = gmail.move(target, source=ALL)
+    (reversal,) = done.undo.reversals
+    assert (reversal.folder, reversal.uid, reversal.move_to) == (ALL_MAIL, 1, None)
+    assert (reversal.relabeled, reversal.present_again) == (True, False)
+    assert (reversal.add_labels, reversal.add_flags) == (frozenset(), frozenset())
+    assert reversal.remove_labels | reversal.remove_flags == {target.label or target.flag}
+    gmail.server.calls.clear()
+    assert undo(gmail.writer, gmail.cache, done.undo) == f"Took the {target.name} label off it."
+    assert on_the_wire(gmail) == ["SELECT", "UID STORE"]
+    found = gmail.on_server(1)
+    assert found is not None
+    assert (found.gm_labels, found.flags) == ({"\\Inbox"}, frozenset())
+    assert gmail.row(1) == (True, {"\\Inbox"}, frozenset())
+    assert gmail.places() == [IN_VAULT, IN_VAULT]
+
+
+@pytest.mark.parametrize(
+    ("target", "labeled", "synced", "undone"),
+    [
+        (RECEIPTS, {"Receipts"}, {"Receipts"}, set()),
+        # A flag, as Starred's, is left to the next sync both ways, as for a move into Starred.
+        (STARRED, set(), {"[Gmail]/Starred"}, {"[Gmail]/Starred"}),
+    ],
+    ids=["a label", "Starred"],
+)
+def test_the_lists_keep_it_where_it_was_and_add_the_view_it_was_labeled_with(
+    gmail: Gmail, target: MoveFolder, labeled: set[str], synced: set[str], undone: set[str]
+) -> None:
+    """The message stays in every list it was in, All Mail's and INBOX's, and joins the target
+    view's: a label's at once, Starred's after the next sync, which agrees. Undo takes it out
+    of the target's list alone."""
+    gmail.server.add_folder("Receipts")  # A label with no mail yet, which the sidebar lists.
+    gmail.sync()
+    was = {ALL_MAIL, "INBOX"}
+    assert gmail.lists() == was
+    done = gmail.move(target, source=ALL)
+    assert gmail.lists() == was | labeled
+    gmail.sync()
+    assert gmail.lists() == was | synced
+    undo(gmail.writer, gmail.cache, done.undo)
+    assert gmail.lists() == was | undone
+    gmail.sync()
+    assert gmail.lists() == was
+
+
+@pytest.mark.parametrize("target", [INBOX, STARRED], ids=["INBOX", "Starred"])
+def test_m_from_all_mail_to_a_view_the_list_shows_it_in_already_sends_nothing(
+    gmail: Gmail, target: MoveFolder
+) -> None:
+    """The last sync saw the message in that view already, so its label would change nothing.
+    Nothing is sent, not even a SELECT, and the refusal says why. Sent, the store might still
+    be answered with the message's MODSEQ, and undo would then take away a label the message
+    had before m."""
+    if target is STARRED:
+        gmail.server.set_flags(ALL_MAIL, 1, ["\\Flagged"])  # Starred in webmail, and synced.
+        gmail.sync()
+    gmail.server.calls.clear()
+    with pytest.raises(WriteRefused) as refused:
+        gmail.move(target, source=ALL)
+    assert str(refused.value) == (
+        f"it is in {target.name} already, as far as the list knows, so nothing was changed; "
+        "if it isn't, sync, then try again."
+    )
+    assert on_the_wire(gmail) == []
+    assert gmail.row(1)[:2] == (True, {"\\Inbox"})
+
+
+def test_a_view_the_list_is_out_of_date_about_is_refused_until_a_sync(gmail: Gmail) -> None:
+    """Webmail took the message out of INBOX since the last sync, so the list still shows it
+    there and m to INBOX is refused, as the list has it; the refusal says to sync, as the other
+    refusals of a list out of date do, and after a sync the same m labels it."""
+    gmail.relabel(1, [])
+    with pytest.raises(WriteRefused, match="sync, then try again"):
+        gmail.move(INBOX, source=ALL)
+    gmail.sync()
+    assert gmail.move(INBOX, source=ALL).undo.words == "Labeled it INBOX"
+    assert gmail.labels(1) == {"\\Inbox"}
+
+
+@pytest.mark.parametrize("source", [ALL, INBOX], ids=["from All Mail", "from INBOX"])
+def test_a_folder_that_is_no_label_on_the_server_is_refused_with_nothing_sent(
+    gmail: Gmail, source: MoveFolder
+) -> None:
+    """The picker lists the folders only the vault has, such as All Mail's old name after a
+    change of Gmail's language. Such a folder is no place and no view, so there is no label to
+    add, and m to it is refused before anything is sent: from All Mail, where only a SELECT
+    went out and the note was wrong, and from a view, where the store taking the view's label
+    away went out alone and the message left INBOX for no other view."""
+    old = MoveFolder("[Gmail]/Tous les messages")  # Only the vault's: no label, flag or use.
+    gmail.server.calls.clear()
+    with pytest.raises(WriteRefused) as refused:
+        gmail.move(old, source=source)
+    assert str(refused.value) == (
+        "[Gmail]/Tous les messages isn't a label on the server, so nothing was changed."
+    )
+    assert on_the_wire(gmail) == []
+    assert gmail.labels(1) == {"\\Inbox"}
+    assert gmail.row(1)[:2] == (True, {"\\Inbox"})
+
+
+def test_m_from_all_mail_leaves_out_a_message_the_list_shows_in_the_view_already(
+    gmail: Gmail,
+) -> None:
+    """Of two messages, the last sync saw the second in Receipts already: only the first is
+    stored, counted, written down and undone, so undo never takes Receipts off the second."""
+    gmail.relabel(2, ["\\Inbox", "Receipts"])
+    gmail.sync()
+    gmail.server.calls.clear()
+    done = gmail.move(RECEIPTS, 1, 2, source=ALL)
+    assert [call.uids for call in gmail.server.calls.matching("UID STORE")] == [(1,)]
+    assert (done.uids, done.undo.words) == ((1,), "Labeled it Receipts")
+    assert [reversal.uid for reversal in done.undo.reversals] == [1]
+    undo(gmail.writer, gmail.cache, done.undo)
+    assert (gmail.labels(1), gmail.labels(2)) == ({"\\Inbox"}, {"\\Inbox", "Receipts"})
+    assert (gmail.row(1)[1], gmail.row(2)[1]) == ({"\\Inbox"}, {"\\Inbox", "Receipts"})
+
+
+def test_a_label_the_server_has_behind_the_lists_back_is_refused(gmail: Gmail) -> None:
+    """Webmail labeled the message Receipts since the sync, so the list can't know: the store
+    goes out, names nothing under CONDSTORE, and the move is refused as #176's label moves
+    are, with nothing written down and nothing to undo."""
+    gmail.relabel(1, ["\\Inbox", "Receipts"])
+    gmail.server.calls.clear()
+    with pytest.raises(WriteRefused, match="changed nothing.*sync, then try again"):
+        gmail.move(RECEIPTS, source=ALL)
+    assert on_the_wire(gmail) == ["SELECT", "UID STORE"]
+    assert gmail.row(1) == (True, {"\\Inbox"}, frozenset())
+    assert gmail.labels(1) == {"\\Inbox", "Receipts"}
+
+
+@pytest.mark.parametrize(
+    "error", [ImapCommandError, ImapConnectionError], ids=["refused", "connection dropped"]
+)
+def test_a_label_from_all_mail_that_fails_leaves_everything_as_it_was(
+    gmail: Gmail, error: type[Exception]
+) -> None:
+    """The store fails, refused or with the connection gone: m says why and writes nothing
+    down, so the row keeps its labels, as the server does, and nothing is left to undo."""
+    gmail.server.fail("store_labels", error=error)
+    with pytest.raises(WriteRefused, match="the server refused the label change"):
+        gmail.move(RECEIPTS, source=ALL)
+    assert gmail.row(1) == (True, {"\\Inbox"}, frozenset())
+    assert gmail.labels(1) == {"\\Inbox"}
+    assert gmail.places() == [IN_VAULT, IN_VAULT]
+
+
+def test_an_undo_whose_store_fails_leaves_the_label_on(gmail: Gmail) -> None:
+    """Undo's own store is refused: undo says why, and the row keeps the label m gave it, as
+    the server does, rather than read as put back."""
+    done = gmail.move(RECEIPTS, source=ALL)
+    gmail.server.fail("store_labels", error=ImapCommandError)
+    with pytest.raises(WriteRefused, match="refused to put it back"):
+        undo(gmail.writer, gmail.cache, done.undo)
+    assert gmail.row(1) == (True, {"\\Inbox", "Receipts"}, frozenset())
+    assert gmail.labels(1) == {"\\Inbox", "Receipts"}
+
+
+@pytest.mark.parametrize("target", [TRASH, SPAM], ids=["Trash", "Spam"])
+def test_a_move_to_trash_or_spam_from_all_mail_is_still_a_move(
+    gmail: Gmail, target: MoveFolder
+) -> None:
+    """Trash and Spam are where a Gmail message lives, not labels (D2), so a move there from a
+    search's hit stays a real UID MOVE out of All Mail, as # sends one, and labels nothing."""
+    gmail.server.calls.clear()
+    done = gmail.move(target, source=ALL)
+    assert (done.how, done.undo.words) == ("move", f"Moved it to {target.name}")
+    assert [call.folder for call in gmail.server.calls.matching("UID MOVE")] == [ALL_MAIL]
+    assert gmail.server.calls.count("UID STORE") == 0
+    assert gmail.labels(1) is None  # Out of All Mail.
+
+
+# --- Out of Trash or Spam into a view, and back (#233) ------------------------------------------
+
+#: Out of Trash or Spam into a view: a real move, as Gmail restores mail.
+RESTORES = pytest.mark.parametrize(
+    ("place", "view"),
+    [(TRASH, RECEIPTS), (SPAM, INBOX), (TRASH, INBOX)],
+    ids=["Trash to a label", "Spam to INBOX", "Trash to INBOX"],
+)
+
+
+def restored(gmail: Gmail, place: MoveFolder, view: MoveFolder) -> tuple[ServerCopy, Moved]:
+    """Move the first message to Trash or Spam, then out of it into a view, as ``m`` does
+    from that folder's list.
+
+    Returns:
+        Its copy in Trash or Spam, and what the second move did.
+    """
+    gmail.server.add_folder("Receipts")  # A label the sidebar lists, with no mail yet.
+    gmail.sync()
+    out = gmail.move(place, source=ALL)
+    copy = gmail.copy_in(place.name, out.new_uids[1])
+    return copy, move_messages(gmail.writer, gmail.cache, [copy], view, source=place)
+
+
+@RESTORES
+def test_a_move_out_of_trash_or_spam_into_a_view_keeps_the_mail_reading_as_the_servers(
+    gmail: Gmail, moves: list[tuple[str | None, str]], place: MoveFolder, view: MoveFolder
+) -> None:
+    """Out of Trash or Spam into a view is a real move. Its row goes into the view's own folder,
+    under the UID COPYUID gave it there, though sync never sweeps that folder: no list of the
+    view reads it, but until the next sync, which drops it and finds the mail in All Mail, it
+    is the message's one present row, so its vault copy reads as the server's (D9, invariant
+    3). The account is marked dirty too, as after any move."""
+    copy, moved = restored(gmail, place, view)
+    assert moved.how == "move"
+    assert moves[-1] == (place.name, view.name)
+    assert gmail.present_in(view.name) == list(moved.new_uids.values())
+    assert gmail.sweep() == (1, 1)
+    assert gmail.places() == [IN_VAULT, IN_VAULT]
+    gmail.sync()
+    assert gmail.present_in(view.name) == []
+    assert gmail.sweep() == (1, 0)
+    assert gmail.places() == [IN_VAULT, IN_VAULT]
+    assert {ALL_MAIL, view.name} <= gmail.lists_of(copy.gm_msgid)
+    assert into_a_view(moves) == []
+
+
+@pytest.mark.parametrize("place", [TRASH, SPAM], ids=["Trash", "Spam"])
+def test_a_sweep_that_ends_just_after_a_move_out_of_trash_or_spam_leaves_the_mail_on_the_server(
+    gmail: Gmail, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, place: MoveFolder
+) -> None:
+    """A sweep runs on a connection of its own while m moves a message out of Trash or Spam into
+    INBOX, as the TUI's live sweeps run beside its writes. The sweep's last round reads the
+    source folder's STATUS just before the move, so it sees nothing move, and completes after
+    the move is written down, clearing the dirty mark the move set. The row the move wrote in
+    INBOX's own folder is then what keeps the message on the server: without it, its vault copy
+    read as only copy, and was recorded gone, while Gmail had the mail (D9, invariant 3)."""
+    out = gmail.move(place, source=INBOX)
+    gmail.sync()
+    assert gmail.sweep() == (1, 0)
+    copy = gmail.copy_in(place.name, out.new_uids[1])
+    moved: list[Moved] = []
+    with (
+        closing(connect(tmp_path / "cache.db", CACHE)) as writing,
+        gmail.server.connect() as reader,
+    ):
+        real = reader.status
+
+        def status(name: str) -> FolderStatus:
+            found = real(name)
+            if name == place.name and not moved:  # Just after the sweep read its STATUS.
+                moved.append(move_messages(gmail.writer, writing, [copy], INBOX, source=place))
+            return found
+
+        monkeypatch.setattr(reader, "status", status)
+        assert sync_account(reader, gmail.cache, ACCOUNT).swept
+    assert moved
+    assert gmail.sweep() == (1, 0)  # The sweep cleared the dirty mark the move set.
+    assert gmail.places() == [IN_VAULT, IN_VAULT]
+    assert record_server_gone(gmail.cache, gmail.vault_db, ACCOUNT) == ServerGone()
+    gmail.sync()
+    assert gmail.places() == [IN_VAULT, IN_VAULT]
+
+
+@RESTORES
+def test_its_undo_puts_the_mail_back_from_the_views_folder(
+    gmail: Gmail, moves: list[tuple[str | None, str]], place: MoveFolder, view: MoveFolder
+) -> None:
+    """Its undo moves the mail out of the view's folder, by the UID the move's COPYUID gave it
+    there, back into Trash or Spam: never out of All Mail. Its row there is listed again, under
+    the UID it came back under, and the one in the view's folder is taken out."""
+    copy, moved = restored(gmail, place, view)
+    assert undo(gmail.writer, gmail.cache, moved.undo) == f"Moved it back to {place.name}."
+    assert moves[-1] == (view.name, place.name)
+    assert gmail.present_in(place.name) == [gmail.server._by_msgid[copy.gm_msgid].uids[place.name]]
+    assert gmail.present_in(view.name) == []
+    assert into_a_view(moves) == []
+
+
+@RESTORES
+def test_undo_never_moves_mail_out_of_all_mail_into_a_view(
+    gmail: Gmail, moves: list[tuple[str | None, str]], place: MoveFolder, view: MoveFolder
+) -> None:
+    """The row a move out of Trash or Spam wrote in a view's own folder is there until the next
+    sync, and a search finds it, listed in the view. m from it to All Mail is a real move, out
+    of the view's folder. Undoing it would move the mail back out of All Mail into the view,
+    which Gmail might take as a delete (D9, invariant 1), so the undo is refused, with nothing
+    sent, and says why."""
+    _, moved = restored(gmail, place, view)
+    (in_view,) = moved.new_uids.values()
+    archived = move_messages(
+        gmail.writer, gmail.cache, [gmail.copy_in(view.name, in_view)], ALL, source=view
+    )
+    assert moves[-1] == (view.name, ALL_MAIL)
+    gmail.server.calls.clear()
+    with pytest.raises(WriteRefused) as refused:
+        undo(gmail.writer, gmail.cache, archived.undo)
+    assert str(refused.value) == (
+        f"putting it back would move it out of [Gmail]/All Mail into {view.name}, which "
+        "mail-archive never does on Gmail; nothing was changed."
+    )
+    assert on_the_wire(gmail) == []
+    assert into_a_view(moves) == []
+
+
 # --- Only copy, in no case ----------------------------------------------------------------------
 
 
@@ -485,6 +932,38 @@ def _moved_into_starred_and_back(gmail: Gmail) -> None:
     undo(gmail.writer, gmail.cache, gmail.move(STARRED).undo)
 
 
+def _labeled_from_all_mail(gmail: Gmail) -> None:
+    gmail.move(RECEIPTS, source=ALL)
+
+
+def _labeled_from_all_mail_and_undone(gmail: Gmail) -> None:
+    undo(gmail.writer, gmail.cache, gmail.move(RECEIPTS, source=ALL).undo)
+
+
+def _starred_from_all_mail_and_undone(gmail: Gmail) -> None:
+    undo(gmail.writer, gmail.cache, gmail.move(STARRED, source=ALL).undo)
+
+
+def _labeled_from_all_mail_where_it_was_already(gmail: Gmail) -> None:
+    gmail.relabel(1, ["\\Inbox", "Receipts"])
+    gmail.move(RECEIPTS, source=ALL)
+
+
+def _deleted_before_the_label(gmail: Gmail) -> None:
+    gmail.server.expunge(ALL_MAIL, [1])
+    gmail.move(RECEIPTS, 1, 2, source=ALL)
+
+
+def _deleted_before_the_label_comes_off(gmail: Gmail) -> None:
+    done = gmail.move(RECEIPTS, source=ALL)
+    gmail.server.expunge(ALL_MAIL, [1])
+    undo(gmail.writer, gmail.cache, done.undo)
+
+
+def _trashed_from_all_mail_and_back(gmail: Gmail) -> None:
+    undo(gmail.writer, gmail.cache, gmail.move(TRASH, source=ALL).undo)
+
+
 SCENARIOS: dict[str, Callable[[Gmail], None]] = {
     "moved": _moved,
     "moved and undone": _moved_and_undone,
@@ -494,6 +973,13 @@ SCENARIOS: dict[str, Callable[[Gmail], None]] = {
     "deleted between the stores": _deleted_between_the_stores,
     "deleted before the undo": _deleted_before_the_undo,
     "into Starred and back": _moved_into_starred_and_back,
+    "labeled from All Mail": _labeled_from_all_mail,
+    "labeled from All Mail and undone": _labeled_from_all_mail_and_undone,
+    "starred from All Mail and undone": _starred_from_all_mail_and_undone,
+    "labeled from All Mail where it was already": _labeled_from_all_mail_where_it_was_already,
+    "deleted before the label": _deleted_before_the_label,
+    "deleted before the label comes off": _deleted_before_the_label_comes_off,
+    "trashed from All Mail and back": _trashed_from_all_mail_and_back,
 }
 
 
