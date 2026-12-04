@@ -835,8 +835,9 @@ def move_messages(
 
     Raises:
         ValueError: If ``copies`` is empty or names more than one folder.
-        WriteRefused: If the target is the folder they are in, or on Gmail, from All Mail, a
-            view the list shows all of them in already; the server can't move mail, it
+        WriteRefused: If the target is the folder they are in; on Gmail, a folder that is
+            neither a place nor a view, as one only the vault has, or from All Mail, a view
+            the list shows all of them in already; the server can't move mail, it
             renumbered the folder since the rows were read, it refused the write, or it took
             the command and moved nothing, as it answers for a UID that no longer names a
             message: a ``COPYUID`` naming none of them, or on Gmail, under CONDSTORE, label
@@ -854,6 +855,10 @@ def move_messages(
     by_label = gmail and not target.location and (in_all_mail or not here.location)
     if not by_label and (why := session.why_no_move()) is not None:
         raise WriteRefused(why)
+    if by_label and target.label is None and target.flag is None:
+        # No place and no view, as a folder only the vault has, so there is no label to add,
+        # and the source's coming off alone would leave the mail in no view at all.
+        raise WriteRefused(f"{target.name} isn't a label on the server, so nothing was changed.")
     if by_label and here.location:
         # From All Mail itself there is no view to leave, so nothing is taken away: All Mail
         # as the rows name it has no label or flag to take.

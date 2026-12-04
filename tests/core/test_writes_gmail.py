@@ -652,6 +652,27 @@ def test_m_from_all_mail_to_a_view_the_list_shows_it_in_already_sends_nothing(
     assert gmail.row(1)[:2] == (True, {"\\Inbox"})
 
 
+@pytest.mark.parametrize("source", [ALL, INBOX], ids=["from All Mail", "from INBOX"])
+def test_a_folder_that_is_no_label_on_the_server_is_refused_with_nothing_sent(
+    gmail: Gmail, source: MoveFolder
+) -> None:
+    """The picker lists the folders only the vault has, such as All Mail's old name after a
+    change of Gmail's language. Such a folder is no place and no view, so there is no label to
+    add, and m to it is refused before anything is sent: from All Mail, where only a SELECT
+    went out and the note was wrong, and from a view, where the store taking the view's label
+    away went out alone and the message left INBOX for no other view."""
+    old = MoveFolder("[Gmail]/Tous les messages")  # Only the vault's: no label, flag or use.
+    gmail.server.calls.clear()
+    with pytest.raises(WriteRefused) as refused:
+        gmail.move(old, source=source)
+    assert str(refused.value) == (
+        "[Gmail]/Tous les messages isn't a label on the server, so nothing was changed."
+    )
+    assert on_the_wire(gmail) == []
+    assert gmail.labels(1) == {"\\Inbox"}
+    assert gmail.row(1)[:2] == (True, {"\\Inbox"})
+
+
 def test_m_from_all_mail_leaves_out_a_message_the_list_shows_in_the_view_already(
     gmail: Gmail,
 ) -> None:

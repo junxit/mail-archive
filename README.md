@@ -325,7 +325,9 @@ The TUI:
     it, has no view to leave: `m` to one of those folders only adds its label, or for Starred
     its star, and takes none away, so the message stays in All Mail and every folder it was in.
     The note says it was labeled, and `u` takes that label off again. A message the list
-    already shows in that folder is left as it is, and the note says so. A label move is
+    already shows in that folder is left as it is, and the note says so. A folder only your
+    vault has, such as All Mail's old name after Gmail's language changed, is no label on
+    Gmail, so nothing can be moved to it there, and the note says so. A label move is
     written down only for mail the server reports it changed; for mail it reports no change
     for, as when another client deleted or relabeled it since the last sync, the note says the
     server changed nothing, and the list catches up at the next sync. Whether Gmail reports

@@ -4,3 +4,4 @@
 - Changed: README.md and docs/PLAN.md §5.6 say what `m` does on Gmail from All Mail (#233)
 - Fixed: on Gmail, a move out of Trash or Spam into a label view writes no row in the view's own folder, which no list read and each sync dropped (#233)
 - Fixed: on Gmail, an undo that would move mail out of All Mail into a label view is refused before anything is sent (D9) (#233)
+- Fixed: on Gmail, `m` to a folder only the vault has is refused with nothing sent; from a view it took the view's label away and added none (#233)

@@ -1160,8 +1160,10 @@ the table says; the note says the mail was labeled, not moved, and undo takes th
 and nothing else. A message whose row carries the label, or the flag, already, so that the
 view's list shows it, gets no store: the store would change nothing on it, and were Gmail to
 name it all the same, undo would take away a label it had before `m`. When that is every
-message, `m` is refused before anything is sent. Moves to Trash and Spam stay real moves, as
-`#` sends them, and so do moves out of them.
+message, `m` is refused before anything is sent. So is any label move to a folder that is
+neither a place nor a view, as one only the vault has, which the picker lists too: it has no
+label to add, and from a view the store taking the view's label away would go out alone.
+Moves to Trash and Spam stay real moves, as `#` sends them, and so do moves out of them.
 
 The rule rests on the server sending the untagged `FETCH` for what a `.SILENT` store changed,
 as Dovecot does; RFC 7162 requires it only of a store with `UNCHANGEDSINCE` (§3.1.3), and
