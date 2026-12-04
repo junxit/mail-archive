@@ -3,8 +3,10 @@ the moves a crash cut short. Every message comes from ``tests.messages``; none i
 
 import contextlib
 import errno
+import itertools
 import json
 import os
+import shutil
 import sqlite3
 import stat
 import threading
@@ -1356,6 +1358,525 @@ def test_a_move_flushes_what_it_changed_before_it_is_recorded(
     assert purging == [Flush(parent(copy.location), gone), Flush(BIN, {})]
 
 
+# --- Flushing what a purge or a clearing deleted (#201) ---------------------------------------
+
+
+#: Where the tests' copies of deleted mail would be in the vault.
+COPY_PATH = "Maildir/work/INBOX/cur/1-4:2,.eml"
+
+
+def crash_at_a_directorys_flush() -> Callable[[int], None]:
+    """Flush a file by its descriptor as ever, but die at the first directory flushed so: just
+    after _delete() deleted a file, before it flushed the directory the file was in."""
+    flush = vault_bin.full_fsync
+
+    def flushing(descriptor: int) -> None:
+        if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            raise Crash
+        flush(descriptor)
+
+    return flushing
+
+
+def cut_short_after_the_delete(
+    monkeypatch: pytest.MonkeyPatch,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    message_row: int,
+) -> vault_bin.Entry:
+    """Remove a row's file, due, and cut a purge of it short just after its delete, before the
+    directory its file was in is flushed.
+
+    Returns:
+        Its entry, as the purge marked it.
+    """
+    vault_bin.remove(vault, vault_db, message_row, now=NOW - RETENTION)
+    with monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "full_fsync", crash)  # _delete()'s, just after its delete.
+        with pytest.raises(Crash):
+            vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW)
+    (cut,) = [each for each in vault_bin.entries(vault_db) if each.message_row == message_row]
+    assert (cut.state, place(vault, cut.id, cut.path)) == (PURGING, "neither")
+    return cut
+
+
+def cut_short_clearing(
+    monkeypatch: pytest.MonkeyPatch, vault: Vault, vault_db: sqlite3.Connection, clearing: str
+) -> vault_bin.Entry:
+    """Cut the clearing of a copy short just after its delete, before the directory the copy
+    was in is flushed: put_bytes() clearing a copy that read back other bytes ("put-bytes"), or
+    a recovery clearing one a crash left part-written ("recovery").
+
+    Returns:
+        Its entry, as the crash left it.
+    """
+    data = note(4)
+    with monkeypatch.context() as patch:
+        if clearing == "put-bytes":
+            patch.setattr(vault_bin, "sha256_file", lambda path: "0" * 64)  # Other bytes.
+            patch.setattr(vault_bin, "full_fsync", crash_at_a_directorys_flush())
+        else:  # Dead once the copy is written, before it is kept or cleared.
+            patch.setattr(vault_bin, "_discard", lambda *args: None)
+            patch.setattr(vault_bin, "fsync_directory", crash)
+        with pytest.raises(Crash):
+            vault_bin.put_bytes(vault, vault_db, data, path=COPY_PATH)
+    if clearing == "recovery":
+        (written,) = [each for each in vault_bin.entries(vault_db) if each.written]
+        (vault.root / written.location).write_bytes(data[:10])  # Part-written.
+        with monkeypatch.context() as patch:
+            patch.setattr(vault_bin, "full_fsync", crash)  # _delete()'s, just after its delete.
+            with pytest.raises(Crash):
+                vault_bin.recover(vault, vault_db)
+    (cut,) = [each for each in vault_bin.entries(vault_db) if each.written]
+    assert (cut.state, place(vault, cut.id, cut.path)) == (MOVING, "neither")
+    return cut
+
+
+def test_a_purge_cut_short_after_its_delete_is_ended_once_its_directory_is_flushed(
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A purge cut short just after its delete, before it flushed the directory its file was
+    in, is ended by the next recovery only once that directory is flushed: the flush comes
+    before the transaction that drops the entry, so that no power cut after that can bring the
+    file back with no entry. While the flush fails, the entry waits as the crash left it
+    (acceptance criterion 1)."""
+    cut = cut_short_after_the_delete(monkeypatch, vault, vault_db, message_rows(vault_db)[0])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "fsync_directory", fail)
+        assert vault_bin.recover(vault, vault_db) == []
+    assert vault_bin.entries(vault_db) == [cut]
+
+    with flushes(vault, vault_db) as made:
+        assert vault_bin.recover(vault, vault_db) == [cut]
+
+    ending = {cut.id: (PURGING, "neither")}
+    assert made == [Flush(parent(cut.location), ending), Flush(BIN, {})]  # Then _prune()'s.
+    assert vault_bin.entries(vault_db) == []
+    assert not (vault.root / BIN / str(cut.id)).exists()
+    assert vault_bin.check(vault, vault_db).problems == 0
+
+
+@pytest.mark.parametrize("clearing", ["put-bytes", "recovery"])
+def test_a_copy_whose_clearing_was_cut_short_after_its_delete_is_forgotten_once_flushed(
+    clearing: str,
+    monkeypatch: pytest.MonkeyPatch,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A copy whose clearing was cut short just after its delete, before the directory it was
+    in was flushed, whether put_bytes() was clearing a copy that read back other bytes or a
+    recovery one a crash left part-written: the next recovery forgets its entry only once that
+    directory is flushed. While the flush fails, the entry waits as the crash left it
+    (acceptance criterion 2)."""
+    cut = cut_short_clearing(monkeypatch, vault, vault_db, clearing)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "fsync_directory", fail)
+        assert vault_bin.recover(vault, vault_db) == []
+    assert vault_bin.entries(vault_db) == [cut]
+
+    with flushes(vault, vault_db) as made:
+        assert vault_bin.recover(vault, vault_db) == [cut]
+
+    clearing_it = {cut.id: (MOVING, "neither")}
+    assert made == [Flush(parent(cut.location), clearing_it), Flush(BIN, {})]
+    assert vault_bin.entries(vault_db) == []
+    assert not (vault.root / BIN / str(cut.id)).exists()
+    assert vault_bin.check(vault, vault_db).problems == 0
+
+
+@pytest.mark.parametrize("then", ["purge", "removal", "restore"])
+def test_a_purge_whose_delete_cant_be_flushed_is_left_for_the_next_bin_operation(
+    then: str,
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A purge whose flush fails after its delete doesn't hold the entry again as if its file
+    were whole. It names the entry as one it couldn't purge, with the flush's reason, and leaves
+    it purging, as a crash just after the delete would: check() lists it for the next bin
+    operation to settle, and counts no problem. That operation, whichever it is, ends the purge
+    once the directory flushes, and deletes nothing (acceptance criterion 3)."""
+    first, second = message_rows(vault_db)[:2]
+    entry = vault_bin.remove(vault, vault_db, first, now=NOW - RETENTION)
+    with monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "full_fsync", fail)  # _delete()'s, after its delete.
+        report = vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW)
+
+    assert (report.purged, report.failed) == ([], [(entry, "the flush failed")])
+    (left,) = vault_bin.entries(vault_db)
+    assert (left.state, place(vault, left.id, left.path)) == (PURGING, "neither")
+    found = vault_bin.check(vault, vault_db)
+    assert (found.unsettled, found.missing, found.problems) == ([left], [], 0)
+    census = mail_files(vault)
+
+    with flushes(vault, vault_db) as made, monkeypatch.context() as patch:
+        patch.setattr(vault_bin.os, "unlink", crash)  # The one delete call: a tripwire.
+        if then == "purge":
+            assert vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW).purged == []
+        elif then == "removal":
+            vault_bin.remove(vault, vault_db, second, now=NOW)
+        else:
+            with pytest.raises(BinError, match="there is nothing to put back"):
+                vault_bin.restore(vault, vault_db, left.id)
+
+    ending = {left.id: (PURGING, "neither")}
+    assert made[:2] == [Flush(parent(left.location), ending), Flush(BIN, {})]
+    assert vault_bin.entry(vault_db, left.id) is None
+    assert not (vault.root / BIN / str(left.id)).exists()
+    assert mail_files(vault) == census  # A removal moves its file; nothing was deleted.
+
+
+@pytest.mark.parametrize("folder", ["missing", "a-file"])
+def test_a_restore_cut_short_before_its_folders_directory_was_made_is_settled(
+    folder: str,
+    monkeypatch: pytest.MonkeyPatch,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A copy of deleted mail from a folder the vault has no directory for, whose restore was
+    cut short before it made one: the recovery holds the entry again, flushing the bin's
+    directory and passing over the folder's, which isn't there (ENOENT) or whose name a file
+    has (ENOTDIR), so has no name in it to flush. check() lists the entry as one the next bin
+    operation settles, as that recovery does; without _flush()'s skip, it would stay restoring
+    (acceptance criterion 4)."""
+    entry = vault_bin.put_bytes(
+        vault, vault_db, note(4), path="Maildir/work/Elsewhere/cur/1-4:2,.eml", now=NOW
+    )
+    home = vault.root / entry.path
+    if folder == "a-file":  # A file has the name the folder's directory would take.
+        home.parent.parent.parent.mkdir(parents=True)
+        home.parent.parent.write_bytes(b"in the way")
+    with monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "_settle_now", lambda *args: None)  # Dead: nothing settles.
+        patch.setattr(vault_bin, "_make_directories", crash)  # Before it makes the directory.
+        with pytest.raises(Crash):
+            vault_bin.restore(vault, vault_db, entry.id)
+    (cut,) = vault_bin.entries(vault_db)
+    assert (cut.state, place(vault, cut.id, cut.path)) == (RESTORING, "bin")
+    assert not home.parent.is_dir()
+    found = vault_bin.check(vault, vault_db)
+    assert (found.unsettled, found.problems) == ([cut], 0)
+
+    with flushes(vault, vault_db) as made:
+        assert vault_bin.recover(vault, vault_db) == [cut]
+
+    assert made[-1] == Flush(parent(cut.location), {cut.id: (RESTORING, "bin")})
+    assert vault_bin.entries(vault_db) == [entry]
+    assert (vault.root / entry.location).read_bytes() == note(4)
+
+
+@pytest.mark.parametrize("cut", ["purge", "clearing", "unflushed"])
+def test_ending_what_a_delete_left_deletes_nothing_in_the_vault(
+    cut: str,
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """Recovery ends a purge cut short after its delete, forgets a copy whose clearing was cut
+    short after its delete, and ends a purge whose delete couldn't be flushed, each once it has
+    flushed the directory the file was deleted from, and deletes nothing: every message file in
+    the vault, the bin's and a tripwire no row records included, is there after as before, as
+    #174's census shows of what else it settles (acceptance criterion 5, D9 invariant 5)."""
+    first, second, third = message_rows(vault_db)
+    tripwire = file_of(vault, vault_db, third).parent / "1700000001-99:2,S.eml"
+    tripwire.write_bytes(note(9))  # No row records it: nothing here may touch it.
+    kept = vault_bin.remove(vault, vault_db, second, now=NOW)  # Held, and not due.
+    if cut == "purge":
+        settling = cut_short_after_the_delete(monkeypatch, vault, vault_db, first)
+    elif cut == "clearing":
+        settling = cut_short_clearing(monkeypatch, vault, vault_db, "put-bytes")
+    else:
+        vault_bin.remove(vault, vault_db, first, now=NOW - RETENTION)
+        with monkeypatch.context() as patch:
+            patch.setattr(vault_bin, "full_fsync", fail)  # _delete()'s, after its delete.
+            assert vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW).failed
+        (settling,) = [each for each in vault_bin.entries(vault_db) if each.state == PURGING]
+    before = mail_files(vault)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(vault_bin.os, "unlink", crash)  # The one delete call: a tripwire.
+        assert vault_bin.recover(vault, vault_db) == [settling]
+
+    assert mail_files(vault) == before
+    assert tripwire.read_bytes() == note(9)
+    assert vault_bin.entries(vault_db) == [kept]
+    assert vault_bin.check(vault, vault_db).problems == 0
+
+
+#: How many entries the test of what flushes cost purges and ends: what it shows is per entry.
+MANY = 5
+
+
+def test_a_purge_flushes_what_it_did_and_a_recovery_one_more_directory_an_entry(
+    vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """What #201 costs in flushes. A purge of many entries makes those it made before: each
+    entry's directory once, after its delete, then .bin/ once the entry's directories are gone,
+    2 an entry. A recovery that ends cut-short purges whose files had gone flushes each one's
+    directory first, then .bin/ as before: 2 an entry, where it made 1. A purge marks one entry
+    at a time, so a crash leaves at most one such entry for a recovery to end."""
+
+    def copies() -> list[vault_bin.Entry]:
+        return [
+            vault_bin.put_bytes(
+                vault, vault_db, note(number), path=f"Maildir/work/INBOX/cur/1-{number}:2,.eml"
+            )
+            for number in range(MANY)
+        ]
+
+    def each_once_then_bin(entries: list[vault_bin.Entry]) -> Counter[str]:
+        return Counter([*(parent(each.location) for each in entries), *[BIN] * len(entries)])
+
+    purged = copies()
+    with flushes(vault, vault_db) as purging:
+        report = vault_bin.purge(vault, vault_db, older_than=timedelta(0))
+    assert len(report.purged) == MANY
+    assert Counter(each.path for each in purging) == each_once_then_bin(purged)
+
+    ended = copies()
+    with transaction(vault_db):
+        vault_db.execute("UPDATE bin SET state = 'purging'")
+    for each in ended:  # Each purge cut short just after its delete.
+        (vault.root / each.location).unlink()
+    with flushes(vault, vault_db) as ending:
+        assert len(vault_bin.recover(vault, vault_db)) == MANY
+    assert Counter(each.path for each in ending) == each_once_then_bin(ended)
+    assert vault_bin.entries(vault_db) == []
+
+
+@dataclass(frozen=True)
+class Deleted:
+    """A delete the bin made, which lasts only once a flush of its directory makes it last.
+
+    Attributes:
+        directory: The directory it was made in.
+        identity: That directory's device and inode, by which a flush is matched to it.
+        name: What was deleted there.
+        data: A file's bytes, or None for a directory.
+    """
+
+    directory: Path
+    identity: tuple[int, int]
+    name: str
+    data: bytes | None
+
+
+#: What can befall a flush (:class:`Disk`).
+BEFORE, AFTER, FAIL = "a crash just before it", "a crash just after it", "it failing"
+
+
+class Disk:
+    """The disk under the bin, on which a test plays crashes, failed flushes and power cuts.
+
+    The flushes the bin makes, through fsync_directory() and full_fsync() where core/bin.py
+    imports them, are counted from 0, and :meth:`arm` puts a crash just before one of them, a
+    crash just after it, or its failing as on a failing disk. Each delete the bin makes through a
+    directory's descriptor, as _delete() and _prune() make theirs, is kept until a flush of that
+    directory makes it last, and :meth:`cut` plays a power cut: each delete no flush has made
+    last comes undone, the latest first, a directory back empty and a file with its bytes,
+    unless the directory it was in is gone for good. Writes and renames last as they are made,
+    and nothing is flushed for real: this tells only whether the bin flushes a delete before it
+    records it.
+
+    Attributes:
+        flushes: How many flushes the bin has made since :meth:`arm`.
+    """
+
+    def __init__(self, vault: Vault, patch: pytest.MonkeyPatch) -> None:
+        """Watch the bin's flushes and deletes on a vault, until the patch is undone."""
+        self.flushes = 0
+        self._fault: tuple[int, str] | None = None
+        self._vault = vault
+        self._deleted: list[Deleted] = []
+        unlink, rmdir = os.unlink, os.rmdir
+
+        def by_path(path: Path) -> None:
+            os.close(os.open(path, os.O_RDONLY))  # Fails as fsync_directory() would.
+            self._flush(os.stat(path))
+
+        def deleting(path: str, *, dir_fd: int | None = None) -> None:
+            data = self._read(path, dir_fd) if dir_fd is not None else None
+            unlink(path, dir_fd=dir_fd)
+            if dir_fd is not None:
+                self._note(path, dir_fd, data)
+
+        def removing(path: str, *, dir_fd: int | None = None) -> None:
+            rmdir(path, dir_fd=dir_fd)
+            if dir_fd is not None:
+                self._note(path, dir_fd, None)
+
+        patch.setattr(vault_bin, "fsync_directory", by_path)
+        patch.setattr(vault_bin, "full_fsync", lambda number: self._flush(os.fstat(number)))
+        patch.setattr(vault_bin.os, "unlink", deleting)
+        patch.setattr(vault_bin.os, "rmdir", removing)
+
+    @property
+    def unlasting(self) -> bool:
+        """Whether a power cut now would undo a delete: one no flush has made last, in a
+        directory that is there. Undoing one brings back only what was in it."""
+        return any(each.directory.is_dir() for each in self._deleted)
+
+    def arm(self, fault: tuple[int, str] | None) -> None:
+        """Count the flushes from 0 again, and put a fault at one of them, or none."""
+        self.flushes, self._fault = 0, fault
+
+    def cut(self) -> None:
+        """Cut the power: undo each delete no flush has made last, the latest first."""
+        for each in reversed(self._deleted):
+            if each.directory.is_dir():  # Else it is gone for good, and all that was in it.
+                if each.data is None:
+                    (each.directory / each.name).mkdir()
+                else:
+                    (each.directory / each.name).write_bytes(each.data)
+        self._deleted.clear()
+
+    def _flush(self, found: os.stat_result) -> None:
+        """Flush what ``found`` says, or befall the fault armed for this flush."""
+        index, self.flushes = self.flushes, self.flushes + 1
+        if self._fault == (index, FAIL):
+            raise OSError(errno.EIO, "the flush failed")
+        if self._fault == (index, BEFORE):
+            raise Crash
+        if stat.S_ISDIR(found.st_mode):
+            made = (found.st_dev, found.st_ino)
+            self._deleted = [each for each in self._deleted if each.identity != made]
+        if self._fault == (index, AFTER):
+            raise Crash
+
+    @staticmethod
+    def _read(name: str, directory: int) -> bytes:
+        """Read a file about to be deleted, by its name in a directory."""
+        with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory), "rb") as file:
+            return file.read()
+
+    def _note(self, name: str, directory: int, data: bytes | None) -> None:
+        """Keep a delete made in a directory, which no flush has made last yet."""
+        found = os.fstat(directory)
+        (path,) = [
+            each
+            for each in (self._vault.root, *self._vault.root.rglob("*"))
+            if os.path.samestat(each.lstat(), found)
+        ]
+        self._deleted.append(Deleted(path, (found.st_dev, found.st_ino), name, data))
+
+
+#: A fault at a flush, by the flush's count and what befalls it, or None for none; and whether
+#: a power cut comes with it.
+type Fault = tuple[tuple[int, str] | None, bool]
+
+
+def at_each_flush(count: int, *befalling: str) -> list[tuple[int, str] | None]:
+    """No fault, then each of some faults at each of a run's flushes."""
+    return [None, *((index, what) for index in range(count) for what in befalling)]
+
+
+def said(fault: Fault) -> str:
+    """Say what a fault is, for a failure's message."""
+    where, cut = fault
+    what = "no fault" if where is None else f"{where[1]} at flush {where[0]}"
+    return f"{what}{', and a power cut' if cut else ''}"
+
+
+@dataclass(frozen=True)
+class Ran:
+    """What a run of the oracle below found.
+
+    Attributes:
+        flushes: How many flushes the delete, then the first recovery, made.
+        unlasting: Whether a power cut just after each would have undone a delete.
+        held: Whether the entry was held, with its file whole, at the end, rather than gone.
+    """
+
+    flushes: list[int]
+    unlasting: list[bool]
+    held: bool
+
+
+@pytest.mark.parametrize("deleting", ["purge", "clearing"])
+def test_a_crash_or_a_power_cut_at_any_flush_leaves_what_recovery_settles(
+    deleting: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An oracle (#201). A purge, or a recovery's clearing of a copy a crash left part-written,
+    meets a crash just before or just after one of its flushes, or that flush failing; then the
+    recovery of the next bin operation meets a crash just before or just after one of its own;
+    and each crash is a power cut too, or isn't, the cut undoing every delete no flush had made
+    last (:class:`Disk`). After each, check() finds no problem: the entry and its file agree, or
+    the entry is one the next bin operation settles. After a last recovery, the entry is gone
+    with its file, or held with its file whole. A power cut that would undo nothing is left
+    out, as the same as none."""
+    template = open_vault(tmp_path / "template", create=True)
+    with contextlib.closing(template.open_db()) as vault_db:
+        if deleting == "purge":  # An entry, due.
+            vault_bin.put_bytes(template, vault_db, note(4), path=COPY_PATH, now=NOW - RETENTION)
+        else:  # A copy, part-written when a crash cut it short; recovery clears it.
+            with monkeypatch.context() as patch:
+                patch.setattr(vault_bin, "_discard", lambda *args: None)
+                patch.setattr(vault_bin, "fsync_directory", crash)
+                with pytest.raises(Crash):
+                    vault_bin.put_bytes(template, vault_db, note(4), path=COPY_PATH)
+            (copy,) = vault_bin.entries(vault_db)
+            (template.root / copy.location).write_bytes(note(4)[:10])
+    runs = itertools.count()
+
+    def run(first: Fault, second: Fault) -> Ran:
+        """On a copy of the template, delete meeting the first fault, then recover meeting the
+        second, then recover once more, checking after each."""
+        root = tmp_path / str(next(runs))
+        shutil.copytree(template.root, root, symlinks=True)
+        vault, flushes, unlasting = open_vault(root), [], []
+        case = f"{deleting} with {said(first)}, then a recovery with {said(second)}"
+        with contextlib.closing(vault.open_db()) as vault_db, monkeypatch.context() as patch:
+            vault_db.execute("PRAGMA synchronous = OFF")  # No power is cut for real here.
+            disk = Disk(vault, patch)
+            for step, (fault, cut) in enumerate((first, second)):
+                disk.arm(fault)
+                with contextlib.suppress(Crash):
+                    if step == 0 and deleting == "purge":
+                        vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW)
+                    else:
+                        vault_bin.recover(vault, vault_db)
+                flushes.append(disk.flushes)
+                unlasting.append(disk.unlasting)
+                if cut:
+                    disk.cut()
+                found = vault_bin.check(vault, vault_db)
+                assert found.problems == 0, f"{case}: after step {step + 1}, {found}"
+            disk.arm(None)
+            vault_bin.recover(vault, vault_db)
+            found = vault_bin.check(vault, vault_db)
+            assert (found.unsettled, found.problems) == ([], 0), f"{case}: at the end, {found}"
+            assert {each.state for each in found.entries} <= {HELD}, case
+        return Ran(flushes, unlasting, bool(found.entries))
+
+    endings = []
+    for first_fault in at_each_flush(2, BEFORE, AFTER, FAIL):  # Its directory's, then .bin/'s.
+        uncut = run((first_fault, False), (None, False))
+        if first_fault is None:  # Each flush the delete makes has its faults.
+            assert uncut.flushes[0] == 2
+        firsts = [(first_fault, False)]
+        if uncut.unlasting[0]:
+            firsts.append((first_fault, True))
+        for first in firsts:
+            then = run(first, (None, False)) if first[1] else uncut
+            endings.append(then.held)
+            for second_fault in at_each_flush(then.flushes[1], BEFORE, AFTER)[1:]:
+                second = run(first, (second_fault, False))
+                endings.append(second.held)
+                if second.unlasting[1]:
+                    endings.append(run(first, (second_fault, True)).held)
+    # Every outcome is seen: a part-written copy is never kept, and a purge's file comes back
+    # whole, to be held, only after a power cut undid its delete.
+    assert set(endings) == ({False, True} if deleting == "purge" else {False})
+    assert len(endings) >= 20
+
+
 # --- doctor and rebuild-index -----------------------------------------------------------------
 
 
@@ -1571,7 +2092,17 @@ def cut_short_copy(
 @pytest.mark.parametrize("where", ["vault", "bin"])
 @pytest.mark.parametrize(
     "move",
-    ["removal-before", "removal", "restore-before", "restore", "purge", "copy", "copy-partial"],
+    [
+        "removal-before",
+        "removal",
+        "restore-before",
+        "restore",
+        "purge",
+        "purge-deleted",
+        "copy",
+        "copy-partial",
+        "copy-deleted",
+    ],
 )
 def test_check_says_an_entry_cant_be_looked_at_just_when_recovery_leaves_it(
     move: str,
@@ -1585,16 +2116,19 @@ def test_check_says_an_entry_cant_be_looked_at_just_when_recovery_leaves_it(
     """An oracle: whatever move, purge or copy a crash cut short, and whichever cur/ of its this
     user may not search, or may search but not read, check() counts the entry as one that can't
     be looked at exactly when the recovery of the next bin operation leaves it as it is, and
-    lists it as unsettled, no problem, when that recovery settles it (#149). A purge, and a
-    removal undone before its rename, flush nothing, so a cur/ that can't be read doesn't stop
-    them; a purge and a copy need nothing of the vault's folder."""
+    lists it as unsettled, no problem, when that recovery settles it (#149). A purge held back,
+    and a removal undone before its rename, flush nothing, so a cur/ that can't be read doesn't
+    stop them; a purge, or a copy's clearing, cut short after its delete flushes the bin's cur/
+    it deleted from first (#201); a purge and a copy need nothing of the vault's folder."""
     row = message_rows(vault_db)[0]
-    if move == "purge":
+    if move.startswith("purge"):
         cut = cut_short_purge(monkeypatch, vault, vault_db, row)
     elif move.startswith("copy"):
-        cut = cut_short_copy(monkeypatch, vault, vault_db, whole=move == "copy")
+        cut = cut_short_copy(monkeypatch, vault, vault_db, whole=move != "copy-partial")
     else:
         cut = cut_short(monkeypatch, vault, vault_db, row, move)
+    if move.endswith("-deleted"):  # Cut short just after the delete, before its flush.
+        (vault.root / cut.location).unlink()
     directory = (vault.root / (cut.path if where == "vault" else cut.location)).parent
 
     with out_of_sight(directory, mode):
@@ -1612,10 +2146,12 @@ def test_check_says_an_entry_cant_be_looked_at_just_when_recovery_leaves_it(
     expected = {
         ("purge", "vault"): True,
         ("purge", "bin"): mode == 0o300,
+        ("purge-deleted", "vault"): True,  # Its bin's cur/ is flushed, so it must open (#201).
         ("removal-before", "vault"): mode == 0o300,
         ("removal-before", "bin"): mode == 0o300,
         ("copy", "vault"): True,
         ("copy-partial", "vault"): True,
+        ("copy-deleted", "vault"): True,
     }
     assert bool(settled) == expected.get((move, where), False)
 

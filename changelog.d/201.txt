@@ -1,0 +1,2 @@
+- Fixed: the next bin operation flushes the directory a cut-short purge or clearing deleted a file from before it records the delete, so no power cut brings it back (#201)
+- Fixed: a purge whose delete can't be flushed leaves its entry mid-purge, for the next bin operation to settle, instead of holding it as if its file were whole (#201)
