@@ -154,6 +154,7 @@ async def test_a_dropped_connection_comes_back_without_a_key_or_duplicate_rows(
     app = live_app(demo)
     async with app.run_test(size=SIZE) as pilot:
         await started(pilot, app)
+        await settle(pilot)  # The list reads the first sync's new mail once its job ends (#245).
         assert app.folder is not None
         server = demo.servers[app.folder.account]
         rows = app.query_one(MessageList).rows
@@ -750,11 +751,16 @@ async def test_watchers_leave_the_pool_its_threads_however_many_accounts(
         await pilot.press("ctrl+r")
         await until(lambda: "sync" not in app.jobs, "ctrl+r's sync")
         assert "Synced extra-3: nothing changed." in notes(app)
+        # A message the reader hasn't opened, so that it is fetched now, among the rows as the
+        # read after the sync leaves them: not the cursor's, which the reader opened as the app
+        # started, and opens again from the cache if a read finds its row changed (#245).
+        await settle(pilot)
         messages, reader = app.query_one(MessageList), app.query_one(ReaderPane)
         index = next(
             n
             for n in range(messages.rows)
-            if (row := messages.row_at(n)) is not None
+            if n != messages.cursor
+            and (row := messages.row_at(n)) is not None
             and row.messages == 1
             and row.kind == SERVER
             and row.state.place is Place.SERVER_ONLY

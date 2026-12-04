@@ -240,7 +240,9 @@ def test_explorer(demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool]) 
 
     async def explore(pilot: Pilot[None]) -> None:
         await settle(pilot)
-        await pilot.press("v", "enter")
+        await pilot.press("v")
+        await settle(pilot)  # The years read, for enter to open the newest (#245).
+        await pilot.press("enter")
         await settle(pilot)
 
     assert snap_compare(app_on(demo_mailbox), terminal_size=SIZE, run_before=explore)

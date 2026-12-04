@@ -486,9 +486,9 @@ def temporary_demo(*, size: int = DEFAULT_SIZE, seed: int = DEFAULT_SEED) -> Ite
     ``SystemExit(128 + signal)``, 143 or 129, as a shell reports a process they ended. A second
     SIGTERM ends the run at once, as it would without the demo; a second SIGHUP, which zsh
     sends on its own as its terminal closes, is ignored; and a signal whose exit Python can't
-    raise, as in a weakref callback, ends the run at once. A signal that is ignored, as under
-    ``nohup``, or handled already, is left so, and the handlers come back when the block ends
-    (:data:`CLEANUP_SIGNALS`).
+    raise, as in a weakref callback, removes the directory and ends the run at once. A signal
+    that is ignored, as under ``nohup``, or handled already, is left so, and the handlers come
+    back when the block ends (:data:`CLEANUP_SIGNALS`).
 
     A run that a signal ends at once, as SIGKILL does, can't remove its directory, so the
     directory records its owner's PID in :data:`OWNER_FILE`, and each temporary demo first
@@ -508,7 +508,14 @@ def temporary_demo(*, size: int = DEFAULT_SIZE, seed: int = DEFAULT_SEED) -> Ite
     """
     check_size(size)
     temporary = Path(tempfile.gettempdir())
-    with _exiting_on(CLEANUP_SIGNALS):
+    root: Path | None = None
+
+    def remove_root() -> None:
+        # What the finally does, for a signal whose exit can't be raised to reach it.
+        if root is not None:
+            _remove(root)
+
+    with _exiting_on(CLEANUP_SIGNALS, remove_root):
         # With the handlers in place, so that a signal during the sweep ends the run as one
         # later would; what it cuts short keeps its owner file for the next sweep.
         remove_stale_demos(temporary)
@@ -517,7 +524,6 @@ def temporary_demo(*, size: int = DEFAULT_SIZE, seed: int = DEFAULT_SEED) -> Ite
         # are held inside it, as a handler can raise before that call returns, and the finally
         # must still let them through.
         held = signal.pthread_sigmask(signal.SIG_BLOCK, set())  # Only reads the mask.
-        root: Path | None = None
         try:
             signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, *CLEANUP_SIGNALS})
             root = Path(tempfile.mkdtemp(prefix=TEMPORARY_PREFIX, dir=temporary))
@@ -622,7 +628,7 @@ def _running(pid: int) -> bool:
 
 
 @contextmanager
-def _exiting_on(signals: Iterable[signal.Signals]) -> Iterator[None]:
+def _exiting_on(signals: Iterable[signal.Signals], cleanup: Callable[[], object]) -> Iterator[None]:
     """Make some signals raise ``SystemExit(128 + signal)`` while a block runs.
 
     Only a signal whose default action would end the process at once is changed: one that is
@@ -631,11 +637,14 @@ def _exiting_on(signals: Iterable[signal.Signals]) -> Iterator[None]:
 
     Python can't raise an exception out of a weakref callback or ``__del__``: it reports one
     raised there as ignored, through ``sys.unraisablehook``, and goes on. So while the handlers
-    are in place, that hook puts the signal's default back and sends it again, and the run ends
-    at once rather than carry on (:func:`_exit_on_signal`).
+    are in place, that hook runs ``cleanup``, which the block's ``finally`` blocks can't now,
+    then puts the signal's default back and sends it again, and the run ends at once rather
+    than carry on (:func:`_exit_on_signal`).
 
     Args:
         signals: The signals.
+        cleanup: What must happen before such a signal ends the run: the demo's, removing its
+            directory.
 
     Yields:
         Nothing; the handlers are in place until the block ends.
@@ -647,7 +656,7 @@ def _exiting_on(signals: Iterable[signal.Signals]) -> Iterator[None]:
                 signal.signal(signum, _exit_on_signal)
                 replaced[signum] = signal.SIG_DFL
     previous = sys.unraisablehook
-    hook = _signal_unless_raised(previous) if replaced else None
+    hook = _signal_unless_raised(previous, cleanup) if replaced else None
     if hook is not None:
         sys.unraisablehook = hook
     try:
@@ -697,13 +706,14 @@ def _exit_on_signal(signum: int, frame: FrameType | None) -> NoReturn:
 
 
 def _signal_unless_raised(
-    previous: Callable[[sys.UnraisableHookArgs], object],
+    previous: Callable[[sys.UnraisableHookArgs], object], cleanup: Callable[[], object]
 ) -> Callable[[sys.UnraisableHookArgs], None]:
     """Wrap ``sys.unraisablehook``, so that a signal's exit that Python couldn't raise, as in a
-    weakref callback or ``__del__``, still ends the run.
+    weakref callback or ``__del__``, still ends the run, once ``cleanup`` has run.
 
     Args:
         previous: The hook to pass every other exception to.
+        cleanup: What must happen first, as the ``finally`` blocks the exit skips would have.
 
     Returns:
         The hook.
@@ -711,10 +721,17 @@ def _signal_unless_raised(
 
     def hook(unraisable: sys.UnraisableHookArgs) -> None:
         if isinstance(unraisable.exc_value, _SignalExit):
-            # With its default back, which its handler may have left ignored, as for SIGHUP,
-            # the signal ends the run at once.
-            signal.signal(unraisable.exc_value.signum, signal.SIG_DFL)
-            signal.raise_signal(unraisable.exc_value.signum)
+            signum = unraisable.exc_value.signum
+            try:
+                # As in the finally it stands for: a second SIGTERM meanwhile ends the run at
+                # once, a second SIGHUP is ignored, and Ctrl-C or the other signal is raised
+                # once the removal has finished, to be dropped here.
+                cleanup()
+            finally:
+                # With its default back, which its handler may have left ignored, as for
+                # SIGHUP, the signal ends the run at once.
+                signal.signal(signum, signal.SIG_DFL)
+                signal.raise_signal(signum)
         previous(unraisable)
 
     return hook

@@ -12,10 +12,12 @@ Confirmations take ``Enter`` at once in these tests, rather than after
 from pathlib import Path
 
 import pytest
+from textual.notifications import Notification, Notifications
 
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui import screens
 from tests.conftest import copy_demo
+from tests.tui.helpers import KEPT
 
 
 @pytest.fixture(autouse=True)
@@ -23,6 +25,18 @@ def prompt_confirmations(monkeypatch: pytest.MonkeyPatch) -> None:
     """Confirmations take Enter at once, as a person who read them would press it; the test of
     keys typed ahead puts the delay back."""
     monkeypatch.setattr(screens, "CONFIRM_DELAY", 0.0)
+
+
+@pytest.fixture(autouse=True)
+def kept_notifications(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep each notification as the app takes it, for :func:`tests.tui.helpers.said` (#245)."""
+    add = Notifications.add
+
+    def keep(notifications: Notifications, notification: Notification) -> Notifications:
+        KEPT.setdefault(notifications, []).append(notification)
+        return add(notifications, notification)
+
+    monkeypatch.setattr(Notifications, "add", keep)
 
 
 @pytest.fixture

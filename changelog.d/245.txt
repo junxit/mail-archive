@@ -1,0 +1,8 @@
+- Fixed: a demo run that handles a SIGTERM or SIGHUP inside a finalizer, where its exit can't be raised, removes the demo's directory before it ends (#245)
+- Added: the signal test's case of a handler run inside a finalizer, and its failure lists all the run left, to tell a whole directory from a part (#245)
+- Fixed: the 50 ms handler test waits for the search to be drawn, not for e's archive, which can outlast a settle under load (#245)
+- Fixed: the dropped-connection test counts the list's rows once it has read the first sync's new mail, not as that sync's job ends (#245)
+- Fixed: the watchers' pool test opens a message the reader hasn't opened, not the cursor's, which it may have opened as the app started (#245)
+- Fixed: the archive-logins test counts personal's logins once the reader has opened its first message, which can be new mail it must fetch (#245)
+- Fixed: four Explorer tests, its snapshot among them, press each key once the level it acts on is read, rather than all at once (#245)
+- Fixed: the actions tests' notes() reads each notification the app took, kept as it came, not only those whose timeout hasn't passed (#245)

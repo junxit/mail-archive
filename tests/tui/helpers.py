@@ -4,13 +4,18 @@ for it and read its screen."""
 import dataclasses
 from datetime import UTC, datetime
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
+from textual.notifications import Notification, Notifications
 from textual.pilot import Pilot
 
 from mail_archive.backends import Backends
 from mail_archive.config import Config, load_config
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui.app import MailArchiveApp
+from mail_archive.tui.widgets.explorer import ExplorerTree
+from mail_archive.tui.widgets.message_list import MessageList
+from mail_archive.tui.widgets.reader import ReaderPane
 
 #: The tests' clock: the day after the demo's newest mail, so dates read "Yesterday" and so on
 #: the same way on every run.
@@ -80,22 +85,44 @@ def add_keys(demo: DemoMailbox, lines: str) -> None:
     path.write_text(path.read_text() + f"\n[keys]\n{lines}\n")
 
 
-async def settle(pilot: Pilot[None], *, seconds: float = 10.0) -> None:
+async def settle(pilot: Pilot[None], *, seconds: float = 10.0, jobs: bool = True) -> None:
     """Wait until the app has read and drawn all it was asked to.
+
+    Args:
+        pilot: The app's pilot.
+        seconds: How long to wait at most, so that a test that hangs fails.
+        jobs: Wait for the jobs too, such as an archive; False waits only for what the screen
+            reads and draws while a job works on, which can take longer than ``seconds``.
 
     Raises:
         AssertionError: If it hasn't within ``seconds``.
     """
     app = pilot.app
     assert isinstance(app, MailArchiveApp)
+    done = (lambda: app.settled) if jobs else (lambda: drawn(app))
     steps = int(seconds / 0.01)
     for _ in range(steps):
         await pilot.pause(0.01)
-        if app.settled and laid_out(app):
+        if done() and laid_out(app):
             await pilot.pause()
-            if app.settled and laid_out(app):
+            if done() and laid_out(app):
                 return
     raise AssertionError("the app never settled")
+
+
+def drawn(app: MailArchiveApp) -> bool:
+    """Whether the app has read and drawn all it was asked to, while its jobs may work on:
+    :attr:`MailArchiveApp.settled` with the jobs' workers left out. Its conditions follow that
+    property's, and must change with them."""
+    if not app.data.idle or app.query_one(MessageList).busy:
+        return False
+    if app.query_one(ExplorerTree).busy or app.query_one(ReaderPane).placing:
+        return False
+    return not any(
+        worker.is_running
+        for worker in app.workers
+        if worker.name != "mail-data" and not worker.name.startswith("job:")
+    )
 
 
 def laid_out(app: MailArchiveApp) -> bool:
@@ -110,6 +137,17 @@ def laid_out(app: MailArchiveApp) -> bool:
         or screen._recompose_required
         or screen._dirty_widgets
     )
+
+
+#: Each notification every app has taken, oldest first, by the app's collection of them, as
+#: tests/tui/conftest.py keeps them: Textual drops one from that collection once its timeout is
+#: over, which a test's read of it can come after on a loaded machine (#245).
+KEPT: WeakKeyDictionary[Notifications, list[Notification]] = WeakKeyDictionary()
+
+
+def said(app: MailArchiveApp) -> list[str]:
+    """What the app's notifications have said, oldest first, those whose time is over too."""
+    return [notification.message for notification in KEPT.get(app._notifications, [])]
 
 
 def screen_text(app: MailArchiveApp) -> list[str]:
