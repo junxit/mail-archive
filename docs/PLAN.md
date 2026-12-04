@@ -1021,9 +1021,12 @@ take an `ImapSession`, can't reach one: nothing automatic writes. Its connection
 wire guard with a second allowlist (`imap_guard.WRITE_COMMANDS`): a read-write `SELECT`,
 `APPEND`, `UID STORE`, `UID MOVE`, `UID COPY` and `UID EXPUNGE`, and nothing else. A plain
 `EXPUNGE`, `CLOSE`, which expunges a folder as it closes, and `STORE`, `COPY` or `MOVE` by
-sequence number stay refused, so invariant 2 holds at the wire rather than by convention; a
-`FETCH` is checked the same way on either allowlist, so not even this session marks mail read
-as a side effect of reading it. `tests/core/test_read_only_sessions.py` is the second half of
+sequence number stay refused. So does a UID write whose set leaves the server to pick the UIDs
+(#177): one that holds `*`, the folder's last UID, or is `$`, a search result the server saved
+(RFC 5182), since `UID EXPUNGE 1:*` would be a plain `EXPUNGE`; and one whose set the guard
+can't read. So invariant 2 holds at the wire rather than by convention; a `FETCH` is checked
+the same way on either allowlist, so not even this session marks mail read as a side effect of
+reading it. `tests/core/test_read_only_sessions.py` is the second half of
 the check, a tripwire of its own (#178). The modules sync, archiving, the watchers and the
 reader's foreground connection run in, and those that choose their sessions' openers
 (`tui/live.py`, `tui/app.py`), never name the writable session or its factories, nor look up a

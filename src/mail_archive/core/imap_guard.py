@@ -26,14 +26,19 @@ guard doesn't know.
 
 **The write allowlist** (:data:`WRITE_COMMANDS`) is what #9's writable session gets: the
 read-only allowlist, plus ``SELECT``, ``APPEND``, ``UID STORE``, ``UID MOVE``, ``UID COPY`` and
-``UID EXPUNGE``. Everything else stays refused, and three refusals matter (D9, invariant 2):
+``UID EXPUNGE``. Everything else stays refused, and four refusals matter (D9, invariant 2):
 
 - a plain ``EXPUNGE``, which would remove every message flagged ``\\Deleted`` rather than the
   UIDs named, so the app can never send one;
 - ``CLOSE``, which expunges a read-write folder as it closes, so the writable session leaves a
   folder open rather than close it;
 - a plain ``STORE``, ``COPY`` or ``MOVE``, which take sequence numbers that another client's
-  expunge can shift under them, so every write is UID-scoped.
+  expunge can shift under them, so every write is UID-scoped;
+- a ``UID STORE``, ``UID MOVE``, ``UID COPY`` or ``UID EXPUNGE`` whose UID set doesn't name its
+  UIDs: one that holds ``*``, which the server reads as the folder's last UID, or is ``$``, a
+  search result the server saved (RFC 5182). Either way the server picks the UIDs, up to every
+  message in the folder, so ``UID EXPUNGE 1:*`` would be a plain ``EXPUNGE``. A set the guard
+  can't read is refused too.
 
 A ``FETCH`` is checked the same way on either allowlist, so not even the writable session marks
 mail read as a side effect of reading it: ``\\Seen`` is set by its own ``UID STORE`` (D21).
@@ -69,7 +74,8 @@ class ReadOnlyViolation(Exception):
 
     On a read-only connection that is something that could change the server. On the writable
     connection (#9) it is a command outside the write allowlist, such as a plain ``EXPUNGE``,
-    ``CLOSE`` or a ``STORE`` by sequence number.
+    ``CLOSE`` or a ``STORE`` by sequence number, or a UID-scoped write whose set leaves the
+    server to pick the UIDs, such as ``UID EXPUNGE 1:*``.
 
     Either way it means a bug in the code that sent it, never a server's doing. It is not an
     :class:`~mail_archive.core.imap.ImapError`, so code that handles server errors can't catch
@@ -113,6 +119,10 @@ WRITE_COMMANDS = ALLOWED_COMMANDS | {
     "UID COPY",
     "UID EXPUNGE",
 }
+
+# The UID-scoped writes: each names its messages by a UID set, which check_command() reads, so
+# that no write leaves the server to pick the UIDs (D9, invariant 2).
+_UID_WRITES = frozenset({"UID STORE", "UID MOVE", "UID COPY", "UID EXPUNGE"})
 
 #: The FETCH items, other than ``.PEEK`` sections, that a guarded connection may ask for.
 #: None of them sets ``\\Seen``. ``RFC822.HEADER`` is the same as ``BODY.PEEK[HEADER]``.
@@ -202,6 +212,10 @@ _TAG = re.compile(rb'[^\x00-\x20\x7f-\xff(){%*"\\+]+')
 _COMMAND_NAME = re.compile(rb"[A-Za-z][A-Za-z0-9-]*")
 _NUMBER = r"(?:[1-9][0-9]*|\*)"
 _SEQUENCE_SET = re.compile(rf"\$|{_NUMBER}(?::{_NUMBER})?(?:,{_NUMBER}(?::{_NUMBER})?)*")
+# RFC 9051 makes every UID a nonzero 32-bit number. A server that wraps a larger one around
+# would read another UID than the one sent.
+_LARGEST_UID = 2**32 - 1
+_DIGITS = re.compile(r"[0-9]+")
 _ITEM_NAME = re.compile(r"[A-Za-z0-9.-]+")
 _PARTIAL = re.compile(r"<[0-9]+\.[1-9][0-9]*>")
 _MOD_SEQUENCE = re.compile(r"[0-9]+")
@@ -218,7 +232,8 @@ _SASL_RESPONSE = re.compile(rb"[A-Za-z0-9+/]*={0,2}|\*")
 def check_command(line: bytes, allowed: frozenset[str] | set[str] | None = None) -> str:
     """Check one command line against an allowlist.
 
-    Only the tag and the command are read, except for ``FETCH``, whose items are all checked.
+    Only the tag and the command are read, except for ``FETCH``, whose items are all checked,
+    and the UID-scoped writes, whose UID sets are.
 
     Args:
         line: The line as the client sends it, without its CRLF.
@@ -230,8 +245,9 @@ def check_command(line: bytes, allowed: frozenset[str] | set[str] | None = None)
         The command's name in uppercase, such as ``"UID FETCH"``.
 
     Raises:
-        ReadOnlyViolation: If the command isn't on the allowlist, isn't a command, or is a
-            ``FETCH`` of something that sets ``\\Seen``.
+        ReadOnlyViolation: If the command isn't on the allowlist, isn't a command, is a
+            ``FETCH`` of something that sets ``\\Seen``, or is a UID-scoped write whose set
+            doesn't name its UIDs.
     """
     tag, space, rest = line.partition(b" ")
     if not space or not _TAG.fullmatch(tag):
@@ -246,6 +262,8 @@ def check_command(line: bytes, allowed: frozenset[str] | set[str] | None = None)
         raise ReadOnlyViolation(f"refused {_describe(name, names)}")
     if name in ("FETCH", "UID FETCH"):
         _check_fetch(name, args)
+    elif name in _UID_WRITES:
+        _check_uid_set(name, args)
     return name
 
 
@@ -288,6 +306,45 @@ def _describe(name: str, allowed: frozenset[str] | set[str]) -> str:
     if name in _OTHERS:
         return f"{name}, which isn't on the {which} allowlist"
     return f"a command that isn't on the {which} allowlist"
+
+
+def _check_uid_set(name: str, args: bytes) -> None:
+    """Check that a UID-scoped write names each UID it changes.
+
+    The set is the word after the command's name: all that follows it in a ``UID EXPUNGE``,
+    and the word before the item or the folder in a ``UID STORE``, ``UID MOVE`` or
+    ``UID COPY``. ``*`` stands for the folder's last UID, whichever it is, and ``$`` for a
+    search result the server saved (RFC 5182), so a set with either leaves the server to pick
+    the UIDs, up to every message in the folder.
+
+    Args:
+        name: ``"UID STORE"``, ``"UID MOVE"``, ``"UID COPY"`` or ``"UID EXPUNGE"``.
+        args: What follows the command's name.
+
+    Raises:
+        ReadOnlyViolation: If the set holds ``*`` or is ``$``, or can't be read as a set of
+            UIDs.
+    """
+    uids, space, _ = args.decode("latin-1").partition(" ")
+    # A UID EXPUNGE ends with its set; the other writes go on after it, to an item or a folder.
+    shaped = not space if name == "UID EXPUNGE" else bool(space)
+    if (
+        not shaped
+        or not _SEQUENCE_SET.fullmatch(uids)
+        # The length goes first, so that int() never reads more than ten digits.
+        or any(len(number) > 10 or int(number) > _LARGEST_UID for number in _DIGITS.findall(uids))
+    ):
+        raise ReadOnlyViolation(f"refused a {name} whose UID set it couldn't read")
+    if uids == "$":
+        held = 'is "$": the server reads it as a search result it saved'
+    elif "*" in uids:
+        held = 'holds "*": the server reads it as the folder\'s last UID'
+    else:
+        return
+    raise ReadOnlyViolation(
+        f"refused a {name} whose UID set {held}, so the set can name every message; writes name "
+        "their UIDs (D9)"
+    )
 
 
 def _check_fetch(name: str, args: bytes) -> None:
