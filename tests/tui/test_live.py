@@ -618,6 +618,9 @@ WORK_NOT_OFFERED = (
     "AUTH=PLAIN; ctrl+r tries again"
 )
 
+#: The subject of the message in personal's INBOX that the snapshots show, from the vault.
+DELIVERY = "Your delivery could not be completed"
+
 
 def not_offered(
     monkeypatch: pytest.MonkeyPatch, account: Account, capabilities: str, password: str
@@ -765,9 +768,21 @@ def test_a_snapshot_of_each_kind_of_refusal(
     monkeypatch.setattr("mail_archive.tui.live.REFUSED_TIMEOUT", 600.0)
 
     async def shown_refused(pilot: Pilot[None]) -> None:
-        status = app.query_one(StatusBar)
+        assert app.live is not None
+        live, status = app.live, app.query_one(StatusBar)
         await until(lambda: status.live == said, "work's note in the status bar")
         await until(lambda: "sync" not in app.jobs, "the first sync")
+        await until(lambda: isinstance(live._states.get("personal"), Watching), "personal's sync")
+        await settle(pilot)
+        # The mail those syncs bring in can reach the list before it is first read, or after,
+        # which leaves the cursor on another row: so it goes to one in the vault, read offline.
+        messages = app.query_one(MessageList)
+        (delivery,) = [
+            index
+            for index in range(messages.rows)
+            if (row := messages.row_at(index)) is not None and row.subject == DELIVERY
+        ]
+        messages.move_to(delivery)
         await settle(pilot)
 
     assert snap_compare(app, terminal_size=SIZE, run_before=shown_refused)
