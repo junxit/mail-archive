@@ -741,7 +741,13 @@ each folder in an account:
    archived nor cached logs in to nothing, and the reader says the login was refused and which
    key tries again; archived and cached mail open as ever. A refusal of the reader's login is
    recorded, and said once, as a sweep's is, so the automatic sweeps pass the account over too.
-   Once the password read is another, or `ctrl+r`'s login works, the reader logs in again. Where
+   Once the password read is another, or `ctrl+r`'s login works, the reader logs in again, and
+   what it shows as refused opens again with no key (#155): the message, or each of a
+   conversation's messages that the refusal kept from opening, from the row the reader has,
+   through the same open as ever, on thread workers. The list isn't read again, nothing opens
+   for a row the reader has left, and a message opened again is marked read as its first open
+   would have marked it (D21). An open that the refusal answered while the login that ended it
+   was on its way opens again too, once the reader is given it. Where
    the watcher's connection outlives the refusal, as on a server that keeps the sessions it let
    in once the password changes elsewhere, the automatic sweeps go on borrowing it, which logs in
    to nothing, and `ctrl+r` tries the login on a connection of its own, logged out at once, before
@@ -1373,7 +1379,8 @@ message from a label folder only removes the label, so the mail stays in All Mai
   is saved only where the user confirms, to a new file, under a plain file name. Opening a message
   indexes its HTML text for search, and never marks it read in Phase 1 (D21). While the account's
   login is refused, its foreground session logs in to nothing, and the reader says so, and which
-  key tries again (§5.5, step 9, #125).
+  key tries again; once a login of the account works, what it showed as refused opens again by
+  itself (§5.5, step 9, #125, #155).
 - **The thread view** (`widgets/thread.py`, #10) is the reader on a conversation's row: every
   message the row counts, oldest first or newest first (`thread_order`), each a card with its
   state, sender, date and folder, then its body, folded as one message's is, filled in as the

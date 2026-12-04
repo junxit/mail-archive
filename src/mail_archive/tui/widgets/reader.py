@@ -5,10 +5,12 @@
 message (:mod:`mail_archive.core.opening`, on a thread worker), its headers as the message
 gives them, its body with quotes and signature folded
 (:class:`~mail_archive.tui.widgets.body.MessageBody`), its numbered links and its
-attachments; or why it can't be opened, such as that it isn't available offline. The banner
-says where the message lives, in D10's words, with a hint of what can be done, such as
-``e archive`` while it is server only (#29's action, by its key in effect), and where the copy
-shown came from: the vault, the On Demand cache, or the server.
+attachments; or why it can't be opened, such as that it isn't available offline. One that its
+account's refused login kept from opening (#125) says so until a login of the account works:
+the reader then forgets it, and the app opens it again (#155). The banner says where the
+message lives, in D10's words, with a hint of what can be done, such as ``e archive`` while it
+is server only (#29's action, by its key in effect), and where the copy shown came from: the
+vault, the On Demand cache, or the server.
 
 **Keys** are scoped to this pane (D11): ``Enter`` and ``space`` open or close every fold. From
 here or from the list, ``1``-``9`` open a link, ``L`` lists them all, ``o`` saves an attachment
@@ -122,10 +124,14 @@ class Problem:
         message: Why, in a few words. It can quote a server: untrusted text (D20).
         offline: Whether that is because the server can't be reached, for mail that isn't in
             the vault.
+        refused: The account whose server refused its login, now or before, so that nothing
+            fetched the message (#125): once a login of it works, the reader opens the message
+            again (#155). None for any other reason.
     """
 
     message: str
     offline: bool = False
+    refused: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -298,6 +304,40 @@ class ReaderPane(VerticalScroll):
         self._draw_banner()
         self._draw_headers()
         self._draw_body()
+
+    def forget_refused(self, account: str) -> bool:
+        """Forget what the reader shows as refused for an account, whose refusal a login has
+        ended (#155), so that the app can open it again: the message shown, or each of a
+        conversation's messages that the refusal kept from opening, whose cards say they are
+        opening again. What opened, or failed another way, stays.
+
+        Args:
+            account: The account id.
+
+        Returns:
+            Whether it showed anything as refused for the account.
+        """
+        if not self.in_conversation:
+            if self.problem is None or self.problem.refused != account:
+                return False
+            self.problem = None
+            self._draw_body()
+            return True
+        refused = {
+            key
+            for key, result in self._opened.items()
+            if isinstance(result, Problem) and result.refused == account
+        }
+        if not refused:
+            return False
+        for key in refused:
+            del self._opened[key]
+        view = self.query_one("#reader-thread", ThreadView)
+        cards = [card for card in view.cards if (card.row.kind, card.row.id) in refused]
+        if cards:
+            self.keep_place(partial(_unfill, cards))
+        self._current_opened()
+        return True
 
     # --- A conversation (#10) -----------------------------------------------------------------
 
@@ -1292,6 +1332,12 @@ def _card_of(widget: Widget) -> MessageCard | None:
     return next(
         (each for each in widget.ancestors_with_self if isinstance(each, MessageCard)), None
     )
+
+
+def _unfill(cards: Sequence[MessageCard]) -> None:
+    """Show cards as not yet opened, as their messages are to be opened again (#155)."""
+    for card in cards:
+        card.reset(card.row, current=card.current, opened=card.opened)
 
 
 def _problem_text(problem: Problem) -> Text:

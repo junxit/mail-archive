@@ -24,6 +24,7 @@ from textual.pilot import Pilot
 from mail_archive.config import Account, Config
 from mail_archive.core.imap import ImapSession
 from mail_archive.core.logins import REREAD_AFTER, LoginRefused
+from mail_archive.core.state import Place
 from mail_archive.core.vault import open_vault
 from mail_archive.credentials import CredentialError
 from mail_archive.demo import MIN_SIZE
@@ -48,7 +49,7 @@ from tests.tui.test_live import (
     until,
 )
 from tests.tui.test_live import refused as work_refused
-from tests.tui.test_reader_logins import WORK_PROBLEM
+from tests.tui.test_reader_logins import WORK_PROBLEM, listed, open_row
 
 #: What the archive says of work's INBOX while work's login is refused: its own opening, then
 #: the words the reader uses for the same refusal, and no word of the server's.
@@ -201,7 +202,9 @@ async def test_the_next_archive_logs_in_once_the_refusal_is_over(
     the last read's wait is over (#152), the next e logs in once, with the password that works,
     and archives work's INBOX (#151).
 
-    The app runs without live updates, so every login here is one the archive or ctrl+r made."""
+    The app runs without live updates, so every login here is one the archive, ctrl+r or the
+    reader made. The reader moves to a message in the vault before the refusal ends, so that it
+    has nothing to open again then, as it would a message it showed as refused (#155)."""
     logins, clock = Logins(demo, refused="work"), Clock()
     app = app_on(demo, backends=logins.backends())
     app.logins.refused.clock = clock
@@ -216,6 +219,8 @@ async def test_the_next_archive_logs_in_once_the_refusal_is_over(
         # One login in all, whoever made it: the reader's, as it opened the folder's first
         # message, else the first archive's. Neither e after it logs in again.
         assert logins.tried("work") == [REFUSED] and len(vault_rows(demo, "work")) == rows
+        reader = await open_row(app, listed(app, Place.IN_VAULT)[0])
+        assert reader.loaded is not None and logins.tried("work") == [REFUSED]
         if how == "ctrl+r":
             logins.refused.clear()  # The provider lets the account in again.
             await pilot.press("ctrl+r")

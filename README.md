@@ -362,7 +362,9 @@ The TUI:
   too. Once a login works, the account is watched again.
   Opening mail doesn't log in with the refused password either: a message that is only on the
   server says the login was refused and that `ctrl+r` tries again, while archived mail, and
-  mail the TUI keeps from an earlier fetch, open as ever. Nor does `e`: an account whose login
+  mail the TUI keeps from an earlier fetch, open as ever. Once a login works, `ctrl+r`'s or a
+  sync's with the new password, the message you're reading opens by itself, as do the messages
+  of a conversation that the refusal held back. Nor does `e`: an account whose login
   was refused is left out of the archive, with nothing saved for it and nothing changed on the
   server, and the archive says the login was refused and which key tries the account again; the
   other accounts of the same `e` are archived as ever. A login refused as you open a message or
