@@ -1971,13 +1971,18 @@ class MailArchiveApp(App[None]):
         return self.folder.account if isinstance(self.folder, Folder) else None
 
     def action_sync(self) -> None:
-        """Sync every account now, as ``mail-archive sync`` does."""
+        """Sync every account now, as ``mail-archive sync`` does; and have each account's next
+        login read its password, rather than answer from a read in the last half-minute (#152,
+        #236), since a sweep that borrows a watcher's connection logs in to nothing."""
         if "sync" in self.jobs:
             self._tell_running("A sync is running already")
             return
         if not self.config.accounts:
             self.notify(f"No accounts yet: {self._how_to_add()}.", markup=False)
             return
+        # So a password that can be read again, once a read failed, is read by the next login,
+        # the reader's too, though this sync borrows the account's watcher's connection (#236).
+        self.logins.refused.forget_reads()
         self.start_sync(self.config.accounts)
 
     def start_sync(self, accounts: Sequence[Account], *, automatic: bool = False) -> bool:

@@ -45,8 +45,9 @@
   the status bar says ``live`` again once every account is watched. A read that fails stands
   for the logins after it for half a minute too, refused or not (#236): they raise its
   ``CredentialError`` again, with its words, reading nothing, so that opening a conversation
-  runs a failing ``password_cmd`` once; ``ctrl+r`` reads it anyway, and so does the first login
-  once the app reads its config again.
+  runs a failing ``password_cmd`` once. The app forgets the reads as ``ctrl+r`` starts its sync,
+  and as it reads its config again, so the next login reads it: the reader's too, since a sweep
+  that borrows a watcher's connection logs in to nothing.
 - **The reader's logins (#125)** go through the same one, the app's :class:`Logins`, which it
   holds rather than the live updates, as a run without them opens mail too. While an account's
   login is refused, opening mail that is neither archived nor cached logs in to nothing, and the

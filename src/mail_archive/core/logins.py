@@ -54,7 +54,9 @@ login reads again too. What reads it before the wait is over:
 
 - a login that tries ``again``, as ``ctrl+r``'s sweep does, which always reads, and tries;
 - :meth:`RefusedLogins.forget_reads`, which the TUI calls as it reads its config again, as an
-  account added, or added again, has it do: either can change where a password comes from.
+  account added, or added again, has it do: either can change where a password comes from; and
+  as ``ctrl+r`` starts its sync, whose sweep can borrow a watcher's connection without logging
+  in, and so read nothing (#236).
 
 So a password changed outside the app is tried by the first login once the wait is over, with
 no login in between. The time is on :attr:`RefusedLogins.clock`, the process's monotonic clock,
@@ -495,7 +497,8 @@ class RefusedLogins:
         :attr:`reread_after` is over: a refused account's whose last read found the refused
         password (#152), and an account's whose last read raised one of ``no_password``
         (#236). As when the config has been read again, which can change where a password comes
-        from, as an account added again with its id, and a password of its own, does. The
+        from, as an account added again with its id, and a password of its own, does; or as the
+        user asks for a sync, whose sweep can borrow a connection without logging in. The
         refusals stand."""
         with self._lock:
             self._read.clear()

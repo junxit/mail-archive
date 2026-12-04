@@ -372,8 +372,8 @@ The TUI:
   too. A read that fails, as with the keychain locked or a `password_cmd` that exits with an
   error, stands for the same 30 seconds, refused or not: what you open or sync in that time
   says why without reading the password again, so a conversation runs a failing `password_cmd`
-  once, not once per message; `ctrl+r` reads it at once, and adding an account has the next
-  login read it. Once a login works, the account is watched again.
+  once, not once per message; `ctrl+r` and adding an account have the next login read it, such
+  as the next message you open. Once a login works, the account is watched again.
   Opening mail doesn't log in with the refused password either: a message that is only on the
   server says the login was refused and that `ctrl+r` tries again, while archived mail, and
   mail the TUI keeps from an earlier fetch, open as ever. Once a login works, `ctrl+r`'s or a

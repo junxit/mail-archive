@@ -833,12 +833,14 @@ each folder in an account:
    is answered from such a read waits for a sweep's login as after its own. The last read is
    the one that answers: one that works ends the 30 seconds, as one that finds the refused
    password does, which then starts its own, and one that fails ends that one's. Each read that
-   fails starts them over; `ctrl+r`'s sweep always reads, and the TUI forgets these reads too
-   as it reads its config again, as adding the account again, which the keychain's error
-   advises, has it do. `refuses` answers from such a read only where it would read, where a
-   refusal is recorded. Of the read, only the error's class, its words and the moment are kept,
-   in memory, while it stands: not the error, its traceback, or a frame of the read (D16). A
-   read that raises anything else is kept nowhere.
+   fails starts them over. The TUI forgets the reads as `ctrl+r` starts its sync, as well as
+   when it reads its config again, as adding the account again, which the keychain's error
+   advises, has it do: so the next login reads the password, the reader's too, since a sweep
+   that borrows the watcher's connection logs in to nothing, and reads nothing; where the sweep
+   logs in, its own login, which tries `again`, reads it. `refuses` answers from such a read
+   only where it would read, where a refusal is recorded. Of the read, only the error's class,
+   its words and the moment are kept, in memory, while it stands: not the error, its traceback,
+   or a frame of the read (D16). A read that raises anything else is kept nowhere.
 
 **Conversations (#10).** `core/conversations.py` threads mail with the JWZ algorithm, written
 from its published description (jwz.org/doc/threading.html, which RFC 5256 restates), over each

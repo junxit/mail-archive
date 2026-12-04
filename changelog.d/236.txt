@@ -1,4 +1,4 @@
 - Fixed: while an account's password can't be read, a conversation's messages run its failing `password_cmd`, or read the keychain, once, not once each (#236)
-- Changed: a password read that fails stands for 30 seconds, refused or not, as one that finds a refused password does; `ctrl+r` and adding an account read again (#236)
+- Changed: a password read that fails stands for 30 seconds, refused or not, as a refused one does; `ctrl+r` and adding an account have the next login read again (#236)
 - Changed: `RefusedLogins` takes `no_password`, the errors that say a password can't be had, and raises one of the read's kind and words while that read stands (#236)
 - Changed: README.md and docs/PLAN.md (§5.5 step 9) say a password read that fails stands for the same 30 seconds as one that finds a refused password (#236)

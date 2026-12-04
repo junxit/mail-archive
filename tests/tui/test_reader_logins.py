@@ -24,6 +24,8 @@ messages that the refusal kept from opening, once, and nothing for a row the rea
 
 A read that fails, as with a ``password_cmd`` that exits with an error, stands for a while too
 (#236): the reader says why for each message, in the command's words, and runs the command once.
+ctrl+r has the reader's next login read it again, though its sync borrows the watcher's
+connection and reads nothing.
 """
 
 import dataclasses
@@ -72,6 +74,7 @@ from tests.tui.test_live import (
     CHANGED,
     REFUSED,
     TAKEN,
+    WORK_MISSING,
     WORK_REFUSED,
     Logins,
     frames_of,
@@ -976,3 +979,33 @@ async def test_a_conversations_messages_run_a_failing_password_cmd_once(tmp_path
         await settle(pilot, seconds=30)
         assert runs_of(runs) == 3 and tried == []
         assert PRINTED not in says(app)
+
+
+async def test_ctrl_r_has_the_readers_next_login_read_while_the_watcher_is_connected(
+    demo: DemoMailbox,
+) -> None:
+    """Work's watcher keeps the connection it made as the app started when work's password can
+    no longer be read, as when a password manager locks: the reader's first login for a message
+    only on the server fails to read it, and says why. Once it can be read again, ctrl+r's sync
+    borrows the watcher's connection, logging in to nothing, so it reads nothing; but ctrl+r has
+    the next login read the password, so the reader's next message opens, through a login of its
+    own, rather than answer from the failed read for the rest of its half-minute (#236)."""
+    logins = Logins(demo)
+    app = live_app(demo, backends=logins.backends())
+    app.logins.refused.clock = Clock()  # Within the failed read's wait all through.
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        assert logins.tried("work") == [TAKEN]  # The watcher's, whose connection stays.
+        logins.missing.add("work")  # The password manager locks.
+        await to_folder(pilot, app, "work", "INBOX")
+        first, second = listed(app, Place.SERVER_ONLY)[:2]
+        reader = await open_row(app, first)
+        assert reader.problem == Problem(f"can't log in: {WORK_MISSING}")
+        logins.missing.clear()  # Unlocked again.
+        reads = logins.reads("work")
+        await pilot.press("ctrl+r")
+        await until(lambda: "sync" not in app.jobs, "ctrl+r's sync")
+        assert logins.reads("work") == reads  # On the watcher's connection: nothing read.
+        reader = await open_row(app, second)
+        assert reader.loaded is not None and reader.loaded.opened.origin is Origin.SERVER
+        assert logins.reads("work") == reads + 1 and logins.tried("work") == [TAKEN, TAKEN]
