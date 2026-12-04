@@ -135,6 +135,36 @@ async def test_the_ui_threads_full_collections_take_a_share_of_what_the_untuned_
         )
 
 
+#: TEMPORARY, for #240's evidence, removed before its pull request is merged: the app with
+#: gc.freeze() made a no-op, in a process of its own, as gc_pauses runs it.
+LOST_FREEZE = (
+    "import gc, sys; gc.freeze = lambda: None; from tests.bench import gc_pauses;"
+    " sys.exit(gc_pauses.main(sys.argv[1:]))"
+)
+
+
+async def test_probe_what_a_lost_freeze_reads(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """TEMPORARY (#240): what the shares read with the start's freeze lost, twice: the app
+    without gc.freeze() in the tuned run's place, then the untuned app, as the bench runs
+    them."""
+    for pair in range(2):
+        (tmp_path / f"lost{pair}").mkdir()
+        lost = await run_apart("-c", LOST_FREEZE, str(tmp_path / f"lost{pair}"))
+        untuned = await timed_apart(tmp_path / f"untuned{pair}", "--untuned")
+        with capsys.disabled():
+            print(f"\n  probe {pair}, the start's freeze lost:")
+            for line in gc_pauses.summary(lost):
+                print(f"      {line}")
+            for title, among in (("#115's moments", TICKETS), ("all the moments", None)):
+                (now, at), (before, then) = longest(lost, among), longest(untuned, among)
+                print(
+                    f"    probe {pair}, the longest by {title}: {now * 1000:.1f} ms ({at}),"
+                    f" {before * 1000:.1f} ms ({then}) before, {now / before:.2f} of it"
+                )
+
+
 async def test_memory_stays_flat_as_50_conversations_open_and_close(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
