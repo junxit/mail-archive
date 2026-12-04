@@ -1,0 +1,1 @@
+- Added: 30 follow-ups to the roadmap, #215 to #242, #244 and #245: the vault bin, server writes, logins, conversations, Explorer, the TUI and the tests (follow-ups-2026-12-03)
