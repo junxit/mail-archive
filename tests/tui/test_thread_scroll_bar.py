@@ -2,12 +2,14 @@
 message of a long conversation, though the view shows cards only for those near what is in view
 (#114). Its thumb's size is the share of the messages in view, and its place is where they are
 among them; dragged, or clicked, it takes the view to the messages at that place in one move,
-with no more cards shown than #114 allows.
+with no more cards shown than #114 allows. ``Home`` and ``End`` in the reader go to the
+conversation's ends in one move too (#222).
 
 The mailbox is #114's (:mod:`tests.tui.test_long_conversations`): a note on its own, newest, and
 conversations of 300 and 100 messages, whose cards are all as tall.
 """
 
+import asyncio
 import dataclasses
 import math
 import random
@@ -19,10 +21,13 @@ import pytest
 from textual._compositor import Compositor
 from textual.pilot import Pilot
 from textual.screen import Screen
+from textual.widgets import Static
 
 from mail_archive.backends import Backends
+from mail_archive.core.listing import Row
 from mail_archive.tui.app import MailArchiveApp
-from mail_archive.tui.widgets.reader import ReaderPane
+from mail_archive.tui.widgets.message_list import MessageList
+from mail_archive.tui.widgets.reader import Loaded, Problem, ReaderPane
 from mail_archive.tui.widgets.thread import SHOWN_CARDS, ConversationBar, MessageCard, ThreadView
 from tests.tui.helpers import SIZE, screen_text, settle
 from tests.tui.test_conversations import app_of, made_backends
@@ -34,6 +39,7 @@ from tests.tui.test_long_conversations import (
     current_card,
     long_server,
     opened,
+    scrolled_to,
     stepped,
     thread_view,
     ui_thread_timed,
@@ -555,3 +561,133 @@ async def test_j_steps_and_scrolls_draw_the_bar_from_the_cards_in_view(
             await pilot.pause()
         await settle(pilot)
         assert steps <= 6 and count[0] <= 6, (steps, count[0])
+
+
+async def test_home_and_end_in_the_reader_go_to_the_first_and_last_message_in_one_move(
+    long_mailbox: Backends, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the reader focused on the conversation of 300 messages, opened at its newest, Home
+    takes the view to its first message's card in one move, as dragging the thumb to the top
+    does: the cards around it shown at once in place of those before, none a few at a time, and
+    every frame drawn since at the top. End takes it back to the last message's card, as far
+    down as the view goes, in one move too; neither shows more cards than #114 allows, nor takes
+    a callback of the UI thread's over 50 ms (#29's bound). With the list focused, they still
+    move its cursor to its first row and its last (#222)."""
+    app = app_of(long_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        await opened(pilot, conversation_at(app, LONG))
+        reader, view = app.query_one(ReaderPane), thread_view(app)
+        await pilot.press("l")
+        await settle(pilot)
+        assert app.focused is reader
+        shows, extends = counted(monkeypatch, "show"), counted(monkeypatch, "extend")
+        drawn = frames(monkeypatch, app)
+        newest = (round(reader.scroll_y), view.first, len(view.cards))
+        with pytest.MonkeyPatch.context() as patch, ui_thread_timed(patch) as timings:
+            await pilot.press("home")
+            await settle(pilot)
+            assert view.first == 0 and reader.scroll_y == 0 and len(view.cards) == SHOWN_CARDS
+            assert "Message 0 of the harbor plans." in "\n".join(screen_text(app))
+            assert shows == [1] and extends == [0]
+            assert {frame for frame in drawn if frame != newest} == {(0, 0, SHOWN_CARDS)}, drawn
+            drawn.clear()
+            await pilot.press("end")
+            await settle(pilot)
+        assert not timings.slowest or max(timings.slowest)[0] < SLOWEST, timings.worst()
+        assert view.first + len(view.cards) == LONG and len(view.cards) == SHOWN_CARDS
+        assert reader.scroll_y == reader.max_scroll_y
+        assert "Message 299 of the harbor plans." in "\n".join(screen_text(app))
+        assert shows == [2] and extends == [0]
+        end = round(reader.scroll_y)
+        since = [frame for frame in drawn if frame[1] != 0]
+        assert since[-1] == newest == (end, LONG - SHOWN_CARDS, SHOWN_CARDS), drawn
+        assert all(frame[1:] == newest[1:] and end - 3 <= frame[0] for frame in since), drawn
+        messages = app.query_one(MessageList)
+        await pilot.press("h", "end")
+        await settle(pilot)
+        assert app.focused is messages and messages.cursor == messages.rows - 1
+        await pilot.press("home")
+        await settle(pilot)
+        assert messages.cursor == 0
+
+
+async def test_k_steps_find_their_cards_without_laying_out_the_whole_screen(
+    long_mailbox: Backends, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stepped up with k from the newest of the 300 messages, then down with j, the reader finds
+    the card each step goes to, and draws its mark, with Textual laying the whole screen out
+    again no more often for k than for j, in the 20 steps of each that show and hide no cards:
+    a k step's card is out of view, above the current card at the top of the view, and Textual
+    finds a widget out of view only by laying out the rest too (#222). Each key goes as the
+    app's simulate_key sends it, and the count is read once the app has settled, before the
+    test looks at the card: its own look at a card still out of view would lay the screen out."""
+    app = app_of(long_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        await opened(pilot, conversation_at(app, LONG))
+        view = thread_view(app)
+        await pilot.press("l")
+        await settle(pilot)
+        count = full_layouts(monkeypatch)
+        layouts: dict[str, list[int]] = {"k": [], "j": []}  # Of the steps that change no cards.
+        place = LONG - 1
+        for key, delta in (("k", -1), ("j", 1)):
+            while len(layouts[key]) < 20:
+                shown, count[0] = (view.first, len(view.cards)), 0
+                place += delta
+                app.simulate_key(key)
+                await settle(pilot)
+                laid = count[0]
+                assert scrolled_to(app, current_card(app, place)), place
+                if (view.first, len(view.cards)) == shown:
+                    layouts[key].append(laid)
+        assert sum(layouts["k"]) <= sum(layouts["j"]), layouts
+
+
+async def test_a_read_of_the_mail_as_a_body_arrives_keeps_its_card_where_it_was(
+    long_mailbox: Backends, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Opened with its bodies held back, and dragged to its middle, the conversation's cards
+    each say their message is opening. With the top of the view on one card's note, that card's
+    body arrives, which hides the note, and once the frame that lays the body out has left the
+    note out, while the view is still to be put back in place, the conversation is read again
+    with one message fewer: the view keeps the card where it was, rather than show the cards
+    around the current message, the newest, at the scroll from before (#195's known limit)."""
+    held: dict[tuple[int, int], Loaded | Problem | None] = {}
+    show_message = ReaderPane.show_message
+
+    def hold(reader: ReaderPane, row: Row, member: Row, result: Loaded | Problem | None) -> None:
+        held[member.kind, member.id] = result
+
+    monkeypatch.setattr(ReaderPane, "show_message", hold)
+    app = app_of(long_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        await opened(pilot, conversation_at(app, LONG))
+        reader, view, bar = app.query_one(ReaderPane), thread_view(app), bar_of(app)
+        await drag(pilot, bar.size.height - 1, bar.size.height // 2)
+        card = next(card for card in view.cards if below_top(app, card) > 0)
+        note = card.query_one(".card-note", Static)
+        y = reader._content_y(note)
+        assert not card.filled and note.display and y is not None
+        reader.scroll_to(y=y, animate=False, immediate=True)  # The note at the top of the view.
+        await settle(pilot)
+        assert reader._in_view() == (note, 0)
+        offset, message, row = below_top(app, card), card.row, reader.row
+        assert offset < 0 and row is not None
+        show_message(reader, row, message, held[message.kind, message.id])  # Its body arrives.
+        assert card.filled and not note.display
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 10
+        while reader._content_y(note) is not None and loop.time() < deadline:
+            await asyncio.sleep(0)  # A turn between each of the app's callbacks.
+        assert reader._content_y(note) is None and reader._anchor == (note, 0)
+        again = dataclasses.replace(row, members=row.members[1:])
+        members = [dataclasses.replace(each) for each in reader.members][1:]  # The oldest gone.
+        reader.show_conversation(again)
+        await reader.show_thread(again, members)
+        await settle(pilot)
+        kept = view.card(message)
+        assert kept is not None, (view.first, len(view.cards))
+        assert below_top(app, kept) == offset, (offset, below_top(app, kept))

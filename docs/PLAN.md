@@ -1442,12 +1442,16 @@ message from a label folder only removes the label, so the mail stays in All Mai
   - **Steps (#133).** A `j` or `k` step draws the two cards' marks again without laying
     anything out, and the banner only when it changes, and scrolls in the frame that draws
     them; the cards that scrolling there would show or hide are shown and hidden in that
-    frame too, so a step lays the cards out once at most. The first window is as many cards
-    as the view shows at most, so that stepping from near an end, as from the newest
-    message, reuses cards rather than shows more: a card shown from hidden costs more than
-    one reused. The first time the view shows a long conversation, it makes as many cards
-    as stepping through one shows at once, the rest hidden, since a card made in a step
-    takes frames of its own to lay out.
+    frame too, so a step lays the cards out once at most. A `k` step's card is out of view,
+    above the current card at the top of the view, and Textual finds a widget out of view
+    only by laying the whole screen out again: so a card's line is drawn again in the rows it
+    was last laid out in, and the card a `k` step goes to is found from the card below it, by
+    the rows it took when last laid out (#222). The first window is as many cards as the view
+    shows at most, so that stepping from near an end, as from the newest message, reuses
+    cards rather than shows more: a card shown from hidden costs more than one reused. The
+    first time the view shows a long conversation, it makes as many cards as stepping
+    through one shows at once, the rest hidden, since a card made in a step takes frames of
+    its own to lay out.
     `tests/bench/test_thread_bench.py` times each step through 300 messages in the UI
     thread's time, all that it sets off counted, and bounds the slowest at 50 ms and the
     median at 8 ms on a runner as fast as CI's typical one. On another runner both bounds are
@@ -1470,13 +1474,16 @@ message from a label folder only removes the label, so the mail stays in All Mai
     with the cards shown. A drag that reaches the bar's first or last row from another row goes
     to that end. The view goes once a frame at most, to the last place asked for, and isn't
     held there, so a read of the mail keeps what is in view: while the view is still to be put
-    in place, what is in view is the text it is to put back.
-    The mouse wheel and the keys scroll as before, and a conversation of 21 at most, which has
-    a card for each message, has Textual's own bar. Textual draws the frame that lays out
-    changed cards before the view can be put in place, after it: so a move of the thumb, a
-    step that changes the cards shown, or a scroll that shows or hides cards above the text in
-    view, also scrolls at once to where the card or the text will be, each card taken to be as
-    tall as its message's card was, or as the cards on average.
+    in place, what is in view is the text it is to put back, or, where that text isn't laid
+    out, as a card's note its body has just hidden, the first card in view (#222).
+    `Home` and `End` in the reader go to the first message's card and the last's in one move,
+    as dragging the thumb to the bar's top or bottom does (#222). The mouse wheel and the other
+    keys scroll as before, and a conversation of 21 at most, which has a card for each message,
+    has Textual's own bar, and `Home` and `End` scroll as Textual's do. Textual draws the frame
+    that lays out changed cards before the view can be put in place, after it: so a move of
+    the thumb, a step that changes the cards shown, or a scroll that shows or hides cards
+    above the text in view, also scrolls at once to where the card or the text will be, each
+    card taken to be as tall as its message's card was, or as the cards on average.
 - **Progress appears in the status bar, never as a modal.** Toasts use Textual's `notify`.
 
 ### 6.2 Keys

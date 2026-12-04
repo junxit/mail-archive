@@ -18,9 +18,11 @@ every card of the conversation, so opening one costs about the same for each mes
 long it is. ``j`` and ``k`` reach every message: a card is shown for one that has none.
 
 A ``j`` or ``k`` step costs the UI thread little, however long the conversation (#133): the two
-cards' marks are drawn again with nothing laid out again, and the first time the view shows a
-long conversation it makes as many cards as stepping through one shows at once, the rest
-hidden, so that no step makes a card, whose parts would take frames of their own to lay out.
+cards' marks are drawn again with nothing laid out again, each in the rows its line was laid out
+in, so that a line out of view isn't looked for on the screen (:class:`CardLine`, #222); and
+the first time the view shows a long conversation it makes as many cards as stepping through
+one shows at once, the rest hidden, so that no step makes a card, whose parts would take frames
+of their own to lay out.
 The folds the user opens in a card stay open while its conversation shows, through the card
 being hidden and shown again, or given another message's place: the view keeps them by
 message, and forgets those of the messages it no longer shows.
@@ -45,7 +47,7 @@ never as markup (D20).
 
 from collections.abc import Callable, Sequence
 from datetime import tzinfo
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, Self
 
 from rich.console import RenderableType
 from rich.style import Style
@@ -53,6 +55,7 @@ from rich.text import Text
 from textual import events
 from textual.containers import Vertical
 from textual.css.query import NoMatches
+from textual.geometry import Region
 from textual.scrollbar import ScrollBar
 from textual.widget import AwaitMount, Widget
 from textual.widgets import Static
@@ -86,6 +89,41 @@ SHOWN_CARDS = 2 * AROUND + 1
 #: conversation's scroll bar (#134): the renderer takes whole numbers, and a thumb's place and
 #: size are fractions of a message.
 BAR_UNITS = 1000
+
+
+class CardLine(Static):
+    """A card's line: the current mark, its state's glyph, who wrote it, when, and where it is.
+
+    Drawn again with nothing laid out, as a step marks the current card
+    (:meth:`MessageCard.mark`), it is repainted in the rows it was last laid out in, which a
+    repaint alone leaves as they were; the line has no padding or border, so they are all of
+    its content. Textual's own repaint looks for where the widget is on the screen, and finds
+    one out of view, as the line of the card a ``k`` step goes to is, only by laying the whole
+    screen out again (#222).
+    """
+
+    def refresh(
+        self,
+        *regions: Region,
+        repaint: bool = True,
+        layout: bool = False,
+        recompose: bool = False,
+    ) -> Self:
+        """Have the line drawn again, as Textual's own refresh does; a repaint alone, in the rows
+        it was laid out in last, so that it isn't looked for on the screen.
+
+        Args:
+            *regions: The regions of the line to draw again; all of it when none are given.
+            repaint: Draw it again.
+            layout: Lay it out again too.
+            recompose: Make its content again.
+
+        Returns:
+            The line.
+        """
+        if repaint and not (regions or layout or recompose) and self.outer_size:
+            regions = (self.outer_size.region,)
+        return super().refresh(*regions, repaint=repaint, layout=layout, recompose=recompose)
 
 
 class MessageCard(Vertical):
@@ -143,7 +181,7 @@ class MessageCard(Vertical):
         Yields:
             The parts.
         """
-        yield Static(self._line(), classes="card-line")
+        yield CardLine(self._line(), classes="card-line")
         note = Static(self._note, classes="card-note")
         note.display = bool(self._note.plain)
         yield note
@@ -179,7 +217,7 @@ class MessageCard(Vertical):
 
     def _redraw_line(self, *, layout: bool = True) -> None:
         try:
-            self.query_one(".card-line", Static).update(self._line(), layout=layout)
+            self.query_one(CardLine).update(self._line(), layout=layout)
         except NoMatches:  # Not composed yet: compose draws it.
             pass
 

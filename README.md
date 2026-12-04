@@ -245,7 +245,8 @@ The TUI:
     text you are reading. A long conversation shows the messages near the one you are
     reading, and more as you scroll or step toward them; a line above and below says how
     many more there are. Its scroll bar stands for all of its messages: drag the thumb, or
-    click the bar, to go straight to the messages at that place. The folds you open stay open
+    click the bar, to go straight to the messages at that place; in the reader, `home` and
+    `end` go straight to its first message and its last. The folds you open stay open
     while the conversation shows, however far you go from them; it opens afresh with them
     closed.
   - Every string from the mail is shown as plain text: escape sequences and control characters
