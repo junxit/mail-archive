@@ -17,6 +17,7 @@ from textual.pilot import Pilot
 
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
 from mail_archive.core.imap import ImapCommandError
+from mail_archive.core.listing import SERVER as SERVER_ROW
 from mail_archive.core.listing import Folder, Row
 from mail_archive.core.state import MessageState, Place
 from mail_archive.core.vault import MAILDIR, open_vault, sha256_file
@@ -33,6 +34,10 @@ from tests.tui.helpers import SIZE, app_on, config_of, screen_text, settle
 
 #: The plain IMAP account of the demo, whose folders are real folders rather than Gmail views.
 WORK = "work"
+
+#: The demo's Gmail account, whose INBOX and labels are views of All Mail (D2).
+GMAIL = "personal"
+ALL_MAIL = "[Gmail]/All Mail"
 
 
 @pytest.fixture
@@ -314,6 +319,88 @@ async def test_m_moves_the_message_to_the_folder_picked(demo: DemoMailbox) -> No
         assert uid not in server_uids(demo, folder)
         assert server_uids(demo, target)
         assert any(f"to {target}" in note for note in notes(app)), notes(app)
+
+
+def gmail_state(demo: DemoMailbox, uid: int) -> tuple[frozenset[str], frozenset[str]]:
+    """One All Mail message's labels and flags on the Gmail account's in-memory server."""
+    with demo.servers[GMAIL].connect() as session:
+        session.examine(ALL_MAIL)
+        (row,) = session.fetch_flags([uid])
+    return frozenset(row.gm_labels or ()), row.flags
+
+
+async def on_a_gmail_message(
+    pilot: Pilot[None], app: MailArchiveApp, demo: DemoMailbox, where: str, *, without: str
+) -> tuple[Row, int]:
+    """Put the reader on a Gmail message listed under All Mail: a search's hit, or a row of All
+    Mail opened in the sidebar; one message, not a conversation, whose labels lack one.
+
+    Returns:
+        The row, and the message's UID in All Mail.
+    """
+    places = None
+    if where == "a search's hit":
+        await pilot.press("slash", *"in:inbox", "enter")
+        await settle(pilot)
+        search = app._search
+        assert search is not None and search.found is not None
+        places = search.found.places
+    else:
+        await to_folder(pilot, app, GMAIL, ALL_MAIL)
+        await pilot.press("l")
+        await settle(pilot)
+    messages = app.query_one(MessageList)
+    for index in range(messages.rows):
+        row = messages.row_at(index)
+        if row is None or row.kind != SERVER_ROW or row.messages != 1:
+            continue
+        if places is not None and places.get((row.kind, row.id)) != (GMAIL, ALL_MAIL):
+            continue
+        folder, uid = uid_of(demo, row)
+        if folder == ALL_MAIL and without not in gmail_state(demo, uid)[0]:
+            messages.move_to(index)
+            await settle(pilot)
+            assert app.query_one(ReaderPane).row == row
+            return row, uid
+    raise AssertionError(f"no Gmail message without {without} listed under All Mail")
+
+
+@pytest.mark.parametrize("where", ["a search's hit", "a row of All Mail"])
+async def test_m_from_all_mail_on_gmail_labels_it_and_u_takes_the_label_off(
+    demo: DemoMailbox, where: str
+) -> None:
+    """On Gmail a search's hit is listed under All Mail (D2), as is a row of All Mail opened in
+    the sidebar, so m to a label adds the label and takes none away (#233): one UID STORE on
+    All Mail, no UID MOVE or UID COPY, the message keeps every label it had, and the note says
+    it was labeled. u takes that label off again, and nothing else."""
+    app = app_on(demo)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        _, uid = await on_a_gmail_message(pilot, app, demo, where, without="Travel")
+        labels, flags = before = gmail_state(demo, uid)
+        server = demo.servers[GMAIL]
+        server.calls.clear()
+        await pilot.press("m")
+        await settle(pilot)
+        picker = app.screen
+        assert isinstance(picker, ChooseFolder)
+        await pilot.press(*"Travel")
+        await settle(pilot)
+        assert [folder.name for folder in picker.shown] == ["Travel"]
+        await pilot.pause(0.5)  # The confirmation ignores Enter until it can have been read.
+        await pilot.press("enter")
+        await done(pilot, app)
+        assert (server.calls.count("UID MOVE"), server.calls.count("UID COPY")) == (0, 0)
+        (stored,) = server.calls.matching("UID STORE")
+        assert (stored.method, stored.folder, stored.uids) == ("store_labels", ALL_MAIL, (uid,))
+        assert gmail_state(demo, uid) == (labels | {"Travel"}, flags)
+        assert any(note.startswith("Labeled it Travel: ") for note in notes(app)), notes(app)
+        assert not any(note.startswith("Moved") for note in notes(app)), notes(app)
+        await pilot.press("u")
+        await done(pilot, app)
+        assert gmail_state(demo, uid) == before
+        assert "Took the Travel label off it." in notes(app), notes(app)
+        assert (server.calls.count("UID MOVE"), server.calls.count("UID COPY")) == (0, 0)
 
 
 async def test_escape_in_the_picker_moves_nothing(demo: DemoMailbox) -> None:

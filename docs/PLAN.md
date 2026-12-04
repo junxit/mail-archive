@@ -1142,6 +1142,21 @@ change made first can't hide it, since a write moves the folder's cached HIGHEST
 while its own `SELECT` shows the cache in step. The undo's own stores are read the same way:
 one none of whose stores names the message is refused, and the row stays as the move left it.
 
+**From All Mail itself (#233).** A search's hit, a row of All Mail opened in the sidebar and a
+conversation's message are listed under All Mail, the folder sync sweeps (D2), so they have no
+view to leave. `m` from there to a label view is one store, `+X-GM-LABELS` of the view's label
+or `+FLAGS (\Flagged)` into Starred, and takes nothing away, as Gmail's "Label as" does. No
+`UID MOVE` or `UID COPY` ever takes mail out of All Mail to put it in a view, which mail in All
+Mail never leaves, whatever the caller says it was listed in: what Gmail does with one is
+unobserved, and were it to take the mail out of All Mail as a delete, `m` would delete mail
+without `#`'s question or its record in the deleted-mail bin (invariant 1). The store is read,
+and the row written down, as the table says; the note says the mail was labeled, not moved, and
+undo takes that label away and nothing else. A message whose row carries the label, or the
+flag, already, so that the view's list shows it, gets no store: the store would change nothing
+on it, and were Gmail to name it all the same, undo would take away a label it had before `m`.
+When that is every message, `m` is refused before anything is sent. Moves to Trash and Spam
+stay real moves, as `#` sends them.
+
 The rule rests on the server sending the untagged `FETCH` for what a `.SILENT` store changed,
 as Dovecot does; RFC 7162 requires it only of a store with `UNCHANGEDSINCE` (§3.1.3), and
 what Gmail sends for a label store is unobserved. If Gmail sends none, every label move and its
@@ -1718,8 +1733,9 @@ server.
   exists, vault file names follow the server's flags. Opening a message marks it read, unless
   `mark_read_on_open = false` (D21). Done in #9.
 - **Moving and deleting.** Move with `m` (`UID MOVE`, or `±X-GM-LABELS` between Gmail's label
-  views). Delete with `#`: the message goes to Trash, and a deleted-mail record keeps where it
-  went. `u` undoes the session's writes, newest first. Done in #9.
+  views, and only `+X-GM-LABELS` from All Mail into one, #233). Delete with `#`: the message
+  goes to Trash, and a deleted-mail record keeps where it went. `u` undoes the session's
+  writes, newest first. Done in #9.
 - **Threads.** JWZ threading with a thread view (quotes and signatures folded, oldest or newest
   first) and thread counts on list rows.
 - **Explorer (`v`).** Browse by Date (year, month, day), Sender (domain, then address) or

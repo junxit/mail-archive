@@ -1,0 +1,4 @@
+- Fixed: on Gmail, `m` from All Mail, as on a search's hit, to a label view adds its label instead of sending a UID MOVE out of All Mail (D9) (#233)
+- Changed: such a move takes no label away, its note says the message was labeled, and `u` takes that one label off again (#233)
+- Changed: such a move leaves out a message the list shows in that view already, and is refused with nothing sent when that is all of them (#233)
+- Changed: README.md and docs/PLAN.md §5.6 say what `m` does on Gmail from All Mail (#233)

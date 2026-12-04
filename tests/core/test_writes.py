@@ -666,6 +666,32 @@ def test_a_gmail_delete_is_a_move_to_trash(tmp_path: Path, vault: Vault) -> None
         assert server.calls.count("UID MOVE") == 1
 
 
+def test_off_gmail_a_move_out_of_a_folder_flagged_all_is_a_move(
+    tmp_path: Path, vault: Vault
+) -> None:
+    """Only Gmail's folders are views of All Mail (D2). On another server a folder flagged
+    \\All is a folder like any other, so a move out of it stays a real UID MOVE (#233)."""
+    server = FakeImapServer()
+    server.add_folder("All", special_use="\\All")
+    server.add_folder("Archive", special_use="\\Archive")
+    server.add_message("All", note(1), internal_date=WHEN)
+    everything = MoveFolder("All", special_use="\\All")
+    with closing(connect(tmp_path / "c.db", CACHE)) as cache:
+        sync(server, cache)
+        (row,) = cache.execute(
+            "SELECT s.id FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+            "WHERE f.name = 'All'"
+        ).fetchone()
+        with attach_vault(cache, vault), server.connect_writable() as writer:
+            copy = server_copy(cache, SERVER, row)
+            assert copy is not None
+            assert copy.special_use == "\\All"
+            done = move_messages(writer, cache, [copy], ARCHIVE, source=everything)
+        assert (done.how, done.undo.words) == ("move", "Moved it to Archive")
+        assert server.calls.count("UID MOVE") == 1
+        assert server.calls.count("UID STORE") == 0
+
+
 # --- Plain delete -------------------------------------------------------------------------------
 
 
