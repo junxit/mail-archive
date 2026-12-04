@@ -32,6 +32,12 @@
   reads its config again, as an account added has it do.
   The refusal is said once, in a notification that says ``ctrl+r`` tries again; the watcher
   waits meanwhile, and watches again once a sweep's login works.
+- **A login mail-archive can't send (#153)**, as its server offers no way to, such as no
+  ``AUTH=PLAIN`` for a password outside ASCII, sends nothing, and is passed over, and tried
+  again by ``ctrl+r``, as a refused login is. But its notification says the server's
+  configuration is in the way, not a wrong password, and what the server would have to offer;
+  the status bar says the account can't be logged in to; and the reader and the archive say
+  that the server's configuration keeps mail-archive out.
 - **A password that can't be had (#126)**, as when the keychain has none for the account, or
   its ``password_cmd`` fails, has the watcher say once that the account has no live updates,
   and why; it then waits as for a refused login, reading the password no more on its own,
@@ -53,7 +59,8 @@
   as the app starts, send a wrong password once. Meanwhile the reader says it is fetching the
   message from the server, and keys answer.
 - **The status bar** says ``live`` while every account is watched, names an account whose login
-  was refused, and else one that is offline while its watcher reconnects.
+  was refused, or can't be sent (#153), and else one that is offline while its watcher
+  reconnects.
 """
 
 import threading
@@ -222,18 +229,25 @@ class Logins:
 
     def changed(self, change: Refusal) -> None:
         """Say once that an account's server refused its login, whoever logged in, and which
-        key tries again: with live updates or without.
+        key tries again: with live updates or without. A login mail-archive couldn't send, as
+        the server offers no way to, is said to be the server's configuration, not a wrong
+        password, with what the server would have to offer (#153).
 
         Args:
             change: What a login changed. Its reason is untrusted text (D20).
         """
         if change.reason is None:  # A login worked: the status bar's to show.
             return
+        said = f"{_name(self._app, change.account)}: {change.reason.rstrip('. ')}."
+        if change.needs is None:
+            said += " Syncs on their own won't log in to it until its password changes"
+        else:
+            said += (
+                " The server's configuration is in the way, not a wrong password: it would have "
+                f"to offer {change.needs}. Syncs on their own pass it over"
+            )
         self._app.notify(
-            one_line(
-                f"{_name(self._app, change.account)}: {change.reason.rstrip('. ')}. Syncs on "
-                f"their own won't log in to it until its password changes{_again(self._app)}."
-            ),
+            one_line(f"{said}{_again(self._app)}."),
             severity="error",
             markup=False,
             timeout=REFUSED_TIMEOUT,
@@ -242,7 +256,9 @@ class Logins:
     def problem(self, account: str) -> str:
         """Say why a refused login stops work on an account, now or before, and which key tries
         it again: the reader can't open a message of it (#125), and an archive of it makes no
-        login (#151). It doesn't quote the server, which the refusal's own notification did.
+        login (#151). It doesn't quote the server, which the refusal's own notification did. A
+        login mail-archive can't send, as the server offers no way to, is the server's
+        configuration, not the password (#153).
 
         Args:
             account: The account id.
@@ -251,9 +267,15 @@ class Logins:
             The words, which the reader draws through ``safe_line()``, and which a job's note
             puts through it (D20).
         """
+        name, needs = _name(self._app, account), self.refused.needs(account)
+        if needs is not None:
+            return (
+                f"the server's configuration keeps mail-archive from logging in to {name}, as it "
+                f"doesn't offer {needs}{_again(self._app)}"
+            )
         return (
-            f"the server refused {_name(self._app, account)}'s login, so it isn't tried again "
-            f"until its password changes{_again(self._app)}"
+            f"the server refused {name}'s login, so it isn't tried again until its password "
+            f"changes{_again(self._app)}"
         )
 
 
@@ -472,10 +494,11 @@ class LiveUpdates:
             self._sweeps.clear()
 
     def _show(self) -> None:
-        """Say in the status bar whether mail is live, or which account's login was refused,
-        or else which is offline."""
+        """Say in the status bar whether mail is live, or which account's login was refused, or
+        can't be logged in to as its server offers no way to send the login (#153), or else
+        which is offline."""
         app, refused_logins = self._app, self._logins.refused
-        refused = [_name(app, a.id) for a in app.config.accounts if a.id in refused_logins]
+        refused = [a.id for a in app.config.accounts if a.id in refused_logins]
         offline = [
             _name(app, a)
             for a, state in self._states.items()
@@ -487,9 +510,13 @@ class LiveUpdates:
         except NoMatches:  # The app is closing, and its screen is gone.
             return
         # Short, so the key hints still fit at 120 columns.
-        if refused:  # First: only the user can mend it.
-            said = refused[0] if len(refused) == 1 else f"{len(refused)} accounts"
-            status.set_live(_fitted(said, ": login refused"), warning=True)
+        if refused:  # First: unlike being offline, it doesn't end on its own.
+            said = _name(app, refused[0]) if len(refused) == 1 else f"{len(refused)} accounts"
+            # A login mail-archive couldn't send was refused by no server (#153); "can't log
+            # in" is true of every account named, whichever refused it.
+            by_servers = all(refused_logins.needs(one) is None for one in refused)
+            rest = ": login refused" if by_servers else ": can't log in"
+            status.set_live(_fitted(said, rest), warning=True)
         elif offline:
             said = offline[0] if len(offline) == 1 else f"{len(offline)} accounts"
             status.set_live(f"{said} offline", warning=True)

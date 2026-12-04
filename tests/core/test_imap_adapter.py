@@ -34,6 +34,7 @@ from mail_archive.core.imap import (
     ImapCommandError,
     ImapConnectionError,
     ImapLoginError,
+    ImapLoginNotOffered,
     ImapSession,
 )
 from mail_archive.core.imap_adapter import (
@@ -435,13 +436,15 @@ def test_a_password_login_cant_send_is_refused_unsent(
     server: ScriptedServer, username: str, password: str
 ) -> None:
     """LOGIN can't carry a line break or a NUL, and the guard passes no other control
-    character than tab: nothing of such a login is sent."""
+    character than tab: nothing of such a login is sent. A changed password mends that, not the
+    server's configuration (#153)."""
     client = plain_client(login=False)
     sent = bytes(server.received)
     with pytest.raises(ImapLoginError, match="can't send") as caught:
         _log_in(client, PasswordLogin(username, password), "x:143")
     assert bytes(server.received) == sent
     assert caught.value.__context__ is None
+    assert not isinstance(caught.value, ImapLoginNotOffered)
 
 
 @pytest.mark.parametrize("disabled", [False, True], ids=["LOGIN allowed", "LOGINDISABLED"])
@@ -502,9 +505,11 @@ def test_a_sasl_login_sends_the_mechanisms_response(server: ScriptedServer) -> N
 
 
 def test_a_mechanism_the_server_lacks_isnt_tried(server: ScriptedServer) -> None:
-    """XOAUTH2 isn't sent to a server that doesn't offer AUTH=XOAUTH2."""
-    with pytest.raises(ImapLoginError, match="XOAUTH2"):
+    """XOAUTH2 isn't sent to a server that doesn't offer AUTH=XOAUTH2, whose configuration is
+    then what stands in the way (#153)."""
+    with pytest.raises(ImapLoginNotOffered, match="XOAUTH2") as caught:
         _log_in(plain_client(login=False), SaslLogin("xoauth2", lambda challenge: b""), "x:143")
+    assert caught.value.needs == "AUTH=XOAUTH2"
     assert "AUTHENTICATE" not in server.commands
 
 
@@ -535,14 +540,16 @@ def test_a_login_outside_ascii_goes_by_authenticate_plain(
 
 
 def test_a_login_outside_ascii_needs_auth_plain(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A server without AUTH=PLAIN gets nothing of such a login, and the error says why."""
+    """A server without AUTH=PLAIN gets nothing of such a login, and the error says why, as one
+    the server's configuration stands in the way of, naming what it would have to offer (#153)."""
     server = ScriptedServer(capabilities=CAPABILITIES.replace(" AUTH=PLAIN", ""))
     assert "AUTH=PLAIN" not in server.capabilities
     monkeypatch.setattr(socket, "create_connection", server.accept)
     client = plain_client(login=False)
     sent = bytes(server.received)
-    with pytest.raises(ImapLoginError, match="doesn't offer AUTH=PLAIN") as caught:
+    with pytest.raises(ImapLoginNotOffered, match="doesn't offer AUTH=PLAIN") as caught:
         _log_in(client, PasswordLogin("ines", NON_ASCII_PASSWORD), "x:143")
+    assert caught.value.needs == "AUTH=PLAIN"
     assert "outside ASCII, which LOGIN can't send" in str(caught.value)
     assert NON_ASCII_PASSWORD not in str(caught.value)
     assert caught.value.__context__ is None
@@ -570,14 +577,16 @@ def test_a_server_that_disables_login_without_auth_plain_gets_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """With LOGIN disabled and no AUTH=PLAIN, there is no way left to send the password: nothing
-    of the login is sent, and the error says why."""
+    of the login is sent, and the error says why, as one the server's configuration stands in
+    the way of, naming what it would have to offer (#153)."""
     server = ScriptedServer(capabilities=CAPABILITIES.replace(" AUTH=PLAIN", " LOGINDISABLED"))
     assert "AUTH=PLAIN" not in server.capabilities
     monkeypatch.setattr(socket, "create_connection", server.accept)
     client = plain_client(login=False)
     sent = bytes(server.received)
-    with pytest.raises(ImapLoginError, match="doesn't offer AUTH=PLAIN") as caught:
+    with pytest.raises(ImapLoginNotOffered, match="doesn't offer AUTH=PLAIN") as caught:
         _log_in(client, PasswordLogin("ines", PASSWORD), "x:143")
+    assert caught.value.needs == "AUTH=PLAIN"
     assert "it disables LOGIN (LOGINDISABLED)" in str(caught.value)
     assert PASSWORD not in str(caught.value)
     assert caught.value.__context__ is None
@@ -598,13 +607,15 @@ def test_a_plain_login_cant_send_is_refused_unsent(
     server: ScriptedServer, username: str, password: str
 ) -> None:
     """A NUL would end a part of the PLAIN message early, and UTF-8 can't encode a lone
-    surrogate: nothing of such a login is sent, not even AUTHENTICATE."""
+    surrogate: nothing of such a login is sent, not even AUTHENTICATE. No server's
+    configuration would carry it, so it isn't one the server stands in the way of (#153)."""
     client = plain_client(login=False)
     sent = bytes(server.received)
     with pytest.raises(ImapLoginError, match="NUL or invalid Unicode") as caught:
         _log_in(client, PasswordLogin(username, password), "x:143")
     assert bytes(server.received) == sent
     assert caught.value.__context__ is None
+    assert not isinstance(caught.value, ImapLoginNotOffered)
 
 
 def test_plain_answers_one_challenge_and_cancels_any_other() -> None:

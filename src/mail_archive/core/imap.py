@@ -102,6 +102,28 @@ class ImapLoginError(ImapError):
     """
 
 
+class ImapLoginNotOffered(ImapLoginError):
+    """The server offers no way to send the login, so mail-archive sent none of it: such as a
+    server without ``AUTH=PLAIN``, which a password needs where it holds a character outside
+    ASCII, or the server disables ``LOGIN``. The server refused nothing: its configuration is in
+    the way, not a wrong password (#153).
+
+    Attributes:
+        needs: What the server would have to offer for the login to go, as a server announces
+            it, such as ``"AUTH=PLAIN"``.
+    """
+
+    def __init__(self, message: str, *, needs: str) -> None:
+        """Make the error.
+
+        Args:
+            message: Why, naming the server and what it doesn't offer.
+            needs: What the server would have to offer.
+        """
+        super().__init__(message)
+        self.needs = needs
+
+
 @runtime_checkable
 class ImapSession(Protocol):
     """A logged-in IMAP connection that reads mail and never changes it.

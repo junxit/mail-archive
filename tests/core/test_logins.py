@@ -4,6 +4,9 @@ in memory, which no repr, error or traceback shows (D16).
 
 Work that writes before it connects asks first, with ``refuses()``, which makes no login (#151).
 
+A login mail-archive can't send, as the server offers no way to, is passed over as a refusal is,
+and says what the server would have to offer (#153).
+
 One login per account goes to the server at a time (#156): a second, begun meanwhile, waits for
 the first's answer and takes its refusal for its own, so that a wrong password goes once. The
 tests hold a login open at the server with an event, rather than sleeping, and see the second
@@ -28,7 +31,12 @@ from types import FrameType
 import pytest
 
 from mail_archive.core import imap_adapter
-from mail_archive.core.imap import ImapConnectionError, ImapLoginError, ImapSession
+from mail_archive.core.imap import (
+    ImapConnectionError,
+    ImapLoginError,
+    ImapLoginNotOffered,
+    ImapSession,
+)
 from mail_archive.core.logins import (
     LOGIN_WAIT,
     REFUSED_BEFORE,
@@ -47,11 +55,21 @@ TAKEN = "taken-" + "Lw4tK9"  # noqa: S105
 #: What the server says as it refuses a password.
 REASON = "imap.example.test refused the login: [AUTHENTICATIONFAILED] no"
 
+#: What the IMAP adapter says as it sends nothing of a login to a server that disables LOGIN and
+#: doesn't offer AUTH=PLAIN, the only other way to send a password (#153).
+NOT_OFFERED = (
+    "imap.example.test:993 doesn't offer AUTH=PLAIN, so mail-archive can't log in: it disables "
+    "LOGIN (LOGINDISABLED), the only other way mail-archive can send a password"
+)
+
 
 class Server:
     """A server that refuses one password and takes any other, counting logins.
 
     Attributes:
+        needs: What it would have to offer for mail-archive to send a login, as when it disables
+            LOGIN and doesn't offer AUTH=PLAIN: then every login fails as the IMAP adapter fails
+            it, before anything is sent (#153), though this counts it; None while it offers a way.
         unavailable: What it says as it fails every login only for now, as when its check of
             logins is down; None while it checks them.
         gate: While set to an event that isn't set, each login is held at the server, before its
@@ -65,6 +83,7 @@ class Server:
         self.fake = FakeImapServer()
         self.logins: list[str] = []
         self.refuses = {REFUSED}
+        self.needs: str | None = None
         self.unavailable: str | None = None
         self.gate: threading.Event | None = None
         self.reached = threading.Event()
@@ -82,6 +101,8 @@ class Server:
             if self.gate is not None:
                 self.reached.set()
                 assert self.gate.wait(10), "the test never let the login go"
+            if self.needs is not None:
+                raise ImapLoginNotOffered(NOT_OFFERED, needs=self.needs)
             if self.unavailable is not None:
                 raise ImapLoginError(f"imap.example.test refused the login: {self.unavailable}")
             if password in self.refuses:
@@ -239,6 +260,57 @@ def test_a_failure_only_for_now_isnt_a_refusal(said: str) -> None:
         refused.log_in("work", reading(REFUSED), server.open_session, again=True)
     assert type(error.value) is ImapLoginError and "work" in refused
     assert [change.reason is None for change in changes] == [False]
+
+
+def test_a_login_mail_archive_cant_send_is_passed_over_and_tried_again() -> None:
+    """A login mail-archive can't send, as the server offers no way to, sends nothing, yet is
+    recorded as a refusal is: the logins after it pass the account over, read again or not, and
+    one asked to try again, as ctrl+r's is, tries it, since a server's configuration can change.
+    Its report, and needs(), say what the server would have to offer; once a login works, the
+    refusal ends, and needs() says nothing (#153)."""
+    changes: list[Refusal] = []
+    clock = Clock()
+    refused, server = RefusedLogins(changes.append, clock=clock), Server()
+    server.needs = "AUTH=PLAIN"  # As a server that disables LOGIN, and doesn't offer AUTH=PLAIN.
+    with pytest.raises(LoginRefused) as first:
+        refused.log_in("work", reading(TAKEN), server.open_session)
+    assert first.value.tried and str(first.value) == NOT_OFFERED
+    assert "work" in refused and refused.needs("work") == "AUTH=PLAIN"
+    clock.advance(REREAD_AFTER)  # So the next login reads the password, and finds the same.
+    with pytest.raises(LoginRefused) as passed:
+        refused.log_in("work", reading(TAKEN), server.open_session)
+    assert not passed.value.tried and refused.refuses("work", reading(TAKEN))
+    assert server.logins == [TAKEN]
+    with pytest.raises(LoginRefused) as again:
+        refused.log_in("work", reading(TAKEN), server.open_session, again=True)
+    assert again.value.tried and server.logins == [TAKEN, TAKEN]
+    server.needs = None  # As once the server offers AUTH=PLAIN.
+    with refused.log_in("work", reading(TAKEN), server.open_session, again=True):
+        pass
+    assert "work" not in refused and refused.needs("work") is None
+    assert changes == [
+        Refusal("work", NOT_OFFERED, "AUTH=PLAIN"),
+        Refusal("work", NOT_OFFERED, "AUTH=PLAIN"),
+        Refusal("work", None),
+    ]
+
+
+def test_a_refusal_by_the_server_after_one_mail_archive_couldnt_send_is_the_servers() -> None:
+    """Once a login can be sent, as with the password changed to one LOGIN carries, a refusal
+    by the server is the server's: needs() says nothing, and its report names nothing for the
+    server to offer (#153)."""
+    changes: list[Refusal] = []
+    clock = Clock()
+    refused, server = RefusedLogins(changes.append, clock=clock), Server()
+    server.needs = "AUTH=PLAIN"
+    with pytest.raises(LoginRefused):
+        refused.log_in("work", reading(TAKEN), server.open_session)
+    server.needs = None
+    clock.advance(REREAD_AFTER)  # So the next login reads the password (#152).
+    with pytest.raises(LoginRefused) as error:
+        refused.log_in("work", reading(REFUSED), server.open_session)  # Changed, and refused.
+    assert error.value.tried and "work" in refused and refused.needs("work") is None
+    assert changes == [Refusal("work", NOT_OFFERED, "AUTH=PLAIN"), Refusal("work", REASON)]
 
 
 def test_one_accounts_refusal_leaves_the_others_alone() -> None:
@@ -816,8 +888,8 @@ def test_a_read_that_stands_is_said_nowhere_and_kept_as_its_moment(
     assert refused._read == {"work": 7_351.625}
     kept = {name: getattr(refused, name) for name in RefusedLogins.__slots__}
     assert set(kept) == {
-        *("_answered", "_digests", "_ended", "_key", "_lock", "_read", "_report", "_turns"),
-        *("clock", "reread_after", "wait"),
+        *("_answered", "_digests", "_ended", "_key", "_lock", "_needs", "_read", "_report"),
+        *("_turns", "clock", "reread_after", "wait"),
     }
     shown = candidates(refused, REFUSED)
     for name, value in kept.items():
@@ -830,7 +902,7 @@ def test_a_read_that_stands_is_said_nowhere_and_kept_as_its_moment(
     server.refuses.clear()  # The provider lets the account in again.
     with refused.log_in("work", reading(REFUSED), server.open_session, again=True):
         pass
-    assert refused._read == {} and refused._digests == {}
+    assert refused._read == {} and refused._digests == {} and refused._needs == {}
 
 
 def test_no_frame_of_a_login_that_read_the_password_holds_its_moment() -> None:

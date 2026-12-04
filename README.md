@@ -372,6 +372,12 @@ The TUI:
   archive counts too: from then on, the syncs on their own don't log in to the account either.
   A server that says the failure is only for now (`[UNAVAILABLE]`), as when its check of
   logins is down, hasn't refused the login: syncs on their own go on trying it.
+  A login mail-archive can't send, as to a server that doesn't offer `AUTH=PLAIN`, which a
+  password outside ASCII needs, or that disables `LOGIN` without it, sends nothing. Its
+  notification says the server's configuration is in the way, not a wrong password, and what
+  the server would have to offer; the status bar says the account can't be logged in to, and
+  opening mail and `e` say so too. Syncs on their own pass it over all the same, and `ctrl+r`
+  tries it again, since a server's configuration can change.
   Nor does a wrong password go twice as the TUI starts: one login per account goes to its
   server at a time, and one begun meanwhile, such as the message you open while the account's
   live updates log in, waits for that one's answer; a refusal answers both. Keys answer

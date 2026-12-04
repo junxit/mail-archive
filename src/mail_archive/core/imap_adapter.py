@@ -17,12 +17,15 @@ is refused. The Dovecot test harness trusts its own CA through ``verified_contex
 outside ASCII, so otherwise both go with ``AUTHENTICATE PLAIN`` (RFC 4616), in UTF-8, if the
 server offers ``AUTH=PLAIN``. They go that way too when the server announces ``LOGINDISABLED``
 once TLS is up, because a client must not send ``LOGIN`` then (RFC 9051, section 6.2.3). A
-:class:`SaslLogin` goes with ``AUTHENTICATE``, and OAuth's XOAUTH2 plugs into it (#26). The
-password, or a SASL response, goes only to a verified server, and never into a log, a message, or
-an error's context. An exception the login doesn't expect, such as a refusal by the guard or
-another bug, would carry it in its traceback, so it is replaced by a fresh :class:`RuntimeError`
-that names only its type. Control flow, such as Ctrl-C's :class:`KeyboardInterrupt` or a
-:class:`SystemExit`, is replaced by a fresh one of the same kind.
+:class:`SaslLogin` goes with ``AUTHENTICATE``, and OAuth's XOAUTH2 plugs into it (#26). A login
+the server offers no way to send, such as one that needs ``AUTH=PLAIN`` from a server without
+it, sends nothing, and raises :class:`~mail_archive.core.imap.ImapLoginNotOffered`, which names
+what the server would have to offer: its configuration is in the way, not a wrong password
+(#153). The password, or a SASL response, goes only to a verified server, and never into a log,
+a message, or an error's context. An exception the login doesn't expect, such as a refusal by
+the guard or another bug, would carry it in its traceback, so it is replaced by a fresh
+:class:`RuntimeError` that names only its type. Control flow, such as Ctrl-C's
+:class:`KeyboardInterrupt` or a :class:`SystemExit`, is replaced by a fresh one of the same kind.
 
 **Commands.** After login the session enables CONDSTORE where the server offers it, so that
 ``EXAMINE`` reports HIGHESTMODSEQ. It searches with ESEARCH where offered, so a folder's UIDs come
@@ -79,6 +82,7 @@ from mail_archive.core.imap import (
     ImapConnectionError,
     ImapError,
     ImapLoginError,
+    ImapLoginNotOffered,
     check_appended,
     check_flag,
     decode_text,
@@ -427,7 +431,8 @@ def connect(
             than PLAIN's one message.
         ImapLoginError: If the server refuses the login, or the login can't be sent: the
             username or password holds a character that no login can carry, or the login needs
-            ``AUTHENTICATE PLAIN`` and the server doesn't offer ``AUTH=PLAIN``. A login needs it
+            ``AUTHENTICATE PLAIN`` and the server doesn't offer ``AUTH=PLAIN``, which is an
+            :class:`~mail_archive.core.imap.ImapLoginNotOffered` (#153). A login needs it
             when the username or password holds a character outside ASCII, or the server
             announces ``LOGINDISABLED``.
         RuntimeError: If any other ``Exception`` is raised while the login is sent, which is a
@@ -627,8 +632,9 @@ def _log_in(client: GuardedIMAPClient, login: PasswordLogin | SaslLogin, where: 
         where: ``host:port``, for messages.
 
     Raises:
-        ImapLoginError: If the server refuses, doesn't offer the mechanism, or the login can't
-            be sent.
+        ImapLoginNotOffered: If the server doesn't offer the mechanism the login needs, so that
+            nothing of it is sent (#153).
+        ImapLoginError: If the server refuses, or the login can't be sent.
         ImapConnectionError: If the connection fails while logging in, or the server sends a
             challenge that isn't base64 or a reply that can't be read, or asks for more than
             PLAIN's one message.
@@ -662,12 +668,15 @@ def _log_in(client: GuardedIMAPClient, login: PasswordLogin | SaslLogin, where: 
             login = SaslLogin("PLAIN", plain)
     if isinstance(login, SaslLogin):
         mechanism = login.mechanism.upper()
-        if f"AUTH={mechanism}".encode() not in offered:
+        needs = f"AUTH={mechanism}"
+        if needs.encode() not in offered:
+            # The server's configuration, not the password: nothing is sent (#153).
             if plain is not None:
-                raise ImapLoginError(
-                    f"{where} doesn't offer AUTH=PLAIN, so mail-archive can't log in: {why}"
+                raise ImapLoginNotOffered(
+                    f"{where} doesn't offer AUTH=PLAIN, so mail-archive can't log in: {why}",
+                    needs=needs,
                 )
-            raise ImapLoginError(f"{where} doesn't offer the {mechanism} login")
+            raise ImapLoginNotOffered(f"{where} doesn't offer the {mechanism} login", needs=needs)
     refused = garbled = unreadable = failed = None
     unexpected: type[BaseException] | None = None
     status: int | None = None  # An exit's status.

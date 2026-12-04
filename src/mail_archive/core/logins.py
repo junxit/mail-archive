@@ -12,6 +12,14 @@ account's refusal. A failure that the server says is only for now, with RFC 5530
 ``[UNAVAILABLE]``, as when its check of logins is down, hasn't refused the password: it is
 raised as it is, and nothing is recorded, so the next login tries again.
 
+**A login mail-archive can't send (#153)**, as the server offers no way to send it, such as no
+``AUTH=PLAIN`` for a password outside ASCII
+(:class:`~mail_archive.core.imap.ImapLoginNotOffered`), sends nothing, so the server refused
+nothing. It is recorded as a refusal all the same, so that the logins that don't try ``again``
+pass the account over, and ``again`` tries it, since a server's configuration can change. Its
+report, and :meth:`RefusedLogins.needs` while it stands, say what the server would have to
+offer, so that the TUI can say the server's configuration is in the way, not a wrong password.
+
 **One login in flight (#156).** Of an account's logins, one at a time goes to its server. One
 that begins while another is on its way waits, on its own thread, for that one's answer. If the
 server refused the same password, it takes the refusal for its own, even when asked to try
@@ -84,7 +92,12 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from mail_archive.core.imap import ImapConnectionError, ImapLoginError, ImapSession
+from mail_archive.core.imap import (
+    ImapConnectionError,
+    ImapLoginError,
+    ImapLoginNotOffered,
+    ImapSession,
+)
 from mail_archive.core.text import safe_line
 
 #: How many random bytes key each run's digests.
@@ -139,12 +152,18 @@ class Refusal:
 
     Attributes:
         account: The account id.
-        reason: What the server said as it refused the login now, untrusted text (D20); None
-            once the refusal is over, as a login worked.
+        reason: What the server said as it refused the login now, or why mail-archive couldn't
+            send it, untrusted text (D20); None once the refusal is over, as a login worked.
+        needs: What the server would have to offer for mail-archive to send the login, such as
+            ``AUTH=PLAIN``, where it sent none because the server offers no way to (#153): the
+            server's configuration is in the way, not a wrong password. None where the server
+            refused the login, or the username or password holds a character that no login can
+            carry, which a changed password mends; and once the refusal is over.
     """
 
     account: str
     reason: str | None
+    needs: str | None = None
 
 
 class _Turn:
@@ -166,9 +185,9 @@ class _Turn:
 
 
 class RefusedLogins:
-    """The accounts whose login a server refused, each with a keyed digest of the password it
-    refused, in memory only; and the turns that let one login per account go to its server at a
-    time (#156). Any thread may use it.
+    """The accounts whose login a server refused, or mail-archive couldn't send (#153), each with
+    a keyed digest of the password refused, in memory only; and the turns that let one login per
+    account go to its server at a time (#156). Any thread may use it.
 
     Attributes:
         wait: How long a login waits, at most, for another of its account's to be answered, in
@@ -184,6 +203,7 @@ class RefusedLogins:
         "_ended",
         "_key",
         "_lock",
+        "_needs",
         "_read",
         "_report",
         "_turns",
@@ -211,6 +231,9 @@ class RefusedLogins:
         self._key = secrets.token_bytes(KEY_BYTES)
         self._lock = threading.Lock()
         self._digests: dict[str, bytes] = {}
+        # What each refused account's server would have to offer, where mail-archive couldn't
+        # send the login (#153), under the lock: only while the refusal stands.
+        self._needs: dict[str, str] = {}
         # When each refused account's password was last read and found to be the one refused,
         # on the clock, under the lock (#152): only while the refusal stands.
         self._read: dict[str, float] = {}
@@ -302,8 +325,9 @@ class RefusedLogins:
             The session.
 
         Raises:
-            LoginRefused: If the server refuses the login, or refused the same password before,
-                as read now or lately, unless ``again``, or as another login tried it since this
+            LoginRefused: If the server refuses the login, or mail-archive can't send it as the
+                server offers no way to (#153); or either refused the same password before, as
+                read now or lately, unless ``again``, or as another login tried it since this
                 one began, so that this one didn't log in.
             ImapLoginError: If the server fails the login only for now (:data:`UNAVAILABLE`),
                 which isn't recorded, so the next login tries again.
@@ -352,21 +376,37 @@ class RefusedLogins:
                             "logging in to %s failed for now: %s", account, safe_line(reason)
                         )
                         raise
+                    # Sent nothing, as the server offers no way to (#153); else the server's.
+                    needs = error.needs if isinstance(error, ImapLoginNotOffered) else None
                     turn.refusal = reason
                     with self._lock:
                         self._digests[account] = digest
                         self._read[account] = read  # As read, so its wait starts there (#152).
-                    logger.info(
-                        "logging in to %s was refused, and isn't tried again on its own until "
-                        "its password changes: %s",
-                        account,
-                        safe_line(reason),
-                    )
-                    self._report(Refusal(account, reason))
+                        if needs is None:
+                            self._needs.pop(account, None)
+                        else:
+                            self._needs[account] = needs
+                    if needs is None:
+                        logger.info(
+                            "logging in to %s was refused, and isn't tried again on its own until "
+                            "its password changes: %s",
+                            account,
+                            safe_line(reason),
+                        )
+                    else:
+                        logger.info(
+                            "mail-archive can't send %s's login, as its server doesn't offer %s, "
+                            "and doesn't try again on its own: %s",
+                            account,
+                            safe_line(needs),
+                            safe_line(reason),
+                        )
+                    self._report(Refusal(account, reason, needs))
                     raise LoginRefused(reason, tried=True) from None
                 with self._lock:
                     ended = self._digests.pop(account, None) is not None
                     self._read.pop(account, None)
+                    self._needs.pop(account, None)
                 if ended:
                     logger.info("logged in to %s, whose login was refused before", account)
                     self._report(Refusal(account, None))
@@ -377,6 +417,21 @@ class RefusedLogins:
             # Out of tracebacks that show local variables, a crash report's (D16): the password,
             # its digest, and the moment of the read, which only the record keeps (#152).
             del password, digest, read
+
+    def needs(self, account: str) -> str | None:
+        """What an account's server would have to offer for mail-archive to send its login,
+        while the account's refusal stands and is one where mail-archive sent nothing, as the
+        server offers no way to (#153).
+
+        Args:
+            account: The account id.
+
+        Returns:
+            Such as ``"AUTH=PLAIN"``; None if the account's login isn't refused, or the refusal
+            is the server's, or of a username or password that no login can carry.
+        """
+        with self._lock:
+            return self._needs.get(account)
 
     def forget_reads(self) -> None:
         """Have each refused account's next login, or question, read its password again, before
