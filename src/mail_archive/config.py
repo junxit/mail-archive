@@ -8,8 +8,9 @@ account's password is in the OS keychain, or comes from its ``password_cmd``
 can read or change adds a warning to the result.
 
 Reading uses :mod:`tomllib`. Edits go through tomlkit, so ``account add``, ``account remove``
-and the TUI's settings keep the user's comments and layout. Each edit is read back before it is
-written, and the file is left alone if anything besides what was edited would change.
+and the TUI's settings keep the user's comments and layout. The lines an edit adds end as the
+file's first line does, in CRLF or in LF. Each edit is read back before it is written, and the
+file is left alone if anything besides what was edited would change.
 
 **Account ids are permanent.** An id is a lowercase slug, unique within the file: letters, digits
 and hyphens (``[a-z0-9-]+``), starting with a letter or digit, at most 64 characters. It names the
@@ -144,6 +145,9 @@ _ACCOUNT_ID = re.compile(r"[a-z0-9][a-z0-9-]*")
 _EMAIL = re.compile(r"[^@\s]+@[^@\s]+")
 _HOST = re.compile(r"[^\s/]+")
 _COLOR = re.compile(r"#[0-9a-fA-F]{6}")
+
+#: An LF that isn't part of a CRLF, as tomlkit ends each line it adds.
+_BARE_LF = re.compile(r"(?<!\r)\n")
 
 #: A new config file, before its first account: :func:`_new_file` fills in the vault.
 _NEW_FILE = """\
@@ -790,7 +794,9 @@ def add_account(
     fields = {
         name: value for name, value in dataclasses.asdict(account).items() if value is not None
     }
+    text = document.as_string()
     _append_account(document, fields)
+    document = _end_added_lines(text, document)
     expected = {**before, "accounts": [*before.get("accounts", []), fields]}
     _save(document, path, expected, existed, default_vault=default_vault)
     logger.info("added account %s (%s) to %s", account.id, account.email, path)
@@ -913,11 +919,16 @@ def save_look(
         path, default_vault=default_vault, required=required
     )
     for key, value in settings.items():
+        if key in document:
+            document[key] = value  # In place, keeping its comment and its line ending.
+            continue
         last = _last_setting(document)
-        if key in document or last is None:
-            document[key] = value  # In place, keeping its comment; or before the first table.
+        text = document.as_string()
+        if last is None:
+            document[key] = value  # Before the first table.
         else:
             document = _add_after(document, last, key, value)
+        document = _end_added_lines(text, document)
     _save(document, path, {**before, **settings}, existed, default_vault=default_vault)
     logger.info(
         "set %s in %s", ", ".join(f"{key} = {value}" for key, value in settings.items()), path
@@ -947,6 +958,35 @@ def _add_after(document: TOMLDocument, last: Item, key: str, value: str) -> TOML
         last.trivia.trail += "\n"
     last.trivia.trail += tomlkit.dumps({key: value})
     return tomlkit.parse(tomlkit.dumps(document))
+
+
+def _end_added_lines(text: str, document: TOMLDocument) -> TOMLDocument:
+    """Give the document again with the lines an edit added ending as its first line does.
+
+    ``text`` is the document's text before the edit, which only added text. Each line it added
+    ends in LF, as tomlkit renders it, as do the line break added after a last line that has
+    none and the blank line tomlkit may add before a table. So when the first line ends in CRLF,
+    each bare LF in what the edit added becomes CRLF, and the text is parsed again. What it
+    added lies between the start and the end the edited text has in common with ``text``; the
+    rest is the file's own text, each line break as it was, in a multi-line string too.
+    """
+    first = text.find("\n")
+    if first < 1 or text[first - 1] != "\r":
+        return document  # The first line ends in LF, as tomlkit's do, or there's no line break.
+    edited = document.as_string()
+    start = _same_start(text, edited)
+    # The two ends in common can't overlap in ``text``, even where what was added repeats the
+    # text after it, as a blank line added before another would.
+    end = len(edited) - min(_same_start(text[::-1], edited[::-1]), len(text) - start)
+    return tomlkit.parse(
+        _BARE_LF.sub(lambda lf: "\r\n" if start <= lf.start() < end else lf.group(), edited)
+    )
+
+
+def _same_start(text: str, other: str) -> int:
+    """Count the characters two texts have in common at their start."""
+    pairs = zip(text, other, strict=False)
+    return next((n for n, (a, b) in enumerate(pairs) if a != b), min(len(text), len(other)))
 
 
 def _read(path: Path) -> str | None:
