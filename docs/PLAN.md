@@ -1280,8 +1280,8 @@ message from a label folder only removes the label, so the mail stays in All Mai
   account's last, `last_folder:<account id>` in `ui_state`, with the account as
   `last_account`, on the data thread, as the scope is. All Inboxes, or a view, is kept as
   `left_in` the same way: a view by its id alone, so that a rename leaves nothing stale, with
-  All Inboxes after it when it was opened over them (`view:<id> over all_inboxes`); a folder
-  under a view is the last folder already. A folder opened after either takes it away. `Esc`
+  All Inboxes after it when it was opened over them (`view:<id> over all_inboxes`), as a
+  folder the user opens is kept already. A folder opened after either takes it away. `Esc`
   from a view, and `v`, give back what is under it, which is then where the TUI is left: the
   folder, or All Inboxes. With nothing under a view or a search, as before a sync lists a
   folder, `Esc` shows the list as it is when the TUI opens with no folder, or the first folder
