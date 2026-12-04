@@ -14,7 +14,10 @@ which counts what goes and says it is gone for good. ``Esc`` and ``q`` close the
 they show can have been read. Each change runs as a job on a thread worker, under the vault's
 lock (D6), and the screen and the list then read again
 (:meth:`~mail_archive.tui.app.MailArchiveApp.restore_from_bin`,
-:meth:`~mail_archive.tui.app.MailArchiveApp.purge_bin`).
+:meth:`~mail_archive.tui.app.MailArchiveApp.purge_bin`). While one runs, ``Enter``, ``p`` and
+``P`` ask nothing: each says so, with the key that stops it, and the app checks again at a yes,
+for a job that started while its question was open
+(:meth:`~mail_archive.tui.app.MailArchiveApp.bin_job_running`, #226).
 
 Only ``p`` and ``P`` ask to delete, through :func:`mail_archive.tui.removing.purge`. A restore
 deletes no entry's file: every bin operation first settles what a crash left mid-move, and an
@@ -139,16 +142,18 @@ class BinScreen(ModalScreen[None]):
         tz: The zone its dates are shown in; None for the local one (D18).
     """
 
-    # As wide as the keys screen, so a vault path shows whole on its own line.
+    # As wide as the keys screen, so a vault path shows whole on its own line. The list scrolls
+    # within 60% of the terminal's rows, so that down to 24 rows the total and the keys fit
+    # below it, and the entry under the cursor never sits past the box's edge. So the box needn't
+    # keep a scroll bar's place, and at 80 columns the keys fit on one line (#226).
     DEFAULT_CSS = """
     BinScreen { align: center middle; }
     BinScreen > VerticalScroll {
         width: 100; max-width: 100%; height: auto; max-height: 90%;
         border: round $accent; background: $surface; padding: 0 1;
-        scrollbar-gutter: stable;
     }
     BinScreen OptionList {
-        height: auto; max-height: 28; border: none; background: transparent;
+        height: auto; max-height: 60vh; border: none; background: transparent;
     }
     BinScreen #bin-total { margin-top: 1; }
     BinScreen #bin-keys { margin-top: 1; }
@@ -256,7 +261,11 @@ class BinScreen(ModalScreen[None]):
         return Text(said)
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        """Ask about putting the chosen entry back, unless a crash left it mid-move.
+        """Ask about putting the chosen entry back, unless a vault bin job is running or a crash
+        left it mid-move.
+
+        While a restore or a purge runs, it asks nothing and says so: the yes would be refused,
+        and that job settles first what a crash left mid-move, so the row may be out of date.
 
         An entry whose purge a crash cut short goes back from here: settling that holds its
         file back, whole, rather than deleting it (#147). One left mid-move into the bin, or
@@ -267,6 +276,8 @@ class BinScreen(ModalScreen[None]):
         that finished between the key and this can have made the list shorter.
         """
         event.stop()
+        if self.mail_app.bin_job_running():  # Said now, rather than after a yes (#226).
+            return
         item = next(
             (each for each in self.contents.items if str(each.entry.id) == event.option_id), None
         )
@@ -298,7 +309,10 @@ class BinScreen(ModalScreen[None]):
         self._ask_purge(everything=True)
 
     def _ask_purge(self, *, everything: bool) -> None:
-        """Ask before a purge deletes, unless it would delete nothing."""
+        """Ask before a purge deletes, unless a vault bin job is running or it would delete
+        nothing."""
+        if self.mail_app.bin_job_running():  # Said now, rather than after a yes (#226).
+            return
         contents = self.contents
         going = contents.everything if everything else contents.due
         if not going:

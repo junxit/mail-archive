@@ -1,0 +1,3 @@
+- Changed: while a vault bin job runs, `Enter`, `p` and `P` on the bin screen say so and ask nothing, rather than refusing after the question's yes (#226)
+- Fixed: at 80×24 the bin screen's keys fit on one line, and a long bin scrolls within its list, so the total, the keys and the cursor stay in view (#226)
+- Added: snapshot tests of the bin screen at 80×24 beside its 120×40 one, and of its restore and purge questions at 80×24 (#226)

@@ -1,6 +1,7 @@
 """The vault bin's screen in the TUI (#128): ``g b`` lists what left the vault, ``Enter`` puts
 the entry under the cursor back, and ``p`` and ``P`` purge what is due or the whole bin, each
-after a confirmation and as a job under the vault's lock."""
+after a confirmation and as a job under the vault's lock. While a bin job runs, each says so and
+asks nothing (#226)."""
 
 from collections.abc import Callable
 from contextlib import closing
@@ -28,7 +29,7 @@ from mail_archive.tui.text import size
 from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.work import Job, Reporter
 from tests.core.test_bin import Crash, crash, out_of_sight
-from tests.tui.helpers import SIZE, app_on, config_of, screen_text, settle
+from tests.tui.helpers import NARROW_SIZE, SIZE, app_on, config_of, screen_text, settle
 from tests.tui.test_actions import Recorder, notes, until
 from tests.tui.test_removal import entries, to_row, to_scope
 
@@ -442,8 +443,12 @@ async def test_a_hostile_path_and_subject_never_reach_the_terminal(
     assert "Mallory <m@example.com>: red[31m" in shown
 
 
-def test_the_vault_bin_screen(demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool]) -> None:
-    """The bin screen over the main screen, with two entries (acceptance criterion 1)."""
+@pytest.mark.parametrize("size", [NARROW_SIZE, SIZE], ids=["80x24", "120x40"])
+def test_the_vault_bin_screen(
+    size: tuple[int, int], demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool]
+) -> None:
+    """The bin screen over the main screen, with two entries (acceptance criterion 1); at 80
+    columns, a row's sender and subject wrap, and the keys still fit on their line (#226)."""
     remove_rows(demo_mailbox, REMOVED[1], REMOVED[0])
 
     async def show_the_bin(pilot: Pilot[None]) -> None:
@@ -452,7 +457,49 @@ def test_the_vault_bin_screen(demo_mailbox: DemoMailbox, snap_compare: Callable[
         await settle(pilot)
         await open_bin(pilot, app)
 
-    assert snap_compare(app_on(demo_mailbox), terminal_size=SIZE, run_before=show_the_bin)
+    assert snap_compare(app_on(demo_mailbox), terminal_size=size, run_before=show_the_bin)
+
+
+@pytest.mark.parametrize(
+    ("key", "question"), [("enter", ConfirmRestore), ("P", ConfirmPurge)], ids=["restore", "purge"]
+)
+def test_the_bin_screens_questions(
+    key: str, question: type, demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool]
+) -> None:
+    """``Enter`` on the newest entry, and ``P``, at 80×24: each question shows whole, down to
+    its keys (#226)."""
+    remove_rows(demo_mailbox, REMOVED[1], REMOVED[0])
+
+    async def ask(pilot: Pilot[None]) -> None:
+        app = pilot.app
+        assert isinstance(app, MailArchiveApp)
+        await settle(pilot)
+        await open_bin(pilot, app)
+        await pilot.press(key)
+        await asked(pilot, app, question)
+
+    assert snap_compare(app_on(demo_mailbox), terminal_size=NARROW_SIZE, run_before=ask)
+
+
+async def test_at_24_rows_a_long_bin_keeps_its_total_keys_and_cursor_in_view(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """At 80×24, a bin longer than the box has room for scrolls within its list: the total and
+    the keys stay in view below it, each on one line, and so does the entry under the cursor,
+    the oldest included (#226)."""
+    made = remove_rows(demo_mailbox, *ages_ago(*range(1, 9)))  # Newest first, as listed.
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=NARROW_SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await open_bin(pilot, app)
+        for _ in made[1:]:
+            await pilot.press("down")
+        await settle(pilot)
+        shown = screen_text(app)
+    assert any(f"{len(made)} entries, " in line for line in shown)
+    assert any(screen_bin._KEYS in line for line in shown)
+    assert any(made[-1].path in line for line in shown)
+    assert not any(made[0].path in line for line in shown)  # More than fits: the list scrolled.
 
 
 # --- Putting one back -------------------------------------------------------------------------
@@ -811,6 +858,82 @@ async def test_while_another_command_holds_the_vault_nothing_changes(
             assert any(note.startswith(said) for note in notes(app))
     assert entries(demo_mailbox) == held
     assert (demo_mailbox.vault_root / held[0].location).is_file()
+
+
+# --- A bin job running already (#226) ---------------------------------------------------------
+
+#: What the screen says while a vault bin job runs, as the app said at a yes before #226.
+RUNNING = "A vault bin job is running already; ctrl+x stops it."
+
+
+def until_stopped(reporter: Reporter) -> None:
+    """A bin job's body that does nothing until the job is stopped, as ``ctrl+x`` stops it."""
+    reporter.job.event.wait(60)
+
+
+def start_a_bin_job(app: MailArchiveApp) -> Job:
+    """Start a vault bin job, as a restore or a purge starts one, that runs until it's stopped.
+
+    Returns:
+        The job.
+    """
+    job = Job("bin", "Purging the vault bin")
+    app.start_job(job, until_stopped)
+    return job
+
+
+@pytest.mark.parametrize("key", ["enter", "p", "P"])
+async def test_while_a_bin_job_runs_no_question_opens(key: str, demo_mailbox: DemoMailbox) -> None:
+    """With a vault bin job running, ``Enter`` on an entry, ``p`` and ``P`` each say so, once,
+    with the key that stops it, and open no question, rather than asking and then refusing the
+    yes; the bin stays as it was (#226, acceptance criterion 1)."""
+    held = remove_rows(demo_mailbox, *ages_ago(40))  # Due, so that p would ask.
+    at_home, other = tripwires(demo_mailbox, held[0])
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        screen = await open_bin(pilot, app)
+        job = start_a_bin_job(app)
+        await pilot.press(key)
+        await until(pilot, lambda: notes(app)[-1:] == [RUNNING], "the note")
+        await pilot.pause()
+        assert app.screen is screen
+        assert not any(isinstance(each, ConfirmRestore | ConfirmPurge) for each in app.screen_stack)
+        assert notes(app).count(RUNNING) == 1
+        assert app.jobs["bin"] is job
+        job.stop()
+        await worked(pilot, app)
+    assert entries(demo_mailbox) == held
+    assert (demo_mailbox.vault_root / held[0].location).is_file()
+    assert at_home.is_file() and other.is_file()
+
+
+@pytest.mark.parametrize("key", ["enter", "p", "P"])
+async def test_a_bin_job_that_starts_while_a_question_is_open_refuses_its_yes(
+    key: str, demo_mailbox: DemoMailbox
+) -> None:
+    """A vault bin job that starts while the restore's or a purge's question is open, as one can
+    when keys typed ahead stack two questions, is still caught at the yes: the app says so and
+    starts nothing, and the bin stays as it was (#226, acceptance criterion 2)."""
+    held = remove_rows(demo_mailbox, *ages_ago(40))
+    at_home, other = tripwires(demo_mailbox, held[0])
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        screen = await open_bin(pilot, app)
+        await pilot.press(key)
+        await asked(pilot, app, ConfirmRestore if key == "enter" else ConfirmPurge)
+        assert RUNNING not in notes(app)
+        job = start_a_bin_job(app)
+        await pilot.press("enter")
+        await until(pilot, lambda: notes(app)[-1:] == [RUNNING], "the refusal")
+        assert app.screen is screen
+        assert app.jobs["bin"] is job
+        job.stop()
+        await worked(pilot, app)
+    assert entries(demo_mailbox) == held
+    assert (demo_mailbox.vault_root / held[0].location).is_file()
+    assert at_home.is_file() and other.is_file()
 
 
 def test_read_bin_takes_no_lock_and_settles_nothing(demo_mailbox: DemoMailbox) -> None:

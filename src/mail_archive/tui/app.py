@@ -1593,14 +1593,31 @@ class MailArchiveApp(App[None]):
             )
             return None
 
+    def bin_job_running(self) -> bool:
+        """Say whether a vault bin job, a restore or a purge, is running; when one is, say so,
+        with the key that stops it (#226).
+
+        The bin screen asks before a question opens, so that none is asked only for its yes to
+        be refused. :meth:`restore_from_bin` and :meth:`purge_bin` ask again at the yes, for a
+        job that started while the question was open, as one can when keys typed ahead stack
+        two questions.
+
+        Returns:
+            Whether one is running.
+        """
+        if "bin" not in self.jobs:
+            return False
+        self._tell_running("A vault bin job is running already")
+        return True
+
     def restore_from_bin(self, item: removing.BinItem) -> None:
-        """Put a vault bin entry's file and record back in the vault, as a job (#128).
+        """Put a vault bin entry's file and record back in the vault, as a job (#128), unless a
+        vault bin job is running already (:meth:`bin_job_running`).
 
         Args:
             item: The entry, as the bin screen listed it, once its restore was confirmed.
         """
-        if "bin" in self.jobs:
-            self._tell_running("A vault bin job is running already")
+        if self.bin_job_running():
             return
         body = partial(removing.restore, backends=self.backends, config=self.config, item=item)
         self.start_job(Job("bin", "Putting it back"), body)
@@ -1609,14 +1626,14 @@ class MailArchiveApp(App[None]):
         """Purge the vault bin, as a job (#128): the one thing in the TUI that deletes a vault
         file on purpose, and only below ``.bin/`` (D9, invariant 5). What else can delete, and
         what a purge an earlier run was cut short in does, are in
-        :mod:`~mail_archive.tui.removing` (#147).
+        :mod:`~mail_archive.tui.removing` (#147). Not while a vault bin job is running already
+        (:meth:`bin_job_running`).
 
         Args:
             everything: Delete every entry, rather than those that have waited
                 ``bin_retention_days``, once that was confirmed.
         """
-        if "bin" in self.jobs:
-            self._tell_running("A vault bin job is running already")
+        if self.bin_job_running():
             return
         body = partial(
             removing.purge, backends=self.backends, config=self.config, everything=everything
