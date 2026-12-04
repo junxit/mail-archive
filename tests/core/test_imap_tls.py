@@ -17,7 +17,12 @@ from collections.abc import Callable, Iterator
 import imapclient
 import pytest
 
-from mail_archive.core.imap import ImapCommandError, ImapConnectionError, ImapLoginError
+from mail_archive.core.imap import (
+    ImapCommandError,
+    ImapConnectionError,
+    ImapLoginError,
+    ImapLoginNotOffered,
+)
 from mail_archive.core.imap_adapter import (
     GuardedIMAPClient,
     PasswordLogin,
@@ -190,11 +195,11 @@ def test_a_server_that_disables_login_over_tls_without_auth_plain_gets_nothing(
     certificates: Certificates, tls_server: Callable[..., TlsImapServer], tls: str
 ) -> None:
     """A server that, once TLS is up, announces LOGINDISABLED and not AUTH=PLAIN leaves no way
-    to send the password: connect() fails with an ImapLoginError that says why, and nothing of
-    the login reaches the server."""
+    to send the password: connect() fails with an ImapLoginNotOffered that says why (#153), and
+    nothing of the login reaches the server."""
     script = ScriptedServer(capabilities=CAPABILITIES.replace(" AUTH=PLAIN", " LOGINDISABLED"))
     server = tls_server(certificates.server, starttls=tls == "starttls", script=script)
-    with pytest.raises(ImapLoginError, match=r"doesn't offer AUTH=PLAIN.*\(LOGINDISABLED\)"):
+    with pytest.raises(ImapLoginNotOffered, match=r"doesn't offer AUTH=PLAIN.*\(LOGINDISABLED\)"):
         connect(
             HOST,
             server.port,

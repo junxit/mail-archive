@@ -1,0 +1,6 @@
+- Fixed: a login mail-archive can't send, as the server offers no AUTH=PLAIN or disables LOGIN, no longer says a changed password would mend it (#153)
+- Changed: the notification of such a login says the server's configuration is in the way, not a wrong password, and what the server would have to offer (#153)
+- Changed: for such an account, the status bar says "can't log in" rather than "login refused", unless every account it names was refused by its server (#153)
+- Changed: the reader and the archive say the server's configuration keeps mail-archive out of such an account, not that its server refused the login (#153)
+- Added: `ImapLoginNotOffered`, raised for a login the server offers no way to send, names what the server would have to offer; `Refusal.needs` carries it (#153)
+- Changed: README.md and docs/PLAN.md (§5.5 step 9) describe a login mail-archive can't send (#153)

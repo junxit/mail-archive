@@ -2,7 +2,10 @@
 dropped connection too, a stalled server never stalls the screen, and the periodic sync and the
 sweep after mail leaves run on their own, for an account added while the app runs too (#30).
 An account whose login was refused is passed over until ctrl+r or a new password, and the
-watchers' threads are their own, so that jobs and opening mail always have one (#112).
+watchers' threads are their own, so that jobs and opening mail always have one (#112). A login
+mail-archive can't send, as the server offers no way to, is said to be the server's
+configuration, not a wrong password, and the status bar tells it from a refused one, as a
+snapshot of each shows (#153).
 
 Each test builds a small demo of its own, whose in-memory servers it changes as another client
 would, and runs the app with live updates on and short timings.
@@ -13,6 +16,7 @@ import dataclasses
 import inspect
 import logging
 import signal
+import socket
 import sqlite3
 import threading
 import time
@@ -36,8 +40,10 @@ from mail_archive.core.imap import (
     ImapCommandError,
     ImapConnectionError,
     ImapLoginError,
+    ImapLoginNotOffered,
     ImapSession,
 )
+from mail_archive.core.imap_adapter import GuardedIMAPClient, PasswordLogin, _log_in
 from mail_archive.core.listing import SERVER
 from mail_archive.core.live import Ended, NoPassword, Refused, Watching
 from mail_archive.core.logins import REREAD_AFTER
@@ -58,6 +64,7 @@ from mail_archive.tui.work import Job
 from tests.conftest import DEMO_SEED
 from tests.core.test_logins import Clock, candidates
 from tests.messages import note
+from tests.scripted_imap import CAPABILITIES, NON_ASCII_PASSWORD, PASSWORD, ScriptedServer
 from tests.tui.helpers import SIZE, app_on, screen_text, settle
 
 
@@ -341,6 +348,8 @@ class Logins:
         refused: The passwords the servers refuse.
         unavailable: Whether the servers fail those logins only for now instead, as when their
             check of logins is down (RFC 5530's ``[UNAVAILABLE]``).
+        not_offered: The accounts whose server offers no way to send the login, each with what
+            the IMAP adapter raises then, sending nothing (#153, :func:`not_offered`).
         hold: Called with each login's account once the server has it, before its answer, on
             the login's thread: a test can hold a login there, as a slow server does (#156).
     """
@@ -357,6 +366,7 @@ class Logins:
         self.missing: set[str] = set()
         self.refused = {REFUSED}
         self.unavailable = False
+        self.not_offered: dict[str, ImapLoginNotOffered] = {}
         self.hold: Callable[[Account], None] | None = None
         self._lock = threading.Lock()
         self._tried: list[tuple[str, str]] = []
@@ -389,6 +399,9 @@ class Logins:
             self._tried.append((account.id, password))
         if self.hold is not None:
             self.hold(account)
+        not_offered = self.not_offered.get(account.id)
+        if not_offered is not None:  # Each login's own, as the adapter raises it (#153).
+            raise ImapLoginNotOffered(str(not_offered), needs=not_offered.needs)
         if password in self.refused:
             said = UNAVAILABLE if self.unavailable else AUTHENTICATION_FAILED
             raise ImapLoginError(f"{account.host}:{account.port} refused the login: {said}")
@@ -584,6 +597,195 @@ async def test_a_changed_password_is_tried_and_neither_reaches_the_log(
     for record in caplog.records:
         logged = f"{record.getMessage()} {record.args!r} {record.exc_text}"
         assert not [text for text in shown if text in logged], record.getMessage()
+
+
+# --- A login mail-archive can't send (#153) ------------------------------------------------------
+
+#: What work's server announces before login, as the scripted server does but for this: no
+#: AUTH=PLAIN, which a password outside ASCII needs; or no AUTH=PLAIN and LOGINDISABLED, so that
+#: no password can go at all.
+NO_AUTH_PLAIN = CAPABILITIES.replace(" AUTH=PLAIN", "")
+LOGIN_DISABLED = CAPABILITIES.replace(" AUTH=PLAIN", " LOGINDISABLED")
+
+#: What the note of a login mail-archive can't send says after why, and what the reader and the
+#: archive say of work then.
+NOT_OFFERED_THEN = (
+    "The server's configuration is in the way, not a wrong password: it would have to offer "
+    "AUTH=PLAIN. Syncs on their own pass it over; ctrl+r tries again."
+)
+WORK_NOT_OFFERED = (
+    "the server's configuration keeps mail-archive from logging in to Work, as it doesn't offer "
+    "AUTH=PLAIN; ctrl+r tries again"
+)
+
+#: The subject of the message in personal's INBOX that the snapshots show, from the vault.
+DELIVERY = "Your delivery could not be completed"
+
+
+def not_offered(
+    monkeypatch: pytest.MonkeyPatch, account: Account, capabilities: str, password: str
+) -> ImapLoginNotOffered:
+    """What the IMAP adapter raises as it logs in to an account's server, scripted to announce
+    what the test says, with a password: so that the test's logins fail as the adapter's would
+    with such a server, sending nothing (tests/core/test_imap_adapter.py pins the rest).
+
+    Returns:
+        The error, which says what the server would have to offer.
+    """
+    script = ScriptedServer(capabilities=capabilities)
+    with monkeypatch.context() as patched:
+        patched.setattr(socket, "create_connection", script.accept)
+        client = GuardedIMAPClient(account.host, account.port, ssl=False)
+    sent, where = bytes(script.received), f"{account.host}:{account.port}"
+    with pytest.raises(ImapLoginNotOffered) as error:
+        _log_in(client, PasswordLogin(account.username, password), where)
+    assert bytes(script.received) == sent, "the login reached the server"
+    return error.value
+
+
+def account_of(app: MailArchiveApp, account: str) -> Account:
+    """An account of the app's config, by id."""
+    (found,) = [one for one in app.config.accounts if one.id == account]
+    return found
+
+
+def cant_send(app: MailArchiveApp) -> list[str]:
+    """What the notifications have said of logins mail-archive can't send."""
+    return [text for text in notes(app) if "configuration is in the way" in text]
+
+
+@pytest.mark.parametrize(
+    ("capabilities", "password"),
+    [(NO_AUTH_PLAIN, NON_ASCII_PASSWORD), (LOGIN_DISABLED, PASSWORD)],
+    ids=["no AUTH=PLAIN", "LOGINDISABLED"],
+)
+async def test_a_login_mail_archive_cant_send_is_said_to_be_the_servers_configuration(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch, capabilities: str, password: str
+) -> None:
+    """A server that doesn't offer AUTH=PLAIN, which work's password outside ASCII needs, and
+    one that disables LOGIN without it, get nothing of work's login. The note says so once: the
+    server's configuration is in the way, not a wrong password, what it would have to offer, and
+    that ctrl+r tries again; never that a changed password mends it. The status bar says work
+    can't be logged in to, the key hints beside it at 120 columns; what the reader and the
+    archive say of work names the server's configuration too; and the syncs on their own don't
+    try the login again (#153)."""
+    logins = Logins(demo)
+    logins.passwords["work"] = password
+    app = live_app(demo, backends=logins.backends())
+    error = not_offered(monkeypatch, account_of(app, "work"), capabilities, password)
+    logins.not_offered["work"] = error
+    async with app.run_test(size=SIZE) as pilot:
+        status = app.query_one(StatusBar)
+        await until(lambda: status.live == "Work: can't log in", "work's note in the status bar")
+        await until(lambda: "sync" not in app.jobs, "the first sync")
+        for _ in range(2):
+            assert app.start_sync(app.config.accounts, automatic=True)  # As every sync_minutes.
+            await until(lambda: "sync" not in app.jobs, "an automatic sync")
+        await settle(pilot)
+        assert logins.tried("work") == [password]
+        assert cant_send(app) == [f"Work: {error}. {NOT_OFFERED_THEN}"]
+        assert refusals(app) == [] and not [one for one in notes(app) if "password changes" in one]
+        assert status.live_warning
+        assert shown(app, "Work: can't log in") == 1 and shown(app, "q quit") == 1
+        assert app.logins.problem("work") == WORK_NOT_OFFERED
+
+
+async def test_ctrl_r_tries_a_login_mail_archive_couldnt_send_again(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ctrl+r tries work's login again, though mail-archive couldn't send it, since a server's
+    configuration can change: while the server still offers no way to send it, nothing goes,
+    and the note says so again; once the server offers AUTH=PLAIN, the login goes, the status
+    bar's note ends, and work is watched again on the connection ctrl+r's sync made: its new
+    mail comes in without a key (#153)."""
+    logins = Logins(demo)
+    logins.passwords["work"] = PASSWORD
+    app = live_app(demo, backends=logins.backends())
+    error = not_offered(monkeypatch, account_of(app, "work"), LOGIN_DISABLED, PASSWORD)
+    logins.not_offered["work"] = error
+    said = f"Work: {error}. {NOT_OFFERED_THEN}"
+    async with app.run_test(size=SIZE) as pilot:
+        status = app.query_one(StatusBar)
+        await until(lambda: status.live == "Work: can't log in", "work's note in the status bar")
+        await until(lambda: "sync" not in app.jobs, "the first sync")
+        await pilot.press("ctrl+r")
+        await until(lambda: "sync" not in app.jobs, "ctrl+r's sync")
+        await pilot.pause()
+        assert logins.tried("work") == [PASSWORD, PASSWORD]
+        assert status.live == "Work: can't log in" and cant_send(app) == [said, said]
+        del logins.not_offered["work"]  # As once the server offers AUTH=PLAIN.
+        await pilot.press("ctrl+r")
+        await until(lambda: status.live == "live", "work watched again")
+        demo.servers["work"].add_message("INBOX", note(909))
+        cache_path = demo.backends.data_dir / CACHE_FILE
+        await until(lambda: "Note 909" in subjects(cache_path, "work", "INBOX"), "work's new mail")
+        assert logins.tried("work") == [PASSWORD, PASSWORD, PASSWORD]
+        assert app.logins.refused.needs("work") is None and cant_send(app) == [said, said]
+
+
+async def test_the_status_bar_tells_a_login_mail_archive_cant_send_from_a_refused_one(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With work's login one mail-archive can't send, and personal's refused by its server, the
+    status bar says the two accounts can't be logged in to, which is true of both, rather than
+    that both were refused; once work's server offers AUTH=PLAIN and ctrl+r logs in to work, it
+    names personal alone, as refused (#153)."""
+    logins = Logins(demo, refused="personal")
+    logins.passwords["work"] = PASSWORD
+    app = live_app(demo, backends=logins.backends())
+    work = account_of(app, "work")
+    logins.not_offered["work"] = not_offered(monkeypatch, work, LOGIN_DISABLED, PASSWORD)
+    async with app.run_test(size=SIZE) as pilot:
+        status = app.query_one(StatusBar)
+        await until(lambda: status.live == "2 accounts: can't log in", "both accounts' note")
+        await until(lambda: "sync" not in app.jobs, "the first sync")
+        del logins.not_offered["work"]  # As once work's server offers AUTH=PLAIN.
+        await pilot.press("ctrl+r")
+        await until(lambda: status.live == "Personal: login refused", "personal's note alone")
+        await until(lambda: "sync" not in app.jobs, "ctrl+r's sync")
+        assert app.logins.refused.needs("personal") is None
+
+
+@pytest.mark.parametrize("whose", ["mail-archive", "server"])
+def test_a_snapshot_of_each_kind_of_refusal(
+    demo: DemoMailbox,
+    monkeypatch: pytest.MonkeyPatch,
+    snap_compare: Callable[..., bool],
+    whose: str,
+) -> None:
+    """Snapshots: work's login one mail-archive can't send, as its server disables LOGIN without
+    AUTH=PLAIN; and one its server refused. Each shows in the status bar's note, beside the key
+    hints, and in the notification (#153)."""
+    logins = Logins(demo, refused="work" if whose == "server" else None)
+    app = live_app(demo, backends=logins.backends())
+    said = "Work: login refused"
+    if whose == "mail-archive":
+        logins.passwords["work"] = PASSWORD
+        work = account_of(app, "work")
+        logins.not_offered["work"] = not_offered(monkeypatch, work, LOGIN_DISABLED, PASSWORD)
+        said = "Work: can't log in"
+    # The note shows however slowly the run gets to the snapshot; how long isn't drawn.
+    monkeypatch.setattr("mail_archive.tui.live.REFUSED_TIMEOUT", 600.0)
+
+    async def shown_refused(pilot: Pilot[None]) -> None:
+        assert app.live is not None
+        live, status = app.live, app.query_one(StatusBar)
+        await until(lambda: status.live == said, "work's note in the status bar")
+        await until(lambda: "sync" not in app.jobs, "the first sync")
+        await until(lambda: isinstance(live._states.get("personal"), Watching), "personal's sync")
+        await settle(pilot)
+        # The mail those syncs bring in can reach the list before it is first read, or after,
+        # which leaves the cursor on another row: so it goes to one in the vault, read offline.
+        messages = app.query_one(MessageList)
+        (delivery,) = [
+            index
+            for index in range(messages.rows)
+            if (row := messages.row_at(index)) is not None and row.subject == DELIVERY
+        ]
+        messages.move_to(delivery)
+        await settle(pilot)
+
+    assert snap_compare(app, terminal_size=SIZE, run_before=shown_refused)
 
 
 # --- A password that can't be had (#126) ---------------------------------------------------------

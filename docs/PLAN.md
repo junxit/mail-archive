@@ -750,6 +750,17 @@ each folder in an account:
    draws at random, in memory (D16). The refusal is said once, saying that `ctrl+r` tries again,
    and the status bar names the account while it is passed over.
 
+   **A login mail-archive can't send (#153)**, as the server offers no way to, such as no
+   `AUTH=PLAIN` for a password outside ASCII, or `LOGINDISABLED` without it, sends nothing: the
+   adapter raises `ImapLoginNotOffered`, which names what the server would have to offer. It is
+   recorded and passed over as a refusal is, and `ctrl+r` tries it again, since a server's
+   configuration can change. But its notification says the server's configuration is in the
+   way, not a wrong password, and what the server would have to offer; the status bar says the
+   account can't be logged in to, as it does of several accounts once any is such; and the
+   reader and the archive say the server's configuration keeps mail-archive out. A username or
+   password holding a character that no login can carry isn't sent either, but a changed
+   password mends that, so it is said as a refused login is.
+
    **Opening mail (#125)** logs in through the same `RefusedLogins`, which the app holds
    (`Logins` in `tui/live.py`) rather than its live updates, since a run without them opens mail
    and syncs too. While the account's password is the one refused, a message that is neither
