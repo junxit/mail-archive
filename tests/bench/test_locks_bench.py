@@ -92,6 +92,13 @@ LOOKUP_LIMIT = 1.0
 #: the longest.
 BATCH_LIMIT = 0.500
 
+#: How long the plan's process of its own may run, in seconds, before it is killed and the
+#: bench fails saying so (:func:`~tests.bench.tooling.run_apart`). It ran 0.6 s on a Mac, the
+#: plan holding the lock for 0.48 s of it, and on CI's runners the plan holds it 0.41 to
+#: 0.78 s. A plan that hangs fails the bench well within its job's 20 minutes, rather than
+#: after run_apart()'s 600 s (#240).
+PLAN_TIMEOUT = 30.0
+
 #: Where the functions that run a transaction for its caller live, which :func:`caller` skips.
 HELPERS = frozenset({db_module.__file__, contextlib.__file__})
 
@@ -384,7 +391,11 @@ async def test_an_opened_messages_indexing_never_waits_for_an_archive_plan(
     stop = threading.Event()
     opening = asyncio.create_task(asyncio.to_thread(open_until, stop, mailbox))
     try:
-        plan = await run_apart("-m", "tests.bench.planning", str(mailbox.root))
+        started = time.monotonic()
+        plan = await run_apart(
+            "-m", "tests.bench.planning", str(mailbox.root), timeout=PLAN_TIMEOUT
+        )
+        took = time.monotonic() - started
     finally:
         stop.set()
         opens = await opening
@@ -396,7 +407,8 @@ async def test_an_opened_messages_indexing_never_waits_for_an_archive_plan(
         print(f"\n  opening mail while an archive of {plan['planned']:,} messages is planned:")
         print(
             f"    the plan held vault.db's write lock for {(ended - began) / 1e9:.2f} s,"
-            f" in a process of its own; {versions()}"
+            f" in a process of its own that ran {took:.1f} s of the {PLAN_TIMEOUT:g} it may;"
+            f" {versions()}"
         )
         for origin in (Origin.VAULT, Origin.CACHE):
             runs = [each.seconds for each in during if each.origin is origin]
