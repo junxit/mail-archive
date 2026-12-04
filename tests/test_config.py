@@ -88,6 +88,11 @@ def write_config(text: str, mode: int = 0o600) -> Path:
     return path
 
 
+def crlf(text: str) -> str:
+    """The text with CRLF line endings, as an editor set to them saves it."""
+    return text.replace("\n", "\r\n")
+
+
 # Where things live
 
 
@@ -667,6 +672,102 @@ def test_edit_keeps_the_mode_and_the_symlink(tmp_path: Path) -> None:
     assert "spare" in [
         account.id for account in load_config(config_path(), default_vault=default_vault()).accounts
     ]
+
+
+# Line endings: the files are read back as bytes, since reading text would hide them.
+
+
+def test_the_look_keeps_a_crlf_files_line_endings() -> None:
+    """In a file whose lines end in CRLF, a new setting's line, after the last setting, ends in
+    CRLF too, and one the file has keeps its comment and its line ending (#216)."""
+    vault_line = 'vault = "~/MailArchive"  # on the internal disk\n'
+    with_theme = HAND_WRITTEN.replace(vault_line, vault_line + 'theme = "dark"  # mine\n')
+    path = write_config(crlf(with_theme))
+    save_look({"glyphs": "ascii", "theme": "light"}, config_path(), default_vault=default_vault())
+    saved = 'theme = "light"  # mine\nglyphs = "ascii"\n'
+    assert path.read_bytes() == crlf(HAND_WRITTEN.replace(vault_line, vault_line + saved)).encode()
+
+
+@pytest.mark.parametrize(
+    ("text", "saved"),
+    [
+        # No top-level setting: before the first table, after the comment line above it.
+        (
+            "# My mail.\n\n# Personal mail first.\n" + ACCOUNT,
+            '# My mail.\n\n# Personal mail first.\ntheme = "light"\n' + ACCOUNT,
+        ),
+        # No top-level setting and a table first: tomlkit puts a blank line between them.
+        ('[keys]\narchive = "e"\n', 'theme = "light"\n\n[keys]\narchive = "e"\n'),
+        # A last line with no line break gets one before the new setting.
+        (
+            '# My mail.\nvault = "~/MailArchive"',
+            '# My mail.\nvault = "~/MailArchive"\ntheme = "light"\n',
+        ),
+    ],
+)
+def test_the_look_ends_its_lines_as_a_crlf_files_lines_end(text: str, saved: str) -> None:
+    """In a file whose lines end in CRLF, a new setting's line ends in CRLF, as does each line
+    break added with it, and every other line is as it was (#216)."""
+    path = write_config(crlf(text))
+    save_look({"theme": "light"}, config_path(), default_vault=default_vault())
+    assert path.read_bytes() == crlf(saved).encode()
+
+
+@pytest.mark.parametrize(
+    ("text", "added"),
+    [
+        # After the last account and the comment line that hugs it, before the blank line.
+        (
+            HAND_WRITTEN,
+            HAND_WRITTEN.replace(
+                "# The work server is slow.\n\n",
+                "# The work server is slow.\n\n" + SPARE_TABLE + "\n",
+            ),
+        ),
+        # The first account, after the blank line tomlkit adds before it.
+        ('vault = "~/MailArchive"\n', 'vault = "~/MailArchive"\n\n' + SPARE_TABLE),
+        # The first account, after a last line with no line break.
+        ('# top\nvault = "~/MailArchive"', '# top\nvault = "~/MailArchive"\n\n' + SPARE_TABLE),
+    ],
+)
+def test_add_ends_the_accounts_lines_as_a_crlf_files_lines_end(text: str, added: str) -> None:
+    """In a file whose lines end in CRLF, the account's lines end in CRLF, as does each line
+    break added with them, and no other line changes (#216)."""
+    path = write_config(crlf(text))
+    add_account(spare(), config_path(), default_vault=default_vault())
+    assert path.read_bytes() == crlf(added).encode()
+
+
+@pytest.mark.parametrize(
+    ("text", "saved"),
+    [
+        (
+            '# top\r\nvault = "~/MailArchive"\n',
+            '# top\r\nvault = "~/MailArchive"\ntheme = "light"\r\n',
+        ),
+        (
+            '# top\nvault = "~/MailArchive"\r\n',
+            '# top\nvault = "~/MailArchive"\r\ntheme = "light"\n',
+        ),
+    ],
+)
+def test_a_new_line_ends_as_the_first_line_does_in_a_file_whose_lines_end_both_ways(
+    text: str, saved: str
+) -> None:
+    """In a file whose lines end both ways, a new line ends as the file's first line does, and
+    the file's own lines keep their endings (#216)."""
+    path = write_config(text)
+    save_look({"theme": "light"}, config_path(), default_vault=default_vault())
+    assert path.read_bytes() == saved.encode()
+
+
+def test_a_multi_line_strings_line_breaks_stay_as_they_are() -> None:
+    """A multi-line string's line breaks are the file's own, so they stay as they are, LF ones
+    in a file whose lines end in CRLF too, even with the new account right after them (#216)."""
+    text = crlf('vault = "~/MailArchive"\n\n' + ACCOUNT) + 'name = """\nHome\nmail"""\r\n'
+    path = write_config(text)
+    add_account(spare(), config_path(), default_vault=default_vault())
+    assert path.read_bytes() == (text + "\r\n" + crlf(SPARE_TABLE)).encode()
 
 
 # Field helpers

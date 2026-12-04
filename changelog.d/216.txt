@@ -1,0 +1,1 @@
+- Fixed: in a config file whose lines end in CRLF, the lines `account add` and the TUI's settings and add-account form add end in CRLF too, not LF (#216)
