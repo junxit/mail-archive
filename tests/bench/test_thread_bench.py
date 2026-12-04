@@ -4,9 +4,9 @@ UI thread's time, #29's bound on one callback, all that the step sets off counte
 median step under 8 ms. On another runner both bounds are scaled by how long a reference takes
 there, timed after each step (#202): Textual laying out a made message's text, with none of the
 app's code in it (:class:`tests.bench.tooling.Reference`). A loaded runner slows the reference
-as it slows the steps, and a regression in the app slows only the steps. Dragging the scroll
-bar's thumb through the 300 messages (#134) takes no callback over 50 ms, each move's time
-printed.
+as it slows the steps, and a regression in the app slows only the steps. Each move of the scroll
+bar's thumb dragged through the 300 messages (#134) takes under 50 ms on such a runner too, the
+bound scaled the same way by the reference timed after each move.
 
 The mailbox is #114's (:mod:`tests.tui.test_long_conversations`): on the fake server, a note on
 its own, newest, and conversations of 300 and 100 messages, each reply quoting the one before
@@ -195,15 +195,19 @@ async def move(app: MailArchiveApp, row: int) -> None:
     raise AssertionError(f"the move to row {row} never settled")
 
 
-async def test_dragging_the_thumb_through_a_300_message_conversation_has_no_callback_over_50_ms(
+async def test_dragging_the_thumb_through_300_messages_has_no_move_over_50_ms_scaled_to_its_runner(
     long_mailbox: Backends, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """The scroll bar's thumb dragged a row at a time from the bottom of the bar to its top and
-    back, three times, takes no callback of the UI thread's over 50 ms, #29's bound, and shows
-    no more cards than #114 allows; each move's time, all it sets off counted, is printed, the
-    median, the 95th percentile and the slowest."""
+    back, three times: on a runner as fast as CI's typical one, each move takes under 50 ms of
+    the UI thread's time, #29's bound on one callback, all it sets off counted, the bound scaled
+    to the runner the bench runs on by the reference timed after each move (#202); and the view
+    shows no more cards than #114 allows. The median, the 95th percentile and the slowest moves
+    are printed, with the reference, what the slowest move and the median read, and the slowest
+    callbacks."""
     app = app_of(long_mailbox)
     moves: list[tuple[float, str]] = []
+    reference = Reference()
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot, seconds=30)
         await opened(pilot, conversation_at(app, LONG))
@@ -217,16 +221,25 @@ async def test_dragging_the_thumb_through_a_300_message_conversation_has_no_call
                     before = timings.total
                     await move(app, row)
                     moves.append((timings.total - before, f"to row {row}"))
+                    reference.run()  # Between moves: a load that comes and goes meets both.
                     assert len(view.cards) <= SHOWN_CARDS, row
         await pilot.mouse_up(bar, offset=(0, last))
     spent = sorted(each for each, _ in moves)
+    median = statistics.median(spent)
     worst = sorted(moves, reverse=True)[:5]
     said = ", ".join(f"{each * 1000:.1f} ms ({what})" for each, what in worst)
+    pace = reference.pace
+    read = (
+        f"the reference {reference.median * 1000:.2f} ms beside them, {pace:.2f} times CI's"
+        f" typical runner's, so the slowest move reads as {worst[0][0] / pace * 1000:.1f} ms"
+        f" against {SLOWEST * 1000:g} and the median as {median / pace * 1000:.1f} ms"
+    )
     with capsys.disabled():
         print(
             f"\n  {len(moves)} moves of the thumb through {LONG} messages, the UI thread's time,"
-            f" {versions()}: median {statistics.median(spent) * 1000:.1f}"
+            f" {versions()}: median {median * 1000:.1f}"
             f" ms, 95th percentile {spent[round(len(spent) * 0.95) - 1] * 1000:.1f} ms,"
-            f" slowest {said}; slowest callbacks: {timings.worst() or 'none over 10 ms'}"
+            f" slowest {said}; {read}; slowest callbacks: {timings.worst() or 'none over 10 ms'}"
         )
-    assert not timings.slowest or max(timings.slowest)[0] < SLOWEST, timings.worst()
+    bound = reference.scaled(SLOWEST)
+    assert worst[0][0] < bound, f"{said}; {read}"
