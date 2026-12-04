@@ -36,9 +36,11 @@ decides.
 
 **A password that can't be had (#126)**, as when the keychain has none for the account, or its
 ``password_cmd`` fails, doesn't end it either. The watcher reports :class:`NoPassword` and waits
-the same way, reading the password no more on its own, since each sweep reads it anyway: the
-first sweep whose login works lends it the connection. Where passwords come from isn't core's to
-know, so the errors that say one can't be had are the caller's to name, as ``no_password``.
+the same way, reading the password no more on its own, since the sweeps read it anyway (one
+begun within half a minute of a read that failed answers from that read instead, as
+:class:`~mail_archive.core.logins.RefusedLogins` keeps it, #236): the first sweep whose login
+works lends it the connection. Where passwords come from isn't core's to know, so the errors
+that say one can't be had are the caller's to name, as ``no_password``.
 
 **Locking.** The watcher's folder sync holds the account's sync lock
 (:func:`~mail_archive.core.sync.account_lock`), and yields to any other sync that holds it, in

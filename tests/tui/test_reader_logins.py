@@ -21,11 +21,16 @@ The tests set the clock it is timed on.
 Once a login of the account works, ctrl+r's or a sync's with a changed password, what the reader
 shows as refused opens again with no key (#155): the message, or each of a conversation's
 messages that the refusal kept from opening, once, and nothing for a row the reader has left.
+
+A read that fails, as with a ``password_cmd`` that exits with an error, stands for a while too
+(#236): the reader says why for each message, in the command's words, and runs the command once.
 """
 
 import dataclasses
 import inspect
+import json
 import logging
+import shlex
 import threading
 import time
 from collections.abc import Callable
@@ -47,6 +52,7 @@ from mail_archive.core.logins import REREAD_AFTER
 from mail_archive.core.opening import Origin, Unavailable, Where, locate
 from mail_archive.core.state import Place, attach_vault
 from mail_archive.core.vault import open_vault
+from mail_archive.credentials import get_password
 from mail_archive.demo import MIN_SIZE
 from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.demo.mailbox import DemoMailbox
@@ -898,3 +904,75 @@ async def test_a_refusal_that_ends_while_a_message_opens_still_opens_it_again(
         # The same row, not one the list announced again: the refusal opened it again.
         assert reader.row is row and reader.loaded.opened.origin is Origin.SERVER
         assert logins.tried("work") == [REFUSED] * 3
+
+
+# --- One read while it can't be read (#236) ------------------------------------------------------
+
+#: What the reader says of each of work's messages that are only on the server while work's
+#: password_cmd fails: the command's label and the problem, in credentials.py's words (#236).
+WORK_CMD_FAILED = (
+    "can't log in: password_cmd for account 'work' exited with status 3. Run it in a terminal "
+    "to see why; mail-archive never shows its output, which may hold the password"
+)
+
+#: What the stand-in password_cmd prints before it fails, which nothing may show. Not a password.
+PRINTED = "printed-" + "Kq8vN3"
+
+
+def failing_password_cmd(root: Path) -> tuple[str, Path]:
+    """A stand-in for a password_cmd that fails, as a password manager's does while it is
+    locked: it notes each run in a file, prints something, and exits with status 3.
+
+    Returns:
+        Its command line, and the file its runs are noted in.
+    """
+    runs, script = root / "runs", root / "failing-password"
+    script.write_text(f"#!/bin/sh\necho run >> {shlex.quote(str(runs))}\necho {PRINTED}\nexit 3\n")
+    script.chmod(0o700)
+    return shlex.quote(str(script)), runs
+
+
+def runs_of(runs: Path) -> int:
+    """How many times the stand-in password_cmd has run."""
+    return len(runs.read_text().splitlines()) if runs.exists() else 0
+
+
+async def test_a_conversations_messages_run_a_failing_password_cmd_once(tmp_path: Path) -> None:
+    """The thread view opens a conversation's 50 messages, only on the server, one after
+    another: with the account's password_cmd failing, that runs it once for them all, not once
+    each, and the reader says why for each message, in the command's words, never what it
+    printed. Nothing logs in. Once the read's wait is over, opening the conversation again runs
+    the command once more (#236)."""
+    command, runs = failing_password_cmd(tmp_path)
+    garden = made_backends(tmp_path / "garden", garden_server())
+    with garden.config_path.open("a") as config:  # Work's table is the file's last.
+        config.write(f"password_cmd = {json.dumps(command)}\n")
+    tried = []
+
+    def log_in(account: Account, *, password: str | None = None) -> ImapSession:
+        del password
+        tried.append(account.id)
+        raise AssertionError("nothing logs in without a password")
+
+    app = app_of(dataclasses.replace(garden, open_session=log_in, read_password=get_password))
+    assert [account.password_cmd for account in app.config.accounts] == [command]
+    app.logins.refused.clock = clock = Clock()
+    async with app.run_test(size=SIZE) as pilot:
+        reader, messages = app.query_one(ReaderPane), app.query_one(MessageList)
+        for step in range(2):
+            await settle(pilot, seconds=30)
+            assert reader.in_conversation and len(reader.members) == LENGTH
+            opened = [reader._opened.get((one.kind, one.id)) for one in reader.members]
+            assert all(
+                isinstance(one, Problem) and one.message == WORK_CMD_FAILED for one in opened
+            )
+            assert runs_of(runs) == step + 1 and tried == []
+            messages.move_to(1)  # A message on its own, answered from the same read.
+            await settle(pilot)
+            assert reader.problem == Problem(WORK_CMD_FAILED)
+            assert f"Can't open this message: {WORK_CMD_FAILED}." in says(app)
+            clock.advance(REREAD_AFTER)
+            messages.move_to(0)  # The conversation, opened again.
+        await settle(pilot, seconds=30)
+        assert runs_of(runs) == 3 and tried == []
+        assert PRINTED not in says(app)
