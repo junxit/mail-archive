@@ -802,11 +802,13 @@ async def test_once_a_missing_password_is_back_a_syncs_login_watches_the_account
 ) -> None:
     """With work's password missing as the TUI starts, its watcher says so once, and waits,
     reading the password no more on its own (#126). Once the password is back, the first sync
-    whose login works, the periodic one or ctrl+r's, lends the watcher its connection: work is
-    watched again with no second login, and its new mail comes in without a key."""
+    whose login works, the periodic one once the last failed read's half-minute is over (#236),
+    or ctrl+r's, lends the watcher its connection: work is watched again with no second login,
+    and its new mail comes in without a key."""
     logins = Logins(demo)
     logins.missing.add("work")
     app = live_app(demo, backends=logins.backends())
+    app.logins.refused.clock = clock = Clock()
     async with app.run_test(size=SIZE) as pilot:
         assert app.live is not None
         live, status = app.live, app.query_one(StatusBar)
@@ -819,6 +821,7 @@ async def test_once_a_missing_password_is_back_a_syncs_login_watches_the_account
         assert status.live is None
         logins.missing.clear()  # As once the keychain is unlocked.
         if how == "periodic":
+            clock.advance(REREAD_AFTER)  # A minute apart at the least: past the last read's wait.
             live.sync_all()  # What the periodic sync's timer runs, every sync_minutes.
         else:
             await pilot.press("ctrl+r")
@@ -831,6 +834,34 @@ async def test_once_a_missing_password_is_back_a_syncs_login_watches_the_account
         await pilot.pause()
         assert logins.tried("work") == [TAKEN]
         assert no_live_updates(app) == [WORK_NO_PASSWORD]
+
+
+async def test_an_account_added_again_has_a_password_that_couldnt_be_had_read_at_once(
+    demo: DemoMailbox,
+) -> None:
+    """While work's password can't be had, an automatic sync in the half-minute after a read
+    that failed raises that read's error again, reading nothing (#236). Adding work again, as
+    the keychain's error says to, reads the config again, which can change where a password
+    comes from: so work's next login reads it at once, though the wait isn't over, and works,
+    and work is watched again."""
+    logins, clock = Logins(demo), Clock()
+    logins.missing.add("work")
+    app = live_app(demo, backends=logins.backends())
+    app.logins.refused.clock = clock
+    async with app.run_test(size=SIZE):
+        status = app.query_one(StatusBar)
+        await until(lambda: no_live_updates(app) == [WORK_NO_PASSWORD], "the note of work")
+        await until(lambda: "sync" not in app.jobs, "the first sync")
+        reads = logins.reads("work")
+        assert app.start_sync(app.config.accounts, automatic=True)  # As every sync_minutes.
+        await until(lambda: "sync" not in app.jobs, "the automatic sync")
+        assert logins.reads("work") == reads and logins.tried("work") == []
+        logins.missing.clear()  # Stored again, as adding the account does:
+        (work,) = remove(demo, "work")  # account remove, in another terminal, then add.
+        await add(app, work)
+        assert app.start_sync(app.config.accounts, automatic=True)
+        await until(lambda: status.live == "live", "work watched again")
+        assert logins.reads("work") == reads + 1 and logins.tried("work") == [TAKEN]
 
 
 async def test_a_server_without_idle_ends_its_watcher_and_no_sync_starts_it_again(

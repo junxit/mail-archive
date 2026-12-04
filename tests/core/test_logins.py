@@ -15,18 +15,25 @@ wait through the condition it waits on.
 While a refusal stands, a read that finds the refused password stands for the logins after it
 for a while, so that they read nothing (#152). The tests set the clock it is timed on, rather
 than sleeping.
+
+So does a read that raises one of the errors that say a password can't be had, refused or not
+(#236): the logins after it raise one of its kind, with its words, without reading. Of it, only
+the kind, the words and the moment are kept, never the error or a frame of the read (D16).
 """
 
 import base64
+import gc
 import hashlib
 import hmac
 import logging
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
-from types import FrameType
+from pathlib import Path
+from types import FrameType, TracebackType
 
 import pytest
 
@@ -37,6 +44,7 @@ from mail_archive.core.imap import (
     ImapLoginNotOffered,
     ImapSession,
 )
+from mail_archive.core.live import Ended, NoPassword
 from mail_archive.core.logins import (
     LOGIN_WAIT,
     REFUSED_BEFORE,
@@ -47,6 +55,7 @@ from mail_archive.core.logins import (
 )
 from mail_archive.credentials import CredentialError
 from mail_archive.demo.fake_server import FakeImapServer
+from tests.core.test_live import watching
 
 #: The password the server refuses, and the one it takes. Neither is real.
 REFUSED = "refused-" + "Qx7mP2"  # noqa: S105
@@ -888,8 +897,8 @@ def test_a_read_that_stands_is_said_nowhere_and_kept_as_its_moment(
     assert refused._read == {"work": 7_351.625}
     kept = {name: getattr(refused, name) for name in RefusedLogins.__slots__}
     assert set(kept) == {
-        *("_answered", "_digests", "_ended", "_key", "_lock", "_needs", "_read", "_report"),
-        *("_turns", "clock", "reread_after", "wait"),
+        *("_answered", "_digests", "_ended", "_key", "_lock", "_needs", "_no_password"),
+        *("_read", "_report", "_turns", "_unread", "clock", "reread_after", "wait"),
     }
     shown = candidates(refused, REFUSED)
     for name, value in kept.items():
@@ -926,3 +935,351 @@ def test_no_frame_of_a_login_that_read_the_password_holds_its_moment() -> None:
         assert "read" not in frame.f_locals
         for value in frame.f_locals.values():
             assert not [moment for moment in ("7351", "7381") if moment in repr(value)]
+
+
+# --- One read while it can't be read (#236) ------------------------------------------------------
+
+#: What reading work's password says while its password_cmd fails, as credentials.py says it: the
+#: command's label and the problem alone, never what the command printed.
+CMD_FAILED = (
+    "password_cmd for account 'work' exited with status 3. Run it in a terminal to see why; "
+    "mail-archive never shows its output, which may hold the password"
+)
+
+#: What a stand-in for reading a password records as it raises.
+UNREADABLE = "unreadable"
+
+
+class Dismissed(CredentialError):
+    """A password that can't be had, of a kind of its own, as a keychain prompt dismissed might
+    say: for a caller that names its parent, ``CredentialError``."""
+
+
+def unreadable(
+    reads: list[str], kind: type[Exception] = CredentialError, words: str = CMD_FAILED
+) -> Callable[[], str]:
+    """A stand-in for reading an account's password that can't be had, as from a password_cmd
+    that fails, which records each read."""
+
+    def read() -> str:
+        reads.append(UNREADABLE)
+        raise kind(words)
+
+    return read
+
+
+def keeping(
+    clock: Clock, report: Callable[[Refusal], object] = lambda change: None
+) -> RefusedLogins:
+    """Refused logins on a test's clock that keep a read that raises a ``CredentialError``, as
+    the TUI's do (#236)."""
+    return RefusedLogins(report, clock=clock, no_password=(CredentialError,))
+
+
+@pytest.mark.parametrize("kind", [CredentialError, Dismissed])
+def test_logins_one_after_another_read_a_password_that_cant_be_had_once(
+    kind: type[CredentialError],
+) -> None:
+    """Logins of an account whose password can't be had, one after another, as the reader's
+    are for a conversation's messages, read it once while the read that raised stands: each
+    raises an error of that read's kind, its own class even where the caller named the parent,
+    with the same words, and none logs in. Once the wait is over, the first reads again, and the
+    rest answer from that read, whose wait starts there (#236)."""
+    clock, reads = Clock(), []
+    refused, server = keeping(clock), Server()
+    errors = []
+    for _ in range(5):
+        with pytest.raises(CredentialError) as error:
+            refused.log_in("work", unreadable(reads, kind), server.open_session)
+        errors.append(error.value)
+        clock.advance(REREAD_AFTER / 10)  # All within the wait of the first one's read.
+    assert reads == [UNREADABLE]
+    assert [type(one) for one in errors] == [kind] * 5
+    assert [str(one) for one in errors] == [CMD_FAILED] * 5
+    assert len({id(one) for one in errors}) == 5  # Each made anew: no error is kept.
+    clock.advance(REREAD_AFTER)
+    for _ in range(5):
+        with pytest.raises(kind, match="exited with status 3"):
+            refused.log_in("work", unreadable(reads, kind), server.open_session)
+    assert reads == [UNREADABLE] * 2
+    clock.advance(REREAD_AFTER / 2)  # Past a wait from the first read; not from the last.
+    with pytest.raises(kind):
+        refused.log_in("work", unreadable(reads, kind), server.open_session)
+    assert reads == [UNREADABLE] * 2
+    assert server.logins == [] and "work" not in refused
+    assert repr(refused) == "<RefusedLogins: 0 refused>"
+
+
+def test_asking_answers_from_a_read_that_raised_without_reading() -> None:
+    """refuses() reads the password only where a refusal is recorded (#151): there, while the
+    last read raised, a login's or its own, it raises an error of the same kind with the same
+    words, without reading, and log_in() answers from its read too. With no refusal recorded it
+    says False, reading nothing, as ever (#236)."""
+    clock, reads = Clock(), []
+    refused, server = keeping(clock), Server()
+    with pytest.raises(CredentialError):
+        refused.log_in("work", unreadable(reads), server.open_session)
+    assert not refused.refuses("work", unreadable(reads))  # No refusal recorded: no read.
+    assert reads == [UNREADABLE]
+    clock.advance(REREAD_AFTER)
+    with pytest.raises(LoginRefused):
+        refused.log_in("work", counted(REFUSED, reads), server.open_session)
+    clock.advance(REREAD_AFTER)  # The refused login's read no longer stands: a login reads.
+    with pytest.raises(CredentialError):
+        refused.log_in("work", unreadable(reads), server.open_session)
+    for _ in range(3):
+        clock.advance(REREAD_AFTER / 4)
+        with pytest.raises(CredentialError) as asked:
+            refused.refuses("work", unreadable(reads))
+        assert type(asked.value) is CredentialError and str(asked.value) == CMD_FAILED
+    assert reads == [UNREADABLE, REFUSED, UNREADABLE]
+    clock.advance(REREAD_AFTER / 4)  # The login's read no longer stands: asking reads.
+    with pytest.raises(CredentialError):
+        refused.refuses("work", unreadable(reads))
+    for _ in range(2):
+        with pytest.raises(CredentialError, match="exited with status 3"):
+            refused.log_in("work", unreadable(reads), server.open_session)
+    assert reads == [UNREADABLE, REFUSED, UNREADABLE, UNREADABLE]
+    assert server.logins == [REFUSED] and "work" in refused
+
+
+@pytest.mark.parametrize("how", ["again", "forget_reads", "the wait"])
+def test_again_forgetting_or_the_wait_reads_a_password_that_couldnt_be_had(how: str) -> None:
+    """While the last read of work's password raised, a login that tries again, as ctrl+r's
+    does, reads it anyway; so does the next login once the reads are forgotten, as the TUI has
+    them be as it reads its config again, or once the wait is over. A read that raises again
+    starts the wait over, from that read (#236)."""
+    clock, reads = Clock(), []
+    refused, server = keeping(clock), Server()
+    with pytest.raises(CredentialError):
+        refused.log_in("work", unreadable(reads), server.open_session)
+    clock.advance(REREAD_AFTER / 2)
+    if how == "forget_reads":
+        refused.forget_reads()
+    elif how == "the wait":
+        clock.advance(REREAD_AFTER / 2)
+    with pytest.raises(CredentialError):
+        refused.log_in("work", unreadable(reads), server.open_session, again=how == "again")
+    assert reads == [UNREADABLE] * 2
+    clock.advance(REREAD_AFTER - 1)  # Past the first read's wait; within the second's.
+    with pytest.raises(CredentialError):
+        refused.log_in("work", unreadable(reads), server.open_session)
+    assert reads == [UNREADABLE] * 2
+    clock.advance(1)
+    with pytest.raises(CredentialError):
+        refused.log_in("work", unreadable(reads), server.open_session)
+    assert reads == [UNREADABLE] * 3 and server.logins == []
+
+
+def test_a_read_that_works_ends_the_wait_of_one_that_raised() -> None:
+    """Once a read works, as ctrl+r's does once the keychain is unlocked, the logins after it
+    read again, though the wait of the read that raised isn't over: each reads, and logs in, as
+    before; and once a read raises again, the logins after it answer from that one (#236)."""
+    clock, reads = Clock(), []
+    refused, server = keeping(clock), Server()
+    with pytest.raises(CredentialError):
+        refused.log_in("work", unreadable(reads), server.open_session)
+    clock.advance(1)
+    with refused.log_in("work", counted(TAKEN, reads), server.open_session, again=True):
+        pass
+    clock.advance(1)  # Within the wait of the read that raised.
+    with refused.log_in("work", counted(TAKEN, reads), server.open_session):
+        pass
+    with pytest.raises(CredentialError):  # Locked again: read, and raised.
+        refused.log_in("work", unreadable(reads), server.open_session)
+    with pytest.raises(CredentialError):  # Answered from that read.
+        refused.log_in("work", counted(TAKEN, reads), server.open_session)
+    assert reads == [UNREADABLE, TAKEN, TAKEN, UNREADABLE]
+    assert server.logins == [TAKEN, TAKEN]
+
+
+def test_the_last_read_answers_whether_it_found_the_refused_password_or_raised() -> None:
+    """While work's login is refused, the last read of its password is the one that answers:
+    one that raises, as ctrl+r's does with the keychain locked, has the logins after it raise
+    that error again, rather than pass the account over as refused, and asking does the same.
+    Once a read finds the refused password again, they pass it over again, reading nothing
+    (#152, #236). Nothing logs in but the first."""
+    clock, reads, changes = Clock(), [], []
+    refused, server = keeping(clock, changes.append), Server()
+    with pytest.raises(LoginRefused):
+        refused.log_in("work", counted(REFUSED, reads), server.open_session)
+    clock.advance(REREAD_AFTER / 6)
+    with pytest.raises(CredentialError):  # Ctrl+r's, with the keychain locked.
+        refused.log_in("work", unreadable(reads), server.open_session, again=True)
+    clock.advance(REREAD_AFTER / 6)
+    for _ in range(2):
+        with pytest.raises(CredentialError, match="exited with status 3"):
+            refused.log_in("work", counted(REFUSED, reads), server.open_session)
+        with pytest.raises(CredentialError):
+            refused.refuses("work", counted(REFUSED, reads))
+    assert reads == [REFUSED, UNREADABLE]
+    clock.advance(REREAD_AFTER)  # The read that raised no longer stands: the next reads.
+    for _ in range(2):
+        with pytest.raises(LoginRefused) as passed:
+            refused.log_in("work", counted(REFUSED, reads), server.open_session)
+        assert not passed.value.tried and str(passed.value) == REFUSED_BEFORE
+        assert refused.refuses("work", counted(REFUSED, reads))
+    assert reads == [REFUSED, UNREADABLE, REFUSED]
+    assert server.logins == [REFUSED] and len(changes) == 1 and "work" in refused
+
+
+def test_a_login_that_waited_for_its_turn_leaves_a_later_read_that_raised() -> None:
+    """A login that read the password, then waited for another's answer (#156), doesn't end a
+    read that raised after its own, as it looks at the refusals again once its turn comes: the
+    last read is the one that answers, so the login after them raises that read's error again,
+    reading nothing (#236)."""
+    clock, reads = Clock(), []
+    refused, server = keeping(clock), Server()
+    turns = watched(refused)
+    server.gate = threading.Event()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            first = pool.submit(refused.log_in, "work", reading(TAKEN), server.open_session)
+            assert server.reached.wait(10)
+            second = pool.submit(refused.log_in, "work", reading(TAKEN), server.open_session)
+            assert turns.waiting.wait(10), "the second login didn't wait for the first's answer"
+            clock.advance(1)
+            with pytest.raises(CredentialError):  # Locked meanwhile.
+                refused.log_in("work", unreadable(reads), server.open_session)
+        finally:
+            server.gate.set()
+        for login in (first, second):
+            with login.result(10):
+                pass
+    with pytest.raises(CredentialError):
+        refused.log_in("work", unreadable(reads), server.open_session)
+    assert reads == [UNREADABLE] and server.logins == [TAKEN, TAKEN]
+
+
+@pytest.mark.parametrize("later", ["raised", "refused"])
+def test_a_read_that_raised_before_the_last_one_recorded_doesnt_answer(later: str) -> None:
+    """A read that raised, but is recorded only after a later read was, as when its thread
+    paused between the two, doesn't take that one's place: the later read answers, whether it
+    raised too, with other words, or found the refused password (#152, #236). The clock, set
+    back, stands for the pause."""
+    clock, reads = Clock(), []
+    refused, server = keeping(clock), Server()
+    locked = "the keychain is locked"
+    if later == "refused":
+        with pytest.raises(LoginRefused):
+            refused.log_in("work", counted(REFUSED, reads), server.open_session)
+    else:
+        with pytest.raises(CredentialError):
+            refused.log_in("work", unreadable(reads, words=locked), server.open_session)
+    clock.advance(-1)  # The read below ended before the one above, and is recorded after it.
+    with pytest.raises(CredentialError, match="exited with status 3"):
+        refused.log_in("work", unreadable(reads), server.open_session, again=True)
+    clock.advance(2)
+    if later == "refused":
+        with pytest.raises(LoginRefused) as passed:
+            refused.log_in("work", unreadable(reads), server.open_session)
+        assert not passed.value.tried
+    else:
+        with pytest.raises(CredentialError, match=locked):
+            refused.log_in("work", unreadable(reads), server.open_session)
+    assert len(reads) == 2
+
+
+@pytest.mark.parametrize(
+    ("named", "kind"),
+    [((CredentialError,), RuntimeError), ((), CredentialError)],
+    ids=["another kind", "none named"],
+)
+def test_a_read_that_raises_what_the_caller_didnt_name_is_kept_nowhere(
+    named: tuple[type[Exception], ...], kind: type[Exception]
+) -> None:
+    """Only the errors that the caller names as saying a password can't be had are kept: a read
+    that raises another, as a bug might, goes through as it did, and the next login reads
+    again; with none named, as by default, nothing is kept at all (#236)."""
+    reads: list[str] = []
+    refused, server = RefusedLogins(clock=Clock(), no_password=named), Server()
+    for _ in range(3):
+        with pytest.raises(kind):
+            refused.log_in("work", unreadable(reads, kind), server.open_session)
+    assert reads == [UNREADABLE] * 3 and refused._unread == {} and server.logins == []
+
+
+class Held:
+    """What a read had got before it failed, as a password_cmd's half-read output might be,
+    which nothing may keep once the read is over (D16)."""
+
+
+def test_a_read_that_raised_is_kept_as_its_kind_its_words_and_its_moment(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Of a read that raised, the record keeps the error's class, its words and the moment, and
+    nothing else: not the error, its traceback, or a frame of the read, which could hold what
+    the read had got before it failed, so that both go once the caller lets the error go. What
+    is raised again is made from the words, and chains nothing; the moment is said nowhere: not
+    in a repr, the log, or a frame of the logins answered (#236, D16)."""
+    caplog.set_level(logging.DEBUG)
+    clock = Clock(7_351.625)  # A moment the test can look for in what is said.
+    refused, server = keeping(clock), Server()
+    held: list[weakref.ref[Held]] = []
+
+    def read() -> str:
+        got = Held()  # In the read's frame, which the error's traceback keeps.
+        held.append(weakref.ref(got))
+        raise CredentialError(CMD_FAILED)
+
+    def first() -> weakref.ref[BaseException]:
+        with pytest.raises(CredentialError) as error:
+            refused.log_in("work", read, server.open_session)
+        return weakref.ref(error.value)
+
+    raised = first()
+    gc.collect()
+    assert raised() is None, "something keeps the error that the read raised"
+    assert held[0]() is None, "something keeps the frame of the read"
+    (kept,) = refused._unread.values()
+    assert {name: getattr(kept, name) for name in kept.__slots__} == {
+        "kind": CredentialError,
+        "words": CMD_FAILED,
+        "moment": 7_351.625,
+    }
+    assert type(kept.words) is str
+    kinds = (BaseException, TracebackType, FrameType)
+    assert not [one for one in gc.get_referents(kept) if isinstance(one, kinds)]
+    errors = []
+    for _ in range(2):
+        clock.advance(1)
+        with pytest.raises(CredentialError) as again:
+            refused.log_in("work", read, server.open_session)
+        errors.append(again.value)
+    assert len(held) == 1  # Read once.
+    moments = ("7351.625", "7381.625")
+    for error in errors:
+        assert error.args == (CMD_FAILED,)
+        assert error.__cause__ is None and error.__context__ is None
+        names = [frame.f_code.co_name for frame in frames(error)]
+        assert "read" not in names  # Made from its words: no frame of a read.
+        for frame in frames(error):
+            if frame.f_code.co_name in ("log_in", "_raise_unread"):
+                for value in frame.f_locals.values():
+                    assert not [one for one in moments if one in repr(value)], repr(value)
+    said = [repr(refused), repr(refused._unread), repr(kept), *map(repr, errors)]
+    logged = [f"{record.getMessage()} {record.args!r}" for record in caplog.records]
+    assert logged and not [text for text in logged if "exited with status" in text]
+    for text in said + logged:
+        assert not [one for one in moments if one in text], text
+    with refused.log_in("work", reading(TAKEN), server.open_session, again=True):
+        pass
+    assert refused._unread == {}
+
+
+def test_a_watcher_answered_from_a_read_that_raised_waits_for_a_sweeps_login(
+    tmp_path: Path,
+) -> None:
+    """A watcher whose login is answered from a read that raised, as when the reader's read of
+    the password failed just before, tells the error apart by its kind, as it does its own
+    read's: it says why, in the read's words, and waits for a sweep's login rather than end. It
+    reads nothing itself (#126, #236)."""
+    clock, reads = Clock(), []
+    refused, server = keeping(clock), Server()
+    with pytest.raises(CredentialError):  # The reader's, say, as the app starts.
+        refused.log_in("work", unreadable(reads), server.open_session)
+    log_in = partial(refused.log_in, "work", unreadable(reads), server.open_session)
+    with watching(log_in, tmp_path, no_password=(CredentialError,)) as (_, events):
+        assert events.wait_for(NoPassword) == [NoPassword("work", CMD_FAILED)]
+        assert events.of(Ended) == []
+    assert reads == [UNREADABLE] and server.logins == []

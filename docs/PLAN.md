@@ -729,8 +729,9 @@ each folder in an account:
    watching, and the periodic sync carries on. A password that can't be had (#126), as when the
    keychain has none for the account, or the `password_cmd` fails, is said once; the watcher then
    waits as after a refused login (below), reading the password no more on its own, since each
-   sweep reads it anyway, and watches again on the connection of the first sweep whose login
-   works, the periodic one's or `ctrl+r`'s, with no login of its own. Every
+   sweep reads it anyway, unless a read failed in the 30 seconds before it (#236, below), and
+   watches again on the connection of the first sweep whose login works, the periodic one's or
+   `ctrl+r`'s, with no login of its own. Every
    `sync_minutes` (5 by default), and once as it starts, the TUI sweeps every account, as
    `ctrl+r` does, quietly, on the same connection. Both yield to another sync's lock: the sweep
    leaves that account to it, and the watcher tries again 10 seconds later. A folder sync that
@@ -821,6 +822,25 @@ each folder in an account:
    automatic sweeps, a minute apart at the least, each still read it, unless another login did
    in the 30 seconds before. Of a read, only its moment is kept, on the process's monotonic
    clock, in memory, while the refusal stands (D16).
+
+   **One read while it can't be read (#236).** A read that fails, as when the keychain has no
+   password for the account or can't be used, or the `password_cmd` fails or times out, stands
+   for the same 30 seconds, refused or not: the logins after it, the reader's, an archive's and
+   the automatic sweeps', raise its `CredentialError` again, with the same words, reading
+   nothing. So a conversation runs a failing `password_cmd` once, not once per message, and the
+   reader says why for each, as the syncs and the archive say it. The TUI names the kind to
+   `RefusedLogins` (`no_password`), as it does to the watchers (#126), so a watcher whose login
+   is answered from such a read waits for a sweep's login as after its own. The last read is
+   the one that answers: one that works ends the 30 seconds, as one that finds the refused
+   password does, which then starts its own, and one that fails ends that one's. Each read that
+   fails starts them over. The TUI forgets the reads as `ctrl+r` starts its sync, as well as
+   when it reads its config again, as adding the account again, which the keychain's error
+   advises, has it do: so the next login reads the password, the reader's too, since a sweep
+   that borrows the watcher's connection logs in to nothing, and reads nothing; where the sweep
+   logs in, its own login, which tries `again`, reads it. `refuses` answers from such a read
+   only where it would read, where a refusal is recorded. Of the read, only the error's class,
+   its words and the moment are kept, in memory, while it stands: not the error, its traceback,
+   or a frame of the read (D16). A read that raises anything else is kept nowhere.
 
 **Conversations (#10).** `core/conversations.py` threads mail with the JWZ algorithm, written
 from its published description (jwz.org/doc/threading.html, which RFC 5256 restates), over each

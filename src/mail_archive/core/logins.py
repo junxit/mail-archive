@@ -54,11 +54,27 @@ login reads again too. What reads it before the wait is over:
 
 - a login that tries ``again``, as ``ctrl+r``'s sweep does, which always reads, and tries;
 - :meth:`RefusedLogins.forget_reads`, which the TUI calls as it reads its config again, as an
-  account added, or added again, has it do: either can change where a password comes from.
+  account added, or added again, has it do: either can change where a password comes from; and
+  as ``ctrl+r`` starts its sync, whose sweep can borrow a watcher's connection without logging
+  in, and so read nothing (#236).
 
 So a password changed outside the app is tried by the first login once the wait is over, with
 no login in between. The time is on :attr:`RefusedLogins.clock`, the process's monotonic clock,
 which a test can set.
+
+**One read while it can't be read (#236).** A read that raises one of the errors that say a
+password can't be had, which the caller names as ``no_password``, as the TUI names its
+``CredentialError`` for a keychain with no password for the account, or a ``password_cmd`` that
+fails or times out, stands for :attr:`RefusedLogins.reread_after` seconds too, refused or not:
+until then, a login that doesn't try ``again``, and :meth:`RefusedLogins.refuses` where it would
+read, raise an error of the same kind with the same words, without reading. So a burst of
+logins runs a failing ``password_cmd`` once, not once each, and whatever tells a missing
+password apart by its kind, as a watcher does (#126), still does. Each read that fails starts
+the wait over. The same three things read sooner: a login that tries ``again``,
+:meth:`RefusedLogins.forget_reads`, and the wait running out. The last read is the one that
+answers: one that works ends the wait, and so does one that finds the refused password, which
+starts its own (#152), as a read that fails ends that one's. A read that raises anything else
+is kept nowhere, as before.
 
 **What is kept (D16).** For each account whose login was refused, a digest of the password
 refused, and nothing else of it: HMAC-SHA256, keyed with random bytes that each
@@ -69,7 +85,10 @@ each account's logins, the one on its way to the server and the last one answere
 each as whether it was sent and what the server said if it refused it: no password and no
 digest. While a refusal stands, the moment of the last read that found its password is kept
 too, as a number on the clock, and shown nowhere: not in a repr, the log, or the frames that a
-traceback keeps.
+traceback keeps. Of a read that raised one of ``no_password``, only what raising it again needs
+is kept, while it stands: the error's class, its words (``str()`` of it), and the moment, shown
+nowhere as the other is. Not the error, its traceback, or a frame of the read, which could hold
+what the read had got before it failed.
 
 Typical usage example, on a worker thread:
 
@@ -79,7 +98,7 @@ Typical usage example, on a worker thread:
         finally:
             del password  # Out of the frame that a failed login's traceback keeps.
 
-    refused = RefusedLogins(report)
+    refused = RefusedLogins(report, no_password=(CredentialError,))
     session = refused.log_in(account.id, partial(backends.read_password, account), open_session)
 """
 
@@ -184,6 +203,23 @@ class _Turn:
         self.refusal: str | None = None
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _Unread:
+    """A read of an account's password that raised one of the errors that say it can't be had,
+    as kept for the logins after it (#236): what raising that error again needs, and nothing
+    else of it (D16). Its repr is the default one, which shows none of it.
+
+    Attributes:
+        kind: The error's class.
+        words: What the error said, ``str()`` of it.
+        moment: When the read raised it, on :attr:`RefusedLogins.clock`.
+    """
+
+    kind: type[Exception]
+    words: str
+    moment: float
+
+
 class RefusedLogins:
     """The accounts whose login a server refused, or mail-archive couldn't send (#153), each with
     a keyed digest of the password refused, in memory only; and the turns that let one login per
@@ -193,7 +229,8 @@ class RefusedLogins:
         wait: How long a login waits, at most, for another of its account's to be answered, in
             seconds (:data:`LOGIN_WAIT`).
         reread_after: How long a read that finds a refused account's password stands for it, in
-            seconds (:data:`REREAD_AFTER`, #152).
+            seconds (:data:`REREAD_AFTER`, #152), and a read that raises one of the errors that
+            say a password can't be had (#236).
         clock: Says the time, in seconds, for :attr:`reread_after`: :func:`time.monotonic`.
     """
 
@@ -204,9 +241,11 @@ class RefusedLogins:
         "_key",
         "_lock",
         "_needs",
+        "_no_password",
         "_read",
         "_report",
         "_turns",
+        "_unread",
         "clock",
         "reread_after",
         "wait",
@@ -219,14 +258,20 @@ class RefusedLogins:
         wait: float = LOGIN_WAIT,
         reread_after: float = REREAD_AFTER,
         clock: Callable[[], float] = time.monotonic,
+        no_password: tuple[type[Exception], ...] = (),
     ) -> None:
         """Start with none refused, and no login under way.
 
         Args:
             report: Told each change, on the thread of the login that made it.
             wait: How long a login waits, at most, for another of its account's to be answered.
-            reread_after: How long a read that finds a refused account's password stands.
+            reread_after: How long a read that finds a refused account's password stands, and
+                one that raises one of ``no_password``.
             clock: Says the time, in seconds.
+            no_password: What reading a password raises when it can't be had, as the TUI's
+                ``CredentialError``, which core doesn't import: a read that raises one stands
+                for the logins after it, which raise one of its kind with its words (#236).
+                Each must be made again from its words alone, as ``CredentialError`` is.
         """
         self._key = secrets.token_bytes(KEY_BYTES)
         self._lock = threading.Lock()
@@ -237,6 +282,11 @@ class RefusedLogins:
         # When each refused account's password was last read and found to be the one refused,
         # on the clock, under the lock (#152): only while the refusal stands.
         self._read: dict[str, float] = {}
+        self._no_password = no_password
+        # Each account's last read that raised one of no_password, under the lock (#236): until
+        # a read that works, or another that finds the refused password, or a look once its
+        # wait is over, drops it.
+        self._unread: dict[str, _Unread] = {}
         self._report = report
         self.wait = wait
         self.reread_after = reread_after
@@ -268,9 +318,9 @@ class RefusedLogins:
         Work that writes before it connects asks first, so that a refusal stops it before it
         has written anything: the TUI's archive does (#151). It tells no server anything, and
         reads the password only where the account has a refusal recorded, and no read in the
-        last :attr:`reread_after` seconds found it (#152), as :meth:`log_in` would answer then;
-        a read logs in to nothing, so a password changed since is seen as :meth:`log_in` sees
-        it.
+        last :attr:`reread_after` seconds found it (#152), or raised one of ``no_password``
+        (#236), as :meth:`log_in` would answer then; a read logs in to nothing, so a password
+        changed since is seen as :meth:`log_in` sees it.
 
         Args:
             account: The account id.
@@ -281,13 +331,16 @@ class RefusedLogins:
             lately.
 
         Raises:
-            Exception: Whatever reading the password raises, such as a ``CredentialError``.
+            Exception: Whatever reading the password raises, such as a ``CredentialError``;
+                or, where it would read while a read that raised one of ``no_password``
+                stands, an error of that one's kind with its words, with nothing read (#236).
         """
         if account not in self:  # No refusal recorded: no password is read at all.
             return False
+        self._raise_unread(account)  # Read lately, and it raised: not read again (#236).
         if self._read_lately(account):  # Read lately, and refused: not read again (#152).
             return True
-        password = read_password()
+        password = self._read_password(account, read_password)
         digest, read = b"", 0.0
         try:
             read = self.clock()
@@ -311,7 +364,9 @@ class RefusedLogins:
         account's logins: so a second login begun with the same password waits for the first's
         answer, and takes a refusal for its own, which only the first reports. Unless it tries
         ``again``, it reads nothing while a read in the last :attr:`reread_after` seconds found
-        the password refused: it raises at once, as for that password (#152).
+        the password refused: it raises at once, as for that password (#152); nor while the
+        last read in that time raised one of ``no_password``: it raises an error of that one's
+        kind, with its words, at once (#236).
 
         Args:
             account: The account id.
@@ -334,13 +389,17 @@ class RefusedLogins:
             ImapConnectionError: If another login of the account had no answer within
                 :attr:`wait` seconds, so that this one wasn't sent; or as logging in raises it.
             Exception: Whatever reading the password raises, such as a ``CredentialError``,
-                and whatever else logging in does.
+                and whatever else logging in does; or, unless ``again``, while a read that
+                raised one of ``no_password`` stands, an error of that one's kind with its
+                words, with nothing read (#236).
         """
-        if not again and self._read_lately(account):  # Nothing is read (#152).
-            logger.debug("%s's password, as read lately, is the one refused; no login", account)
-            raise LoginRefused(REFUSED_BEFORE, tried=False)
+        if not again:
+            self._raise_unread(account)  # Nothing is read (#236).
+            if self._read_lately(account):  # Nothing is read (#152).
+                logger.debug("%s's password, as read lately, is the one refused; no login", account)
+                raise LoginRefused(REFUSED_BEFORE, tried=False)
         begun = self._last_answered(account)  # The last answer before this began.
-        password = read_password()
+        password = self._read_password(account, read_password)
         digest, read = b"", 0.0
         try:
             read = self.clock()  # The moment of this read, which a refusal's record keeps.
@@ -434,12 +493,75 @@ class RefusedLogins:
             return self._needs.get(account)
 
     def forget_reads(self) -> None:
-        """Have each refused account's next login, or question, read its password again, before
-        :attr:`reread_after` is over (#152): as when the config has been read again, which can
-        change where a password comes from, as an account added again with its id, and a
-        password of its own, does. The refusals stand."""
+        """Have each account's next login, or question, read its password again, before
+        :attr:`reread_after` is over: a refused account's whose last read found the refused
+        password (#152), and an account's whose last read raised one of ``no_password``
+        (#236). As when the config has been read again, which can change where a password comes
+        from, as an account added again with its id, and a password of its own, does; or as the
+        user asks for a sync, whose sweep can borrow a connection without logging in. The
+        refusals stand."""
         with self._lock:
             self._read.clear()
+            self._unread.clear()
+
+    def _read_password(self, account: str, read_password: Callable[[], str]) -> str:
+        """Read an account's password, keeping a read that raises one of ``no_password`` as its
+        last, for the logins after it (#236).
+
+        Args:
+            account: The account id.
+            read_password: Reads the account's password, logging in to nothing.
+
+        Returns:
+            The password.
+
+        Raises:
+            Exception: Whatever reading the password raises.
+        """
+        try:
+            return read_password()
+        except self._no_password as error:
+            # Its kind, its words and the moment: never the error, which holds the frames of the
+            # read, and they whatever it had got before it failed (D16).
+            unread = _Unread(type(error), str(error), self.clock())
+            with self._lock:
+                kept = self._unread.get(account)
+                found = self._read.get(account)
+                if (kept is None or kept.moment <= unread.moment) and (
+                    found is None or found <= unread.moment
+                ):  # Unless a later read is recorded already, this is the last one.
+                    self._unread[account] = unread
+                    self._read.pop(account, None)
+            del unread, kept, found  # Out of the frame, which the error's traceback keeps.
+            raise
+
+    def _raise_unread(self, account: str) -> None:
+        """Raise again what the last read of an account's password raised, of the same kind and
+        with the same words, if it was one of ``no_password`` less than :attr:`reread_after`
+        seconds ago, so that a login, or a question, can answer from it without reading (#236).
+        Once its time is over, it is dropped, so that the next read is the one that answers.
+
+        Args:
+            account: The account id.
+
+        Raises:
+            Exception: Of the kind that read raised, made again from its words.
+        """
+        now = self.clock()
+        with self._lock:
+            unread = self._unread.get(account)
+            if unread is None:
+                return
+            if now - unread.moment >= self.reread_after:
+                del self._unread[account]
+                return
+            kind, words = unread.kind, unread.words
+        del now, unread  # Only the kind and the words go on, in a frame its traceback keeps.
+        # Only the kind in the log, as the watchers log one (D16): the words are the caller's.
+        logger.debug(
+            "%s's password couldn't be read lately (%s); not read again", account, kind.__name__
+        )
+        raise kind(words)
 
     def _take_turn(self, account: str) -> _Turn:
         """Wait until no other login of an account is on its way to the server, then take the
@@ -513,7 +635,8 @@ class RefusedLogins:
         """Whether the server refused an account's login with the password of a digest; and,
         given when the password was read, the record of that read (#152): one that finds the
         refused password is the last read until a later one, and one that finds another leaves
-        none, so that the next login reads again.
+        none, so that the next login reads again. Either ends the record of a read before it
+        that raised (#236): the password could be read since.
 
         Args:
             account: The account id.
@@ -527,6 +650,8 @@ class RefusedLogins:
             refused = self._digests.get(account)
             found = refused is not None and hmac.compare_digest(refused, digest)
             if read is not None:
+                if account in self._unread and self._unread[account].moment <= read:
+                    del self._unread[account]
                 if found:
                     self._read[account] = max(read, self._read.get(account, read))
                 else:

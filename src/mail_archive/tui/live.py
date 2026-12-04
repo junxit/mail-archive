@@ -42,7 +42,12 @@
   its ``password_cmd`` fails, has the watcher say once that the account has no live updates,
   and why; it then waits as for a refused login, reading the password no more on its own,
   until a sync's login works, the periodic one's or ``ctrl+r``'s: it takes that connection, and
-  the status bar says ``live`` again once every account is watched.
+  the status bar says ``live`` again once every account is watched. A read that fails stands
+  for the logins after it for half a minute too, refused or not (#236): they raise its
+  ``CredentialError`` again, with its words, reading nothing, so that opening a conversation
+  runs a failing ``password_cmd`` once. The app forgets the reads as ``ctrl+r`` starts its sync,
+  and as it reads its config again, so the next login reads it: the reader's too, since a sweep
+  that borrows a watcher's connection logs in to nothing.
 - **The reader's logins (#125)** go through the same one, the app's :class:`Logins`, which it
   holds rather than the live updates, as a run without them opens mail too. While an account's
   login is refused, opening mail that is neither archived nor cached logs in to nothing, and the
@@ -120,6 +125,11 @@ LIVE_CELLS = 27
 #: hold the process up as long; the threads are daemon threads, which an exit doesn't wait for.
 SIGNAL_WAIT = 5.0
 
+#: What reading a password raises when it can't be had: a watcher waits after one (#126), and
+#: the run's logins keep a read that raised one for the logins after it, which raise one of its
+#: kind with its words (#236). Both name the same, so that each still tells it apart.
+NO_PASSWORD: tuple[type[Exception], ...] = (CredentialError,)
+
 
 class LiveChanged(Message):
     """A watcher, or a login, has something to report.
@@ -155,7 +165,9 @@ class Logins:
 
     Attributes:
         refused: The accounts whose login a server refused, each with a keyed digest of the
-            password refused, in memory only (D16).
+            password refused, in memory only (D16); and each account's last read of its
+            password that raised a :data:`NO_PASSWORD` error, as its kind, words and moment,
+            which the logins in the half-minute after it raise again without reading (#236).
     """
 
     def __init__(self, app: MailArchiveApp) -> None:
@@ -166,7 +178,7 @@ class Logins:
                 :class:`LiveChanged`, from the thread of the login that made it.
         """
         self._app = app
-        self.refused = RefusedLogins(partial(_post, app))
+        self.refused = RefusedLogins(partial(_post, app), no_password=NO_PASSWORD)
 
     def log_in(self, account: Account, *, again: bool = False) -> ImapSession:
         """Log in to an account's server, read-only, on the caller's thread, never the UI's
@@ -181,7 +193,9 @@ class Logins:
 
         Raises:
             LoginRefused: If the server refuses the login, now or before, as said then.
-            Exception: Whatever else reading the password, or logging in, raises.
+            Exception: Whatever else reading the password, or logging in, raises; unless
+                ``again``, a ``CredentialError`` that a read in the last half-minute raised,
+                again, with nothing read (#236).
         """
         backends = self._app.backends
         return self.refused.log_in(
@@ -205,7 +219,9 @@ class Logins:
             True if a login would be refused without being tried.
 
         Raises:
-            Exception: Whatever reading the account's password raises.
+            Exception: Whatever reading the account's password raises; where it would read, a
+                ``CredentialError`` that a read in the last half-minute raised, again, with
+                nothing read (#236).
         """
         backends = self._app.backends
         return self.refused.refuses(account.id, partial(backends.read_password, account))
@@ -344,7 +360,7 @@ class LiveUpdates:
             partial(self._logins.log_in, account),
             app.backends.data_dir,
             partial(_post, app),
-            no_password=(CredentialError,),  # Then it waits for a sync's login (#126).
+            no_password=NO_PASSWORD,  # Then it waits for a sync's login (#126).
             idle_seconds=self.idle_seconds,
             retry_seconds=self.retry_seconds,
             first_backoff=self.first_backoff,
