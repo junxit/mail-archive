@@ -16,7 +16,7 @@ Every message comes from ``tests.messages``; none is real mail.
 import contextlib
 import json
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -24,14 +24,15 @@ from pathlib import Path
 
 import pytest
 
-from mail_archive.core.db import CACHE, connect
+from mail_archive.core.db import CACHE, connect, transaction
 from mail_archive.core.imap import ImapCommandError, ImapConnectionError
 from mail_archive.core.listing import SERVER, account_folders, server_ids
-from mail_archive.core.models import FlagRow
+from mail_archive.core.models import FlagRow, MoveResult
 from mail_archive.core.state import Detail, MessageState, Place, attach_vault, vault_row_states
 from mail_archive.core.sync import sync_account
 from mail_archive.core.vault import Vault, open_vault, parse_file_name
 from mail_archive.core.writes import (
+    _COPY_ROW,
     Moved,
     MoveFolder,
     ServerCopy,
@@ -117,6 +118,42 @@ class Gmail:
             for folder in account_folders(self.cache, ACCOUNT)
             if folder.source is not None and row in server_ids(self.cache, folder.source)
         }
+
+    def lists_of(self, gm_msgid: int | None) -> set[str]:
+        """The folders whose lists show a message, by its X-GM-MSGID, whatever its UIDs."""
+        rows = {
+            row
+            for (row,) in self.cache.execute(
+                "SELECT id FROM server_messages WHERE gm_msgid = ? AND present = 1", (gm_msgid,)
+            )
+        }
+        return {
+            folder.name
+            for folder in account_folders(self.cache, ACCOUNT)
+            if folder.source is not None and rows & set(server_ids(self.cache, folder.source))
+        }
+
+    def copy_in(self, folder: str, uid: int) -> ServerCopy:
+        """The server copy of a present row of any folder the cache has, by its UID there."""
+        (row,) = self.cache.execute(
+            "SELECT s.id FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+            "WHERE f.name = ? AND s.uid = ? AND s.present = 1",
+            (folder, uid),
+        ).fetchone()
+        copy = server_copy(self.cache, SERVER, row)
+        assert copy is not None
+        return copy
+
+    def present_in(self, folder: str) -> list[int]:
+        """The UIDs of the present rows the cache holds in a folder of its own, ascending."""
+        return [
+            uid
+            for (uid,) in self.cache.execute(
+                "SELECT s.uid FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+                "WHERE f.name = ? AND s.present = 1 ORDER BY s.uid",
+                (folder,),
+            )
+        ]
 
     def mark_read(self, uid: int) -> None:
         """Mark one message read, as opening it in the TUI does (D21)."""
@@ -220,6 +257,31 @@ def gmail(tmp_path: Path) -> Iterator[Gmail]:
     """A Gmail account with two messages in INBOX, synced and archived, under CONDSTORE."""
     with gmail_account(tmp_path) as account:
         yield account
+
+
+#: Where a Gmail message lives, rather than is labeled with (D2).
+LOCATIONS = {ALL_MAIL, TRASH.name, SPAM.name}
+
+
+@pytest.fixture
+def moves(gmail: Gmail, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str | None, str]]:
+    """Each move the writable session sends, a ``UID MOVE`` or its ``UID COPY`` fallback, as
+    the folder it takes the mail out of and the one it puts it in. The call log names only the
+    first, and what #233 forbids takes both: out of All Mail, into a view."""
+    sent: list[tuple[str | None, str]] = []
+    real = gmail.writer.move
+
+    def move(uids: Iterable[int], folder: str) -> MoveResult:
+        sent.append((gmail.writer._selected, folder))
+        return real(uids, folder)
+
+    monkeypatch.setattr(gmail.writer, "move", move)
+    return sent
+
+
+def into_a_view(moves: list[tuple[str | None, str]]) -> list[tuple[str | None, str]]:
+    """The moves that took mail out of All Mail into a view, which no write may send (#233)."""
+    return [(out, into) for out, into in moves if out == ALL_MAIL and into not in LOCATIONS]
 
 
 # --- Every store named it -----------------------------------------------------------------------
@@ -659,6 +721,105 @@ def test_a_move_to_trash_or_spam_from_all_mail_is_still_a_move(
     assert [call.folder for call in gmail.server.calls.matching("UID MOVE")] == [ALL_MAIL]
     assert gmail.server.calls.count("UID STORE") == 0
     assert gmail.labels(1) is None  # Out of All Mail.
+
+
+# --- Out of Trash or Spam into a view, and back (#233) ------------------------------------------
+
+#: Out of Trash or Spam into a view: a real move, as Gmail restores mail.
+RESTORES = pytest.mark.parametrize(
+    ("place", "view"),
+    [(TRASH, RECEIPTS), (SPAM, INBOX), (TRASH, INBOX)],
+    ids=["Trash to a label", "Spam to INBOX", "Trash to INBOX"],
+)
+
+
+def restored(gmail: Gmail, place: MoveFolder, view: MoveFolder) -> tuple[ServerCopy, Moved]:
+    """Move the first message to Trash or Spam, then out of it into a view, as ``m`` does
+    from that folder's list.
+
+    Returns:
+        Its copy in Trash or Spam, and what the second move did.
+    """
+    gmail.server.add_folder("Receipts")  # A label the sidebar lists, with no mail yet.
+    gmail.sync()
+    out = gmail.move(place, source=ALL)
+    copy = gmail.copy_in(place.name, out.new_uids[1])
+    return copy, move_messages(gmail.writer, gmail.cache, [copy], view, source=place)
+
+
+@RESTORES
+def test_a_move_out_of_trash_or_spam_into_a_view_lists_no_row_in_the_views_folder(
+    gmail: Gmail, moves: list[tuple[str | None, str]], place: MoveFolder, view: MoveFolder
+) -> None:
+    """Out of Trash or Spam into a view is a real move. Sync never sweeps a view's own folder,
+    so a row written there would be one that no list of the view reads, the next sync drops,
+    and a search finds; and a move from it to All Mail would leave an undo that moves the
+    mail out of All Mail into the view (#233). So none is written. The account is marked
+    dirty, as after any move, so nothing reads as only copy, and the next sync lists the
+    message in All Mail and the view, its vault copy in your vault."""
+    copy, moved = restored(gmail, place, view)
+    assert moved.how == "move"
+    assert moves[-1] == (place.name, view.name)
+    assert gmail.present_in(view.name) == []
+    assert gmail.sweep() == (1, 1)
+    assert Place.ONLY_COPY not in {state.place for state in gmail.places()}
+    gmail.sync()
+    assert gmail.sweep() == (1, 0)
+    assert gmail.places() == [IN_VAULT, IN_VAULT]
+    assert {ALL_MAIL, view.name} <= gmail.lists_of(copy.gm_msgid)
+    assert into_a_view(moves) == []
+
+
+@RESTORES
+def test_its_undo_puts_the_mail_back_from_the_views_folder(
+    gmail: Gmail, moves: list[tuple[str | None, str]], place: MoveFolder, view: MoveFolder
+) -> None:
+    """Its undo moves the mail out of the view's folder, by the UID the move's COPYUID gave it
+    there, back into Trash or Spam: never out of All Mail. Its row there is listed again,
+    under the UID it came back under."""
+    copy, moved = restored(gmail, place, view)
+    assert undo(gmail.writer, gmail.cache, moved.undo) == f"Moved it back to {place.name}."
+    assert moves[-1] == (view.name, place.name)
+    assert gmail.present_in(place.name) == [gmail.server._by_msgid[copy.gm_msgid].uids[place.name]]
+    assert into_a_view(moves) == []
+
+
+def test_undo_never_moves_mail_out_of_all_mail_into_a_view(
+    gmail: Gmail, moves: list[tuple[str | None, str]]
+) -> None:
+    """A cache.db written before #233 may still hold a row in INBOX's own folder, from a move
+    out of Trash into INBOX, until the next sync drops it, and a search finds it. Moving that
+    row to All Mail is a real move, out of INBOX's folder. Undoing it would move the mail back
+    out of All Mail into INBOX, which Gmail might take as a delete (D9, invariant 1), so the
+    undo is refused, with nothing sent, and says why."""
+    copy, moved = restored(gmail, TRASH, INBOX)
+    (inbox_uid,) = moved.new_uids.values()
+    (folder_id,) = gmail.cache.execute(
+        "SELECT id FROM folders WHERE account = ? AND name = 'INBOX'", (ACCOUNT,)
+    ).fetchone()
+    with transaction(gmail.cache):  # The row the move wrote there before #233.
+        gmail.cache.execute(
+            _COPY_ROW,
+            {
+                "row": copy.row,
+                "folder_id": folder_id,
+                "uidvalidity": moved.uidvalidity,
+                "uid": inbox_uid,
+            },
+        )
+    archived = move_messages(
+        gmail.writer, gmail.cache, [gmail.copy_in("INBOX", inbox_uid)], ALL, source=INBOX
+    )
+    assert moves[-1] == ("INBOX", ALL_MAIL)
+    gmail.server.calls.clear()
+    with pytest.raises(WriteRefused) as refused:
+        undo(gmail.writer, gmail.cache, archived.undo)
+    assert str(refused.value) == (
+        "putting it back would move it out of [Gmail]/All Mail into INBOX, which mail-archive "
+        "never does on Gmail; nothing was changed."
+    )
+    assert on_the_wire(gmail) == []
+    assert into_a_view(moves) == []
 
 
 # --- Only copy, in no case ----------------------------------------------------------------------

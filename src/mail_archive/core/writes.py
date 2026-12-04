@@ -21,7 +21,8 @@ message the user didn't name (D9, invariant 2).
   (``±X-GM-LABELS``) rather than a move (D2), written down for the messages its stores named,
   by the same rule (:func:`_confirmed`). One from All Mail itself, where a search's hit is
   listed, only adds the target view's label, so no ``UID MOVE`` ever takes mail out of All Mail
-  to put it in a view (#233). Anything touching Trash or Spam is a real ``UID MOVE``.
+  to put it in a view, and no undo does either (#233). Anything touching Trash or Spam is a
+  real ``UID MOVE``; one into a view writes no row there, since sync doesn't sweep its folder.
 - :func:`plain_delete` is `#`: the user's explicit choice, which needs no vault copy (D9,
   invariant 1). It moves the mail to the Trash folder SPECIAL-USE names, records it in the
   deleted-mail bin (``vault.db``'s ``deleted_mail``, vault migration 0009) with the Trash UID
@@ -35,6 +36,7 @@ message the user didn't name (D9, invariant 2).
 **Undo.** Each write returns an :class:`Undoable`, a few :class:`Reversal` records that say
 what to do to put the mail back. :func:`undo` applies them: it opens each folder read-write,
 checks that its UIDVALIDITY is still the one the write saw, and moves or re-flags the message.
+On Gmail it refuses to move mail back out of All Mail into a view (:func:`_into_a_view`).
 The stack (:class:`UndoStack`) is in memory and goes with the run: undo across restarts is out
 of scope, and a `#` that can't be undone is still written down in the deleted-mail bin.
 
@@ -1381,7 +1383,8 @@ def _mark_moved(
     - the account is marked dirty, as sync does when it finds mail gone
       (:meth:`~mail_archive.core.sync._Sync._mark_dirty`), so that until a sweep completes
       nothing can be called only copy. It covers what the first can't: a move the server gave
-      no ``COPYUID`` for, and a destination this cache has never listed.
+      no ``COPYUID`` for, a destination this cache has never listed, and one sync doesn't
+      sweep, as a Gmail view's own folder (:func:`_list_at_destination`).
 
     Args:
         cache: The header cache.
@@ -1409,13 +1412,18 @@ def _list_at_destination(
     move. A folder this cache has never listed has no row to hang one on, so those messages
     are left to the next sync, which the dirty mark waits for.
 
+    So is a folder sync doesn't sweep, as a Gmail view's own folder, where a move out of Trash
+    or Spam puts mail (#233). No list of the view reads rows there, and every sync drops them;
+    yet a search finds one, and a move from it to All Mail would leave an undo that moves the
+    mail out of All Mail into the view.
+
     Args:
         cache: The header cache.
         copies: The messages that moved.
         destination: Where they went.
     """
     folder_id = cache.execute(
-        "SELECT id FROM folders WHERE account = ? AND name = ?",
+        "SELECT id FROM folders WHERE account = ? AND name = ? AND swept = 1",
         (copies[0].account, destination.folder),
     ).fetchone()
     if folder_id is None:
@@ -1780,10 +1788,17 @@ def _reverse(
         now: When it was undone.
 
     Raises:
-        WriteRefused: If the folder was renumbered, the server refused, it took the move back
-            and moved nothing, as it answers once the message it names is gone, or, for a
-            Gmail label move under CONDSTORE, none of the undo's stores named the message.
+        WriteRefused: If putting the mail back would move it out of Gmail's All Mail into a
+            view (:func:`_into_a_view`), the folder was renumbered, the server refused, it took
+            the move back and moved nothing, as it answers once the message it names is gone,
+            or, for a Gmail label move under CONDSTORE, none of the undo's stores named the
+            message.
     """
+    if reversal.move_to is not None and _into_a_view(session, cache, reversal):
+        raise WriteRefused(
+            f"putting it back would move it out of {reversal.folder} into {reversal.move_to}, "
+            "which mail-archive never does on Gmail; nothing was changed."
+        )
     _open(session, reversal.folder, reversal.uidvalidity)
     moved_to: tuple[int, int] | None = None
     named: set[int] = set()
@@ -1810,6 +1825,37 @@ def _reverse(
         if confirmed is not None and reversal.uid not in confirmed:
             raise WriteRefused(_NOT_PUT_BACK)
     _undo_records(cache, reversal, vault, vault_db, now, moved_to=moved_to)
+
+
+def _into_a_view(session: WritableSession, cache: sqlite3.Connection, reversal: Reversal) -> bool:
+    """Say whether putting mail back would move it out of Gmail's All Mail into a view (#233).
+
+    No write sends that move: what Gmail does with one is unobserved, and were it to take the
+    mail out of All Mail as a delete, it would delete mail without ``#``'s question or its
+    record (D9, invariant 1). :func:`move_messages` never makes one, since a move out of All
+    Mail into a view only labels the mail, but an undo could. A row in a view's own folder,
+    which a move out of Trash or Spam wrote there before #233 and the next sync drops, can be
+    moved to All Mail, a real move, and putting that back would be one. The folders are told
+    apart as the header cache lists them; one it doesn't list counts as a view.
+
+    Args:
+        session: The session.
+        cache: The header cache.
+        reversal: A reversal that moves mail back.
+
+    Returns:
+        Whether it would.
+    """
+    if "X-GM-EXT-1" not in session.capabilities():
+        return False
+    uses = dict(
+        cache.execute(
+            "SELECT name, special_use FROM folders WHERE account = ? AND name IN (?, ?)",
+            (reversal.account, reversal.folder, reversal.move_to),
+        ).fetchall()
+    )
+    into = uses.get(reversal.move_to)
+    return uses.get(reversal.folder) == _ALL_MAIL and into not in GMAIL_LOCATIONS
 
 
 #: Why the undo of a Gmail label move didn't happen: under CONDSTORE none of its stores reported

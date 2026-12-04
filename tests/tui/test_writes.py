@@ -8,20 +8,22 @@ The work is on thread workers (D6).
 import dataclasses
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import closing
 from pathlib import Path
 
 import pytest
 from textual.pilot import Pilot
 
-from mail_archive.core.db import CACHE, CACHE_FILE, connect
+from mail_archive.core.db import CACHE, CACHE_FILE, connect, transaction
 from mail_archive.core.imap import ImapCommandError
 from mail_archive.core.listing import SERVER as SERVER_ROW
 from mail_archive.core.listing import Folder, Row
+from mail_archive.core.models import MoveResult
 from mail_archive.core.state import MessageState, Place
 from mail_archive.core.vault import MAILDIR, open_vault, sha256_file
-from mail_archive.core.writes import NOT_IN_VAULT
+from mail_archive.core.writes import _COPY_ROW, NOT_IN_VAULT
+from mail_archive.demo.fake_server import FakeWritableImapSession
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui import writing
 from mail_archive.tui.app import MailArchiveApp
@@ -401,6 +403,133 @@ async def test_m_from_all_mail_on_gmail_labels_it_and_u_takes_the_label_off(
         assert gmail_state(demo, uid) == before
         assert "Took the Travel label off it." in notes(app), notes(app)
         assert (server.calls.count("UID MOVE"), server.calls.count("UID COPY")) == (0, 0)
+
+
+def cached(demo: DemoMailbox, statement: str, *params: object) -> list[tuple]:
+    """Read the header cache, as the app has written it."""
+    with closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        return cache.execute(statement, params).fetchall()
+
+
+async def cursor_on(pilot: Pilot[None], app: MailArchiveApp, wanted: Callable[[Row], bool]) -> Row:
+    """Put the list's cursor, and so the reader, on the first loaded row that is wanted."""
+    messages = app.query_one(MessageList)
+    for index in range(messages.rows):
+        row = messages.row_at(index)
+        if row is not None and wanted(row):
+            messages.move_to(index)
+            await settle(pilot)
+            assert app.query_one(ReaderPane).row == row
+            return row
+    raise AssertionError("no such row in the list")
+
+
+async def m_to(pilot: Pilot[None], app: MailArchiveApp, typed: str) -> None:
+    """Press m, narrow the picker to the one folder whose name holds what is typed, take it,
+    and wait for the move."""
+    await pilot.press("m")
+    await settle(pilot)
+    picker = app.screen
+    assert isinstance(picker, ChooseFolder)
+    await pilot.press(*typed)
+    await settle(pilot)
+    assert len(picker.shown) == 1, [folder.name for folder in picker.shown]
+    await pilot.pause(0.5)  # The confirmation ignores Enter until it can have been read.
+    await pilot.press("enter")
+    await done(pilot, app)
+
+
+async def test_a_move_out_of_trash_into_inbox_leaves_no_undo_out_of_all_mail(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The review's path to a UID MOVE out of All Mail into a view (#233): # on an INBOX
+    message, then m from Trash to INBOX, a real move. That move wrote a row in INBOX's own
+    folder, which a search found, listed in INBOX; m from it to All Mail was a real move, and u
+    then moved the mail back out of All Mail into INBOX. The move out of Trash writes no such
+    row now. A cache.db written before may hold one until its next sync, so the rest of the path
+    runs on one put there as it was: u refuses, with nothing sent, and says why."""
+    sent: list[tuple[str | None, str]] = []
+    real = FakeWritableImapSession.move
+
+    def move(session: FakeWritableImapSession, uids: Iterable[int], folder: str) -> MoveResult:
+        sent.append((session._selected, folder))
+        return real(session, uids, folder)
+
+    monkeypatch.setattr(FakeWritableImapSession, "move", move)
+    app = app_on(demo)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await to_folder(pilot, app, GMAIL, "INBOX")
+        await pilot.press("l")
+        await settle(pilot)
+        row = await cursor_on(
+            pilot,
+            app,
+            lambda r: r.kind == SERVER_ROW and r.messages == 1 and '"' not in (r.subject or '"'),
+        )
+        ((gm_msgid, subject),) = cached(
+            demo, "SELECT gm_msgid, subject FROM server_messages WHERE id = ?", row.id
+        )
+        await pilot.press("number_sign")
+        await settle(pilot)
+        assert isinstance(app.screen, ConfirmDelete)
+        await pilot.pause(0.5)
+        await pilot.press("enter")
+        await done(pilot, app)
+        await to_folder(pilot, app, GMAIL, "[Gmail]/Trash")
+        await pilot.press("l")
+        await settle(pilot)
+        trashed = cached(
+            demo,
+            "SELECT s.id FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+            "WHERE f.name = '[Gmail]/Trash' AND s.gm_msgid = ? AND s.present = 1",
+            gm_msgid,
+        )
+        await cursor_on(pilot, app, lambda r: r.kind == SERVER_ROW and (r.id,) in trashed)
+        await m_to(pilot, app, "INBOX")
+        assert sent[-1] == ("[Gmail]/Trash", "INBOX")
+        assert any(note.startswith("Moved it to INBOX: ") for note in notes(app)), notes(app)
+        in_inbox = (
+            "SELECT s.id FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+            "WHERE f.account = ? AND f.name = 'INBOX' AND s.present = 1"
+        )
+        assert cached(demo, in_inbox, GMAIL) == []
+        # The row the move out of Trash wrote in INBOX's own folder before #233.
+        server = demo.servers[GMAIL]
+        with server.connect() as session:
+            validity = session.examine("INBOX").uidvalidity
+        ((inbox,),) = cached(
+            demo, "SELECT id FROM folders WHERE account = ? AND name = 'INBOX'", GMAIL
+        )
+        with closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+            with transaction(cache):
+                cache.execute(
+                    _COPY_ROW,
+                    {
+                        "row": trashed[0][0],
+                        "folder_id": inbox,
+                        "uidvalidity": validity,
+                        "uid": server._by_msgid[gm_msgid].uids["INBOX"],
+                    },
+                )
+        await pilot.press("slash", *f'subject:"{subject}"', "enter")
+        await settle(pilot)
+        search = app._search
+        assert search is not None and search.found is not None
+        (stray,) = [key for key, place in search.found.places.items() if place == (GMAIL, "INBOX")]
+        await cursor_on(pilot, app, lambda r: (r.kind, r.id) == stray)
+        await m_to(pilot, app, "All")
+        assert sent[-1] == ("INBOX", ALL_MAIL)  # Out of INBOX's folder: a move Gmail archives by.
+        moved = len(sent)
+        await pilot.press("u")
+        await done(pilot, app)
+        assert (
+            "Didn't undo it: putting it back would move it out of [Gmail]/All Mail into INBOX, "
+            "which mail-archive never does on Gmail; nothing was changed."
+        ) in notes(app), notes(app)
+        assert len(sent) == moved
+        places = {ALL_MAIL, "[Gmail]/Trash", "[Gmail]/Spam"}
+        assert [each for each in sent if each[0] == ALL_MAIL and each[1] not in places] == []
 
 
 async def test_escape_in_the_picker_moves_nothing(demo: DemoMailbox) -> None:
