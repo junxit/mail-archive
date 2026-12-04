@@ -29,9 +29,12 @@ where it is (:meth:`ReaderPane.keep_place`). A long conversation has cards only 
 messages near what is in view, and more are shown as the view nears either end of them (#114).
 A ``j`` or ``k`` step shows and hides the cards that scrolling to its message would, and
 scrolls there, in the frame that draws the step, so that it lays the cards out once at most
-(#133). The pane's scroll bar stands for all of a long conversation's messages
+(#133); a ``k`` step finds the card above the current one, out of view, from the card below
+it, rather than have Textual lay the whole screen out to find it (#222). The pane's scroll bar
+stands for all of a long conversation's messages
 (:class:`~mail_archive.tui.widgets.thread.ConversationBar`): dragging its thumb, or clicking
-it, takes the view to the messages at that place in one move (#134). A step or a move that
+it, takes the view to the messages at that place in one move (#134), and ``Home`` and ``End``
+take it to the first message and the last in one move too (#222). A step or a move that
 changes the cards shown also scrolls at once to where its card will be, and a scroll that
 shows or hides cards above what is in view, to where that text will be, so that the frame that
 lays them out shows them about in place.
@@ -451,7 +454,10 @@ class ReaderPane(VerticalScroll):
 
         Text still to be put back (:meth:`keep_place`, :meth:`_go`) says where it is to be, not
         where the view is: the view can have jumped ahead to about there before the cards are
-        laid out again (#134), so that their layout doesn't yet say what is in view.
+        laid out again (#134), so that their layout doesn't yet say what is in view. Text that
+        isn't laid out says nothing of where its card is, as a card's note that its body has
+        just hidden, which stays to be put back for a few refreshes: then the first card in view
+        stands for it (#222).
         """
         pending = self._anchor if self._held is None else None
         if pending is not None and pending[0].is_attached:
@@ -459,12 +465,11 @@ class ReaderPane(VerticalScroll):
             card = _card_of(widget)
             if card is None:
                 return None
-            if widget is not card:  # Where it is in its card, which the change didn't move.
-                y, within = self._content_y(card), self._content_y(widget)
-                if y is None or within is None:
-                    return None
-                offset -= within - y
-            return (card.row.kind, card.row.id), offset
+            if widget is card:
+                return (card.row.kind, card.row.id), offset
+            y, within = self._content_y(card), self._content_y(widget)
+            if y is not None and within is not None:  # Where it is in its card, as it was.
+                return (card.row.kind, card.row.id), offset - (within - y)
         found = self._held or self._in_view()
         card = _card_of(found[0]) if found is not None else None
         y = self._content_y(card) if card is not None else None
@@ -472,20 +477,20 @@ class ReaderPane(VerticalScroll):
             return None
         return (card.row.kind, card.row.id), y - round(self.scroll_y)
 
-    def _scroll_to_card(self, card: MessageCard, *, at_once: bool = False) -> None:
+    def _scroll_to_card(self, card: MessageCard, *, at: int | None = None) -> None:
         """Scroll so that a card's top is at the top of the view, as far as the view scrolls,
         once it is laid out; and hold it where that leaves it while other cards' bodies
         arrive and folds open, until the view is scrolled otherwise.
 
         Args:
             card: The card.
-            at_once: Scroll now too, for a card laid out where it stays, so that the same
-                frame draws the scroll (#133); it is put in place again once laid out all the
-                same.
+            at: Where the card's top is in the pane's content, for a card laid out where it
+                stays: the view scrolls there now too, so that the same frame draws the scroll
+                (#133); it is put in place again once laid out all the same.
         """
         self._held = self._anchor = (card, 0)
-        if at_once and not self._placing:
-            self._place(PLACE_TRIES, None)
+        if at is not None and not self._placing:
+            self._place(PLACE_TRIES, None, at)
         else:
             self._place_later()
 
@@ -547,7 +552,7 @@ class ReaderPane(VerticalScroll):
         if card is None:
             return False
         moved = (view.first, len(view.cards)) != shown
-        y = None if moved else self._content_y(card)
+        y = None if moved else self._card_top(view, card)
         if y is not None:
             # The cards that scrolling to it would show and hide, shown and hidden now, so
             # that they are laid out in the frame that draws the step, not in frames of their
@@ -564,7 +569,7 @@ class ReaderPane(VerticalScroll):
         if moved:  # So that the frame that lays the cards out shows the card about in place.
             self._scroll_ahead(measured, view, view.current)
         # With the same cards shown, nothing has moved: the card is where it was laid out.
-        self._scroll_to_card(card, at_once=not moved)
+        self._scroll_to_card(card, at=None if moved else y)
         return True
 
     @property
@@ -666,6 +671,25 @@ class ReaderPane(VerticalScroll):
             node = parent
         return y
 
+    def _card_top(self, view: ThreadView, card: MessageCard) -> int | None:
+        """Where a card shown is in the pane's content, as :meth:`_content_y` says, without
+        laying the whole screen out again, as Textual does to find a widget out of view (#222).
+
+        A card out of view just above a card in view, as the one a ``k`` step goes to is, above
+        the current card at the top of the view, starts where the card below it does, less the
+        space Textual's vertical layout leaves between them and the rows the card took when it
+        was last laid out. Any other card, or one that has yet to be laid out, is looked for."""
+        if self.can_view_partial(card):
+            return self._content_y(card)
+        index = view.cards.index(card)
+        if index + 1 < len(view.cards):
+            below = view.cards[index + 1]
+            y = self._content_y(below) if self.can_view_partial(below) else None
+            rows = card.outer_size.height
+            if y is not None and rows:
+                return y - max(card.styles.margin.bottom, below.styles.margin.top) - rows
+        return self._content_y(card)
+
     @property
     def placing(self) -> bool:
         """Whether the pane has yet to put the text in view back where it was, after a change
@@ -679,7 +703,7 @@ class ReaderPane(VerticalScroll):
             self._placing = True
             self.call_after_refresh(self._place, PLACE_TRIES, None)
 
-    def _place(self, tries: int, before: int | None) -> None:
+    def _place(self, tries: int, before: int | None, at: int | None = None) -> None:
         """Scroll so that the widget kept in view is where it was, and again after each
         refresh while its place still moves, as when a card's body mounts widgets of its own,
         which are laid out a refresh later; a few times at most.
@@ -687,6 +711,8 @@ class ReaderPane(VerticalScroll):
         Args:
             tries: How many more times it may look.
             before: Where the widget was the last time it looked, if it did.
+            at: Where the widget is in the pane's content, if that is known already, so that
+                it isn't looked for this time (:meth:`_card_top`).
         """
         self._placing = False
         anchor = self._anchor
@@ -695,7 +721,7 @@ class ReaderPane(VerticalScroll):
             self._cover_later()
             return
         widget, offset = anchor
-        y = self._content_y(widget)
+        y = self._content_y(widget) if at is None else at
         if y is not None:
             # At once, not after the next refresh as by default: the next change measures
             # what is in view from where this leaves it.
@@ -945,6 +971,24 @@ class ReaderPane(VerticalScroll):
         if top is None or not region.height:
             return None
         return top + view.styles.gutter.top + region.y, region.height + card.styles.margin.bottom
+
+    def action_scroll_home(self) -> None:
+        """``Home``: in a long conversation, whose scroll bar stands for its messages, go to its
+        first message's card in one move, as dragging the bar's thumb to its top does (#222);
+        else scroll to the top, as Textual's own ``Home`` does."""
+        if self._span() is None:
+            super().action_scroll_home()
+        else:
+            self._go_to(0.0)
+
+    def action_scroll_end(self) -> None:
+        """``End``: in a long conversation, go to its last message's card in one move, as
+        dragging the bar's thumb to its bottom does (#222); else scroll to the end, as
+        Textual's own ``End`` does."""
+        if self._span() is None:
+            super().action_scroll_end()
+        else:
+            self._go_to(1.0)
 
     def _go_to(self, ratio: float) -> None:
         """Take the view to a place along a long conversation, as its scroll bar's thumb is

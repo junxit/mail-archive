@@ -1,0 +1,5 @@
+- Changed: `Home` and `End` in the reader go to a long conversation's first and last message in one move, as dragging the scroll bar's thumb to either end does (#222)
+- Changed: a `k` step finds the card it goes to, out of view above the current one, and draws its mark, without Textual laying out the whole screen again (#222)
+- Fixed: a read of the mail that lands as a card's body hides the note holding the view keeps that card in place, rather than jumping to the newest message (#222)
+- Added: Pilot tests cover `Home` and `End` in one move, `k` steps laying the screen out no more than `j` steps, and a re-read as a body arrives (#222)
+- Changed: docs/PLAN.md §6.1, README.md and the reader's and thread view's docstrings say what `Home` and `End` do and how a `k` step finds its card (#222)
