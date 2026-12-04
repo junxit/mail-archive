@@ -1,0 +1,1 @@
+- Changed: while a vault bin job runs, `Enter`, `p` and `P` on the bin screen say so and ask nothing, rather than refusing after the question's yes (#226)

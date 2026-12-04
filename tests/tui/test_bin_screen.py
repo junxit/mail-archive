@@ -1,6 +1,7 @@
 """The vault bin's screen in the TUI (#128): ``g b`` lists what left the vault, ``Enter`` puts
 the entry under the cursor back, and ``p`` and ``P`` purge what is due or the whole bin, each
-after a confirmation and as a job under the vault's lock."""
+after a confirmation and as a job under the vault's lock. While a bin job runs, each says so and
+asks nothing (#226)."""
 
 from collections.abc import Callable
 from contextlib import closing
@@ -811,6 +812,82 @@ async def test_while_another_command_holds_the_vault_nothing_changes(
             assert any(note.startswith(said) for note in notes(app))
     assert entries(demo_mailbox) == held
     assert (demo_mailbox.vault_root / held[0].location).is_file()
+
+
+# --- A bin job running already (#226) ---------------------------------------------------------
+
+#: What the screen says while a vault bin job runs, as the app said at a yes before #226.
+RUNNING = "A vault bin job is running already; ctrl+x stops it."
+
+
+def until_stopped(reporter: Reporter) -> None:
+    """A bin job's body that does nothing until the job is stopped, as ``ctrl+x`` stops it."""
+    reporter.job.event.wait(60)
+
+
+def start_a_bin_job(app: MailArchiveApp) -> Job:
+    """Start a vault bin job, as a restore or a purge starts one, that runs until it's stopped.
+
+    Returns:
+        The job.
+    """
+    job = Job("bin", "Purging the vault bin")
+    app.start_job(job, until_stopped)
+    return job
+
+
+@pytest.mark.parametrize("key", ["enter", "p", "P"])
+async def test_while_a_bin_job_runs_no_question_opens(key: str, demo_mailbox: DemoMailbox) -> None:
+    """With a vault bin job running, ``Enter`` on an entry, ``p`` and ``P`` each say so, once,
+    with the key that stops it, and open no question, rather than asking and then refusing the
+    yes; the bin stays as it was (#226, acceptance criterion 1)."""
+    held = remove_rows(demo_mailbox, *ages_ago(40))  # Due, so that p would ask.
+    at_home, other = tripwires(demo_mailbox, held[0])
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        screen = await open_bin(pilot, app)
+        job = start_a_bin_job(app)
+        await pilot.press(key)
+        await until(pilot, lambda: notes(app)[-1:] == [RUNNING], "the note")
+        await pilot.pause()
+        assert app.screen is screen
+        assert not any(isinstance(each, ConfirmRestore | ConfirmPurge) for each in app.screen_stack)
+        assert notes(app).count(RUNNING) == 1
+        assert app.jobs["bin"] is job
+        job.stop()
+        await worked(pilot, app)
+    assert entries(demo_mailbox) == held
+    assert (demo_mailbox.vault_root / held[0].location).is_file()
+    assert at_home.is_file() and other.is_file()
+
+
+@pytest.mark.parametrize("key", ["enter", "p", "P"])
+async def test_a_bin_job_that_starts_while_a_question_is_open_refuses_its_yes(
+    key: str, demo_mailbox: DemoMailbox
+) -> None:
+    """A vault bin job that starts while the restore's or a purge's question is open, as one can
+    when keys typed ahead stack two questions, is still caught at the yes: the app says so and
+    starts nothing, and the bin stays as it was (#226, acceptance criterion 2)."""
+    held = remove_rows(demo_mailbox, *ages_ago(40))
+    at_home, other = tripwires(demo_mailbox, held[0])
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        screen = await open_bin(pilot, app)
+        await pilot.press(key)
+        await asked(pilot, app, ConfirmRestore if key == "enter" else ConfirmPurge)
+        assert RUNNING not in notes(app)
+        job = start_a_bin_job(app)
+        await pilot.press("enter")
+        await until(pilot, lambda: notes(app)[-1:] == [RUNNING], "the refusal")
+        assert app.screen is screen
+        assert app.jobs["bin"] is job
+        job.stop()
+        await worked(pilot, app)
+    assert entries(demo_mailbox) == held
+    assert (demo_mailbox.vault_root / held[0].location).is_file()
+    assert at_home.is_file() and other.is_file()
 
 
 def test_read_bin_takes_no_lock_and_settles_nothing(demo_mailbox: DemoMailbox) -> None:
