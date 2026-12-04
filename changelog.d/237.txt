@@ -1,0 +1,2 @@
+- Fixed: a run that ends while the vault bin is read, an attachment saves or a view is written ends quietly, not with a traceback or return code 1 (#237)
+- Added: tests of a run that ends during each of those waits, which check that the write's thread goes on to save the file or the view in full (#237)

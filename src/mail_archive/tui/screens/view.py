@@ -28,7 +28,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Static
-from textual.worker import WorkerFailed
+from textual.worker import WorkerCancelled, WorkerFailed
 
 from mail_archive.core.db import DatabaseError
 from mail_archive.core.vault import VaultError, open_vault
@@ -237,7 +237,8 @@ class ViewScreen(ModalScreen[ViewSaved | None]):
         await self._write(partial(remove_view, self._vault_root, self._check_mounts, self.view))
 
     async def _write(self, write: Callable[[], ViewSaved | str]) -> None:
-        """Write on a thread worker, then close with what was written, or say why not."""
+        """Write on a thread worker, then close with what was written, or say why not; say
+        nothing if the run ends first."""
         if self._writing:
             return
         self._writing = True
@@ -246,6 +247,8 @@ class ViewScreen(ModalScreen[ViewSaved | None]):
         worker = self.run_worker(write, thread=True, group="view", exit_on_error=False)
         try:
             result = await worker.wait()
+        except WorkerCancelled:  # The run is ending: nothing to say it in; the write goes on.
+            return  # After the finally, which gives the buttons back.
         except WorkerFailed as failed:  # A bug: said in the form, never a crash.
             result = f"Can't save the view: {failed.error or type(failed.error).__name__}."
         finally:

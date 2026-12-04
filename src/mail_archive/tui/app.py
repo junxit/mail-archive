@@ -1568,7 +1568,8 @@ class MailArchiveApp(App[None]):
         settles nothing a crash left mid-move.
 
         Returns:
-            What it holds, or None when it couldn't be read, which a notification says.
+            What it holds; or None when it couldn't be read, which a notification says, or when
+            the run is ending, which nothing says.
         """
         worker = self.run_worker(
             partial(removing.read_bin, self.backends, self.config),
@@ -1578,6 +1579,8 @@ class MailArchiveApp(App[None]):
         )
         try:
             return await worker.wait()
+        except WorkerCancelled:  # The run is ending: there is nothing to show it in.
+            return None
         except WorkerFailed as failed:  # Said in a notification, never as a traceback.
             error = failed.error
             why = str(error) or type(error).__name__

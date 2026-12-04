@@ -23,7 +23,7 @@ from textual.binding import Binding
 from textual.containers import VerticalScroll
 from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
-from textual.worker import WorkerFailed
+from textual.worker import WorkerCancelled, WorkerFailed
 
 from mail_archive.core.mime import (
     Attachment,
@@ -217,6 +217,8 @@ class SaveAttachment(Confirmation[Path | None]):
         )
         try:
             result = await worker.wait()
+        except WorkerCancelled:  # The run is ending: nothing to say it in; the save goes on.
+            return
         except WorkerFailed as failed:  # A bug: said in the dialog, never a crash.
             result = f"Can't save it: {str(failed.error) or type(failed.error).__name__}."
         if isinstance(result, Path):
