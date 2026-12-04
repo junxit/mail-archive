@@ -1146,16 +1146,16 @@ one none of whose stores names the message is refused, and the row stays as the 
 conversation's message are listed under All Mail, the folder sync sweeps (D2), so they have no
 view to leave. `m` from there to a label view is one store, `+X-GM-LABELS` of the view's label
 or `+FLAGS (\Flagged)` into Starred, and takes nothing away, as Gmail's "Label as" does. No
-`UID MOVE` or `UID COPY` ever takes mail out of All Mail to put it in a view, which mail in All
-Mail never leaves, whatever the caller says it was listed in: what Gmail does with one is
-unobserved, and were it to take the mail out of All Mail as a delete, `m` would delete mail
-without `#`'s question or its record in the deleted-mail bin (invariant 1). The store is read,
-and the row written down, as the table says; the note says the mail was labeled, not moved, and
-undo takes that label away and nothing else. A message whose row carries the label, or the
-flag, already, so that the view's list shows it, gets no store: the store would change nothing
-on it, and were Gmail to name it all the same, undo would take away a label it had before `m`.
-When that is every message, `m` is refused before anything is sent. Moves to Trash and Spam
-stay real moves, as `#` sends them.
+`UID MOVE` or `UID COPY` ever takes mail out of All Mail to put it in a view: where the rows
+are decides, whatever folder the caller says they were listed in. What Gmail does with such a
+move is unobserved, and were it to take the mail out of All Mail as a delete, `m` would delete
+mail without `#`'s question or its record in the deleted-mail bin (invariant 1). The store is
+read, and the row written down, as the table says; the note says the mail was labeled, not
+moved, and undo takes that label away and nothing else. A message whose row carries the label,
+or the flag, already, so that the view's list shows it, gets no store: the store would change
+nothing on it, and were Gmail to name it all the same, undo would take away a label it had
+before `m`. When that is every message, `m` is refused before anything is sent. Moves to Trash
+and Spam stay real moves, as `#` sends them.
 
 The rule rests on the server sending the untagged `FETCH` for what a `.SILENT` store changed,
 as Dovecot does; RFC 7162 requires it only of a store with `UNCHANGEDSINCE` (§3.1.3), and

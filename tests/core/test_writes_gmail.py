@@ -25,6 +25,7 @@ from pathlib import Path
 import pytest
 
 from mail_archive.core.db import CACHE, connect
+from mail_archive.core.imap import ImapCommandError, ImapConnectionError
 from mail_archive.core.listing import SERVER, account_folders, server_ids
 from mail_archive.core.models import FlagRow
 from mail_archive.core.state import Detail, MessageState, Place, attach_vault, vault_row_states
@@ -616,6 +617,33 @@ def test_a_label_the_server_has_behind_the_lists_back_is_refused(gmail: Gmail) -
         gmail.move(RECEIPTS, source=ALL)
     assert on_the_wire(gmail) == ["SELECT", "UID STORE"]
     assert gmail.row(1) == (True, {"\\Inbox"}, frozenset())
+    assert gmail.labels(1) == {"\\Inbox", "Receipts"}
+
+
+@pytest.mark.parametrize(
+    "error", [ImapCommandError, ImapConnectionError], ids=["refused", "connection dropped"]
+)
+def test_a_label_from_all_mail_that_fails_leaves_everything_as_it_was(
+    gmail: Gmail, error: type[Exception]
+) -> None:
+    """The store fails, refused or with the connection gone: m says why and writes nothing
+    down, so the row keeps its labels, as the server does, and nothing is left to undo."""
+    gmail.server.fail("store_labels", error=error)
+    with pytest.raises(WriteRefused, match="the server refused the label change"):
+        gmail.move(RECEIPTS, source=ALL)
+    assert gmail.row(1) == (True, {"\\Inbox"}, frozenset())
+    assert gmail.labels(1) == {"\\Inbox"}
+    assert gmail.places() == [IN_VAULT, IN_VAULT]
+
+
+def test_an_undo_whose_store_fails_leaves_the_label_on(gmail: Gmail) -> None:
+    """Undo's own store is refused: undo says why, and the row keeps the label m gave it, as
+    the server does, rather than read as put back."""
+    done = gmail.move(RECEIPTS, source=ALL)
+    gmail.server.fail("store_labels", error=ImapCommandError)
+    with pytest.raises(WriteRefused, match="refused to put it back"):
+        undo(gmail.writer, gmail.cache, done.undo)
+    assert gmail.row(1) == (True, {"\\Inbox", "Receipts"}, frozenset())
     assert gmail.labels(1) == {"\\Inbox", "Receipts"}
 
 
