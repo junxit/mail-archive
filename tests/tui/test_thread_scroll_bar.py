@@ -615,25 +615,27 @@ async def test_home_and_end_in_the_reader_go_to_the_first_and_last_message_in_on
 async def test_k_steps_find_their_cards_without_laying_out_the_whole_screen(
     long_mailbox: Backends, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Stepped up with k from the newest of the 300 messages, then down with j, the reader finds
+    """Stepped up with k from the 150th of the 300 messages, then down with j, the reader finds
     the card each step goes to, and draws its mark, with Textual laying the whole screen out
-    again no more often for k than for j, in the 20 steps of each that show and hide no cards:
-    a k step's card is out of view, above the current card at the top of the view, and Textual
-    finds a widget out of view only by laying out the rest too (#222). Each key goes as the
-    app's simulate_key sends it, and the count is read once the app has settled, before the
-    test looks at the card: its own look at a card still out of view would lay the screen out."""
+    again no more often for k than for j, in the 20 steps of each that show and hide no cards,
+    about four in five: a k step's card is out of view, above the current card at the top of the
+    view, and Textual finds a widget out of view only by laying out the rest too (#222). Each key
+    goes as the app's simulate_key sends it, and the count is read once the app has settled,
+    before the test looks at the card: its own look at a card still out of view would lay the
+    screen out too."""
     app = app_of(long_mailbox)
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot, seconds=30)
         await opened(pilot, conversation_at(app, LONG))
-        view = thread_view(app)
+        reader, view = app.query_one(ReaderPane), thread_view(app)
         await pilot.press("l")
+        assert reader.step(MIDDLE - (LONG - 1))  # Room for the steps either way.
         await settle(pilot)
         count = full_layouts(monkeypatch)
         layouts: dict[str, list[int]] = {"k": [], "j": []}  # Of the steps that change no cards.
-        place = LONG - 1
+        place = MIDDLE
         for key, delta in (("k", -1), ("j", 1)):
-            while len(layouts[key]) < 20:
+            for _ in range(40):
                 shown, count[0] = (view.first, len(view.cards)), 0
                 place += delta
                 app.simulate_key(key)
@@ -642,6 +644,9 @@ async def test_k_steps_find_their_cards_without_laying_out_the_whole_screen(
                 assert scrolled_to(app, current_card(app, place)), place
                 if (view.first, len(view.cards)) == shown:
                     layouts[key].append(laid)
+                if len(layouts[key]) == 20:
+                    break
+        assert len(layouts["k"]) == len(layouts["j"]) == 20, layouts
         assert sum(layouts["k"]) <= sum(layouts["j"]), layouts
 
 
