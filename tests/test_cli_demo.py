@@ -578,7 +578,7 @@ def send_signal(process: subprocess.Popen[Any], signum: int, *, times: int = 1) 
 
 
 def signal_a_demo_run(
-    tmp: Path, signum: int, *, times: int = 1
+    tmp: Path, signum: int, *, times: int = 1, run: tuple[str, ...] = ("-m", "mail_archive")
 ) -> tuple[subprocess.Popen[str], str]:
     """Run ``mail-archive --demo --demo-size 20000 sync`` in a process of its own, with ``tmp``
     as its temporary directory, and send it a signal while the demo's first sync runs.
@@ -587,12 +587,13 @@ def signal_a_demo_run(
         tmp: Its temporary directory.
         signum: The signal.
         times: How many times to send it, as :func:`send_signal` does.
+        run: What runs mail-archive, after the interpreter: by default its package.
 
     Returns:
         The process, ended, and what it wrote to stderr.
     """
     process = subprocess.Popen(  # noqa: S603 - runs this interpreter's own package
-        [sys.executable, "-m", "mail_archive", "--demo", "--demo-size", "20000", "sync"],
+        [sys.executable, *run, "--demo", "--demo-size", "20000", "sync"],
         cwd=ROOT,
         env={**os.environ, "TMPDIR": str(tmp)},
         stdout=subprocess.PIPE,
@@ -613,6 +614,13 @@ def signal_a_demo_run(
             process.kill()
             process.wait()
     return process, err
+
+
+def left_in(tmp: Path) -> list[str]:
+    """Everything a run left in its temporary directory, at every level: as an assertion's
+    message, it shows whether a demo's directory stayed whole, as when the run ended before its
+    cleanup, or kept only its owner file and what couldn't be removed (#245)."""
+    return sorted(str(path.relative_to(tmp)) for path in tmp.rglob("*"))
 
 
 @pytest.mark.parametrize(
@@ -641,7 +649,58 @@ def test_a_signal_in_a_real_run_removes_the_demo(
     process, err = signal_a_demo_run(tmp, signum, times=times)
     assert process.returncode == status, err
     assert "Traceback" not in err
-    assert list(tmp.iterdir()) == []
+    left = left_in(tmp)
+    assert left == [], "\n".join(left)
+
+
+#: Run mail-archive with the demo's header cache made inside a finalizer, which then waits
+#: there: the signal sent once cache.db is there is handled inside it, where Python can't raise
+#: its exit, as when a signal lands while one of Python's own finalizers runs (#245).
+IN_A_FINALIZER = """
+import runpy, time
+from mail_archive.demo import mailbox
+
+connect = mailbox.connect_database
+
+
+def connect_in_a_finalizer(*args, **kwargs):
+    made = []
+
+    class Waits:
+        def __del__(self):
+            made.append(connect(*args, **kwargs))
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                time.sleep(0.001)
+
+    Waits()  # Dropped at once: its __del__ runs, and waits, here.
+    return made[0]
+
+
+mailbox.connect_database = connect_in_a_finalizer
+runpy.run_module("mail_archive", run_name="__main__")
+"""
+
+
+@pytest.mark.parametrize(
+    ("signum", "times"),
+    [(signal.SIGTERM, 1), (signal.SIGHUP, 2)],
+    ids=["SIGTERM", "SIGHUP-twice-as-zsh-sends-it"],
+)
+def test_a_signal_handled_in_a_finalizer_removes_the_demo_too(
+    tmp_path: Path, signum: int, times: int
+) -> None:
+    """A signal handled inside a finalizer, where Python can't raise its exit, still leaves
+    nothing behind: the run removes the demo's directory, then ends by the signal at once.
+    Without the removal, the run ended at once and left the directory whole, its status and
+    stderr as they should be: the signature of the test above's three failures in CI (#245)."""
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    process, err = signal_a_demo_run(tmp, signum, times=times, run=("-c", IN_A_FINALIZER))
+    assert process.returncode == -signum, err
+    assert "Traceback" not in err
+    left = left_in(tmp)
+    assert left == [], "\n".join(left)
 
 
 def test_the_next_demo_run_removes_what_a_killed_one_left(

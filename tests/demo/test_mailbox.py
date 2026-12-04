@@ -615,8 +615,9 @@ def test_a_signal_python_cant_raise_still_ends_the_run(
     tmp_path: Path, signum: signal.Signals
 ) -> None:
     """Python ignores an exception raised in a weakref callback or ``__del__``, so a SIGTERM or
-    SIGHUP handled there would let the run carry on. The signal ends it anyway, at once, and
-    the next demo run's sweep removes what it left (reviews of #77, from their probes)."""
+    SIGHUP handled there would let the run carry on. The signal ends it anyway, at once, once
+    the directory is removed, as the finally blocks it skips would have (reviews of #77, from
+    their probes; #245)."""
     tmp = tmp_path / "tmp"
     tmp.mkdir()
     ended = subprocess.run(  # noqa: S603 - runs this interpreter on code written above
@@ -630,9 +631,6 @@ def test_a_signal_python_cant_raise_still_ends_the_run(
     assert ended.returncode == -signum, ended.stderr
     assert "the run went on" not in ended.stdout
     assert "Exception ignored" not in ended.stderr
-    (left,) = tmp.iterdir()
-    assert (left / OWNER_FILE).is_file()
-    assert mailbox.remove_stale_demos(tmp) == [left]
     assert list(tmp.iterdir()) == []
 
 

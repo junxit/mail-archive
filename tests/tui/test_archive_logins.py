@@ -133,6 +133,9 @@ async def test_an_archive_leaves_out_an_account_whose_login_was_refused(
     app = live_app(demo, backends=logins.backends())
     async with app.run_test(size=SIZE) as pilot:
         status = await work_refused(app)
+        # Counted once the reader's login is made too: the first message it opens can be new
+        # mail synced as the app started, which it fetches on a worker of its own (#245).
+        await settle(pilot)
         server, before = demo.servers["work"], saved(demo, "work")
         calls, personal = server.calls.count(), len(logins.tried("personal"))
         await to_inboxes(pilot, app)

@@ -50,7 +50,7 @@ from mail_archive.tui.widgets.sidebar import Sidebar
 from mail_archive.tui.widgets.status_bar import StatusBar
 from mail_archive.tui.work import Job, JobEnded, JobNote, Reporter, run_body
 from tests.conftest import DEMO_SEED, DEMO_SIZE, copy_demo
-from tests.tui.helpers import SIZE, app_on, config_of, screen_text, settle
+from tests.tui.helpers import SIZE, app_on, config_of, said, screen_text, settle
 from tests.tui.test_app import CONTROLS
 
 #: The big demo's size: its All Mail holds more than 1,000 messages that aren't archived.
@@ -204,8 +204,8 @@ async def until(
 
 
 def notes(app: MailArchiveApp) -> list[str]:
-    """What the app's notifications have said."""
-    return [notification.message for notification in app._notifications]
+    """What the app's notifications have said, those whose time is over too (#245)."""
+    return said(app)
 
 
 async def key(app: MailArchiveApp, name: str, done: Callable[[], bool], within: float) -> float:
@@ -779,7 +779,9 @@ async def test_no_handler_blocks_the_ui_thread_for_more_than_50_ms(
                 await to_folder(pilot, app, "personal", "[Gmail]/All Mail")
                 await pilot.press("e", "l", "j", "j", "k", "x", "j", "x", "escape", "z", "z", "z")
                 await pilot.press("slash", *"from:a", "enter")
-                await settle(pilot)
+                # The search, read and drawn; not e's archive, which works on through the keys
+                # below, and under load can take longer than a settle waits (#245).
+                await settle(pilot, jobs=False)
                 await pilot.press("j", "j", "x", "escape", "escape", "ctrl+r")
                 for _ in range(5):
                     await pilot.press("j", "k", "pagedown", "pageup")

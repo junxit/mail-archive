@@ -311,8 +311,9 @@ async def test_d_takes_date_groups_down_to_days(
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot)
         folder = opened(app)
-        await pilot.press("v", "enter", "j")
-        await settle(pilot)
+        for keys in (["v"], ["enter"], ["j"]):  # Each once its level is read (#245).
+            await pilot.press(*keys)
+            await settle(pilot)
         tree = app.query_one(ExplorerTree)
         month = tree.current
         assert month is not None and month.leaf
@@ -417,8 +418,11 @@ async def test_the_mode_and_position_survive_a_restart(
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot)
         folder = opened(app)
-        await pilot.press("v", "b", "enter", "j", "enter")
-        await settle(pilot)
+        # Each key once the level it acts on is read, on the data thread (D6), as on a screen
+        # that shows it (#245).
+        for keys in (["v"], ["b"], ["enter"], ["j", "enter"]):
+            await pilot.press(*keys)
+            await settle(pilot)
         group = app._group
         assert group is not None and len(group.path) == 2
         await pilot.press("q")
@@ -460,8 +464,9 @@ async def test_a_refresh_while_the_tree_reads_keeps_its_place(demo_mailbox: Demo
     app = app_on(demo_mailbox)
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot)
-        await pilot.press("v", "enter", "j", "enter")
-        await settle(pilot)
+        for keys in (["v"], ["enter"], ["j", "enter"]):  # Each once its level is read (#245).
+            await pilot.press(*keys)
+            await settle(pilot)
         group = app._group
         assert group is not None and len(group.path) == 2
         tree = app.query_one(ExplorerTree)
