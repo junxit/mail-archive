@@ -1222,7 +1222,7 @@ HOST = "imap.example.test"
 #: real adapter's class on a scripted socket.
 KINDS = ["fake", "adapter"]
 
-#: What a session that can write has sent since it was opened, oldest first.
+#: What a session has sent since it was opened, oldest first.
 type Sent = Callable[[], list[str]]
 
 
