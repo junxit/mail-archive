@@ -1287,8 +1287,7 @@ class MailArchiveApp(App[None]):
     def action_last_message(self) -> None:
         """Move the list's cursor to the last message, or Explorer's to the last group."""
         if self._tree_shown():
-            tree = self.query_one(ExplorerTree)
-            tree.move_to(tree.lines - 1)
+            self.query_one(ExplorerTree).move_to_end()
             return
         messages = self.query_one(MessageList)
         messages.move_to(messages.rows - 1)

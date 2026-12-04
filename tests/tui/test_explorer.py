@@ -1,7 +1,8 @@
 """Explorer in the TUI (#11): `v` browses the open folder as a tree of groups, by date, sender or
 conversation, with each group's counts; Enter opens a group, Backspace goes up, `x` selects a
 group and `e` archives it, `/` searches inside a group and `S` the whole folder; and where it
-was left survives a restart (D19)."""
+was left survives a restart (D19). A level is read a page at a time, each group with all its
+counts in the read that finds it (#161)."""
 
 import dataclasses
 import sqlite3
@@ -24,7 +25,7 @@ from mail_archive.tui.widgets.explorer import ExplorerBar, ExplorerTree, counts_
 from mail_archive.tui.widgets.list_header import ListHeader
 from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.widgets.status_bar import StatusBar
-from tests.tui.helpers import SIZE, app_on, screen_text, settle
+from tests.tui.helpers import NARROW_SIZE, SIZE, app_on, screen_text, settle
 from tests.tui.test_actions import notes, to_folder, until, vault_rows, with_servers
 
 
@@ -62,10 +63,8 @@ def counted(
     *,
     days: bool = False,
 ) -> list[Group]:
-    """A level's groups as core counts them, every count known."""
-    groups = explorer.groups(cache, source, scope, mode, parent, days=days, tz=UTC)
-    copies = explorer.in_vault(cache, source, scope, mode, parent, days=days, tz=UTC)
-    return explorer.counted(groups, copies)
+    """A level's groups as core counts them, unpaged, every count known."""
+    return explorer.groups(cache, source, scope, mode, parent, days=days, tz=UTC)
 
 
 def shown(tree: ExplorerTree) -> list[Group]:
@@ -208,6 +207,99 @@ async def test_b_browses_by_sender_then_conversation(
         await pilot.press("b")
         await settle(pilot)
         assert shown(tree) == counted(cache, folder.source, Scope.ALL, Mode.DATE)
+
+
+@pytest.mark.parametrize(
+    ("presses", "mode"),
+    [(("v",), Mode.DATE), (("v", "b", "b"), Mode.CONVERSATION)],
+    ids=["dates", "conversations"],
+)
+async def test_no_group_waits_for_its_in_vault_count(
+    demo_mailbox: DemoMailbox,
+    cache: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+    presses: tuple[str, ...],
+    mode: Mode,
+) -> None:
+    """From the first time the tree lays a level out, each group on it has its in-vault count,
+    as core counts it: the read that finds a level's groups counts all of each (#161), so no
+    group shows "…" while a second read counts its vault copies, and no second read comes."""
+    laid: list[list[Group]] = []
+    relines = ExplorerTree._relines
+
+    def recording(tree: ExplorerTree) -> None:
+        relines(tree)
+        laid.append([group for _, group in tree._lines])
+
+    monkeypatch.setattr(ExplorerTree, "_relines", recording)
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        folder = opened(app)
+        await pilot.press(*presses)
+        await settle(pilot)
+        tree = app.query_one(ExplorerTree)
+        assert tree.mode is mode
+        level = {group.path: group for group in counted(cache, folder.source, Scope.ALL, mode)}
+        layouts = [lines for lines in laid if lines and lines[0].path in level]
+        assert layouts, "the level was laid out"
+        for lines in layouts:
+            assert lines == [level[group.path] for group in lines]
+        text = "\n".join(screen_text(app))
+        assert all(counts_text(group) in text for group in layouts[0][: tree.size.height])
+        assert "… in vault" not in text
+
+
+async def test_moving_down_a_paged_level_reads_its_next_pages(
+    demo_mailbox: DemoMailbox, cache: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With pages of five, a level of conversations is read a page at a time: at first as many
+    as fill the view and a screen below it; then, each time the cursor comes within a screen
+    of the last group read, the next page. Down to the end, the tree shows the groups an
+    unpaged read gives, in its order, and at each step the first of them."""
+    monkeypatch.setattr(explorer, "PAGE", 5)
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=NARROW_SIZE) as pilot:
+        await settle(pilot)
+        folder = opened(app)
+        await pilot.press("v", "b", "b")
+        await settle(pilot)
+        tree = app.query_one(ExplorerTree)
+        whole = counted(cache, folder.source, Scope.ALL, Mode.CONVERSATION)
+        read = [tree.lines]
+        assert 5 < tree.lines < len(whole) and tree.lines % 5 == 0
+        assert shown(tree) == whole[: tree.lines]
+        while tree.lines < len(whole):
+            assert len(read) < 20, "the cursor reached the end of the pages read"
+            await pilot.press("pagedown")
+            await settle(pilot)
+            assert shown(tree) == whole[: tree.lines]
+            read.append(tree.lines)
+        assert shown(tree) == whole
+        assert read == sorted(read) and read[0] < read[-1]
+
+
+async def test_end_reads_the_rest_of_a_paged_level(
+    demo_mailbox: DemoMailbox, cache: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End on a level read a page at a time puts the cursor on its last line at once, then
+    reads the rest of the level, and the cursor goes on to its last group; Home goes back."""
+    monkeypatch.setattr(explorer, "PAGE", 5)
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=NARROW_SIZE) as pilot:
+        await settle(pilot)
+        folder = opened(app)
+        await pilot.press("v", "b", "b")
+        await settle(pilot)
+        tree = app.query_one(ExplorerTree)
+        whole = counted(cache, folder.source, Scope.ALL, Mode.CONVERSATION)
+        assert tree.lines < len(whole)
+        await pilot.press("end")
+        await settle(pilot)
+        assert shown(tree) == whole and tree.current == whole[-1]
+        await pilot.press("home")
+        await settle(pilot)
+        assert tree.current == whole[0]
 
 
 async def test_d_takes_date_groups_down_to_days(

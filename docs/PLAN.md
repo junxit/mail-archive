@@ -215,7 +215,7 @@ mail-archive/
 │   │   │                       several folders as one, such as All Inboxes; some of a folder's
 │   │   │                       rows, such as an Explorer group's
 │   │   ├── explorer.py         Explorer's groups by date, sender or conversation, counted in
-│   │   │                       set-based SQL, and each group's rows
+│   │   │                       set-based SQL, a page at a time by keyset, and each group's rows
 │   │   ├── ui_state.py         the TUI's state on this machine, in cache.db: the scope switch,
 │   │   │                       each account's last folder, All Inboxes or a view left in,
 │   │   │                       Explorer's place in each folder (D19)
@@ -1513,10 +1513,23 @@ makes no mailbox, moves no file, and changes nothing on the server.
   the most mail first; by Conversation (#10), newest first, a message without a thread yet, and
   each of a retired account's (D7), on its own, as the List shows them.
 - **Counts** come from set-based SQL, never from loading a level's rows: a statement per side, by
-  ranges of the folder's index by date for dates. Each group's emails and unread come first; then
-  how many of its server rows have a vault copy, by the List's own test (`SERVER_IN_VAULT`),
-  which costs several times more and fills in when it comes, as the List's header follows its
-  rows. A vault copy is in the vault. So a group counts the List's rows in it, in the same scope.
+  ranges of the folder's index by date for dates. The read that finds a group counts all of it
+  (#161): its emails, its unread, and how many of its server rows have a vault copy, by the
+  List's own test (`SERVER_IN_VAULT`), so no group waits for a second read. A vault copy is in
+  the vault. So a group counts the List's rows in it, in the same scope. A sender's domains are
+  counted from its addresses, a statement per side over each row's address read without its
+  body joined, which only a row whose headers sync couldn't read has.
+- **Pages** (#161): the tree reads a level a page at a time (`explorer.page`, 100 groups), by
+  keyset after the page's last group, and the next page once the cursor or the view comes
+  within a screen of it, on the data thread, so a key never waits for one; `End` reads the rest.
+  A level of conversations, tens of thousands in a big folder, is walked as the List walks a
+  folder's conversations: down each side's index by date, a conversation at its newest row,
+  which no row of it on either side comes before (of two as new, the server's, then the newer
+  row, whose subject labels it, as the List's conversation row shows it), until a page is
+  full, ties at the edge by key; then the page's conversations are counted from their threads.
+  A level of dates, bounded by the calendar, and one of senders, ordered by its counts, are
+  counted whole and kept to the page. A restored position reads its level on to its group, and
+  a refresh as many groups as the tree had.
 - **A group's rows** are the folder's `Source` kept to the group (`Source.within`), whose rows
   the List shows each on its own, never gathered into conversations, which reach past the group.
   `Enter` on a month, a day, an address or a conversation lists them in the tree's place, with

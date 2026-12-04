@@ -258,8 +258,9 @@ The TUI:
   years, then months, which `d` takes down to days; by **Sender**, domains, then addresses; or
   by **Conversation**. `b` steps between the three. Each group says how many emails it holds,
   how many of them are in your vault, and how many are unread, counting each message once as
-  the List shows it in the same scope; how many are in your vault shows a moment after the
-  rest, as it takes longer to work out. `enter` opens a group: a year's months show below it,
+  the List shows it in the same scope, all three as soon as the group shows. A big level, such
+  as a folder's thousands of conversations, is read a page at a time as you move down it, and
+  `end` reads the rest. `enter` opens a group: a year's months show below it,
   and a month's, a day's, an address's or a conversation's messages show in the tree's place,
   as the List's rows, with the reader beside them. `backspace` goes up a level, and from a
   group's messages back to the tree; `v` goes back to the List. Dates are the day the server

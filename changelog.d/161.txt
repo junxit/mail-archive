@@ -1,0 +1,7 @@
+- Changed: Explorer reads a level a page at a time by keyset, the next as the cursor nears it, so a folder's 60,000 conversations show in a few milliseconds (#161)
+- Changed: the read that finds an Explorer group counts all of it, how many are in the vault included, so no group shows "…" and no second read follows (#161)
+- Changed: `end` in Explorer reads the rest of a level read a page at a time, and the cursor goes on to its last group (#161)
+- Changed: Explorer counts a sender's domains from its addresses, without joining each row's body, so they show every count sooner than they showed two of them (#161)
+- Fixed: Explorer labels a conversation whose newest messages are as new as each other by the later one, as the List shows it, not by either (#161)
+- Added: benchmarks time Explorer's year level with every count, and the first page of 60,000 conversations against the whole level's time (#161)
+- Changed: README.md and docs/PLAN.md (§5.2, §6.3) describe the pages, the counts in one read, and `end` in Explorer (#161)

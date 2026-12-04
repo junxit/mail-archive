@@ -22,13 +22,18 @@ is a view over ``cache.db`` and ``vault.db``, which makes no mailbox and moves n
 ``2026-10-18``, or :data:`UNDATED`; a domain, then an address; a conversation ``t<thread>``, or
 ``s<row>`` and ``v<row>`` for a server row or a vault copy on its own.
 
-**Counts** come from set-based SQL, never from loading a level's rows: a statement per side,
-which for dates is one range of the folder's index by date per group. A group's emails and
-unread come first (:func:`groups`); how many of its server rows have a vault copy second
-(:func:`in_vault`), since that tests each row as the List's states do
-(:data:`~mail_archive.core.state.SERVER_IN_VAULT`) and costs several times more. The TUI shows a
-level as soon as the first is read, as the List shows its rows before its header's counts. A
-vault copy is in the vault, so the vault side needs no second count.
+**Counts** come from set-based SQL, never from loading a level's rows, and the read that finds a
+group counts all of it (#161): its emails, how many are unread, and how many are in the vault,
+which tests each server row as the List's states do
+(:data:`~mail_archive.core.state.SERVER_IN_VAULT`). A vault copy is in the vault.
+
+**Pages** (#161): a level is read a page at a time, by keyset, after the last group of the page
+before (:func:`page`); :func:`groups` reads it whole. A level of conversations, which can hold
+tens of thousands, is walked as the List walks a folder's conversations: down each side's index
+by date, a conversation at its newest row, which no row of it on either side comes before, until
+a page is full; then that page's conversations are counted, from their threads. A level of dates,
+which the calendar bounds, and one of senders, whose order is by their counts, are counted whole
+and then kept to the page.
 
 **A group's rows** are the List's rows that fall in it: :func:`within` gives them as a
 :class:`~mail_archive.core.listing.Within` of the folder's source, built from the same rules as
@@ -42,8 +47,9 @@ Typical usage example:
 
     with attach_vault(cache, vault):
         years = groups(cache, inbox, Scope.ALL, Mode.DATE)
-        copies = in_vault(cache, inbox, Scope.ALL, Mode.DATE)
         months = groups(cache, inbox, Scope.ALL, Mode.DATE, years[0].path)
+        first = page(cache, inbox, Scope.ALL, Mode.CONVERSATION)
+        second = page(cache, inbox, Scope.ALL, Mode.CONVERSATION, after=first.groups[-1])
 """
 
 import calendar
@@ -55,15 +61,13 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, tzinfo
 from enum import StrEnum
 
-from mail_archive.core.conversations import VAULT_THREAD
+from mail_archive.core.conversations import VAULT_THREAD, VAULT_THREAD_TABLE, own_copies
 from mail_archive.core.db import read_transaction
 from mail_archive.core.listing import (
     SERVER,
     SERVER_ADDRESS_ALONE,
-    SERVER_FROM_ADDRESS,
-    SERVER_FROM_NAME,
-    SERVER_SHOWN_JOINS,
-    SERVER_SUBJECT,
+    SERVER_NAME_ALONE,
+    SERVER_SUBJECT_ALONE,
     VAULT_ADDRESS_ALONE,
     VAULT_FROM_ADDRESS,
     VAULT_FROM_NAME,
@@ -72,12 +76,21 @@ from mail_archive.core.listing import (
     Scope,
     Source,
     Within,
+    _server_side,
+    _server_view,
     _Side,
     _sides,
+    _vault_side,
+    _vault_view,
 )
 from mail_archive.core.listing import server_ids as _folder_server_ids
 from mail_archive.core.search import _day_start
-from mail_archive.core.state import SERVER_IN_VAULT, VAULT_SCHEMA
+from mail_archive.core.state import (
+    SERVER_IN_VAULT,
+    VAULT_ON_SERVER,
+    VAULT_SCHEMA,
+    vault_copy_on_server,
+)
 
 
 class Mode(StrEnum):
@@ -119,14 +132,13 @@ class Counts:
         server: Its server rows.
         vault: Its vault copies: in All, those the server has no present copy of.
         unread: How many of them are unread.
-        server_in_vault: How many of its server rows have a vault copy; None until counted
-            (:func:`in_vault`).
+        server_in_vault: How many of its server rows have a vault copy.
     """
 
     server: int = 0
     vault: int = 0
     unread: int = 0
-    server_in_vault: int | None = None
+    server_in_vault: int = 0
 
     @property
     def emails(self) -> int:
@@ -134,11 +146,8 @@ class Counts:
         return self.server + self.vault
 
     @property
-    def in_vault(self) -> int | None:
-        """How many of them are in the vault, or None until the server's are counted. A vault
-        copy is in the vault."""
-        if self.server_in_vault is None:
-            return None
+    def in_vault(self) -> int:
+        """How many of them are in the vault. A vault copy is in the vault."""
         return self.server_in_vault + self.vault
 
 
@@ -461,19 +470,46 @@ def _date_column(side: _Side) -> str:
     return "s.internal_date" if side.kind == SERVER else "v.internal_date"
 
 
+#: How many groups a page of a level holds, unless the caller asks for another number: a few
+#: screens of the tree.
+PAGE = 100
+
+
+@dataclass(frozen=True, slots=True)
+class Page:
+    """Some of a level's groups, in its order (:func:`page`).
+
+    Attributes:
+        groups: The groups, every count of each known.
+        more: Whether the level has groups after them.
+    """
+
+    groups: tuple[Group, ...]
+    more: bool
+
+
+def _sums(side: _Side) -> str:
+    """What a side's rows add up to besides how many they are: how many are unread, then how
+    many are server rows with a vault copy, by the List's own test. A vault copy is in the
+    vault, and :attr:`Counts.in_vault` counts it so, so the vault side adds none here."""
+    if side.kind == SERVER:
+        return f"coalesce(sum({_SERVER_UNREAD}), 0), coalesce(sum({SERVER_IN_VAULT}), 0)"
+    return f"coalesce(sum({_VAULT_UNREAD}), 0), 0"
+
+
 def _by_date(
-    cache: sqlite3.Connection, side: _Side, buckets: Sequence[_Bucket], counted: str
-) -> dict[str, tuple[int, int]]:
+    cache: sqlite3.Connection, side: _Side, buckets: Sequence[_Bucket]
+) -> dict[str, tuple[int, int, int]]:
     """Count a side's rows in each date group, one range of its index by date each.
 
     Args:
         cache: The header cache, with ``vault.db`` attached.
         side: The side.
         buckets: The groups.
-        counted: What to add up besides the rows, such as whether a row is unread.
 
     Returns:
-        Each group's rows and sum, by its key; none for a group without rows.
+        Each group's rows, those unread and those in the vault, by its key; none for a group
+        without rows.
     """
     column = _date_column(side)
     parts = []
@@ -486,57 +522,47 @@ def _by_date(
             when = f"{column} >= :explorer_after{number} AND {column} < :explorer_before{number}"
             params[f"explorer_after{number}"], params[f"explorer_before{number}"] = bucket.span
         parts.append(
-            f"SELECT :explorer_key{number}, count(*), coalesce(sum({counted}), 0) "  # noqa: S608
+            f"SELECT :explorer_key{number}, count(*), {_sums(side)} "  # noqa: S608
             f"FROM {side.rows} WHERE {side.where} AND {when}"
         )
     if not parts:
         return {}
     found = cache.execute(" UNION ALL ".join(parts), params).fetchall()
-    return {key: (rows, total) for key, rows, total in found if rows}
+    return {key: (rows, unread, copies) for key, rows, unread, copies in found if rows}
 
 
-def _shown_rows(side: _Side) -> str:
-    """A side's rows, with what they show joined: their senders and subjects, as the List's."""
-    if side.kind == SERVER:
-        return f"{side.rows} {SERVER_SHOWN_JOINS}"
-    return f"{VAULT_SCHEMA}.messages v {VAULT_SHOWN_JOINS}"
+#: A vault side's rows, with what they show joined: their senders and subjects, as the List's.
+#: A copy's come from its own body, else from its row of the header cache, so each is joined.
+_VAULT_SHOWN_ROWS = f"{VAULT_SCHEMA}.messages v {VAULT_SHOWN_JOINS}"
+
+#: Those rows with each one's thread as ``vt.value``, worked out once for each row (#160), for a
+#: statement that reads it in several places, as the List's leader of a conversation does. It is
+#: joined last, as the joins above bring the folder ``vf`` that it reads with the rest.
+_VAULT_THREADED_ROWS = f"{_VAULT_SHOWN_ROWS} CROSS JOIN {VAULT_THREAD_TABLE} vt"
 
 
-def _key_sql(side: _Side, mode: Mode, level: int, retired: bool) -> tuple[str, str]:
-    """The key a side's row has at a level of the sender or conversation mode, and what labels
-    its group: an address group's sender's name, a conversation's subject; else NULL."""
-    server = side.kind == SERVER
-    if mode is Mode.SENDER:
-        address = SERVER_FROM_ADDRESS if server else VAULT_FROM_ADDRESS
-        if level == 0:
-            return _domain_sql(address), "NULL"
-        return f"coalesce({address}, '')", SERVER_FROM_NAME if server else VAULT_FROM_NAME
-    if server:
-        return "coalesce('t' || s.thread, 's' || s.id)", SERVER_SUBJECT
-    if retired:  # Each message on its own, as the List shows them (D7).
-        return "'v' || v.id", VAULT_SUBJECT
-    return f"coalesce('t' || {VAULT_THREAD}, 'v' || v.id)", VAULT_SUBJECT
+def _by_address(
+    cache: sqlite3.Connection, side: _Side
+) -> list[tuple[str, int, int, int, int | None, str | None]]:
+    """Count a side's rows by the sender's address as the List shows it.
 
-
-def _by_key(
-    cache: sqlite3.Connection,
-    side: _Side,
-    mode: Mode,
-    level: int,
-    retired: bool,
-    counted: str,
-) -> list[tuple[str, int, int, int | None, str | None]]:
-    """Count a side's rows by their keys at a level of the sender or conversation mode.
+    A server row's address and name are read without its body joined
+    (:data:`~mail_archive.core.listing.SERVER_ADDRESS_ALONE`): only a row whose headers sync
+    couldn't read has one, and joining it would cost every row a lookup.
 
     Returns:
-        Each key's rows, sum and newest INTERNALDATE, and its label from that newest row: SQLite
-        takes a bare column from the row that ``max()`` picks.
+        Each address's rows, those unread and those in the vault, its newest INTERNALDATE, and
+        the sender's name from that newest row: SQLite takes a bare column from the row that
+        ``max()`` picks.
     """
-    key, label = _key_sql(side, mode, level, retired)
+    if side.kind == SERVER:
+        address, name, rows = SERVER_ADDRESS_ALONE, SERVER_NAME_ALONE, side.rows
+    else:
+        address, name, rows = VAULT_FROM_ADDRESS, VAULT_FROM_NAME, _VAULT_SHOWN_ROWS
     statement = f"""
-        SELECT {key} AS explorer_key, count(*), coalesce(sum({counted}), 0),
-            max({_date_column(side)}), {label}
-        FROM {_shown_rows(side)} WHERE {side.where}
+        SELECT coalesce({address}, '') AS explorer_key, count(*), {_sums(side)},
+            max({_date_column(side)}), {name}
+        FROM {rows} WHERE {side.where}
         GROUP BY explorer_key
         """  # noqa: S608 - built from constants
     params = {**side.params, "explorer_seen": _SEEN}
@@ -550,27 +576,500 @@ def _level_sides(
     return _sides(_within_source(source, mode, parent, tz), scope)
 
 
-def groups(
+def _whole(
+    cache: sqlite3.Connection,
+    source: Source,
+    scope: Scope,
+    mode: Mode,
+    parent: tuple[str, ...],
+    days: bool,
+    tz: tzinfo | None,
+) -> tuple[list[Group], dict[str, int]]:
+    """Count every group of a level of dates or senders, each with all its counts.
+
+    A sender's domain is counted from the addresses under it, which a statement per side counts
+    once each: what follows an address's last ``@`` costs less worked out once per address than
+    once per row.
+
+    Returns:
+        The groups that hold mail, in their order; and for dates, each group's place among the
+        level's date groups, by its key, which :func:`_order` reads.
+    """
+    level = len(parent)
+    server: dict[str, tuple[int, int, int]] = {}
+    vault: dict[str, tuple[int, int, int]] = {}
+    labels: dict[str, tuple[int | None, str | None]] = {}
+    order: dict[str, int] = {}
+    with read_transaction(cache):
+        sides = _level_sides(source, scope, mode, parent, tz)
+        if mode is Mode.DATE:
+            buckets = _buckets(cache, source, sides, parent, days, tz)
+            for side in sides:
+                (server if side.kind == SERVER else vault).update(_by_date(cache, side, buckets))
+            order = {bucket.key: number for number, bucket in enumerate(buckets)}
+        else:
+            for side in sides:
+                counted = server if side.kind == SERVER else vault
+                for address, rows, unread, copies, newest, name in _by_address(cache, side):
+                    key = _domain(address) if level == 0 else address
+                    held = counted.get(key, (0, 0, 0))
+                    counted[key] = (held[0] + rows, held[1] + unread, held[2] + copies)
+                    kept = labels.get(key)
+                    if kept is None or (newest is not None and (kept[0] or 0) < newest):
+                        labels[key] = (newest, name if level else None)
+    found = []
+    for key in {*server, *vault}:
+        on_server, unread_server, copies = server.get(key, (0, 0, 0))
+        in_vault_side, unread_vault, _ = vault.get(key, (0, 0, 0))
+        newest, label = labels.get(key, (None, None))
+        path = (*parent, key)
+        found.append(
+            Group(
+                path,
+                _label(mode, path, label),
+                Counts(on_server, in_vault_side, unread_server + unread_vault, copies),
+                is_leaf(mode, path, days=days),
+                name=label if mode is Mode.SENDER and level == 1 else None,
+                newest=newest,
+            )
+        )
+    return sorted(found, key=lambda group: _order(mode, group, order)), order
+
+
+# --- A level of conversations, by keyset (#161) ------------------------------------------------
+
+#: A conversation's place in its level, as :func:`_order` sorts it: its newest INTERNALDATE,
+#: None for none, and its key.
+type _Edge = tuple[int | None, str]
+
+#: A conversation found at its newest row: that row's INTERNALDATE, the conversation's key, the
+#: row's id on its side, and the subject that labels the conversation.
+type _Leader = tuple[int | None, str, int, str | None]
+
+
+@dataclass(frozen=True, slots=True)
+class _Walk:
+    """What reads one side's conversations at their newest rows.
+
+    Attributes:
+        statement: The statement, up to the keyset's condition, ORDER BY and LIMIT: it gives
+            each conversation's newest row's INTERNALDATE, the conversation's key, that row's
+            id and its subject.
+        alias: The side's row alias.
+        key: The conversation key's SQL.
+        params: The statement's named parameters.
+    """
+
+    statement: str
+    alias: str
+    key: str
+    params: dict[str, object]
+
+
+def _copy_of_thread(source: Source, thread: str, condition: str) -> str:
+    """Build the test that a thread has a copy ``v2`` on the folder's vault side in the All
+    scope, archived from it with its file there and no present copy on the server, that meets
+    a condition.
+
+    The copy is found from the thread, as :data:`~mail_archive.core.conversations.VAULT_THREAD`
+    finds a copy's thread the other way: through the thread's rows of the header cache ``o2``,
+    by identity or provenance, then through its own rows of ``bodies`` (#103). Its folder and
+    INTERNALDATE are only checked (SQLite's unary ``+``), so that SQLite reads the copy by
+    those keys rather than walking the folder's copies by date for each row.
+
+    Args:
+        source: The folder.
+        thread: The thread's SQL.
+        condition: What the copy ``v2``, in its folder ``vf2``, must meet besides.
+
+    Returns:
+        A boolean SQL expression.
+    """
+    view = _vault_view(source, "v2", indexed=False) or ["0"]
+    where = " AND ".join([*view, condition, f"NOT {vault_copy_on_server('v2', 'vf2')}"])
+    by_identity = f"""EXISTS (
+        SELECT 1 FROM server_messages o2
+            CROSS JOIN {VAULT_SCHEMA}.messages v2
+                ON v2.account = o2.account AND v2.identity = o2.identity
+            CROSS JOIN {VAULT_SCHEMA}.folders vf2 ON vf2.id = v2.folder_id
+        WHERE o2.thread = {thread} AND {where}
+    )"""  # noqa: S608 - built from constants
+    by_provenance = f"""EXISTS (
+        SELECT 1 FROM server_messages o2 CROSS JOIN folders g2 ON g2.id = o2.folder_id
+            CROSS JOIN {VAULT_SCHEMA}.folders vf2
+                ON vf2.account = g2.account AND vf2.name = g2.name
+            CROSS JOIN {VAULT_SCHEMA}.messages v2 ON v2.folder_id = vf2.id
+                AND v2.uidvalidity = o2.uidvalidity AND v2.uid = o2.uid
+        WHERE o2.thread = {thread} AND {where}
+    )"""  # noqa: S608 - built from constants
+    own = own_copies("1", f"b2.thread = {thread} AND {where}", b="b2", v="v2", vf="vf2")
+    return f"({by_identity} OR {by_provenance} OR EXISTS ({own}))"
+
+
+def _server_walk(source: Source, server: _Side, vault: _Side | None, *, local: bool) -> _Walk:
+    """Build the walk of the server side's conversations: a row of a thread leads its
+    conversation unless a row of the thread comes before it, a newer one in the folder, as the
+    List finds a conversation's newest row, or in the All scope a newer vault copy that the
+    folder lists. A row without a thread is a conversation of its own.
+
+    Args:
+        source: The folder.
+        server: Its server side.
+        vault: Its vault side in the scope, or None.
+        local: Leave the vault side's copies to the caller: each conversation's newest row on
+            this side, whether or not a copy is newer.
+
+    Returns:
+        The walk.
+    """
+    led = _server_side(source, conversations=True)
+    tests = [led.leader if led is not None else "1"]
+    params = dict(server.params)
+    if vault is not None and not local:
+        before = (
+            "(+v2.internal_date > s.internal_date"
+            " OR (s.internal_date IS NULL AND v2.internal_date IS NOT NULL))"
+        )
+        tests.append(f"(s.thread IS NULL OR NOT {_copy_of_thread(source, 's.thread', before)})")
+        params.update(vault.params)
+    key = "coalesce('t' || s.thread, 's' || s.id)"
+    statement = (
+        f"SELECT s.internal_date, {key}, s.id, {SERVER_SUBJECT_ALONE} "  # noqa: S608
+        f"FROM {server.rows} WHERE {server.where} AND {' AND '.join(tests)}"
+    )
+    return _Walk(statement, "s", key, params)
+
+
+def _vault_walk(
+    source: Source, scope: Scope, server: _Side | None, vault: _Side, *, local: bool
+) -> _Walk:
+    """Build the walk of the vault side's conversations: a copy of a thread leads its
+    conversation unless a copy of the thread on the side comes before it, as the List finds a
+    conversation's newest copy, or in the All scope a server row of the thread in the folder as
+    new or newer, since a server row comes first among rows of a date. A copy without a thread
+    is a conversation of its own, and so is each of a retired account's (D7).
+
+    Args:
+        source: The folder.
+        scope: Which of its rows.
+        server: Its server side in the scope, or None.
+        vault: Its vault side.
+        local: Leave which copy leads each conversation to the caller: every copy, each with
+            its conversation's key, which a whole level's copies cost less to read so than to
+            test one by one for a newer copy of their thread.
+
+    Returns:
+        The walk.
+    """
+    params = dict(vault.params)
+    rows, thread = _VAULT_SHOWN_ROWS, VAULT_THREAD
+    tests = ["1"]
+    if not source.retired and not local:
+        # The List's leader reads the copy's thread as vt.value, worked out once for each row
+        # (#160); so do the key and the test of the folder's server rows here.
+        rows, thread = _VAULT_THREADED_ROWS, "vt.value"
+        led = _vault_side(source, only_off_server=scope is Scope.ALL, conversations=True)
+        tests = [led.leader if led is not None else "1"]
+        if server is not None:
+            shown = " AND ".join(
+                [
+                    "s2.folder_id = :server_folder",
+                    f"s2.thread = {thread}",
+                    "s2.present = 1",
+                    *_server_view(source, "s2"),
+                    "(v.internal_date IS NULL OR s2.internal_date >= v.internal_date)",
+                ]
+            )
+            tests.append(
+                f"({thread} IS NULL OR NOT EXISTS "  # noqa: S608 - built from constants
+                f"(SELECT 1 FROM server_messages s2 WHERE {shown}))"
+            )
+            params.update(server.params)
+    key = "'v' || v.id" if source.retired else f"coalesce('t' || {thread}, 'v' || v.id)"
+    statement = (
+        f"SELECT v.internal_date, {key}, v.id, {VAULT_SUBJECT} "  # noqa: S608 - constants
+        f"FROM {rows} WHERE {vault.where} AND {' AND '.join(tests)}"
+    )
+    return _Walk(statement, "v", key, params)
+
+
+def _leaders(
+    cache: sqlite3.Connection, walk: _Walk, edge: _Edge | None, limit: int | None
+) -> list[_Leader]:
+    """Read a side's conversations after an edge: at least the first ``limit`` in the level's
+    order, or all of them for None.
+
+    The side's index by date gives its rows newest first, and the newer row first among rows
+    of a date, so a page is read in that order and stops; then the rest of the last date it
+    reached, whose conversations the level orders by their keys.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached.
+        walk: The side's walk.
+        edge: The last conversation of the page before; None for the first page.
+        limit: How many to read at least; None for all.
+
+    Returns:
+        The conversations, in no order.
+    """
+    a, key = walk.alias, walk.key
+    date, newest = f"{a}.internal_date", f"{a}.internal_date DESC, {a}.id DESC"
+
+    def read(condition: str, order: str, most: int | None, **params: object) -> list[_Leader]:
+        statement = f"{walk.statement} AND {condition} ORDER BY {order}"
+        if most is not None:
+            statement += " LIMIT :explorer_limit"
+            params["explorer_limit"] = most
+        return cache.execute(statement, {**walk.params, **params}).fetchall()
+
+    found: list[_Leader] = []
+    if edge is None or edge[0] is not None:
+        older, params = f"{date} IS NOT NULL", {}
+        if edge is not None:  # The edge's date's conversations after it.
+            tie = f"{date} = :explorer_date AND {key} > :explorer_key"
+            found += read(tie, newest, None, explorer_date=edge[0], explorer_key=edge[1])
+            older, params = f"{date} < :explorer_date", {"explorer_date": edge[0]}
+        dated = read(older, newest, limit, **params)
+        found += dated
+        if limit is not None and len(dated) == limit:  # And the rest of its last date's.
+            last, row_id = dated[-1][0], dated[-1][2]
+            rest = f"{date} = :explorer_last AND {a}.id < :explorer_row"
+            return found + read(rest, newest, None, explorer_last=last, explorer_row=row_id)
+    undated, params = f"{date} IS NULL", {}
+    if edge is not None and edge[0] is None:
+        undated, params = f"{undated} AND {key} > :explorer_key", {"explorer_key": edge[1]}
+    return found + read(undated, key, limit, **params)
+
+
+def _place(found: _Leader | _Edge) -> tuple[bool, int, str]:
+    """Where a conversation comes in its level, by its newest INTERNALDATE and its key, as
+    :func:`_order` sorts its group."""
+    date, key = found[0], found[1]
+    return (date is None, -(date or 0), key)
+
+
+def _first_of_each(sides: Sequence[list[_Leader]]) -> list[_Leader]:
+    """Keep each conversation's first row of the sides', server side first, as a page's walk
+    finds it: the newest; of two as new, the earlier side's, as a server row comes first among
+    rows of a date, then the newer row."""
+    first: dict[str, tuple[tuple[bool, int, int, int], _Leader]] = {}
+    for kind, leaders in enumerate(sides):
+        for leader in leaders:
+            date, key, row_id = leader[0], leader[1], leader[2]
+            rank = (date is None, -(date or 0), kind, -row_id)
+            held = first.get(key)
+            if held is None or rank < held[0]:
+                first[key] = (rank, leader)
+    return [leader for _, leader in first.values()]
+
+
+#: The ids of some conversations of one kind, from a JSON list.
+_IDS = "(SELECT value FROM json_each(:explorer_ids))"
+
+
+def _keyed(side: _Side, kind: str, column: str) -> str:
+    """Build the statement that counts a side's rows of some conversations of one kind, by a
+    column: a thread's rows by their thread, a row on its own by its id.
+
+    Returns:
+        A statement that gives each conversation's key, its rows, those unread and those in the
+        vault.
+    """
+    return (
+        f"SELECT '{kind}' || {column}, count(*), {_sums(side)} "  # noqa: S608 - constants
+        f"FROM {side.rows} WHERE {side.where} AND {column} IN {_IDS} GROUP BY {column}"
+    )
+
+
+def _copies_where(source: Source, scope: Scope) -> str | None:
+    """The conditions a copy ``v``, in its folder ``vf``, meets on the folder's vault side in
+    a scope, for a copy found from its thread: its folder only checked, as in
+    :func:`_copy_of_thread`. None when no vault file's name carries the view's flag."""
+    where = _vault_view(source, "v", indexed=False)
+    if where is None:
+        return None
+    if scope is Scope.ALL and not source.retired:
+        where.append(f"NOT {VAULT_ON_SERVER}")
+    return " AND ".join(where)
+
+
+def _thread_copies(where: str) -> str:
+    """Build the statement that counts some threads' copies ``v`` that meet a condition, each
+    once: found from each thread of ``:explorer_ids``, as :func:`_copy_of_thread` finds one.
+
+    Returns:
+        A statement that gives each thread's key, its copies, how many are unread, and none in
+        the vault, as :func:`_keyed` counts a side's.
+    """
+    columns = f"{{thread}} AS thread, v.id AS id, {_VAULT_UNREAD} AS unread"
+    by_identity = f"""SELECT {columns.format(thread="o.thread")} FROM server_messages o
+        CROSS JOIN {VAULT_SCHEMA}.messages v ON v.account = o.account AND v.identity = o.identity
+        CROSS JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id
+        WHERE o.thread IN {_IDS} AND {where}"""  # noqa: S608 - built from constants
+    by_provenance = f"""SELECT {columns.format(thread="o.thread")} FROM server_messages o
+        CROSS JOIN folders g ON g.id = o.folder_id
+        CROSS JOIN {VAULT_SCHEMA}.folders vf ON vf.account = g.account AND vf.name = g.name
+        CROSS JOIN {VAULT_SCHEMA}.messages v ON v.folder_id = vf.id
+            AND v.uidvalidity = o.uidvalidity AND v.uid = o.uid
+        WHERE o.thread IN {_IDS} AND {where}"""  # noqa: S608 - built from constants
+    own = own_copies(columns.format(thread="b.thread"), f"b.thread IN {_IDS} AND {where}")
+    return (
+        "SELECT 't' || thread, count(*), coalesce(sum(unread), 0), 0 FROM ("  # noqa: S608
+        f"{by_identity} UNION {by_provenance} UNION {own}) GROUP BY thread"
+    )
+
+
+def _every_conversation(side: _Side, retired: bool) -> list[str]:
+    """Build the statements that count every conversation of a side, once each, as main's
+    unpaged level did: a thread's rows by their thread, which the server side's index of a
+    folder's rows by thread gives in order, and each row without one on its own.
+
+    Returns:
+        Statements that give each conversation's key, its rows, those unread and those in the
+        vault.
+    """
+    rows = f"FROM {side.rows} WHERE {side.where}"
+    if side.kind == SERVER:
+        return [
+            f"SELECT 't' || s.thread, count(*), {_sums(side)} {rows} "  # noqa: S608
+            "AND s.thread IS NOT NULL GROUP BY s.thread",
+            f"SELECT 's' || s.id, count(*), {_sums(side)} {rows} "  # noqa: S608
+            "AND s.thread IS NULL GROUP BY s.id",
+        ]
+    key = "'v' || v.id" if retired else f"coalesce('t' || {VAULT_THREAD}, 'v' || v.id)"
+    return [
+        f"SELECT {key} AS explorer_key, count(*), {_sums(side)} {rows} "  # noqa: S608
+        "GROUP BY explorer_key"
+    ]
+
+
+def _conversation_counts(
+    cache: sqlite3.Connection,
+    source: Source,
+    scope: Scope,
+    sides: Sequence[_Side],
+    keys: Sequence[str],
+    *,
+    whole: bool,
+) -> dict[str, Counts]:
+    """Count some conversations of a level: each thread's rows in the folder in the scope, and
+    each row without one on its own.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached.
+        source: The folder.
+        scope: Which of its rows.
+        sides: The sides the scope reads.
+        keys: The conversations' keys.
+        whole: Count every conversation of each side in one statement, rather than each of
+            these from its thread: for a level read to its end, which can hold tens of
+            thousands.
+
+    Returns:
+        Each one's counts, by its key.
+    """
+    wanted: dict[str, list[int]] = {"t": [], "s": [], "v": []}
+    for key in keys:
+        wanted[key[0]].append(int(key[1:]))
+    statements: list[tuple[_Side, str | None, str]] = []
+    for side in sides:
+        if whole:
+            statements += [(side, None, each) for each in _every_conversation(side, source.retired)]
+        elif side.kind == SERVER:
+            statements.append((side, "t", _keyed(side, "t", "s.thread")))
+            statements.append((side, "s", _keyed(side, "s", "s.id")))
+        else:
+            statements.append((side, "v", _keyed(side, "v", "v.id")))
+            where = _copies_where(source, scope)
+            if where is not None:
+                statements.append((side, "t", _thread_copies(where)))
+    found = {key: [0, 0, 0, 0] for key in keys}
+    for side, kind, statement in statements:
+        params: dict[str, object] = {**side.params, "explorer_seen": _SEEN}
+        if kind is not None:
+            if not wanted[kind]:
+                continue
+            params["explorer_ids"] = json.dumps(wanted[kind])
+        for key, rows, unread, copies in cache.execute(statement, params):
+            counts = found.get(key)
+            if counts is not None:
+                counts[0 if side.kind == SERVER else 1] += rows
+                counts[2] += unread
+                counts[3] += copies
+    return {key: Counts(*counts) for key, counts in found.items()}
+
+
+def _conversations(
+    cache: sqlite3.Connection, source: Source, scope: Scope, after: Group | None, limit: int | None
+) -> Page:
+    """Read a page of a folder's conversations, after a group: each side's walk, merged in the
+    level's order, then the page's counts.
+
+    Read to its end (no limit), the level takes each side's conversations at their newest rows
+    on that side, and keeps a conversation's first of the two: the newer; of two as new, the
+    server's, since a server row comes first among rows of a date. That is what a page's walk
+    tests each row for, and costs a whole level less.
+
+    Raises:
+        ValueError: For a folder kept to some of its rows (:attr:`Source.within`): a
+            conversation's newest row is found among all of the folder's.
+    """
+    if source.within is not None:
+        raise ValueError("a level of conversations reads a whole folder")
+    edge = None if after is None else (after.newest, after.key)
+    with read_transaction(cache):
+        sides = _sides(source, scope)
+        server = next((side for side in sides if side.kind == SERVER), None)
+        vault = next((side for side in sides if side.kind != SERVER), None)
+        local = limit is None
+        wanted = None if local else limit + 1
+        walks = []
+        if server is not None:
+            walks.append(_server_walk(source, server, vault, local=local))
+        if vault is not None:
+            walks.append(_vault_walk(source, scope, server, vault, local=local))
+        if local:
+            found = _first_of_each([_leaders(cache, walk, None, None) for walk in walks])
+        else:
+            found = [each for walk in walks for each in _leaders(cache, walk, edge, wanted)]
+        found.sort(key=_place)
+        if local and edge is not None:
+            found = [leader for leader in found if _place(leader) > _place(edge)]
+        shown = found if limit is None else found[:limit]
+        keys = [key for _, key, _, _ in shown]
+        counts = _conversation_counts(cache, source, scope, sides, keys, whole=local)
+    groups = tuple(
+        Group((key,), _label(Mode.CONVERSATION, (key,), label), counts[key], True, newest=date)
+        for date, key, _, label in shown
+    )
+    return Page(groups, len(found) > len(shown))
+
+
+# --- Reading a level --------------------------------------------------------------------------
+
+
+def page(
     cache: sqlite3.Connection,
     source: Source,
     scope: Scope,
     mode: Mode,
     parent: Sequence[str] = (),
     *,
+    after: Group | None = None,
+    limit: int | None = PAGE,
     days: bool = False,
     tz: tzinfo | None = None,
-) -> list[Group]:
-    """Count the groups of a level, with each group's emails and unread, in set-based SQL.
-
-    How many of each group's server rows have a vault copy is left for :func:`in_vault`; in the
-    Vault scope there are none, so it is known here.
+) -> Page:
+    """Read a page of a level's groups, by keyset, every count of each known.
 
     Args:
         cache: The header cache, with ``vault.db`` attached.
         source: The folder.
         scope: Which of its rows, as the List shows them.
         mode: How to group them.
-        parent: The group whose groups to count; empty for the top level.
+        parent: The group whose groups to read; empty for the top level.
+        after: The last group of the page before, as read then; None for the first page.
+        limit: The most groups; None for all of them after ``after``.
         days: Whether date groups go down to days.
         tz: The time zone of date groups; None for the local one.
 
@@ -581,58 +1080,19 @@ def groups(
     """
     parent = tuple(parent)
     if not valid(mode, parent, days=days) or (parent and is_leaf(mode, parent, days=days)):
-        return []
-    level = len(parent)
-    with read_transaction(cache):
-        sides = _level_sides(source, scope, mode, parent, tz)
-        server: dict[str, tuple[int, int]] = {}
-        vault: dict[str, tuple[int, int]] = {}
-        labels: dict[str, tuple[int | None, str | None]] = {}
-        if mode is Mode.DATE:
-            buckets = _buckets(cache, source, sides, parent, days, tz)
-            for side in sides:
-                counted = _SERVER_UNREAD if side.kind == SERVER else _VAULT_UNREAD
-                (server if side.kind == SERVER else vault).update(
-                    _by_date(cache, side, buckets, counted)
-                )
-            order = {bucket.key: number for number, bucket in enumerate(buckets)}
-        else:
-            for side in sides:
-                counted = _SERVER_UNREAD if side.kind == SERVER else _VAULT_UNREAD
-                found = _by_key(cache, side, mode, level, source.retired, counted)
-                for key, rows, unread, newest, label in found:
-                    (server if side.kind == SERVER else vault)[key] = (rows, unread)
-                    held = labels.get(key)
-                    if held is None or (newest is not None and (held[0] or 0) < newest):
-                        labels[key] = (newest, label)
-            order = {}
-    reads_server = any(side.kind == SERVER for side in sides)
-    found_groups = []
-    for key in {*server, *vault}:
-        on_server, unread_server = server.get(key, (0, 0))
-        in_vault_side, unread_vault = vault.get(key, (0, 0))
-        counts = Counts(
-            on_server,
-            in_vault_side,
-            unread_server + unread_vault,
-            None if reads_server and on_server else 0,
-        )
-        newest, label = labels.get(key, (None, None))
-        path = (*parent, key)
-        found_groups.append(
-            Group(
-                path,
-                _label(mode, path, label),
-                counts,
-                is_leaf(mode, path, days=days),
-                name=label if mode is Mode.SENDER and level == 1 else None,
-                newest=newest,
-            )
-        )
-    return sorted(found_groups, key=lambda group: _order(mode, group, order))
+        return Page((), False)
+    if mode is Mode.CONVERSATION:
+        return _conversations(cache, source, scope, after, limit)
+    level, order = _whole(cache, source, scope, mode, parent, days, tz)
+    if after is not None:
+        edge = _order(mode, after, order)
+        level = [group for group in level if _order(mode, group, order) > edge]
+    if limit is None or len(level) <= limit:
+        return Page(tuple(level), False)
+    return Page(tuple(level[:limit]), True)
 
 
-def in_vault(
+def groups(
     cache: sqlite3.Connection,
     source: Source,
     scope: Scope,
@@ -641,59 +1101,23 @@ def in_vault(
     *,
     days: bool = False,
     tz: tzinfo | None = None,
-) -> dict[str, int]:
-    """Count how many of each group's server rows have a vault copy, for :func:`groups`' level:
-    the List's own test (:data:`~mail_archive.core.state.SERVER_IN_VAULT`), in set-based SQL.
+) -> list[Group]:
+    """Read every group of a level, unpaged, every count of each known: :func:`page` with no
+    limit.
 
     Args:
         cache: The header cache, with ``vault.db`` attached.
         source: The folder.
-        scope: Which of its rows.
+        scope: Which of its rows, as the List shows them.
         mode: How to group them.
-        parent: The group whose groups to count; empty for the top level.
+        parent: The group whose groups to read; empty for the top level.
         days: Whether date groups go down to days.
         tz: The time zone of date groups; None for the local one.
 
     Returns:
-        Each group's count, by its key; none for a group without server rows.
+        The groups that hold mail, in their order.
     """
-    parent = tuple(parent)
-    if not valid(mode, parent, days=days) or (parent and is_leaf(mode, parent, days=days)):
-        return {}
-    with read_transaction(cache):
-        level = _level_sides(source, scope, mode, parent, tz)
-        sides = [side for side in level if side.kind == SERVER]
-        counts: dict[str, int] = {}
-        for side in sides:
-            if mode is Mode.DATE:
-                # The level's groups, as groups() lists them, from every side it reads.
-                buckets = _buckets(cache, source, level, parent, days, tz)
-                found = _by_date(cache, side, buckets, SERVER_IN_VAULT)
-                counts.update({key: total for key, (_, total) in found.items()})
-            else:
-                for key, _, total, _, _ in _by_key(
-                    cache, side, mode, len(parent), source.retired, SERVER_IN_VAULT
-                ):
-                    counts[key] = total
-    return counts
-
-
-def counted(groups_found: Iterable[Group], copies: dict[str, int]) -> list[Group]:
-    """Give a level's groups their server rows' vault copies, from :func:`in_vault`.
-
-    Args:
-        groups_found: The level's groups.
-        copies: How many of each group's server rows have a vault copy, by its key.
-
-    Returns:
-        The groups, with every count known.
-    """
-    return [
-        group
-        if group.counts.server_in_vault is not None
-        else replace(group, counts=replace(group.counts, server_in_vault=copies.get(group.key, 0)))
-        for group in groups_found
-    ]
+    return list(page(cache, source, scope, mode, parent, limit=None, days=days, tz=tz).groups)
 
 
 def server_ids(

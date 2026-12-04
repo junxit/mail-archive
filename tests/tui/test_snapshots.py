@@ -16,10 +16,12 @@ import pytest
 from textual.pilot import Pilot
 from textual.widgets import Input, Select
 
+from mail_archive.core.explorer import Mode
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui.screens.add_account import AddAccountScreen
 from mail_archive.tui.screens.help import HelpScreen
 from mail_archive.tui.screens.settings import SettingsScreen
+from mail_archive.tui.widgets.explorer import ExplorerTree
 from mail_archive.tui.widgets.message_list import MessageList
 from tests.conftest import copy_demo
 from tests.test_autodetect import ISPDB, FakeLookups, document
@@ -240,6 +242,29 @@ def test_explorer(demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool]) 
         await settle(pilot)
         await pilot.press("v", "enter")
         await settle(pilot)
+
+    assert snap_compare(app_on(demo_mailbox), terminal_size=SIZE, run_before=explore)
+
+
+def test_explorer_by_conversation(
+    demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool]
+) -> None:
+    """``v``, then ``b`` twice (#161): the first INBOX's conversations, newest first, as soon as
+    the tree shows them, without waiting for the app to be idle: each with its emails, how many
+    are in the vault and how many are unread, every count from the read that found it, so that
+    none shows "…"."""
+
+    async def explore(pilot: Pilot[None]) -> None:
+        await settle(pilot)
+        await pilot.press("v")
+        await settle(pilot)
+        await pilot.press("b", "b")
+        tree = pilot.app.query_one(ExplorerTree)
+        await until(
+            pilot,
+            lambda: tree.mode is Mode.CONVERSATION and tree.lines > 0,
+            "the conversations",
+        )
 
     assert snap_compare(app_on(demo_mailbox), terminal_size=SIZE, run_before=explore)
 
