@@ -134,6 +134,21 @@ def test_a_store_reports_modseqs_under_condstore(
         assert result.modseqs == {}
 
 
+def test_a_store_with_nothing_to_change_reports_no_modseq(
+    server: ContractServer, writer: WritableSession
+) -> None:
+    """A flag the message has already, or one it hasn't got to take away, draws no new
+    mod-sequence, so the reply names no MODSEQ, as RFC 7162 section 3.1.11 says a server
+    should. A Gmail label move reads a store's silence about a message another of its stores
+    named as just that: nothing to change on it (#176)."""
+    uid = server.append("INBOX", note(1), internal_date=WHEN)
+    writer.select("INBOX")
+    writer.store_flags([uid], ["\\Seen"], add=True)
+    assert writer.store_flags([uid], ["\\Seen"], add=True).modseqs == {}
+    assert writer.store_flags([uid], ["\\Flagged"], add=False).modseqs == {}
+    assert flags_of(writer, uid) == {"\\Seen"}
+
+
 def test_a_move_round_trips(server: ContractServer, writer: WritableSession) -> None:
     """A move takes the mail out of its folder and puts it in the other, bytes and all."""
     uid = server.append("INBOX", PLAIN, internal_date=WHEN)

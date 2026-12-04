@@ -13,12 +13,14 @@ message the user didn't name (D9, invariant 2).
   (:func:`~mail_archive.core.vault.rename_for_flags`, D2) -- for the messages the server said
   it stored, which under CONDSTORE are the ones its untagged ``FETCH`` reported a MODSEQ for
   (:func:`_confirmed`). The ``STORE``'s MODSEQ goes into the folder's cached HIGHESTMODSEQ, but
-  only when the cache was in step with the server before the write, so the next sync asks
-  ``CHANGEDSINCE`` for other clients' changes and not for its own.
+  only when the cache was in step with the server before the write, as the write's own
+  ``SELECT`` reports it, so the next sync asks ``CHANGEDSINCE`` for other clients' changes and
+  not for its own, and never skips one the cache hasn't read.
 - :func:`move_messages` moves mail to another folder. On Gmail a folder other than All Mail,
   Trash or Spam is a view over a label, so a move between two of those is a label change
-  (``±X-GM-LABELS``) rather than a move (D2); anything touching All Mail, Trash or Spam is a
-  real ``UID MOVE``.
+  (``±X-GM-LABELS``) rather than a move (D2), written down for the messages its stores named,
+  by the same rule (:func:`_confirmed`); anything touching All Mail, Trash or Spam is a real
+  ``UID MOVE``.
 - :func:`plain_delete` is `#`: the user's explicit choice, which needs no vault copy (D9,
   invariant 1). It moves the mail to the Trash folder SPECIAL-USE names, records it in the
   deleted-mail bin (``vault.db``'s ``deleted_mail``, vault migration 0009) with the Trash UID
@@ -64,7 +66,7 @@ from mail_archive.core.body_cache import BodyCache
 from mail_archive.core.db import transaction
 from mail_archive.core.imap import ImapCommandError, ImapError, WritableSession
 from mail_archive.core.listing import SERVER, VAULT
-from mail_archive.core.models import AppendResult, normalize_flags
+from mail_archive.core.models import AppendResult, SelectInfo, normalize_flags
 from mail_archive.core.state import VAULT_SCHEMA
 from mail_archive.core.vault import (
     MAILDIR,
@@ -198,9 +200,12 @@ class Reversal:
         vault_row: The vault file whose name follows the flags, or None.
         cache_row: The ``server_messages`` row to write the change to, or None.
         present_again: Whether that row is to read as present again, as after a move or a
-            delete; a flag change never took it out of its folder.
+            delete; a flag change never took it out of its folder, nor does a Gmail label move.
         deleted_row: The ``deleted_mail`` row to mark undone, or None.
         bin_entry: The vault bin entry holding the deleted bytes, or None.
+        relabeled: Whether it puts back a Gmail label move (D2). Its stores must then name the
+            message, as the move's had to (:func:`_confirmed`), and it writes the row's labels
+            rather than its flags.
     """
 
     account: str
@@ -217,6 +222,7 @@ class Reversal:
     present_again: bool = False
     deleted_row: int | None = None
     bin_entry: int | None = None
+    relabeled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,9 +337,10 @@ class Moved:
     Attributes:
         uids: The UIDs the messages had **where they were**, for the ones the server said it
             moved, ascending. On a server that can name them, that is the UIDs its ``COPYUID``
-            maps *from*, which can be fewer than were asked (:func:`_confirmed`); the UIDs they
-            got where they went are :attr:`new_uids`' values. So this is the set to match a
-            caller's own :class:`ServerCopy` list against, as :func:`plain_delete` does.
+            maps *from*, or for a Gmail label change the ones a store named a MODSEQ for, which
+            can be fewer than were asked (:func:`_confirmed`); the UIDs they got where they
+            went are :attr:`new_uids`' values. So this is the set to match a caller's own
+            :class:`ServerCopy` list against, as :func:`plain_delete` does.
         target: Where they went.
         how: ``"move"`` for a ``UID MOVE``, ``"copy"`` for the fallback, ``"labels"`` for a
             Gmail label change.
@@ -521,11 +528,11 @@ def delete_warning(in_vault: bool) -> str:
 
 # --- Flags --------------------------------------------------------------------------------------
 
-#: Why a flag change didn't happen: under CONDSTORE the server reported no mod-sequence for the
-#: message. It answers that way for a UID that no longer names one, and for one whose flags are
-#: not what the list thinks, so there was nothing to change; either way what the list says about
-#: it is out of date, and writing the flags the list worked out would record a change the server
-#: never took.
+#: Why a flag change, or a Gmail label move, didn't happen: under CONDSTORE the server reported
+#: no mod-sequence for the message. It answers that way for a UID that no longer names one, and
+#: for one whose flags or labels are not what the list thinks, so there was nothing to change;
+#: either way what the list says about it is out of date, and writing down what the list worked
+#: out would record a change the server never took.
 _NOTHING_STORED = (
     "the server changed nothing: its CONDSTORE reported no new mod-sequence for it, so this "
     "message isn't as the list says any more; sync, then try again."
@@ -584,7 +591,7 @@ def change_flags(
     folder, uids = _one_folder(copies)
     added, removed = _one_change(add, remove)
     account = copies[0].account
-    _open(session, folder, copies[0].uidvalidity)
+    opened = _open(session, folder, copies[0].uidvalidity)
     stored: Mapping[int, int] = {}
     try:
         if added:
@@ -603,7 +610,7 @@ def change_flags(
         raise WriteRefused(_NOTHING_STORED)
     kept = tuple(copy.uid for copy in changed)
     now = {copy.uid: (copy.flags | added) - removed for copy in changed}
-    _write_flags(cache, changed, now, stored)
+    _write_flags(cache, changed, now, stored, before=opened.highest_modseq)
     renamed = _rename(vault, vault_db, changed, now)
     return FlagsChanged(
         uids=kept,
@@ -660,18 +667,26 @@ def _write_flags(
     copies: Sequence[ServerCopy],
     now: Mapping[int, frozenset[str]],
     modseqs: Mapping[int, int],
+    *,
+    before: int | None,
 ) -> None:
     """Write new flags to the header cache, so the list shows them without waiting for a sync.
 
     The folder's cached HIGHESTMODSEQ takes the ``STORE``'s greatest MODSEQ, but only while the
-    cache was in step with the server before the write: otherwise another client's change with
-    a smaller mod-sequence would be skipped by the next ``CHANGEDSINCE``.
+    cache was in step with the server before the write: when the HIGHESTMODSEQ the write's own
+    ``SELECT`` reported is the one the cache holds, and no sync is part way through the folder.
+    Otherwise the server has a change the cache hasn't read, such as another client's, or the
+    flag of a Gmail label move, which is left to sync (:func:`_move_by_label`). Its
+    mod-sequence is smaller, so the next sync would take the quick return, and every later
+    ``CHANGEDSINCE`` would start after it: it would never be read.
 
     Args:
         cache: The header cache.
         copies: The messages.
         now: Each UID's flags afterwards.
         modseqs: The MODSEQs the ``STORE`` reported.
+        before: The folder's HIGHESTMODSEQ as the ``SELECT`` before the write reported it, or
+            None when it reported none.
     """
     rows = [
         {"id": copy.row, "flags": json.dumps(sorted(now[copy.uid]))}
@@ -681,11 +696,11 @@ def _write_flags(
     highest = max(modseqs.values()) if modseqs else None
     with transaction(cache):
         cache.executemany("UPDATE server_messages SET flags = :flags WHERE id = :id", rows)
-        if highest is not None:
+        if highest is not None and before is not None:
             cache.execute(
                 "UPDATE folders SET highest_modseq = ? WHERE account = ? AND name = ? "
-                "AND highest_modseq IS NOT NULL AND highest_modseq < ? AND stale = 0",
-                (highest, copies[0].account, copies[0].folder, highest),
+                "AND highest_modseq = ? AND highest_modseq < ? AND stale = 0",
+                (highest, copies[0].account, copies[0].folder, before, highest),
             )
 
 
@@ -802,7 +817,8 @@ def move_messages(
         WriteRefused: If the target is the folder they are in, the server can't move mail, it
             renumbered the folder since the rows were read, it refused the write, or it took
             the command and moved nothing, as it answers for a UID that no longer names a
-            message (:func:`_confirmed`).
+            message: a ``COPYUID`` naming none of them, or on Gmail, under CONDSTORE, label
+            stores naming none (:func:`_confirmed`).
     """
     folder, uids = _one_folder(copies)
     here = source if source is not None else copies[0].source
@@ -814,40 +830,11 @@ def move_messages(
     if not by_label and (why := session.why_no_move()) is not None:
         raise WriteRefused(why)
     _open(session, folder, copies[0].uidvalidity)
-    account = copies[0].account
-    words = f"Moved {'it' if len(uids) == 1 else f'{len(uids):,} messages'} to {target.name}"
-    back = f"Moved {'it' if len(uids) == 1 else 'them'} back to {folder}"
     if by_label:
-        back_again = _relabel(session, uids, here, target)
-        _mark_moved(cache, copies, present=not _leaves(here, target))
-        return Moved(
-            uids=uids,
-            target=target.name,
-            how="labels",
-            new_uids={},
-            uidvalidity=None,
-            undo=Undoable(
-                kind="move",
-                account=account,
-                words=words,
-                undo_words=back,
-                # The labels were stored in the folder the rows are synced from, All Mail,
-                # where a Gmail message lives and keeps its UID (D2); the label views have
-                # UIDs of their own, which no reply named, so the undo works here.
-                reversals=tuple(
-                    Reversal(
-                        account=account,
-                        folder=folder,
-                        uidvalidity=copy.uidvalidity,
-                        uid=copy.uid,
-                        cache_row=copy.row,
-                        present_again=True,
-                        **back_again,
-                    )
-                    for copy in copies
-                ),
-            ),
+        return _move_by_label(
+            session, cache, copies, here, target, owed="CONDSTORE" in capabilities
         )
+    account = copies[0].account
     try:
         result = session.move(uids, target.name)
     except ImapError as error:
@@ -864,7 +851,6 @@ def move_messages(
     _mark_moved(
         cache,
         moved,
-        present=False,
         destination=_Destination(target.name, result.copied.uidvalidity, new_uids)
         if result.copied is not None
         else None,
@@ -932,14 +918,15 @@ def _confirmed(named: Collection[int], *, owed: bool) -> set[int] | None:
     STORE``. What a UID can be read in is a per-message reply, and each write has one, owed by
     one capability:
 
-    ============  ==============================  ===========
-    Write         Reply that names a UID           Owed by
-    ============  ==============================  ===========
-    move          ``COPYUID``                      UIDPLUS
-    flag change   the untagged ``FETCH``'s MODSEQ  CONDSTORE
-    ============  ==============================  ===========
+    ============  ======================================  ===========
+    Write         Reply that names a UID                   Owed by
+    ============  ======================================  ===========
+    move          ``COPYUID``                              UIDPLUS
+    flag change   the untagged ``FETCH``'s MODSEQ          CONDSTORE
+    label move    each store's untagged ``FETCH`` MODSEQ   CONDSTORE
+    ============  ======================================  ===========
 
-    Three cases, the same for both:
+    Three cases, the same for all three:
 
     - **Some UIDs named.** Taken as complete: a server that reports at all reports for
       everything the write took (RFC 4315 section 3; RFC 7162 section 3.1.4, whose Example 14
@@ -949,6 +936,35 @@ def _confirmed(named: Collection[int], *, owed: bool) -> set[int] | None:
     - **None named, and it isn't advertised.** Nothing was owed, so the silence says nothing:
       None, and the server's word stands. What that costs is the caller's to say
       (:data:`_NO_COPYUID`, :func:`change_flags`).
+
+    **A Gmail label move** (:func:`_move_by_label`) sends up to four stores, ``+X-GM-LABELS``
+    of the target's label, ``+FLAGS`` into Starred, ``-X-GM-LABELS`` of the source's label and
+    ``-FLAGS`` out of Starred, and this rule reads each one's reply on its own. A store with
+    nothing to change on a message draws no new mod-sequence for it (RFC 7162 section 3.1.11),
+    so it names the messages it changed. For each message:
+
+    - **Every store named it.** It moved. Its row takes its new labels; undo reverses every
+      store.
+    - **Some did and some didn't.** It moved all the same. A store that named it shows the
+      message is there, so one that didn't had nothing to change on it: the label it adds was
+      there already, or the one it takes away wasn't. Undo reverses only the stores that named
+      it, since reversing the others would take away a label the message had before the move,
+      or add one it never had.
+    - **None did.** It is gone, or labeled as the move would leave it already, and the replies
+      can't tell which; either way the list is out of date. Nothing is written down for it, and
+      undo has nothing for it. When that is every message, the move is refused.
+
+    The undo reads its own stores the same way: one that names nothing is refused, and its row
+    is left as the move left it. Without CONDSTORE nothing is named or owed, so every store took
+    every message, as the server's word has it.
+
+    This rests on the server sending the untagged ``FETCH`` for what a ``.SILENT`` store
+    changed, as Dovecot does and RFC 7162's Example 14 shows; the RFCs require it only of a store
+    with ``UNCHANGEDSINCE`` (section 3.1.3), and Gmail's answer is unobserved. A server that
+    sends none makes every message read as **None did**: the move or undo happens on the server,
+    is refused all the same, and the list trails the server until the next sync. One that sends
+    it for flag stores and not label stores confirms a move into Starred by its flag store
+    alone, so its undo takes ``\\Flagged`` away but doesn't put ``\\Inbox`` back.
 
     Args:
         named: The UIDs the server's per-message reply named.
@@ -977,10 +993,118 @@ class _Destination:
     new_uids: Mapping[int, int]
 
 
+@dataclass(frozen=True, slots=True)
+class _LabelStore:
+    """One store a Gmail label move sent, and the messages its reply named.
+
+    Attributes:
+        labels: Whether it stored ``X-GM-LABELS``; False for a flag store, as Starred's.
+        values: What it stored: one label, or one flag.
+        add: Whether it added them, rather than took them away.
+        named: The UIDs its reply named with a MODSEQ (:attr:`StoreResult.modseqs`).
+    """
+
+    labels: bool
+    values: frozenset[str]
+    add: bool
+    named: frozenset[int]
+
+
+def _move_by_label(
+    session: WritableSession,
+    cache: sqlite3.Connection,
+    copies: Sequence[ServerCopy],
+    here: MoveFolder,
+    target: MoveFolder,
+    *,
+    owed: bool,
+) -> Moved:
+    """Move Gmail mail between two label views, and write down what the server confirmed (D2).
+
+    Each store's reply is read by :func:`_confirmed`, as its table has it for a label move. A
+    message a store named moved: its row takes its new labels, so it leaves the list of the
+    view it was in and joins the other's at once. The row stays present, since the message
+    never left All Mail, where it lives and keeps its UID; so its vault copy keeps reading as
+    the server's, and no ``dirty`` mark is owed (D9, invariant 3). Taking the row out of the
+    list instead would keep it out after the next sweep too, which searches All Mail again
+    only when mail arrives or leaves, and its vault copy would then read as only copy.
+
+    A flag, as Starred's, isn't written: the next sync finds it as a change and renames the
+    vault file to match (D2), where a flag written now would read to it as no change at all.
+    It finds it because no write moves the cache's HIGHESTMODSEQ past a change the cache hasn't
+    read, a flag change made in between included (:func:`_write_flags`).
+
+    Args:
+        session: The session, with the folder the rows are synced from open for writing.
+        cache: The header cache.
+        copies: The messages, all of one account and folder.
+        here: The view they are listed in.
+        target: The view they go to.
+        owed: Whether the server advertises CONDSTORE, which owes each store's MODSEQs.
+
+    Returns:
+        What it did, over the messages a store named, and how to undo it.
+
+    Raises:
+        WriteRefused: If the server refused a store, or, under CONDSTORE, no store named any
+            of the messages. Nothing was written down.
+    """
+    folder, uids = _one_folder(copies)
+    stores = _relabel(session, uids, here, target)
+    confirmed = _confirmed(frozenset(uid for store in stores for uid in store.named), owed=owed)
+    moved = list(copies) if confirmed is None else [c for c in copies if c.uid in confirmed]
+    if not moved:
+        raise WriteRefused(_NOTHING_STORED)
+    added = frozenset({target.label} if target.label else ())
+    removed = frozenset({here.label} if here.label else ())
+    with transaction(cache):
+        for copy in moved:
+            _change_labels(cache, copy.row, add=added, remove=removed)
+    account = copies[0].account
+    # The labels were stored in the folder the rows are synced from, All Mail, where a Gmail
+    # message lives and keeps its UID (D2); the label views have UIDs of their own, which no
+    # reply named, so the undo works here.
+    reversals = tuple(
+        Reversal(
+            account=account,
+            folder=folder,
+            uidvalidity=copy.uidvalidity,
+            uid=copy.uid,
+            cache_row=copy.row,
+            relabeled=True,
+            **_undoing(stores, copy.uid, owed=owed),
+        )
+        for copy in moved
+    )
+    count = len(moved)
+    # Undo reverses what the stores changed. That puts the mail back in the view it left,
+    # unless the label or flag of that view was gone before the move; then undo leaves it out
+    # of that view, as it was, and its words mustn't say otherwise.
+    listed = {here.label, here.flag} - {None}
+    returns = all(listed <= r.add_labels | r.add_flags for r in reversals)
+    them = "it" if count == 1 else "them"
+    return Moved(
+        uids=tuple(sorted(copy.uid for copy in moved)),
+        target=target.name,
+        how="labels",
+        new_uids={},
+        uidvalidity=None,
+        undo=Undoable(
+            kind="move",
+            account=account,
+            words=f"Moved {'it' if count == 1 else f'{count:,} messages'} to {target.name}",
+            undo_words=f"Moved {them} back to {here.name}"
+            if returns
+            else f"Put {them} back as {'it was' if count == 1 else 'they were'}",
+            reversals=reversals,
+        ),
+    )
+
+
 def _relabel(
     session: WritableSession, uids: tuple[int, ...], here: MoveFolder, target: MoveFolder
-) -> dict[str, frozenset[str]]:
-    """Move Gmail mail between two label views, with ``±X-GM-LABELS`` (D2).
+) -> tuple[_LabelStore, ...]:
+    """Send a Gmail label move's stores, with ``±X-GM-LABELS`` (D2).
 
     The target's label goes on before the source's comes off, so the mail is never listed in
     neither folder, not even for the moment between the two commands. Gmail's Starred folder
@@ -994,48 +1118,90 @@ def _relabel(
         target: Where it goes.
 
     Returns:
-        What undo must do to put the labels and flags back: the reverse of what was stored,
-        as :class:`Reversal`'s keyword arguments.
+        The stores it sent, in order, each with the UIDs its reply named.
 
     Raises:
         WriteRefused: If the server refused a store.
     """
-    removed = frozenset({here.label} if here.label else ())
-    added = frozenset({target.label} if target.label else ())
-    flagged = frozenset({target.flag} if target.flag else ())
-    unflagged = frozenset({here.flag} if here.flag else ())
+    planned = (
+        (True, target.label, True),
+        (False, target.flag, True),
+        (True, here.label, False),
+        (False, here.flag, False),
+    )
+    sent: list[_LabelStore] = []
     try:
-        if added:
-            session.store_labels(uids, added, add=True)
-        if flagged:
-            session.store_flags(uids, flagged, add=True)
-        if removed:
-            session.store_labels(uids, removed, add=False)
-        if unflagged:
-            session.store_flags(uids, unflagged, add=False)
+        for labels, value, add in planned:
+            if not value:
+                continue
+            store = session.store_labels if labels else session.store_flags
+            reply = store(uids, (value,), add=add)
+            sent.append(_LabelStore(labels, frozenset({value}), add, frozenset(reply.modseqs)))
     except ImapError as error:
         raise WriteRefused(f"the server refused the label change: {error}") from None
-    return {
-        "add_labels": removed,
-        "remove_labels": added,
-        "add_flags": unflagged,
-        "remove_flags": flagged,
-    }
+    return tuple(sent)
 
 
-def _leaves(here: MoveFolder, target: MoveFolder) -> bool:
-    """Whether a Gmail label change takes the mail out of the folder it was listed in.
+def _undoing(stores: Sequence[_LabelStore], uid: int, *, owed: bool) -> dict[str, frozenset[str]]:
+    """Work out what undo must store to put one message's labels back.
+
+    It is the reverse of each store that took the message, by :func:`_confirmed`. A store
+    that didn't name a message another store named had nothing to change on it, so its
+    reverse is left out: it would take away a label the message had before the move, or add
+    one it never had.
 
     Args:
-        here: The folder it was in.
-        target: Where it goes.
+        stores: The stores the move sent, from :func:`_relabel`.
+        uid: The message's UID.
+        owed: Whether the server advertises CONDSTORE.
 
     Returns:
-        True when the label or flag that listed it there is taken away.
+        :class:`Reversal`'s ``add_labels``, ``remove_labels``, ``add_flags`` and
+        ``remove_flags``.
     """
-    return bool(here.label or here.flag) and (here.label, here.flag) != (
-        target.label,
-        target.flag,
+    back: dict[str, frozenset[str]] = {
+        "add_labels": frozenset(),
+        "remove_labels": frozenset(),
+        "add_flags": frozenset(),
+        "remove_flags": frozenset(),
+    }
+    for store in stores:
+        took = _confirmed(store.named, owed=owed)
+        if took is not None and uid not in took:
+            continue
+        key = f"{'remove' if store.add else 'add'}_{'labels' if store.labels else 'flags'}"
+        back[key] = back[key] | store.values
+    return back
+
+
+def _change_labels(
+    cache: sqlite3.Connection, row: int, *, add: frozenset[str], remove: frozenset[str]
+) -> None:
+    """Add and take away Gmail labels in one header cache row, in the caller's transaction.
+
+    The labels are read from the row as sync wrote them, and written back the way sync writes
+    them, so the next sync reads the server's same labels as no change. A row whose labels were
+    never read, or can't be, is left as it is.
+
+    Args:
+        cache: The header cache.
+        row: The ``server_messages`` row.
+        add: Labels to add.
+        remove: Labels to take away.
+    """
+    found = cache.execute("SELECT labels FROM server_messages WHERE id = ?", (row,)).fetchone()
+    if found is None or found[0] is None:
+        return
+    try:
+        held = json.loads(found[0])
+    except ValueError:
+        return
+    if not isinstance(held, list):
+        return
+    now = ({str(label) for label in held} | add) - remove
+    cache.execute(
+        "UPDATE server_messages SET labels = ? WHERE id = ?",
+        (json.dumps(sorted(now), ensure_ascii=False, separators=(",", ":")), row),
     )
 
 
@@ -1093,7 +1259,6 @@ def _mark_moved(
     cache: sqlite3.Connection,
     copies: Sequence[ServerCopy],
     *,
-    present: bool,
     destination: _Destination | None = None,
 ) -> None:
     """Move the messages in the header cache too: out of the folder's list, and into the one
@@ -1115,12 +1280,8 @@ def _mark_moved(
     Args:
         cache: The header cache.
         copies: The messages.
-        present: Whether the folder still lists them, as a Gmail label change that keeps the
-            source label does.
         destination: Where they went, when ``COPYUID`` said; None writes no row there.
     """
-    if present:
-        return
     with transaction(cache):
         cache.executemany(
             "UPDATE server_messages SET present = 0 WHERE id = ?",
@@ -1513,25 +1674,45 @@ def _reverse(
         now: When it was undone.
 
     Raises:
-        WriteRefused: If the folder was renumbered, the server refused, or it took the move
-            back and moved nothing, as it answers once the message it names is gone.
+        WriteRefused: If the folder was renumbered, the server refused, it took the move back
+            and moved nothing, as it answers once the message it names is gone, or, for a
+            Gmail label move under CONDSTORE, none of the undo's stores named the message.
     """
     _open(session, reversal.folder, reversal.uidvalidity)
     moved_to: tuple[int, int] | None = None
+    named: set[int] = set()
+    one = [reversal.uid]
     try:
+        # What goes on goes on first, so a label move's mail is never in neither view on its
+        # way back, as on its way (:func:`_relabel`).
         if reversal.add_labels:
-            session.store_labels([reversal.uid], reversal.add_labels, add=True)
-        if reversal.remove_labels:
-            session.store_labels([reversal.uid], reversal.remove_labels, add=False)
+            named.update(session.store_labels(one, reversal.add_labels, add=True).modseqs)
         if reversal.add_flags:
-            session.store_flags([reversal.uid], reversal.add_flags, add=True)
+            named.update(session.store_flags(one, reversal.add_flags, add=True).modseqs)
+        if reversal.remove_labels:
+            named.update(session.store_labels(one, reversal.remove_labels, add=False).modseqs)
         if reversal.remove_flags:
-            session.store_flags([reversal.uid], reversal.remove_flags, add=False)
+            named.update(session.store_flags(one, reversal.remove_flags, add=False).modseqs)
         if reversal.move_to is not None:
             moved_to = _put_back(session, reversal.uid, reversal.move_to)
     except ImapError as error:
         raise WriteRefused(f"the server refused to put it back: {error}") from None
+    # A label move's undo is read as the move was (:func:`_confirmed`): the message is there,
+    # and put back, only if one of its stores named it.
+    if reversal.relabeled:
+        confirmed = _confirmed(named, owed="CONDSTORE" in session.capabilities())
+        if confirmed is not None and reversal.uid not in confirmed:
+            raise WriteRefused(_NOT_PUT_BACK)
     _undo_records(cache, reversal, vault, vault_db, now, moved_to=moved_to)
+
+
+#: Why the undo of a Gmail label move didn't happen: under CONDSTORE none of its stores reported
+#: a mod-sequence for the message, so it is gone, or another client has put its labels back
+#: already. Either way nothing changed, so the row is left as the move left it.
+_NOT_PUT_BACK = (
+    "the server changed nothing: its CONDSTORE reported no new mod-sequence for it, so this "
+    "message is gone, or another client has put it back already; sync to see where it is."
+)
 
 
 def _put_back(session: WritableSession, uid: int, move_to: str) -> tuple[int, int] | None:
@@ -1581,7 +1762,9 @@ def _undo_records(
     """Bring the cache, the vault's names and the deleted-mail bin back in step after an undo.
 
     The flags go into the cache as a flag change writes them, so the list shows the undo at
-    once, and the vault file is renamed to the flags that are now the server's.
+    once, and the vault file is renamed to the flags that are now the server's. A Gmail label
+    move's undo writes the row's labels back instead, and leaves a flag to the next sync, as
+    the move did (:func:`_move_by_label`).
 
     Args:
         cache: The header cache.
@@ -1592,13 +1775,20 @@ def _undo_records(
         moved_to: The UIDVALIDITY and UID the message got where it went back to, from the
             undo's own ``COPYUID``; None when it wasn't moved, or the server named none.
     """
-    flags = _undo_flags(cache, reversal)
+    flags = None if reversal.relabeled else _undo_flags(cache, reversal)
     if reversal.cache_row is not None:
         with transaction(cache):
             if flags is not None:
                 cache.execute(
                     "UPDATE server_messages SET flags = ? WHERE id = ?",
                     (json.dumps(sorted(flags)), reversal.cache_row),
+                )
+            if reversal.relabeled:
+                _change_labels(
+                    cache,
+                    reversal.cache_row,
+                    add=reversal.add_labels,
+                    remove=reversal.remove_labels,
                 )
             _list_again(cache, reversal, moved_to)
     if vault is None or vault_db is None:
@@ -1730,13 +1920,16 @@ def _one_change(add: Iterable[str], remove: Iterable[str]) -> tuple[frozenset[st
     return added, removed
 
 
-def _open(session: WritableSession, folder: str, uidvalidity: int) -> None:
+def _open(session: WritableSession, folder: str, uidvalidity: int) -> SelectInfo:
     """Open a folder read-write, and refuse to write once the server has renumbered it.
 
     Args:
         session: The session.
         folder: The folder.
         uidvalidity: The UIDVALIDITY the caller's UIDs belong to.
+
+    Returns:
+        What the server said about the folder as it opened it, its HIGHESTMODSEQ included.
 
     Raises:
         WriteRefused: If the folder can't be opened read-write, or its UIDVALIDITY has
@@ -1753,3 +1946,4 @@ def _open(session: WritableSession, folder: str, uidvalidity: int) -> None:
             f"the server renumbered {folder} since this mail was listed, so its UIDs may name "
             "other messages now; sync, then try again."
         )
+    return info
