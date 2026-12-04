@@ -29,13 +29,13 @@ classifiers = [
 # added by the change that first imports it (docs/decisions.md, D5).
 dependencies = [
     "dnspython==2.9.2",
-    "filelock==4.2.11",
+    "filelock==4.3.1",
     "imapclient==4.3.0",
-    "inscriptis==2.7.6",
+    "inscriptis==2.7.7",
     "keyring==25.7.0",
-    "platformdirs==4.14.7",
+    "platformdirs==4.14.8",
     "textual==8.2.8",
-    "tomlkit==0.15.2",
+    "tomlkit==0.15.3",
 ]
 
 [project.optional-dependencies]
@@ -44,7 +44,7 @@ dev = [
     "pytest-asyncio==1.5.0",
     "pytest-textual-snapshot==1.1.0",
     "rich==15.0.0",
-    "ruff==0.17.5",
+    "ruff==0.17.6",
 ]
 
 [tool.uv]
