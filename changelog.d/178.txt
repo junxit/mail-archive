@@ -1,0 +1,4 @@
+- Changed: the read-only tripwire also scans `tui/live.py`, `tui/app.py`, `core/opening.py`, `core/logins.py` and `core/links.py` (#178)
+- Added: the tripwire sees a name built from string literals, and fails on a `getattr`, `attrgetter` or `methodcaller` whose name it can't read (#178)
+- Added: the tripwire fails a start of sync, archive or a watcher anywhere under src/, `cli.py`'s too, whose arguments or hooks reach a write (#178)
+- Added: a test that the sessions the watchers and the reader's foreground connection open on the demo are read-only ones, by value (#178)

@@ -1002,9 +1002,14 @@ wire guard with a second allowlist (`imap_guard.WRITE_COMMANDS`): a read-write `
 sequence number stay refused, so invariant 2 holds at the wire rather than by convention; a
 `FETCH` is checked the same way on either allowlist, so not even this session marks mail read
 as a side effect of reading it. `tests/core/test_read_only_sessions.py` is the second half of
-the check: the modules sync, archiving and the watchers run in never name the writable session
-or its factories. Its two guarded connection classes are in
-`tests/core/test_no_unguarded_io.py`'s policy, each with its reason.
+the check, a tripwire of its own (#178). The modules sync, archiving, the watchers and the
+reader's foreground connection run in, and those that choose their sessions' openers
+(`tui/live.py`, `tui/app.py`), never name the writable session or its factories, nor look up a
+name they build at run time. Wherever under `src/` sync, archive or a watcher starts, `cli.py`
+included, no argument reaches a write, nor does any hook it is handed, such as sync's
+`flags_changed`. On the demo, the sessions the watchers and the foreground connection open are
+checked by value too. Its docstring says what it can't see. The writable connection's two
+classes are in `tests/core/test_no_unguarded_io.py`'s policy, each with its reason.
 
 `core/writes.py` holds the operations. A flag change writes the new flags to the header cache
 at once, and renames the message's vault file through the one rename in `vault.py`
