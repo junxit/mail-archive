@@ -58,8 +58,9 @@ one folder of each, and each row keeps its own state and says its account
 (:attr:`Row.account`).
 
 **Search results** (:func:`found`) are a search's hits read as rows, which the TUI's list shows
-in place of a folder's (#29); :func:`rows` reads any rows by their places. A saved view (#12)
-is a search.
+in place of a folder's (#29), each on its own; :func:`rows` reads any rows by their places. A
+saved view (#12) is a search. :func:`gathered` gathers a search's hits into their
+conversations, as a folder's rows are gathered, for ``mail-archive search`` (#158).
 
 **Some of a folder's rows** (:class:`Within`, #11). A folder's :attr:`Source.within` keeps its
 sides to the rows that also meet it, such as an Explorer group's
@@ -101,7 +102,7 @@ from typing import NamedTuple
 
 from mail_archive.core.conversations import VAULT_THREAD_TABLE, own_copies
 from mail_archive.core.db import read_transaction
-from mail_archive.core.search import Query, Restriction, search
+from mail_archive.core.search import Hit, Query, Restriction, search
 from mail_archive.core.state import (
     SERVER_BACKED_UP,
     SERVER_IN_VAULT,
@@ -1345,22 +1346,25 @@ def _conversations(
     return result
 
 
-def _with_conversations(
-    cache: sqlite3.Connection, found: list[Row], listed: Source | Unified
-) -> list[Row]:
-    """Give each row its conversation: its thread, the thread's messages and their senders; but
-    the rows of only some of a folder's (#11), which stand for one message each. Each folder's
-    own copy of a message stands for it; a retired account's conversations are its vault copies
-    alone (D7)."""
-    folders = {
-        source.account: source
-        for source in _sources(listed)
-        if _grouped(source, conversations=True)
-    }
-    grouped = [row for row in found if row.account in folders]
+def _threads(
+    cache: sqlite3.Connection, keys: Sequence[tuple[int, int]]
+) -> dict[tuple[int, int], int]:
+    """Read the threads of some rows: a server row's own, and a vault copy's
+    :data:`~mail_archive.core.conversations.VAULT_THREAD`, worked out once for each row
+    (:data:`~mail_archive.core.conversations.VAULT_THREAD_TABLE`, #160). A folder's rows and a
+    search's hits are gathered through it alike (#158), so another way of threading a copy
+    changes both.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached.
+        keys: The rows, each as ``(kind, id)``.
+
+    Returns:
+        Each row's thread, by its key; none for a row without one yet.
+    """
     threads: dict[tuple[int, int], int] = {}
-    server_ids = [row.id for row in grouped if row.kind == SERVER]
-    vault_ids = [row.id for row in grouped if row.kind == VAULT]
+    server_ids = [row_id for kind, row_id in keys if kind == SERVER]
+    vault_ids = [row_id for kind, row_id in keys if kind == VAULT]
     if server_ids:
         for row_id, thread in cache.execute(
             "SELECT id, thread FROM server_messages "
@@ -1378,6 +1382,23 @@ def _with_conversations(
         for row_id, thread in cache.execute(statement, (json.dumps(vault_ids),)):
             if thread is not None:
                 threads[VAULT, row_id] = thread
+    return threads
+
+
+def _with_conversations(
+    cache: sqlite3.Connection, found: list[Row], listed: Source | Unified
+) -> list[Row]:
+    """Give each row its conversation: its thread, the thread's messages and their senders; but
+    the rows of only some of a folder's (#11), which stand for one message each. Each folder's
+    own copy of a message stands for it; a retired account's conversations are its vault copies
+    alone (D7)."""
+    folders = {
+        source.account: source
+        for source in _sources(listed)
+        if _grouped(source, conversations=True)
+    }
+    grouped = [row for row in found if row.account in folders]
+    threads = _threads(cache, [(row.kind, row.id) for row in grouped])
     by_account: dict[str, list[int]] = {}
     for row in grouped:
         thread = threads.get((row.kind, row.id))
@@ -1572,6 +1593,74 @@ def found(
             for hit in results.hits
         ]
         return Found(_rows(cache, edges), places, results.more)
+
+
+@dataclass(frozen=True, slots=True)
+class Gathered:
+    """A search's hits of one conversation, gathered as the list gathers a folder's rows (#158).
+
+    Attributes:
+        hits: Its hits on the search's page, newest first, in the search's order.
+        thread: Its thread id, in its account (#10); None for a hit with no thread yet, which
+            stands for a conversation of its own, as in the list.
+        messages: How many messages the conversation holds, as its row in the list counts them
+            (:attr:`Row.messages`): its present server rows, a message once, and its vault
+            copies the server has none of, from every folder; a retired account's, its vault
+            copies alone (D7). 1 for a hit with no thread.
+        senders: Who wrote them, each once, oldest first, as the list's row names them; empty
+            for a hit with no thread. Untrusted text (D20).
+    """
+
+    hits: tuple[Hit, ...]
+    thread: int | None = None
+    messages: int = 1
+    senders: tuple[tuple[str | None, str | None], ...] = ()
+
+
+def gathered(
+    cache: sqlite3.Connection, hits: Sequence[Hit], *, retired: Iterable[str] = ()
+) -> list[Gathered]:
+    """Gather a search's hits into their conversations, as the list gathers a folder's rows, on
+    one snapshot: each conversation once, where its newest hit is, with every hit of it on the
+    page, in the search's order. A hit's conversation is its row's thread, read as the list
+    reads a row's (:func:`_threads`), so the two agree; a hit without one yet stands alone, as
+    a row does in the list. No hit is added or left out, so a conversation holds only its hits
+    on the page, and says how many messages it has in all.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached.
+        hits: A search's hits, newest first
+            (:attr:`~mail_archive.core.search.SearchResults.hits`).
+        retired: The accounts the config file no longer lists (D7), as the search was given
+            them: their conversations are their vault copies alone.
+
+    Returns:
+        The conversations, in the order of their newest hits.
+    """
+    keys = [(SERVER if hit.kind == "server" else VAULT, hit.id) for hit in hits]
+    gone = frozenset(retired)
+    with read_transaction(cache):
+        threads = _threads(cache, keys)
+        by_account: dict[str, set[int]] = {}
+        for hit, key in zip(hits, keys, strict=True):
+            if (thread := threads.get(key)) is not None:
+                by_account.setdefault(hit.account, set()).add(thread)
+        members: dict[int, _Members] = {}
+        for account, ids in by_account.items():  # Thread ids are unique across accounts.
+            members |= _conversations(cache, ids, None, retired=account in gone)
+    # Each conversation's hits, by its thread; a hit without one, or whose thread has no
+    # messages, by its own key, alone. In the order of their first hits, their newest.
+    together: dict[int | tuple[int, int], list[Hit]] = {}
+    for hit, key in zip(hits, keys, strict=True):
+        thread = threads.get(key)
+        group = thread if thread is not None and thread in members else key
+        together.setdefault(group, []).append(hit)
+    return [
+        Gathered(tuple(each), group, len(members[group].edges), members[group].senders)
+        if isinstance(group, int)
+        else Gathered(tuple(each))
+        for group, each in together.items()
+    ]
 
 
 def details(cache: sqlite3.Connection, kind: int, row_id: int) -> Details | None:

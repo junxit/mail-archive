@@ -1,6 +1,7 @@
 """The message list's conversations (#10): each conversation once in a folder, at its newest row,
 with every message of it, across the account's folders, against the demo mailbox; and with a
-new cache.db, by the vault copies' own files (#103).
+new cache.db, by the vault copies' own files (#103). A search's hits gathered into the same
+conversations, for ``mail-archive search`` (#158).
 
 Pages are checked against the folder's rows worked out the slow way, as the list's own tests
 do (:func:`tests.core.test_listing.reference`), then grouped in Python by thread.
@@ -30,13 +31,15 @@ from mail_archive.core.listing import (
     account_folders,
     conversation,
     conversation_rows,
+    gathered,
     last_page,
     page,
     retired_folders,
     size,
 )
+from mail_archive.core.listing import rows as read_rows
 from mail_archive.core.mime import read_document
-from mail_archive.core.search import BodyKey, BodyText, index_vault
+from mail_archive.core.search import BodyKey, BodyText, Hit, index_vault, search
 from mail_archive.core.state import Detail, Place, attach_vault, vault_row_states
 from mail_archive.core.sync import sync_account
 from mail_archive.core.vault import open_vault, retire_account
@@ -497,6 +500,78 @@ def test_with_a_new_cache_db_archived_conversations_show_once_with_every_message
                         assert keys_of(cache, shown) == members_of(cache, row.thread)
 
 
+# --- A search's hits gathered into their conversations (#158) ----------------------------------
+
+#: Queries whose hits over the demo fall into conversations, some of several hits, some of whose
+#: hits are vault copies the server no longer has: words, states, flags and attachments.
+GATHERED = ("re", "the", "-is:read", "state:only", "state:vault", "has:attachment", "is:starred")
+
+
+def edge_of(hit: Hit) -> Edge:
+    """A hit's place, as the list names a row's."""
+    return Edge(hit.internal_date, SERVER if hit.kind == "server" else VAULT, hit.id)
+
+
+def listed(cache: sqlite3.Connection, sources: list[Source]) -> dict[int, Row]:
+    """Every conversation the list shows in a folder's All scope, by its thread: a row of it."""
+    found: dict[int, Row] = {}
+    for source in sources:
+        for row in forward(cache, source, Scope.ALL, 50):
+            if row.thread is not None:
+                found.setdefault(row.thread, row)
+    return found
+
+
+def test_a_searchs_hits_are_gathered_into_the_conversations_the_list_shows(
+    cache: sqlite3.Connection, sources: list[Source]
+) -> None:
+    """Every hit is in the conversation of its thread, a vault copy's worked out the slow way:
+    each conversation once, at its newest hit, with every hit of it in the search's order, and
+    a hit without a thread on its own. No hit is added or left out. Each conversation counts the
+    messages the list's row of it counts, the vault copies the server no longer has included,
+    and names its senders as that row does; and its hits are messages the thread view shows
+    (#158)."""
+    shown = listed(cache, sources)
+    many = vaulted = 0
+    for query in GATHERED:
+        hits = search(cache, query, limit=400).hits
+        together = gathered(cache, hits)
+        place = {edge_of(hit): number for number, hit in enumerate(hits)}
+        flat = [place[edge_of(hit)] for each in together for hit in each.hits]
+        assert sorted(flat) == list(range(len(hits))), query  # Each hit once.
+        firsts = [place[edge_of(each.hits[0])] for each in together]
+        assert firsts == sorted(firsts), query  # At its newest hit, in the search's order.
+        threads = [each.thread for each in together if each.thread is not None]
+        assert len(threads) == len(set(threads)), query  # Each conversation once.
+        for each in together:
+            edges = [edge_of(hit) for hit in each.hits]
+            assert [place[edge] for edge in edges] == sorted(place[edge] for edge in edges)
+            if each.thread is None:
+                assert len(edges) == each.messages == 1 and not each.senders, query
+                assert conversation_of(cache, edges[0]) is None, query
+                continue
+            assert {conversation_of(cache, edge) for edge in edges} == {each.thread}, query
+            assert each.messages == len(members_of(cache, each.thread)), query
+            row = shown[each.thread]
+            assert (each.messages, each.senders) == (row.messages, row.senders), query
+            assert keys_of(cache, read_rows(cache, edges)) <= members_of(cache, each.thread)
+            many += len(edges) > 1
+            vaulted += each.messages > 1 and any(edge.kind == VAULT for edge in edges)
+    assert many and vaulted  # Conversations of several hits, and with hits only in the vault.
+
+
+def test_gathering_works_a_vault_hits_thread_out_once_for_each_hit(
+    cache: sqlite3.Connection,
+) -> None:
+    """Gathering reads a vault copy's thread as the list does, once for each hit, whatever
+    reads it (#160): one rule for both, which another way of threading a copy changes in one
+    place."""
+    hits = search(cache, "-state:server", limit=400).hits
+    assert any(hit.kind == "vault" for hit in hits)
+    found = thread_lookups(cache, partial(gathered, cache, hits))
+    assert found and set(found) == {3}
+
+
 def test_folders_not_grouped_list_every_row_as_before(
     cache: sqlite3.Connection, sources: list[Source]
 ) -> None:
@@ -671,3 +746,29 @@ def test_with_a_new_cache_db_a_retired_accounts_copies_thread_by_their_own_files
                 wanted = retired_grouped(cache, source)
                 for scope in (Scope.ALL, Scope.VAULT):
                     assert [row.edge for row in forward(cache, source, scope, 2)] == wanted
+
+
+def test_a_retired_accounts_hits_are_gathered_from_its_copies_alone(
+    demo_mailbox: DemoMailbox, tmp_path: Path
+) -> None:
+    """A retired account's hits, its vault copies alone, are gathered into its conversations as
+    its folders list them: each counts the conversation's copies across the account's folders,
+    never a server row, as the list's row of it does (D7, #116, #158)."""
+    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    retire_account(demo.vault_root, "work", host="imap.fennick.test", username="robin")
+    path = demo.backends.data_dir / CACHE_FILE
+    with closing(connect(path, CACHE)) as cache:
+        with attach_vault(cache, open_vault(demo.vault_root)):
+            shown = listed(cache, retired_sources(cache))
+            many = 0
+            for query in GATHERED:
+                hits = search(cache, query, retired=["work"], limit=400).hits
+                for each in gathered(cache, hits, retired=["work"]):
+                    if each.hits[0].account != "work" or each.thread is None:
+                        continue
+                    assert all(hit.kind == "vault" for hit in each.hits), query
+                    held = retired_members_of(cache, "work", each.thread)
+                    assert each.messages == len(held) == shown[each.thread].messages, query
+                    assert each.senders == shown[each.thread].senders, query
+                    many += each.messages > 1
+            assert many

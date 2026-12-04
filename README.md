@@ -279,9 +279,10 @@ The TUI:
   stays, and `e` again archives the rest. Nothing on the server changes.
 - **Search** (`/`) opens a box above the list; `enter` runs the query, with the syntax of
   `mail-archive search` (below), over every account, and the newest 400 messages that match
-  fill the list. `esc` gives the folder back. In Explorer, `/` searches inside the group under
-  the cursor, or the group whose messages show; `S` searches the whole folder shown, in the List
-  too. `esc` gives Explorer back where it was.
+  fill the list, a row each, as `mail-archive search --flat` prints them. `esc` gives the
+  folder back. In Explorer, `/` searches inside the group under the cursor, or the group whose
+  messages show; `S` searches the whole folder shown, in the List too. `esc` gives Explorer back
+  where it was.
 - **Indexing as it opens.** Once the first folder shows, the TUI indexes the archived mail that
   isn't indexed yet, as `mail-archive search` does, while you read: so that its bodies can be
   found, and every copy in your vault shows its sender and subject, even one the header cache
@@ -659,6 +660,9 @@ uv run mail-archive search 'from:ines "lunch on friday" -is:read'
 
 # One account, and more than the newest 50
 uv run mail-archive search --account work --limit 200 invoice has:attachment
+
+# One message a line, never gathered into conversations, for scripts that read it line by line
+uv run mail-archive search --flat invoice
 ```
 
 Each message found prints on one line: when the server received it, in your time zone, its
@@ -667,6 +671,24 @@ account and folder, where it lives, its sender and its subject.
 ```text
 2026-09-24 10:48  work  INBOX  ▣  Ines Moreau  Lunch on Friday?
 ```
+
+By default, the matches of one conversation print together, indented below a line for the
+conversation, as the TUI's list shows its row: when its newest match was received, its account,
+who wrote it, how many messages it holds, and its subject. The conversation prints where its
+newest match would, so the newest comes first; a message alone in its conversation prints on
+its line. The count takes in every message of the conversation, from every folder of the
+account, Sent included, and the mail only in your vault, so it can be more than the matches
+below it.
+
+```text
+2026-09-25 09:30  work  Dana Ruiz, Jade, Priya Nair (3 messages)  Plans for Friday
+  2026-09-25 09:30  work  INBOX  ☁  Priya Nair   Plans for Friday
+  2026-09-23 18:02  work  Sent   ▣  Jade         Plans for Friday
+  2026-09-22 09:15  work  INBOX  ⊘  Dana Ruiz    Plans for Friday
+2026-09-24 10:48  work  INBOX  ▣  Ines Moreau  Lunch on Friday?
+```
+
+With `--flat`, each match prints on its own line, newest first, and none is gathered.
 
 | Glyph | State | Meaning |
 |---|---|---|
@@ -726,7 +748,9 @@ Every term must match. A term matches inside words, and ignores case and accents
   100 levels deep, and a message nested too deeply to read at all is searched by its headers.
   Before it searches, search indexes any archived mail not indexed yet, as after the header
   cache was deleted, and again any indexed by an earlier version from its plain-text parts
-  alone; if that fails, it says why, and searches anyway.
+  alone; if that fails, it says why, and searches anyway. Then it puts the mail only in your
+  vault that it indexed into its conversations, as the TUI does once it has indexed: once a
+  sync has swept the account, or at once for a retired one.
 - **Speed.** On an Apple Silicon Mac, most searches over 50,000 messages take a few
   milliseconds: a search reads mail newest first and stops once it has a page, or starts from
   the matches of a rare word. A rare term of two letters, or a common word with a filter that

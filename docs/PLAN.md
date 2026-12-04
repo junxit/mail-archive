@@ -578,6 +578,14 @@ Python's parser gives its headers alone.
   a bound of their own, outside its mix and D15's 50 ms.
 - **One snapshot.** A search's statements run in one read transaction, so a sync or an archive
   that commits meanwhile changes nothing it shows, and the next search sees all of it.
+- **Conversations (#158).** `mail-archive search` gathers its page of hits into conversations,
+  as the list gathers a folder's rows (§6.1), on the search's snapshot: `gathered()` in
+  `core/listing.py` reads each hit's thread as the list reads a row's (`_threads()`, a vault
+  copy's `VAULT_THREAD` once per hit), and each conversation's messages and senders as its row
+  counts them (`_conversations()`). Each conversation prints once, where its newest hit is,
+  with its hits indented below a line for it; a hit without a thread stands alone. Before it
+  searches, it threads the copies its indexing read (`update_indexed()`, §5.5), with `vault.db`
+  detached. `--flat` prints one hit a line, as the TUI's search lists them.
 
 ### 5.5 Sync
 
@@ -880,13 +888,13 @@ account (`ThreadKey`). Mail only in the vault (#103), which the header cache has
 a message that left the server before this `cache.db` was made, is threaded by its own file's
 Message-ID, References and In-Reply-To, which indexing (§6.1) keeps in its row of `bodies`
 (migration 0008), so `cache.db` stays disposable (D8). That row is threaded with the account's
-other messages, by the update after a sync's folder or after the TUI's indexing, once the
-account has had a complete sweep: until then, a copy of mail in a folder not synced yet looks
-the same. A vault copy's thread is its server copies', else its own row's, so the list, a row's
-messages and the thread view count it in its conversation, and so does `is:needs-reply`, whose
-reply it can be (#159); once a sync writes a row of its message, that row takes the copy's
-place. On Gmail, such copies thread with one another by JWZ, apart from Gmail's own
-conversations.
+other messages, by the update after a sync's folder, after the TUI's indexing, or after
+`mail-archive search`'s (#158), once the account has had a complete sweep: until then, a copy
+of mail in a folder not synced yet looks the same. A vault copy's thread is its server copies',
+else its own row's, so the list, a row's messages, the thread view and `mail-archive search`
+(#158) count it in its conversation, and so does `is:needs-reply`, whose reply it can be
+(#159); once a sync writes a row of its message, that row takes the copy's place. On Gmail,
+such copies thread with one another by JWZ, apart from Gmail's own conversations.
 
 **Complete account sweeps.** Only a complete sweep of the account can produce the "only copy"
 state ([D9](decisions.md#d9-safety-invariants), invariant 3). A sweep is complete when, in one
@@ -1422,8 +1430,9 @@ message from a label folder only removes the label, so the mail stays in All Mai
   in a terminal, for a custom provider, as the server's prompts' defaults. A demo run, whose
   backends have no look-ups, offers neither.
 - **Search** (`/`) opens a box above the list; the query runs on the data thread over every
-  account, and the newest 400 hits fill the list in place of the folder until `Esc`. Its "me",
-  in `from:me`, `to:me` and `is:needs-reply`, is the config's account addresses
+  account, and the newest 400 hits fill the list in place of the folder until `Esc`, a row
+  each, never gathered into conversations, as `mail-archive search --flat` prints them (§5.4).
+  Its "me", in `from:me`, `to:me` and `is:needs-reply`, is the config's account addresses
   (`Config.addresses`, where #18 adds identities'), and a time ago such as `after:30d` counts
   back from the app's clock, in the local time zone (D18).
 - **Indexing at the start (#94).** Once the first folder is open, the TUI indexes the vault
@@ -1861,7 +1870,7 @@ mail-archive backup --to PATH                              Phase 3
 mail-archive export --mbox|--eml ...  /  import mbox|eml PATH              Phase 3
 mail-archive bin list  /  restore ID  /  purge [--older-than D]
 mail-archive send FILE                                     Phase 4
-mail-archive search [--account A] [--limit N] QUERY
+mail-archive search [--account A] [--limit N] [--flat] QUERY
 mail-archive doctor  /  rebuild-index
 mail-archive service install|uninstall                     Phase 5
 ```
