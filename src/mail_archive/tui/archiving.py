@@ -39,6 +39,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from textual.message import Message
+
 from mail_archive.backends import Backends
 from mail_archive.config import Account, Config, ConfigError, load_config
 from mail_archive.core import conversations, listing
@@ -62,7 +64,7 @@ from mail_archive.core.state import attach_vault
 from mail_archive.core.sync import LOCK_DIR
 from mail_archive.core.vault import MARKER, Vault, VaultBusy, VaultError, open_vault, vault_lock
 from mail_archive.credentials import CredentialError
-from mail_archive.tui.text import count, size
+from mail_archive.tui.text import count, one_line, size
 from mail_archive.tui.work import Reporter, Severity
 
 logger = logging.getLogger(__name__)
@@ -70,6 +72,24 @@ logger = logging.getLogger(__name__)
 
 class _Stopped(Exception):
     """Raised from indexing's progress callback to stop it, between its batches."""
+
+
+class IndexFailed(Message):
+    """The indexing job couldn't index the archived mail, other than by being stopped: so it
+    doesn't count as run, and the app tries it again (#131).
+
+    Attributes:
+        text: Why, safe to draw on one line.
+    """
+
+    def __init__(self, text: str) -> None:
+        """Make the message.
+
+        Args:
+            text: Why it failed.
+        """
+        super().__init__()
+        self.text = text
 
 
 class Logins(Protocol):
@@ -245,7 +265,9 @@ def _archive(
                 archived.add(request.account.id)
                 reporter.note(*_said(request, plan, result))
         for account in sorted(archived):
-            _index(reporter, cache, vault, account)
+            failure = _index(reporter, cache, vault, account)
+            if failure is not None:
+                reporter.note(failure, "warning")
 
 
 def _plan(
@@ -424,10 +446,13 @@ def index(
 ) -> None:
     """Index the archived mail that isn't indexed yet, for search: a job's body, which the
     TUI starts once its first folder is open (#94), as ``mail-archive search`` indexes before
-    it searches, and a search starts again once an indexing was stopped. A vault copy the
-    header cache has no row for takes its sender and subject from what this indexes. It reads
-    only vault files, and none when nothing needs indexing; it does nothing while there is no
-    vault.
+    it searches, and a search starts again once an indexing was stopped or failed. A vault copy
+    the header cache has no row for takes its sender and subject from what this indexes. It
+    reads only vault files, and none when nothing needs indexing; it does nothing while there is
+    no vault.
+
+    A failure comes to the app as :class:`IndexFailed`, not as a note: the app tries again, and
+    says a failure that lasts once (#131).
 
     Args:
         reporter: The job's reporter.
@@ -441,9 +466,11 @@ def index(
     try:
         with closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
             vault = open_vault(vault_root, check_mounts=backends.check_mounts)
-            _index(reporter, cache, vault, None, retired=retired)
+            failure = _index(reporter, cache, vault, None, retired=retired)
     except (VaultError, DatabaseError, sqlite3.Error, OSError) as error:
-        reporter.note(f"Couldn't index the archived mail for search: {error}", "warning")
+        failure = f"Couldn't index the archived mail for search: {error}"
+    if failure is not None:
+        reporter.post(IndexFailed(one_line(failure)))
 
 
 def _index(
@@ -453,7 +480,7 @@ def _index(
     account: str | None,
     *,
     retired: Iterable[str] = (),
-) -> None:
+) -> str | None:
     """Index archived mail for search, best-effort, as the archive command does: HTML parts'
     text too (#8), indexing again what text/plain alone indexed. A failure costs only the
     search of that mail, and the next archive or search tries again.
@@ -467,6 +494,9 @@ def _index(
         vault: The vault.
         account: Only this account's mail; None for every account's.
         retired: The retired accounts, as :func:`index` says.
+
+    Returns:
+        Why it failed, for the caller to say; None once it has run to its end, or stopped.
     """
 
     def show(event: IndexProgress) -> None:
@@ -475,7 +505,7 @@ def _index(
         reporter.progress(f"Indexing for search {event.done:,}/{event.total:,}")
 
     if reporter.stopping:
-        return
+        return None
     try:
         with attach_vault(cache, vault):
             result = index_vault(
@@ -488,15 +518,13 @@ def _index(
             )
     except _Stopped:
         reporter.note("Indexing for search stopped; the next search indexes the rest.", "warning")
-        return
+        return None
     except Exception as error:  # Whatever it is, the archive stands.
         logger.warning("indexing archived mail for search failed: %s", type(error).__name__)
-        reporter.note(
+        return (
             f"Couldn't index the archived mail for search, so its bodies may not be found yet: "
-            f"{error}",
-            "warning",
+            f"{error}"
         )
-        return
     if not reporter.stopping:
         _thread(cache, retired)
     if result.failed:
@@ -505,6 +533,7 @@ def _index(
             "search; the log says which.",
             "warning",
         )
+    return None
 
 
 def _thread(cache: sqlite3.Connection, retired: Iterable[str] = ()) -> None:

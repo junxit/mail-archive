@@ -662,6 +662,8 @@ def test_the_demos_jobs_never_read_fstab(
     assert read == []
     assert recorder.notes[0][0].startswith("Archived "), recorder.notes
     assert all(severity == "information" for _, severity in recorder.notes), recorder.notes
+    # The indexing says a failure to the app apart from its notes (#131).
+    assert not any(isinstance(m, archiving.IndexFailed) for m in recorder.messages)
 
 
 def test_a_job_that_raises_what_it_didnt_expect_says_why_and_ends() -> None:

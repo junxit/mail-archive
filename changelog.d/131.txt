@@ -1,0 +1,3 @@
+- Fixed: a TUI indexing that fails no longer counts as run: the next search or view, or the end of another job such as a sync, tries it again (#131)
+- Changed: a failed indexing never starts again at its own end, nor at the end of a job ctrl+x stopped; a failure that lasts is said once, not at each try (#131)
+- Changed: README.md and docs/PLAN.md §6.1 say how the TUI tries a failed indexing again (#131)

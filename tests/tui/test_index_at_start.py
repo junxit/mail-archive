@@ -1,7 +1,8 @@
 """The TUI's indexing at the start (#94): once the first folder is open, the vault files not
 indexed yet are indexed for search on a job's thread (D6), as ``mail-archive search`` indexes
 before it searches, so that a vault copy the header cache has no row for shows its sender and
-subject, which then come from its indexed body (docs/PLAN.md §6.1).
+subject, which then come from its indexed body (docs/PLAN.md §6.1). An indexing that fails
+doesn't count as run: the next search, view or other job's end tries it again (#131).
 
 Each test works on a copy of the shared demo, which archives without indexing, so each vault
 copy waits to be indexed. No cache row names a copy once ``cache.db`` is deleted, its account
@@ -15,6 +16,7 @@ import dataclasses
 import hashlib
 import logging
 import signal
+import sqlite3
 import threading
 import time
 from collections.abc import Callable
@@ -30,14 +32,15 @@ from mail_archive.backends import Backends
 from mail_archive.config import Account, remove_account
 from mail_archive.core import listing
 from mail_archive.core import search as search_module
-from mail_archive.core.db import CACHE, CACHE_FILE, VAULT, connect
+from mail_archive.core.db import CACHE, CACHE_FILE, VAULT, cache_transaction, connect
 from mail_archive.core.imap import ImapConnectionError
 from mail_archive.core.listing import VAULT as VAULT_ROW
-from mail_archive.core.listing import Scope
+from mail_archive.core.listing import Row, Scope
+from mail_archive.core.opening import locate
 from mail_archive.core.search import IndexResult
 from mail_archive.core.state import attach_vault
 from mail_archive.core.sync import LOCK_DIR
-from mail_archive.core.vault import DB_FILE, MAILDIR, open_vault, rebuild_index
+from mail_archive.core.vault import DB_FILE, MAILDIR, Vault, VaultError, open_vault, rebuild_index
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui import archiving
 from mail_archive.tui.app import MailArchiveApp
@@ -49,6 +52,7 @@ from mail_archive.tui.widgets.status_bar import StatusBar
 from mail_archive.tui.work import Job, JobNote, Reporter
 from tests.tui.helpers import NOW, SIZE, app_on, config_of, screen_text, settle
 from tests.tui.test_app import CONTROLS
+from tests.tui.test_reader import body_word
 
 #: How many files a batch of indexing reads in the tests that stop it: fewer than
 #: index_vault()'s own, so that the demo's vault takes many batches.
@@ -145,13 +149,18 @@ class Recorder:
         """What the job said, with each note's severity."""
         return [(m.text, m.severity) for m in self.messages if isinstance(m, JobNote)]
 
+    @property
+    def failures(self) -> list[str]:
+        """Why the indexing failed, each time it told the app (#131)."""
+        return [m.text for m in self.messages if isinstance(m, archiving.IndexFailed)]
+
 
 def index_all(demo: DemoMailbox) -> None:
     """Index the demo's vault as the start does, as an earlier run's start would have."""
     recorder = Recorder()
     reporter = Reporter(recorder, Job("index", "Indexing for search"))  # type: ignore[arg-type]
     archiving.index(reporter, demo.backends, demo.vault_root)
-    assert recorder.notes == [], recorder.notes
+    assert recorder.notes == [] and recorder.failures == [], recorder.messages
 
 
 # --- The vault copies the header cache doesn't know ---------------------------------------------
@@ -591,3 +600,232 @@ async def test_quitting_or_a_hangup_while_the_start_indexes_ends_the_run_promptl
     assert took < 2, f"the run took {took:.1f} s to end"
     assert reads.count - held < INDEX_BATCH  # The rest of its batch, no more.
     assert app.signalled == (signal.SIGHUP if how == "hangup" else None)
+
+
+# --- An indexing that fails (#131) ---------------------------------------------------------------
+
+#: How long the indexing's connection waits for ``cache.db``'s write lock, in milliseconds, in
+#: the tests where another connection holds it: BUSY_TIMEOUT, cut short.
+LOCK_WAIT_MS = 100
+
+#: What the indexing says when ``cache.db``'s write lock is held past that wait.
+LOCKED = (
+    "Couldn't index the archived mail for search, so its bodies may not be found yet: "
+    "database is locked"
+)
+
+
+class Locked:
+    """Stands in for index_vault(), counting its calls. While :attr:`held` is set, each runs
+    while a connection of its own holds ``cache.db``'s write lock, as another command's long
+    write would, and waits :data:`LOCK_WAIT_MS` for it rather than BUSY_TIMEOUT: it fails as it
+    writes its first batch, having written nothing. Otherwise it indexes as index_vault() does.
+    """
+
+    def __init__(self, demo: DemoMailbox) -> None:
+        """Hold the lock from the first call.
+
+        Args:
+            demo: The demo whose ``cache.db`` is locked.
+        """
+        self.calls = 0
+        self.held = threading.Event()
+        self.held.set()
+        self._path = demo.backends.data_dir / CACHE_FILE
+        self._real = archiving.index_vault
+
+    def __call__(self, cache: sqlite3.Connection, vault: Vault, **options: object) -> IndexResult:
+        """Index, on the job's thread, unless the lock is held."""
+        self.calls += 1
+        if not self.held.is_set():
+            return self._real(cache, vault, **options)  # type: ignore[arg-type]
+        cache.execute(f"PRAGMA busy_timeout = {LOCK_WAIT_MS}")
+        with closing(connect(self._path, CACHE)) as writer, cache_transaction(writer):
+            return self._real(cache, vault, **options)  # type: ignore[arg-type]
+
+
+def failing(error: Exception) -> Callable[..., IndexResult]:
+    """A stand-in for index_vault() that fails at once, whatever is left to index.
+
+    Args:
+        error: What it raises.
+
+    Returns:
+        The stand-in.
+    """
+
+    def index_vault(cache: sqlite3.Connection, vault: Vault, **options: object) -> IndexResult:
+        raise error
+
+    return index_vault
+
+
+@pytest.fixture
+def locked(demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch) -> Locked:
+    """Have the indexing fail, from the start's, while ``cache.db``'s write lock is held.
+
+    Returns:
+        What holds it: clearing :attr:`Locked.held` lets it go.
+    """
+    stand_in = Locked(demo_mailbox)
+    monkeypatch.setattr(archiving, "index_vault", stand_in)
+    return stand_in
+
+
+def started(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Keep the kind of each job the app starts, in order.
+
+    Returns:
+        The kinds, as the jobs start.
+    """
+    kinds: list[str] = []
+    real_start_job = MailArchiveApp.start_job
+
+    def start_job(app: MailArchiveApp, job: Job, body: Callable[[Reporter], None]) -> None:
+        kinds.append(job.kind)
+        real_start_job(app, job, body)
+
+    monkeypatch.setattr(MailArchiveApp, "start_job", start_job)
+    return kinds
+
+
+def unindexed_copy(app: MailArchiveApp, demo: DemoMailbox) -> tuple[Row, str]:
+    """A message of the open folder's, alone in its row, whose vault copy's body isn't indexed
+    yet, with a word that its body holds and its headers don't.
+
+    Returns:
+        Its row, and the word.
+    """
+    assert app.folder is not None and app.folder.source is not None
+    source = app.folder.source
+    with closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        with attach_vault(cache, open_vault(demo.vault_root, check_mounts=False)):
+            for row in listing.page(cache, source, app.scope, limit=10_000, conversations=True):
+                where = locate(cache, row.kind, row.id) if row.messages == 1 else None
+                if where is not None and where.vault_file is not None and not where.indexed:
+                    raw = (demo.vault_root / MAILDIR / where.vault_file).read_bytes()
+                    return row, body_word(raw)
+    raise AssertionError("the open folder has no vault copy waiting to be indexed")
+
+
+async def search_again(pilot: Pilot[None], app: MailArchiveApp) -> None:
+    """Run the search shown again, as / then Enter does, and wait for its indexing to end."""
+    await pilot.press("slash", "enter")
+    await until(pilot, lambda: not app.jobs, "the search's indexing")
+    await settle(pilot)
+
+
+async def test_a_start_whose_indexing_failed_indexes_at_the_next_search_which_finds_the_copy(
+    demo_mailbox: DemoMailbox, locked: Locked
+) -> None:
+    """While another connection holds cache.db's write lock, as another command's long write
+    would, the start's indexing waits for it, fails, and says why: it doesn't count as run.
+    Once the lock is let go, the next search starts it again, and then finds a vault copy by a
+    word only its body holds, which the start had left unindexed."""
+    app = app_on(demo_mailbox, index=True)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        assert locked.calls == 1 and not app._indexed and not app.jobs
+        assert notes(app) == [LOCKED]
+        row, word = unindexed_copy(app, demo_mailbox)
+        locked.held.clear()
+        await pilot.press("slash", *word, "enter")
+        await until(pilot, lambda: app._indexed, "the search's indexing")
+        await settle(pilot)
+        messages = app.query_one(MessageList)
+        hits = [messages.row_at(index) for index in range(messages.rows)]
+        assert any(hit is not None and (hit.kind, hit.id) == (row.kind, row.id) for hit in hits)
+        assert locked.calls == 2 and notes(app) == [LOCKED]
+
+
+async def test_a_failed_indexing_waits_for_another_jobs_end_or_a_view_never_its_own(
+    demo_mailbox: DemoMailbox, locked: Locked, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An indexing that fails doesn't start again on its own: not at its own end, nor later,
+    nor at the end of a job ctrl+x stopped. The next try waits for something else: the end of
+    a sync, as live updates start one every sync_minutes (#13), or a view (#12)."""
+    kinds = started(monkeypatch)
+    app = app_on(demo_mailbox, index=True)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await pilot.pause(0.5)
+        assert kinds == ["index"] and not app.jobs
+        assert app.start_sync(app.config.accounts, automatic=True)  # As every sync_minutes.
+        await until(pilot, lambda: not app.jobs, "the sync, then the indexing")
+        await settle(pilot)
+        assert kinds == ["index", "sync", "index"]
+        assert app.start_sync(app.config.accounts)
+        app.action_cancel()  # As ctrl+x does, before the sync can end on its own.
+        await until(pilot, lambda: not app.jobs, "the stopped sync")
+        await settle(pilot)
+        assert kinds == ["index", "sync", "index", "sync"]
+        (starred,) = [view for view in app._views if view.name == "Starred"]
+        assert app.open_view(starred)
+        await until(pilot, lambda: not app.jobs, "the view's indexing")
+        await settle(pilot)
+        await pilot.pause(0.5)
+        assert kinds == ["index", "sync", "index", "sync", "index"] and not app.jobs
+        assert not app._indexed
+    assert locked.calls == 3
+
+
+async def test_a_failure_that_lasts_through_three_tries_is_said_once(
+    demo_mailbox: DemoMailbox, locked: Locked, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The start's indexing, then a search's, then the one at a sync's end each fail the same
+    way, and the failure is said once, at the first. A try that fails another way says so. Once
+    a try has run to its end, a failure is news again, even the last one said: as after ctrl+x
+    stopped an archive's indexing, which the next search does the rest of."""
+    app = app_on(demo_mailbox, index=True)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await pilot.press("slash", *"state:vault", "enter")
+        await until(pilot, lambda: locked.calls == 2 and not app.jobs, "the search's indexing")
+        assert app.start_sync(app.config.accounts, automatic=True)
+        await until(pilot, lambda: locked.calls == 3 and not app.jobs, "the sync's end")
+        await settle(pilot)
+        assert notes(app) == [LOCKED] and locked.calls == 3
+        malformed = failing(sqlite3.DatabaseError("database disk image is malformed"))
+        monkeypatch.setattr(archiving, "index_vault", malformed)
+        await search_again(pilot, app)
+        other = (
+            "Couldn't index the archived mail for search, so its bodies may not be found yet: "
+            "database disk image is malformed"
+        )
+        assert notes(app) == [LOCKED, other]
+        monkeypatch.setattr(archiving, "index_vault", locked)
+        locked.held.clear()
+        await search_again(pilot, app)
+        assert app._indexed and notes(app) == [LOCKED, other]
+        app._indexed = False  # As after ctrl+x stopped an archive's indexing.
+        monkeypatch.setattr(archiving, "index_vault", malformed)
+        await search_again(pilot, app)
+        assert notes(app) == [LOCKED, other, other]
+
+
+@pytest.mark.parametrize(
+    ("broken", "said"),
+    [
+        ("index_vault", "Couldn't index the archived mail for search, so its bodies may not be"),
+        ("open_vault", "Couldn't index the archived mail for search:"),
+    ],
+)
+def test_a_failure_comes_to_the_app_apart_from_the_notes_on_one_line_drawn_safely(
+    demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch, broken: str, said: str
+) -> None:
+    """Whether its batches fail or the vault can't be opened, the indexing tells the app why
+    apart from its notes, so that the app says a failure that lasts once; the reason, which can
+    name a folder from a server, has its control characters taken out and its line break made
+    a space (D20)."""
+    odd = "odd" + chr(0x1B) + "[31m\nstate"
+
+    def fail(*args: object, **options: object) -> object:
+        raise VaultError(odd)
+
+    monkeypatch.setattr(archiving, broken, fail)
+    recorder = Recorder()
+    reporter = Reporter(recorder, Job("index", "Indexing for search"))  # type: ignore[arg-type]
+    archiving.index(reporter, demo_mailbox.backends, demo_mailbox.vault_root)
+    assert recorder.notes == []
+    (failure,) = recorder.failures
+    assert failure.startswith(said) and failure.endswith(" odd[31m state"), failure
