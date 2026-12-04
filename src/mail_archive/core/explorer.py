@@ -408,17 +408,13 @@ class _Bucket:
 
 
 def _buckets(
-    cache: sqlite3.Connection,
-    source: Source,
-    sides: Sequence[_Side],
-    parent: Sequence[str],
-    days: bool,
-    tz: tzinfo | None,
+    spans: Iterable[tuple[int, int] | None], parent: Sequence[str], days: bool, tz: tzinfo | None
 ) -> list[_Bucket]:
-    """List the date groups a level can have, newest first: the years from the folder's first
-    to its last, with the group of mail without a date; a year's months; a month's days."""
+    """List the date groups a level can have, newest first: the years from the first to the
+    last INTERNALDATE of its sides' spans (:func:`_span`), with the group of mail without a
+    date; a year's months; a month's days."""
     if not parent:
-        dates = _dates(cache, source, sides)
+        dates = [moment for span in spans if span is not None for moment in span]
         if not dates:
             years: list[int] = []
         else:
@@ -444,25 +440,33 @@ def _buckets(
     return []
 
 
-def _dates(cache: sqlite3.Connection, source: Source, sides: Sequence[_Side]) -> list[int]:
-    """Find the first and last INTERNALDATEs of the folders that some sides read, each from an
-    end of its index by date: of every row the folder holds, which spans those the sides list."""
-    tables = []
-    for side in sides:
-        if side.kind == SERVER and source.server_folder is not None:
-            tables.append(("server_messages", source.server_folder))
-        elif side.kind != SERVER:
-            tables += [(f"{VAULT_SCHEMA}.messages", folder) for folder in source.vault_folders]
-    found: list[int] = []
-    for table, folder_id in tables:
-        for which in ("min", "max"):
-            (moment,) = cache.execute(
-                f"SELECT {which}(internal_date) FROM {table} WHERE folder_id = ?",  # noqa: S608
-                (folder_id,),
-            ).fetchone()
-            if moment is not None:
-                found.append(moment)
-    return found
+def _span(cache: sqlite3.Connection, side: _Side) -> tuple[int, int] | None:
+    """Find the first and last INTERNALDATEs of the rows a side lists, each from an end of its
+    index by date (#162): of the rows the level covers, as the List lists them in the scope, so
+    that a date on a row it doesn't list, such as one the server no longer has, doesn't widen
+    the level.
+
+    Returns:
+        The two, or None when the side lists no row with a date.
+    """
+    found = []
+    for which in ("min", "max"):
+        (moment,) = cache.execute(
+            f"SELECT {which}({_date_column(side)}) FROM {side.rows} WHERE {side.where}",  # noqa: S608
+            side.params,
+        ).fetchone()
+        if moment is None:  # None from one end, so none from the other: it isn't read.
+            return None
+        found.append(moment)
+    return found[0], found[1]
+
+
+def _reaches(span: tuple[int, int] | None, bucket: _Bucket) -> bool:
+    """Say whether a side's rows, dated within its span, can be in a date group: in the group
+    of mail without a date always, since a span leaves those out."""
+    if bucket.span is None:
+        return True
+    return span is not None and bucket.span[0] <= span[1] and span[0] < bucket.span[1]
 
 
 def _date_column(side: _Side) -> str:
@@ -500,7 +504,14 @@ def _sums(side: _Side) -> str:
 def _by_date(
     cache: sqlite3.Connection, side: _Side, buckets: Sequence[_Bucket]
 ) -> dict[str, tuple[int, int, int]]:
-    """Count a side's rows in each date group, one range of its index by date each.
+    """Count a side's rows in each date group, one range of its index by date each, in one
+    statement however many groups there are (#162).
+
+    The groups are a JSON list, which the statement reads a group at a time: SQLite takes at
+    most 500 terms in a compound SELECT, fewer than the years a wild date can span. Each group
+    is counted by a subquery of its range alone, which gives its counts as one JSON array:
+    three subqueries would read the range three times, and a GROUP BY over the groups would
+    sort every row it counts.
 
     Args:
         cache: The header cache, with ``vault.db`` attached.
@@ -512,23 +523,28 @@ def _by_date(
         without rows.
     """
     column = _date_column(side)
-    parts = []
-    params: dict[str, object] = {**side.params, "explorer_seen": _SEEN}
-    for number, bucket in enumerate(buckets):
-        params[f"explorer_key{number}"] = bucket.key
-        if bucket.span is None:
-            when = f"{column} IS NULL"
-        else:
-            when = f"{column} >= :explorer_after{number} AND {column} < :explorer_before{number}"
-            params[f"explorer_after{number}"], params[f"explorer_before{number}"] = bucket.span
-        parts.append(
-            f"SELECT :explorer_key{number}, count(*), {_sums(side)} "  # noqa: S608
-            f"FROM {side.rows} WHERE {side.where} AND {when}"
-        )
-    if not parts:
-        return {}
-    found = cache.execute(" UNION ALL ".join(parts), params).fetchall()
-    return {key: (rows, unread, copies) for key, rows, unread, copies in found if rows}
+    counted = f"SELECT json_array(count(*), {_sums(side)}) FROM {side.rows} WHERE {side.where}"  # noqa: S608
+    statement = f"""
+        SELECT bucket.value ->> 'key', CASE WHEN bucket.value ->> 'after' IS NULL
+            THEN ({counted} AND {column} IS NULL)
+            ELSE ({counted} AND {column} >= bucket.value ->> 'after'
+                AND {column} < bucket.value ->> 'before')
+        END
+        FROM json_each(:explorer_buckets) bucket
+        """  # noqa: S608 - built from constants
+    listed = [
+        {"key": bucket.key}
+        if bucket.span is None
+        else {"key": bucket.key, "after": bucket.span[0], "before": bucket.span[1]}
+        for bucket in buckets
+    ]
+    params = {**side.params, "explorer_seen": _SEEN, "explorer_buckets": json.dumps(listed)}
+    found = {}
+    for key, counts in cache.execute(statement, params):
+        rows, unread, copies = json.loads(counts)
+        if rows:
+            found[key] = (rows, unread, copies)
+    return found
 
 
 #: A vault side's rows, with what they show joined: their senders and subjects, as the List's.
@@ -603,9 +619,13 @@ def _whole(
     with read_transaction(cache):
         sides = _level_sides(source, scope, mode, parent, tz)
         if mode is Mode.DATE:
-            buckets = _buckets(cache, source, sides, parent, days, tz)
+            # The years run between the first and last dates of the rows the sides list, and
+            # each side counts only those its own rows' dates reach (#162).
+            spans = {side.kind: _span(cache, side) for side in sides} if not parent else {}
+            buckets = _buckets(spans.values(), parent, days, tz)
             for side in sides:
-                (server if side.kind == SERVER else vault).update(_by_date(cache, side, buckets))
+                own = buckets if parent else [b for b in buckets if _reaches(spans[side.kind], b)]
+                (server if side.kind == SERVER else vault).update(_by_date(cache, side, own))
             order = {bucket.key: number for number, bucket in enumerate(buckets)}
         else:
             for side in sides:

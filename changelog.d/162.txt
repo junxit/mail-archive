@@ -1,0 +1,3 @@
+- Fixed: Explorer browses a folder by date however many years its mail spans, where a message dated year 1 broke it on SQLite's 500-term limit (#162)
+- Changed: Explorer's years run from the first to the last date of the mail it lists, not of every row the folder keeps, such as one the server no longer has (#162)
+- Changed: docs/PLAN.md (§6.3) describes how Explorer reads a level of dates however many years it spans (#162)

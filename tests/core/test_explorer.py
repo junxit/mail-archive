@@ -10,6 +10,10 @@ A level read a page at a time by keyset (#161) gives the groups of an unpaged re
 order, with its counts, every count in the read that finds a group; and a level of
 conversations orders and labels each by its newest message as the List shows the conversation,
 ties at a page's edge included.
+
+A level of dates holds the List's rows bucketed by date, however many years it spans (#162):
+its years run between the first and last dates of the rows it lists, and it reads them all
+without a term of a compound SELECT each, so a folder dated from year 1 to today browses.
 """
 
 import dataclasses
@@ -124,7 +128,8 @@ def key_of(
         if row.internal_date is None:
             return UNDATED
         when = datetime.fromtimestamp(row.internal_date, tz)
-        return [f"{when.year}", f"{when.year}-{when.month:02d}", f"{when:%Y-%m-%d}"][level]
+        month = f"{when.year}-{when.month:02d}"  # A year before 1000 has fewer digits.
+        return [f"{when.year}", month, f"{month}-{when.day:02d}"][level]
     if mode is Mode.SENDER:
         address = row.from_address or ""
         if level == 0:
@@ -210,6 +215,89 @@ def conversations_of(
     return sorted(found, key=lambda each: (each[1] is None, -(each[1] or 0), each[0]))
 
 
+def newest_first(key: str) -> tuple[bool, list[int]]:
+    """Where a date group comes in its level, from its key alone: newest first, by its year,
+    month and day as numbers, and mail without a date last."""
+    if key == UNDATED:
+        return True, []
+    return False, [-int(part) for part in key.split("-")]
+
+
+def date_groups(
+    rows: list[Row], tz: tzinfo, *, days: bool
+) -> dict[tuple[str, ...], list[tuple[str, tuple[int, int, int]]]]:
+    """Work a folder's date groups out in Python from the List's rows, as Explorer's must be:
+    each level's groups that hold mail, newest first and mail without a date last, each group's
+    key with its counts.
+
+    Returns:
+        Each level's groups, by its parent's path, the top level's by ().
+    """
+    members: dict[tuple[str, ...], list[Row]] = {}
+    for row in rows:
+        levels = 1 if row.internal_date is None else explorer.depth(Mode.DATE, days=days)
+        path = tuple(key_of(row, Mode.DATE, level, tz, None, False) for level in range(levels))
+        for level in range(1, levels + 1):
+            members.setdefault(path[:level], []).append(row)
+    found: dict[tuple[str, ...], list[tuple[str, tuple[int, int, int]]]] = {(): []}
+    for path in sorted(members, key=lambda path: [newest_first(key) for key in path]):
+        found.setdefault(path[:-1], []).append((path[-1], tally(members[path])))
+    return found
+
+
+def check_dates(
+    cache: sqlite3.Connection, source: Source, scope: Scope, tz: tzinfo, *, days: bool
+) -> int:
+    """Check that each level of a folder's date groups, read whole, gives what the List's rows
+    bucketed by date in Python give: the same groups, in the same order, with the same counts,
+    none missing.
+
+    Returns:
+        How many groups were checked.
+    """
+    expected = date_groups(listed(cache, source, scope), tz, days=days)
+    for parent, groups in expected.items():
+        found = explorer.groups(cache, source, scope, Mode.DATE, parent, days=days, tz=tz)
+        assert [(group.key, shown(group)) for group in found] == groups, (
+            source.name,
+            scope,
+            parent,
+        )
+    return sum(len(groups) for groups in expected.values())
+
+
+def work_inbox(cache: sqlite3.Connection) -> Source:
+    """The work account's INBOX, which has server rows, copies the server has too, and copies
+    the server no longer has."""
+    (source,) = [
+        folder.source
+        for folder in listing.account_folders(cache, "work")
+        if folder.name == "INBOX" and folder.source is not None
+    ]
+    return source
+
+
+def redate(
+    cache: sqlite3.Connection, demo: DemoMailbox, dates: dict[tuple[int, int], int | None]
+) -> None:
+    """Give some rows of a demo's copy, by their side and id, another INTERNALDATE, or none:
+    server rows in its header cache, vault copies in its vault.db."""
+    with transaction(cache):
+        cache.executemany(
+            "UPDATE server_messages SET internal_date = ? WHERE id = ?",
+            [(moment, row_id) for (kind, row_id), moment in dates.items() if kind == SERVER],
+        )
+    copies = [(moment, row_id) for (kind, row_id), moment in dates.items() if kind != SERVER]
+    with closing(open_vault(demo.vault_root).open_db()) as vault_db:
+        with transaction(vault_db):
+            vault_db.executemany("UPDATE messages SET internal_date = ? WHERE id = ?", copies)
+
+
+def moment(year: int) -> int:
+    """Midday on the first of July of a year, UTC, in Unix seconds: in that year in any zone."""
+    return int(datetime(year, 7, 1, 12, tzinfo=UTC).timestamp())
+
+
 @pytest.mark.parametrize("tz", ZONES, ids=["utc", "west"])
 @pytest.mark.parametrize("scope", list(Scope))
 def test_explorers_counts_equal_the_lists_for_the_same_scope(
@@ -279,6 +367,129 @@ def test_date_groups_go_newest_first_with_mail_without_a_date_last(
     year, month, day = (int(part) for part in days[0].key.split("-"))
     assert days[0].label == f"{datetime(year, month, day):%A} {day}"
     assert explorer.groups(cache, source, Scope.ALL, Mode.DATE, months[0].path, tz=UTC) == []
+
+
+@pytest.mark.parametrize("tz", ZONES, ids=["utc", "west"])
+def test_an_ordinary_folders_date_groups_are_unchanged(
+    cache: sqlite3.Connection, sources: dict[tuple[str, str], Source], tz: tzinfo
+) -> None:
+    """In every folder of both accounts, in every scope, with days and without, each level of
+    date groups is what the List's rows bucketed by date in Python give, as before #162: the
+    same groups, newest first, with the same counts, and none of a level missing."""
+    checked = 0
+    for source in sources.values():
+        for scope in Scope:
+            for days in (False, True):
+                checked += check_dates(cache, source, scope, tz, days=days)
+    assert checked > 1000
+
+
+@pytest.mark.parametrize("tz", ZONES, ids=["utc", "west"])
+def test_a_folder_dated_from_year_1_to_today_browses_by_date(
+    demo_mailbox: DemoMailbox, tmp_path: Path, tz: tzinfo
+) -> None:
+    """A folder holding a message dated year 1 and one dated today spans more years than SQLite
+    takes terms of a compound SELECT, a date group each (#162). It browses by date with no
+    error: every level of it, in every scope, with days and without, holds what the List's rows
+    bucketed by date give, year 1 last before the mail without a date."""
+    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    path = demo.backends.data_dir / CACHE_FILE
+    with closing(connect_database(path, CACHE)) as cache:
+        with attach_vault(cache, open_vault(demo.vault_root)):
+            source = work_inbox(cache)
+            rows = listed(cache, source, Scope.ALL)
+            first, second = [row for row in rows if row.kind == SERVER][:2]
+            undated = next(row for row in rows if row.kind != SERVER)  # Listed in All too.
+            copy = next(row for row in listed(cache, source, Scope.VAULT) if row.id != undated.id)
+            today = int(datetime.now(UTC).timestamp())
+            redate(
+                cache,
+                demo,
+                {
+                    (SERVER, first.id): moment(1),
+                    (SERVER, second.id): today,
+                    (undated.kind, undated.id): None,  # Only a copy can be.
+                    (copy.kind, copy.id): moment(1),
+                },
+            )
+            for scope in Scope:
+                for days in (False, True):
+                    check_dates(cache, source, scope, tz, days=days)
+            years = explorer.groups(cache, source, Scope.ALL, Mode.DATE, tz=tz)
+            newest = datetime.fromtimestamp(today, tz).year
+            assert [years[0].key, years[-2].key, years[-1].key] == [str(newest), "1", UNDATED]
+            assert newest > cache.getlimit(sqlite3.SQLITE_LIMIT_COMPOUND_SELECT)  # Its years.
+
+
+def test_a_levels_span_comes_from_the_rows_it_lists(
+    demo_mailbox: DemoMailbox, tmp_path: Path
+) -> None:
+    """A wild date on a row a level doesn't list doesn't widen the level (#162): not on a
+    server row the server no longer has, nor in All on a vault copy whose message the server
+    has. Each side's span runs from the first to the last INTERNALDATE of the rows the List
+    lists on that side, and in the Vault scope, which lists the copy, its date widens it."""
+    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    path = demo.backends.data_dir / CACHE_FILE
+    with closing(connect_database(path, CACHE)) as cache:
+        with attach_vault(cache, open_vault(demo.vault_root)):
+            source = work_inbox(cache)
+            (gone,) = cache.execute(
+                "SELECT id FROM server_messages WHERE folder_id = ? AND present = 0 LIMIT 1",
+                (source.server_folder,),
+            ).fetchone()
+            in_all = {(row.kind, row.id) for row in listed(cache, source, Scope.ALL)}
+            copy = next(
+                row
+                for row in listed(cache, source, Scope.VAULT)
+                if (row.kind, row.id) not in in_all
+            )
+            redate(cache, demo, {(SERVER, gone): moment(1), (copy.kind, copy.id): moment(9000)})
+            for scope in Scope:
+                rows = listed(cache, source, scope)
+                for side in explorer._level_sides(source, scope, Mode.DATE, (), UTC):
+                    dates = [r.internal_date for r in rows if r.kind == side.kind]
+                    dated = [date for date in dates if date is not None]
+                    assert explorer._span(cache, side) == (min(dated), max(dated)), scope
+                level = explorer.groups(cache, source, scope, Mode.DATE, tz=UTC)
+                years = [group.key for group in level]
+                assert "1" not in years, scope
+                assert ("9000" in years) == (scope is Scope.VAULT), scope
+                check_dates(cache, source, scope, UTC, days=False)
+
+
+def test_a_level_of_1000_years_reads_without_a_compound_select(
+    demo_mailbox: DemoMailbox, tmp_path: Path
+) -> None:
+    """A folder's server rows spread over more than 1,000 years make a level of more than 1,000
+    years to read, a date group each, twice what SQLite takes terms of a compound SELECT
+    (#162). It reads them, whole and a page at a time, each group with the List's counts; and
+    with SQLite's compound SELECTs kept to one term, so that none of its statements can be one,
+    it reads the same."""
+    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    path = demo.backends.data_dir / CACHE_FILE
+    with closing(connect_database(path, CACHE)) as cache:
+        with attach_vault(cache, open_vault(demo.vault_root)):
+            source = work_inbox(cache)
+            server = [row for row in listed(cache, source, Scope.ALL) if row.kind == SERVER]
+            assert len(server) >= 80  # Enough for 1,000 years, 13 apart.
+            redate(
+                cache,
+                demo,
+                {(SERVER, row.id): moment(2026 - 13 * number) for number, row in enumerate(server)},
+            )
+            years = explorer.groups(cache, source, Scope.ALL, Mode.DATE, tz=UTC)
+            dated = [int(group.key) for group in years if group.key != UNDATED]
+            assert max(dated) - min(dated) + 1 >= 1000
+            assert 1000 > cache.getlimit(sqlite3.SQLITE_LIMIT_COMPOUND_SELECT)
+            for scope in Scope:
+                check_dates(cache, source, scope, UTC, days=False)
+            assert paged(cache, source, Scope.ALL, Mode.DATE, limit=7) == years
+    with closing(connect_database(path, CACHE)) as cache:  # No statement of it kept yet.
+        with attach_vault(cache, open_vault(demo.vault_root)):
+            cache.setlimit(sqlite3.SQLITE_LIMIT_COMPOUND_SELECT, 1)
+            assert explorer.groups(cache, source, Scope.ALL, Mode.DATE, tz=UTC) == years
+            with pytest.raises(sqlite3.OperationalError, match="too many terms in compound"):
+                cache.execute("SELECT 1 UNION ALL SELECT 2")
 
 
 @pytest.mark.parametrize("scope", list(Scope))
