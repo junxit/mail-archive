@@ -1,5 +1,6 @@
 """The benchmarks' own tooling, in the fast suite (#166): a bench's process of its own is never
-left running, the benches name SQLite's version, and their corpora journal what they archive.
+left running, the benches name SQLite's version, their corpora journal what they archive, and
+the reference a bench scales its bounds by runs none of the app's code (#202).
 
 None of these is a benchmark, so they carry no ``bench`` marker.
 """
@@ -15,7 +16,7 @@ import pytest
 
 from mail_archive.core.vault import open_vault
 from tests.bench import list_corpus, search_corpus
-from tests.bench.tooling import run_apart, versions
+from tests.bench.tooling import TYPICAL_REFERENCE, Reference, run_apart, versions
 
 
 async def test_a_process_still_running_at_its_timeout_is_killed_and_the_bench_says_so() -> None:
@@ -42,6 +43,28 @@ async def test_a_process_of_its_own_that_fails_fails_the_bench_with_what_it_said
     """A process that exits with an error fails the bench, which shows its stderr."""
     with pytest.raises(AssertionError, match="it broke"):
         await run_apart("-c", "import sys; sys.exit('it broke')")
+
+
+async def test_the_reference_runs_none_of_the_apps_code() -> None:
+    """The reference a bench times beside its own work is Textual's alone: run in a process of
+    its own, it imports no module of the app's, so no change to the app can change it."""
+    found = await run_apart(
+        "-c",
+        "import json, sys; from tests.bench.tooling import Reference; reference = Reference();"
+        " reference.run(); print(json.dumps({'runs': len(reference.runs),"
+        " 'took': reference.runs[0], 'app': sorted(name for name in sys.modules"
+        " if name.partition('.')[0] == 'mail_archive')}))",
+    )
+    assert found["runs"] == 1 and found["took"] > 0
+    assert found["app"] == []
+
+
+def test_a_bound_is_scaled_by_how_long_the_reference_took_against_ci_s_typical_runner() -> None:
+    """A bound set for CI's typical runner is scaled to another by how long the reference took
+    there, by its median, against how long it takes on CI's typical runner."""
+    reference = Reference(runs=[TYPICAL_REFERENCE * 1.5, TYPICAL_REFERENCE * 3, TYPICAL_REFERENCE])
+    assert reference.pace == pytest.approx(1.5)
+    assert reference.scaled(0.050) == pytest.approx(0.075)
 
 
 def test_the_benches_name_sqlites_version_beside_pythons() -> None:

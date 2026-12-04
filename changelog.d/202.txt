@@ -1,0 +1,3 @@
+- Changed: the j/k step benchmark bounds its slowest step at 50 ms and its median at 8 ms on CI's typical runner, scaled by a reference timed beside them (#202)
+- Added: the benchmarks' tooling times a fixed reference, Textual laying out a made message's text, for a bench to scale a bound to its runner (#202)
+- Changed: docs/PLAN.md §6.1 says what the step benchmark bounds, and how its bounds are scaled to the runner (#202)
