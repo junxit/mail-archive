@@ -1,8 +1,8 @@
 """Isolation for every test: an in-memory keychain, and a throwaway home, config and data dir.
 
 Nothing in the suite may touch the real keychain, ``~/.config``, the app data dir or the vault,
-or depend on the machine's own ``/etc/fstab``; nor ask the real ISPDB, autoconfig servers or
-DNS for a domain's servers (#34, D14).
+or depend on the machine's own ``/etc/fstab``, or on whether pytest's standard input is a
+terminal; nor ask the real ISPDB, autoconfig servers or DNS for a domain's servers (#34, D14).
 
 It also lets through the one warning that isn't ours: see :func:`pytest_sessionfinish`.
 """
@@ -26,6 +26,7 @@ import pytest
 from keyring.backend import KeyringBackend
 from keyring.errors import PasswordDeleteError
 
+from mail_archive import cli
 from mail_archive.core import vault
 
 if TYPE_CHECKING:
@@ -161,6 +162,15 @@ def no_lookups(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
     monkeypatch.setattr(dns.resolver, "Resolver", Refused)
     yield reached
     assert reached == [], "a test reached the network to look a server up"
+
+
+@pytest.fixture(autouse=True)
+def terminal_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Have a run that opens the TUI find a terminal on its standard input, as in a terminal
+    window, whatever pytest's own is: so a test that opens it through ``main()`` passes in CI
+    too, whose standard input isn't one (#137). The check itself is tested by real runs, in
+    processes of their own, each with a real standard input."""
+    monkeypatch.setattr(cli, "_reads_a_terminal", lambda: True)
 
 
 # Tells which of two fake mounts, a drive's or a bind's, was mounted first.

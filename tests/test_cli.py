@@ -110,6 +110,22 @@ def test_a_tui_an_error_stopped_exits_with_its_return_code(monkeypatch: pytest.M
     assert main([]) == 1
 
 
+def test_without_a_terminal_no_tui_opens_and_nothing_is_made(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """On your own mail too, a standard input that isn't a terminal opens no TUI, and the run
+    makes nothing, its logs included: it says why, and exits with 2 (#137). The demo's real
+    runs, in tests/test_cli_demo.py, have each standard input for real."""
+    opened: list[object] = []
+    monkeypatch.setattr("mail_archive.tui.app.MailArchiveApp.run", lambda app: opened.append(app))
+    monkeypatch.setattr("mail_archive.cli._reads_a_terminal", lambda: False)
+    assert main([]) == 2
+    error = "mail-archive: error: the TUI needs a terminal to read keys from"
+    assert capsys.readouterr().err.startswith(error)
+    assert opened == []
+    assert not data_dir().exists()
+
+
 def test_add_list_remove_with_a_preset(
     typed_password: list[str], memory_keyring: MemoryKeyring, capsys: pytest.CaptureFixture[str]
 ) -> None:

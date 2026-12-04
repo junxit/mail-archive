@@ -847,6 +847,116 @@ def test_a_terminal_gone_without_a_sighup_ends_the_tui(
     assert list(tmp.iterdir()) == []
 
 
+# A terminal to read keys from (#137).
+
+#: What a run that is to open the TUI says when its standard input isn't a terminal.
+NO_TERMINAL = (
+    "mail-archive: error: the TUI needs a terminal to read keys from, and the standard input "
+    "isn't one; commands such as mail-archive sync don't need one\n"
+)
+
+
+def no_stdin() -> None:
+    """In a child, before it runs: no standard input at all, as ``<&-`` leaves it."""
+    os.close(0)
+
+
+@pytest.mark.parametrize(
+    ("stdin", "prepare"),
+    [(subprocess.DEVNULL, None), (subprocess.PIPE, None), (subprocess.DEVNULL, no_stdin)],
+    ids=["dev-null", "pipe", "none"],
+)
+def test_without_a_terminal_the_tui_starts_nothing(
+    tmp_path: Path, stdin: int, prepare: Callable[[], None] | None
+) -> None:
+    """Textual reads the TUI's keys from the standard input. Given one that isn't a terminal,
+    as ``< /dev/null`` or the end of a pipe gives it, its input thread would find the input's
+    end and spin on it at full CPU, and no key could reach the app. So ``mail-archive --demo``
+    refuses at once: it makes no demo, which takes seconds, says why on one line, and exits
+    with 2, as a usage error does, without drawing the screen, and leaves nothing in the
+    temporary directory. With no standard input at all, as ``<&-`` leaves it, Textual couldn't
+    start, and the run refuses the same way. The real run, on each standard input.
+    """
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    result = subprocess.run(  # noqa: S603 - runs this interpreter's own package
+        [sys.executable, "-m", "mail_archive", "--demo"],
+        cwd=ROOT,
+        env={**os.environ, "TMPDIR": str(tmp)},
+        stdin=stdin,  # A pipe's other end closes at once: the input ends, as /dev/null's does.
+        capture_output=True,
+        text=True,
+        timeout=60,  # Rather than spin for ever, if the TUI starts.
+        preexec_fn=prepare,
+    )
+    assert result.returncode == 2, result.stderr
+    assert result.stderr == NO_TERMINAL  # Without the DEMO notice: nothing was made or drawn.
+    assert result.stdout == ""
+    assert list(tmp.iterdir()) == []
+
+
+def test_with_a_terminal_the_tui_starts_as_before(tmp_path: Path) -> None:
+    """With a terminal for its standard input, here a pseudo-terminal, the real TUI starts as
+    it did before the check (#137): it comes up, quits on q with status 0, putting the
+    terminal back, and the demo's directory goes."""
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    controller, terminal = pty.openpty()
+    fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    process = subprocess.Popen(  # noqa: S603 - runs this interpreter's own package
+        [sys.executable, "-m", "mail_archive", *TINY],
+        cwd=ROOT,
+        env={**os.environ, "TMPDIR": str(tmp), "TERM": "xterm-256color"},
+        stdin=terminal,
+        stdout=terminal,
+        stderr=terminal,
+        start_new_session=True,
+        preexec_fn=default_signals,
+    )
+    os.close(terminal)
+    shown = bytearray()
+    try:
+        deadline = time.monotonic() + 60
+        while b"on backup drive" not in shown:  # The status bar's legend: it's up.
+            assert process.poll() is None, shown.decode(errors="replace")
+            assert time.monotonic() < deadline, "the TUI never came up"
+            shown += read_some(controller)
+        os.write(controller, b"q")
+        deadline = time.monotonic() + 30
+        while process.poll() is None:  # Read on, so that its output never blocks it.
+            assert time.monotonic() < deadline, "the TUI didn't quit on q"
+            shown += read_some(controller)
+        shown += read_some(controller)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        os.close(controller)
+    assert process.returncode == 0, shown.decode(errors="replace")
+    assert b"\x1b[?1049l" in shown  # Textual left the alternate screen: the terminal is back.
+    assert list(tmp.iterdir()) == []
+
+
+def test_a_command_runs_without_a_terminal(tmp_path: Path) -> None:
+    """Only the TUI needs a terminal: a command, such as search, runs with ``/dev/null`` for
+    its standard input, as from a script or a scheduled job (#137). The real run."""
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    result = subprocess.run(  # noqa: S603 - runs this interpreter's own package
+        [sys.executable, "-m", "mail_archive", *TINY, "search", "state:vault"],
+        cwd=ROOT,
+        env={**os.environ, "TMPDIR": str(tmp)},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    hits = result.stdout.splitlines()
+    assert hits and all("  ▣  " in hit for hit in hits)
+    assert list(tmp.iterdir()) == []
+
+
 # Usage.
 
 

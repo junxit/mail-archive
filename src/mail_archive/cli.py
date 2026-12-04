@@ -588,6 +588,9 @@ def _query_after_dashes(argv: Sequence[str], parser: argparse.ArgumentParser) ->
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line: a command, or the TUI when there is none.
 
+    The TUI needs a terminal for the standard input, where it reads its keys: without one, the
+    run makes nothing, a demo included, and exits with 2, as a usage error does (#137).
+
     Args:
         argv: Arguments to parse instead of ``sys.argv[1:]``.
 
@@ -599,6 +602,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.demo and (args.demo_size is not None or args.demo_seed is not None):
         parser.error("--demo-size and --demo-seed need --demo")
     try:
+        if args.command is None and not _reads_a_terminal():
+            # Before the run makes anything, such as the demo, which takes seconds.
+            raise _UsageError(
+                "the TUI needs a terminal to read keys from, and the standard input isn't one; "
+                "commands such as mail-archive sync don't need one"
+            )
         with _backends(args) as backends:
             if args.command is None:
                 return _open_tui(backends)
@@ -758,6 +767,18 @@ def _open_tui(backends: Backends) -> int:
     if app.signalled is not None:  # Textual has restored the terminal by now.
         raise _Signalled(app.signalled)
     return app.return_code or 0
+
+
+def _reads_a_terminal() -> bool:
+    """Whether the standard input, where Textual reads the TUI's keys, is a terminal (#137).
+
+    Any other, such as ``/dev/null`` or a pipe, gives the TUI no keys, and once it ends,
+    Textual's input thread would spin on its end at full CPU, as on a terminal gone without a
+    hangup (:mod:`~mail_archive.tui.hangup`). With none at all, as ``<&-`` leaves a run,
+    Textual couldn't start.
+    """
+    stdin = sys.__stdin__
+    return stdin is not None and stdin.isatty()
 
 
 def _load(backends: Backends, *, check_vault: bool = True) -> Config:

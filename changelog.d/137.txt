@@ -1,0 +1,3 @@
+- Fixed: without a terminal for its standard input, `mail-archive` starts no TUI and no demo, but says why and exits with 2, rather than spin at full CPU (#137)
+- Changed: in-process tests have the TUI's check find a terminal, whatever pytest's standard input is, so those that open the TUI through `main()` pass in CI (#137)
+- Changed: README.md and docs/PLAN.md §8 say that the TUI needs a terminal to read keys from, and that the commands run with any standard input (#137)

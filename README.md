@@ -445,7 +445,10 @@ under The config file, below; `open_link`'s keys open link 1, 2 and so on, in th
 `open_link = "f1, f2"` makes `f1` open the first link. The TUI ends on SIGTERM and SIGHUP too,
 closing the window included, once it has put the terminal back; an archive or sync stops at
 its next step first. A terminal that goes away without a SIGHUP, as one the TUI isn't in the
-session of, ends it the same way, and the run then ends by SIGHUP.
+session of, ends it the same way, and the run then ends by SIGHUP. The TUI needs a terminal to
+read keys from: with any other standard input, as `mail-archive < /dev/null` or the end of a
+pipe gives it, or with none, it starts nothing, a demo included, says so on one line, and exits
+with 2. The commands run with any standard input.
 
 Accounts:
 
