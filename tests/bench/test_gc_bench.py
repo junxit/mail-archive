@@ -46,8 +46,9 @@ TICKETS = ("start", "open", "left")
 #: took 1.3 to 1.8 times as long as on others of their kind. The share held: 0.28 to 0.35 on
 #: those four, and 0.09 to 0.59 over all 163, set by the kind of runner more than by its load
 #: (0.09 to 0.23 on the fastest, 0.21 to 0.59 on the typical ones). Losing #115's freeze puts
-#: it at about 1, since the app then walks what the untuned one does: 0.99 to 1.19 on a Mac.
-#: 0.75 leaves room on both sides.
+#: it at about 1, since the app then walks what the untuned one does: 0.97 and 1.05 on a
+#: typical CI runner, 0.99 to 1.19 on a Mac. 0.75 is 1.27 times the most seen, and a lost
+#: freeze about 1.33 times 0.75.
 SHARE = 0.75
 
 #: The most of the app as it was before #115 that a full collection may take once the long

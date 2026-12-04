@@ -93,10 +93,10 @@ LOOKUP_LIMIT = 1.0
 BATCH_LIMIT = 0.500
 
 #: How long the plan's process of its own may run, in seconds, before it is killed and the
-#: bench fails saying so (:func:`~tests.bench.tooling.run_apart`). It ran 0.6 s on a Mac, the
-#: plan holding the lock for 0.48 s of it, and on CI's runners the plan holds it 0.41 to
-#: 0.78 s. A plan that hangs fails the bench well within its job's 20 minutes, rather than
-#: after run_apart()'s 600 s (#240).
+#: bench fails saying so (:func:`~tests.bench.tooling.run_apart`). It ran 0.6 s on a Mac and
+#: on a typical CI runner, the plan holding the lock for 0.48 and 0.51 s of it, and on CI's
+#: runners the plan holds it 0.41 to 0.78 s. A plan that hangs fails the bench well within its
+#: job's 20 minutes, rather than after run_apart()'s 600 s (#240).
 PLAN_TIMEOUT = 30.0
 
 #: Where the functions that run a transaction for its caller live, which :func:`caller` skips.
