@@ -663,8 +663,9 @@ async def test_a_login_mail_archive_cant_send_is_said_to_be_the_servers_configur
     one that disables LOGIN without it, get nothing of work's login. The note says so once: the
     server's configuration is in the way, not a wrong password, what it would have to offer, and
     that ctrl+r tries again; never that a changed password mends it. The status bar says work
-    can't be logged in to, the key hints beside it at 120 columns; the reader and the archive
-    say why; and the syncs on their own don't try the login again (#153)."""
+    can't be logged in to, the key hints beside it at 120 columns; what the reader and the
+    archive say of work names the server's configuration too; and the syncs on their own don't
+    try the login again (#153)."""
     logins = Logins(demo)
     logins.passwords["work"] = password
     app = live_app(demo, backends=logins.backends())
@@ -680,7 +681,7 @@ async def test_a_login_mail_archive_cant_send_is_said_to_be_the_servers_configur
         await settle(pilot)
         assert logins.tried("work") == [password]
         assert cant_send(app) == [f"Work: {error}. {NOT_OFFERED_THEN}"]
-        assert refusals(app) == [] and not [one for one in notes(app) if "changes" in one]
+        assert refusals(app) == [] and not [one for one in notes(app) if "password changes" in one]
         assert status.live_warning
         assert shown(app, "Work: can't log in") == 1 and shown(app, "q quit") == 1
         assert app.logins.problem("work") == WORK_NOT_OFFERED
@@ -738,6 +739,7 @@ async def test_the_status_bar_tells_a_login_mail_archive_cant_send_from_a_refuse
         del logins.not_offered["work"]  # As once work's server offers AUTH=PLAIN.
         await pilot.press("ctrl+r")
         await until(lambda: status.live == "Personal: login refused", "personal's note alone")
+        await until(lambda: "sync" not in app.jobs, "ctrl+r's sync")
         assert app.logins.refused.needs("personal") is None
 
 
@@ -749,8 +751,8 @@ def test_a_snapshot_of_each_kind_of_refusal(
     whose: str,
 ) -> None:
     """Snapshots: work's login one mail-archive can't send, as its server disables LOGIN without
-    AUTH=PLAIN; and one its server refused. Each shows in the status bar's note, the
-    notification, and, where the reader shows work's mail on the server, its words (#153)."""
+    AUTH=PLAIN; and one its server refused. Each shows in the status bar's note, beside the key
+    hints, and in the notification (#153)."""
     logins = Logins(demo, refused="work" if whose == "server" else None)
     app = live_app(demo, backends=logins.backends())
     said = "Work: login refused"
