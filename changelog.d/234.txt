@@ -1,0 +1,4 @@
+- Added: `sync_account()`, `link_by_bytes()` and `run_archive()` refuse a session that can write with a `TypeError`, before they send or write anything (D9) (#234)
+- Added: a watcher whose login, its own or a borrowing sweep's, returns a session that can write closes it unused, hands the sweep the error, and ends (#234)
+- Added: a test that a real run's backends hand out `cli.open_session` as `open_session`, and that its session can't write, by value (#234)
+- Changed: docs/PLAN.md §5.6 says sync, archive and the watchers also refuse a writable session at run time (#234)

@@ -105,7 +105,12 @@ from enum import StrEnum
 
 from mail_archive.core.bin import RemovedMail, drop_removals, removed_mail
 from mail_archive.core.db import transaction
-from mail_archive.core.imap import ImapCommandError, ImapConnectionError, ImapSession
+from mail_archive.core.imap import (
+    ImapCommandError,
+    ImapConnectionError,
+    ImapSession,
+    refuse_writable,
+)
 from mail_archive.core.models import RawMessage
 from mail_archive.core.text import safe_line
 from mail_archive.core.vault import (
@@ -1475,6 +1480,8 @@ def run_archive(
         What the run did.
 
     Raises:
+        TypeError: If the session can write (:func:`~mail_archive.core.imap.refuse_writable`):
+            then nothing is sent, and neither the vault nor ``vault.db`` is touched.
         ValueError: If the plan has no job, ``vault.db`` doesn't record its job as an active
             archive job, or a batch limit is below 1.
         VaultGone: If the vault's directory is gone; also when that is why ``vault.db`` can't
@@ -1482,6 +1489,7 @@ def run_archive(
         OSError: If the vault can't be written at all, as when its disk is full or read-only.
         sqlite3.Error: If ``vault.db`` can't be written otherwise.
     """
+    refuse_writable(session, "an archive")
     if plan.job is None:
         raise ValueError("the plan has no job: there was nothing to archive")
     try:

@@ -127,7 +127,13 @@ from pathlib import Path
 from mail_archive.core import conversations
 from mail_archive.core.db import transaction
 from mail_archive.core.identity import message_identity, normalize_address, normalize_message_id
-from mail_archive.core.imap import ImapCommandError, ImapConnectionError, ImapError, ImapSession
+from mail_archive.core.imap import (
+    ImapCommandError,
+    ImapConnectionError,
+    ImapError,
+    ImapSession,
+    refuse_writable,
+)
 from mail_archive.core.locks import hold_lock
 from mail_archive.core.models import (
     Address,
@@ -404,7 +410,7 @@ def sync_account(
     :attr:`AccountResult.error`.
 
     Args:
-        session: A logged-in session on the account's server.
+        session: A logged-in, read-only session on the account's server.
         cache: The cache, from :func:`mail_archive.core.db.connect` with the ``CACHE`` schema.
         account: The account id.
         folder: Sync only this folder, which never completes an account sweep. None sweeps
@@ -424,9 +430,12 @@ def sync_account(
         What the sync did, folder by folder, and whether it completed an account sweep.
 
     Raises:
+        TypeError: If the session can write (:func:`~mail_archive.core.imap.refuse_writable`):
+            then nothing is sent, and the cache isn't touched.
         ValueError: If ``batch_size`` is below 1.
         sqlite3.Error: If the cache can't be written.
     """
+    refuse_writable(session, "sync")
     if batch_size < 1:
         raise ValueError(f"the batch size must be at least 1, not {batch_size}")
     return _AccountSync(session, cache, account, progress, batch_size, clock, flags_changed).run(

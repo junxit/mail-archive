@@ -1046,7 +1046,12 @@ name: the fetched bytes matched only the sha256 its row records.
 **Phase 2's writes (#9).** The TUI's `U`, `s`, `m`, `#` and `u`, and `\Seen` on open (D21), go
 through `WritableSession`, a separate protocol with a separate factory
 (`imap_adapter.connect_writable`, `Backends.open_writable_session`), so sync and archive, which
-take an `ImapSession`, can't reach one: nothing automatic writes. Its connection has the same
+take an `ImapSession`, can't reach one: nothing automatic writes. Should one reach them anyway,
+they refuse it at run time too, before they send or write anything (`imap.refuse_writable()`):
+`sync_account()`, `link_by_bytes()` and `run_archive()` raise a `TypeError`, and a watcher whose
+login returns one, its own or a borrowing sweep's, closes it unused, hands the sweep the error,
+and ends (#234). A session counts as writable when it has any method `WritableSession` adds, even
+through a wrapper that passes calls on. A writable session's connection has the same
 wire guard with a second allowlist (`imap_guard.WRITE_COMMANDS`): a read-write `SELECT`,
 `APPEND`, `UID STORE`, `UID MOVE`, `UID COPY` and `UID EXPUNGE`, and nothing else. A plain
 `EXPUNGE`, `CLOSE`, which expunges a folder as it closes, and `STORE`, `COPY` or `MOVE` by
@@ -1062,7 +1067,9 @@ reader's foreground connection run in, and those that choose their sessions' ope
 name they build at run time. Wherever under `src/` sync, archive or a watcher starts, `cli.py`
 included, no argument reaches a write, nor does any hook it is handed, such as sync's
 `flags_changed`. On the demo, the sessions the watchers and the foreground connection open are
-checked by value too. Its docstring says what it can't see. The writable connection's two
+checked by value too, and so are a real run's: its backends hand out `cli.open_session` as
+`open_session`, whose session can't write, with the adapter's factories stood in for. Its
+docstring says what it can't see. The writable connection's two
 classes are in `tests/core/test_no_unguarded_io.py`'s policy, each with its reason.
 
 `core/writes.py` holds the operations. A flag change writes the new flags to the header cache
