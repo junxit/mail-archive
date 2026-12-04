@@ -1,0 +1,4 @@
+- Fixed: a view opened over All Inboxes is kept with them, `view:<id> over all_inboxes`, so `Esc` gives them back after a restart, not the last folder (#225)
+- Fixed: `Esc` from a view or a search with no folder under it shows the list as the TUI does at the start with none, not the view's rows, name and header (#225)
+- Fixed: with nothing under a view or a search, `Esc` opens the first folder a sync has listed since, as the TUI does on its own, rather than keep the rows (#225)
+- Changed: README.md ("Where you left it") and docs/PLAN.md (§6.1) say what `Esc` gives back from a view after a restart, and with nothing under it (#225)
