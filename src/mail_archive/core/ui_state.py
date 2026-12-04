@@ -3,9 +3,10 @@
 What the TUI was left showing, so that the next launch opens on it: the scope switch; the last
 folder of each account (#12), ``last_folder:<account id>``, and the account last used,
 ``last_account``, whose folder the TUI opens in; All Inboxes or a saved view, when the TUI was
-left in either (#132), ``left_in``, which opening a folder takes away; Explorer's mode and
-position in each folder (#11), ``explorer:<account id>:<folder>``, as JSON
-(:class:`~mail_archive.core.explorer.Position`); and, as later tickets add them, pane sizes.
+left in either (#132), and All Inboxes under a view opened over them (#225), ``left_in``, which
+opening a folder takes away; Explorer's mode and position in each folder (#11),
+``explorer:<account id>:<folder>``, as JSON (:class:`~mail_archive.core.explorer.Position`);
+and, as later tickets add them, pane sizes.
 Each entry is a key and a text value, one row per key (cache migration 0006).
 
 Losing it is harmless, as ``cache.db`` is disposable (D8): an entry that is missing, or holds a
@@ -36,8 +37,9 @@ LAST_ACCOUNT = "last_account"
 LAST_FOLDER = "last_folder:"
 
 #: The key of where the TUI was left when that wasn't a folder (#132): All Inboxes, as
-#: :data:`ALL_INBOXES`, or a saved view, as :data:`VIEW` and the view's id. With none, the TUI
-#: opens in the last account's last folder.
+#: :data:`ALL_INBOXES`, or a saved view, as :data:`VIEW` and the view's id, then :data:`OVER`
+#: and :data:`ALL_INBOXES` when it was opened over them (#225). With none, the TUI opens in the
+#: last account's last folder.
 LEFT_IN = "left_in"
 
 #: :data:`LEFT_IN`'s value for All Inboxes.
@@ -46,6 +48,16 @@ ALL_INBOXES = "all_inboxes"
 #: Before a saved view's id, :data:`LEFT_IN`'s value for that view: only its id, since views are
 #: vault data (D19), so that renaming one can't leave a stale name here.
 VIEW = "view:"
+
+#: Between a view's id and :data:`ALL_INBOXES`, for a view opened over All Inboxes (#225), so
+#: that ``Esc`` gives them back after a restart as before one: ``view:3 over all_inboxes``. A
+#: view kept without it, as #132's release kept every one, has the last folder under it.
+OVER = " over "
+
+#: Where the TUI was left when that wasn't a folder, as :func:`left_in` reads it: All Inboxes, as
+#: :data:`ALL_INBOXES`; a view's id, for a view with the last folder under it; or a view's id and
+#: :data:`ALL_INBOXES`, for a view opened over All Inboxes (#225).
+type Left = str | int | tuple[int, str]
 
 #: Before an account's id, a colon and a folder's name, the key of Explorer's position in that
 #: folder. Account ids hold no colon (D7), so the first after this names the folder.
@@ -163,16 +175,19 @@ def keep_folder(cache: sqlite3.Connection, account: str, folder: str) -> None:
     put(cache, LAST_ACCOUNT, account)
 
 
-def left_in(cache: sqlite3.Connection) -> str | int | None:
-    """Read where the TUI was left, when that was All Inboxes or a saved view (#132).
+def left_in(cache: sqlite3.Connection) -> Left | None:
+    """Read where the TUI was left, when that was All Inboxes or a saved view (#132), and what
+    a view was opened over (#225).
 
     Args:
         cache: A connection to ``cache.db``.
 
     Returns:
-        :data:`ALL_INBOXES`, or the view's id; None for the last folder: when none is kept, as
-        once a folder was opened, or the value kept isn't one this app writes. A view gone
-        since is the caller's to pass over.
+        :data:`ALL_INBOXES`; the view's id, for a view with the last folder under it, as #132's
+        release kept every view; or the view's id and :data:`ALL_INBOXES`, for a view opened
+        over All Inboxes. None for the last folder: when none is kept, as once a folder was
+        opened, or the value kept isn't one this app writes. A view gone since is the caller's
+        to pass over.
 
     Raises:
         sqlite3.Error: If the table can't be read.
@@ -182,24 +197,31 @@ def left_in(cache: sqlite3.Connection) -> str | int | None:
         return ALL_INBOXES
     if value is None or not value.startswith(VIEW):
         return None
-    digits = value.removeprefix(VIEW)
+    digits, over, under = value.removeprefix(VIEW).partition(OVER)
+    if over and under != ALL_INBOXES:
+        return None
     try:
         view = int(digits)
     except ValueError:
         return None
     # int() also takes signs, spaces, underscores and other scripts' digits; a view's id is
     # written as plain digits, from 1.
-    return view if view > 0 and str(view) == digits else None
+    if view <= 0 or str(view) != digits:
+        return None
+    return (view, ALL_INBOXES) if over else view
 
 
-def keep_left_in(cache: sqlite3.Connection, left: str | int | None) -> None:
+def keep_left_in(cache: sqlite3.Connection, left: Left | None) -> None:
     """Keep where the TUI is left, for the next launch, when that is All Inboxes or a saved
-    view; or take it away, as once a folder opens, so that the TUI opens in the last folder.
-    Either is one statement in autocommit mode, as :func:`put` is.
+    view, with All Inboxes when the view was opened over them (#225); or take it away, as once
+    a folder opens, so that the TUI opens in the last folder. Either is one statement in
+    autocommit mode, as :func:`put` is.
 
     Args:
         cache: A connection to ``cache.db``, in autocommit mode.
-        left: :data:`ALL_INBOXES`, or the view's id; None for the last folder.
+        left: :data:`ALL_INBOXES`; a view's id, for a view with the last folder under it; or a
+            view's id and :data:`ALL_INBOXES`, for a view opened over All Inboxes. None for the
+            last folder.
 
     Raises:
         sqlite3.Error: If it can't be written.
@@ -208,6 +230,9 @@ def keep_left_in(cache: sqlite3.Connection, left: str | int | None) -> None:
         cache.execute("DELETE FROM ui_state WHERE key = ?", (LEFT_IN,))
     elif left == ALL_INBOXES:
         put(cache, LEFT_IN, ALL_INBOXES)
+    elif isinstance(left, tuple):
+        view, under = left
+        put(cache, LEFT_IN, f"{VIEW}{view}{OVER}{under}")
     else:
         put(cache, LEFT_IN, f"{VIEW}{left}")
 

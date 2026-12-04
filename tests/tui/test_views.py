@@ -5,7 +5,9 @@ All Inboxes lists every account's INBOX as one, each row marked in its account's
 app comes back to the folder it was left in, and each account's row to its last folder, kept in
 ``cache.db``'s ``ui_state`` (D19); saved views, kept in ``vault.db``, run through the search
 engine, run again after a sync, and survive a restart. Left in All Inboxes or a view, the app
-opens there again (#132), and in the last folder when the view is gone.
+opens there again (#132), with All Inboxes under a view opened over them (#225), and in the
+last folder when the view is gone. With nothing under a view or a search, Esc shows the list
+as it is with no folder (#225).
 """
 
 import sqlite3
@@ -16,6 +18,7 @@ from typing import Any
 
 import pytest
 from rich.segment import Segment
+from textual.pilot import Pilot
 from textual.widgets import Button, Input
 
 from mail_archive.core import listing, ui_state, views
@@ -27,7 +30,9 @@ from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui import app as app_module
 from mail_archive.tui.app import SEARCH_LIMIT, MailArchiveApp
 from mail_archive.tui.screens.view import ViewScreen
+from mail_archive.tui.widgets.list_header import ListHeader
 from mail_archive.tui.widgets.message_list import PAGE_ROWS, ROW_HEIGHT, MessageList
+from mail_archive.tui.widgets.reader import ReaderPane
 from mail_archive.tui.widgets.sidebar import AllInboxes, Sidebar
 from tests.messages import note
 from tests.tui.helpers import NOW, SIZE, app_on, screen_text, settle
@@ -506,8 +511,8 @@ async def test_esc_or_explorer_from_a_view_leaves_the_tui_where_it_goes_back_to(
     demo_mailbox: DemoMailbox,
 ) -> None:
     """Esc from a view gives back the folder or All Inboxes under it, which is then where the
-    TUI is left; so does v, which shows the folder in Explorer. Started in a view, Esc gives
-    back the last folder."""
+    TUI is left; so does v, which shows the folder in Explorer. Started in a view opened over a
+    folder, kept as #132's release kept it, Esc gives back that folder, the last."""
     app = app_on(demo_mailbox)
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot)
@@ -526,14 +531,17 @@ async def test_esc_or_explorer_from_a_view_leaves_the_tui_where_it_goes_back_to(
         await settle(pilot)
         sidebar.move_cursor(sidebar._view_nodes[starred])
         await settle(pilot)
-        assert dict(kept(demo_mailbox))["left_in"] == f"view:{starred}"
+        assert dict(kept(demo_mailbox))["left_in"] == f"view:{starred} over all_inboxes"
         await pilot.press("escape")
         await settle(pilot)
         assert app._view_shown() is None and isinstance(app.folder, AllInboxes)
         assert dict(kept(demo_mailbox))["left_in"] == "all_inboxes"
         await pilot.press("h")
-        sidebar.move_cursor(sidebar._view_nodes[starred])  # Left in the view.
+        sidebar.move_cursor(sidebar._folder_nodes["work", "Sent"])
         await settle(pilot)
+        sidebar.move_cursor(sidebar._view_nodes[starred])  # Left in the view, over the folder.
+        await settle(pilot)
+    assert dict(kept(demo_mailbox))["left_in"] == f"view:{starred}"
 
     again = app_on(demo_mailbox)
     async with again.run_test(size=SIZE) as pilot:
@@ -706,3 +714,142 @@ async def test_left_in_a_view_the_screen_is_painted_while_its_search_runs(
     finally:
         go_on.set()
     assert threads and all(thread is not threading.main_thread() for thread in threads)
+
+
+# --- What is under a view, and Esc with nothing under it (#225) ------------------------------
+
+
+async def test_a_view_opened_over_all_inboxes_gives_them_back_on_esc_after_a_restart(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """A view opened over All Inboxes is kept with them: the next launch over the same cache.db
+    runs it with All Inboxes under it, not the last folder, and says so, writing nothing; Esc
+    gives them back, as before the restart, and they are then where the TUI is left."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        starred = view_named(app, "Starred")
+        sidebar = app.query_one(Sidebar)
+        await pilot.press("h")
+        sidebar.move_cursor(sidebar._folder_nodes["work", "Sent"])  # The last folder.
+        await settle(pilot)
+        await pilot.press("g", "a", "h")
+        await settle(pilot)
+        sidebar.move_cursor(sidebar._view_nodes[starred])
+        await settle(pilot)
+        assert app._view_shown() is not None and isinstance(app.folder, AllInboxes)
+    assert dict(kept(demo_mailbox))["left_in"] == f"view:{starred} over all_inboxes"
+
+    again = app_on(demo_mailbox)
+    async with again.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        view = again._view_shown()
+        assert view is not None and view.id == starred
+        found = finds(demo_mailbox, again, "is:starred")
+        assert found and shown_rows(again.query_one(MessageList), len(found)) == found
+        assert isinstance(again.folder, AllInboxes)  # What Esc gives back.
+        assert "back to All Inboxes" in "\n".join(screen_text(again))
+        assert dict(kept(demo_mailbox))["left_in"] == f"view:{starred} over all_inboxes"
+        await pilot.press("escape")
+        await settle(pilot)
+        inboxes = again.folder
+        assert again._view_shown() is None and isinstance(inboxes, AllInboxes)
+        assert again.query_one("#list-pane").border_title == "All Inboxes"
+        with reading(demo_mailbox) as cache:
+            wanted = listing.page(
+                cache, inboxes.source, again.scope, limit=PAGE_ROWS, conversations=True
+            )
+        assert wanted and shown_rows(again.query_one(MessageList), len(wanted)) == wanted
+        sidebar = again.query_one(Sidebar)
+        assert sidebar.cursor_node is sidebar._inboxes_node
+    assert dict(kept(demo_mailbox))["left_in"] == "all_inboxes"
+
+
+def list_pane(app: MailArchiveApp) -> tuple[object, ...]:
+    """What the list's pane shows: how many rows, what the list says in their place, the title
+    above it, and the header's counts and note."""
+    messages = app.query_one(MessageList)
+    header = app.query_one(ListHeader)
+    title = app.query_one("#list-pane").border_title
+    return messages.rows, messages.note, title, header.header, header.note
+
+
+async def leaves_nothing_of_it(
+    pilot: Pilot[None], app: MailArchiveApp, with_no_folder: tuple[object, ...]
+) -> None:
+    """Check that a view or a search shows rows, with no folder under it; then that Esc leaves
+    none of them on screen, in the list or the reader, nor its query or what it found in the
+    header, and the list's pane as the start shows it with no folder."""
+    assert app._search is not None and app.folder is None
+    rows = shown_rows(app.query_one(MessageList), 5)
+    subjects = [row.subject[:12] for row in rows if row is not None and row.subject]
+    text = "\n".join(screen_text(app))
+    assert subjects and all(subject in text for subject in subjects)
+    assert "is:starred" in text and "found" in text
+    await pilot.press("escape")
+    await settle(pilot)
+    assert app._search is None and list_pane(app) == with_no_folder
+    assert app.query_one(ReaderPane).row is None
+    text = "\n".join(screen_text(app))
+    assert "Not synced yet" in text and "is:starred" not in text and "found" not in text
+    assert not [subject for subject in subjects if subject in text]
+
+
+async def test_with_no_folder_esc_from_a_view_or_a_search_shows_the_list_as_with_no_folder(
+    demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no folder at all, Esc from a view, and from a search, leaves nothing of either on
+    screen: the list shows as the start shows it with no folder, its note, title and header.
+    Here no account's folders are listed, as before a sync lists any, while the search engine
+    still finds the demo's mail, so that both show rows. The TUI starts in the view, kept as
+    #132's release kept it, with nothing to put under it."""
+    monkeypatch.setattr(listing, "account_folders", lambda cache, account: [])
+    first = app_on(demo_mailbox)
+    async with first.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        assert first.folder is None and first._view_shown() is None
+        with_no_folder = list_pane(first)
+        assert with_no_folder == (0, first._no_folder(), None, None, None)
+    with closing(cache_of(demo_mailbox)) as cache:
+        ui_state.keep_left_in(cache, view_id(demo_mailbox, "Starred"))
+
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        assert app._view_shown() is not None
+        await leaves_nothing_of_it(pilot, app, with_no_folder)
+        assert "left_in" not in dict(kept(demo_mailbox))
+        await pilot.press("slash", *"is:starred", "enter")
+        await settle(pilot)
+        assert app._view_shown() is None
+        await leaves_nothing_of_it(pilot, app, with_no_folder)
+
+
+async def test_esc_with_nothing_under_a_view_opens_the_first_folder_a_sync_has_listed_since(
+    demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A view opened with no folder under it stays as a sync lists the folders, still with
+    nothing under it; Esc then opens the first INBOX, as the TUI does on its own once the first
+    sync lists one, rather than say the mail isn't synced. Opened on its own, it isn't kept as
+    the account's last folder, and the view is no longer where the TUI is left."""
+    listed = listing.account_folders
+    monkeypatch.setattr(listing, "account_folders", lambda cache, account: [])
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        starred = view_named(app, "Starred")
+        sidebar = app.query_one(Sidebar)
+        await pilot.press("h")
+        sidebar.move_cursor(sidebar._view_nodes[starred])
+        await settle(pilot)
+        assert app._view_shown() is not None and app.folder is None
+        monkeypatch.setattr(listing, "account_folders", listed)  # As a sync lists them.
+        app.refresh_mail()
+        await settle(pilot)
+        assert app._view_shown() is not None and app.folder is None
+        await pilot.press("escape")
+        await settle(pilot)
+        assert app._view_shown() is None and folder_open(app) == ("personal", "INBOX")
+        assert sidebar.cursor_node is sidebar._folder_nodes["personal", "INBOX"]
+    state = dict(kept(demo_mailbox))
+    assert "left_in" not in state and "last_folder:personal" not in state

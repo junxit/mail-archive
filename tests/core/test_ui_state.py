@@ -97,6 +97,39 @@ def test_all_inboxes_or_a_view_left_in_is_read_back_until_a_folder_takes_it_away
     assert not cache.in_transaction
 
 
+def test_a_view_opened_over_all_inboxes_is_kept_with_them(cache: sqlite3.Connection) -> None:
+    """A view opened over All Inboxes is kept with them (#225), under the same key, in place of
+    what was kept before: read back as its id and All Inboxes, until a view opened over a folder,
+    All Inboxes alone, or a folder takes its place."""
+    ui_state.keep_left_in(cache, (12, ui_state.ALL_INBOXES))
+    assert ui_state.left_in(cache) == (12, ui_state.ALL_INBOXES)
+    assert ui_state.get(cache, "left_in") == "view:12 over all_inboxes"
+    ui_state.keep_left_in(cache, 7)
+    assert ui_state.left_in(cache) == 7
+    ui_state.keep_left_in(cache, (7, ui_state.ALL_INBOXES))
+    assert ui_state.left_in(cache) == (7, ui_state.ALL_INBOXES)
+    ui_state.keep_left_in(cache, ui_state.ALL_INBOXES)
+    assert ui_state.left_in(cache) == ui_state.ALL_INBOXES
+    ui_state.keep_left_in(cache, (7, ui_state.ALL_INBOXES))
+    ui_state.keep_left_in(cache, None)
+    assert ui_state.left_in(cache) is None
+    assert cache.execute("SELECT key FROM ui_state").fetchall() == []
+    assert not cache.in_transaction
+
+
+@pytest.mark.parametrize(
+    ("value", "read"),
+    [("all_inboxes", ui_state.ALL_INBOXES), ("view:12", 12), ("view:3", 3)],
+)
+def test_a_left_in_kept_by_132s_release_reads_as_it_did(
+    cache: sqlite3.Connection, value: str, read: str | int
+) -> None:
+    """What #132's release kept reads as it did: All Inboxes, or a view's id alone, which has
+    the last folder under it (#225)."""
+    ui_state.put(cache, "left_in", value)
+    assert ui_state.left_in(cache) == read
+
+
 @pytest.mark.parametrize(
     "value",
     [
@@ -120,6 +153,23 @@ def test_all_inboxes_or_a_view_left_in_is_read_back_until_a_folder_takes_it_away
         "view:" + "9" * 5000,  # Longer than int() reads.
         "View:3",
         "3",
+        # A view opened over All Inboxes, as this app writes it, but for one thing (#225).
+        "view:3 over",
+        "view:3 over ",
+        "view:3 over all_inboxes ",
+        "view:3 over All Inboxes",
+        "view:3 over INBOX",
+        "view:3 over view:4",
+        "view:3 over all_inboxes over all_inboxes",
+        "view:3  over all_inboxes",
+        "view:3 under all_inboxes",
+        "view:3over all_inboxes",
+        "view:03 over all_inboxes",
+        "view:0 over all_inboxes",
+        "view: over all_inboxes",
+        " over all_inboxes",
+        "all_inboxes over all_inboxes",
+        "all_inboxes view:3",
     ],
 )
 def test_a_left_in_value_this_app_doesnt_know_reads_as_none(
@@ -144,7 +194,7 @@ def test_a_table_that_cant_be_read_raises_for_the_caller(cache: sqlite3.Connecti
         ui_state.keep_folder(cache, "work", "INBOX")
     with pytest.raises(sqlite3.OperationalError):
         ui_state.left_in(cache)
-    for left in (ui_state.ALL_INBOXES, 3, None):
+    for left in (ui_state.ALL_INBOXES, 3, (3, ui_state.ALL_INBOXES), None):
         with pytest.raises(sqlite3.OperationalError):
             ui_state.keep_left_in(cache, left)
     with pytest.raises(sqlite3.OperationalError):

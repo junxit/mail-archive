@@ -177,11 +177,11 @@ The TUI:
   retired account). Its counts add the inboxes' up. Search results and saved views mark their
   messages the same way.
 - **Where you left it.** The TUI opens where you left it: All Inboxes, a saved view, which runs
-  again to show what it finds now, or else the last folder you opened. A view deleted since
-  opens that folder instead, and so does `Esc` from a view the TUI opened in. Moving the
-  sidebar's cursor onto an account's own row opens the folder you last used in that account,
-  the cursor staying on the row. All of this is kept in `cache.db` on this machine; with none
-  kept, the TUI opens the first INBOX.
+  again to show what it finds now, or else the last folder you opened. `Esc` from a view gives
+  back what you opened it over, All Inboxes or a folder, after a restart too. A view deleted
+  since opens the last folder instead. Moving the sidebar's cursor onto an account's own row
+  opens the folder you last used in that account, the cursor staying on the row. All of this is
+  kept in `cache.db` on this machine; with none kept, the TUI opens the first INBOX.
 - **Saved views** are named searches, listed under Views in the sidebar: the cursor on one
   shows what its query finds now, as a search does, and it runs again as mail comes in. You
   start with Needs reply (`is:needs-reply after:30d`), Starred (`is:starred`) and Attachments
