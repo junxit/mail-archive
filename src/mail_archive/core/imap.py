@@ -21,7 +21,8 @@ in :mod:`mail_archive.core.imap_guard` enforces this.
 
 **Writing** is :class:`WritableSession`, a separate protocol with its own factory (#9), so sync
 and archive, which take an :class:`ImapSession`, can't reach one (docs/decisions.md, D9,
-invariants 1 and 7).
+invariants 1 and 7). Should one reach them anyway, they refuse it at run time
+(:func:`refuse_writable`, #234).
 
 **Waiting for mail.** :meth:`ImapSession.idle` waits, with ``IDLE`` (RFC 2177), until the server
 reports a change to the open folder, and :meth:`ImapSession.abort` lets another thread end a
@@ -45,7 +46,7 @@ import re
 from collections.abc import Callable, Iterable, Iterator
 from datetime import UTC, datetime, timedelta, timezone
 from types import TracebackType
-from typing import NamedTuple, Protocol, Self, runtime_checkable
+from typing import NamedTuple, Protocol, Self, get_protocol_members, runtime_checkable
 
 from mail_archive.core.models import (
     AppendResult,
@@ -415,7 +416,7 @@ class WritableSession(ImapSession, Protocol):
     (:func:`mail_archive.core.imap_adapter.connect_writable`,
     :meth:`mail_archive.demo.fake_server.FakeImapServer.connect_writable`), so sync and archive,
     which take an :class:`ImapSession`, never get one: nothing automatic can write (D9,
-    invariant 1).
+    invariant 1). They refuse one that reaches them anyway (:func:`refuse_writable`).
 
     **What it offers, and nothing more:** a read-write :meth:`select`, :meth:`store_flags`,
     :meth:`store_labels` on Gmail, :meth:`move` and :meth:`append`. Every write names UIDs, so
@@ -564,6 +565,40 @@ class WritableSession(ImapSession, Protocol):
             :data:`NO_UIDPLUS` when the server offers neither MOVE nor UIDPLUS, else None.
         """
         ...
+
+
+# What a WritableSession adds to an ImapSession: the writes, and why_no_move(). A read-only
+# session has none of them.
+_WRITES = get_protocol_members(WritableSession) - get_protocol_members(ImapSession)
+
+
+def refuse_writable(session: ImapSession, what: str) -> None:
+    """Refuse a session that can write, where only a read-only one may go (D9, invariants 1
+    and 7).
+
+    Sync, archive, a link by bytes and each account's watcher take an :class:`ImapSession`,
+    which a :class:`WritableSession` is too, so neither their signatures nor the tripwire in
+    ``tests/core/test_read_only_sessions.py``, which reads names rather than values, can keep
+    one out. Each calls this before it sends or writes anything.
+
+    A session can write when it has any of the methods :class:`WritableSession` adds, however
+    it has them: its class's own, or through a wrapper whose ``__getattr__`` passes them on,
+    which ``isinstance(session, WritableSession)`` alone would miss, since it looks each one up
+    statically. A read-only session has none of them, so it always passes. Nothing is sent.
+
+    Args:
+        session: The session.
+        what: What takes it, for the message, such as ``"sync"``.
+
+    Raises:
+        TypeError: If the session can write. It is left open, for its owner to close.
+    """
+    if isinstance(session, WritableSession) or any(hasattr(session, name) for name in _WRITES):
+        raise TypeError(
+            f"{what} takes only a read-only session, and was handed a "
+            f"{type(session).__name__}, which can write: open it with open_session, never "
+            "open_writable_session (D9)"
+        )
 
 
 # What an APPEND's message may not hold: a line break that isn't a CRLF. A server counts the

@@ -51,7 +51,10 @@ isn't shown until the next complete sweep (D9, invariant 3). Its event says so
 (:attr:`FolderSynced.sweep_wanted`), for the caller to sweep soon.
 
 **Read-only.** Everything goes through the read-only session (D9, invariant 7), whose wire guard
-allows ``IDLE`` and the ``DONE`` that ends it.
+allows ``IDLE`` and the ``DONE`` that ends it. A session that can write, should an opener return
+one, for the watcher or for a sweep that borrows its connection, is refused before it is used
+(:func:`~mail_archive.core.imap.refuse_writable`): it is closed, the caller gets the
+``TypeError``, and the watching ends, saying why.
 
 Typical usage example, on a thread of the caller's:
 
@@ -79,6 +82,7 @@ from mail_archive.core.imap import (
     ImapError,
     ImapLoginError,
     ImapSession,
+    refuse_writable,
 )
 from mail_archive.core.models import SelectInfo
 from mail_archive.core.sync import (
@@ -234,7 +238,8 @@ class AccountWatcher:
             account: The account id.
             open_session: Logs in to the account's server, read-only. It raises
                 ``ImapError`` when it can't, one of ``no_password`` when the account's
-                password can't be had, and may raise others.
+                password can't be had, and may raise others. A session it returns that can
+                write is closed unused, and ends the watching.
             data_dir: The app data dir, which holds ``cache.db`` and the lock files.
             report: Told each event.
             no_password: What ``open_session`` raises when the account's password can't be
@@ -263,6 +268,9 @@ class AccountWatcher:
         self._waiting = 0
         self._lent = False  # Whether a sweep has had the connection since the watcher had it.
         self._stopping = False
+        # Why watching can't go on, once a login on any thread returned a session that can
+        # write: the watcher's thread then ends, saying so.
+        self._cant_watch: str | None = None
         # Whether the watcher will take the connection back after a sweep: true until it ends.
         self._running = True
         self._watching = False  # Whether it last reported Watching.
@@ -300,6 +308,8 @@ class AccountWatcher:
         Raises:
             SyncAlreadyRunning: If another sync holds the account's lock.
             ImapConnectionError: If the watcher is stopping, or a connection can't be made.
+            TypeError: If the session opened can write. It was closed unused, and the watching
+                ends.
             Exception: Whatever opening a session raises.
         """
         with self._condition:
@@ -450,12 +460,15 @@ class AccountWatcher:
 
         Raises:
             _Stopping: When asked to stop.
+            _CantWatch: If a sweep's login returned a session that can write.
         """
         with self._condition:
             while not self._stopping and (self._held or self._waiting):
                 self._condition.wait()
             if self._stopping:
                 raise _Stopping
+            if self._cant_watch is not None:
+                raise _CantWatch(self._cant_watch)
             self._held = True
             lent, self._lent = self._lent, False
             return self._session, lent
@@ -480,19 +493,27 @@ class AccountWatcher:
         return self._stopping or self._waiting > 0
 
     def _pause(self, seconds: float | None) -> None:
-        """Wait before reconnecting, unless stopped, or a sweep opened a connection meanwhile.
+        """Wait before reconnecting, unless stopped, or a sweep opened a connection meanwhile,
+        or its login ended the watching.
 
         Args:
             seconds: How long; None to wait until one of those.
         """
         with self._condition:
             self._condition.wait_for(
-                lambda: self._stopping or (self._session is not None and not self._held),
+                lambda: (
+                    self._stopping
+                    or self._cant_watch is not None
+                    or (self._session is not None and not self._held)
+                ),
                 timeout=seconds,
             )
 
     def _connect(self, open_session: Callable[[], ImapSession] | None = None) -> ImapSession:
         """Open a connection, for this watcher or a sweep that borrows it.
+
+        A session that can write is refused before it is used or kept (D9, invariants 1 and
+        7): it is closed, and the watching ends, whichever thread logged in.
 
         Args:
             open_session: How to log in; by default as the watcher does.
@@ -501,10 +522,19 @@ class AccountWatcher:
             The session, which :meth:`stop` can now abort.
 
         Raises:
+            TypeError: If the session can write.
             ImapError: If the server can't be reached or refuses the login.
             Exception: Whatever else opening a session raises.
         """
         session = (open_session or self._open_session)()
+        try:
+            refuse_writable(session, "watching for new mail")
+        except TypeError as error:
+            with self._condition:  # Set first, so the watcher ends even if the close fails.
+                self._cant_watch = str(error)
+                self._condition.notify_all()
+            _close(session)
+            raise
         with self._condition:
             stopping = self._stopping
             if not stopping:

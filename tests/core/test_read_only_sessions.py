@@ -1,14 +1,21 @@
-"""Sync, archive, the watchers and the reader get only the read-only session (#9, #178; D9,
-invariants 1 and 7).
+"""Sync, archive, the watchers and the reader get only the read-only session (#9, #178, #234;
+D9, invariants 1 and 7).
 
 Phase 2 adds a session that writes, so the rule that nothing automatic can change a server
-needs a test of its own, in two parts:
+needs a test of its own, in three parts:
 
 - **By what they are given.** The session sync and archive take is an
   :class:`~mail_archive.core.imap.ImapSession`, which has no write to call: not the fake
   server's, not the real adapter's, and not the one a run's backends hand out as
-  ``open_session``. On the demo, the sessions each account's watcher and the reader's foreground
-  connection open, through the openers the TUI gives them, are read-only ones too.
+  ``open_session``, the demo's or a real run's, whose ``cli.open_session`` is checked with the
+  adapter's factories stood in for. On the demo, the sessions each account's watcher and the
+  reader's foreground connection open, through the openers the TUI gives them, are read-only
+  ones too.
+- **Refused at run time.** Should a session that can write reach them anyway, in a way the scan
+  below can't see, ``sync_account()``, ``link_by_bytes()`` and ``run_archive()`` raise before
+  they send or write anything, and a watcher closes one that its login returns, its own or a
+  borrowing sweep's, and ends (:func:`~mail_archive.core.imap.refuse_writable`). Each is
+  checked with the fake server's writable session and the real adapter's.
 - **By what they can reach.** The check reads syntax trees, never importing a module, as the
   I/O scan does (``tests/core/test_no_unguarded_io.py``). It fails on:
 
@@ -39,31 +46,57 @@ needs a test of its own, in two parts:
 **What it can't see.** It is a tripwire, not a proof: it sees names, not values. Of what an
 argument reaches, it follows no parameter of a function, no attribute other than a method or a
 class attribute through ``self`` or ``cls``, nothing put into a container after it was made,
-and no function of another module: a writable session or a hook that comes that way passes,
-unless its own module is in :data:`READ_ONLY`, or the tests by value catch it. It misses names
+and no function of another module: a writable session that comes that way passes it, and is
+refused at run time instead; a hook that comes that way passes, unless its own module is in
+:data:`READ_ONLY`, or the tests by value catch it. It misses names
 built at run time other than for the three lookups: ``vars(x)[name]``, ``x.__dict__[name]``,
 ``__getattribute__`` and ``inspect.getattr_static``. Code it can't read at all, such as
 ``exec``, is the I/O scan's to refuse.
 """
 
+import argparse
 import ast
 import asyncio
 import inspect
+import socket
+import sqlite3
 import textwrap
-from collections.abc import Iterator, Mapping
+import time
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, closing
 from pathlib import Path
 from typing import NamedTuple
 
 import pytest
 
-from mail_archive.core.imap import ImapSession, WritableSession
-from mail_archive.core.imap_adapter import ReadOnlyImapSession, WritableImapSession
+from mail_archive import cli
+from mail_archive.backends import Backends
+from mail_archive.config import Account, make_account
+from mail_archive.core import imap, imap_adapter
+from mail_archive.core.db import CACHE, CACHE_FILE, connect
+from mail_archive.core.imap import ImapLoginError, ImapSession, WritableSession, refuse_writable
+from mail_archive.core.imap_adapter import (
+    GuardedIMAPClient,
+    PasswordLogin,
+    ReadOnlyImapSession,
+    WritableImapSession,
+)
 from mail_archive.core.jobs import run_archive, start_archive
+from mail_archive.core.links import link_by_bytes
+from mail_archive.core.live import Ended, Refused, Watching
+from mail_archive.core.state import attach_vault
 from mail_archive.core.sync import sync_account
+from mail_archive.core.vault import open_vault
+from mail_archive.credentials import store_password
 from mail_archive.demo import MIN_SIZE
 from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.demo.mailbox import DemoMailbox
+from tests.archiving import ACCOUNT, sync, vault_files
 from tests.conftest import DEMO_SEED
+from tests.core.test_live import watching
+from tests.core.test_state import Mailbox, letter
+from tests.messages import note
+from tests.scripted_imap import PASSWORD, ScriptedServer
 from tests.tui.helpers import SIZE
 from tests.tui.test_live import live_app, started
 
@@ -1178,3 +1211,359 @@ def _account(demo: DemoMailbox, account_id: str) -> object:
         check_vault=False,
     )
     return next(account for account in config.accounts if account.id == account_id)
+
+
+# --- Refused at run time (#234) ----------------------------------------------------------------
+
+#: A server that only the scripted sockets stand in for.
+HOST = "imap.example.test"
+
+#: The sessions that can write that each refusal is checked with: the fake server's, and the
+#: real adapter's class on a scripted socket.
+KINDS = ["fake", "adapter"]
+
+#: What a session has sent since it was opened, oldest first.
+type Sent = Callable[[], list[str]]
+
+
+@pytest.fixture
+def scripted(monkeypatch: pytest.MonkeyPatch) -> list[ScriptedServer]:
+    """Stand a new scripted server in for each socket opened (``tests/scripted_imap.py``), so
+    the real adapter's sessions run with no network.
+
+    Returns:
+        The servers, in the order they were opened.
+    """
+    opened: list[ScriptedServer] = []
+
+    def accept(*args: object, **kwargs: object) -> ScriptedServer:
+        opened.append(ScriptedServer())
+        return opened[-1]
+
+    monkeypatch.setattr(socket, "create_connection", accept)
+    return opened
+
+
+def _adapter[S: ReadOnlyImapSession](
+    kind: type[S], scripted: list[ScriptedServer]
+) -> tuple[S, Sent]:
+    """Open a session of one of the real adapter's classes, logged in on a scripted socket, in
+    plain text, as only a test may.
+
+    Returns:
+        The session, and the commands it has sent since it was opened.
+    """
+    client = GuardedIMAPClient(HOST, 143, ssl=False, writable=kind is WritableImapSession)
+    client.login("ines", PASSWORD)
+    session = kind(client)
+    wire = scripted[-1]
+    opened = len(wire.commands)
+    return session, lambda: wire.commands[opened:]
+
+
+def _writer(
+    kind: str, server: FakeImapServer, scripted: list[ScriptedServer]
+) -> tuple[WritableSession, Sent]:
+    """Open a session that can write, of a kind: the fake server's, on ``server``, or the real
+    adapter's, on a scripted socket.
+
+    Returns:
+        The session, and the commands it has sent since it was opened, with each call of the
+        fake's that sends none, such as ``capabilities``, by its method's name.
+    """
+    if kind == "adapter":
+        return _adapter(WritableImapSession, scripted)
+    session = server.connect_writable()
+    calls = server.calls
+    return session, lambda: [c.command or c.method for c in calls.matching(session=session.number)]
+
+
+def _two_notes() -> FakeImapServer:
+    """A plain server with two notes in INBOX."""
+    server = FakeImapServer()
+    for number in (1, 2):
+        server.add_message("INBOX", note(number))
+    return server
+
+
+def _dump(database: sqlite3.Connection) -> list[str]:
+    """Everything a database holds, as the SQL that would make it again."""
+    return list(database.iterdump())
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_sync_refuses_a_session_that_can_write(
+    kind: str, tmp_path: Path, scripted: list[ScriptedServer]
+) -> None:
+    """sync_account() handed a writable session raises before it sends anything, and leaves the
+    cache as it was; a read-only session then syncs the same account."""
+    server = _two_notes()
+    writer, sent = _writer(kind, server, scripted)
+    with closing(connect(tmp_path / CACHE_FILE, CACHE)) as cache:
+        before = _dump(cache)
+        with pytest.raises(TypeError, match="^sync takes only a read-only session"):
+            sync_account(writer, cache, ACCOUNT)
+        assert sent() == []
+        assert _dump(cache) == before
+        with server.connect() as session:  # The oracle: what the refusal kept from happening.
+            assert sync_account(session, cache, ACCOUNT).swept
+        assert _dump(cache) != before
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_link_by_bytes_refuses_a_session_that_can_write(
+    kind: str, tmp_path: Path, scripted: list[ScriptedServer]
+) -> None:
+    """link_by_bytes() handed a writable session raises before it sends anything, and leaves the
+    cache and vault.db as they were; a read-only session then fetches the message the server
+    renumbered, and links it to its vault copy."""
+    box = Mailbox(tmp_path)
+    try:
+        box.add("INBOX", letter("alpha", message_id=False))
+        box.sync()
+        box.archive()
+        box.server.reset_uidvalidity("INBOX")
+        assert box.sync().swept
+        writer, sent = _writer(kind, box.server, scripted)
+        before = _dump(box.cache), _dump(box.vault_db)
+        with (
+            attach_vault(box.cache, box.vault),
+            pytest.raises(TypeError, match="^a link by bytes takes only a read-only session"),
+        ):
+            link_by_bytes(writer, box.cache, box.vault_db, ACCOUNT)
+        assert sent() == []
+        assert (_dump(box.cache), _dump(box.vault_db)) == before
+        assert box.link().copies == 1  # The oracle: what the refusal kept from happening.
+    finally:
+        box.close()
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_an_archive_refuses_a_session_that_can_write(
+    kind: str, tmp_path: Path, scripted: list[ScriptedServer]
+) -> None:
+    """run_archive() handed a writable session raises before it sends anything, and leaves the
+    vault and vault.db as they were; a read-only session then archives the plan's messages."""
+    server = _two_notes()
+    vault = open_vault(tmp_path / "vault", create=True)
+    with (
+        closing(connect(tmp_path / CACHE_FILE, CACHE)) as cache,
+        closing(vault.open_db()) as vault_db,
+    ):
+        sync(server, cache)
+        plan = start_archive(vault, vault_db, cache, ACCOUNT)
+        assert plan.job is not None
+        writer, sent = _writer(kind, server, scripted)
+        before = _dump(vault_db), vault_files(vault)
+        with pytest.raises(TypeError, match="^an archive takes only a read-only session"):
+            run_archive(writer, vault, vault_db, plan)
+        assert sent() == []
+        assert (_dump(vault_db), vault_files(vault)) == before
+        with server.connect() as session:  # The oracle: what the refusal kept from happening.
+            run_archive(session, vault, vault_db, plan)
+        assert len(vault_files(vault)) == 2
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_watcher_refuses_its_own_login_that_can_write(
+    kind: str, tmp_path: Path, scripted: list[ScriptedServer]
+) -> None:
+    """A watcher whose opener returns a writable session closes it, sending nothing but the
+    LOGOUT that closes it, and ends, saying why, without logging in again."""
+    server = _two_notes()
+    opened: list[Sent] = []
+
+    def log_in() -> ImapSession:
+        writer, sent = _writer(kind, server, scripted)
+        opened.append(sent)
+        return writer
+
+    with watching(log_in, tmp_path) as (_, events):
+        (ended,) = events.wait_for(Ended)
+        time.sleep(0.3)  # Several of the watcher's waits before reconnecting.
+    assert ended.reason is not None
+    assert ended.reason.startswith("watching for new mail takes only a read-only session")
+    assert [sent() for sent in opened] == [["LOGOUT"]]
+    assert events.of(Watching) == []
+    assert [call.method for call in server.calls] == (["logout"] if kind == "fake" else [])
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("opener", ["the-watchers", "the-sweeps"])
+def test_a_watcher_refuses_a_sweeps_login_that_can_write(
+    kind: str, opener: str, tmp_path: Path, scripted: list[ScriptedServer]
+) -> None:
+    """A watcher waiting for a sweep's login, after its own was refused, closes a writable
+    session that lend() opens for the sweep, with the watcher's opener or the sweep's own,
+    sending nothing but its LOGOUT; the sweep gets the error, and the watcher ends, saying why,
+    with no login of its own."""
+    server = _two_notes()
+    opened: list[Sent] = []
+    tries = 0
+
+    def log_in_to_write() -> ImapSession:
+        writer, sent = _writer(kind, server, scripted)
+        opened.append(sent)
+        return writer
+
+    def watchers() -> ImapSession:  # Refused, then, the second time, a session that can write.
+        nonlocal tries
+        tries += 1
+        if tries == 1 or opener == "the-sweeps":
+            raise ImapLoginError("the server refused the login")
+        return log_in_to_write()
+
+    with watching(watchers, tmp_path) as (watcher, events):
+        events.wait_for(Refused)
+        lent = watcher.lend() if opener == "the-watchers" else watcher.lend(log_in_to_write)
+        with pytest.raises(TypeError, match="^watching for new mail takes only"), lent:
+            pytest.fail("the sweep was lent a session that can write")
+        (ended,) = events.wait_for(Ended)
+        time.sleep(0.3)  # Several of the watcher's waits before reconnecting.
+    assert ended.reason is not None
+    assert ended.reason.startswith("watching for new mail takes only a read-only session")
+    assert [sent() for sent in opened] == [["LOGOUT"]]
+    assert tries == (2 if opener == "the-watchers" else 1)
+    assert events.of(Watching) == []
+
+
+class _PassedOn:
+    """A session wrapped as the suite's doctored sessions are, passing every call on."""
+
+    def __init__(self, session: object) -> None:
+        """Wrap a session."""
+        self._session = session
+
+    def __getattr__(self, name: str) -> object:
+        """Pass a call on."""
+        return getattr(self._session, name)
+
+
+class _StoresFlags(_PassedOn):
+    """A read-only session with one write of its own: still one that can write."""
+
+    def store_flags(self, uids: object, flags: object, *, add: bool) -> None:
+        """A write, never called."""
+        raise AssertionError("a write was called")
+
+
+def test_only_a_session_that_can_write_is_refused(scripted: list[ScriptedServer]) -> None:
+    """The read-only sessions pass, the fake server's and the real adapter's, as they are or
+    passed on through a wrapper. Each that can write is refused: the fake server's and the
+    adapter's, as they are or through a wrapper, which isinstance() alone misses, and one with
+    a single write. The check sends nothing."""
+    server = FakeImapServer()
+    reader, writer = server.connect(), server.connect_writable()
+    adapter_reader, read_sent = _adapter(ReadOnlyImapSession, scripted)
+    adapter_writer, write_sent = _adapter(WritableImapSession, scripted)
+    for session in (reader, adapter_reader, _PassedOn(reader), _PassedOn(adapter_reader)):
+        refuse_writable(session, "sync")
+    wrapped = _PassedOn(writer)
+    for session in (
+        writer,
+        adapter_writer,
+        wrapped,
+        _PassedOn(adapter_writer),
+        _StoresFlags(reader),
+    ):
+        name = type(session).__name__
+        with pytest.raises(TypeError, match=f"was handed a {name}, which can write"):
+            refuse_writable(session, "sync")
+    assert not isinstance(wrapped, WritableSession)  # What isinstance() alone would let by.
+    assert list(server.calls) == []
+    assert read_sent() == write_sent() == []
+
+
+def test_the_methods_refused_are_the_ones_the_writable_session_adds() -> None:
+    """refuse_writable() looks for each method WritableSession adds to ImapSession, read from
+    the protocols, which are the writes this file's checks by value look for too."""
+    assert imap._WRITES == set(WRITES)
+
+
+# --- A real run's backends (#234) --------------------------------------------------------------
+
+#: cli.py's two openers, as it has them, which no test stands in for before this is read.
+OPEN_SESSION, OPEN_WRITABLE_SESSION = cli.open_session, cli.open_writable_session
+
+
+def _stand_in[S: ReadOnlyImapSession](kind: type[S], opened: list[str]) -> Callable[..., S]:
+    """Stand in for one of the adapter's factories, connect() or connect_writable(), whichever
+    opens a session of a class: one logged in on a scripted socket, in plain text.
+
+    Args:
+        kind: The class.
+        opened: Where to note each session's class, as it is opened.
+
+    Returns:
+        The factory.
+    """
+
+    def factory(host: str, port: int | None = None, *, login: PasswordLogin, **_: object) -> S:
+        opened.append(kind.__name__)
+        client = GuardedIMAPClient(host, 143, ssl=False, writable=kind is WritableImapSession)
+        client.login(login.username, login.password)
+        return kind(client)
+
+    return factory
+
+
+@pytest.fixture
+def stood_in(monkeypatch: pytest.MonkeyPatch, scripted: list[ScriptedServer]) -> list[str]:
+    """The adapter's two factories stood in for on scripted sockets, and the account's password
+    in the test's keychain.
+
+    Returns:
+        The class of each session they opened, in order.
+    """
+    opened: list[str] = []
+    monkeypatch.setattr(imap_adapter, "connect", _stand_in(ReadOnlyImapSession, opened))
+    monkeypatch.setattr(imap_adapter, "connect_writable", _stand_in(WritableImapSession, opened))
+    store_password(ACCOUNT, PASSWORD)
+    return opened
+
+
+def _real_account() -> Account:
+    """An account of a run that isn't a demo, on a server only the scripted sockets answer."""
+    return make_account({"id": ACCOUNT, "email": "ines@example.test", "host": HOST})
+
+
+def _check_backends(
+    backends: Callable[[argparse.Namespace], AbstractContextManager[Backends]],
+) -> None:
+    """Check what a run that isn't a demo hands out: cli.py's two openers, the read-only one as
+    ``open_session``, and by value, a session that can't write from it.
+
+    Args:
+        backends: What sets the run up, as ``cli._backends`` does.
+    """
+    account = _real_account()
+    with backends(argparse.Namespace(demo=False, verbose=False)) as run:
+        assert run.open_session is OPEN_SESSION, "open_session isn't cli.open_session"
+        assert run.open_writable_session is OPEN_WRITABLE_SESSION
+        with run.open_session(account) as session:
+            _assert_read_only(session)
+            refuse_writable(session, "sync")
+        with run.open_writable_session(account) as writer:
+            assert isinstance(writer, WritableSession)
+
+
+def test_a_real_runs_backends_hand_out_the_read_only_opener(
+    stood_in: list[str], scripted: list[ScriptedServer]
+) -> None:
+    """A run that isn't a demo gets cli.open_session from _backends() as open_session, and
+    cli.open_writable_session as open_writable_session; cli.open_session opens a session that
+    can't write, through the adapter's connect(), stood in for, so no socket opens."""
+    _check_backends(cli._backends)
+    assert stood_in == ["ReadOnlyImapSession", "WritableImapSession"]
+    assert len(scripted) == 2  # Each socket was a scripted one.
+
+
+def test_the_backends_check_fails_with_the_writable_opener_as_open_session(
+    stood_in: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run whose _backends() hands out the writable opener as open_session, as #208's review
+    tried, fails the check above, which the scan let by."""
+    monkeypatch.setattr(cli, "open_session", cli.open_writable_session)
+    with pytest.raises(AssertionError, match="open_session isn't cli.open_session"):
+        _check_backends(cli._backends)
+    assert stood_in == []

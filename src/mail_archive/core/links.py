@@ -73,7 +73,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from mail_archive.core.db import read_transaction, transaction
-from mail_archive.core.imap import ImapCommandError, ImapSession
+from mail_archive.core.imap import ImapCommandError, ImapSession, refuse_writable
 from mail_archive.core.jobs import BATCH_BYTES, BATCH_SIZE, ItemState, JobState
 from mail_archive.core.models import RawMessage
 from mail_archive.core.state import VAULT_ON_SERVER, VAULT_SCHEMA, VAULT_UNTRACEABLE
@@ -197,10 +197,13 @@ def link_by_bytes(
         What it linked and fetched.
 
     Raises:
+        TypeError: If the session can write (:func:`~mail_archive.core.imap.refuse_writable`):
+            then nothing is sent, and neither database is touched.
         ValueError: If a batch limit is below 1.
         ImapConnectionError: If the connection is lost. What was linked stays linked.
         sqlite3.Error: If ``vault.db`` or the cache can't be read or written.
     """
+    refuse_writable(session, "a link by bytes")
     if batch_size < 1 or batch_bytes < 1:
         raise ValueError("a batch holds at least one message and one byte")
     mark_renumbered(cache, account)
