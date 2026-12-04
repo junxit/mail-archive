@@ -51,7 +51,11 @@ at a deadline, as the TUI's purge at startup asks, leaving the rest for next tim
 Each entry is marked ``purging`` before its file goes. A crash there leaves the mark, and
 :func:`recover` settles it by where the file is, as it settles a move: an entry whose file is
 still in the bin is held back, whole, for a purge to take and report, and one whose file has
-gone has its purge ended. So nothing but a purge deletes an entry's file (#147).
+gone has its purge ended. So nothing but a purge deletes an entry's file (#147). The end is
+recorded only once the directory the file was deleted from is flushed, as the crashed run may
+have stopped before it flushed that delete; and a delete whose flush fails leaves the mark too,
+rather than the entry held as if its file were whole, for the next recovery to settle by where
+its file is (#201).
 :func:`_delete` is the only code in mail-archive that deletes a file of the vault's, and it holds
 its only delete call. It deletes a regular file only, below ``.bin/<id>/``, reached from
 ``.bin/`` a directory at a time and never through a symbolic link, so nothing outside ``.bin/``
@@ -237,6 +241,8 @@ class PurgeReport:
         left: How many more were due, which its deadline, or a request to stop, left for
             the next purge.
         failed: The entries it couldn't delete, each with why; they stay, to be tried again.
+            One whose file it deleted, but whose delete it couldn't flush, stays marked
+            purging, for the next bin operation to settle by where its file is (#201).
         held_back: The entries whose own purge a crash had cut short, which the recovery it
             ran first held back with their files whole (:func:`recover`), rather than taking
             them for unstarted (#147). Those of them that were due are in ``purged`` too.
@@ -1117,7 +1123,12 @@ def put_bytes(
 
 
 def _discard(vault: Vault, vault_db: sqlite3.Connection, made: Entry) -> None:
-    """Clear a copy whose writing didn't finish: its file, if any, and its entry."""
+    """Clear a copy whose writing didn't finish: its file, if any, and its entry.
+
+    Raises:
+        OSError: If the file can't be deleted, or was but its delete couldn't be flushed
+            (:class:`_Unflushed`); the entry is then left, for the next recovery to clear (#201).
+    """
     _delete(vault, made)
     _forget(vault, vault_db, made)
 
@@ -1247,7 +1258,10 @@ def recover(vault: Vault, vault_db: sqlite3.Connection) -> list[Entry]:
 
     Before it records a move or a restore settled, it flushes both directories of its rename,
     which the crashed run may not have flushed, and before it keeps a copy, the copy's bytes
-    and directory: each directory once, however many entries it settles there (#148).
+    and directory: each directory once, however many entries it settles there (#148). Before it
+    ends a purge whose file has gone, or forgets a copy whose file has gone, it flushes the
+    directory the file was deleted from, as the crashed run may have stopped between the delete
+    and its flush (#201).
 
     Args:
         vault: The vault.
@@ -1285,8 +1299,11 @@ def _settle(vault: Vault, vault_db: sqlite3.Connection, found: Entry, flushed: s
     of its rename are flushed, as the crashed run may have stopped short of flushing them, and
     before a copy is kept, its bytes and its directory (#148). A restore undone with its file
     in the bin is flushed too, as :func:`_put_back` may have moved the file back. A move into
-    the bin whose file never left the vault, and a purge, renamed nothing, so nothing is flushed
-    before they are recorded.
+    the bin whose file never left the vault renamed nothing, and a purge held back deleted
+    nothing, so nothing is flushed before they are recorded. A purge ended, and a copy cleared,
+    whose file has gone, have the directory it was deleted from flushed first, as the crashed
+    run may have stopped between the delete and that flush (#201); a copy cleared whose file is
+    still there is flushed by :func:`_delete`, after it deletes the file.
 
     Args:
         vault: The vault.
@@ -1302,7 +1319,7 @@ def _settle(vault: Vault, vault_db: sqlite3.Connection, found: Entry, flushed: s
             deleted; the entry is then left for the next bin operation.
         BinError: If its path isn't a vault file's; the entry is left so too.
     """
-    step, renamed = _settling(vault, found)
+    step, changed = _settling(vault, found)
     if step is _Step.LEAVE_OTHER_BYTES:
         logger.warning("Vault bin entry %d: the file at its path has other bytes", found.id)
         return False
@@ -1316,7 +1333,7 @@ def _settle(vault: Vault, vault_db: sqlite3.Connection, found: Entry, flushed: s
             full_fsync(descriptor)
         finally:
             os.close(descriptor)
-    _flush(flushed, *renamed)
+    _flush(flushed, *changed)
     if step in (_Step.HOLD_BACK, _Step.KEEP_COPY, _Step.UNDO_RESTORE):
         with transaction(vault_db):
             vault_db.execute("UPDATE bin SET state = 'held' WHERE id = ?", (found.id,))
@@ -1380,7 +1397,7 @@ def _settling(vault: Vault, found: Entry) -> tuple[_Step, tuple[Path, ...]]:
         found: The entry.
 
     Returns:
-        What recovery does, and the directories it flushes before it records that (#148).
+        What recovery does, and the directories it flushes before it records that (#148, #201).
 
     Raises:
         OSError: If where its file is can't be looked at, or a file can't be read.
@@ -1391,11 +1408,15 @@ def _settling(vault: Vault, found: Entry) -> tuple[_Step, tuple[Path, ...]]:
         # A delete either happened or didn't, so a name in the bin is the file as it waited.
         # It is held back, as a cut-short move with a whole file is, rather than deleted here:
         # only a purge deletes, and it says that this entry's own purge was cut short (#147).
-        return (_Step.HOLD_BACK if _exists(in_bin) else _Step.END_PURGE), ()
+        if _exists(in_bin):
+            return _Step.HOLD_BACK, ()
+        return _Step.END_PURGE, (_deleted_from(vault, found),)
     if found.state == MOVING and found.written:
-        if _exists(in_bin) and sha256_file(in_bin) == found.sha256:
+        if not _exists(in_bin):  # Never written, or its clearing was cut short after the delete.
+            return _Step.CLEAR_COPY, (_deleted_from(vault, found),)
+        if sha256_file(in_bin) == found.sha256:
             return _Step.KEEP_COPY, (in_bin.parent,)
-        return _Step.CLEAR_COPY, ()
+        return _Step.CLEAR_COPY, ()  # _delete() flushes the directory after it deletes the copy.
     home = _at_home(vault, found)
     there, back = _exists(in_bin), _exists(home)
     renamed = (home.parent, in_bin.parent)
@@ -1412,12 +1433,46 @@ def _settling(vault: Vault, found: Entry) -> tuple[_Step, tuple[Path, ...]]:
     return _Step.LEAVE_BOTH, ()
 
 
+def _deleted_from(vault: Vault, found: Entry) -> Path:
+    """Find the directory to flush before recovery records that an entry's file has gone (#201).
+
+    That is the directory in the bin the file was deleted from, whose flush makes the delete
+    last. Where that directory isn't there either, as it wouldn't be once :func:`_prune` had
+    taken it away, it is the nearest directory above it that is, up to ``.bin/``: the one the
+    highest directory removed was removed from, which a power cut could otherwise bring back
+    with the file in it. Only a name found missing (``ENOENT``, ``ENOTDIR``) counts as not
+    there, as :func:`_exists` takes it; a level that is there but isn't a directory, as a
+    symbolic link, is passed over upward too.
+
+    Args:
+        vault: The vault.
+        found: The entry, whose file isn't in the bin.
+
+    Returns:
+        The directory; ``.bin/`` itself when no level below it is there.
+
+    Raises:
+        OSError: If a level can't be looked at.
+    """
+    directory, top = _in_bin(vault, found).parent, vault.root / BIN
+    while directory != top:
+        try:
+            if stat.S_ISDIR(os.lstat(directory).st_mode):
+                return directory
+        except FileNotFoundError, NotADirectoryError:
+            pass
+        directory = directory.parent
+    return top
+
+
 def _flush(flushed: set[Path], *directories: Path) -> None:
-    """Flush the directories a cut-short move changed, each once in a recovery (#148).
+    """Flush the directories a cut-short move, purge or clearing changed, each once in a
+    recovery (#148, #201).
 
     A directory the recovery has flushed already is passed over: a recovery moves nothing, so
     that flush came after every move it settles there. One that isn't there (``ENOENT``,
-    ``ENOTDIR``) has no name in it to keep, and is passed over too.
+    ``ENOTDIR``) has no name in it to keep, and is passed over too, as a folder's directory a
+    restore was cut short before making, or ``.bin/`` once it has gone.
 
     Args:
         flushed: The directories the recovery has flushed; each one this flushes is added.
@@ -1456,6 +1511,12 @@ def purge(
     and the recovery this runs first holds such an entry back while its file is whole, rather
     than taking it for unstarted: :attr:`PurgeReport.held_back` names those, which this purge
     then deletes if they are due (#147).
+
+    A delete whose directory can't be flushed after it leaves the mark as such a crash would,
+    rather than holding the entry again as if its file were whole: its file has gone, but a
+    power cut could bring it back. The next bin operation's recovery ends that purge once it
+    can flush the directory, or holds the entry back if its file did come back (#201). Such an
+    entry is in :attr:`PurgeReport.failed`, with why the flush failed.
 
     Args:
         vault: The vault.
@@ -1502,6 +1563,9 @@ def purge(
             vault_db.execute("UPDATE bin SET state = 'purging' WHERE id = ?", (each.id,))
         try:
             _delete(vault, each)
+        except _Unflushed as error:  # Its file has gone, but the delete may not last (#201).
+            report.failed.append((each, error.strerror or str(error)))
+            continue
         except (OSError, BinError) as error:
             with transaction(vault_db):
                 vault_db.execute("UPDATE bin SET state = 'held' WHERE id = ?", (each.id,))
@@ -1543,19 +1607,28 @@ def _directories(vault: Vault, names: tuple[str, ...]) -> Iterator[list[int]]:
             os.close(descriptor)
 
 
+class _Unflushed(OSError):
+    """:func:`_delete` deleted a file, but couldn't flush the directory it was in after: the
+    file has gone, but a power cut could bring it back, so its entry is neither whole nor purged
+    (#201). Its ``errno`` and ``strerror`` are the flush's."""
+
+
 def _delete(vault: Vault, entry: Entry) -> None:
     """Delete an entry's file from the bin: the only delete call for a vault file (D9, 5).
 
     The file is reached from ``.bin/`` a directory at a time, by the entry's id and path, each
     level opened without following a symbolic link, and only a regular file is deleted, so
-    nothing outside ``.bin/<id>/`` can be. A file that isn't there is taken as deleted.
+    nothing outside ``.bin/<id>/`` can be. A file that isn't there is taken as deleted. The
+    directory it was in is flushed after the delete, so that the delete lasts.
 
     Args:
         vault: The vault.
         entry: The entry.
 
     Raises:
-        OSError: If it can't be deleted, or something other than a regular file is there.
+        _Unflushed: If the file was deleted, but that flush failed (#201).
+        OSError: If it can't be deleted, or something other than a regular file is there; the
+            file is then as it was.
     """
     names = (str(entry.id), *_parts(entry.path))
     try:
@@ -1568,7 +1641,10 @@ def _delete(vault: Vault, entry: Entry) -> None:
             if not stat.S_ISREG(mode):
                 raise OSError(errno.EPERM, "not a regular file, so the purge leaves it")
             os.unlink(names[-1], dir_fd=directory)  # The one delete call (D9, invariant 5).
-            full_fsync(directory)
+            try:
+                full_fsync(directory)
+            except OSError as error:
+                raise _Unflushed(error.errno, error.strerror or str(error)) from error
     except FileNotFoundError:
         return
 
@@ -1646,17 +1722,18 @@ def _look_as_recovery_would(vault: Vault, entry: Entry) -> None:
 
     Its file's places are looked at, and its files read, as :func:`_settling` decides; then each
     directory recovery would flush is opened as :func:`fsync_directory` opens it, and closed
-    again unflushed. One that isn't there is passed over, as :func:`_flush` passes it over. For
-    a copy recovery would clear, the directories :func:`_delete` reaches it through are opened
-    as it opens them, and closed again.
+    again unflushed: a rename's, a copy's, and the one a purge or a clearing deleted its file
+    from (#201). One that isn't there is passed over, as :func:`_flush` passes it over. For a
+    copy recovery would clear, the directories :func:`_delete` reaches it through are opened as
+    it opens them, and closed again.
 
     Raises:
         OSError: If one of those can't be looked at, read or opened, so recovery would leave the
             entry as it is.
         BinError: If its path isn't a vault file's, which recovery leaves as it is too.
     """
-    step, renamed = _settling(vault, entry)
-    for directory in renamed:
+    step, changed = _settling(vault, entry)
+    for directory in changed:
         try:
             descriptor = os.open(directory, os.O_RDONLY)
         except FileNotFoundError, NotADirectoryError:
