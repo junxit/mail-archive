@@ -51,10 +51,11 @@ at a deadline, as the TUI's purge at startup asks, leaving the rest for next tim
 Each entry is marked ``purging`` before its file goes. A crash there leaves the mark, and
 :func:`recover` settles it by where the file is, as it settles a move: an entry whose file is
 still in the bin is held back, whole, for a purge to take and report, and one whose file has
-gone has its purge ended, once the directory it was deleted from is flushed, as the crashed run
-may have stopped before it flushed that delete (#201). So nothing but a purge deletes an entry's
-file (#147). A delete whose flush fails leaves the mark too, rather than the entry held as if
-its file were whole, for the next recovery to settle by where its file is (#201).
+gone has its purge ended. So nothing but a purge deletes an entry's file (#147). The end is
+recorded only once the directory the file was deleted from is flushed, as the crashed run may
+have stopped before it flushed that delete; and a delete whose flush fails leaves the mark too,
+rather than the entry held as if its file were whole, for the next recovery to settle by where
+its file is (#201).
 :func:`_delete` is the only code in mail-archive that deletes a file of the vault's, and it holds
 its only delete call. It deletes a regular file only, below ``.bin/<id>/``, reached from
 ``.bin/`` a directory at a time and never through a symbolic link, so nothing outside ``.bin/``
@@ -1300,7 +1301,7 @@ def _settle(vault: Vault, vault_db: sqlite3.Connection, found: Entry, flushed: s
     in the bin is flushed too, as :func:`_put_back` may have moved the file back. A move into
     the bin whose file never left the vault renamed nothing, and a purge held back deleted
     nothing, so nothing is flushed before they are recorded. A purge ended, and a copy cleared,
-    whose file has gone have the directory it was deleted from flushed first, as the crashed
+    whose file has gone, have the directory it was deleted from flushed first, as the crashed
     run may have stopped between the delete and that flush (#201); a copy cleared whose file is
     still there is flushed by :func:`_delete`, after it deletes the file.
 
@@ -1435,13 +1436,13 @@ def _settling(vault: Vault, found: Entry) -> tuple[_Step, tuple[Path, ...]]:
 def _deleted_from(vault: Vault, found: Entry) -> Path:
     """Find the directory to flush before recovery records that an entry's file has gone (#201).
 
-    That is the directory in the bin the file was deleted from, where the delete is recorded.
-    Where that directory isn't there either, as it wouldn't be once :func:`_prune` had taken it
-    away, it is the nearest directory above it that is, up to ``.bin/``: the one the highest
-    directory removed was removed from, which a power cut could otherwise bring back with the
-    file in it. Only a name found missing (``ENOENT``, ``ENOTDIR``) counts as not there, as
-    :func:`_exists` takes it; a level that is there but isn't a directory, as a symbolic link,
-    is passed over upward too.
+    That is the directory in the bin the file was deleted from, whose flush makes the delete
+    last. Where that directory isn't there either, as it wouldn't be once :func:`_prune` had
+    taken it away, it is the nearest directory above it that is, up to ``.bin/``: the one the
+    highest directory removed was removed from, which a power cut could otherwise bring back
+    with the file in it. Only a name found missing (``ENOENT``, ``ENOTDIR``) counts as not
+    there, as :func:`_exists` takes it; a level that is there but isn't a directory, as a
+    symbolic link, is passed over upward too.
 
     Args:
         vault: The vault.

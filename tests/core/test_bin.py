@@ -1460,6 +1460,35 @@ def test_a_purge_cut_short_after_its_delete_is_ended_once_its_directory_is_flush
     assert vault_bin.check(vault, vault_db).problems == 0
 
 
+@pytest.mark.parametrize("gone", ["its directory", "its entry's directory"])
+def test_a_cut_short_purge_whose_directory_is_gone_flushes_the_nearest_one_there(
+    gone: str,
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A purge cut short after its delete, whose file's directory in the bin has been taken
+    away as well, as _prune() takes it once a purge has ended: the recovery that ends it flushes
+    the nearest directory above that is there, up to .bin/, which the highest one taken away was
+    removed from, before it drops the entry; and check() opens that one, as recovery would."""
+    cut = cut_short_after_the_delete(monkeypatch, vault, vault_db, message_rows(vault_db)[0])
+    if gone == "its directory":
+        (vault.root / cut.location).parent.rmdir()
+        nearest = parent(parent(cut.location))
+    else:
+        shutil.rmtree(vault.root / BIN / str(cut.id))
+        nearest = BIN
+    found = vault_bin.check(vault, vault_db)
+    assert (found.unsettled, found.problems) == ([cut], 0)
+
+    with flushes(vault, vault_db) as made:
+        assert vault_bin.recover(vault, vault_db) == [cut]
+
+    assert made == [Flush(nearest, {cut.id: (PURGING, "neither")})]
+    assert vault_bin.entries(vault_db) == []
+
+
 @pytest.mark.parametrize("clearing", ["put-bytes", "recovery"])
 def test_a_copy_whose_clearing_was_cut_short_after_its_delete_is_forgotten_once_flushed(
     clearing: str,
