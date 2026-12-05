@@ -457,6 +457,13 @@ The TUI:
   the server would have to offer; the status bar says the account can't be logged in to, and
   opening mail, `e` and the changes to mail say so too. Syncs on their own pass it over all the
   same, and `ctrl+r` tries it again, since a server's configuration can change.
+  A username or password holding a character mail-archive can't send, such as a control
+  character or a NUL, sends nothing either. Its notification says which, and that syncs on
+  their own won't log in to the account until its password changes; the status bar says the
+  account can't be logged in to; and opening mail, `e` and the changes to mail say that
+  mail-archive didn't send the login, and that a changed password mends it. Either way, what
+  the TUI logs of a login it passes over meanwhile says mail-archive couldn't send it, never
+  that the server refused it, and the message you're reading opens by itself once a login works.
   Nor does a wrong password go twice as the TUI starts: one login per account goes to its
   server at a time, and one begun meanwhile, such as the message you open, or the change you
   make, while the account's live updates log in, waits for that one's answer; a refusal

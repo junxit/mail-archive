@@ -21,10 +21,13 @@ once TLS is up, because a client must not send ``LOGIN`` then (RFC 9051, section
 the server offers no way to send, such as one that needs ``AUTH=PLAIN`` from a server without
 it, sends nothing, and raises :class:`~mail_archive.core.imap.ImapLoginNotOffered`, which names
 what the server would have to offer: its configuration is in the way, not a wrong password
-(#153). The password, or a SASL response, goes only to a verified server, and never into a log,
-a message, or an error's context. An exception the login doesn't expect, such as a refusal by
-the guard or another bug, would carry it in its traceback, so it is replaced by a fresh
-:class:`RuntimeError` that names only its type. Control flow, such as Ctrl-C's
+(#153). A username or password holding a character that mail-archive can't send, such as a
+control character or a NUL, sends nothing either, and raises
+:class:`~mail_archive.core.imap.ImapLoginUnsendable`: the server refused nothing, and a changed
+password mends it (#271). The password, or a SASL response, goes only to a verified server, and
+never into a log, a message, or an error's context. An exception the login doesn't expect, such
+as a refusal by the guard or another bug, would carry it in its traceback, so it is replaced by
+a fresh :class:`RuntimeError` that names only its type. Control flow, such as Ctrl-C's
 :class:`KeyboardInterrupt` or a :class:`SystemExit`, is replaced by a fresh one of the same kind.
 
 **Commands.** After login the session enables CONDSTORE where the server offers it, so that
@@ -83,6 +86,7 @@ from mail_archive.core.imap import (
     ImapError,
     ImapLoginError,
     ImapLoginNotOffered,
+    ImapLoginUnsendable,
     check_appended,
     check_flag,
     check_label,
@@ -432,7 +436,8 @@ def connect(
             sends a challenge that isn't base64 or a reply that can't be read, or asks for more
             than PLAIN's one message.
         ImapLoginError: If the server refuses the login, or the login can't be sent: the
-            username or password holds a character that no login can carry, or the login needs
+            username or password holds a character that no login can carry, which is an
+            :class:`~mail_archive.core.imap.ImapLoginUnsendable` (#271); or the login needs
             ``AUTHENTICATE PLAIN`` and the server doesn't offer ``AUTH=PLAIN``, which is an
             :class:`~mail_archive.core.imap.ImapLoginNotOffered` (#153). A login needs it
             when the username or password holds a character outside ASCII, or the server
@@ -636,7 +641,9 @@ def _log_in(client: GuardedIMAPClient, login: PasswordLogin | SaslLogin, where: 
     Raises:
         ImapLoginNotOffered: If the server doesn't offer the mechanism the login needs, so that
             nothing of it is sent (#153).
-        ImapLoginError: If the server refuses, or the login can't be sent.
+        ImapLoginUnsendable: If the username or password holds a character that mail-archive
+            can't send, so that nothing of it is sent either (#271).
+        ImapLoginError: If the server refuses.
         ImapConnectionError: If the connection fails while logging in, or the server sends a
             challenge that isn't base64 or a reply that can't be read, or asks for more than
             PLAIN's one message.
@@ -662,10 +669,10 @@ def _log_in(client: GuardedIMAPClient, login: PasswordLogin | SaslLogin, where: 
         ):
             # IMAP allows other control characters in a quoted string, but the guard passes only
             # printable ASCII and tab, and would end the session halfway through the login.
-            raise ImapLoginError(_UNSENDABLE)
+            raise ImapLoginUnsendable(_UNSENDABLE)
         if why:
             if _NOT_PLAIN.search(login.username) or _NOT_PLAIN.search(login.password):
-                raise ImapLoginError(_UNSENDABLE_PLAIN)
+                raise ImapLoginUnsendable(_UNSENDABLE_PLAIN)
             plain = _Plain(login)
             login = SaslLogin("PLAIN", plain)
     if isinstance(login, SaslLogin):

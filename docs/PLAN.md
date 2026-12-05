@@ -805,8 +805,14 @@ each folder in an account:
    way, not a wrong password, and what the server would have to offer; the status bar says the
    account can't be logged in to, as it does of several accounts once any is such; and the
    reader, the archive and the writes (#238) say the server's configuration keeps mail-archive
-   out. A username or password holding a character that no login can carry isn't sent either,
-   but a changed password mends that, so it is said as a refused login is.
+   out. A username or password holding a character that mail-archive can't send, a control
+   character or a NUL, isn't sent either (`ImapLoginUnsendable`, #271): a changed password mends
+   that, so its notification says so, as a refused login's does; but the status bar says the
+   account can't be logged in to, and the reader, the archive and the writes say that
+   mail-archive didn't send the login, and that a changed password mends it. A login passed over
+   after any of mail-archive's own refusals says that mail-archive couldn't send it before, in
+   the log too, not that the server refused it (`UNSENT_BEFORE`); and what the reader shows as
+   kept from opening by one opens again once a login works, as after the server's (#155).
 
    **Opening mail (#125)** logs in through the same `RefusedLogins`, which the app holds
    (`Logins` in `tui/live.py`) rather than its live updates, since a run without them opens mail

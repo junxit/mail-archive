@@ -67,7 +67,7 @@ from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.imap import ImapError, WritableSession
 from mail_archive.core.listing import Folder, Row
-from mail_archive.core.logins import REFUSED_BEFORE, LoginRefused, RefusedLogins
+from mail_archive.core.logins import LoginRefused, RefusedLogins
 from mail_archive.core.state import Detail, Place, attach_vault
 from mail_archive.core.sync import LOCK_DIR
 from mail_archive.core.vault import (
@@ -513,7 +513,7 @@ def _attempt(
         LoginRefused: If the account's login is refused, now or before (#238).
     """
     if logins.refused.refuses(account.id, partial(backends.read_password, account)):
-        raise LoginRefused(REFUSED_BEFORE, tried=False)  # As the login itself would.
+        raise logins.refused.passed_over(account.id)  # As the login itself would (#271).
     opened = (
         open_vault(config.vault, create=create, check_mounts=backends.check_mounts)
         if create or _vault(config)

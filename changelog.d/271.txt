@@ -1,0 +1,6 @@
+- Changed: for a login whose username or password holds a control character or a NUL, which isn't sent, the status bar says "can't log in" (#271)
+- Changed: the reader, the archive and the writes say mail-archive didn't send such a login, and that a changed password mends it (#271)
+- Fixed: a login passed over after mail-archive's own refusal says and logs that mail-archive couldn't send it, not that the server refused it (#271)
+- Added: `ImapLoginUnsendable`, raised for a login whose username or password holds a character mail-archive can't send, sending nothing (#271)
+- Added: `RefusedLogins.unsent()` says a refusal is mail-archive's own, and `passed_over()` words the logins passed over after one (#271)
+- Changed: README.md and docs/PLAN.md (§5.5 step 9) describe a login whose username or password holds a character mail-archive can't send (#271)
