@@ -67,7 +67,7 @@ pytestmark = pytest.mark.bench
 #:
 #: It was 50 ms on the slowest step, #29's bound on one callback (#202), which no bench job
 #: has failed since, though a single slow step could, as a single move failed the drag bench's
-#: (#273). Since #164 the steps take less: the second slowest has read as 24.0 to 31.3 ms, and
+#: (#273). Since #164 the steps take less: the second slowest has read as 24.0 to 31.4 ms, and
 #: a regression that doubles every callback's time as 49.6 to 60.8 ms, the least on a slow
 #: runner, which runs the reference relatively slower than the steps (#273's probes). At 40 ms
 #: each has about 1.25 times room; at 50 the doubled callbacks passed.
