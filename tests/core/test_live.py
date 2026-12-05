@@ -399,6 +399,116 @@ def test_a_password_that_cant_be_had_waits_for_a_sweeps_login(
     assert events.of(Ended) == [Ended(ACCOUNT, None)]
 
 
+class Keychain:
+    """Reading the account's password and logging in, as a test stands them in: the password
+    can be missing, as when the keychain has none for the account, and each read is counted.
+
+    Attributes:
+        missing: Whether the password can't be had: a read raises :class:`PasswordError`.
+        reads: How many times the password has been read.
+        logins: The sessions logged in, oldest first.
+    """
+
+    def __init__(self, server: FakeImapServer, *, missing: bool) -> None:
+        """Stand in for an account's logins to a server.
+
+        Args:
+            server: The server the logins reach.
+            missing: Whether the password can't be had at first.
+        """
+        self._server = server
+        self._lock = threading.Lock()
+        self.missing = missing
+        self.reads = 0
+        self.logins: list[ImapSession] = []
+
+    def open_session(self) -> ImapSession:
+        """Read the password, then log in with it, as the watcher's opener does."""
+        with self._lock:
+            self.reads += 1
+            if self.missing:
+                raise PasswordError(MISSING)
+        session = self._server.connect()
+        with self._lock:
+            self.logins.append(session)
+        return session
+
+
+def test_any_login_that_works_ends_the_wait_for_a_password(
+    server: FakeImapServer, tmp_path: Path
+) -> None:
+    """While the account's password can't be had, the watcher waits, reading it no more on its
+    own, and the password coming back changes nothing by itself. Once a login of the account
+    works on another thread, as the reader's or an archive's, which keep their sessions, the
+    watcher is told so, and ends its wait: it logs in on its own, once, with no sweep, and new
+    mail is synced as it arrives (#126, #221)."""
+    keychain = Keychain(server, missing=True)
+    with watching(
+        keychain.open_session, tmp_path, no_password=(PasswordError,), max_backoff=0.05
+    ) as (watcher, events):
+        assert events.wait_for(NoPassword) == [NoPassword(ACCOUNT, MISSING)]
+        keychain.missing = False  # Back, as once the keychain is unlocked,
+        time.sleep(0.3)  # which the watcher can't see: several of the longest waits.
+        assert (keychain.reads, keychain.logins) == (1, []) and events.of(Watching) == []
+        told = threading.Thread(target=watcher.login_worked)  # As the reader's thread tells it.
+        told.start()
+        told.join(5)
+        events.wait_for(Watching)
+        server.add_message("INBOX", note(2))
+        until(lambda: subjects(tmp_path) == ["Note 1", "Note 2"], "the new mail")
+        assert watcher._session is keychain.logins[0]
+    assert (keychain.reads, len(keychain.logins)) == (2, 1)
+    assert events.of(NoPassword) == [NoPassword(ACCOUNT, MISSING)]
+    assert events.of(Ended) == [Ended(ACCOUNT, None)]
+
+
+def test_a_login_that_worked_before_the_watchers_own_doesnt_end_its_wait(
+    server: FakeImapServer, tmp_path: Path
+) -> None:
+    """A login that worked before the watcher's own began, as the reader's while the watcher
+    still had its connection, doesn't end the wait that the watcher's own failure starts: when
+    the connection drops and the password can no longer be had, the watcher reads it once, and
+    waits, rather than log in again at once. A login that works after does end it (#221)."""
+    keychain = Keychain(server, missing=False)
+    with watching(
+        keychain.open_session, tmp_path, no_password=(PasswordError,), max_backoff=0.05
+    ) as (watcher, events):
+        events.wait_for(Watching)
+        watcher.login_worked()  # The reader's, say, while the watcher has its connection.
+        keychain.missing = True  # The keychain locks,
+        server.fail("idle")  # and the next IDLE drops,
+        server.add_message("INBOX", note(2))  # once the new mail ends the one under way.
+        events.wait_for(NoPassword)
+        time.sleep(0.3)  # Several of the longest waits before reconnecting.
+        assert keychain.reads == 2 and len(events.of(NoPassword)) == 1
+        assert len(events.of(Watching)) == 1
+        keychain.missing = False
+        watcher.login_worked()  # One that works now.
+        events.wait_for(Watching, 2)
+        until(lambda: subjects(tmp_path) == ["Note 1", "Note 2"], "the mail from meanwhile")
+    assert (keychain.reads, len(keychain.logins)) == (3, 2)
+
+
+def test_a_login_that_works_leaves_a_refused_watcher_waiting_for_a_sweeps_login(
+    tmp_path: Path,
+) -> None:
+    """A login of the account that works elsewhere doesn't end the wait after a refused login,
+    which a sweep's login alone ends, as before: after a refusal, the watcher never logs in again
+    on its own (#112, #221)."""
+    refusals = 0
+
+    def refused() -> ImapSession:
+        nonlocal refusals
+        refusals += 1
+        raise ImapLoginError("the server refused the login")
+
+    with watching(refused, tmp_path, max_backoff=0.05) as (watcher, events):
+        events.wait_for(Refused)
+        watcher.login_worked()
+        time.sleep(0.3)  # Several of the longest waits before reconnecting.
+        assert refusals == 1 and len(events.of(Refused)) == 1 and events.of(Watching) == []
+
+
 def test_after_a_refused_login_the_watcher_waits_for_a_sweeps_login(
     server: FakeImapServer, tmp_path: Path
 ) -> None:

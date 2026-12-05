@@ -26,6 +26,9 @@ A read that fails, as with a ``password_cmd`` that exits with an error, stands f
 (#236): the reader says why for each message, in the command's words, and runs the command once.
 ctrl+r has the reader's next login read it again, though its sync borrows the watcher's
 connection and reads nothing.
+
+Once a password that couldn't be had is back, the reader's login that works ends the wait of the
+account's watcher, which logs in on its own and watches again, with no sync (#221).
 """
 
 import dataclasses
@@ -75,12 +78,16 @@ from tests.tui.test_live import (
     REFUSED,
     TAKEN,
     WORK_MISSING,
+    WORK_NO_PASSWORD,
     WORK_REFUSED,
+    WORK_WAITING,
     Logins,
     frames_of,
     live_app,
+    no_live_updates,
     refusals,
     started,
+    subjects,
     until,
 )
 from tests.tui.test_live import refused as work_refused
@@ -1011,3 +1018,46 @@ async def test_ctrl_r_has_the_readers_next_login_read_while_the_watcher_is_conne
         reader = await open_row(app, second)
         assert reader.loaded is not None and reader.loaded.opened.origin is Origin.SERVER
         assert logins.reads("work") == reads + 1 and logins.tried("work") == [TAKEN, TAKEN]
+
+
+# --- A password back ends the watcher's wait (#221) ----------------------------------------------
+
+
+async def test_once_a_password_is_back_the_readers_login_ends_the_watchers_wait(
+    demo: DemoMailbox,
+) -> None:
+    """While work's password can't be had, its watcher waits, reading it no more, and the status
+    bar names work. Once the keychain has it again, and the failed read's half-minute is over
+    (#236), opening a message of work's that is neither archived nor cached logs the reader in,
+    which ends the watcher's wait: the watcher logs in on its own, the status bar says live, and
+    new mail in work's INBOX comes in without a key, with no sync run. Each login reads the
+    password once, the reader's and then the watcher's, and the reader keeps its own (#221)."""
+    logins, clock = Logins(demo), Clock()
+    logins.missing.add("work")
+    app = live_app(demo, backends=logins.backends())
+    app.logins.refused.clock = clock
+    async with app.run_test(size=SIZE) as pilot:
+        assert app.live is not None
+        live, status = app.live, app.query_one(StatusBar)
+        await until(lambda: status.live == WORK_WAITING, "work named in the status bar")
+        await until(lambda: "sync" not in app.jobs, "the first sync")
+        await to_folder(pilot, app, "work", "INBOX")
+        key = listed(app, Place.SERVER_ONLY)[0]
+        reads = logins.reads("work")
+        await pilot.pause(2 * live.first_backoff)  # A watcher that tried again would have read.
+        assert logins.reads("work") == reads and logins.tried("work") == []
+        server = demo.servers["work"]
+        sweeps = server.calls.count("status", folder="Archive")  # Only a sweep looks there.
+        logins.missing.clear()  # As once the keychain is unlocked,
+        clock.advance(REREAD_AFTER)  # and the failed read's half-minute is over.
+        reader = await open_row(app, key)
+        assert reader.loaded is not None and reader.loaded.opened.origin is Origin.SERVER
+        await until(lambda: status.live == "live", "work watched again")
+        server.add_message("INBOX", note(906))  # Only IDLE can bring it in now.
+        cache_path = demo.backends.data_dir / CACHE_FILE
+        await until(lambda: "Note 906" in subjects(cache_path, "work", "INBOX"), "work's new mail")
+        await pilot.pause()
+        assert server.calls.count("status", folder="Archive") == sweeps and "sync" not in app.jobs
+        assert logins.tried("work") == [TAKEN, TAKEN]  # The reader's, then the watcher's own.
+        assert logins.reads("work") == reads + 2
+        assert no_live_updates(app) == [WORK_NO_PASSWORD]
