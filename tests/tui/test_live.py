@@ -66,7 +66,7 @@ from mail_archive.tui.widgets.reader import ReaderPane
 from mail_archive.tui.widgets.status_bar import StatusBar
 from mail_archive.tui.work import Job
 from tests.conftest import DEMO_SEED
-from tests.core.test_logins import Clock, candidates
+from tests.core.test_logins import Clock, candidates, watched
 from tests.messages import note
 from tests.scripted_imap import CAPABILITIES, NON_ASCII_PASSWORD, PASSWORD, ScriptedServer
 from tests.tui.helpers import SIZE, app_on, screen_text, settle
@@ -1318,6 +1318,59 @@ async def test_a_run_returns_only_once_every_watcher_has_ended(demo: DemoMailbox
     await app.run_async(headless=True, size=SIZE, auto_pilot=quit_once_live)
     assert app.live is not None and len(app.live.threads()) == 2
     assert [thread.is_alive() for thread in app.live.threads()] == [False, False]
+
+
+async def test_q_while_a_watcher_waits_behind_a_login_that_hangs_ends_the_run_at_once(
+    demo: DemoMailbox,
+) -> None:
+    """q while work's watcher, logging in again after its connection dropped, waits for its
+    turn behind another login of work's that hangs at the server, as the reader's would on a
+    server that stopped answering, ends the run in a second or two, not the half-minute that
+    wait could last: the watcher stops waiting at once, and sends no login (#239)."""
+    logins, gate, reached = Logins(demo), threading.Event(), threading.Event()
+
+    def hold(account: Account) -> None:  # The login that hangs alone, on a thread of the test's.
+        if threading.current_thread().name == "hangs":
+            reached.set()
+            assert gate.wait(60), "the test never let the login go"
+
+    logins.hold = hold
+    app = live_app(demo, backends=logins.backends())
+    assert app.live is not None
+    live, turns, work = app.live, watched(app.logins.refused), account_of(app, "work")
+
+    def hang() -> None:
+        with app.logins.log_in(work):
+            pass
+
+    hangs = threading.Thread(target=hang, name="hangs", daemon=True)
+    tried, pressed = 0, 0.0
+
+    async def quit_while_work_waits(pilot: Pilot[None]) -> None:
+        nonlocal tried, pressed
+        await started(pilot, app)
+        (watcher,) = [thread for thread in live.threads() if thread.name == "live:work"]
+        hangs.start()
+        await until(reached.is_set, "a login of work's hanging at the server")
+        turns.waiters.clear()  # Only a wait from now on is the one the test looks for.
+        server = demo.servers["work"]
+        server.fail("idle")  # Work's next IDLE drops, once the new mail ends the one under way,
+        server.add_message("INBOX", note(951))  # and its watcher logs in again, behind it.
+        await until(lambda: watcher.ident in turns.waiters, "work's watcher waiting its turn")
+        tried = len(logins.tried("work"))
+        pressed = time.monotonic()
+        await pilot.press("q")
+
+    try:
+        await app.run_async(headless=True, size=SIZE, auto_pilot=quit_while_work_waits)
+        took = time.monotonic() - pressed
+        assert len(logins.tried("work")) == tried  # The watcher sent none, and won't.
+    finally:
+        gate.set()
+    assert took < 3, f"the run took {took:.1f} s to end after q"
+    assert [thread.is_alive() for thread in live.threads()] == [False, False]
+    hangs.join(10)
+    assert not hangs.is_alive()
 
 
 class Prompt:

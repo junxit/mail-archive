@@ -62,7 +62,8 @@
 - **The archive's logins (#151)** go through it too. An archive asks :meth:`Logins.refuses`
   before it journals anything, so an account whose login is refused is left out of the archive
   without a login and with nothing written, and the archive's own note says which key tries the
-  account again.
+  account again. Asked while a login of the account is on its way, as the watcher's is as the
+  app starts, it waits for that login's answer first, so a refusal it brings counts too (#239).
 - **The writes' logins (#238)** go through it too: ``U``, ``s``, ``m``, ``#``, ``u`` and the
   read mark on opening. Each job logs in through :attr:`Logins.refused` itself, with an opener
   that :mod:`~mail_archive.tui.writing` names, since this module names nothing that writes
@@ -74,7 +75,9 @@
   watcher's on its own thread and the others on their thread workers, never on the UI thread,
   and takes a refusal of the same password for its own: so the reader's login and a watcher's,
   begun at once as the app starts, send a wrong password once. Meanwhile the reader says it is
-  fetching the message from the server, and keys answer.
+  fetching the message from the server, and keys answer. A watcher's own login stops as the
+  watcher does, as the app ends: a wait for its turn ends at once, and one not yet sent isn't,
+  so ``q`` waits for no other login's answer (#239).
 - **A server that can't check logins just now (#154)**, as it fails a login with RFC 5530's
   ``[UNAVAILABLE]``, hasn't refused it: nothing is recorded (D16), and the syncs on their own go
   on trying. Each login a watcher or a sweep makes tells the app how it ended, as an
@@ -117,7 +120,7 @@ from mail_archive.core.live import (
     Offline,
     Watching,
 )
-from mail_archive.core.logins import UNAVAILABLE, Refusal, RefusedLogins
+from mail_archive.core.logins import UNAVAILABLE, LoginStop, Refusal, RefusedLogins
 from mail_archive.credentials import CredentialError
 from mail_archive.tui import syncing
 from mail_archive.tui.keys import display
@@ -241,7 +244,9 @@ class Logins:
         self._app = app
         self.refused = RefusedLogins(partial(_post, app), no_password=NO_PASSWORD)
 
-    def log_in(self, account: Account, *, again: bool = False) -> ImapSession:
+    def log_in(
+        self, account: Account, *, again: bool = False, stop: LoginStop | None = None
+    ) -> ImapSession:
         """Log in to an account's server, read-only, on the caller's thread, never the UI's
         (D6): unless the server refused the same password before, and this doesn't try again.
 
@@ -253,6 +258,8 @@ class Logins:
         Args:
             account: The account.
             again: Try even the password the server refused, as ``ctrl+r``'s sync does.
+            stop: Stops the login unless it has been sent, as a watcher's own is stopped as the
+                app ends (#239).
 
         Returns:
             The session.
@@ -269,6 +276,7 @@ class Logins:
             partial(backends.read_password, account),
             partial(_open_with, backends.open_session, account),
             again=again,
+            stop=stop,
         )
         live = self._app.live
         if live is not None:  # A run without live updates has no watcher to tell.
@@ -281,7 +289,10 @@ class Logins:
         never the UI's (D6): the server refused the password the account would log in with now.
 
         Work that writes before it connects asks first, so that a refusal stops it before it
-        has written anything: the archive does (#151), and says :meth:`problem` then.
+        has written anything: the archive does (#151), and says :meth:`problem` then. While a
+        login of the account is on its way, as the watcher's is as the app starts, it waits for
+        that login's answer first, half a minute at most, so that a refusal which that login
+        brings counts too (#239).
 
         Args:
             account: The account.
@@ -290,6 +301,8 @@ class Logins:
             True if a login would be refused without being tried.
 
         Raises:
+            ImapConnectionError: If a login of the account on its way had no answer in that
+                half-minute (#239).
             Exception: Whatever reading the account's password raises; where it would read, a
                 ``CredentialError`` that a read in the last half-minute raised, again, with
                 nothing read (#236).
@@ -430,12 +443,16 @@ class LiveUpdates:
         if self._stopped:  # The app is ending, and waits only for the watchers it stopped.
             return
         app = self._app
+        # Set as the watcher is stopped, as the app ends: its own login, if it waits for its
+        # account's turn, stops waiting at once, and sends nothing (#239).
+        stop = LoginStop()
         watcher = AccountWatcher(
             account.id,
-            partial(self._log_in, account),
+            partial(self._log_in, account, stop=stop),
             app.backends.data_dir,
             partial(_post, app),
             no_password=NO_PASSWORD,  # Then it waits for a sync's login (#126).
+            login_stop=stop,
             idle_seconds=self.idle_seconds,
             retry_seconds=self.retry_seconds,
             first_backoff=self.first_backoff,
@@ -460,7 +477,8 @@ class LiveUpdates:
 
     def join(self, timeout: float | None = None) -> list[threading.Thread]:
         """Wait for every watcher's thread to end, as each does within a second of
-        :meth:`stop` while it waits in ``IDLE``.
+        :meth:`stop` while it waits in ``IDLE``, and at once while its login waits for its
+        account's turn (#239).
 
         Args:
             timeout: How long to wait for them all, at most, in seconds; None to wait as long as
@@ -609,7 +627,9 @@ class LiveUpdates:
         if self._app.start_sync(accounts, automatic=True):
             self._sweeps.clear()
 
-    def _log_in(self, account: Account, *, again: bool = False) -> ImapSession:
+    def _log_in(
+        self, account: Account, *, again: bool = False, stop: LoginStop | None = None
+    ) -> ImapSession:
         """Log in to an account's server for its watcher or a sweep, through the app's
         :class:`Logins`, on their thread, never the UI's (D6); and tell the app how the login
         ended, as an :class:`Unavailable`, from that thread (#154).
@@ -618,6 +638,8 @@ class LiveUpdates:
             account: The account.
             again: Try even the password the server refused, as ``ctrl+r``'s sweep does, the
                 one login the app doesn't make on its own.
+            stop: Stops the login unless it has been sent: the watcher's own, as the watcher is
+                stopped (#239); None for a sweep's.
 
         Returns:
             The session.
@@ -627,7 +649,7 @@ class LiveUpdates:
         """
         said: str | None = None
         try:
-            return self._logins.log_in(account, again=again)
+            return self._logins.log_in(account, again=again, stop=stop)
         except ImapLoginError as error:  # Refusals too, whose words never hold the code.
             said = _for_now(str(error))
             raise

@@ -8,7 +8,9 @@ notification said. The other accounts of the same ``e`` are archived as ever. A 
 server refuses as the archive makes it is recorded and said once, and leaves that account the
 same way. ``ctrl+r``'s login, once it works, or a changed password ends the refusal, and the
 next ``e`` archives. Once a password that couldn't be had is back, the archive's login that works
-ends the wait of the account's watcher, which logs in on its own and watches again (#221).
+ends the wait of the account's watcher, which logs in on its own and watches again (#221). An
+``e`` begun while a login of the account is on its way waits for its answer before it journals
+anything, so that a refusal it brings leaves the account out with nothing written too (#239).
 
 Each test builds a small demo of its own, and stands in for reading passwords and logging in
 with tests/tui/test_live.py's :class:`~tests.tui.test_live.Logins`, which counts the logins, or
@@ -16,6 +18,7 @@ with :class:`StandIn` where the archive runs without an app.
 """
 
 import logging
+import threading
 from contextlib import closing
 from pathlib import Path
 
@@ -25,6 +28,7 @@ from textual.pilot import Pilot
 from mail_archive.config import Account, Config
 from mail_archive.core.db import CACHE_FILE
 from mail_archive.core.imap import ImapSession
+from mail_archive.core.listing import Folder
 from mail_archive.core.logins import REREAD_AFTER, LoginRefused
 from mail_archive.core.state import Place
 from mail_archive.core.vault import open_vault
@@ -34,11 +38,12 @@ from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui import archiving
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.archiving import ArchiveRequest
+from mail_archive.tui.live import Logins as LiveLogins
 from mail_archive.tui.widgets.sidebar import AllInboxes, Sidebar
 from mail_archive.tui.widgets.status_bar import StatusBar
 from mail_archive.tui.work import Job, Reporter
 from tests.conftest import DEMO_SEED
-from tests.core.test_logins import Clock, candidates
+from tests.core.test_logins import Clock, candidates, watched
 from tests.messages import note
 from tests.tui.helpers import SIZE, app_on, config_of, settle
 from tests.tui.test_actions import Recorder, to_folder, vault_rows
@@ -56,7 +61,7 @@ from tests.tui.test_live import (
     until,
 )
 from tests.tui.test_live import refused as work_refused
-from tests.tui.test_reader_logins import WORK_PROBLEM, listed, open_row
+from tests.tui.test_reader_logins import WORK_PROBLEM, in_folder, left_in, listed, open_row
 
 #: What the archive says of work's INBOX while work's login is refused: its own opening, then
 #: the words the reader uses for the same refusal, and no word of the server's.
@@ -201,6 +206,65 @@ async def test_a_login_the_server_refuses_as_the_archive_makes_it_stops_that_acc
         assert logins.tried("work")[tried:] == [REFUSED]  # No login this time.
         assert len(vault_rows(demo, "work")) == rows
         assert archive_jobs(demo, "work") == journaled  # Nothing journaled either.
+
+
+async def test_an_archive_begun_while_a_refused_login_is_on_its_way_journals_nothing(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """e on work's INBOX while a login of work's with the password its server refuses is on its
+    way, as work's first is as the app starts, waits for that login's answer before it journals
+    anything: once the server refuses it, the archive leaves work out as for a refusal recorded
+    before, with nothing of work's in the vault, not even a journaled job, and says why in its
+    own words. That one login is all work's server sees, and its refusal is said once (#151,
+    #239)."""
+    left_in(demo, "work", "INBOX")
+    logins, gate, reached = Logins(demo, refused="work"), threading.Event(), threading.Event()
+
+    def hold(account: Account) -> None:  # Work's first login at the server, whoever makes it.
+        if account.id == "work":
+            reached.set()
+            assert gate.wait(30), "the test never let work's login go"
+
+    logins.hold = hold
+    app = live_app(demo, backends=logins.backends())
+    turns = watched(app.logins.refused)
+    asking: list[int] = []
+    ask = LiveLogins.refuses
+
+    def asked(self: LiveLogins, account: Account) -> bool:  # Whose question, so as to see it wait.
+        asking.append(threading.get_ident())
+        return ask(self, account)
+
+    monkeypatch.setattr(LiveLogins, "refuses", asked)
+    async with app.run_test(size=SIZE) as pilot:
+        sidebar = app.query_one(Sidebar)
+
+        def on_inbox() -> bool:  # The sidebar has the focus, on the folder: e archives all of it.
+            node = sidebar.cursor_node
+            under = node.data if node is not None else None
+            folder = isinstance(under, Folder) and (under.account, under.name) == ("work", "INBOX")
+            return folder and app.focused is sidebar
+
+        try:
+            await until(reached.is_set, "a login of work's at the server")
+            await in_folder(app, "work", "INBOX")
+            await pilot.press("h")
+            await until(on_inbox, "the sidebar on work's INBOX")
+            before = archive_jobs(demo, "work")
+            await pilot.press("e")
+            await until(
+                lambda: bool(asking) and asking[0] in turns.waiters,
+                "the archive waiting for that login's answer",
+            )
+            assert archive_jobs(demo, "work") == before  # Nothing journaled while it waits.
+        finally:
+            gate.set()
+        said = await archive_ended(pilot, app)
+        assert WORK_NOTE in said, said
+        assert not [one for one in said if one.startswith("Archive stopped")], said
+        assert archive_jobs(demo, "work") == before  # Nor once the refusal came.
+        assert logins.tried("work") == [REFUSED]
+        assert refusals(app) == [WORK_REFUSED]
 
 
 @pytest.mark.parametrize("how", ["ctrl+r", "password"])

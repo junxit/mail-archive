@@ -817,7 +817,9 @@ each folder in an account:
    **Archiving (#151)** logs in through that same `Logins` too, on the job's thread. Before an
    account's messages are journaled, the archive asks whether a login would be refused without
    being tried (`RefusedLogins.refuses`, which reads the password as a login would, #152, and
-   tells no server anything):
+   tells no server anything; asked while a login of the account is on its way, as the watcher's
+   is as the app starts, it first waits for that login's answer, as a login waits for its turn,
+   so that a refusal which that login brings counts too, #239):
    if it would, the account is left out of the archive, with no login and nothing written to the
    vault, and the archive's note says the login was refused and which key tries the account
    again, without repeating what the refusal's own notification said. The archive's other
@@ -855,7 +857,9 @@ each folder in an account:
    status bar takes on the UI thread to ask which account is refused. Meanwhile keys answer, and
    the reader says "Fetching from the server…", as for any message the server sends. A login
    waits at most 30 seconds, as long as a login waits for its server, then fails as one the
-   server didn't answer, without being sent.
+   server didn't answer, without being sent. A watcher's own login stops as the watcher does, as
+   the app ends (#239): a wait for its turn ends at once, and one whose turn has come isn't
+   sent, so `q` waits for no other login's answer; the other logins wait as before.
 
    **One read while refused (#152).** A read can cost the user something, a keychain prompt or
    a `password_cmd`'s, so while an account's refusal stands, a read that finds the refused
@@ -1327,9 +1331,11 @@ message from a label folder only removes the label, so the mail stays in All Mai
   sync, an archive or opening mail. A sweep borrows the connection, and the watcher ends its
   `IDLE` within a second to hand it over, so sync and IDLE never need a second one. The app's
   run waits for the watchers' threads as it ends: after `q`, as long as they take, so nothing
-  they log comes after it; after a signal, or the terminal going away, 5 seconds at most, so a
-  watcher held up by a keychain prompt doesn't keep the process (they are daemon threads, which
-  its exit doesn't wait for). Every network call has a timeout (30 seconds), and an `IDLE` only
+  they log comes after it, though a watcher whose login waits for another of its account's to
+  be answered stops waiting at once, and sends none, so `q` waits for no other login's answer
+  (#239); after a signal, or the terminal going away, 5 seconds at most, so a watcher held up
+  by a keychain prompt doesn't keep the process (they are daemon threads, which its exit doesn't
+  wait for). Every network call has a timeout (30 seconds), and an `IDLE` only
   waits a second at a time for a reply to begin, so a server that stops answering ends the
   session rather than hang it, and the app's exit closes a watcher's connection within the
   second. The connections' logins, a write's too, don't go to the server at once: one login per
