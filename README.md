@@ -870,7 +870,11 @@ uv run mail-archive bin purge --older-than 7
 ```
 
 - `bin restore` refuses, and changes nothing, while the vault holds the message again, as after
-  it was archived again: the vault keeps one file for the same bytes.
+  it was archived again: the vault keeps one file for the same bytes. Another file counts only
+  while it holds those bytes on the disk: once it has been rewritten to other bytes, as another
+  program could rewrite it, or deleted, `bin restore` puts the bin's copy back, and `doctor`
+  lists that other file as changed or missing. While it can't be read to tell, as in a folder
+  you may not read, `bin restore` refuses and names it.
 - The TUI purges the bin as it starts, for a few seconds at most, and says what it deleted;
   while another command uses the vault, it waits for the next start. `bin purge` exits with 0
   when it deleted every entry due, and 2 when one couldn't be, which it names.

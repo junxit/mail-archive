@@ -11,6 +11,7 @@ import itertools
 import json
 import os
 import sqlite3
+import stat
 import time
 import unicodedata
 from collections.abc import Callable, Iterator
@@ -32,6 +33,7 @@ from mail_archive.core.vault import (
     MARKER,
     CachedFolder,
     FolderWriter,
+    NotRegularFile,
     RetiredAccount,
     ServerFolders,
     Vault,
@@ -54,16 +56,18 @@ from mail_archive.core.vault import (
     message_id_of,
     open_vault,
     parse_file_name,
+    read_file,
     rebuild_index,
     resume_account,
     retire_account,
     retired_accounts,
+    sha256_file,
     vault_folder,
     vault_lock,
 )
 from mail_archive.demo.fake_server import FakeImapServer
 from tests.archiving import ACCOUNT, archive, bases, sync, vault_files
-from tests.conftest import Binds, write_bind, write_fstab
+from tests.conftest import Binds, at_once, write_bind, write_fstab
 from tests.messages import INVOICE, NEWSLETTER, PLAIN, note
 
 SHA = "0123456789abcdef" * 4
@@ -2275,7 +2279,8 @@ def test_another_link_error_is_not_mistaken_for_no_hard_links(
 def test_files_and_directories_are_flushed_to_the_disk_itself(
     writer: FolderWriter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """F_FULLFSYNC where it exists, as on macOS, else fsync(); the directory opened O_RDONLY."""
+    """F_FULLFSYNC where it exists, as on macOS, else fsync(); the directory opened O_RDONLY, as
+    a directory only, so that a FIFO put in its place is refused rather than waited on (#215)."""
     calls: list[tuple[str, int]] = []
     real_fcntl, real_fsync, real_open = fcntl.fcntl, os.fsync, os.open
     full = getattr(fcntl, "F_FULLFSYNC", None)
@@ -2298,7 +2303,7 @@ def test_files_and_directories_are_flushed_to_the_disk_itself(
     monkeypatch.setattr(vault_module.os, "open", recording_open)
     writer.write("1-1:2,.eml", PLAIN, _sha(PLAIN))
     writer.sync()
-    assert ("open cur", os.O_RDONLY) in calls
+    assert ("open cur", os.O_RDONLY | os.O_DIRECTORY) in calls
     flushes = [call for call in calls if call == ("fcntl", full) or call[0] == "fsync"]
     if full is not None:
         assert flushes == [("fcntl", full)] * 2
@@ -2326,6 +2331,163 @@ def test_a_file_system_that_refuses_f_fullfsync_gets_fsync(
     writer.write("1-1:2,.eml", PLAIN, _sha(PLAIN))
     writer.sync()
     assert len(synced) == 2
+
+
+# --- Reading a file, as a regular file only (#215) --------------------------------------------
+
+#: The ways a vault or bin file is read, each as a call on a path.
+READS: dict[str, Callable[[Path], object]] = {
+    "read_file": read_file,
+    "sha256_file": sha256_file,
+    "sha256_file of a length": lambda path: sha256_file(path, size=len(PLAIN)),
+}
+
+
+def opened_on(path: Path) -> int:
+    """Count this process's open descriptors on a file or directory, as /dev/fd lists them."""
+    found, count = os.lstat(path), 0
+    for name in os.listdir("/dev/fd"):
+        try:
+            count += os.path.samestat(os.fstat(int(name)), found)
+        except OSError:
+            continue  # Closed since it was listed, as the listing's own descriptor is.
+    return count
+
+
+@pytest.mark.parametrize("read", list(READS))
+def test_a_fifo_where_a_file_is_read_is_refused_at_once(read: str, tmp_path: Path) -> None:
+    """A FIFO where a vault or bin file was, as another program may put one, is refused at once
+    as not a regular file, rather than waited on until something opens it for writing (#215,
+    acceptance criterion 2)."""
+    fifo = tmp_path / "1-1:2,S.eml"
+    os.mkfifo(fifo)
+
+    with pytest.raises(NotRegularFile, match="not a regular file") as refused:
+        at_once(lambda: READS[read](fifo), fifo)
+
+    assert refused.value.filename == str(fifo)
+
+
+@pytest.mark.parametrize("read", list(READS))
+def test_a_directory_where_a_file_is_read_leaves_no_descriptor_open(
+    read: str, tmp_path: Path
+) -> None:
+    """A directory where a file was is refused as not a regular file, and the descriptor that
+    found it so is closed: none is open on it after 20 tries, as none was before, where
+    os.fdopen() left one open each time (#215, acceptance criterion 3)."""
+    directory = tmp_path / "1-1:2,S.eml"
+    directory.mkdir()
+    before = opened_on(directory)
+
+    for _ in range(20):
+        with pytest.raises(NotRegularFile):
+            READS[read](directory)
+
+    assert opened_on(directory) == before == 0
+
+
+@pytest.mark.parametrize("there", ["symbolic link", "directory", "directory unreadable"])
+def test_what_isnt_a_regular_file_is_refused_as_such(there: str, tmp_path: Path) -> None:
+    """A symbolic link, which the open itself refuses (ELOOP), and a directory this user may
+    not read, which it refuses too (EACCES), are told from a regular file that can't be opened
+    by what is there, and refused as not regular files (#215)."""
+    path = tmp_path / "1-1:2,S.eml"
+    if there == "symbolic link":
+        (tmp_path / "real.eml").write_bytes(PLAIN)
+        path.symlink_to(tmp_path / "real.eml")
+    else:
+        path.mkdir(mode=0o000 if there == "directory unreadable" else 0o700)
+    try:
+        for each in READS.values():
+            with pytest.raises(NotRegularFile, match="not a regular file"):
+                each(path)
+    finally:
+        if path.is_dir():
+            path.chmod(0o700)
+
+
+def test_a_regular_file_that_cant_be_opened_isnt_taken_for_another_thing(tmp_path: Path) -> None:
+    """A regular file this user may not read fails as it is, with the system's reason, not as a
+    file that isn't regular: only what is there decides that (#215)."""
+    path = tmp_path / "1-1:2,S.eml"
+    path.write_bytes(PLAIN)
+    path.chmod(0o000)
+    try:
+        if os.access(path, os.R_OK):
+            pytest.skip("this user can read a file it has no permission for")
+        for each in READS.values():
+            with pytest.raises(PermissionError):
+                each(path)
+    finally:
+        path.chmod(0o600)
+
+
+def test_a_file_hashed_against_a_length_is_read_no_further_than_one_byte_more(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hashed against the length its row records, a file of another length isn't read at all,
+    and one that grew after its length was read is read no further than that length and one
+    byte, and gives no sha256 (#215)."""
+    path = tmp_path / "1-1:2,S.eml"
+    path.write_bytes(PLAIN)
+    looked = path.stat()
+    real_read, real_fstat = os.read, os.fstat
+    read: list[int] = []
+
+    def counting(descriptor: int, count: int) -> bytes:
+        data = real_read(descriptor, count)
+        if os.path.samestat(real_fstat(descriptor), looked):
+            read.append(len(data))
+        return data
+
+    monkeypatch.setattr(vault_module.os, "read", counting)
+    assert sha256_file(path, size=len(PLAIN)) == _sha(PLAIN)
+    assert sum(read) == len(PLAIN)
+    read.clear()
+    assert sha256_file(path, size=len(PLAIN) - 1) is None
+    assert read == []
+
+    def shorter(descriptor: int) -> os.stat_result:  # As it was when its length was read.
+        found = real_fstat(descriptor)
+        if not os.path.samestat(found, looked):
+            return found
+        return os.stat_result((*found[:6], 10, *found[7:10]))
+
+    monkeypatch.setattr(vault_module.os, "fstat", shorter)
+    assert sha256_file(path, size=10) is None
+    assert sum(read) == 11
+
+
+@pytest.mark.parametrize("there", ["FIFO", "directory", "symbolic link"])
+def test_a_file_already_in_cur_that_isnt_a_plain_one_is_a_conflict(
+    there: str, writer: FolderWriter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Something other than a plain file where a file in cur/ was fails the message as a
+    conflict, at once and as before. A FIFO or a directory swapped in just after the writer
+    looked at the file is found by the descriptor it reads through, so a FIFO is never waited
+    on while the vault's lock is held; a symbolic link, which that open refuses, by what is there
+    (#215, acceptance criterion 2)."""
+    writer.write("1-1:2,.eml", PLAIN, _sha(PLAIN))
+    path = writer.directory / "cur" / "1-1:2,.eml"
+    looked = path.lstat()  # What a look by its name found: the whole file.
+    path.rename(writer.directory / "aside.eml")
+    if there == "FIFO":
+        os.mkfifo(path)
+    elif there == "directory":
+        path.mkdir()
+    else:
+        path.symlink_to(writer.directory / "aside.eml")
+    lstat = os.lstat
+
+    def as_it_was(target: str | Path, *args: object, **options: object) -> os.stat_result:
+        return looked if Path(os.fsdecode(target)) == path else lstat(target, *args, **options)
+
+    if there != "symbolic link":  # It came after the look, which saw the file.
+        monkeypatch.setattr(vault_module.os, "lstat", as_it_was)
+    with pytest.raises(WriteConflict, match="isn't a plain file"):
+        at_once(lambda: writer.write("1-1:2,S.eml", PLAIN, _sha(PLAIN)), path)
+
+    assert not stat.S_ISREG(lstat(path).st_mode)  # Left as it is.
 
 
 def test_verification_rereads_the_file(writer: FolderWriter) -> None:

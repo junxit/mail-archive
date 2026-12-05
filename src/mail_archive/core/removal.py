@@ -47,9 +47,7 @@ Typical usage example:
 """
 
 import json
-import os
 import sqlite3
-import stat
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
@@ -239,18 +237,14 @@ def _holds(path: Path, size: int, sha256: str) -> bool:
     """Whether a vault file holds the bytes its row records: a regular file there, of the length
     its row records, whose bytes have the sha256 its row records (#150).
 
-    Its length is looked at first, so a file of another length is never read. A file that can't
-    be looked at, or read, counts as not there, so it keeps nothing.
+    Its length is looked at first, on the descriptor its bytes are read through, so a file of
+    another length is never read, and nothing put there after the look, such as a FIFO, is read
+    or waited on (#215). A file that can't be looked at, or read, counts as not there, so it
+    keeps nothing.
     """
     try:
-        found = os.lstat(path)
-    except OSError:
-        return False
-    if not stat.S_ISREG(found.st_mode) or found.st_size != size:
-        return False
-    try:
-        return sha256_file(path) == sha256
-    except OSError:  # Its bytes can't be read, as on a failing disk.
+        return sha256_file(path, size=size) == sha256
+    except OSError:  # It isn't there, isn't a regular file, or can't be read, as on a failing disk.
         return False
 
 

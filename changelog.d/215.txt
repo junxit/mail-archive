@@ -1,0 +1,4 @@
+- Fixed: `bin restore` puts an entry back once the vault's other file of the same bytes has been rewritten or deleted, rather than leave it for the purge (#215)
+- Fixed: reading, hashing or flushing a vault or bin file never waits on a FIFO put in its place, nor leaves a descriptor open on a directory found there (#215)
+- Fixed: a FIFO named .bin no longer holds up the bin's recovery, or its check in doctor, which pass over it at once as no directory (#215)
+- Changed: a move into or out of the vault bin flushes each level of its file's directory it found, not only those it made, before it records the move (#215)
