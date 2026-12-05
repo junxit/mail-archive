@@ -298,8 +298,10 @@ The TUI:
   any more or may not, it asks a second time, and says so. A file that holds the message for
   several folders leaves the vault for all of them, and the question says how many. Nothing on
   the server changes. Archives of its folders then skip the message, as the question says, until
-  you archive the message itself (see Mail you removed from your vault, below). As it starts, the
-  TUI purges from the bin what has waited `bin_retention_days`.
+  you archive the message itself (see Mail you removed from your vault, below). If, by the time
+  the removal runs, a sync has found the server's copy gone, or only in the server's Trash, which
+  the question didn't say, nothing is removed, and it says to ask again; the next question says
+  what changed. As it starts, the TUI purges from the bin what has waited `bin_retention_days`.
 - **The vault bin** (`g b`) lists what left your vault, newest first, with what
   `mail-archive bin list` shows of each entry: its id, when it was removed and why, its size and
   purge date, its path in the vault, and its sender and subject; then what the bin holds in all.

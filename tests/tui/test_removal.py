@@ -610,6 +610,202 @@ def test_a_job_whose_message_left_the_server_since_the_question_removes_nothing(
     assert entries(demo_mailbox) == [] and in_vault(demo_mailbox, row)
 
 
+#: What the question says of a message whose only server copies are in the server's Trash.
+IN_TRASH = "Its only server copies are in the server's Trash, which the server empties in time."
+
+
+def trashable_rows(demo: DemoMailbox) -> list[int]:
+    """The work account's vault rows in your vault, with no detail, whose message has a
+    Message-ID, by which its copy in Trash is matched to them once it is moved there."""
+    with closing(open_vault(demo.vault_root).open_db()) as vault_db:
+        known = {
+            row
+            for (row,) in vault_db.execute("SELECT id FROM messages WHERE message_id IS NOT NULL")
+        }
+    return [row for row in work_rows(demo, Place.IN_VAULT) if row in known]
+
+
+def moved_to_trash(demo: DemoMailbox, row: int) -> None:
+    """Record in the header cache what a sync finds once another client, such as webmail, has
+    moved a vault row's message to the server's Trash: every copy of it gone from its folder,
+    and one in its account's Trash, under a UID of its own there."""
+    with closing(open_vault(demo.vault_root).open_db()) as vault_db:
+        account, message_id = vault_db.execute(
+            "SELECT account, message_id FROM messages WHERE id = ?", (row,)
+        ).fetchone()
+    assert message_id is not None
+    with closing(connect_database(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        with transaction(cache):
+            columns = ", ".join(
+                name
+                for _, name, *_ in cache.execute("PRAGMA table_info(server_messages)")
+                if name not in {"id", "folder_id", "uidvalidity", "uid", "present"}
+            )
+            gone = [
+                copy
+                for (copy,) in cache.execute(
+                    "UPDATE server_messages SET present = 0 "
+                    "WHERE account = ? AND message_id = ? AND present = 1 RETURNING id",
+                    (account, message_id),
+                )
+            ]
+            assert gone, "the cache has no present copy of it to move"
+            trash, uidvalidity, uid = cache.execute(
+                "SELECT f.id, f.uidvalidity, coalesce(max(s.uid), 0) + 1 FROM folders f "
+                "LEFT JOIN server_messages s ON s.folder_id = f.id "
+                "WHERE f.account = ? AND f.special_use = ? GROUP BY f.id",
+                (account, "\\Trash"),
+            ).fetchone()
+            cache.execute(
+                f"INSERT INTO server_messages (folder_id, uidvalidity, uid, present, {columns}) "  # noqa: S608 - the table's own columns
+                f"SELECT ?, ?, ?, 1, {columns} FROM server_messages WHERE id = ?",
+                (trash, uidvalidity, uid, min(gone)),
+            )
+
+
+def test_a_job_whose_server_copy_went_to_trash_since_the_question_removes_nothing(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """A removal said yes to on a question that said nothing changes on the server, whose
+    server copy another client then moves to Trash, as a sync finds before the job: that is
+    still one question (D9, invariant 3), but not the one said yes to, so the job removes
+    nothing and says to ask again (#220, the owner's option 2). Asked again, the question says
+    the server empties its Trash in time, and a yes to it removes the message."""
+    row = trashable_rows(demo_mailbox)[0]
+    asked = plan_of(demo_mailbox, VAULT, row)
+    first = ConfirmRemoval(confirmed(VAULT, row, asked))._what_happens().plain
+    assert (asked.loss, asked.in_trash, asked.asks_twice) == (Loss.NONE, False, False)
+    assert "Nothing changes on the server." in first and IN_TRASH not in first
+
+    moved_to_trash(demo_mailbox, row)
+    again = plan_of(demo_mailbox, VAULT, row)
+    # Only the Trash changed: the same files, and one question still, which alone stopped
+    # nothing before #220.
+    assert (again.files, again.loss, again.asks_twice, again.in_trash) == (
+        asked.files,
+        Loss.NONE,
+        False,
+        True,
+    )
+
+    assert run_removal(demo_mailbox, confirmed(VAULT, row, asked)) == [(CHANGED, "warning")]
+    assert entries(demo_mailbox) == [] and in_vault(demo_mailbox, row)
+
+    second = ConfirmRemoval(confirmed(VAULT, row, again))._what_happens().plain
+    assert IN_TRASH in second and "Nothing changes on the server." not in second
+    ((said, severity),) = run_removal(demo_mailbox, confirmed(VAULT, row, again))
+    assert (severity, said.startswith("Removed from your vault: Lunch on Friday.")) == (
+        "information",
+        True,
+    )
+    assert [entry.message_row for entry in entries(demo_mailbox)] == [row]
+    assert not in_vault(demo_mailbox, row)
+
+
+@pytest.mark.parametrize("trash", [False, True], ids=["outside Trash", "in Trash"])
+def test_a_removal_whose_plan_is_as_its_question_read_it_goes_ahead(
+    trash: bool, demo_mailbox: DemoMailbox
+) -> None:
+    """A removal whose plan the job finds as the question read it goes ahead on that one
+    question: with a server copy outside Trash, and with its only server copies in Trash, which
+    the question said (#220)."""
+    row = trashable_rows(demo_mailbox)[0]
+    if trash:
+        moved_to_trash(demo_mailbox, row)
+    asked = plan_of(demo_mailbox, VAULT, row)
+    assert (asked.loss, asked.asks_twice, asked.in_trash) == (Loss.NONE, False, trash)
+    assert plan_of(demo_mailbox, VAULT, row) == asked
+
+    ((said, severity),) = run_removal(demo_mailbox, confirmed(VAULT, row, asked))
+
+    assert severity == "information" and said.startswith("Removed from your vault: ")
+    assert [entry.message_row for entry in entries(demo_mailbox)] == [row]
+    assert not in_vault(demo_mailbox, row)
+
+
+def plan_with(loss: Loss = Loss.NONE, *, in_trash: bool = False, kept: bool = False) -> RemovalPlan:
+    """A plan of one file, as the job compares the one confirmed with the one it reads."""
+    return RemovalPlan("work", removal("INBOX").plan.files, loss, in_trash, kept)
+
+
+@pytest.mark.parametrize(
+    ("asked", "now", "stops"),
+    [
+        (plan_with(), plan_with(), False),
+        (plan_with(in_trash=True), plan_with(in_trash=True), False),
+        (plan_with(), plan_with(in_trash=True), True),
+        (plan_with(kept=True), plan_with(in_trash=True, kept=True), True),
+        (plan_with(Loss.UNKNOWN), plan_with(in_trash=True), True),
+        (plan_with(Loss.LAST), plan_with(in_trash=True), True),
+        (plan_with(in_trash=True), plan_with(), False),
+        (plan_with(in_trash=True), plan_with(Loss.UNKNOWN), True),
+        (plan_with(in_trash=True), plan_with(Loss.LAST), True),
+        (plan_with(), plan_with(Loss.LAST), True),
+        (plan_with(Loss.UNKNOWN), plan_with(Loss.LAST), True),
+        (plan_with(Loss.LAST), plan_with(Loss.UNKNOWN), False),
+    ],
+    ids=[
+        "as asked",
+        "as asked, in Trash",
+        "gone to Trash since",
+        "gone to Trash since, kept by a twin",
+        "gone to Trash since two questions for an unknown copy",
+        "gone to Trash since two questions for the last copy",
+        "back out of Trash",
+        "Trash emptied, not yet swept",
+        "Trash emptied and swept",
+        "gone from the server",
+        "a worse loss",
+        "a lesser loss",
+    ],
+)
+def test_which_plans_read_again_stop_the_job(
+    asked: RemovalPlan, now: RemovalPlan, stops: bool
+) -> None:
+    """The job stops on a plan read again that takes a second question where the one said yes
+    to took one, or a second for a worse loss (#33); or whose only server copies have gone to
+    the server's Trash since its questions, which didn't say so, even two of them (#220). One
+    that stakes less goes ahead, as one back out of Trash does."""
+    assert removing._worse(now, asked) is stops
+
+
+async def test_r_asks_again_once_the_server_copy_went_to_trash_while_it_asked(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """``R`` asks once, saying nothing changes on the server; a sync then finds the server's copy
+    in Trash. ``Enter`` removes nothing and says to ask again. ``R`` again asks with the Trash
+    line, and ``Enter`` removes it (#220)."""
+    candidates = set(trashable_rows(demo_mailbox))
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await open_in_sidebar(pilot, app, "work", "INBOX")
+        await pilot.press("l")
+        await to_scope(pilot, app, Scope.VAULT)
+        row = await to_row(pilot, app, lambda each: each.kind == VAULT and each.id in candidates)
+        await pilot.press("R")
+        await asked(pilot, app, ConfirmRemoval)
+        assert "Nothing changes on the server." in text(app)
+        moved_to_trash(demo_mailbox, row.id)  # While the question is up.
+        await pilot.press("enter")
+        await until(pilot, lambda: "remove" not in app.jobs, "the removal that stops")
+        await settle(pilot)
+        assert notes(app)[-1] == CHANGED
+        assert entries(demo_mailbox) == [] and in_vault(demo_mailbox, row.id)
+
+        await to_row(pilot, app, lambda each: each.kind == VAULT and each.id == row.id)
+        await pilot.press("R")
+        await asked(pilot, app, ConfirmRemoval)
+        shown = text(app)
+        assert "Its only server copies are in the server's Trash" in shown
+        assert "Nothing changes on the server." not in shown
+        await pilot.press("enter")
+        await until(pilot, lambda: "remove" not in app.jobs, "the removal asked again")
+        await settle(pilot)
+        assert notes(app)[-1].startswith("Removed from your vault: ")
+    assert [entry.message_row for entry in entries(demo_mailbox)] == [row.id]
+
+
 def test_two_files_each_kept_by_the_other_are_never_both_removed_on_one_question(
     demo_mailbox: DemoMailbox,
 ) -> None:
