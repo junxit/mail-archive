@@ -1683,14 +1683,20 @@ message from a label folder only removes the label, so the mail stays in All Mai
     through one shows at once, the rest hidden, since a card made in a step takes frames of
     its own to lay out.
     `tests/bench/test_thread_bench.py` times each step through 300 messages in the UI
-    thread's time, all that it sets off counted, and bounds the slowest at 50 ms and the
-    median at 8 ms on a runner as fast as CI's typical one. On another runner both bounds are
-    scaled by how long a fixed reference takes there, timed after each step: Textual laying
-    out a made message's text, with none of the app's code in it (#202). A loaded runner
-    slows the reference as it slows the steps; a regression in the app slows only the steps,
-    and a step that lays out every card moves the median, if not the slowest. A card's folds
-    stay as the user left them while its conversation shows, through the card being hidden
-    and shown again; opened afresh, the conversation has them all closed.
+    thread's time, all that it sets off counted, and bounds every step but the slowest at
+    40 ms and the median at 7.5 ms on a runner as fast as CI's typical one: one step may
+    take longer, as a spike of the runner's own can make one (#273). On another runner both
+    bounds are scaled by how long a fixed reference takes there, timed after each step: Textual
+    laying out a made message's text, with none of the app's code in it (#202). A loaded
+    runner slows the reference as it slows the steps; a regression in the app slows the steps
+    far more than the reference, which it moves only through what the steps leave the thread
+    to run on: #214's probes, which laid out every card on each step or doubled every
+    callback's time, raised it by up to 13%, and #273's by up to 5%, while each still failed
+    a bound. A release of Textual or Rich can move the reference too, so a bench run with
+    releases other than those it was timed with says so beside it (#273). A step that lays out
+    every card moves the median, if not the slowest. A card's folds stay as the user left them
+    while its conversation shows, through the card being hidden and shown again; opened
+    afresh, the conversation has them all closed.
   - **Scroll bar (#134).** For a conversation of more than 21 messages, the reader's scroll
     bar stands for all of them, not for the cards shown (`ConversationBar`, in Textual's bar's
     place): its thumb's size is the share of the messages in view, a row at least, and its
@@ -1721,6 +1727,10 @@ message from a label folder only removes the label, so the mail stays in All Mai
     so a move of the thumb, a step that changes the cards shown, or a scroll that shows or hides
     cards above the text in view, also scrolls at once to where the card or the text will be,
     each card taken to be as tall as its message's card was, or as the cards on average.
+    The bench times each move of the thumb dragged through the 300 messages the same way, and
+    bounds every move but the slowest at 50 ms, #29's bound on one callback, and the median at
+    29 ms (#273): a move past the cards shown that laid out all 21 cards afresh, as each did
+    before the cards it shares were kept, takes the median past 33 ms.
 - **Progress appears in the status bar, never as a modal.** Toasts use Textual's `notify`.
 
 ### 6.2 Keys

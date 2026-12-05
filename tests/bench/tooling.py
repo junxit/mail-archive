@@ -1,6 +1,7 @@
 """What the benchmarks share: the versions their numbers depend on, a run of Python in a
 process of its own that is never left running (#166), and a reference to time beside a bench's
-own work, so that its bound can move with the runner's load (#202).
+own work, so that its bound can move with the runner's load (#202), which says so when a run
+has releases of Textual or Rich other than those it was timed with (#273).
 """
 
 import asyncio
@@ -12,6 +13,7 @@ import statistics
 import sys
 import time
 from dataclasses import dataclass, field
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
@@ -38,12 +40,18 @@ REFERENCE_LINES = tuple(
 REFERENCE_WIDTH = 70
 
 #: How long :func:`reference_work` takes on CI's typical runner, in seconds of the thread's own
-#: CPU time, by its median beside the j/k steps (#202): 1.11 and 1.14 ms on 2026-11-29 on the
-#: two runners that ran the steps as main's typical bench jobs had (slowest steps of 37.7 and
-#: 38.2 ms, against 34.8 to 39.7), and 1.71 to 1.76 ms on the slower runners that ran every
-#: step about 1.3 to 1.5 times as long. A bench scales a bound set for the typical runner to the
-#: one it runs on by how long the reference takes there (:meth:`Reference.scaled`).
-TYPICAL_REFERENCE = 0.00114
+#: CPU time, by its median beside the j/k steps: its median over the 84 bench jobs from #214's
+#: merge to 2026-12-05 on the commonest kind of runner, whose tuned start collection takes about
+#: 2.7 ms in the GC bench (1.07 to 1.29 ms; #202 set 1.14 from three of them). The mid-speed
+#: runners, about 2 ms there, ran it in 1.17 ms by the median; the slow ones, about 2.4 ms, in
+#: 1.73; the fastest, about 1.7 ms, in 0.93 (#273). A bench scales a bound set for the typical
+#: runner to the one it runs on by how long the reference takes there (:meth:`Reference.scaled`).
+TYPICAL_REFERENCE = 0.00110
+
+#: The releases :data:`TYPICAL_REFERENCE` was timed with. The reference is their code, so a
+#: release of either can make it faster or slower beside the app, and move every bound scaled
+#: by it: a bench run with others says so beside the reference (:meth:`Reference.said`, #273).
+TIMED_WITH = {"textual": "8.2.8", "rich": "15.0.0"}
 
 
 def reference_work() -> None:
@@ -54,12 +62,33 @@ def reference_work() -> None:
         line.render_segments()
 
 
+def untimed_releases() -> list[str]:
+    """The releases of Textual and Rich in this run that :data:`TYPICAL_REFERENCE` wasn't timed
+    with (#273).
+
+    Returns:
+        Such as ``["Textual 8.3.0"]``; none on the releases it was timed with.
+    """
+    return [
+        f"{name.title()} {version(name)}"
+        for name, timed in TIMED_WITH.items()
+        if version(name) != timed
+    ]
+
+
 @dataclass
 class Reference:
     """A fixed piece of work, :func:`reference_work`, timed beside a bench's own in the same
-    thread's CPU time (#202). A change to the app leaves it as it was, while a loaded runner
-    slows it as it slows the app, so a bound relative to it moves with the runner's load but
-    not with the app's code.
+    thread's CPU time (#202). A loaded runner slows it as it slows the app, and it runs none of
+    the app's code, so a bound relative to it moves with the runner's load but not with the
+    app's code. A regression in the app moves it far less than the app's own times, through
+    what the app's work leaves the thread to run on: #214's probes, which laid out every card
+    on each step or doubled every callback's time, raised it by up to 13% on a slow runner, and
+    #273's by up to 5%, while each still failed a bound. A plain-Python reference moved more,
+    by up to 27%, as it shares none of the code the app's work leaves warm (#273). It is
+    Textual's and Rich's code, though, so a release of either can move it, and the bounds with
+    it: a bench says so when it runs on releases other than those it was timed with
+    (:meth:`said`, #273).
 
     Attributes:
         runs: How long each run took, in seconds of the thread's own CPU time.
@@ -95,15 +124,39 @@ class Reference:
         """
         return bound * self.pace
 
+    def said(self) -> str:
+        """Say what the reference took, for a bench to print beside its own numbers: its median
+        and its pace, and any release of Textual or Rich in this run other than those it was
+        timed with, which may have moved it, and every bound scaled by it (#273).
+
+        Returns:
+            Such as ``"the reference 1.12 ms beside them, 1.02 times CI's typical runner's"``.
+        """
+        said = (
+            f"the reference {self.median * 1000:.2f} ms beside them, {self.pace:.2f} times CI's"
+            " typical runner's"
+        )
+        if untimed := untimed_releases():
+            timed = " and ".join(f"{name.title()} {each}" for name, each in TIMED_WITH.items())
+            said += (
+                f" (timed with {timed}, not this run's {' and '.join(untimed)}, which may have"
+                " moved it, and the bounds with it)"
+            )
+        return said
+
 
 def versions() -> str:
-    """Name the versions a bench's numbers depend on, for it to print beside them: Python's, and
-    SQLite's, since a release of SQLite can change how it plans a query and how it locks.
+    """Name the versions a bench's numbers depend on, for it to print beside them: Python's;
+    SQLite's, since a release of SQLite can change how it plans a query and how it locks; and
+    Textual's and Rich's, which lay out and draw all that the app shows (#273).
 
     Returns:
-        Such as ``"Python 3.15.2, SQLite 3.50.4"``.
+        Such as ``"Python 3.15.2, SQLite 3.50.4, Textual 8.2.8, Rich 15.0.0"``.
     """
-    return f"Python {platform.python_version()}, SQLite {sqlite3.sqlite_version}"
+    return (
+        f"Python {platform.python_version()}, SQLite {sqlite3.sqlite_version},"
+        f" Textual {version('textual')}, Rich {version('rich')}"
+    )
 
 
 async def run_apart(*argv: str, timeout: float = TIMEOUT) -> dict[str, Any]:

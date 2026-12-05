@@ -1,6 +1,8 @@
 """The benchmarks' own tooling, in the fast suite (#166): a bench's process of its own is never
-left running, the benches name SQLite's version, their corpora journal what they archive, and
-the reference a bench scales its bounds by runs none of the app's code (#202).
+left running, the benches name SQLite's, Textual's and Rich's versions, their corpora journal
+what they archive, and the reference a bench scales its bounds by runs none of the app's code
+(#202), and says so when a run has releases of Textual or Rich other than those it was timed
+with (#273).
 
 None of these is a benchmark, so they carry no ``bench`` marker.
 """
@@ -11,13 +13,21 @@ import platform
 import re
 import sqlite3
 from contextlib import closing
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
 
 from mail_archive.core.vault import open_vault
-from tests.bench import list_corpus, search_corpus
-from tests.bench.tooling import TYPICAL_REFERENCE, Reference, run_apart, versions
+from tests.bench import list_corpus, search_corpus, tooling
+from tests.bench.tooling import (
+    TIMED_WITH,
+    TYPICAL_REFERENCE,
+    Reference,
+    run_apart,
+    untimed_releases,
+    versions,
+)
 
 
 async def test_a_process_still_running_at_its_timeout_is_killed_and_the_bench_says_so() -> None:
@@ -72,10 +82,43 @@ def test_a_bound_is_scaled_by_how_long_the_reference_took_against_ci_s_typical_r
     assert reference.scaled(0.050) == pytest.approx(0.075)
 
 
-def test_the_benches_name_sqlites_version_beside_pythons() -> None:
+def test_a_run_on_other_releases_of_textual_or_rich_says_so_beside_the_reference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The reference is Textual's and Rich's code, so a release of either can move how long it
+    takes, and every bound scaled by it. Beside the reference, a bench run with releases other
+    than those it was timed with names them, and the ones it was timed with; a run with those
+    says no more than how long it took and its pace (#273)."""
+    reference = Reference(runs=[TYPICAL_REFERENCE])
+    took = (
+        f"the reference {TYPICAL_REFERENCE * 1000:.2f} ms beside them, 1.00 times CI's typical"
+        " runner's"
+    )
+    monkeypatch.setattr(tooling, "version", TIMED_WITH.__getitem__)
+    assert untimed_releases() == []
+    assert reference.said() == took
+    others = {"textual": "9.0.0", "rich": "15.1.0"}
+    monkeypatch.setattr(tooling, "version", others.__getitem__)
+    assert untimed_releases() == ["Textual 9.0.0", "Rich 15.1.0"]
+    assert reference.said() == (
+        f"{took} (timed with Textual {TIMED_WITH['textual']} and Rich {TIMED_WITH['rich']},"
+        " not this run's Textual 9.0.0 and Rich 15.1.0, which may have moved it, and the bounds"
+        " with it)"
+    )
+    monkeypatch.setattr(tooling, "version", {**TIMED_WITH, "rich": "15.1.0"}.__getitem__)
+    assert reference.said().endswith(
+        " not this run's Rich 15.1.0, which may have moved it, and the bounds with it)"
+    )
+
+
+def test_the_benches_name_sqlites_textuals_and_richs_versions_beside_pythons() -> None:
     """What the benches print beside their numbers names SQLite's version, which changes how a
-    query is planned and how locks are taken, as well as Python's."""
-    assert versions() == f"Python {platform.python_version()}, SQLite {sqlite3.sqlite_version}"
+    query is planned and how locks are taken, and Textual's and Rich's, which lay out and draw
+    what the app shows (#273), as well as Python's."""
+    assert versions() == (
+        f"Python {platform.python_version()}, SQLite {sqlite3.sqlite_version},"
+        f" Textual {version('textual')}, Rich {version('rich')}"
+    )
 
 
 def journaled(vault_db: sqlite3.Connection) -> tuple[int, int]:
