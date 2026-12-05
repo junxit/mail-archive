@@ -1,10 +1,10 @@
 """Benchmarks for moving through a long conversation in the thread view: on a runner as fast as
 CI's typical one, every ``j`` and ``k`` step through 300 messages (#133) but the slowest takes
-under 50 ms of the UI thread's time, #29's bound on one callback, all that the step sets off
-counted, and the median step under 8 ms; and every move of the scroll bar's thumb dragged
-through the 300 messages (#134) but the slowest takes under 50 ms too, and the median move under
-30 ms (#273). One step or move may take longer, as a spike of the runner's own can make one:
-a bound on the slowest move failed a bench job that a single move took past it (#273).
+under 40 ms of the UI thread's time, all that the step sets off counted, and the median step
+under 7 ms; and every move of the scroll bar's thumb dragged through the 300 messages (#134)
+but the slowest takes under 50 ms, #29's bound on one callback, and the median move under 29 ms
+(#273). One step or move may take longer, as a spike of the runner's own can make one: a bound
+on the slowest move failed a bench job that a single move took past it (#273).
 
 On another runner the bounds are scaled by how long a reference takes there, timed after each
 step and each move (#202): Textual laying out a made message's text, with none of the app's
@@ -62,31 +62,32 @@ from tests.tui.test_long_conversations import (
 pytestmark = pytest.mark.bench
 
 #: The longest a step but the slowest may take of the UI thread's time on a runner as fast as
-#: CI's typical one: #29's bound on one callback. On another it is scaled by how long the
-#: reference takes there beside the steps (:meth:`~tests.bench.tooling.Reference.scaled`, #202).
-#: The drag bench bounds its moves but the slowest by #29's bound too
-#: (:data:`~tests.tui.test_long_conversations.SLOWEST`).
+#: CI's typical one. On another it is scaled by how long the reference takes there beside the
+#: steps (:meth:`~tests.bench.tooling.Reference.scaled`, #202).
 #:
-#: As 50 ms on every runner it failed 10 of 47 bench jobs on 2026-11-28 and 29, at 50.5 to
-#: 56.8 ms: CI's slower runners ran every step 1.3 to 1.5 times as long as the others. They run
-#: the reference about 1.5 times as long too, so scaled, the slowest step reads as 35 to 39 ms
-#: on either kind of runner (51.9 to 56.8 ms unscaled on the slower ones). A regression that
-#: doubles every step reads as 66 to 73 ms. PROVISIONAL (#273): the second slowest.
-TARGET = 0.050
+#: It was 50 ms on the slowest step, #29's bound on one callback (#202), which scaled, failed
+#: none of the bench jobs since; a single slow step can fail it, as a single move failed the
+#: drag bench's (#273). Since #164 the steps take less: the second slowest has read as 24.7 to
+#: 31.3 ms, and a regression that doubles every callback's time as 49.6 ms on a slow runner,
+#: under 50 (#273's probes). At 40 ms each has about 1.25 times room. PROVISIONAL.
+TARGET = 0.040
 
 #: The longest the median step may take on such a runner, scaled the same way (#202).
 #:
 #: The slowest steps already lay out every card shown, so a step that lays all of them out, as
 #: each did before #133, leaves the slowest as they were: the bound on them can't see it. It
-#: raises the median 1.8 to 2.0 times, which reads as 8.8 to 10.6 ms, on CI's slower runners
-#: and on an Apple Silicon Mac. Unchanged, the median reads as 6.2 to 6.8 ms on the typical
-#: runners and 5.3 to 5.8 ms on the slower ones, which run the reference relatively slower than
-#: a plain step. PROVISIONAL (#273).
-MEDIAN_TARGET = 0.008
+#: about doubles the median, which reads as 9.7 to 10.6 ms (#273's probes). Unchanged, the
+#: median has read as 4.2 to 5.5 ms since #164 made the cards' widgets fewer, the slow runners
+#: lowest, as they run the reference relatively slower than a plain step. It was 8 ms, set
+#: before #164 (#202). PROVISIONAL.
+MEDIAN_TARGET = 0.007
 
 #: The longest the median move of the thumb may take on such a runner, scaled the same way
-#: (#273). PROVISIONAL.
-MOVE_MEDIAN_TARGET = 0.030
+#: (#273). A move past the cards shown that lays out all 21 cards afresh, as each did before
+#: ``ThreadView.around()`` kept those it shares (af55353), reads as 33.5 to 34.1 ms by the
+#: median (#273's probes). Unchanged, the median has read as 20.8 to 24.9 ms since #164, and as
+#: 25.6 ms on #200's failed attempt, before it. PROVISIONAL.
+MOVE_MEDIAN_TARGET = 0.029
 
 
 @pytest.fixture
@@ -125,12 +126,12 @@ async def step(app: MailArchiveApp, key: str, place: int) -> None:
     raise AssertionError(f"the step to the message at {place} never settled")
 
 
-async def test_j_and_k_steps_through_300_messages_have_one_over_50_ms_at_most_scaled_to_its_runner(
+async def test_j_and_k_steps_through_300_messages_have_one_over_40_ms_at_most_scaled_to_its_runner(
     long_mailbox: Backends, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """``k`` from the newest of the 300 messages to the first, then ``j`` back: on a runner as
-    fast as CI's typical one, every step but the slowest takes under 50 ms of the UI thread's
-    time (#273) and the median step under 8 ms, both bounds scaled to the runner the bench runs
+    fast as CI's typical one, every step but the slowest takes under 40 ms of the UI thread's
+    time and the median step under 7 ms (#273), both bounds scaled to the runner the bench runs
     on by the reference timed after each step (#202). The median, the 95th percentile and the
     slowest steps are printed, with the reference, what the slowest step reads, and what each
     bound reads."""
@@ -212,7 +213,7 @@ async def test_thumb_moves_through_300_messages_have_one_over_50_ms_at_most_scal
     """The scroll bar's thumb dragged a row at a time from the bottom of the bar to its top and
     back, three times: on a runner as fast as CI's typical one, every move but the slowest takes
     under 50 ms of the UI thread's time, #29's bound on one callback, all it sets off counted,
-    and the median move under 30 ms (#273), both bounds scaled to the runner the bench runs on
+    and the median move under 29 ms (#273), both bounds scaled to the runner the bench runs on
     by the reference timed after each move (#202); and the view shows no more cards than #114
     allows. The median, the 95th percentile and the slowest moves are printed, with the
     reference, what the slowest move reads, what each bound reads, and the slowest callbacks."""
