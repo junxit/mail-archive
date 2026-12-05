@@ -81,20 +81,26 @@ An attribute named by a string literal counts as that attribute: ``getattr``, ``
 ``delattr``, ``inspect.getattr_static``, ``operator.attrgetter`` and ``methodcaller``,
 ``__getattribute__`` and its kin, ``vars(x)["name"]``, ``vars(x).get("name")``,
 ``vars(x).update(name=...)`` and ``x.__dict__["name"]``. A name read from ``__builtins__`` or
-``globals()`` counts as that name.
+``globals()`` counts as that name. So does a string built from literals alone, with ``+``, an
+f-string or a literal's ``join``, wherever the scan reads a name, the importers and
+``sys.modules`` included: ``getattr(sock, "send" + "all")`` is ``getattr(sock, "sendall")``, and
+``import_module("soc" + "ket")`` imports socket.
 
 **Exceptions.** Code that does no network I/O but that a rule rejects, such as a generator's
 ``send()`` or ``os.write`` on a pipe, is admitted by an entry in :data:`EXCEPTIONS`: the module,
 the function it is in, the rule and the name, with the reason. Each one is reviewed in its pull
 request, and the tests fail once it is no longer needed.
 
-**What it can't see.** This is a tripwire, not a proof. It misses names built at run time
-(``getattr(sock, "send" + "all")``), objects found by value other than through gc (walking
-``vars(x).values()``, ``dir()`` or a container until a socket turns up), ``pickle``, and native
-code. Its rule on writes to a descriptor is defense in depth: ``open(fd, "wb")``, ``os.fdopen``
-and ``os.dup2`` pass, and bytes written straight into a TLS connection's descriptor break its
-encryption rather than form an IMAP command. What keeps sessions read-only is the guard, and the
-tests that drive every IMAPClient write at it; this check catches the usual shortcuts around it.
+**What it can't see.** This is a tripwire, not a proof. A name built from literals alone counts
+as the name it builds (#235), but it misses an attribute looked up by a name built any other
+way at run time (``getattr(sock, name)``, ``"send%s" % "all"``), unless the lookup reaches into
+the guard, the allowlist or a guarded class. It misses objects found by value other than
+through gc (walking ``vars(x).values()``, ``dir()`` or a container until a socket turns up),
+``pickle``, and native code. Its rule on writes to a descriptor is defense in depth:
+``open(fd, "wb")``, ``os.fdopen`` and ``os.dup2`` pass, and bytes written straight into a TLS
+connection's descriptor break its encryption rather than form an IMAP command. What keeps
+sessions read-only is the guard, and the tests that drive every IMAPClient write at it; this
+check catches the usual shortcuts around it.
 """
 
 import textwrap
@@ -426,6 +432,27 @@ BYPASSES = [
     pytest.param(
         OUTSIDE,
         """
+        import importlib, sys
+        importlib.import_module("soc" + "ket")
+        __import__(f"{'ssl'}")
+        sys.modules["imap" + "lib"]
+        sys.modules.get("".join(["smtp", "lib"]))
+        __builtins__["__imp" + "ort__"]("http." + "client").client.HTTPSConnection(host, 993)
+        importlib.import_module(".imap_adapter", "mail_" + "archive.core").GuardedIMAPClient(h)
+        """,
+        [
+            (3, "import", "socket"),
+            (4, "import", "ssl"),
+            (5, "import", "imaplib"),
+            (6, "import", "smtplib"),
+            (7, "import", "http.client"),
+            (8, "open", "GuardedIMAPClient"),
+        ],
+        id="imported-by-a-name-built-from-literals",
+    ),
+    pytest.param(
+        OUTSIDE,
+        """
         import http.cookiejar as cj
         import multiprocessing.managers
         cj.http.client.HTTPSConnection(host, 993).request("GET", "/", headers=login)
@@ -679,6 +706,29 @@ BYPASSES = [
             (8, "socket", "_imap"),
         ],
         id="named-by-a-string",
+    ),
+    pytest.param(
+        OUTSIDE,
+        """
+        import operator
+        getattr(sock, "send" + "all")(b"A1 EXPUNGE\\r\\n")
+        getattr(sock, f"send{'all'}")(b"A1 EXPUNGE\\r\\n")
+        getattr(sock, "".join(["send", "all"]))(b"A1 EXPUNGE\\r\\n")
+        vars(sock)["send" + "all"](b"A1 EXPUNGE\\r\\n")
+        operator.methodcaller("se" + "nd", b"A1 EXPUNGE\\r\\n")(sock)
+        connection.__getattribute__(f"{'send'}")(b"A1 EXPUNGE\\r\\n")
+        type(connection).__dict__["".join(("se", "nd"))](connection, b"A1 EXPUNGE\\r\\n")
+        """,
+        [
+            (3, "write", "sendall"),
+            (4, "write", "sendall"),
+            (5, "write", "sendall"),
+            (6, "write", "sendall"),
+            (7, "write", "send"),
+            (8, "write", "send"),
+            (9, "write", "send"),
+        ],
+        id="named-by-a-string-built-from-literals",
     ),
     pytest.param(
         OUTSIDE,
@@ -1115,6 +1165,16 @@ ALLOWED = [
         importlib.import_module("json")
         """,
         id="files-and-strings",
+    ),
+    pytest.param(
+        OUTSIDE,
+        """
+        import importlib
+        from mail_archive.core import imap_guard
+        importlib.import_module("js" + "on")
+        vars(imap_guard)["ALLOWED_" + "COMMANDS"]
+        """,
+        id="names-built-from-literals-as-their-literals",
     ),
     pytest.param(
         OUTSIDE,

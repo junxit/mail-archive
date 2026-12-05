@@ -1,0 +1,3 @@
+- Added: the I/O tripwire reads a name built from string literals alone, as in `getattr(sock, "send" + "all")` or `import_module("soc" + "ket")`, as that name (#235)
+- Added: the read-only tripwire fails `vars(x)[name]`, `x.__dict__[name]`, `__getattribute__`, `__getattr__` and `inspect.getattr_static` by a name it can't read (#235)
+- Added: the read-only tripwire fails a namespace put to other use than reading one key, and a lookup by a name that leads to another lookup or a namespace (#235)
