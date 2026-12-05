@@ -21,7 +21,10 @@ as the cursor or the view comes within two screens of its last group, so a keyst
 for one, and ``End`` reads the rest. :meth:`ExplorerTree.show` reads the top level and each level
 down to a position, as at the start (D19), as far as that position's group; and
 :meth:`ExplorerTree.reload` reads every level it shows again, as many groups of each as it had,
-as after another process wrote, keeping the cursor on its group.
+as after another process wrote, keeping the cursor on its group. A page lands only on a level
+that still ends on the group it was read after: one a reload has left ending on another, after
+a write, is read on from its own end; and ``End``, pressed while a reload reads or still reading
+when one comes, goes on to the last group once it is in (#204).
 
 Keys come from the app's key table (:mod:`mail_archive.tui.keys`); this widget binds none of its
 own. Sender names, addresses and subjects are drawn through
@@ -327,6 +330,8 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
         # Whether End put the cursor on the last line, to go on to the new last line once the
         # rest of the levels there are read, unless the cursor moves first.
         self._ending = False
+        # Whether a reload is reading the levels again, whose landing End then goes on from.
+        self._reloading = False
         self._generation = 0
         self._announced: Group | None = None
         # The group show() put the cursor on, and whether to open it, until it is shown.
@@ -406,6 +411,7 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
         self._paging = set()
         self._ends = {}
         self._ending = False
+        self._reloading = False
         self.cursor = 0
         if self.selected:
             self.selected.clear()
@@ -431,7 +437,10 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
         groups of each as it has, and on to the cursor's group if that has moved further down:
         the cursor stays on its group, or goes to the nearest of its parents still there, and
         the lines shown stay until the new ones are in. A group being opened opens; a show()
-        still reading down to its group reads again, and goes there.
+        still reading down to its group reads again, and goes there. ``End``, pressed meanwhile
+        or still reading the rest, goes on to the last group once the new lines are in, and a
+        page asked for meanwhile lands only if the level still ends where it was read after
+        (#204).
 
         Args:
             source: The folder as it is now, such as with a vault folder of its own since its
@@ -446,7 +455,6 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
         expanding = {path for path in self._loading if path not in self._levels}
         self._loading = set()
         self._paging = set()
-        self._ending = False
         generation = self._generation
         if self._pending is not None:
             path, open_rows = self._pending
@@ -456,6 +464,7 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
                 exit_on_error=False,
             )
             return
+        self._reloading = True
         current = self.current
         path = current.path if current is not None else ()
         held = {parent: len(groups) for parent, groups in self._levels.items()}
@@ -565,7 +574,8 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
         generation: int,
     ) -> None:
         """Read some levels again, as many groups of each as were held, then show them, those
-        being opened open too, the cursor on its group."""
+        being opened open too, the cursor on its group, or on the last while ``End`` goes
+        there."""
         levels: dict[tuple[str, ...], list[Group]] = {}
         more: set[tuple[str, ...]] = set()
         try:
@@ -584,11 +594,15 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
                     more.add(parent)
         except Exception as error:  # Shown as a notification, never as a traceback.
             if generation == self._generation:
+                self._reloading = False
                 why = one_line(f"Can't read this folder's groups: {error}")
                 self.app.notify(why, severity="error", markup=False)
+                if self._ending:  # End goes on from the levels shown.
+                    self._end()
             return
         if generation != self._generation:
             return
+        self._reloading = False
         self._levels = levels
         self._more = more
         self._expanded = {parent for parent in self._expanded | expanding if parent in levels}
@@ -602,7 +616,10 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
         self._resize()
         self.refresh()
         self._announce(force=True)
-        self._read_ahead()
+        if self._ending:  # End, pressed before these levels were in, goes on from them.
+            self._end()
+        else:
+            self._read_ahead()
 
     async def _read_children(self, path: tuple[str, ...], generation: int) -> None:
         """Read a group's groups, a page of them, then show them below it."""
@@ -651,7 +668,8 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
 
     async def _read_more(self, parent: tuple[str, ...], rest: bool, generation: int) -> None:
         """Read a level's next page, or the rest of it, after the groups it has, and show them
-        after those, the cursor staying on its group."""
+        after those, the cursor staying on its group; unless the level no longer ends on the
+        group the page was read after, and then read on from its new end (#204)."""
         groups = self._levels.get(parent, [])
         after = groups[-1] if groups else None
         try:
@@ -669,17 +687,20 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
         if generation != self._generation:
             return
         self._paging.discard(parent)
-        if parent not in self._levels:
-            return
-        self._levels[parent] = [*self._levels[parent], *page.groups]
-        if not page.more:
-            self._more.discard(parent)
-        current = self.current
-        self._relines()
-        if current is not None and self.current != current:  # Lines came before the cursor.
-            self._place(current.path)
-        self._resize()
-        self.refresh()
+        level = self._levels.get(parent)
+        # A reload may have read the level again meanwhile and, after a write, left it ending
+        # on another group: the page doesn't follow on from that one, so it is dropped, and
+        # the next is read from the level's own end, as for a level just read.
+        if level and level[-1] == after:
+            self._levels[parent] = [*level, *page.groups]
+            if not page.more:
+                self._more.discard(parent)
+            current = self.current
+            self._relines()
+            if current is not None and self.current != current:  # Lines came before the cursor.
+                self._place(current.path)
+            self._resize()
+            self.refresh()
         if self._ending:
             self._end()
         else:
@@ -783,7 +804,8 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
 
     def _end(self) -> None:
         """Go on to the last line, reading the rest of the outermost level there that has more
-        groups; done once none has."""
+        groups; done once none has, and no reload is reading the levels again, whose landing
+        goes on from the levels it read."""
         if not self._lines:
             self._ending = False
             return
@@ -798,7 +820,8 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
                 if parent not in self._paging:
                     self._read_more_of(parent, rest=True)
                 return  # Its rest's landing goes on, as a page being read does once in.
-        self._ending = False
+        if not self._reloading:
+            self._ending = False
 
     def open(self) -> bool:
         """Open the cursor's group: a group of messages, for the app to list; else show its
