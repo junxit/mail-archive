@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 
+from mail_archive.core import listing
 from mail_archive.core.conversations import update_indexed
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
 from mail_archive.core.listing import (
@@ -290,6 +291,34 @@ ROWS_READ = re.compile(r"(SEARCH|SCAN) v ")
 OWN_FILE_LOOKUP = re.compile(r"(SEARCH|SCAN) ob ")
 
 
+def plans(
+    cache: sqlite3.Connection, read: Callable[[], object]
+) -> list[tuple[str, dict[int, tuple[int, str]]]]:
+    """Run a read of the list, and read the plan of each statement it ran.
+
+    Returns:
+        Each SELECT, with its plan: each node's parent and detail, by the node's id, which
+        follows the order SQLite works the statement's parts out in.
+    """
+    statements: list[str] = []
+    cache.set_trace_callback(statements.append)
+    try:
+        read()
+    finally:
+        cache.set_trace_callback(None)
+    return [
+        (
+            statement,
+            {
+                node: (parent, detail)
+                for node, parent, _, detail in cache.execute(f"EXPLAIN QUERY PLAN {statement}")
+            },
+        )
+        for statement in statements
+        if statement.lstrip().startswith("SELECT")  # Not BEGIN and COMMIT.
+    ]
+
+
 def thread_lookups(cache: sqlite3.Connection, read: Callable[[], object]) -> list[int]:
     """Run a read of the list, and find in each statement's plan where it works a vault row's
     thread out: each lookup by a copy's own file must be in a subquery of a level that reads the
@@ -299,20 +328,8 @@ def thread_lookups(cache: sqlite3.Connection, read: Callable[[], object]) -> lis
     Returns:
         How many such lookups each level makes, three each time it works the thread out.
     """
-    statements: list[str] = []
-    cache.set_trace_callback(statements.append)
-    try:
-        read()
-    finally:
-        cache.set_trace_callback(None)
     found: list[int] = []
-    for statement in statements:
-        if not statement.lstrip().startswith("SELECT"):
-            continue  # BEGIN and COMMIT.
-        plan = {
-            node: (parent, detail)
-            for node, parent, _, detail in cache.execute(f"EXPLAIN QUERY PLAN {statement}")
-        }
+    for statement, plan in plans(cache, read):
         rows = {parent for parent, detail in plan.values() if ROWS_READ.match(detail)}
         levels: Counter[int] = Counter()
         for parent, detail in plan.values():
@@ -346,6 +363,132 @@ def test_the_lists_statements_work_a_vault_rows_thread_out_once_for_each_row(
             for read in reads:
                 found = thread_lookups(cache, read)
                 assert found and set(found) == {3}, (source, scope, read)
+
+
+#: In a plan, where a vault row's thread is worked out (VAULT_THREAD_TABLE's ``vt``); a scan of a
+#: JSON list of labels, as a Gmail view tests a row's (_labeled()); and a subquery that runs for
+#: each row of the level that holds it.
+THREAD_WORKED_OUT = re.compile(r"SCAN vt ")
+LABELS_READ = re.compile(r"SCAN json_each ")
+FOR_EACH_ROW = re.compile(r"CORRELATED SCALAR SUBQUERY ")
+
+
+def label_tests(cache: sqlite3.Connection, read: Callable[[], object]) -> list[bool]:
+    """Run a read of the list, and find in each statement's plan how each level that works a
+    vault row's thread out tests the row's label: with the row's own conditions, in a subquery
+    of the level that reads the labels alone, listed before the thread; or as a join, which
+    SQLite reads after the thread, so that a copy without the label has its thread worked out
+    all the same, and the test that it leads its conversation (#230).
+
+    Returns:
+        For each such level that tests a label, whether it tests it before the thread, and
+        never as a join.
+    """
+    found: list[bool] = []
+    for _, plan in plans(cache, read):
+        for node, (level, detail) in plan.items():
+            if not THREAD_WORKED_OUT.match(detail):
+                continue
+            parts = [part for part, (parent, _) in plan.items() if parent == level]
+            joined = [part for part in parts if LABELS_READ.match(plan[part][1])]
+            alone = []
+            for part in parts:
+                within = [detail for parent, detail in plan.values() if parent == part]
+                if FOR_EACH_ROW.match(plan[part][1]) and within:
+                    if all(LABELS_READ.match(each) for each in within):
+                        alone.append(part)
+            if joined or alone:
+                found.append(not joined and all(part < node for part in alone))
+    return found
+
+
+def labeled_views(sources: list[Source]) -> list[Source]:
+    """The Gmail views of a label that the vault has mail from: INBOX, Sent, Important, the
+    user's labels."""
+    return [source for source in sources if source.label is not None and source.vault_folders]
+
+
+def test_the_lists_statements_test_a_vault_rows_label_before_working_its_thread_out(
+    cache: sqlite3.Connection, sources: list[Source]
+) -> None:
+    """On a Gmail view, every statement the list runs for its conversations tests a vault row's
+    label with the row's own conditions, before it works the row's thread out, so that a copy
+    without the label has neither its thread worked out nor the test that it leads its
+    conversation (#230). A page, the last page, a jump and the size, in the scopes with a vault
+    side, for every Gmail view of a label the vault has mail from."""
+    views = labeled_views(sources)
+    assert {source.label for source in views} >= {"\\Inbox", "Family"}
+    for source in views:
+        for scope in (Scope.ALL, Scope.VAULT):
+            known = size(cache, source, scope, conversations=True)
+            reads = (
+                partial(page, cache, source, scope, conversations=True),
+                partial(last_page, cache, source, scope, conversations=True),
+                partial(page, cache, source, scope, offset=1, size=known, conversations=True),
+                partial(size, cache, source, scope, conversations=True),
+            )
+            for read in reads:
+                found = label_tests(cache, read)
+                assert found and all(found), (source, scope, read)
+
+
+def every_way(
+    cache: sqlite3.Connection, source: Source, scope: Scope, *, conversations: bool
+) -> list[object]:
+    """Read what a folder lists in a scope every way the list reads it: its pages down from the
+    first and up from the last, by keyset, its size, and the pages at offsets through it."""
+    limit = 40
+    found: list[object] = []
+    rows = page(cache, source, scope, limit=limit, conversations=conversations)
+    found.append(rows)
+    while len(rows) == limit:
+        edge = rows[-1].edge
+        rows = page(cache, source, scope, after=edge, limit=limit, conversations=conversations)
+        found.append(rows)
+    rows = last_page(cache, source, scope, limit=limit, conversations=conversations)
+    found.append(rows)
+    while len(rows) == limit:
+        edge = rows[0].edge
+        rows = page(cache, source, scope, before=edge, limit=limit, conversations=conversations)
+        found.append(rows)
+    known = size(cache, source, scope, conversations=conversations)
+    found.append(known)
+    for offset in range(0, known.rows + 3, 31):
+        found.append(
+            page(
+                cache,
+                source,
+                scope,
+                offset=offset,
+                size=known,
+                limit=limit,
+                conversations=conversations,
+            )
+        )
+    return found
+
+
+def test_a_gmail_view_lists_the_same_rows_with_its_label_tested_first(
+    cache: sqlite3.Connection, sources: list[Source], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With a vault row's label tested first (#230), every Gmail view of a label lists the same
+    rows, in the same order, with the same states and conversations, as with the label tested as
+    before, after the row's thread: every page down from the first and up from the last, the
+    size, and the pages at offsets through it, in the scopes with a vault side, with
+    conversations and without."""
+    as_now = listing._labeled
+
+    def as_before(column: str, *, first: bool = False) -> str:
+        return as_now(column)  # An EXISTS, which SQLite makes a join of, read after the thread.
+
+    for source in labeled_views(sources):
+        for scope in (Scope.ALL, Scope.VAULT):
+            for conversations in (True, False):
+                now = every_way(cache, source, scope, conversations=conversations)
+                with monkeypatch.context() as patched:
+                    patched.setattr(listing, "_labeled", as_before)
+                    before = every_way(cache, source, scope, conversations=conversations)
+                assert now == before, (source, scope, conversations)
 
 
 def note(name: str, *references: str, subject: str = "Plans for Friday") -> bytes:
