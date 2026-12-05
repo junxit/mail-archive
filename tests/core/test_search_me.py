@@ -715,11 +715,10 @@ def test_needs_reply_is_what_the_slow_way_finds_with_the_cache_kept_or_new(
     """Over generated mail, archived, then a third of it deleted from the server for good:
     is:needs-reply finds what working it out the slow way does. With the header cache as sync
     left it, every message has a row, so only a row answers, as before #159; with cache.db new,
-    the mail deleted is only in the vault, threaded by its own files (#103), and some mail is
-    answered by a reply only there: elsewhere than Gmail, both on the server and in the vault;
-    on Gmail, whose conversations JWZ doesn't make, in the vault (#157). With a word, whether
-    each side starts from the word's matches or reads in date order, it finds those that hold
-    the word."""
+    the mail deleted is only in the vault, threaded by its own files (#103), and on Gmail by
+    the X-GM-THRID the vault kept, into Gmail's conversations (#157), and some mail is answered
+    by a reply only there, both on the server and in the vault. With a word, whether each side
+    starts from the word's matches or reads in date order, it finds those that hold the word."""
     me = (account_spec(shape).owner_address,)
     box = Mailbox(tmp_path)
     try:
@@ -739,7 +738,7 @@ def test_needs_reply_is_what_the_slow_way_finds_with_the_cache_kept_or_new(
         with attach_vault(box.cache, box.vault):
             hits, expected, answered = needs_reply_both_ways(box.cache, me)
             assert hits and hits == expected
-            assert answered == ({"vault"} if shape is AccountShape.GMAIL else {"server", "vault"})
+            assert answered == {"server", "vault"}
             words = Counter(
                 word.lower()
                 for hit in search(box.cache, "is:needs-reply", me=me, limit=10_000).hits

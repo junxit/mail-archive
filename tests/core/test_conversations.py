@@ -14,6 +14,7 @@ import logging
 import random
 import sqlite3
 from collections.abc import Collection, Iterable, Iterator, Sequence
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -22,6 +23,7 @@ import pytest
 from mail_archive.core import conversations
 from mail_archive.core.conversations import (
     MAX_REFERENCES,
+    VAULT_THREAD,
     Message,
     Node,
     Thread,
@@ -39,11 +41,13 @@ from mail_archive.core.db import CACHE, connect, load_migrations, migrate
 from mail_archive.core.identity import message_identity
 from mail_archive.core.imap import first_message_id
 from mail_archive.core.models import HeaderRow, IdentityRow
-from mail_archive.core.search import BodyKey, index_body, read_document
+from mail_archive.core.search import BodyKey, index_body, index_vault, read_document
+from mail_archive.core.state import attach_vault
 from mail_archive.core.sync import HEADER_RETRY_INTERVAL, sync_account
-from mail_archive.core.vault import message_id_of
+from mail_archive.core.vault import message_id_of, open_vault
 from mail_archive.demo.fake_server import FakeImapServer, FakeImapSession
 from mail_archive.demo.generator import AccountShape, GeneratedMessage, generate
+from tests.archiving import archive, generated_server
 from tests.messages import crlf
 
 ACCOUNT = "work"
@@ -1328,3 +1332,359 @@ def test_threading_a_listed_account_again_leaves_its_copies_waiting_for_a_sweep(
     assert copies["question"] == copies["answer"] is not None
     assert rethread(cache, ACCOUNT) == Threaded(threads=1)
     assert copy_threads(cache) == copies
+
+
+# --- On Gmail, copies threaded by the X-GM-THRID vault.db keeps (#157) -------------------------
+
+
+def gmail_copy(
+    cache: sqlite3.Connection, raw: bytes, gm_msgid: int, gm_thrid: int | None = None
+) -> None:
+    """Index a Gmail vault copy as indexing does: keyed by its X-GM-MSGID's identity, and with
+    the X-GM-THRID vault.db records for it, when it records one, which indexing keeps in its
+    row of bodies, to thread it again (``search.index_vault``)."""
+    identity = message_identity(gm_msgid=gm_msgid, message_id=None, size=0)
+    archived(cache, raw, identity=identity)
+    if gm_thrid is not None:
+        give_gm_thrid(cache, gm_msgid, gm_thrid)
+
+
+def give_gm_thrid(cache: sqlite3.Connection, gm_msgid: int, gm_thrid: int) -> None:
+    """Give an indexed Gmail copy the X-GM-THRID vault.db has recorded for it since, as indexing
+    does without reading its file again."""
+    identity = message_identity(gm_msgid=gm_msgid, message_id=None, size=0)
+    cache.execute(
+        "UPDATE bodies SET gm_thrid = ?, to_thread = 1 WHERE identity = ?", (gm_thrid, identity)
+    )
+
+
+def copies_threaded_alike(cache: sqlite3.Connection) -> bool:
+    """Say whether a full recompute finds the threads the updates made, the copies' included,
+    with the same ids."""
+    before = everything(cache)
+    again = rethread(cache, ACCOUNT)
+    return (again.rows, again.copies) == (0, 0) and everything(cache) == before
+
+
+def test_on_gmail_a_copy_only_in_the_vault_joins_its_conversation_by_its_x_gm_thrid(
+    cache: sqlite3.Connection,
+) -> None:
+    """A Gmail copy the header cache has no row for, whose X-GM-THRID vault.db records, is in
+    Gmail's conversation with the mail of it still on Gmail, though its headers name none of
+    that mail, and whatever its References name: Gmail's conversations aren't JWZ's (#157)."""
+    server = FakeImapServer(gmail=True)
+    deliver(server, "INBOX", note("question"), 0, gm_thrid=7)
+    deliver(server, "INBOX", note("aside", subject="Other plans"), 5, gm_thrid=9)
+    gmail_copy(cache, note("answer", subject="Re: Plans for Friday"), 201, gm_thrid=7)
+    gmail_copy(cache, note("more", references=["question"]), 202, gm_thrid=9)
+
+    sync(server, cache)
+
+    found = threads_by_message(cache)
+    copies = copy_threads(cache)
+    assert copies["answer"] == found["question"] and gmail_thread(cache, found["question"]) == 7
+    assert copies["more"] == found["aside"] and gmail_thread(cache, found["aside"]) == 9
+    (threads,) = cache.execute("SELECT count(*) FROM threads").fetchone()
+    assert threads == 2
+    assert copies_threaded_alike(cache)
+
+
+@pytest.mark.parametrize("retired", [False, True], ids=["swept", "retired"])
+def test_on_gmail_a_conversation_that_left_gmail_whole_is_one_thread(
+    cache: sqlite3.Connection, retired: bool
+) -> None:
+    """With a new cache.db, a Gmail conversation whose mail has all left Gmail is one thread, by
+    the X-GM-THRID vault.db records for its copies, though their headers name none of the
+    others, once the account is swept, or at once when it is retired; its thread keeps Gmail's
+    X-GM-THRID beside its id, as a Gmail row's does (#157)."""
+    gmail_copy(cache, note("question"), 201, gm_thrid=7)
+    gmail_copy(cache, note("answer", subject="Re: Plans for Friday"), 202, gm_thrid=7)
+    gmail_copy(cache, note("aside", subject="Re: Plans for Friday"), 203, gm_thrid=9)
+
+    if retired:
+        assert update_indexed(cache, retired=[ACCOUNT]).copies == 3
+    else:
+        assert update_indexed(cache) == Threaded()  # It waits for a sweep.
+        sync(FakeImapServer(gmail=True), cache)
+
+    copies = copy_threads(cache)
+    assert copies["question"] == copies["answer"] != copies["aside"]
+    assert gmail_thread(cache, copies["question"]) == 7
+    assert gmail_thread(cache, copies["aside"]) == 9
+    assert update_indexed(cache, retired=[ACCOUNT] if retired else ()) == Threaded()
+
+
+def test_on_gmail_a_copy_with_no_x_gm_thrid_recorded_threads_by_its_own_headers(
+    cache: sqlite3.Connection,
+) -> None:
+    """A Gmail copy whose X-GM-THRID nothing recorded, as one archived before vault.db kept it
+    whose message left Gmail before this cache.db was made, threads by its own file's headers,
+    as #103 left it: with the copy it answers, by JWZ, and never into a Gmail conversation, even
+    one its References name; while a copy with one recorded is in Gmail's (#157)."""
+    server = FakeImapServer(gmail=True)
+    deliver(server, "INBOX", note("first"), 0, gm_thrid=7)
+    gmail_copy(cache, note("question", subject="Other plans"), 201)
+    gmail_copy(cache, note("answer", references=["question"]), 202)
+    gmail_copy(cache, note("later", references=["first"]), 203)
+    gmail_copy(cache, note("noted", subject="Re: Plans for Friday"), 204, gm_thrid=7)
+
+    sync(server, cache)
+
+    found = threads_by_message(cache)
+    copies = copy_threads(cache)
+    assert copies["question"] == copies["answer"] is not None
+    assert gmail_thread(cache, copies["question"]) is None
+    assert copies["later"] not in (None, found["first"], copies["question"])
+    assert gmail_thread(cache, copies["later"]) is None
+    assert copies["noted"] == found["first"]
+    assert copies_threaded_alike(cache)
+
+
+def test_on_gmail_a_copy_that_gets_its_x_gm_thrid_leaves_its_jwz_thread(
+    cache: sqlite3.Connection,
+) -> None:
+    """A copy threaded by its own headers before vault.db recorded its X-GM-THRID, as one whose
+    id an archive filled in since, joins Gmail's conversation once indexing gives its row the
+    id, and leaves its JWZ thread, which it held together and which is worked out again without
+    it: the update and a full recompute agree (#157)."""
+    server = FakeImapServer(gmail=True)
+    deliver(server, "INBOX", note("start"), 0, gm_thrid=7)
+    gmail_copy(cache, note("first"), 201)
+    gmail_copy(cache, note("middle", references=["first"]), 202)
+    gmail_copy(cache, note("last", in_reply_to="middle"), 203)
+    sync(server, cache)
+    before = copy_threads(cache)
+    assert before["first"] == before["middle"] == before["last"] is not None
+
+    give_gm_thrid(cache, 202, 7)
+    done = update_indexed(cache)
+
+    assert done.copies >= 1
+    after = copy_threads(cache)
+    assert after["middle"] == threads_by_message(cache)["start"]
+    assert None not in (after["first"], after["last"])
+    assert after["first"] != after["last"]  # Nothing holds them together now.
+    assert before["first"] in (after["first"], after["last"])  # One part keeps the id.
+    assert copies_threaded_alike(cache)
+
+
+def test_on_gmail_a_copy_whose_message_gets_a_row_leaves_gmails_conversation_as_it_was(
+    cache: sqlite3.Connection,
+) -> None:
+    """Once a sync writes a row of a Gmail copy's message, as when it is back on Gmail, the row
+    is threaded in the copy's place, in the same conversation, which keeps its id, and no JWZ
+    thread is worked out for it (#157)."""
+    server = FakeImapServer(gmail=True)
+    deliver(server, "INBOX", note("question"), 0, gm_thrid=7)
+    answer = note("answer", subject="Re: Plans for Friday")
+    gmail_copy(cache, answer, 201, gm_thrid=7)
+    sync(server, cache)
+    before = copy_threads(cache)
+
+    deliver(server, "INBOX", answer, 5, gm_msgid=201, gm_thrid=7)
+    sync(server, cache)
+
+    assert copy_threads(cache) == {"answer": None}
+    found = threads_by_message(cache)
+    assert found["answer"] == found["question"] == before["answer"] is not None
+    (threads,) = cache.execute("SELECT count(*) FROM threads").fetchone()
+    assert threads == 1
+    assert copies_threaded_alike(cache)
+
+
+def test_threading_gmail_copies_as_they_come_gives_what_threading_it_all_at_once_does(
+    cache: sqlite3.Connection,
+) -> None:
+    """The demo generator's Gmail mail, shuffled, over several syncs: a third only in the vault,
+    most of it with its X-GM-THRID recorded, some given it only later, as an archive fills it
+    in, and some back on Gmail later. Each sync threads only what it touches, and threading it
+    all at once finds the same threads, with the same ids, the copies' too (#157)."""
+    messages = list(generate(AccountShape.GMAIL, seed=5, size=400))
+    r = random.Random(14)  # noqa: S311 - test data
+    r.shuffle(messages)
+    server = FakeImapServer(gmail=True)
+    held: list[GeneratedMessage] = []  # Only in the vault, so far.
+    later: list[GeneratedMessage] = []  # Copies whose X-GM-THRID vault.db records later.
+
+    def place(message: GeneratedMessage) -> None:
+        server.add_message(
+            message.folder,
+            message.raw,
+            flags=message.flags,
+            internal_date=message.internal_date,
+            labels=message.gm_labels,
+            gm_msgid=message.gm_msgid,
+            gm_thrid=message.gm_thrid,
+        )
+
+    start = 0
+    while start < len(messages):
+        batch = messages[start : start + r.randint(20, 90)]
+        start += len(batch)
+        for message in batch:
+            assert message.gm_msgid is not None and message.gm_thrid is not None
+            chance = r.random()
+            if chance < 0.4:
+                recorded = r.random() < 0.6
+                gmail_copy(
+                    cache, message.raw, message.gm_msgid, message.gm_thrid if recorded else None
+                )
+                if not recorded and r.random() < 0.5:
+                    later.append(message)
+            if chance < 0.3:
+                held.append(message)
+            else:
+                place(message)
+        for _ in range(min(len(held), r.randint(0, 4))):
+            place(held.pop(r.randrange(len(held))))  # Back on Gmail.
+        for _ in range(min(len(later), r.randint(0, 4))):
+            message = later.pop(r.randrange(len(later)))
+            assert message.gm_msgid is not None and message.gm_thrid is not None
+            give_gm_thrid(cache, message.gm_msgid, message.gm_thrid)
+        sync(server, cache)
+
+    before = everything(cache)
+    (waiting,) = cache.execute("SELECT count(*) FROM bodies WHERE to_thread = 1").fetchone()
+    assert waiting == 0
+    gmail_copies = cache.execute(
+        "SELECT count(*) FROM bodies b JOIN threads t ON t.id = b.thread "
+        "WHERE b.gm_thrid IS NOT NULL AND t.gm_thrid = b.gm_thrid"
+    ).fetchone()
+    assert gmail_copies[0] > 0  # Copies in Gmail's conversations.
+    mixed = [group for group in before if {kind for kind, _ in group} == {"row", "copy"}]
+    assert mixed  # Conversations of mail on Gmail and mail only in the vault.
+    jwz = cache.execute(
+        "SELECT count(*) FROM bodies b JOIN threads t ON t.id = b.thread "
+        "WHERE b.gm_thrid IS NULL AND t.gm_thrid IS NULL"
+    ).fetchone()
+    assert jwz[0] > 0  # Copies threaded by their own headers.
+
+    again = rethread(cache, ACCOUNT)
+
+    assert (again.rows, again.copies) == (0, 0)  # Every row and copy keeps its thread id.
+    assert everything(cache) == before
+
+
+def messages_on(server: FakeImapServer) -> dict[tuple[str, int], str]:
+    """Each message the server holds, by its folder and UID, as the sha256 of its bytes, which
+    names it whatever cache.db, if any, has a row of it."""
+    found: dict[tuple[str, int], str] = {}
+    with server.connect() as session:
+        for folder in session.list_folders():
+            if folder.selectable:
+                session.examine(folder.name)
+                for raw in session.fetch_messages(session.search_all_uids()):
+                    found[(folder.name, raw.uid)] = hashlib.sha256(raw.data).hexdigest()
+    return found
+
+
+def conversations_of(cache: sqlite3.Connection, server: FakeImapServer) -> set[frozenset[str]]:
+    """The account's conversations, each as its messages' sha256s: its rows of mail on the
+    server, each in its thread, and its vault copies of mail the server no longer has, each in
+    its copy's (:data:`VAULT_THREAD`); a message without a thread is one of its own."""
+    on_server = messages_on(server)
+    groups: dict[object, set[str]] = {}
+    for name, uid, thread_id in cache.execute(
+        "SELECT f.name, s.uid, s.thread FROM server_messages s "
+        "JOIN folders f ON f.id = s.folder_id WHERE s.present = 1"
+    ):
+        key = thread_id if thread_id is not None else ("row", name, uid)
+        groups.setdefault(key, set()).add(on_server[(name, uid)])
+    held = set(on_server.values())
+    for vault_id, sha256, thread_id in cache.execute(
+        f"SELECT v.id, v.sha256, {VAULT_THREAD} FROM vault.messages v "  # noqa: S608
+        "JOIN vault.folders vf ON vf.id = v.folder_id WHERE v.missing_since IS NULL"
+    ):
+        if sha256 not in held:  # Else a row of its message stands for it.
+            key = thread_id if thread_id is not None else ("copy", vault_id)
+            groups.setdefault(key, set()).add(sha256)
+    return {frozenset(group) for group in groups.values()}
+
+
+def take_off(server: FakeImapServer, gone: dict[tuple[str, int], str]) -> None:
+    """Delete messages from the server for good, by their folders and UIDs, each with the
+    sha256 of its bytes: on Gmail, from All Mail, then from Trash, where Gmail's delete puts
+    them, leaving the rest of Trash there."""
+    for folder in sorted({name for name, _ in gone}):
+        server.expunge(folder, [uid for name, uid in gone if name == folder])
+    if server.gmail:
+        shas = set(gone.values())
+        with server.connect() as session:
+            session.examine("[Gmail]/Trash")
+            trashed = [
+                raw.uid
+                for raw in session.fetch_messages(session.search_all_uids())
+                if hashlib.sha256(raw.data).hexdigest() in shas
+            ]
+        assert len(trashed) == len(gone)
+        server.expunge("[Gmail]/Trash", trashed)
+
+
+@pytest.mark.parametrize("shape", [AccountShape.IMAP, AccountShape.GMAIL], ids=["imap", "gmail"])
+def test_with_a_new_cache_db_an_accounts_conversations_are_the_ones_it_had(
+    tmp_path: Path, shape: AccountShape
+) -> None:
+    """The demo generator's mail, all archived, half of it then gone from the server for good,
+    and cache.db deleted: once a sync and the indexing have run, the account's conversations
+    are the ones it had, message for message, its mail only in the vault in them. Off Gmail
+    they are JWZ's over the messages' own headers, as #103 made them, and nothing records an
+    X-GM-THRID; on Gmail they are Gmail's, by the X-GM-THRID the vault kept (#157). A message
+    whose Message-ID another message has stays on the server: how its copy threads is #103's
+    matter, not this."""
+    server, _ = generated_server(shape, seed=11, size=200)
+    vault = open_vault(tmp_path / "vault", create=True)
+    path = tmp_path / "cache.db"
+    gmail = shape is AccountShape.GMAIL
+    with closing(connect(path, CACHE)) as cache, closing(vault.open_db()) as vault_db:
+        sync(server, cache)
+        archive(server, cache, vault, vault_db)
+        with attach_vault(cache, vault):
+            before = conversations_of(cache, server)
+        shared = {
+            message_id
+            for (message_id,) in cache.execute(
+                "SELECT message_id FROM server_messages WHERE message_id IS NOT NULL "
+                "GROUP BY message_id HAVING count(DISTINCT identity) > 1"
+            )
+        }
+        archived = cache.execute(
+            "SELECT f.name, s.uid, s.message_id FROM server_messages s "
+            "JOIN folders f ON f.id = s.folder_id WHERE ? = 0 OR f.special_use = ?",
+            (int(gmail), "\\All"),
+        ).fetchall()
+    r = random.Random(16)  # noqa: S311 - test data
+    placed = messages_on(server)
+    gone = {
+        (name, uid): placed[(name, uid)]
+        for name, uid, message_id in sorted(archived, key=lambda each: each[:2])
+        if message_id not in shared and r.random() < 0.5
+    }
+    take_off(server, gone)
+    for each in tmp_path.glob("cache.db*"):
+        each.unlink()  # Disposable (D8).
+
+    with closing(connect(path, CACHE)) as cache:
+        sync(server, cache)
+        with attach_vault(cache, vault):
+            assert index_vault(cache, vault).indexed > len(gone)
+        update_indexed(cache)
+        with attach_vault(cache, vault):
+            after = conversations_of(cache, server)
+            recorded = [
+                cache.execute(statement).fetchone()[0]
+                for statement in (
+                    "SELECT count(*) FROM vault.messages WHERE gm_thrid IS NOT NULL",
+                    "SELECT count(*) FROM vault.job_items WHERE gm_thrid IS NOT NULL",
+                    "SELECT count(*) FROM bodies WHERE gm_thrid IS NOT NULL",
+                    "SELECT count(*) FROM threads WHERE gm_thrid IS NOT NULL",
+                )
+            ]
+
+    assert after == before
+    only_in_vault = set(gone.values())
+    mixed = [group for group in after if len(group) > 1 and group & only_in_vault]
+    assert mixed and any(group - only_in_vault for group in mixed)  # Some with mail on the server.
+    if gmail:
+        assert all(recorded)
+    else:
+        assert recorded == [0, 0, 0, 0]

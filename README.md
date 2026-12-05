@@ -207,9 +207,14 @@ The TUI:
   its row, each with the folder it is in when that is another, and `←` hides them; a click on
   `(5) ▸` does either. Sync works out the conversations as it goes, from each message's
   Message-ID, References and In-Reply-To, as Netscape and Evolution do (the JWZ algorithm),
-  and on Gmail from Gmail's own conversations. Mail without References doesn't join another by
-  its subject. A conversation keeps its place, and its messages, from one sync to the next.
-  A retired account's folders list conversations too, of the mail your vault holds from it.
+  and on Gmail from Gmail's own conversations. Those hold your Gmail mail that is only in your
+  vault too, since the vault keeps each message's conversation id as it archives it; mail an
+  earlier version archived gets its id at the next archive, from the header cache, while that
+  still has the message. Mail whose id was never kept, as mail that left Gmail before this
+  header cache was made, joins its conversation by its References instead, as on other
+  servers. Mail without References doesn't join another by its subject. A conversation keeps
+  its place, and its messages, from one sync to the next. A retired account's folders list
+  conversations too, of the mail your vault holds from it.
 - **The reader** shows the message under the cursor: where it lives, with a hint such as
   `e archive` while it's only on the server, and where the copy shown came from; its From, To,
   Cc, Date (the sender's own, in your time zone) and Subject; then its text, its numbered links
@@ -813,8 +818,8 @@ with what can't be looked at and why.
 
 `rebuild-index` re-derives each file's record from its name, its place and its bytes, and keeps
 what those can't tell from the record it had: when it was archived, its size and date on the
-server, its Gmail id and labels. It never deletes a record, and never replaces the record of what
-the server sent:
+server, its Gmail id, conversation id and labels. It never deletes a record, and never replaces
+the record of what the server sent:
 
 - a file whose bytes changed keeps the checksum of the bytes the server sent, so `doctor` still
   reports it;
@@ -1103,8 +1108,9 @@ Logs go to the `logs/` folder of the app data directory:
 The cache is disposable. Deleting `cache.db` loses nothing but time: the next sync fetches every
 header again, and the TUI as it opens, or the next archive or search, indexes the vault's mail
 again, which puts mail only in your vault back in its conversations once a sync has swept the
-account; the TUI opens in All until you pick another scope, and each folder in the List. It
-never holds message bodies, only the search index of their words, and it isn't the vault.
+account, on Gmail by the conversation id the vault keeps for it (see Conversations, above);
+the TUI opens in All until you pick another scope, and each folder in the List. It never holds
+message bodies, only the search index of their words, and it isn't the vault.
 Deleting `bodies/` loses nothing either: the reader fetches that mail again when it is opened.
 
 ### The vault
@@ -1162,9 +1168,10 @@ can be on an external drive. Unlike the header cache, it is not disposable.
   and `rebuild-index` know it only by that name, so don't rename it, even in letter case: archive
   writes nothing into one renamed, and says to rename it back.
 - **`vault.db`** records where each file came from (account, folder, UIDVALIDITY, UID, and on
-  Gmail the message's id and labels), its checksum and when it was archived, and when a complete
-  sweep found its message gone from the server (`server_gone_at`); the ids of accounts removed
-  while their mail is here (see Account ids never change, below); your saved views; what waits
+  Gmail the message's id, its conversation's id and its labels), its checksum and when it was
+  archived, and when a complete sweep found its message gone from the server
+  (`server_gone_at`); the ids of accounts removed while their mail is here (see Account ids
+  never change, below); your saved views; what waits
   in the vault bin and the deleted-mail bin (above); and the journal of every archive, written
   before it starts, so an interrupted one can be finished. It uses a rollback journal rather
   than WAL, so it stays safe on an external or network drive. A

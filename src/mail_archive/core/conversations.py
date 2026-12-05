@@ -39,10 +39,11 @@ join removes, the newest's too, names no later one.
 **Gmail** gives every message the X-GM-THRID of its conversation, so a Gmail row is threaded
 by that alone, never by JWZ, and its thread keeps the X-GM-THRID beside its id
 (:func:`_by_gmail`). A row whose headers sync couldn't read has it too, as the minimal fetch
-reads it (#242). A row without one, as such a row whose X-GM-THRID couldn't be read, takes the
-thread of the message's other rows, or goes through JWZ with the account's other such rows. A
-row that leaves JWZ's threads for Gmail's, as a minimal row does once the minimal fetch reads
-its X-GM-THRID, has the JWZ threads it was in worked out again without it.
+reads it (#242), and so does a vault copy whose X-GM-THRID ``vault.db`` records (#157, below).
+A row without one, as such a row whose X-GM-THRID couldn't be read, takes the thread of the
+message's other rows, or goes through JWZ with the account's other such rows. A row that
+leaves JWZ's threads for Gmail's, as a minimal row does once the minimal fetch reads its
+X-GM-THRID, has the JWZ threads it was in worked out again without it.
 
 **Minimal rows** (#136), whose header rows sync couldn't read, thread by what the minimal fetch
 reads of the message: its header's In-Reply-To, References and Date, and on Gmail its
@@ -75,8 +76,19 @@ statement that reads it more than once works out once per row (:data:`VAULT_THRE
 #160); :func:`own_copies` goes the other way, from a thread's rows of ``bodies`` to such
 copies, for the list, a conversation's messages and ``is:needs-reply`` (#159). Once a sync
 writes a row of its message, that row is threaded in the copy's place, and the thread it leaves
-is worked out again without it. A Gmail conversation isn't JWZ's, so on Gmail such copies
-thread with one another, and with the rows Gmail gives no X-GM-THRID.
+is worked out again without it, if JWZ made it.
+
+**On Gmail** (#157), a conversation isn't JWZ's, and a file's headers don't carry its
+X-GM-THRID; but ``vault.db`` records it for each copy archived since it kept it, and for an
+older one once an archive has filled it in from a ``cache.db`` that saw the message, and
+indexing keeps it in the copy's row of ``bodies`` (cache migration 0012). Such a copy is
+threaded by it alone, as the header cache's Gmail rows are: into Gmail's conversation, with
+the mail of it still on Gmail, and with the other copies of a conversation that has left
+Gmail whole. A copy whose X-GM-THRID nothing recorded, as one whose message left Gmail before
+any ``cache.db`` that saw it, threads by its own file's headers with the others like it, and
+with the rows Gmail gives no X-GM-THRID. One that gets its X-GM-THRID later leaves the JWZ
+thread it was in, which is worked out again without it. Like any copy, it is in the thread its
+row of ``bodies`` has, so nothing that reads a copy's thread changes for it.
 
 **A retired account** (D7, #116) waits for no sweep: nothing syncs it, so none will ever come,
 and with a new ``cache.db``, which has no row of its mail at all, its copies would never thread.
@@ -172,9 +184,9 @@ END"""  # noqa: S608 - built from constants
 
 #: The thread of a vault row ``v``, with its folder ``vf``: its server copies'
 #: (:func:`server_copies_thread`), else its own file's (:func:`own_thread`), as for mail that
-#: left the server before this cache.db was made (#103); NULL while it has neither. Another way
-#: of threading a copy, such as by its own X-GM-THRID on Gmail, would be one more term of the
-#: coalesce, which every statement that reads the thread then has.
+#: left the server before this cache.db was made (#103); NULL while it has neither. On Gmail,
+#: a copy threaded by its X-GM-THRID has that thread in its row of ``bodies`` too (#157), so
+#: it needs no term of its own here.
 VAULT_THREAD = f"coalesce({server_copies_thread()}, {own_thread()})"
 
 #: :data:`VAULT_THREAD` as a table of one row, its ``value``, NULL too, for a statement that
@@ -659,7 +671,8 @@ class _Row(NamedTuple):
     date: int | None
     unreadable: bool
     thread: int | None
-    #: A row of ``bodies``: vault copies threaded by their own file's headers (#103).
+    #: A row of ``bodies``: vault copies threaded by their own file's headers (#103), or on
+    #: Gmail by the X-GM-THRID ``vault.db`` records for them, its ``gm_thrid`` (#157).
     body: bool = False
 
 
@@ -693,18 +706,19 @@ def _read_bodies(cache: sqlite3.Connection, where: str, *params: object) -> list
         (:data:`_COVERED`), which isn't threaded on its own.
     """
     statement = f"""
-        SELECT b.id, b.identity, b.message_id, b.in_reply_to, b.refs, b.subject, b.date,
-            b.thread, {_COVERED}
+        SELECT b.id, b.identity, b.message_id, b.gm_thrid, b.in_reply_to, b.refs, b.subject,
+            b.date, b.thread, {_COVERED}
         FROM bodies b WHERE {where} ORDER BY b.id
         """  # noqa: S608 - built from constants
     found = []
     for each in cache.execute(statement, params):
-        row_id, identity, message_id, in_reply_to, refs, subject, date, thread, covered = each
+        *values, covered = each
+        row_id, identity, message_id, gm_thrid, in_reply_to, refs, subject, date, thread = values
         row = _Row(
             id=row_id,
             identity=identity,
             message_id=message_id,
-            gm_thrid=None,
+            gm_thrid=gm_thrid,  # What vault.db records for the copy, on Gmail (#157).
             in_reply_to=in_reply_to,
             refs=refs,
             subject=subject,
@@ -890,18 +904,20 @@ def _update(cache: sqlite3.Connection, account: str, *, retired: bool = False) -
         return Threaded()
     if retired:
         _retired_account_row(cache, account)
-    gmail = [row for row in unthreaded if row.gm_thrid is not None]
-    changed = _by_gmail(cache, account, gmail)
+    # The copies indexed since: those whose messages the header cache has rows for are in the
+    # rows' threads; on Gmail, those whose X-GM-THRID vault.db records are in Gmail's
+    # conversation, as the rows are (#157); the rest are threaded with the new rows.
+    copies = [row for row, covered in indexed if not covered]
+    gmail = [row for row in (*unthreaded, *copies) if row.gm_thrid is not None]
+    changed, gathered = _by_gmail(cache, account, gmail)
     # A row that joins a Gmail conversation may leave a JWZ thread, as a minimal row does once
-    # the minimal fetch reads its X-GM-THRID (#242), and may have held that thread's messages
-    # together, so the JWZ threads it was in are worked out again without it.
+    # the minimal fetch reads its X-GM-THRID (#242), or a copy once vault.db records its own
+    # (#157), and may have held that thread's messages together, so the JWZ threads it was in
+    # are worked out again without it.
     held = _naming(cache, account, _held_by(gmail))
     # The vault copies that the new rows are copies of are in the rows' threads now, so the
-    # threads they leave are worked out again without them.
+    # JWZ threads they leave are worked out again without them.
     leaving = _leave(cache, unthreaded)
-    # The copies indexed since: those whose messages the header cache has rows for are in the
-    # rows' threads; the rest are threaded with the new rows.
-    copies = [row for row, covered in indexed if not covered]
     waited = [row.id for row, covered in indexed if covered]
     if waited:
         cache.execute(
@@ -912,13 +928,18 @@ def _update(cache: sqlite3.Connection, account: str, *, retired: bool = False) -
     threads = _copies(cache, account, rest)
     moved = [row for row in rest if row.id in threads]
     changed += _write_rows(cache, [(threads[row.id], row) for row in moved])[0]
-    left = [*(row for row in rest if row.id not in threads), *copies]
-    if not left and not leaving and not held:
-        return Threaded(changed)
+    left = [
+        *(row for row in rest if row.id not in threads),
+        *(row for row in copies if row.gm_thrid is None),
+    ]
+    # Gmail's conversation a copy leaves is no JWZ thread, and isn't worked out again.
+    jwz_left = _jwz(cache, leaving.values())
+    if not left and not jwz_left and not held:
+        return Threaded(changed, copies=gathered + len(leaving))
     # Every thread that names an ID the new rows name, and every thread that names an ID those
     # threads' messages name, until no other thread does: JWZ's result for them depends on
     # nothing else.
-    seeds = _threads_of_identities(cache, account, left) | set(leaving.values()) | held
+    seeds = _threads_of_identities(cache, account, left) | jwz_left | held
     messages, _ = _messages(left)
     involved = seeds | _naming(cache, account, _ids_of(messages))
     members: list[_Row] = []
@@ -934,7 +955,8 @@ def _update(cache: sqlite3.Connection, account: str, *, retired: bool = False) -
         members += loaded
         involved |= _naming(cache, account, _ids_of(_messages(loaded)[0]))
     result = _rethread(cache, account, [*members, *left], seen)
-    return Threaded(changed + result.rows, result.threads, result.copies + len(leaving))
+    copies_done = result.copies + gathered + len(leaving)
+    return Threaded(changed + result.rows, result.threads, copies_done)
 
 
 def rethread(cache: sqlite3.Connection, account: str, *, retired: bool = False) -> Threaded:
@@ -955,8 +977,6 @@ def rethread(cache: sqlite3.Connection, account: str, *, retired: bool = False) 
     """
     with transaction(cache):
         rows = _read_rows(cache, "account = ?", account)
-        changed = _by_gmail(cache, account, [row for row in rows if row.gm_thrid is not None])
-        others = [row for row in rows if row.gm_thrid is None]
         # Before the account's first complete sweep, its copies wait, as they do for update(),
         # unless it is retired, when none will ever come.
         swept = "1" if retired else _SWEPT
@@ -970,16 +990,21 @@ def rethread(cache: sqlite3.Connection, account: str, *, retired: bool = False) 
                 "AND (thread IS NOT NULL OR to_thread = 1)",
                 (_json(row.id for row in covered),),
             )
+        copies = [row for row, covered in bodies if not covered]
+        if retired and copies:
+            _retired_account_row(cache, account)
+        # Gmail's conversations, the copies' whose X-GM-THRID vault.db records among them
+        # (#157), then JWZ's, over every other row and copy.
+        gmail = [row for row in (*rows, *copies) if row.gm_thrid is not None]
+        changed, gathered = _by_gmail(cache, account, gmail)
         known = {
             thread_id
             for (thread_id,) in cache.execute(
                 "SELECT id FROM threads WHERE account = ? AND gm_thrid IS NULL", (account,)
             )
         }
-        copies = [row for row, covered in bodies if not covered]
-        if retired and copies:
-            _retired_account_row(cache, account)
-        result = _rethread(cache, account, [*others, *copies], known)
+        others = [row for row in (*rows, *copies) if row.gm_thrid is None]
+        result = _rethread(cache, account, others, known)
         cache.execute(
             "DELETE FROM threads WHERE account = ? "
             "AND NOT EXISTS (SELECT 1 FROM server_messages WHERE thread = threads.id) "
@@ -987,7 +1012,7 @@ def rethread(cache: sqlite3.Connection, account: str, *, retired: bool = False) 
             (account,),
         )
         left = sum(row.thread is not None for row in covered)
-        return Threaded(changed + result.rows, result.threads, result.copies + left)
+        return Threaded(changed + result.rows, result.threads, result.copies + gathered + left)
 
 
 def _retired_account_row(cache: sqlite3.Connection, account: str) -> None:
@@ -1037,11 +1062,12 @@ def _leave(cache: sqlite3.Connection, rows: Sequence[_Row]) -> dict[int, int]:
 
 
 def _threaded_copies(cache: sqlite3.Connection, where: str, threads: Iterable[int]) -> list[_Row]:
-    """Read the vault copies' rows of ``bodies`` in some threads, to thread them again.
+    """Read the vault copies' rows of ``bodies`` in some threads, to thread them again with JWZ.
 
     One whose message the header cache has rows for, which :func:`_leave` takes out of its
     thread as those rows are threaded, is taken out now, should one have stayed: JWZ must
-    never see a message twice.
+    never see a message twice. One whose X-GM-THRID ``vault.db`` records is Gmail's, never
+    JWZ's (#157), and isn't read, as a Gmail row of the header cache isn't.
 
     Args:
         cache: The header cache, in a transaction.
@@ -1051,7 +1077,7 @@ def _threaded_copies(cache: sqlite3.Connection, where: str, threads: Iterable[in
     Returns:
         The rows of the copies the header cache has no rows for.
     """
-    found = _read_bodies(cache, where, _json(threads))
+    found = _read_bodies(cache, f"({where}) AND b.gm_thrid IS NULL", _json(threads))
     stale = [row.id for row, covered in found if covered]
     if stale:
         cache.execute(
@@ -1059,6 +1085,22 @@ def _threaded_copies(cache: sqlite3.Connection, where: str, threads: Iterable[in
             (_json(stale),),
         )
     return [row for row, covered in found if not covered]
+
+
+def _jwz(cache: sqlite3.Connection, threads: Iterable[int]) -> set[int]:
+    """Those of some threads that JWZ made: a Gmail conversation, whose X-GM-THRID its thread
+    keeps, is never worked out again by JWZ, even when a vault copy leaves it (#157)."""
+    listed = list(threads)
+    if not listed:
+        return set()
+    return {
+        thread_id
+        for (thread_id,) in cache.execute(
+            "SELECT id FROM threads WHERE id IN (SELECT value FROM json_each(?)) "
+            "AND gm_thrid IS NULL",
+            (_json(listed),),
+        )
+    }
 
 
 def _ids_of(messages: Iterable[Message]) -> set[str]:
@@ -1154,15 +1196,17 @@ def _copies(cache: sqlite3.Connection, account: str, rows: Sequence[_Row]) -> di
     return found
 
 
-def _by_gmail(cache: sqlite3.Connection, account: str, rows: Sequence[_Row]) -> int:
+def _by_gmail(cache: sqlite3.Connection, account: str, rows: Sequence[_Row]) -> tuple[int, int]:
     """Thread Gmail rows by their X-GM-THRID, each conversation keeping its thread's id: any row
-    that has one, a header row's or what the minimal fetch read for a minimal row (#242).
+    that has one, a header row's or what the minimal fetch read for a minimal row (#242), and a
+    vault copy's row of ``bodies`` whose X-GM-THRID ``vault.db`` records (#157), whose wait for
+    the next update (``to_thread``) ends here, whether or not its thread changes.
 
     Returns:
-        How many rows changed thread.
+        How many header cache rows changed thread, and how many vault copies' rows did.
     """
     if not rows:
-        return 0
+        return 0, 0
     by_thrid: dict[int, list[_Row]] = {}
     for row in rows:
         if row.gm_thrid is not None:
@@ -1183,7 +1227,15 @@ def _by_gmail(cache: sqlite3.Connection, account: str, rows: Sequence[_Row]) -> 
             if started is not None and (before is None or started < before):
                 cache.execute("UPDATE threads SET started = ? WHERE id = ?", (started, thread_id))
         assigned += [(thread_id, row) for row in group if row.thread != thread_id]
-    return _write_rows(cache, assigned)[0]
+    done = _write_rows(cache, assigned)
+    copies = [row.id for row in rows if row.body]
+    if copies:
+        cache.execute(
+            "UPDATE bodies SET to_thread = 0 "
+            "WHERE to_thread = 1 AND id IN (SELECT value FROM json_each(?))",
+            (_json(copies),),
+        )
+    return done
 
 
 def _write_rows(cache: sqlite3.Connection, assigned: Sequence[tuple[int, _Row]]) -> tuple[int, int]:

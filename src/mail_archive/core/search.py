@@ -1058,6 +1058,8 @@ def _store_body(
     document: Document,
     source: BodyText,
     now: int,
+    *,
+    gm_thrid: int | None = None,
 ) -> bool:
     """Do what :func:`index_body` says, in the caller's transaction.
 
@@ -1068,6 +1070,8 @@ def _store_body(
         document: What to index.
         source: What its text covers.
         now: The time, in Unix seconds.
+        gm_thrid: The X-GM-THRID that ``vault.db`` records for the message's vault copy, on
+            Gmail (#157), which threads the body; None keeps the one it has.
 
     Returns:
         True if it was indexed.
@@ -1075,7 +1079,7 @@ def _store_body(
     document = _storable(document)
     condition, params = key.condition("b")
     row = cache.execute(
-        f"SELECT id, source FROM bodies b WHERE b.account = ? AND {condition}",  # noqa: S608
+        f"SELECT id, source, gm_thrid FROM bodies b WHERE b.account = ? AND {condition}",  # noqa: S608
         (account, *params),
     ).fetchone()
     if row is not None and row[1] > source:
@@ -1098,9 +1102,18 @@ def _store_body(
         body_id = cache.execute(
             "INSERT INTO bodies (account, identity, folder, uidvalidity, uid, sha256, source, "
             "subject, from_name, from_address, recipients, date, has_attachment, indexed_at, "
-            "message_id, in_reply_to, refs) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-            "?, ?)",
-            (account, key.identity, key.folder, key.uidvalidity, key.uid, key.sha256, *values),
+            "message_id, in_reply_to, refs, gm_thrid) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+            "?, ?, ?, ?, ?, ?)",
+            (
+                account,
+                key.identity,
+                key.folder,
+                key.uidvalidity,
+                key.uid,
+                key.sha256,
+                *values,
+                gm_thrid,
+            ),
         ).lastrowid
     else:
         body_id = row[0]
@@ -1110,6 +1123,8 @@ def _store_body(
             "in_reply_to = ?, refs = ? WHERE id = ?",
             (*values, body_id),
         )
+        if gm_thrid is not None and gm_thrid != row[2]:
+            _give_gm_thrids(cache, [(gm_thrid, body_id)])
         cache.execute("DELETE FROM body_index WHERE rowid = ?", (body_id,))
     sender = " ".join(part for part in (document.from_name, document.from_address) if part)
     cache.execute(
@@ -1167,11 +1182,13 @@ class IndexResult:
 
 
 #: Of a vault row "v" in its folder "vf": whether its body is indexed from at least the source
-#: :source covers, under its key (BodyKey.of).
+#: :source covers, under its key (BodyKey.of), with the X-GM-THRID the row records on Gmail
+#: (#157). Only a row with an identity has one: vault.db keeps it beside an X-GM-MSGID.
 _VAULT_BODY_INDEXED = """CASE
     WHEN v.identity IS NOT NULL THEN EXISTS (
         SELECT 1 FROM bodies b
         WHERE b.account = v.account AND b.identity = v.identity AND b.source >= :source
+            AND (v.gm_thrid IS NULL OR b.gm_thrid = v.gm_thrid)
     )
     WHEN vf.name IS NOT NULL AND v.uid IS NOT NULL THEN EXISTS (
         SELECT 1 FROM bodies b
@@ -1183,6 +1200,26 @@ _VAULT_BODY_INDEXED = """CASE
         WHERE b.account = v.account AND b.sha256 = v.sha256 AND b.source >= :source
     )
 END"""
+
+#: Of a vault row "v" that :data:`_VAULT_BODY_INDEXED` finds unindexed: the body that lacks
+#: only the X-GM-THRID the row records, as one indexed before vault.db recorded it does, which
+#: takes it without its file being read again; else NULL.
+_VAULT_BODY_WITHOUT_THREAD = """CASE WHEN v.gm_thrid IS NOT NULL THEN (
+    SELECT b.id FROM bodies b
+    WHERE b.account = v.account AND b.identity = v.identity AND b.source >= :source
+) END"""
+
+
+def _give_gm_thrids(cache: sqlite3.Connection, given: Sequence[tuple[int, int]]) -> None:
+    """Give bodies the X-GM-THRID that ``vault.db`` records for their copies, on Gmail (#157),
+    in the caller's transaction: each is threaded again, by it (``to_thread``, which
+    :func:`~mail_archive.core.conversations.update` reads).
+
+    Args:
+        cache: The header cache, in a transaction.
+        given: Each body's X-GM-THRID, and its id.
+    """
+    cache.executemany("UPDATE bodies SET gm_thrid = ?, to_thread = 1 WHERE id = ?", given)
 
 
 def index_vault(
@@ -1210,6 +1247,11 @@ def index_vault(
     was written. A transaction locks ``cache.db`` alone
     (:func:`~mail_archive.core.db.cache_transaction`), never the attached ``vault.db``: an
     archive writing ``vault.db`` and the indexing never wait for each other.
+
+    On Gmail a body also keeps the X-GM-THRID that ``vault.db`` records for its copy (#157),
+    which threads it into Gmail's conversation. A body indexed before ``vault.db`` recorded it,
+    as by an earlier version, or by the reader, takes it without its file being read again,
+    first, and is threaded again.
 
     Args:
         cache: The header cache, with ``vault.db`` attached
@@ -1239,7 +1281,7 @@ def index_vault(
     rows = cache.execute(
         f"""
         SELECT v.account, vf.path, v.file_name, v.identity, vf.name, v.uidvalidity, v.uid,
-            v.sha256
+            v.sha256, v.gm_thrid, {_VAULT_BODY_WITHOUT_THREAD}
         FROM {VAULT_SCHEMA}.messages v JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id
         WHERE v.missing_since IS NULL AND (:account IS NULL OR v.account = :account)
             AND NOT {_VAULT_BODY_INDEXED}
@@ -1247,26 +1289,36 @@ def index_vault(
         """,  # noqa: S608 - the fragments are constants
         {"account": account, "source": int(source)},
     ).fetchall()
-    work: dict[tuple[str, BodyKey], tuple[str, str]] = {}
-    for owner, path, file_name, identity, folder, uidvalidity, uid, sha256 in rows:
+    work: dict[tuple[str, BodyKey], tuple[str, str, int | None]] = {}
+    threads: list[tuple[int, int]] = []
+    for owner, path, file_name, identity, folder, uidvalidity, uid, sha256, thrid, body in rows:
+        if body is not None:
+            threads.append((thrid, body))  # Indexed, but before vault.db recorded the id.
+            continue
         key = BodyKey.of(
             identity=identity, folder=folder, uidvalidity=uidvalidity, uid=uid, sha256=sha256
         )
         if key is not None:
-            work.setdefault((owner, key), (f"{owner}/{path}", file_name))
+            work.setdefault((owner, key), (f"{owner}/{path}", file_name, thrid))
+    if threads:
+        with cache_transaction(cache):
+            _give_gm_thrids(cache, threads)
+        logger.debug("gave %d archived Gmail messages their conversations' ids", len(threads))
     result = IndexResult()
 
-    def write(documents: list[tuple[str, BodyKey, Document]]) -> None:
+    def write(documents: list[tuple[str, BodyKey, Document, int | None]]) -> None:
         now = int(clock().timestamp())
         with cache_transaction(cache):
-            for owner, key, document in documents:
-                result.indexed += _store_body(cache, owner, key, document, source, now)
+            for owner, key, document, thrid in documents:
+                result.indexed += _store_body(
+                    cache, owner, key, document, source, now, gm_thrid=thrid
+                )
 
     items = list(work.items())
     for start in range(0, len(items), batch_size):
         documents = []
         text = 0
-        for (owner, key), (directory, file_name) in items[start : start + batch_size]:
+        for (owner, key), (directory, file_name, thrid) in items[start : start + batch_size]:
             relative = f"{directory}/cur/{file_name}"
             try:
                 raw = read_file(vault.maildir / relative)
@@ -1283,7 +1335,7 @@ def index_vault(
                 logger.warning("couldn't index %s: %s", safe_line(relative), why)
                 result.failed.append((relative, why))
                 continue
-            documents.append((owner, key, document))
+            documents.append((owner, key, document, thrid))
             text += min(len(document.body), MAX_BODY_TEXT)
             if text >= batch_text:  # So that the lock is free while the next files are read.
                 write(documents)

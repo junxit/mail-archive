@@ -40,6 +40,7 @@ from mail_archive.core.search import (
     FlagTerm,
     FolderTerm,
     IndexProgress,
+    IndexResult,
     MeTerm,
     NeedsReplyTerm,
     Query,
@@ -821,6 +822,54 @@ def test_a_later_reader_indexes_again_what_an_earlier_one_did(box: Mailbox) -> N
         assert index_vault(box.cache, box.vault, source=later).indexed == 0  # type: ignore[arg-type]
     assert subjects(box, '"only in html"') == [NOTES, LUNCH_SUBJECT, MENU]
     assert subjects(box, "zeppelin") == []  # The plain text was replaced.
+
+
+def test_on_gmail_indexing_keeps_the_x_gm_thrid_vault_db_records(tmp_path: Path) -> None:
+    """A Gmail copy's body keeps the X-GM-THRID that vault.db records for it, which threads it
+    (#157). A body indexed before vault.db recorded it, as by an earlier version, or by the
+    reader, takes it without its file being read again, and waits to be threaded again; one
+    indexed from less than the source asked for takes it as it is indexed again."""
+    gmail = Mailbox(tmp_path, gmail=True)
+    try:
+        gmail.add("[Gmail]/All Mail", PLAIN, gm_msgid=101, gm_thrid=7)
+        gmail.add("[Gmail]/All Mail", INVOICE, gm_msgid=102, gm_thrid=7)
+        gmail.add("[Gmail]/All Mail", NEWSLETTER, gm_msgid=103, gm_thrid=9)
+        assert gmail.sync().swept
+        gmail.archive()
+        recorded = dict(gmail.vault_db.execute("SELECT identity, gm_thrid FROM messages"))
+        assert sorted(recorded.values()) == [7, 7, 9]
+        read: list[bytes] = []
+
+        def reader(raw: bytes) -> Document:
+            read.append(raw)
+            return read_document(raw)
+
+        def index(source: BodyText = BodyText.PLAIN) -> IndexResult:
+            read.clear()
+            with attach_vault(gmail.cache, gmail.vault):
+                return index_vault(gmail.cache, gmail.vault, source=source, reader=reader)
+
+        def bodies() -> dict[str, tuple[int | None, int]]:
+            return {
+                identity: (thrid, waiting)
+                for identity, thrid, waiting in gmail.cache.execute(
+                    "SELECT identity, gm_thrid, to_thread FROM bodies"
+                )
+            }
+
+        assert index().indexed == 3
+        assert bodies() == {identity: (thrid, 1) for identity, thrid in recorded.items()}
+        gmail.cache.execute("UPDATE bodies SET gm_thrid = NULL, to_thread = 0")  # From before.
+
+        assert (index().indexed, read) == (0, [])
+        assert bodies() == {identity: (thrid, 1) for identity, thrid in recorded.items()}
+        assert (index().indexed, read) == (0, [])  # Nothing is left to give.
+
+        gmail.cache.execute("UPDATE bodies SET gm_thrid = NULL, to_thread = 0")
+        assert (index(BodyText.HTML).indexed, len(read)) == (3, 3)  # Read again for HTML.
+        assert bodies() == {identity: (thrid, 1) for identity, thrid in recorded.items()}
+    finally:
+        gmail.close()
 
 
 def test_index_body_stores_what_any_reader_gives(cache: sqlite3.Connection) -> None:

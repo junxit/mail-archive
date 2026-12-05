@@ -296,10 +296,17 @@ mail-archive/
 
 - **The vault holds only what cannot be re-derived.** `Maildir/` is the archive. `vault.db` holds
   each folder's directory, provenance (account, folder, UIDVALIDITY, UID, `X-GM-MSGID`, Message-ID,
-  RFC822.SIZE, sha256, size, file name, `archived_at`, `server_gone_at`, and Gmail labels), the
-  retired accounts, the job journal, what the user has removed from the vault (`removed_mail`,
-  below), what the two bins hold, tags and saved views. It travels and is backed up with the
-  mail. `rebuild-index` reconstructs as much as it can from file names and contents alone,
+  RFC822.SIZE, sha256, size, file name, `archived_at`, `server_gone_at`, and Gmail labels and
+  `X-GM-THRID`), the retired accounts, the job journal, what the user has removed from the vault
+  (`removed_mail`, below), what the two bins hold, tags and saved views. It travels and is
+  backed up with the mail. `X-GM-THRID`, the message's conversation on Gmail (vault migration
+  0012, #157), is there because nothing can tell it once the message has left Gmail: a file's
+  headers don't carry it, and a `cache.db` that never saw the message has no row of it. An
+  archive records what sync cached; a row archived before `vault.db` kept it gets it at the
+  start of an archive of the account, from the header cache's rows of its message, found by its
+  `X-GM-MSGID`, while this `cache.db` has one, and a row whose message left Gmail before any
+  `cache.db` that saw it never does: its copy threads by its own headers (§5.5).
+  `rebuild-index` reconstructs as much as it can from file names and contents alone,
   keeping what it can't re-derive from the rows it has, and the start of the next archive of
   the account, whatever it selects, fills in most of the rest from the header cache's row for
   each file's message, found by folder, UIDVALIDITY and UID, mail gone from the server included,
@@ -926,8 +933,16 @@ since none will come (§6.1), and so it is when an account's threads are all wor
 (`rethread()`, #224). A vault copy's thread is its server copies', else its own row's, so the
 list, a row's messages, the thread view and `mail-archive search` (#158) count it in its
 conversation, and so does `is:needs-reply`, whose reply it can be (#159); once a sync writes a
-row of its message, that row takes the copy's place. On Gmail, such copies thread with one
-another by JWZ, apart from Gmail's own conversations.
+row of its message, that row takes the copy's place. On Gmail (#157), a file's headers don't
+carry its conversation, but `vault.db` keeps its `X-GM-THRID` (§5.3), and indexing keeps that
+in the copy's row of `bodies` too (cache migration 0012), from the file's row as it indexes
+the file, or, for a body indexed before `vault.db` had it, without reading the file again.
+Such a row is threaded by it alone, as a Gmail row of the header cache is, never by JWZ: into
+Gmail's conversation, with its mail still on Gmail, and a conversation that has left Gmail
+whole is one thread too. A row that gets its `X-GM-THRID` later leaves the JWZ thread it was
+in, which is worked out again without it. A copy with none recorded, as one archived before
+`vault.db` kept it, whose message left Gmail before any `cache.db` that saw it, threads by its
+own headers with the others like it, by JWZ, apart from Gmail's conversations.
 
 **Complete account sweeps.** Only a complete sweep of the account can produce the "only copy"
 state ([D9](decisions.md#d9-safety-invariants), invariant 3). A sweep is complete when, in one
@@ -1511,7 +1526,9 @@ message from a label folder only removes the label, so the mail stays in All Mai
   as after `rebuild-index`, whose folders have no names until a sync confirms them, or with a
   new `cache.db`, a retired account's copies too (#92); each batch shows at the next refresh.
   Once it is done it threads the copies it read into their conversations (#103), a retired
-  account's without waiting for a sweep (#116).
+  account's without waiting for a sweep (#116), and on Gmail a copy by the `X-GM-THRID`
+  `vault.db` records for it (#157), which a body indexed before `vault.db` had it takes without
+  its file being read again.
   It reads vault files only, connects to no server, and rewrites no vault file (D2, D9). A start
   with nothing to index reads no vault file, and reads nothing on the screen again (D15). A file
   that can't be read is passed over and logged by its path, one notification says how many, and
