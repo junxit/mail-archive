@@ -119,6 +119,23 @@ def test_select_opens_read_write_and_store_sends_a_uid_set(
     assert b"UID STORE 3:5 +FLAGS.SILENT (\\Seen)\r\n" in bytes(server.received)
 
 
+def test_a_store_its_reply_names_nothing_for_is_checked_by_a_uid_fetch_on_the_wire(
+    server: ScriptedServer, writer: WritableImapSession
+) -> None:
+    """A server may send no untagged FETCH for a .SILENT store, even under CONDSTORE (RFC 7162
+    section 3.1.3). What a flag change then reads is a UID FETCH of FLAGS and MODSEQ, which the
+    write allowlist passes on the folder open read-write, and whose reply the session reads,
+    with the MODSEQ it compares (#203)."""
+    server.replies["UID STORE"] = _reply(b"")
+    server.replies["UID FETCH"] = _reply(b"* 1 FETCH (UID 3 FLAGS (\\Seen) MODSEQ (41))\r\n")
+    assert writer.select("INBOX").highest_modseq == 40
+    assert writer.store_flags([3], ["\\Seen"], add=True).modseqs == {}
+    (row,) = writer.fetch_flags([3])
+    assert (row.uid, row.flags, row.modseq) == (3, {"\\Seen"}, 41)
+    assert server.commands == ["LOGIN", "ENABLE", "SELECT", "UID STORE", "UID FETCH"]
+    assert b"UID FETCH 3 (FLAGS MODSEQ)\r\n" in bytes(server.received)
+
+
 def test_taking_flags_away_sends_the_minus_form(
     server: ScriptedServer, writer: WritableImapSession
 ) -> None:

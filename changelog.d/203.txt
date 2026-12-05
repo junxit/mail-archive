@@ -1,0 +1,6 @@
+- Fixed: under CONDSTORE, `U`, `s` and the read mark on opening are confirmed by a fetch when the server sends no FETCH for a `.SILENT` store (#203)
+- Changed: a flag change writes down the flags that fetch shows, and refuses a message it shows unchanged since the write's own SELECT (#203)
+- Changed: undoing a flag change is read by the same rule, and refused, leaving the row and the file name, when the server shows no change (#203)
+- Added: `FakeImapServer(silent_fetch=False)`, a server that sends no untagged FETCH for a `.SILENT` store, as RFC 7162 allows (#203)
+- Added: each such fetch logs one INFO line of counts, so the log shows whether a server, Gmail included, answers a `.SILENT` store (#203)
+- Changed: README.md and docs/PLAN.md §5.6 say what confirms a flag change and its undo (#203)

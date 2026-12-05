@@ -317,8 +317,10 @@ The TUI:
   and `u` undoes the last one.
   - **`U`** marks the message read, or unread if it is read. **`s`** stars it, or unstars it.
     Each is one `UID STORE` of that message's flags; while the server has a copy, its vault
-    file is renamed to match, and its bytes stay exactly as they were. A change the server
-    refuses leaves the row as it was, and says why.
+    file is renamed to match, and its bytes stay exactly as they were. Where the server's
+    reply doesn't say the store changed the message, a `UID FETCH` of its flags follows to
+    check. A change the server refuses, or doesn't show, leaves the row as it was, and says
+    why: the message may be gone, or another client may have changed it since the last sync.
   - **`m`** moves the message to another folder, picked from a list of the account's folders
     that hold mail; type to narrow it, `enter` moves, `esc` doesn't. On Gmail, a move between
     INBOX, Sent, Important and your labels adds and takes away labels, since those folders are
@@ -343,9 +345,10 @@ The TUI:
     for mail that was fetched to be read but never archived, a copy of its bytes waits in
     `.bin/` for `bin_retention_days`.
   - **`u`** undoes the last of these changes, newest first: the flag goes back, the move goes
-    back, and deleted mail comes back from Trash by the UID the server gave it. The list is
-    kept while the TUI runs, so undo doesn't reach back past a restart, and a delete stays
-    written down either way.
+    back, and deleted mail comes back from Trash by the UID the server gave it. A flag the
+    server shows no change to, as when another client deleted the message or put the flag back
+    itself, is left as it is, and the note says so. The list is kept while the TUI runs, so
+    undo doesn't reach back past a restart, and a delete stays written down either way.
   - **A server that can't move mail** gets none: moving and deleting need the server's MOVE, or
     UIDPLUS for the `UID COPY` fallback. Without both, `m` and `#` say so and change nothing;
     mail-archive never sends a plain `EXPUNGE`, which would remove every message you had

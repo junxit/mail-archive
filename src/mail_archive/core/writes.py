@@ -11,8 +11,10 @@ message the user didn't name (D9, invariant 2).
   rows under, sends one ``UID STORE ±FLAGS.SILENT``, writes the new flags to the header cache,
   and renames the vault file of each copy that has one
   (:func:`~mail_archive.core.vault.rename_for_flags`, D2) -- for the messages the server said
-  it stored, which under CONDSTORE are the ones its untagged ``FETCH`` reported a MODSEQ for
-  (:func:`_confirmed`). The ``STORE``'s MODSEQ goes into the folder's cached HIGHESTMODSEQ, but
+  it stored, which under CONDSTORE are the ones its untagged ``FETCH`` reported a MODSEQ for,
+  and the ones a ``UID FETCH`` after it shows with the change made and changed since the
+  write's ``SELECT``, by the store or by anything else (:func:`_changed_since`,
+  :func:`_confirmed`). The ``STORE``'s MODSEQ goes into the folder's cached HIGHESTMODSEQ, but
   only when the cache was in step with the server before the write, as the write's own
   ``SELECT`` reports it, so the next sync asks ``CHANGEDSINCE`` for other clients' changes and
   not for its own, and never skips one the cache hasn't read.
@@ -323,10 +325,12 @@ class FlagsChanged:
     Attributes:
         uids: The UIDs the server confirmed it stored, one per copy, in the order the copies
             were given. Under CONDSTORE that is the UIDs its ``STORE`` reported a MODSEQ for,
-            which can be fewer than were asked (:func:`_confirmed`); without CONDSTORE, all of
-            them.
-        flags: Each of those UIDs' flags afterwards.
-        modseqs: The MODSEQs the ``STORE`` reported, empty without CONDSTORE.
+            and those a fetch after it showed changed (:func:`_changed_since`), which can be
+            fewer than were asked (:func:`_confirmed`); without CONDSTORE, all of them.
+        flags: Each of those UIDs' flags afterwards: the flags the fetch showed, for a UID it
+            confirmed, else the flags the list had with the change made.
+        modseqs: The MODSEQs the ``STORE`` reported: empty without CONDSTORE, and from a
+            server that sends none under ``.SILENT``.
         renamed: The vault files it renamed (D2).
         undo: How to reverse it.
     """
@@ -536,14 +540,34 @@ def delete_warning(in_vault: bool) -> str:
 
 # --- Flags --------------------------------------------------------------------------------------
 
-#: Why a flag change, or a Gmail label move, didn't happen: under CONDSTORE the server reported
-#: no mod-sequence for the message. It answers that way for a UID that no longer names one, and
-#: for one whose flags or labels are not what the list thinks, so there was nothing to change;
-#: either way what the list says about it is out of date, and writing down what the list worked
-#: out would record a change the server never took.
+#: Why a Gmail label move didn't happen: under CONDSTORE the server reported no mod-sequence
+#: for the message. It answers that way for a UID that no longer names one, and for one whose
+#: labels are not what the list thinks, so there was nothing to change; either way what the
+#: list says about it is out of date, and writing down what the list worked out would record a
+#: change the server never took.
 _NOTHING_STORED = (
     "the server changed nothing: its CONDSTORE reported no new mod-sequence for it, so this "
     "message isn't as the list says any more; sync, then try again."
+)
+
+#: Why a flag change didn't happen: under CONDSTORE neither the store's reply nor the fetch
+#: after it shows the message changed since the write opened the folder (#203). The fetch shows
+#: nothing for a UID that no longer names a message, and shows a message whose flags were so
+#: already as unchanged, the store having had nothing to change on it, unless something else
+#: touched it in the meantime (:func:`_changed_since`); either way what the list says about it
+#: is out of date, and writing down what the list worked out would record a change the server
+#: never took.
+_NOT_CHANGED = (
+    "the server shows no change to it: it is gone, or its flags weren't as the list says; "
+    "sync, then try again."
+)
+
+#: Why a flag change, or its undo, wasn't written down when the fetch that checks it failed
+#: (:func:`_changed_since`). The server took the store, so the change may well be there; the
+#: next sync shows it. ``{error}`` is the server's or the connection's, untrusted text (D20).
+_UNCHECKED = (
+    "the server took the command, but the fetch that checks what it changed failed: {error}; "
+    "sync to see whether it changed."
 )
 
 
@@ -559,22 +583,39 @@ def change_flags(
 ) -> FlagsChanged:
     """Add or take away flags on messages of one folder, and keep the vault's names in step.
 
-    Only the messages the server reported a new MODSEQ for are written down, where it owes one
+    Only the messages the server showed changed are written down, where it owes an answer
     (:func:`_confirmed`): a ``UID STORE`` has no ``COPYUID``, and a store naming a message that
-    is no longer there is a tagged ``OK`` like any other, so without that reply the flags the
+    is no longer there is a tagged ``OK`` like any other, so without that answer the flags the
     caller worked out would go into the cache, and into the vault file's name, for a change the
     server never took.
 
-    **What this can and cannot know.** Under CONDSTORE a plain ``.SILENT`` store draws each
-    message's MODSEQ in RFC 7162's Example 14 (section 3.1.4), as it does from Dovecot in CI, so
-    silence about a UID is evidence: either the message is gone, or its flags were already not
-    what the list thought, and in both of those the list is out of date and the flags it worked
-    out are wrong. Section 3.1.11 says not to rely on a no-op leaving the mod-sequence alone, so
-    such a UID is refused, not read as a no-op. Without CONDSTORE nothing is owed and nothing can
-    be told apart, so the server's word stands and a stale row's flags can still be written, and
-    its vault file renamed, for a message that is no longer there. Nothing else is at stake there:
-    a flag change never clears ``present``, so unlike a move it can't make a vault copy read as
-    only copy, and the next sync's flag sweep puts the row and the name right.
+    **What this can and cannot know.** Under CONDSTORE the answer is a MODSEQ for each message
+    the store changed. A ``.SILENT`` store draws one in RFC 7162's Example 14 (section 3.1.4),
+    and Dovecot's does in CI, but no RFC owes it: section 3.1.3's MUST is a store with
+    ``UNCHANGEDSINCE``'s, and RFC 3501 section 6.4.6 says ``.SILENT`` prevents the ``FETCH``.
+    So the messages the store's reply didn't name are fetched (:func:`_changed_since`), which
+    every server answers, and one the fetch shows with the change made and a MODSEQ above the
+    write's own ``SELECT``'s HIGHESTMODSEQ is written down with the flags it shows. One it
+    doesn't show is gone, and one it shows unchanged since the ``SELECT`` had its flags
+    already, so in both the list is out of date and the flags it worked out are wrong: such a
+    message is refused.
+
+    A new MODSEQ is read as this write's change, from the reply or the fetch alike, and it may
+    not be. The fetch's says only that something changed the message since the ``SELECT``:
+    another client's change to any of its flags, or on Gmail to its labels, raises it too. So
+    a store with nothing to change on a message, as when the list is out of date about that
+    flag, counts as this write's change whenever anything touched the message between the
+    ``SELECT`` and the fetch. Section 3.1.11 also lets a server draw a MODSEQ for a store that
+    changed nothing, from its reply or in the fetch (Dovecot draws none, as the contract suite
+    checks). Then undo takes away a flag the message already had, though nothing reads as only
+    copy, and from the fetch the row and the vault file's name still take the server's real
+    flags.
+
+    Without CONDSTORE nothing is owed and nothing can be told apart, so nothing is fetched, the
+    server's word stands, and a stale row's flags can still be written, and its vault file
+    renamed, for a message that is no longer there. Nothing else is at stake there: a flag
+    change never clears ``present``, so unlike a move it can't make a vault copy read as only
+    copy, and the next sync's flag sweep puts the row and the name right.
 
     Args:
         session: A writable session on the account's server.
@@ -592,13 +633,14 @@ def change_flags(
         ValueError: If ``copies`` is empty, names more than one folder, or ``add`` and
             ``remove`` share a flag or are both empty.
         WriteRefused: If the server renumbered the folder since the rows were read, it refused
-            the write, or, under CONDSTORE, it reported no MODSEQ for any of the messages, as
-            it answers for a UID that no longer names one (:func:`_confirmed`). Nothing was
-            changed.
+            the write, or, under CONDSTORE, it showed none of the messages changed, as it
+            answers for a UID that no longer names one (:func:`_confirmed`), or the fetch that
+            shows it failed. Nothing was written down.
     """
     folder, uids = _one_folder(copies)
     added, removed = _one_change(add, remove)
     account = copies[0].account
+    owed = "CONDSTORE" in session.capabilities()
     opened = _open(session, folder, copies[0].uidvalidity)
     stored: Mapping[int, int] = {}
     try:
@@ -608,17 +650,25 @@ def change_flags(
             stored = {**stored, **session.store_flags(uids, removed, add=False).modseqs}
     except ImapError as error:
         raise WriteRefused(f"the server refused the change: {error}") from None
-    # A STORE has no COPYUID; under CONDSTORE its untagged FETCH's MODSEQ is the per-message
-    # reply that names a UID instead (RFC 7162, section 3.1.4, Example 14), and the same rule
-    # reads it. Either store naming a UID is enough: the message is there, and the other store
-    # had nothing to change on it.
-    confirmed = _confirmed(stored, owed="CONDSTORE" in session.capabilities())
+    # A STORE has no COPYUID; under CONDSTORE a MODSEQ names a UID instead, from the store's
+    # own reply where the server sends one (RFC 7162, section 3.1.4, Example 14), else from a
+    # fetch, whose newer MODSEQ may be another change's (_changed_since), and the same rule
+    # reads both. Either store naming a UID is enough: the message is there, and the other
+    # store had nothing to change on it.
+    unnamed = [uid for uid in uids if uid not in stored]
+    before = opened.highest_modseq
+    try:
+        shown = _changed_since(session, unnamed, added, removed, before=before) if owed else {}
+    except ImapError as error:
+        raise WriteRefused(_UNCHECKED.format(error=error)) from None
+    confirmed = _confirmed(stored.keys() | shown.keys(), owed=owed)
     changed = list(copies) if confirmed is None else [c for c in copies if c.uid in confirmed]
     if not changed:
-        raise WriteRefused(_NOTHING_STORED)
+        raise WriteRefused(_NOT_CHANGED)
     kept = tuple(copy.uid for copy in changed)
-    now = {copy.uid: (copy.flags | added) - removed for copy in changed}
-    _write_flags(cache, changed, now, stored, before=opened.highest_modseq)
+    # A fetch shows the server's own flags, so those are written; else the list's, changed.
+    now = {copy.uid: shown.get(copy.uid, (copy.flags | added) - removed) for copy in changed}
+    _write_flags(cache, changed, now, stored, before=before)
     renamed = _rename(vault, vault_db, changed, now)
     return FlagsChanged(
         uids=kept,
@@ -645,6 +695,80 @@ def change_flags(
             ),
         ),
     )
+
+
+def _changed_since(
+    session: WritableSession,
+    uids: Sequence[int],
+    added: frozenset[str],
+    removed: frozenset[str],
+    *,
+    before: int | None,
+) -> dict[int, frozenset[str]]:
+    """Fetch the messages a flag store's reply didn't name, and keep those that changed (#203).
+
+    A ``.SILENT`` store owes no untagged ``FETCH`` (:func:`change_flags`), so a server may send
+    none, and then its reply names nothing it changed. ``UID FETCH (FLAGS MODSEQ)`` is answered
+    for every message the folder holds, so it is read instead: a message it shows with the
+    change made, and with a MODSEQ above the HIGHESTMODSEQ the write's own ``SELECT`` reported,
+    changed after that ``SELECT``, and is taken as changed by this write.
+
+    That takes in more than the store changed. The MODSEQ says that something changed the
+    message after the ``SELECT``, not what: another client's change to any of its flags, or on
+    Gmail to its labels, raises it as well. So a store with nothing to change on a message, its
+    flags being so already, as when the list is out of date about them, counts as this write's
+    change whenever anything touched the message between the ``SELECT`` and the fetch: the
+    same change made by another client before the store, or any change to it before the fetch.
+    The row and the vault file's name still take the server's real flags, and nothing reads as
+    only copy, but undo then takes away a flag the message already had.
+
+    Any other message is left out:
+
+    - one the fetch doesn't show: the folder holds no message under that UID any more;
+    - one it shows with a MODSEQ no higher: nothing has touched it since the ``SELECT``, so the
+      store had nothing to change on it, its flags being so already, and left its MODSEQ alone,
+      as RFC 7162 section 3.1.11 says a server should and Dovecot does (the contract suite
+      checks it). Read as changed, undo would take away a flag it had before;
+    - one it shows without the change: the server didn't keep it, or another client changed the
+      flags again since.
+
+    A folder whose ``SELECT`` reported no HIGHESTMODSEQ, such as one with NOMODSEQ (section
+    3.1.2.2), leaves nothing to compare with, and a server refuses a ``FETCH`` of ``MODSEQ``
+    there, so nothing is fetched.
+
+    Each fetch is logged with its counts alone, so the log shows which answer a server gives a
+    ``.SILENT`` store: on Gmail, unobserved before #203.
+
+    Args:
+        session: The session, with the folder open for writing, on a server with CONDSTORE.
+        uids: The UIDs the store's reply didn't name.
+        added: The flags the store added.
+        removed: The flags it took away.
+        before: The folder's HIGHESTMODSEQ as the ``SELECT`` before the store reported it, or
+            None when it reported none.
+
+    Returns:
+        Each UID the fetch shows changed, with the flags it shows.
+
+    Raises:
+        ImapError: If the fetch fails.
+    """
+    if not uids or before is None:
+        return {}
+    shown = {
+        row.uid: row.flags
+        for row in session.fetch_flags(uids)
+        if row.modseq is not None
+        and row.modseq > before
+        and added <= row.flags
+        and not removed & row.flags
+    }
+    logger.info(
+        "a flag store's reply didn't name %d of its messages; a fetch showed %d of those changed",
+        len(uids),
+        len(shown),
+    )
+    return shown
 
 
 def _flag_words(added: frozenset[str], removed: frozenset[str], count: int) -> str:
@@ -953,19 +1077,21 @@ def _confirmed(named: Collection[int], *, owed: bool) -> set[int] | None:
     STORE``. What a UID can be read in is a per-message reply, and each write has one, owed by
     one capability:
 
-    ============  ======================================  ===========
-    Write         Reply that names a UID                   Owed by
-    ============  ======================================  ===========
-    move          ``COPYUID``                              UIDPLUS
-    flag change   the untagged ``FETCH``'s MODSEQ          CONDSTORE
-    label move    each store's untagged ``FETCH`` MODSEQ   CONDSTORE
-    ============  ======================================  ===========
+    ============  ==========================================  ===========
+    Write         Reply that names a UID                       Owed by
+    ============  ==========================================  ===========
+    move          ``COPYUID``                                  UIDPLUS
+    flag change   the untagged ``FETCH``'s MODSEQ, or a newer  CONDSTORE
+                  MODSEQ a fetch after it shows
+    label move    each store's untagged ``FETCH`` MODSEQ       CONDSTORE
+    ============  ==========================================  ===========
 
     Three cases, the same for all three:
 
     - **Some UIDs named.** Taken as complete: a server that reports at all reports for
       everything the write took (RFC 4315 section 3; RFC 7162 section 3.1.4, whose Example 14
-      shows the ``FETCH`` even under ``.SILENT``). So a UID missing from it didn't take.
+      shows the ``FETCH`` even under ``.SILENT``; for a flag change, a fetch of every UID the
+      store's reply left out, :func:`_changed_since`). So a UID missing from it didn't take.
     - **None named, and the capability is advertised.** The write took nothing, by the same
       rule. The caller refuses, and writes nothing down.
     - **None named, and it isn't advertised.** Nothing was owed, so the silence says nothing:
@@ -994,13 +1120,14 @@ def _confirmed(named: Collection[int], *, owed: bool) -> set[int] | None:
     is left as the move left it. Without CONDSTORE nothing is named or owed, so every store took
     every message, as the server's word has it.
 
-    This rests on the server sending the untagged ``FETCH`` for what a ``.SILENT`` store
-    changed, as Dovecot does and RFC 7162's Example 14 shows; the RFCs require it only of a store
-    with ``UNCHANGEDSINCE`` (section 3.1.3), and Gmail's answer is unobserved. A server that
-    sends none makes every message read as **None did**: the move or undo happens on the server,
-    is refused all the same, and the list trails the server until the next sync. One that sends
-    it for flag stores and not label stores confirms a move into Starred by its flag store
-    alone, so its undo takes ``\\Flagged`` away but doesn't put ``\\Inbox`` back.
+    A label move rests on the server sending the untagged ``FETCH`` for what a ``.SILENT``
+    store changed, as Dovecot does and RFC 7162's Example 14 shows; the RFCs require it only of
+    a store with ``UNCHANGEDSINCE`` (section 3.1.3), and Gmail's answer is unobserved. A server
+    that sends none makes every message read as **None did**: the move or undo happens on the
+    server, is refused all the same, and the list trails the server until the next sync. One
+    that sends it for flag stores and not label stores confirms a move into Starred by its flag
+    store alone, so its undo takes ``\\Flagged`` away but doesn't put ``\\Inbox`` back. A flag
+    change, and its undo, don't rest on it: what the store's reply leaves out is fetched (#203).
 
     Args:
         named: The UIDs the server's per-message reply named.
@@ -1805,15 +1932,15 @@ def _reverse(
         WriteRefused: If putting the mail back would move it out of Gmail's All Mail into a
             view (:func:`_into_a_view`), the folder was renumbered, the server refused, it took
             the move back and moved nothing, as it answers once the message it names is gone,
-            or, for a Gmail label move under CONDSTORE, none of the undo's stores named the
-            message.
+            or, under CONDSTORE, none of a Gmail label move's undo stores named the message, or
+            a flag change's undo shows no change to it, or the fetch that shows it failed.
     """
     if reversal.move_to is not None and _into_a_view(session, cache, reversal):
         raise WriteRefused(
             f"putting it back would move it out of {reversal.folder} into {reversal.move_to}, "
             "which mail-archive never does on Gmail; nothing was changed."
         )
-    _open(session, reversal.folder, reversal.uidvalidity)
+    opened = _open(session, reversal.folder, reversal.uidvalidity)
     moved_to: tuple[int, int] | None = None
     named: set[int] = set()
     one = [reversal.uid]
@@ -1832,13 +1959,38 @@ def _reverse(
             moved_to = _put_back(session, reversal.uid, reversal.move_to)
     except ImapError as error:
         raise WriteRefused(f"the server refused to put it back: {error}") from None
+    owed = "CONDSTORE" in session.capabilities()
+    shown: dict[int, frozenset[str]] = {}
     # A label move's undo is read as the move was (:func:`_confirmed`): the message is there,
     # and put back, only if one of its stores named it.
     if reversal.relabeled:
-        confirmed = _confirmed(named, owed="CONDSTORE" in session.capabilities())
+        confirmed = _confirmed(named, owed=owed)
         if confirmed is not None and reversal.uid not in confirmed:
             raise WriteRefused(_NOT_PUT_BACK)
-    _undo_records(cache, reversal, vault, vault_db, now, moved_to=moved_to)
+    elif reversal.add_flags or reversal.remove_flags:
+        # A flag change's undo is read as the change was (:func:`change_flags`): by its store's
+        # MODSEQ, or else by a fetch that shows it changed since the undo's own SELECT (#203).
+        unnamed = [uid for uid in one if uid not in named]
+        try:
+            shown = (
+                _changed_since(
+                    session,
+                    unnamed,
+                    reversal.add_flags,
+                    reversal.remove_flags,
+                    before=opened.highest_modseq,
+                )
+                if owed
+                else {}
+            )
+        except ImapError as error:
+            raise WriteRefused(_UNCHECKED.format(error=error)) from None
+        confirmed = _confirmed(named | shown.keys(), owed=owed)
+        if confirmed is not None and reversal.uid not in confirmed:
+            raise WriteRefused(_FLAGS_NOT_PUT_BACK)
+    _undo_records(
+        cache, reversal, vault, vault_db, now, moved_to=moved_to, shown=shown.get(reversal.uid)
+    )
 
 
 def _into_a_view(session: WritableSession, cache: sqlite3.Connection, reversal: Reversal) -> bool:
@@ -1879,6 +2031,15 @@ def _into_a_view(session: WritableSession, cache: sqlite3.Connection, reversal: 
 _NOT_PUT_BACK = (
     "the server changed nothing: its CONDSTORE reported no new mod-sequence for it, so this "
     "message is gone, or another client has put it back already; sync to see where it is."
+)
+
+#: Why the undo of a flag change didn't happen: under CONDSTORE neither its store's reply nor
+#: the fetch after it shows the message changed (:func:`_changed_since`), so it is gone, or
+#: another client has put its flags back already. Either way the row and the vault file's name
+#: are left as the change left them (#203).
+_FLAGS_NOT_PUT_BACK = (
+    "the server shows no change to it: it is gone, or another client has put its flags back "
+    "already; sync to see how it is."
 )
 
 
@@ -1925,6 +2086,7 @@ def _undo_records(
     now: datetime,
     *,
     moved_to: tuple[int, int] | None = None,
+    shown: frozenset[str] | None = None,
 ) -> None:
     """Bring the cache, the vault's names and the deleted-mail bin back in step after an undo.
 
@@ -1941,8 +2103,16 @@ def _undo_records(
         now: When it was undone.
         moved_to: The UIDVALIDITY and UID the message got where it went back to, from the
             undo's own ``COPYUID``; None when it wasn't moved, or the server named none.
+        shown: The message's flags as a fetch after the undo's store showed them
+            (:func:`_changed_since`), which are written as they are; None to write the cache's
+            flags with the reversal made.
     """
-    flags = None if reversal.relabeled else _undo_flags(cache, reversal)
+    if reversal.relabeled:
+        flags = None
+    elif shown is not None:
+        flags = shown
+    else:
+        flags = _undo_flags(cache, reversal)
     if reversal.cache_row is not None:
         with transaction(cache):
             if flags is not None:

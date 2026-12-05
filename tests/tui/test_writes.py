@@ -157,8 +157,19 @@ def cached_flags(demo: DemoMailbox, row_id: int) -> frozenset[str]:
 # --- Flags ---------------------------------------------------------------------------------------
 
 
-async def test_u_marks_read_and_unread_on_the_server(demo: DemoMailbox) -> None:
-    """U sets \\Seen on the server and in the cache, and U again takes it away."""
+#: A server that names each message a ``.SILENT`` store changed with a MODSEQ, as Dovecot's
+#: does, and one that sends no untagged FETCH for it, as RFC 7162 allows and Gmail may (#203).
+SILENT_FETCH = pytest.mark.parametrize(
+    "silent_fetch", [True, False], ids=["a MODSEQ reply", "no reply"]
+)
+
+
+@SILENT_FETCH
+async def test_u_marks_read_and_unread_on_the_server(demo: DemoMailbox, silent_fetch: bool) -> None:
+    """U sets \\Seen on the server and in the cache, and U again takes it away. A server that
+    sends nothing for a .SILENT store changes nothing here: a fetch shows the change instead,
+    so the note says what U did, with no warning (#203)."""
+    demo.servers[WORK].silent_fetch = silent_fetch
     app = app_on(demo)
     async with app.run_test(size=SIZE, notifications=True) as pilot:
         await settle(pilot)
@@ -169,10 +180,11 @@ async def test_u_marks_read_and_unread_on_the_server(demo: DemoMailbox) -> None:
         # The toggle went the other way, so \Seen now says what unread said.
         assert ("\\Seen" in server_flags(demo, folder, uid)) is row.unread
         assert ("\\Seen" in cached_flags(demo, row.id)) is row.unread
-        assert any("Marked it" in note for note in notes(app)), notes(app)
+        assert notes(app) == [f"Marked it {'read' if row.unread else 'unread'}."], notes(app)
         await pilot.press("U")
         await done(pilot, app)
         assert ("\\Seen" in server_flags(demo, folder, uid)) is not row.unread
+        assert ("\\Seen" in cached_flags(demo, row.id)) is not row.unread
 
 
 async def test_s_stars_and_unstars_on_the_server(demo: DemoMailbox) -> None:
@@ -235,12 +247,15 @@ def unread_uids(demo: DemoMailbox, folder: str) -> set[int]:
     return {uid for uid, flags in found if "\\Seen" not in json.loads(flags)}
 
 
-async def test_opening_a_message_marks_it_read(demo: DemoMailbox) -> None:
+@SILENT_FETCH
+async def test_opening_a_message_marks_it_read(demo: DemoMailbox, silent_fetch: bool) -> None:
     """Opening a message sets \\Seen on the server, as other mail clients do (D21).
 
     Stepping down the list opens each message in the reader, so each unread one it reaches
-    draws one ``UID STORE`` of ``\\Seen``, for that message alone.
+    draws one ``UID STORE`` of ``\\Seen``, for that message alone. On a server that sends
+    nothing for a ``.SILENT`` store a fetch shows each one, so none draws a warning (#203).
     """
+    demo.servers[WORK].silent_fetch = silent_fetch
     was_unread = unread_uids(demo, "INBOX")
     assert was_unread, "the demo's work INBOX has no unread mail"
     app = app_on(demo, mark_read=True)
@@ -577,8 +592,11 @@ async def test_escape_keeps_the_message(demo: DemoMailbox) -> None:
 # --- Undo ----------------------------------------------------------------------------------------
 
 
-async def test_u_undoes_the_last_write(demo: DemoMailbox) -> None:
-    """u reverses the newest write: the flag goes back, and the stack empties."""
+@SILENT_FETCH
+async def test_u_undoes_the_last_write(demo: DemoMailbox, silent_fetch: bool) -> None:
+    """u reverses the newest write: the flag goes back, on the server and in the cache, and the
+    stack empties; on a server that sends nothing for a ``.SILENT`` store too (#203)."""
+    demo.servers[WORK].silent_fetch = silent_fetch
     app = app_on(demo)
     async with app.run_test(size=SIZE, notifications=True) as pilot:
         await settle(pilot)
@@ -591,6 +609,11 @@ async def test_u_undoes_the_last_write(demo: DemoMailbox) -> None:
         await pilot.press("u")
         await done(pilot, app)
         assert server_flags(demo, folder, uid) == before
+        assert cached_flags(demo, row.id) == before
+        assert notes(app) == [
+            f"{'Unstarred' if row.starred else 'Starred'} it.",
+            f"{'Starred' if row.starred else 'Unstarred'} it.",
+        ], notes(app)
 
 
 async def test_u_undoes_a_delete(demo: DemoMailbox) -> None:
