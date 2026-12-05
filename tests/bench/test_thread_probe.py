@@ -2,8 +2,9 @@
 so that each meets the same runner as the benches. They print what the bounds read and assert
 nothing. Reverted before the pull request is ready.
 
-Each walk also times #202's reference, Textual's wrap and render of the reference's text, beside
-the bench's, so that the two can be compared on each kind of runner.
+Each walk times a candidate reference right after each step or move, in turn: the bench's, the
+bench's three times over, and #202's, Textual's wrap and render of the reference's text, so that
+they can be compared on each kind of runner, each met as the bench meets its own.
 
 Steps, in one app, a walk each, k from the newest message to the first and j back, as the bench:
 
@@ -37,7 +38,12 @@ from mail_archive.tui.widgets.reader import ReaderPane
 from mail_archive.tui.widgets.thread import MessageCard, ThreadView
 from tests.bench.test_thread_bench import MEDIAN_TARGET, MOVE_MEDIAN_TARGET, TARGET, move, step
 from tests.bench.test_thread_bench import long_mailbox as long_mailbox  # The fixture.
-from tests.bench.tooling import REFERENCE_LINES, REFERENCE_WIDTH, TYPICAL_REFERENCE, Reference
+from tests.bench.tooling import (
+    REFERENCE_LINES,
+    REFERENCE_WIDTH,
+    TYPICAL_REFERENCE,
+    reference_work,
+)
 from tests.tui.helpers import SIZE, settle
 from tests.tui.test_conversations import app_of
 from tests.tui.test_long_conversations import (
@@ -69,18 +75,35 @@ def textual_work() -> None:
         line.render_segments()
 
 
+def long_work() -> None:
+    """The bench's reference's work three times over: a candidate as long as #202's."""
+    for _ in range(3):
+        reference_work()
+
+
+#: The candidate references, each timed right after a step or move in turn, as the bench times
+#: its own: what the step leaves the thread to run on meets each the same way.
+CANDIDATES: tuple[tuple[str, Callable[[], None]], ...] = (
+    ("plain", reference_work),
+    ("long", long_work),
+    ("textual", textual_work),
+)
+
+
 class Both:
-    """The bench's reference and #202's, each timed after each step or move."""
+    """The candidate references, one timed after each step or move, in turn."""
 
     def __init__(self) -> None:
-        self.plain = Reference()
-        self.textual: list[float] = []
+        self.runs: dict[str, list[float]] = {name: [] for name, _ in CANDIDATES}
 
     def run(self) -> None:
-        self.plain.run()
+        name, work = CANDIDATES[sum(len(each) for each in self.runs.values()) % len(CANDIDATES)]
         started = time.thread_time()
-        textual_work()
-        self.textual.append(time.thread_time() - started)
+        work()
+        self.runs[name].append(time.thread_time() - started)
+
+    def median(self, name: str) -> float:
+        return statistics.median(self.runs[name])
 
 
 def every_card(original: Callable[..., Any]) -> Callable[..., Any]:
@@ -131,16 +154,18 @@ def said(
     times = sorted(each for each, _ in spent)
     median = statistics.median(times)
     worst = sorted(spent, reverse=True)[:5]
-    plain, textual = both.plain.median, statistics.median(both.textual)
+    plain, long, textual = both.median("plain"), both.median("long"), both.median("textual")
     parts = [
         f"probe {title}: {len(spent)}, median {median * 1000:.1f} ms, 95th percentile"
         f" {times[round(len(times) * 0.95) - 1] * 1000:.1f} ms, slowest "
         + ", ".join(f"{each * 1000:.1f} ms ({what})" for each, what in worst)
-        + f"; references: plain {plain * 1000:.3f} ms, textual {textual * 1000:.3f} ms,"
-        f" plain/textual {plain / textual:.4f}"
+        + f"; references: plain {plain * 1000:.3f} ms, long {long * 1000:.3f} ms, textual"
+        f" {textual * 1000:.3f} ms, plain/textual {plain / textual:.4f}, long/textual"
+        f" {long / textual:.4f}"
     ]
     for name, pace in (
         ("plain", plain / TYPICAL_REFERENCE),
+        ("long", long / (3 * TYPICAL_REFERENCE)),
         ("textual", textual / TEXTUAL_TYPICAL),
     ):
         fails = worst[1][0] >= bound * pace or median >= median_bound * pace
