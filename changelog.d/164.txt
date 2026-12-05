@@ -1,0 +1,5 @@
+- Changed: a conversation card draws its note, such as "Opening…", below its line in the line's own widget, the same text in the same muted color (#164)
+- Changed: a card makes its links' and its attachments' widgets only once a message of its has some, then keeps them, hidden while one has none (#164)
+- Changed: a message's body shows each run of text as one widget, where a fold between two runs came to nothing, as a quote of blank lines does (#164)
+- Added: Pilot tests count each card's widgets, and a snapshot of cards with a note, links, attachments and one opening, written on main first (#164)
+- Changed: docs/PLAN.md §5.7 and §6.1, and the thread view's and body's docstrings, say which widgets a card makes and when (#164)

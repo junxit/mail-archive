@@ -4,7 +4,8 @@ The reader shows one; the thread view (#10) stacks one per message, and the chat
 can fold the same way: the folds come from :func:`mail_archive.core.mime.fold`. A fold shows
 a line saying what it hides, such as "▸ 12 quoted lines"; a click opens or closes it, and so
 does :meth:`MessageBody.toggle_folds`, which the reader's ``Enter`` and ``space`` call for
-them all (D11).
+them all (D11). Each fold is a widget of its own, and so is each run of text between them,
+however many paragraphs it holds (#164).
 
 Every line is untrusted (D20): it is drawn through :func:`~mail_archive.core.text.safe_text`,
 with its tabs as spaces, as Rich ``Text``, never as markup.
@@ -44,6 +45,20 @@ def _block_widget(block: Block, opened: bool = False) -> Static:
     if block.fold is None:
         return Static(body_text(block.text), classes="text")
     return FoldView(block, opened=opened)
+
+
+def _shown(blocks: Sequence[Block]) -> list[Block]:
+    """The blocks a body shows a widget each for: each fold, and each run of text as one block,
+    a blank line between its parts, as the space below a widget of each showed them (#164).
+    :func:`~mail_archive.core.mime.fold` already makes one block of each run of text, except
+    where a fold between two came to nothing, as a quote of blank lines does."""
+    shown: list[Block] = []
+    for block in blocks:
+        if block.fold is None and shown and shown[-1].fold is None:
+            shown[-1] = Block((*shown[-1].lines, "", *block.lines))
+        else:
+            shown.append(block)
+    return shown
 
 
 def _is_open(opened: Sequence[bool], number: int) -> bool:
@@ -119,7 +134,8 @@ class FoldView(Static):
 
 
 class MessageBody(Vertical):
-    """A message's body: its text, and its folds between.
+    """A message's body: its text, and its folds between; a widget for each run of text, and
+    one for each fold (#164).
 
     Attributes:
         blocks: What it shows.
@@ -146,20 +162,20 @@ class MessageBody(Vertical):
         self._opened = tuple(opened)
 
     def compose(self) -> Any:
-        """Lay out each block: text as it is, a fold closed unless it is to be open.
+        """Lay out each run of text as it is, and each fold, closed unless it is to be open.
 
         Yields:
-            A widget per block.
+            A widget for each.
         """
         folds = 0
-        for block in self.blocks:
+        for block in _shown(self.blocks):
             yield _block_widget(block, _is_open(self._opened, folds))
             folds += block.fold is not None
 
     def show(self, blocks: Sequence[Block], *, opened: Sequence[bool] = ()) -> None:
         """Show another message's blocks. The widgets of the blocks before are kept where the
-        next has the same kind of block, text or fold, so that going from message to message
-        doesn't make and remove widgets each time.
+        next has the same kind of block, a run of text or a fold, so that going from message to
+        message doesn't make and remove widgets each time.
 
         Args:
             blocks: Its blocks, from :func:`~mail_archive.core.mime.fold`.
@@ -168,9 +184,10 @@ class MessageBody(Vertical):
         """
         self.blocks = tuple(blocks)
         self._opened = tuple(opened)
+        shown = _shown(self.blocks)
         children = list(self.children)
         kept = folds = 0
-        for child, block in zip(children, self.blocks, strict=False):
+        for child, block in zip(children, shown, strict=False):
             if isinstance(child, FoldView) != (block.fold is not None):
                 break
             if isinstance(child, FoldView):
@@ -182,7 +199,7 @@ class MessageBody(Vertical):
         if len(children) > kept:
             self.remove_children(children[kept:])
         made = []
-        for block in self.blocks[kept:]:
+        for block in shown[kept:]:
             made.append(_block_widget(block, _is_open(self._opened, folds)))
             folds += block.fold is not None
         if made:

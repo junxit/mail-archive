@@ -1304,7 +1304,9 @@ message from a label folder only removes the label, so the mail stays in All Mai
   the widgets, which live as long as it does, so that no later collection walks them; it
   unfreezes them as it ends. Nothing read from the mail is frozen, since it can become garbage
   that the collector would never free. What a full collection still walks is mostly the
-  thread view's cards, about 2,400 objects each, Textual's own state for their widgets.
+  thread view's cards, Textual's own state for their widgets: about 2,400 objects each before
+  #164, which made each card only the widgets its messages need (§6.1), so that with a long
+  conversation open a collection walks about 9% fewer objects than it did.
   `tests/bench/test_gc_bench.py` times the full collections in CI's bench job.
 - **One sync per account at a time, across processes.** A `filelock` stops the TUI and the
   background service from colliding. The TUI notices writes from other processes by polling
@@ -1549,6 +1551,13 @@ message from a label folder only removes the label, so the mail stays in All Mai
     with every card of the conversation, so opening one costs about the same for each
     message, however long it is. `j` and `k` reach every message, showing a card for one
     that has none; scrolled home, the view shows cards from the first message on.
+  - **A card's widgets (#164).** A card holds only the widgets its messages need: its line,
+    with what it says of its message drawn below it in the same widget (that it is opening,
+    why it can't be opened, or what of its body isn't shown), and its body, a widget for each
+    run of text and one for each fold. The widget for its links, or for its attachments, is
+    made once a message of its has some, as the body arrives, and then kept, hidden while its
+    message has none, as the body keeps its widgets, so that moving between conversations
+    leaves no widgets for the garbage collector. A plain reply's card is 5 widgets, not 8.
   - **Steps (#133).** A `j` or `k` step draws the two cards' marks again without laying
     anything out, and the banner only when it changes, and scrolls in the frame that draws
     them; the cards that scrolling there would show or hide are shown and hidden in that
@@ -1585,7 +1594,7 @@ message from a label folder only removes the label, so the mail stays in All Mai
     to that end. The view goes once a frame at most, to the last place asked for, and isn't
     held there, so a read of the mail keeps what is in view: while the view is still to be put
     in place, what is in view is the text it is to put back, or, where that text isn't laid
-    out, as a card's note its body has just hidden, the first card in view (#222).
+    out, as a widget its card has just hidden, the first card in view (#222).
     `Home` and `End` in the reader go to the first message's card and the last's in one move,
     as dragging the thumb to the bar's top or bottom does (#222). The mouse wheel and the other
     keys scroll as before, and a conversation of 21 at most, which has a card for each message,
