@@ -521,6 +521,168 @@ def test_gmail_dedupes_when_resuming_a_job_too(
     assert server.calls.count("fetch_messages") == 0
 
 
+# --- Gmail's conversations, kept with the mail (#157) -----------------------------------------
+
+
+def gmail_conversations() -> FakeImapServer:
+    """A Gmail server with a conversation of two messages in INBOX, and a message of another
+    conversation, which All Mail holds under UIDs 1, 2 and 3.
+
+    Returns:
+        The server.
+    """
+    server = FakeImapServer(gmail=True)
+    for gm_msgid, gm_thrid, raw in ((101, 7, PLAIN), (102, 7, INVOICE), (103, 9, NEWSLETTER)):
+        server.add_message(
+            "[Gmail]/All Mail",
+            raw,
+            labels={"\\Inbox"},
+            gm_msgid=gm_msgid,
+            gm_thrid=gm_thrid,
+            internal_date=WHEN,
+        )
+    return server
+
+
+def leave_gmail(server: FakeImapServer, uid: int) -> None:
+    """Delete a message from Gmail for good, by its UID in All Mail, as a delete and emptying
+    Trash do; Trash holds nothing else."""
+    server.expunge("[Gmail]/All Mail", [uid])  # Gmail's delete: to Trash.
+    with server.connect() as session:
+        session.examine("[Gmail]/Trash")
+        in_trash = session.search_all_uids()
+    server.expunge("[Gmail]/Trash", in_trash)  # Trash emptied: gone for good.
+
+
+#: Each Gmail row's X-GM-MSGID and X-GM-THRID, as vault.db records them.
+GMAIL_IDS = "SELECT gm_msgid, gm_thrid FROM messages ORDER BY gm_msgid"
+
+#: What :func:`gmail_conversations` holds, by X-GM-MSGID and X-GM-THRID.
+CONVERSATIONS = [(101, 7), (102, 7), (103, 9)]
+
+
+def test_on_gmail_an_archive_records_each_messages_x_gm_thrid(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """Each Gmail message's X-GM-THRID, its conversation, as sync cached it, goes into the
+    journal with its item and into vault.db with its copy, since nothing can tell it once the
+    message has left Gmail (#157); off Gmail neither holds one."""
+    server = gmail_conversations()
+    sync(server, cache)
+
+    archive(server, cache, vault, vault_db)
+
+    assert rows(vault_db, GMAIL_IDS) == CONVERSATIONS
+    items = "SELECT gm_msgid, gm_thrid FROM job_items ORDER BY gm_msgid"
+    assert rows(vault_db, items) == CONVERSATIONS
+    plain = plain_server(2)
+    sync(plain, cache, "home")
+    archive(plain, cache, vault, vault_db, "home")
+    assert rows(vault_db, "SELECT DISTINCT gm_thrid FROM messages WHERE account = 'home'") == [
+        (None,)
+    ]
+
+
+def test_on_gmail_a_minimal_rows_x_gm_thrid_is_recorded_too(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A message whose header row sync couldn't read has the X-GM-THRID the minimal fetch read
+    (#242), which its vault copy records as a header row's (#157)."""
+    server = gmail_conversations()
+    with server.connect() as session:
+        reading = Unreadable(session, frozenset({2}))  # The invoice, in All Mail.
+        assert sync_account(reading, cache, ACCOUNT).swept  # type: ignore[arg-type]
+    held = "SELECT unreadable_headers, minimal_gm_thrid FROM server_messages WHERE gm_msgid = 102"
+    assert rows(cache, held) == [(1, 7)]
+
+    archive(server, cache, vault, vault_db)
+
+    assert rows(vault_db, GMAIL_IDS) == CONVERSATIONS
+
+
+def test_a_job_resumed_once_cache_db_is_gone_records_its_items_x_gm_thrid(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection, tmp_path: Path
+) -> None:
+    """A job resumed once cache.db is gone records each message's X-GM-THRID from its item,
+    as it records the rest, since resuming never depends on the header cache (#157)."""
+    server = gmail_conversations()
+    sync(server, cache)
+    plan = start_archive(vault, vault_db, cache, ACCOUNT)
+    assert plan.job is not None and plan.pending == 3
+
+    with closing(connect(tmp_path / "new-cache.db", CACHE)) as new:
+        resumed = start_archive(vault, vault_db, new, ACCOUNT)
+    assert resumed.resumed and resumed.job == plan.job
+    with server.connect() as session:
+        result = run_archive(session, vault, vault_db, resumed)
+
+    assert result.archived == 3
+    assert rows(vault_db, GMAIL_IDS) == CONVERSATIONS
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["as-cached", "after-a-reset"])
+def test_on_gmail_an_archive_fills_in_the_x_gm_thrid_of_rows_archived_before(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection, reset: bool
+) -> None:
+    """A Gmail row archived before vault.db kept its X-GM-THRID gets it at the start of an
+    archive of the account, whatever it selects, from the header cache's rows of its message,
+    found by its X-GM-MSGID, after All Mail's UIDVALIDITY changed too, which its row's numbers
+    no longer find; with nothing fetched, and once (#157)."""
+    server = gmail_conversations()
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    vault_db.execute("UPDATE messages SET gm_thrid = NULL")  # As a vault.db from before 0012.
+    if reset:
+        server.reset_uidvalidity("[Gmail]/All Mail")
+        sync(server, cache)
+    server.calls.clear()
+
+    plan = start_archive(vault, vault_db, cache, ACCOUNT, folder="[Gmail]/All Mail")
+
+    assert (plan.job, plan.filled) == (None, 3)
+    assert len(server.calls) == 0
+    assert rows(vault_db, GMAIL_IDS) == CONVERSATIONS
+    assert start_archive(vault, vault_db, cache, ACCOUNT).filled == 0  # Once is enough.
+
+
+def test_a_gmail_row_whose_message_no_cache_db_left_has_keeps_no_x_gm_thrid(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection, tmp_path: Path
+) -> None:
+    """A Gmail row archived before vault.db kept its X-GM-THRID, whose message left Gmail before
+    this cache.db was made, has none to get: it keeps none, and its copy threads by its own
+    headers (#103), while the rows whose messages the cache has get theirs (#157)."""
+    server = gmail_conversations()
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    vault_db.execute("UPDATE messages SET gm_thrid = NULL")  # As a vault.db from before 0012.
+    leave_gmail(server, 3)  # The newsletter.
+
+    with closing(connect(tmp_path / "new-cache.db", CACHE)) as new:
+        sync(server, new)
+        assert start_archive(vault, vault_db, new, ACCOUNT).filled == 2
+        assert start_archive(vault, vault_db, new, ACCOUNT).filled == 0
+
+    assert rows(vault_db, GMAIL_IDS) == [(101, 7), (102, 7), (103, None)]
+
+
+def test_on_gmail_rebuild_index_keeps_what_the_files_cant_tell(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """rebuild-index keeps a Gmail row's X-GM-MSGID, X-GM-THRID and labels, which the file can't
+    tell, even with no header cache to fill them in from (#157)."""
+    server = gmail_conversations()
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    kept = "SELECT file_name, gm_msgid, gm_thrid, labels FROM messages ORDER BY gm_msgid"
+    before = rows(vault_db, kept)
+    assert [thrid for _, _, thrid, _ in before] == [7, 7, 9]
+
+    report = rebuild_index(vault, vault_db)
+
+    assert (report.files, report.added) == (3, 0)
+    assert rows(vault_db, kept) == before
+
+
 # --- What the server reports ------------------------------------------------------------------
 
 
@@ -924,13 +1086,14 @@ def test_a_job_object_gone_stale_can_t_run(
 def test_after_rebuild_index_an_archive_fills_in_what_it_couldnt_restore(
     cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection, gmail: bool
 ) -> None:
-    """From the header cache, with nothing fetched: X-GM-MSGID, RFC822.SIZE, INTERNALDATE,
-    labels and so the identity, which the files can't tell."""
+    """From the header cache, with nothing fetched: X-GM-MSGID, X-GM-THRID (#157), RFC822.SIZE,
+    INTERNALDATE, labels and so the identity, which the files can't tell."""
     server = gmail_server() if gmail else plain_server(2)
     sync(server, cache)
     archive(server, cache, vault, vault_db)
-    columns = "uid, gm_msgid, rfc822_size, identity, internal_date, labels"
+    columns = "uid, gm_msgid, gm_thrid, rfc822_size, identity, internal_date, labels"
     before = rows(vault_db, f"SELECT {columns} FROM messages ORDER BY uid")  # noqa: S608
+    assert all((gm_thrid is not None) == gmail for _, _, gm_thrid, *_ in before)
     vault_db.close()
     vault.db_path.unlink()
     with closing(open_vault(vault.root, rebuilding=True).open_db()) as rebuilt:

@@ -1,0 +1,5 @@
+- Added: on Gmail, mail only in the vault joins Gmail's conversation by the X-GM-THRID the vault keeps for it, in the list and the thread view (#157)
+- Added: vault migration 0012 keeps each Gmail message's X-GM-THRID in `messages` and `job_items`, as an archive records what sync cached (#157)
+- Changed: an archive's start fills in the X-GM-THRID of Gmail rows archived before, from the header cache's rows of their messages (#157)
+- Added: cache migration 0012 keeps a copy's X-GM-THRID in `bodies`, which indexing fills from `vault.db`, a body indexed before without reading its file (#157)
+- Changed: README.md and docs/PLAN.md §5.3, §5.5 and §6.1 say where a Gmail copy's conversation id comes from, and how it threads without one (#157)

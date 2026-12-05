@@ -33,6 +33,7 @@ from mail_archive.tui.widgets.reader import ReaderPane
 from mail_archive.tui.widgets.thread import MessageCard, ThreadView
 from tests.archiving import archive
 from tests.core.test_conversations import Unreadable, note, unreadable
+from tests.core.test_jobs import leave_gmail
 from tests.messages import crlf
 from tests.tui.helpers import NOW, SIZE, app_on, screen_text, settle
 from tests.tui.test_actions import notes, until
@@ -605,6 +606,53 @@ async def test_on_gmail_a_reply_whose_header_row_cant_be_read_shows_in_its_conve
         assert len(shown) == row.messages and len(cards(app)) == row.messages
         text = "\n".join(screen_text(app))
         assert "question." in text and "answer." in text  # Each card's body.
+
+
+async def test_on_gmail_with_a_new_cache_db_a_reply_only_in_the_vault_shows_in_its_conversation(
+    tmp_path: Path,
+) -> None:
+    """On Gmail, a reply archived, then gone from Gmail, whose header names nothing of its
+    conversation, is in it again once cache.db is deleted, by the X-GM-THRID the vault kept for
+    it: after a sync and the start's indexing, INBOX lists the conversation once, counting both
+    messages, the row shows both when it expands, and the thread view shows both, as many as
+    the row counts (#157)."""
+    server = FakeImapServer(gmail=True)
+    server.add_message("INBOX", note("question"), internal_date=START, gm_thrid=7)
+    server.add_message("INBOX", single(0), internal_date=START - timedelta(days=1))
+    answer = note("answer", subject="Re: Plans for Friday")  # It names no parent.
+    when = START + timedelta(hours=1)
+    uid = server.add_message(
+        "[Gmail]/All Mail", answer, labels={"\\Inbox"}, internal_date=when, gm_thrid=7
+    )
+    backends = made_backends(tmp_path / "gmail", server)
+    path = backends.data_dir / CACHE_FILE
+    vault = open_vault(backends.default_vault, create=True, check_mounts=False)
+    with closing(connect(path, CACHE)) as cache, closing(vault.open_db()) as vault_db:
+        done = archive(server, cache, vault, vault_db, "work")
+        assert done is not None and done.total == 3
+    leave_gmail(server, uid)
+    for each in backends.data_dir.glob(f"{CACHE_FILE}*"):
+        each.unlink()  # Disposable (D8).
+    with closing(connect(path, CACHE)) as cache, server.connect() as session:
+        assert sync_account(session, cache, "work").swept
+    app = app_of(backends)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await until(pilot, lambda: app._indexed and "index" not in app.jobs, "the indexing")
+        await settle(pilot, seconds=30)
+        messages = app.query_one(MessageList)
+        assert messages.rows == 2  # The conversation, and the note on its own.
+        row = messages.current
+        assert row is not None and row.messages == 2
+        reader = app.query_one(ReaderPane)
+        assert reader.in_conversation and len(reader.members) == row.messages
+        shown = reader.query_one(ThreadView).rows
+        assert len(shown) == row.messages and len(cards(app)) == row.messages
+        text = "\n".join(screen_text(app))
+        assert "question." in text and "answer." in text  # Each card's body.
+        assert messages.expand_conversation()
+        await settle(pilot)
+        assert messages.rows == 2 + row.messages
+        assert not any("thread" in note for note in notes(app))
 
 
 def test_the_made_conversation_is_one_thread(tmp_path: Path) -> None:
