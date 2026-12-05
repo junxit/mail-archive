@@ -1,0 +1,6 @@
+- Changed: the TUI's search and saved views gather their matches into conversations, as `mail-archive search` does, each at its newest match (#289)
+- Added: a search's conversation row stands for its matches alone, such as `(2 of 5) ▸`: `x` selects, `e` archives and `R` removes only those (#289)
+- Added: `→` and the thread view show a search's whole conversation, the matches told apart, and the thread view opens at the newest match (#289)
+- Changed: a search's header says how many messages match and how many conversations hold them (#289)
+- Added: `found()` gathers a search's rows with `conversations`, each conversation holding the copies of its messages that the search found (#289)
+- Changed: README.md and docs/PLAN.md say what a search's conversation row stands for, and what `x`, `e` and `R` take from it (#289)

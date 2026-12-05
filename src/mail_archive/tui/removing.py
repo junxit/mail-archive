@@ -3,7 +3,8 @@ purge as the app starts.
 
 **Remove from vault** (``R``, from the reader or the list, and in the command palette) takes the
 message the reader shows; or, out of the reader, the list's selection; or, on a conversation,
-from its row or the thread view, every message of it (#129). The app reads what that takes on
+from its row or the thread view, every message of it (#129), but on a search's, the messages of
+it that match alone, which its row stands for (#289). The app reads what that takes on
 its data thread (:func:`~mail_archive.core.removal.plan_removals`): the vault files that hold
 each message, the folders each holds it for, and whether it is, or may be, the last copy. It
 asks once for all of them (:mod:`~mail_archive.tui.screens.removal`), counting what goes and
@@ -152,7 +153,8 @@ class Removal:
 @dataclass(frozen=True, slots=True)
 class Removals:
     """Several messages the user is asked about at once, then confirms (#129): the list's
-    selection, or every message of a conversation.
+    selection, or every message of a conversation; of a search's conversation, its hits alone
+    (#289).
 
     Attributes:
         plans: Each message chosen that has vault files, as ``(kind, id)``, with what removing
@@ -163,7 +165,8 @@ class Removals:
         accounts: Each of their accounts' ids, with its name for the questions. Names are
             untrusted text (D20).
         bin_key: The key that shows the vault bin, as :attr:`Removal.bin_key`.
-        conversation: The conversation's row, when they are its messages; None for a selection.
+        conversation: The conversation's row, when they are its messages, or a search's
+            conversation's hits (:attr:`Row.hits`); None for a selection.
     """
 
     plans: tuple[tuple[tuple[int, int], RemovalPlan], ...]
@@ -848,6 +851,23 @@ def nothing_to_remove(plan: RemovalPlan | None) -> str | None:
     if not plan.files:
         return "Nothing to remove: it isn't in your vault."
     return None
+
+
+def of_conversation(conversation: Row, number: int) -> str:
+    """Say which of a conversation's messages a removal takes, after a count of them: of a
+    conversation's row, every message, ``of this conversation``; of a search's, its hits alone
+    (#289), ``of this conversation that match the search``.
+
+    Args:
+        conversation: The conversation's row.
+        number: How many messages the count says, for the verb.
+
+    Returns:
+        The words.
+    """
+    if not conversation.hits:
+        return "of this conversation"
+    return f"of this conversation that {'matches' if number == 1 else 'match'} the search"
 
 
 def nothing_among(plans: Mapping[tuple[int, int], RemovalPlan | None], *, of: str) -> str | None:

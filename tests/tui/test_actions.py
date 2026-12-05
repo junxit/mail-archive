@@ -896,8 +896,9 @@ async def test_a_search_fills_the_list_and_escape_brings_back_the_folder(
     demo_mailbox: DemoMailbox, tmp_path: Path
 ) -> None:
     """/ opens the box; a query, with #6's syntax, fills the list with every account's hits,
-    newest first, and the header says how many; the reader names each hit's folder. Esc gives
-    back the folder, with the cursor where it was."""
+    newest first, gathered into conversations (#289), and the header says how many messages and
+    how many conversations; the reader names each hit's folder. Esc gives back the folder, with
+    the cursor where it was."""
     demo = copy_demo(demo_mailbox, tmp_path / "demo")
     app = app_on(demo)
     async with app.run_test(size=SIZE, notifications=True) as pilot:
@@ -919,8 +920,17 @@ async def test_a_search_fills_the_list_and_escape_brings_back_the_folder(
         assert dates == sorted(dates, reverse=True)
         text = "\n".join(screen_text(app))
         assert "Search is:unread j" in text
-        assert f"{len(found):,} messages found" in text or "of more that match" in text
-        assert re.search(r"Folder: .+ · (Personal|Work)", text)
+        search = app._search
+        assert search is not None and search.found is not None
+        matches, held = search.found.matches, search.found.conversations
+        assert held <= len(found) <= matches and sum(len(row.keys) for row in found) == matches
+        assert f"{matches:,} messages found in {held:,} conversations" in text or (
+            f"The newest {matches:,} of more that match, in {held:,} conversations" in text
+        )
+        await to_single(pilot, app)  # A row of one message, as a conversation's row is not.
+        assert re.search(r"Folder: .+ · (Personal|Work)", "\n".join(screen_text(app)))
+        messages.move_to(0)
+        await settle(pilot)
         await pilot.press("j")
         await settle(pilot)
         assert app.query_one(ReaderPane).row == messages.current == found[1]

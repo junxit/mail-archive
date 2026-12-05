@@ -24,10 +24,11 @@ user confirms, and never over a file (:mod:`~mail_archive.tui.screens.attachment
 (:mod:`~mail_archive.tui.widgets.thread`) in place of one message: every message of it, as the
 list's row counts them, oldest first or newest first as the config says (``thread_order``),
 each filled in as the app opens it. The message the row stands for is current at first, and
-the reader scrolls to it; ``j`` and ``k`` here make the next or the one before current,
-``Home`` and ``End`` the first or the last (#281), and the banner, the keys for links,
-attachments and the source, and ``Enter`` and ``space``, which open or close its folds, all act
-on it. Whatever opens or closes, or arrives, the text in view stays where it is
+the reader scrolls to it: of a search's row, which stands for its hits alone, its newest hit,
+and each card of a hit says it matches (#289). ``j`` and ``k`` here make the next or the one
+before current, ``Home`` and ``End`` the first or the last (#281), and the banner, the keys for
+links, attachments and the source, and ``Enter`` and ``space``, which open or close its folds,
+all act on it. Whatever opens or closes, or arrives, the text in view stays where it is
 (:meth:`ReaderPane.keep_place`). A long conversation has cards only for the messages near what
 is in view, and more are shown as the view nears either end of them (#114).
 A ``j`` or ``k`` step shows and hides the cards that scrolling to its message would, and
@@ -369,13 +370,20 @@ class ReaderPane(VerticalScroll):
     def show_conversation(self, row: Row, folder: str | None = None) -> None:
         """Show a conversation's row while its messages are read: its banner, its subject and
         how many messages it holds. The same conversation read again, as after a refresh, keeps
-        the messages opened already.
+        the messages opened already, and its current message; but one whose row stands for
+        other hits, as another search's, or for every message rather than a search's hits,
+        opens afresh at the message its row stands for (#289).
 
         Args:
             row: The conversation's row in the list.
             folder: Where the row is, such as ``INBOX · Personal``, already safe to draw.
         """
-        same = self.in_conversation and self.row is not None and self.row.thread == row.thread
+        same = (
+            self.in_conversation
+            and self.row is not None
+            and self.row.thread == row.thread
+            and self.row.hits == row.hits
+        )
         self.row = row
         self._details = None
         self._folder = folder
@@ -393,8 +401,10 @@ class ReaderPane(VerticalScroll):
 
     async def show_thread(self, row: Row, members: Sequence[Row]) -> None:
         """Lay out a conversation's messages, once read, each filled in as it is opened: those
-        opened already at once. The message the row stands for is current, else the newest, and
-        the view scrolls to it once the cards are laid out: those around it (#114).
+        opened already at once. The message the row stands for is current, its newest hit for a
+        search's row; else the newest, of a search's conversation the newest that matches, so
+        that it opens at a match (#289). The view scrolls to it once the cards are laid out:
+        those around it (#114).
 
         The same conversation shown again, as after a refresh, keeps its current message and
         its place in view: with the same messages, their cards stay and only their lines change,
@@ -415,7 +425,7 @@ class ReaderPane(VerticalScroll):
         shown = list(reversed(members)) if self.newest_first else list(members)
         keys = [(each.kind, each.id) for each in shown]
         own = (row.kind, row.id)
-        place = keys.index(own) if own in keys else (0 if self.newest_first else len(shown) - 1)
+        place = keys.index(own) if own in keys else _newest(shown, newest_first=self.newest_first)
         before = self.current
         if before is not None and (before.kind, before.id) in keys:
             place = keys.index((before.kind, before.id))
@@ -1187,7 +1197,9 @@ class ReaderPane(VerticalScroll):
 
     def _draw_banner(self) -> None:
         """The state's glyph and words, then the hints and where the copy shown came from: of
-        the message shown, or a conversation's current message."""
+        the message shown, or a conversation's current message. A message of a search's
+        conversation that doesn't match has no hints, since ``e`` takes the matches alone
+        (#289)."""
         row = self.current if self.in_conversation and self.current is not None else self.row
         if row is None:
             return
@@ -1198,9 +1210,8 @@ class ReaderPane(VerticalScroll):
         line.append(banner(state), style=shade)
         if state.backup:
             line.append(f" {self.glyphs.backup}", style=color(self, "state-backup"))
-        notes = [
-            f"{key} {words}" for name, words in HINTS[state.place] if (key := self._hint(name))
-        ]
+        hints = HINTS[state.place] if row.matches is not False else ()
+        notes = [f"{key} {words}" for name, words in hints if (key := self._hint(name))]
         if self.loaded is not None:
             notes.append(ORIGINS[self.loaded.opened.origin])
         if notes:
@@ -1219,6 +1230,8 @@ class ReaderPane(VerticalScroll):
             self.border_title = Text(subject(row.subject))
             order = "newest first" if self.newest_first else "oldest first"
             line = Text(f"{count(row.messages, 'message')} in this conversation, {order}")
+            if row.hits:  # A search's: how many match, each card of them saying so (#289).
+                line.append(f"; {row.matching:,} {_match(row.matching)} the search")
             line.stylize("dim")
             self.query_one("#reader-headers", Static).update(line)
             return
@@ -1417,6 +1430,26 @@ class ReaderPane(VerticalScroll):
         self.app.call_from_thread(
             self.app.push_screen, SourceScreen(lines, loaded.rendered.headers.subject)
         )
+
+
+def _match(number: int) -> str:
+    """The verb for how many messages match a search: ``matches`` for one, else ``match``."""
+    return "matches" if number == 1 else "match"
+
+
+def _newest(shown: Sequence[Row], *, newest_first: bool) -> int:
+    """Where the thread view opens when its row's own message isn't among those shown: at the
+    newest message; of a search's conversation, at the newest that matches, if any does (#289).
+
+    Args:
+        shown: The conversation's messages, in the order they show.
+        newest_first: Whether they run newest first.
+
+    Returns:
+        Its place among them.
+    """
+    order = range(len(shown)) if newest_first else range(len(shown) - 1, -1, -1)
+    return next((each for each in order if shown[each].matches), order[0] if shown else 0)
 
 
 def _card_y(card: MessageCard) -> int:

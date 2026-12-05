@@ -1007,9 +1007,10 @@ def test_a_conversations_matches_print_together_below_a_line_for_it(
     """A query whose matches are in one conversation prints them together, set in below a line
     for it, where its newest match is: that match's day, the account, who wrote the
     conversation, how many messages it holds and the subject, as the TUI's list shows its row.
-    A message alone prints on its line, as before. For the same query, the TUI's search finds
-    the same messages, a row each, and the TUI's list shows the same conversation: one row of
-    the same three messages, which its thread view shows (#158)."""
+    A message alone prints on its line, as before. For the same query, the TUI's search shows
+    the same conversation, a row at its newest match that stands for its matches alone (#289),
+    then the message alone; and the TUI's list shows the same conversation: one row of the same
+    three messages, which its thread view shows (#158)."""
     capsys.readouterr()
 
     assert main(["search", "friday"]) == 0
@@ -1019,10 +1020,14 @@ def test_a_conversations_matches_print_together_below_a_line_for_it(
     assert lines == [*together, f"{local(WHEN)}  work  INBOX  ☁  Ines Moreau  Lunch on Friday?"]
     with closing(connect(data_dir() / CACHE_FILE, CACHE)) as cache, attach_vault(cache, None):
         hits = search(cache, "friday").hits
-        tui = listing.found(cache, "friday")  # What the TUI's search lists.
-        assert [(row.kind, row.id) for row in tui.rows] == [(SERVER, hit.id) for hit in hits]
         first, alone = gathered(cache, hits)
         assert [hit.subject for hit in alone.hits] == ["Lunch on Friday?"]
+        tui = listing.found(cache, "friday", conversations=True)  # What the TUI's search lists.
+        assert [row.keys for row in tui.rows] == [
+            tuple((SERVER, hit.id) for hit in first.hits),
+            ((SERVER, alone.hits[0].id),),
+        ]
+        assert (tui.rows[0].thread, tui.rows[0].messages) == (first.thread, first.messages)
         (inbox,) = [
             folder.source
             for folder in account_folders(cache, "work")

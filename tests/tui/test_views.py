@@ -256,6 +256,7 @@ async def test_saved_views_run_through_search_and_again_after_a_sync(
                 limit=SEARCH_LIMIT,
                 me=app.config.addresses,
                 now=NOW,
+                conversations=True,  # As the TUI's search gathers them (#289).
             )
         assert found.rows and shown_rows(messages, len(found.rows)) == found.rows
         before = messages.rows
@@ -480,9 +481,17 @@ def folder_open(app: MailArchiveApp) -> tuple[str, str] | None:
 
 
 def finds(demo: DemoMailbox, app: MailArchiveApp, query: str) -> list[listing.Row]:
-    """What a query finds, as the search engine reads it for the list."""
+    """What a query finds, as the search engine reads it for the list: gathered into
+    conversations (#289)."""
     with reading(demo) as cache:
-        found = listing.found(cache, query, limit=SEARCH_LIMIT, me=app.config.addresses, now=NOW)
+        found = listing.found(
+            cache,
+            query,
+            limit=SEARCH_LIMIT,
+            me=app.config.addresses,
+            now=NOW,
+            conversations=True,
+        )
     return found.rows
 
 

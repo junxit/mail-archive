@@ -58,9 +58,12 @@ one folder of each, and each row keeps its own state and says its account
 (:attr:`Row.account`).
 
 **Search results** (:func:`found`) are a search's hits read as rows, which the TUI's list shows
-in place of a folder's (#29), each on its own; :func:`rows` reads any rows by their places. A
-saved view (#12) is a search. :func:`gathered` gathers a search's hits into their
-conversations, as a folder's rows are gathered, for ``mail-archive search`` (#158).
+in place of a folder's (#29); :func:`rows` reads any rows by their places. A saved view (#12)
+is a search. :func:`gathered` gathers a search's hits into their conversations, as a folder's
+rows are gathered, for ``mail-archive search`` (#158) and for the TUI's search, whose row of a
+conversation stands for its hits alone (#289): its :attr:`Row.hits`, which ``x`` and ``e``
+take, while its thread view shows the whole conversation, each message saying whether it is a
+hit (:attr:`Row.matches`).
 
 **A view's mail** (:class:`Matching`, #163) is what a saved view's search finds, listed as a
 folder's rows are, a page at a time by keyset and in a scope, for Explorer to group: its sides
@@ -306,6 +309,12 @@ class Row:
             is in (:class:`Matching`); else None. Untrusted text.
         account: Its account's id, which a unified list's rows each show (#12); None for a
             row made by hand.
+        hits: For a search's row that gathers its conversation's hits (#289), those hits,
+            newest first: the only messages it stands for, while :attr:`members` holds the
+            whole conversation, for the thread view; empty for any other row.
+        matches: For a message of a search's conversation, as :func:`conversation_rows` reads
+            it with the search's hits (#289), whether it is one of them; None for any other
+            row.
     """
 
     kind: int
@@ -324,6 +333,8 @@ class Row:
     senders: tuple[tuple[str | None, str | None], ...] = ()
     place: str | None = None
     account: str | None = None
+    hits: tuple[Edge, ...] = ()
+    matches: bool | None = None
 
     @property
     def edge(self) -> Edge:
@@ -332,18 +343,35 @@ class Row:
 
     @property
     def messages(self) -> int:
-        """How many messages it stands for: its conversation's, or 1."""
+        """How many messages it holds: its conversation's, which the thread view shows, or 1.
+        A search's row of a conversation stands for its hits alone (:attr:`keys`, #289)."""
         return len(self.members) or 1
 
     @property
     def keys(self) -> tuple[tuple[int, int], ...]:
         """Each message it stands for, as ``(kind, id)``: for a conversation's row, every
-        message of the conversation, so that choosing it chooses all of them; else itself.
-        Each message is named once, as the conversation names it: a vault copy on the server,
-        by its server row."""
+        message of the conversation, so that choosing it chooses all of them; but for a
+        search's, its hits alone, and for a message of a search's conversation that doesn't
+        match, none, so that ``x`` and ``e`` never take one (#289); else itself. Each message
+        of a conversation is named once, as the conversation names it: a vault copy on the
+        server, by its server row."""
+        if self.hits:
+            return tuple((edge.kind, edge.id) for edge in self.hits)
+        if self.matches is False:
+            return ()
         if self.messages > 1:
             return tuple((edge.kind, edge.id) for edge in self.members)
         return ((self.kind, self.id),)
+
+    @property
+    def matching(self) -> int:
+        """For a search's row that gathers its conversation's hits (#289), how many of the
+        conversation's messages match: those its hits are, each message once, as the thread
+        view marks them; 0 for any other row."""
+        if not self.hits:
+            return 0
+        found = {(edge.kind, edge.id) for edge in self.hits}
+        return sum((edge.kind, edge.id) in found for edge in self.members)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1401,6 +1429,7 @@ def _conversations(
     *,
     vault_folders: Iterable[int] = (),
     retired: bool = False,
+    hits: Sequence[tuple[int, int]] = (),
 ) -> dict[int, _Members]:
     """Read some conversations' messages: each thread's present server rows, a message once,
     and its vault copies the server has no present copy of, as the All scope counts them.
@@ -1416,6 +1445,9 @@ def _conversations(
         retired: The threads' account is retired (D7): a conversation's messages are its vault
             copies alone, every one of them, since nothing reads its server, so none of its
             server rows is read here.
+        hits: A search's hits, newest first, each as ``(kind, id)``: a hit stands for its
+            message before any other copy, the first of them before the rest, so that the
+            thread view's messages are the copies the search found (#289); none by default.
 
     Returns:
         Each thread's messages, by its id; none for a thread with none.
@@ -1424,30 +1456,34 @@ def _conversations(
     if not listed:
         return {}
     params = {"threads": json.dumps(listed), "prefer": prefer}
+    first = {key: index for index, key in enumerate(hits)}
     # Each thread's messages by key: how its copy was chosen, its order, its place and sender.
-    found: dict[int, dict[str, tuple[tuple[bool, int], tuple[bool, int, int, int], Edge, tuple]]]
+    found: dict[
+        int, dict[str, tuple[tuple[int, bool, int], tuple[bool, int, int, int], Edge, tuple]]
+    ]
     found = {}
     if not retired:
         for thread, row_id, internal, shown, key, preferred, name, address in cache.execute(
             _SERVER_MEMBERS, params
         ):
             chosen = found.setdefault(thread, {})
-            rank = (not preferred, row_id)
+            rank = (first.get((SERVER, row_id), len(first)), not preferred, row_id)
             held = chosen.get(key)
             if held is None or rank < held[0]:
                 order = (shown is None, shown or 0, SERVER, row_id)
                 chosen[key] = (rank, order, Edge(internal, SERVER, row_id), (name, address))
     own = frozenset(vault_folders)
     statement = _RETIRED_MEMBERS if retired else _VAULT_MEMBERS
-    # A message's server row, read above, stands for it before any copy; of its copies, one in
-    # the list's own folder, else the first by row id.
+    # A message's server row, read above, stands for it before any copy; of its copies, a
+    # search's hit, then one in the list's own folder, else the first by row id.
     copies = sorted(
-        cache.execute(statement, params), key=lambda each: (each[5] not in own, each[1])
+        cache.execute(statement, params),
+        key=lambda each: (first.get((VAULT, each[1]), len(first)), each[5] not in own, each[1]),
     )
     for thread, row_id, internal, shown, key, folder, name, address in copies:
         chosen = found.setdefault(thread, {})
         if key not in chosen:
-            rank = (folder not in own, row_id)
+            rank = (first.get((VAULT, row_id), len(first)), folder not in own, row_id)
             order = (shown is None, shown or 0, VAULT, row_id)
             chosen[key] = (rank, order, Edge(internal, VAULT, row_id), (name, address))
     result: dict[int, _Members] = {}
@@ -1544,19 +1580,28 @@ def _with_conversations(
     return shown
 
 
-def conversation_rows(cache: sqlite3.Connection, members: Sequence[Edge]) -> list[Row]:
+def conversation_rows(
+    cache: sqlite3.Connection, members: Sequence[Edge], hits: Sequence[Edge] = ()
+) -> list[Row]:
     """Read a conversation's messages as rows, in that order, each with the folder it is in, on
     one snapshot: what the thread view and the list's expanded conversation show.
 
     Args:
         cache: The header cache, with ``vault.db`` attached.
         members: The messages, such as a row's :attr:`Row.members`.
+        hits: For a search's conversation, its hits (:attr:`Row.hits`, #289): each message then
+            says whether it is one of them (:attr:`Row.matches`), so that the matches are told
+            apart, and ``x`` and ``e`` take only them. None by default.
 
     Returns:
         The rows; one that is gone is left out.
     """
     with read_transaction(cache):
-        return _placed(cache, _rows(cache, members))
+        found = _placed(cache, _rows(cache, members))
+    if not hits:
+        return found
+    matched = {(edge.kind, edge.id) for edge in hits}
+    return [replace(row, matches=(row.kind, row.id) in matched) for row in found]
 
 
 def _placed(cache: sqlite3.Connection, found: list[Row]) -> list[Row]:
@@ -1737,15 +1782,25 @@ class Found:
     """What a search found, as the list shows it.
 
     Attributes:
-        rows: The messages, newest first.
-        places: Each row's account and folder, by its kind and id: where a search's hit is,
+        rows: The messages, newest first: a row each, or, gathered (#289), a row for each
+            conversation, at its newest hit, that stands for its hits alone (:attr:`Row.hits`).
+        places: Each hit's account and folder, by its kind and id: where a search's hit is,
             which a folder's rows don't need. Folder names are untrusted text (D20).
         more: Whether more messages match than these.
+        conversations: How many conversations hold the hits, once gathered (#289), as
+            ``mail-archive search`` prints them; 0 when they weren't.
     """
 
     rows: list[Row]
     places: dict[tuple[int, int], tuple[str, str]]
     more: bool
+    conversations: int = 0
+
+    @property
+    def matches(self) -> int:
+        """How many messages it found: its hits, each with its place, however its rows gather
+        them."""
+        return len(self.places)
 
 
 def found(
@@ -1759,9 +1814,16 @@ def found(
     me: Iterable[str] = (),
     now: datetime | None = None,
     source: Listed | None = None,
+    conversations: bool = False,
 ) -> Found:
     """Run a search (:func:`~mail_archive.core.search.search`), and read its hits as the list's
     rows, on one snapshot. A saved view (#12) runs this way too.
+
+    With ``conversations``, as the TUI's search and its views read them (#289), the hits are
+    gathered into their conversations (:func:`gathered`), as ``mail-archive search`` prints
+    them: a conversation of more than one message with more than one hit shows once, at its
+    newest hit, and stands for its hits alone (:attr:`Row.hits`), its thread view showing the
+    whole conversation (:attr:`Row.members`); any other hit is its own row, as without.
 
     Args:
         cache: The header cache, with ``vault.db`` attached.
@@ -1769,7 +1831,7 @@ def found(
         account: Only this account's mail; None for every account's.
         retired: The accounts the config file no longer lists (D7), whose hits are their vault
             copies alone; the caller says which ids these are, as :func:`search` explains.
-        limit: The most rows.
+        limit: The most hits.
         tz: The time zone of ``before:`` and ``after:`` days; None for the local one.
         me: My addresses, for ``from:me``, ``to:me`` and ``is:needs-reply``.
         now: The time a time ago, such as ``after:30d``, counts back from; None for now.
@@ -1777,9 +1839,10 @@ def found(
             Explorer group's (#11), by :func:`restriction`; or a unified list's folders'; or
             what a view finds (#163), whose query's terms must match too, kept to its
             ``within``. None for every folder's.
+        conversations: Gather the hits into their conversations; else a row for each.
 
     Returns:
-        The rows, newest first, with where each is.
+        The rows, newest first, with where each hit is.
 
     Raises:
         QueryError: If the query can't be read.
@@ -1792,27 +1855,68 @@ def found(
             within = Restriction(kept.server, kept.vault, dict(kept.params))
     elif source is not None:
         within = restriction(source)
+    gone = frozenset(retired)  # Read twice: by the search, and by its gathering.
     with read_transaction(cache):
         results = search(
             cache,
             query,
             account=account,
-            retired=retired,
+            retired=gone,
             limit=limit,
             tz=tz,
             me=me,
             now=now,
             within=within,
         )
+        edges = [_edge(hit) for hit in results.hits]
         places = {
-            (SERVER if hit.kind == "server" else VAULT, hit.id): (hit.account, hit.folder)
-            for hit in results.hits
+            (edge.kind, edge.id): (hit.account, hit.folder)
+            for edge, hit in zip(edges, results.hits, strict=True)
         }
-        edges = [
-            Edge(hit.internal_date, SERVER if hit.kind == "server" else VAULT, hit.id)
-            for hit in results.hits
-        ]
-        return Found(_rows(cache, edges), places, results.more)
+        rows = _rows(cache, edges)
+        if not conversations:
+            return Found(rows, places, results.more)
+        together = gathered(cache, results.hits, retired=gone)  # On the search's snapshot.
+        return Found(_gathered_rows(rows, together), places, results.more, len(together))
+
+
+def _gathered_rows(rows: list[Row], together: Sequence[Gathered]) -> list[Row]:
+    """Show a search's hits as their conversations (#289): a conversation of more than one
+    message with more than one hit on the page as one row, at its newest hit, which stands for
+    its hits alone and holds the conversation's messages for the thread view; any other hit as
+    its own row, as ``mail-archive search`` prints them alone or below a line for their
+    conversation.
+
+    Args:
+        rows: Each hit's row, as the search read them, newest first.
+        together: The hits gathered into their conversations (:func:`gathered`).
+
+    Returns:
+        The rows, in the order of each conversation's newest hit.
+    """
+    by_key = {(row.kind, row.id): row for row in rows}
+    shown: list[Row] = []
+    for conversation in together:
+        edges = tuple(_edge(hit) for hit in conversation.hits)
+        held = [row for edge in edges if (row := by_key.get((edge.kind, edge.id))) is not None]
+        if len(edges) < 2 or conversation.messages < 2 or len(held) < len(edges):
+            shown.extend(held)  # One hit, or one message: as a row of one hit is (#289).
+            continue
+        shown.append(
+            replace(
+                held[0],
+                thread=conversation.thread,
+                members=conversation.members,
+                senders=conversation.senders,
+                hits=edges,
+            )
+        )
+    return shown
+
+
+def _edge(hit: Hit) -> Edge:
+    """A search's hit's place in the list's order."""
+    return Edge(hit.internal_date, SERVER if hit.kind == "server" else VAULT, hit.id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1829,12 +1933,17 @@ class Gathered:
             copies alone (D7). 1 for a hit with no thread.
         senders: Who wrote them, each once, oldest first, as the list's row names them; empty
             for a hit with no thread. Untrusted text (D20).
+        members: Its messages, oldest first, as the list's row holds them (:attr:`Row.members`),
+            each hit standing for its message, the newest hit before another copy of the same
+            message, so that the thread view shows the copies the search found (#289); empty
+            for a hit with no thread.
     """
 
     hits: tuple[Hit, ...]
     thread: int | None = None
     messages: int = 1
     senders: tuple[tuple[str | None, str | None], ...] = ()
+    members: tuple[Edge, ...] = ()
 
 
 def gathered(
@@ -1845,7 +1954,8 @@ def gathered(
     page, in the search's order. A hit's conversation is its row's thread, read as the list
     reads a row's (:func:`_threads`), so the two agree; a hit without one yet stands alone, as
     a row does in the list. No hit is added or left out, so a conversation holds only its hits
-    on the page, and says how many messages it has in all.
+    on the page, and says how many messages it has in all. Its messages are the copies the
+    search found where it found one, else as the list's own would be (#289).
 
     Args:
         cache: The header cache, with ``vault.db`` attached.
@@ -1867,7 +1977,7 @@ def gathered(
                 by_account.setdefault(hit.account, set()).add(thread)
         members: dict[int, _Members] = {}
         for account, ids in by_account.items():  # Thread ids are unique across accounts.
-            members |= _conversations(cache, ids, None, retired=account in gone)
+            members |= _conversations(cache, ids, None, retired=account in gone, hits=keys)
     # Each conversation's hits, by its thread; a hit without one, or whose thread has no
     # messages, by its own key, alone. In the order of their first hits, their newest.
     together: dict[int | tuple[int, int], list[Hit]] = {}
@@ -1876,7 +1986,13 @@ def gathered(
         group = thread if thread is not None and thread in members else key
         together.setdefault(group, []).append(hit)
     return [
-        Gathered(tuple(each), group, len(members[group].edges), members[group].senders)
+        Gathered(
+            tuple(each),
+            group,
+            len(members[group].edges),
+            members[group].senders,
+            members[group].edges,
+        )
         if isinstance(group, int)
         else Gathered(tuple(each))
         for group, each in together.items()

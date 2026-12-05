@@ -33,7 +33,12 @@ its terminal: :mod:`~mail_archive.tui.hangup` watches for that (#93).
 (:mod:`~mail_archive.tui.syncing`), each as a job (:mod:`~mail_archive.tui.work`) on a thread
 worker: the status bar shows its progress and the cancel key, and notifications say what it
 did, or why it couldn't. ``/`` opens the search box; a search runs on the data thread, and
-its results fill the list in place of the folder until ``Esc``.
+its results fill the list in place of the folder until ``Esc``, gathered into conversations as
+``mail-archive search`` prints them (#289). A search's conversation's row stands for its hits
+alone: ``x`` selects, ``e`` archives and ``R`` removes only those, while its thread view shows
+the whole conversation, at its newest hit, each hit's card saying it matches; a message of it
+that doesn't match is shown, but nothing selects or archives it, and its account is its row's,
+for the keys that act on the reader's message.
 
 **Indexing at the start (#94).** Once the first folder is open, the app indexes the vault files
 not indexed yet, as ``mail-archive search`` does before it searches, as a job of its own
@@ -164,6 +169,7 @@ from mail_archive.backends import Backends
 from mail_archive.config import Account, Config
 from mail_archive.core import explorer, listing, ui_state, views
 from mail_archive.core.body_cache import BODIES_DIR, BodyCache
+from mail_archive.core.db import read_transaction
 from mail_archive.core.explorer import Group, Mode, Position
 from mail_archive.core.imap import ImapSession
 from mail_archive.core.jobs import BATCH_SIZE
@@ -255,6 +261,11 @@ _TIMEOUTS = {"information": 6.0, "warning": 10.0, "error": 15.0}
 
 #: The kinds of job whose end changes no mail, so the screen's mail isn't read again after.
 _NOT_MAIL = frozenset({"look", "account"})
+
+#: What ``x`` and ``e`` say on a message of a search's conversation that doesn't match, which
+#: they never take (#289).
+_UNMATCHED_SELECT = "This message doesn't match the search, so it can't be selected."
+_UNMATCHED_ARCHIVE = "Nothing to archive: this message doesn't match the search."
 
 
 @dataclass(slots=True)
@@ -1135,7 +1146,7 @@ class MailArchiveApp(App[None]):
         """
         if not writing.read_on_open(self.config, row) or writing.KIND in self.jobs:
             return
-        account_id = self._row_account(row.kind, row.id)
+        account_id = self._row_account(row.kind, row.id, row)
         account = self._account(account_id) if account_id is not None else None
         if account is None:  # A retired account's mail opens from the vault alone (D7).
             return
@@ -1151,8 +1162,10 @@ class MailArchiveApp(App[None]):
         def wanted() -> bool:
             return reader.row is row
 
-        try:
-            members = await self.data.call(listing.conversation_rows, row.members, wanted=wanted)
+        try:  # A search's conversation's messages say whether each is a hit (#289).
+            members = await self.data.call(
+                listing.conversation_rows, row.members, row.hits, wanted=wanted
+            )
         except asyncio.CancelledError:
             raise
         except Exception as error:  # Shown in the reader, never as a traceback.
@@ -1339,11 +1352,18 @@ class MailArchiveApp(App[None]):
         messages.move_to(messages.rows - 1)
 
     def action_select(self) -> None:
-        """Select or deselect the cursor's message, or conversation; in Explorer, its group."""
+        """Select or deselect the cursor's message, or conversation; in Explorer, its group. A
+        message of a search's conversation that doesn't match isn't selected, which is said
+        (#289)."""
         if self.focused is self.query_one(ExplorerTree):
             self.query_one(ExplorerTree).toggle_selection()
-        else:
-            self.query_one(MessageList).toggle_selection()
+            return
+        messages = self.query_one(MessageList)
+        row = messages.current
+        if row is not None and row.matches is False:
+            self.notify(_UNMATCHED_SELECT, markup=False)
+            return
+        messages.toggle_selection()
 
     def action_open_message(self) -> None:
         """Read the cursor's message: in the reader, which takes the list's place when narrow;
@@ -1546,9 +1566,9 @@ class MailArchiveApp(App[None]):
     def action_remove_from_vault(self) -> None:
         """Remove from the vault, to the vault bin, once confirmed, and twice for the last copy
         (:mod:`~mail_archive.tui.removing`, #33): out of the reader, the list's selection; else,
-        on a conversation, from its row or the thread view, every message of it; else the
-        reader's message. A selection or a conversation is asked about once for all of its
-        messages (#129)."""
+        on a conversation, from its row or the thread view, every message of it, but on a
+        search's, its hits alone (#289); else the reader's message. A selection or a
+        conversation is asked about once for all of its messages (#129)."""
         if "remove" in self.jobs:
             self._tell_running("A removal from your vault is running already")
             return
@@ -1562,7 +1582,7 @@ class MailArchiveApp(App[None]):
             self.run_worker(chosen, group="removal", exclusive=True, exit_on_error=False)
             return
         row = reader.row
-        if reader.in_conversation and row is not None:  # It stands for every message (#10).
+        if reader.in_conversation and row is not None:  # What it stands for (#10, #289).
             whole = later(self._ask_removals, list(row.keys), row)
             self.run_worker(whole, group="removal", exclusive=True, exit_on_error=False)
             return
@@ -1604,8 +1624,8 @@ class MailArchiveApp(App[None]):
 
         Args:
             keys: The messages, each as ``(kind, id)``.
-            conversation: Their conversation's row, when they are its messages; None for the
-                list's selection.
+            conversation: Their conversation's row, when they are its messages, or a search's
+                conversation's hits (#289); None for the list's selection.
         """
         try:
             plans = await self.data.call(plan_removals, keys, self.config.vault)
@@ -1614,7 +1634,9 @@ class MailArchiveApp(App[None]):
         except Exception as error:  # Shown as a notification, never as a traceback.
             self.notify(one_line(f"Can't remove them: {error}"), severity="error", markup=False)
             return
-        of = "of this conversation" if conversation is not None else "chosen"
+        of = "chosen"
+        if conversation is not None:
+            of = removing.of_conversation(conversation, len(plans))
         why = removing.nothing_among(plans, of=of)
         if why is not None:
             self.notify(why, markup=False)
@@ -1927,7 +1949,7 @@ class MailArchiveApp(App[None]):
             return None
         reader = self.query_one(ReaderPane)
         row = reader.current if reader.in_conversation else reader.row
-        account_id = self._row_account(row.kind, row.id) if row is not None else None
+        account_id = self._row_account(row.kind, row.id, row) if row is not None else None
         account = self._account(account_id) if account_id is not None else None
         why = writing.refusal(row, account=account)
         if why is not None or row is None or account is None:
@@ -2030,8 +2052,12 @@ class MailArchiveApp(App[None]):
         chosen = self.focused is not self.query_one(ReaderPane) and bool(messages.selected)
         if chosen:
             keys = set(messages.selected)
-        else:  # A conversation's row stands for every message of it (#10).
+        else:
+            # A conversation's row stands for every message of it (#10); a search's, for its
+            # hits alone, and a message of it that doesn't match, for none (#289).
             keys = set(row.keys) if row is not None else set()
+        if not keys and row is not None and row.matches is False:
+            return _UNMATCHED_ARCHIVE
         if not keys:
             return "Nothing to archive: no message is chosen."
         by_account: dict[str, list[int]] = {}
@@ -2070,13 +2096,17 @@ class MailArchiveApp(App[None]):
             return [ArchiveRequest(account, label, short, view=source)]
         return [ArchiveRequest(account, label, short, folder=folder.name)]
 
-    def _row_account(self, kind: int, row_id: int) -> str | None:
+    def _row_account(self, kind: int, row_id: int, row: Row | None = None) -> str | None:
         """The account of a row the list shows: a search's hit's, else the row's own, as All
-        Inboxes' rows each say, else the open folder's."""
+        Inboxes' rows each say, else the open folder's. During a search, a message of a
+        conversation that isn't a hit, as the thread view shows (#289), is its row's, which
+        says it; None when that isn't given."""
         found = self._search.found if self._search is not None else None
         if found is not None:
             place = found.places.get((kind, row_id))
-            return place[0] if place is not None else None
+            if place is None:  # Not a hit: a conversation's message that doesn't match.
+                return row.account if row is not None else None
+            return place[0]
         owner = self.query_one(MessageList).account_of((kind, row_id))
         if owner is not None:
             return owner
@@ -2574,13 +2604,17 @@ class MailArchiveApp(App[None]):
         )
 
     async def _read_search(self, search: _Search, keep: bool) -> None:
-        """Read what a search finds, and show it in the list."""
+        """Read what a search finds, gathered into conversations (#289), and show it in the
+        list; run again, with the conversation whose messages the list shows, if it shows
+        one's."""
         messages = self.query_one(MessageList)
         me, now = self._me(), self._now()
         inside = search.inside[0] if search.inside is not None else None
+        shown = messages.opened if keep else None
+        opened = shown.thread if shown is not None else None
         try:
-            found = await self.data.call(
-                _found, search.query, self._tz, me, now, self._retired(), inside
+            found, members = await self.data.call(
+                _found, search.query, self._tz, me, now, self._retired(), inside, opened
             )
         except Exception as error:  # Shown in the list and a notification, never a traceback.
             if self._search is search:
@@ -2591,12 +2625,12 @@ class MailArchiveApp(App[None]):
         if self._search is not search:
             return
         search.found = found
-        messages.show_rows(found.rows, note="No messages match.", keep=keep)
+        messages.show_rows(found.rows, note="No messages match.", keep=keep, opened=members)
         self._show_search(search)
 
     def _show_search(self, search: _Search) -> None:
-        """Say in the list's header what a search or a view is and found, and how to get
-        back."""
+        """Say in the list's header what a search or a view is and found: how many messages,
+        and how many conversations hold them (#289); and how to get back."""
         note = Text(no_wrap=True, overflow="ellipsis")
         view = search.view
         if view is not None:
@@ -2611,11 +2645,15 @@ class MailArchiveApp(App[None]):
         found = search.found
         if found is None:
             note.append("Searching…", style="italic")
-        elif found.more:
-            note.append(f"The newest {len(found.rows):,} of more that match", style="dim")
-            note.append(": narrow the search", style="dim")
-        else:
-            note.append(f"{count(len(found.rows), 'message')} found", style="dim")
+        elif not found.matches:
+            note.append("0 messages found", style="dim")
+        else:  # Each hit, gathered or on its own, is in a conversation (#289).
+            held = count(found.conversations, "conversation")
+            if found.more:
+                matched = f"The newest {found.matches:,} of more that match, in {held}"
+                note.append(f"{matched}: narrow the search", style="dim")
+            else:
+                note.append(f"{count(found.matches, 'message')} found in {held}", style="dim")
         keys = self.keys.keys_for("clear")
         inside = self._view_back(search)  # What Esc gives back, as close_search() does.
         back = one_line(inside.name) if inside is not None else self._folder_label()
@@ -3430,10 +3468,32 @@ def _found(
     now: datetime,
     retired: frozenset[str],
     inside: Listed | None = None,
-) -> Found:
+    opened: int | None = None,
+) -> tuple[Found, tuple[Row, list[Row]] | None]:
     """Run a search on the data thread, for the list: :func:`mail_archive.core.listing.found`,
-    inside a folder, All Inboxes or a view, or an Explorer group of one (#11, #163), when one
-    is given."""
-    return listing.found(
-        cache, query, retired=retired, limit=SEARCH_LIMIT, tz=tz, me=me, now=now, source=inside
-    )
+    its hits gathered into their conversations (#289), inside a folder, All Inboxes or a view,
+    or an Explorer group of one (#11, #163), when one is given. On the same snapshot, the
+    messages of the conversation whose messages the list shows, by its thread, while the search
+    still gathers it, so that they stay shown as the search runs again.
+
+    Returns:
+        What it found; and that conversation's row among them, with its messages, or None.
+    """
+    with read_transaction(cache):
+        found = listing.found(
+            cache,
+            query,
+            retired=retired,
+            limit=SEARCH_LIMIT,
+            tz=tz,
+            me=me,
+            now=now,
+            source=inside,
+            conversations=True,
+        )
+        if opened is None:
+            return found, None
+        row = next((r for r in found.rows if r.thread == opened and r.messages > 1), None)
+        if row is None:
+            return found, None
+        return found, (row, listing.conversation_rows(cache, row.members, row.hits))

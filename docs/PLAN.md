@@ -597,7 +597,18 @@ Python's parser gives its headers alone.
   counts them (`_conversations()`). Each conversation prints once, where its newest hit is,
   with its hits indented below a line for it; a hit without a thread stands alone. Before it
   searches, it threads the copies its indexing read (`update_indexed()`, §5.5), with `vault.db`
-  detached. `--flat` prints one hit a line, as the TUI's search lists them.
+  detached. `--flat` prints one hit a line.
+- **The TUI's conversations (#289).** The TUI's search and its views gather their page the
+  same way, on the search's snapshot (`found()` with `conversations`): a conversation of more
+  than one message with more than one hit is one row, at its newest hit, and any other hit a
+  row of its own, so one query gives the command's conversations. The owner decided on
+  2026-12-05 what such a row stands for: its hits alone (`Row.hits`, its `keys`), which `x`,
+  `e`, and later Bulk Delete (#15), take, never the conversation's other messages; `R` takes
+  them too. Its `members` are still the whole conversation, for the thread view, with each hit
+  standing for its message, the newest hit before another copy of the same message
+  (`_conversations()`'s `hits`), so the thread view shows the copies the search found, at the
+  newest hit, and `conversation_rows()` given the hits says of each message whether it is one
+  (`Row.matches`): one that isn't stands for no message, so nothing selects or archives it.
 
 ### 5.5 Sync
 
@@ -1433,7 +1444,7 @@ message from a label folder only removes the label, so the mail stays in All Mai
     archived from there, as for a message a vault from before #90 holds from two folders
     (#224); else its first. `→` and a click on `▸` show those messages below the row, one
     conversation at a time, the rows above not moving; `←` hides them. Selecting the row, or
-    `e` on it, takes every message of it.
+    `e` on it, takes every message of it; a search's row, its hits alone (below, #289).
 - **The scope switch** (`z`, under the folders) picks a folder's rows: **All**, every message once,
   the server's rows and the vault copies the server has no present copy of; **Server**, what the
   server has, server only or in your vault; **Vault**, the folder's own vault copies, in your vault
@@ -1549,8 +1560,16 @@ message from a label folder only removes the label, so the mail stays in All Mai
   in a terminal, for a custom provider, as the server's prompts' defaults. A demo run, whose
   backends have no look-ups, offers neither.
 - **Search** (`/`) opens a box above the list; the query runs on the data thread over every
-  account, and the newest 400 hits fill the list in place of the folder until `Esc`, a row
-  each, never gathered into conversations, as `mail-archive search --flat` prints them (§5.4).
+  account, and the newest 400 hits fill the list in place of the folder until `Esc`, gathered
+  into conversations as `mail-archive search` prints them (§5.4, #289), and so do a view's.
+  The header says how many messages match, and how many conversations hold them. A
+  conversation's row stands for its hits alone: it says how many of its messages match,
+  `(2 of 5) ▸`; `x`, `e` and `R` take those alone; `→` shows every message of it, those that
+  don't match muted, which `x` and `e` refuse, saying why; the thread view opens at its newest
+  hit, each hit's card saying `matches`, and the reader's header how many do. A message of it
+  that isn't a hit has its account from its own row (`_row_account()`), so the keys that act
+  on the reader's message work on it as in a folder; its banner has no `e` hint. Run again, as
+  after a sync, the search reads the expanded conversation's messages with its rows.
   Its "me", in `from:me`, `to:me` and `is:needs-reply`, is the config's account addresses
   (`Config.addresses`, where #18 adds identities'), with each retired account's own address
   that `vault.db` recorded as `account remove` retired it (vault migration 0013, #223): the
@@ -1606,12 +1625,13 @@ message from a label folder only removes the label, so the mail stays in All Mai
   message the row counts, oldest first or newest first (`thread_order`), each a card with its
   state, sender, date and folder, then its body, folded as one message's is, filled in as the
   app opens each, the current one first, then those nearest it. The message the row stands for
-  is current, marked `▶`, and the view scrolls to it; `j` and `k` in the reader make the next or
-  the one before current, and past the last `j` moves the list on; `Home` and `End` make the
-  first or the last current (#281). The banner, the links, attachments and source keys, and the
-  folds keys act on the current message. A change above what is in view, a body arriving or
-  folds opening, keeps that text where it is on the screen, measured in the pane's own layout,
-  which scrolling doesn't move. The chat view (#22) shows the same rows and bodies.
+  is current, marked `▶`, and the view scrolls to it: of a search's row, its newest hit, each
+  hit's card ending in `matches` (#289); `j` and `k` in the reader make the next or the one
+  before current, and past the last `j` moves the list on; `Home` and `End` make the first or
+  the last current (#281). The banner, the links, attachments and source keys, and the folds
+  keys act on the current message. A change above what is in view, a body arriving or folds
+  opening, keeps that text where it is on the screen, measured in the pane's own layout, which
+  scrolling doesn't move. The chat view (#22) shows the same rows and bodies.
   - **Cards near the view (#114).** Only the messages near what is in view have cards: at
     first, 21 around the current one, 10 on either side where there are as many, and 5 more
     at a time where what is in view comes within a screen of either end of them, the text in
@@ -1704,7 +1724,7 @@ MailVault's defaults are kept wherever a terminal can deliver them. All keys can
 | Reply / reply all / forward / compose | `r` / `a` / `f` / `c` | same | 4 |
 | Snooze, privacy mode | `b`, `Cmd+Shift+P` | none (out of scope) | none |
 | *TUI additions:* archive & delete | menu | `D`, then the review screen | 3 |
-| *TUI addition:* remove from vault, to the vault bin: the message, the list's selection, or a conversation's every message | none listed | `R`, then one question for all of them, two for the last copy | 2 |
+| *TUI addition:* remove from vault, to the vault bin: the message, the list's selection, or a conversation's every message (a search's, its hits) | none listed | `R`, then one question for all of them, two for the last copy | 2 |
 | *TUI addition:* the vault bin: put an entry back, purge | none listed | `g b`; `Enter`, `p` and `P` there, each with one question | 2 |
 | Bulk operations | menu | `B` | 3 |
 | List ↔ Explorer, scope All/Server/Vault | toggles | `v`, `z` | 1, 2 |
@@ -1797,7 +1817,10 @@ nothing on the server.
   up a level, and from a group's messages back to the tree.
 - **Search and select.** `/` searches inside the group under the cursor, or whose messages show,
   and `S` the whole folder, in the List too: the search's rows kept to the group's or the
-  folder's (`listing.restriction()`). `x` selects groups, and `e` archives the selected ones, or
+  folder's (`listing.restriction()`), gathered into conversations as any search's are (§6.1,
+  #289). Each such row stands for its hits alone, which are inside the group, so `x` and `e`
+  stay inside it as a group's rows do; only its thread view, to read, reaches past the group.
+  `x` selects groups, and `e` archives the selected ones, or
   the cursor's: the server rows the List lists in each, read on the data thread, through the
   List's archive by row ids (#29). In the Vault scope every row is a copy already.
 - **All Inboxes and a view (#163).** `v` browses All Inboxes, and the saved view shown, as it

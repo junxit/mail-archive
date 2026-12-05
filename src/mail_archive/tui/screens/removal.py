@@ -12,10 +12,11 @@ be, the last copy anywhere (:attr:`~mail_archive.core.removal.RemovalPlan.asks_t
 names it so.
 
 **Several at once** (#129): for the list's selection, or a conversation's messages, each asks
-once for all of them. The first counts the messages and their files, those passed over as not in
-the vault, those whose only server copies are in the server's Trash, those another file keeps,
-and those that are, or may be, the last copy; the second, which only those take, counts them by
-why.
+once for all of them; of a search's conversation, the question says they are those that match
+the search, which its row stands for (#289). The first counts the messages and their files,
+those passed over as not in the vault, those whose only server copies are in the server's
+Trash, those another file keeps, and those that are, or may be, the last copy; the second,
+which only those take, counts them by why.
 
 Every string from mail or a server is drawn through ``one_line()`` as Rich ``Text``, never as
 markup (D20).
@@ -29,7 +30,7 @@ from textual.containers import Vertical
 from textual.widgets import Static
 
 from mail_archive.core.removal import Loss
-from mail_archive.tui.removing import Removal, Removals, last_copies, last_copy
+from mail_archive.tui.removing import Removal, Removals, last_copies, last_copy, of_conversation
 from mail_archive.tui.screens import Confirmation
 from mail_archive.tui.text import count, mailbox, one_line, subject
 
@@ -110,7 +111,9 @@ def _many(removal: Removals) -> list[str]:
     lines = [f"{goes}; until then, {_shows(removal)}mail-archive bin restore {puts}."]
     if removal.passed_over:
         other = count(removal.passed_over, "other message")
-        of = "of this conversation" if removal.conversation is not None else "chosen"
+        of = "chosen"
+        if removal.conversation is not None:  # Of a search's, its hits alone (#289).
+            of = of_conversation(removal.conversation, removal.passed_over)
         isnt, so = ("isn't", "it is") if removal.passed_over == 1 else ("aren't", "they are")
         lines.append(f"{other} {of} {isnt} in your vault, so {so} passed over.")
     folders = removal.folders
@@ -210,9 +213,11 @@ class ConfirmRemoval(Confirmation[bool]):
         with Vertical() as box:
             box.border_title = "Remove from vault"
             if isinstance(removal, Removals):
-                messages = count(len(removal.plans), "message")
-                of = " of this conversation" if removal.conversation is not None else ""
-                question = f"Remove {messages}{of} from your vault?"
+                taken = len(removal.plans)
+                of = ""
+                if removal.conversation is not None:  # Of a search's, its hits alone (#289).
+                    of = f" {of_conversation(removal.conversation, taken)}"
+                question = f"Remove {count(taken, 'message')}{of} from your vault?"
                 yield Static(Text(question), classes="removal-question")
                 conversation = _conversation(removal)
                 if conversation is not None:
