@@ -8,6 +8,12 @@ attachments and the source act on its message, and ``Enter`` and ``space`` open 
 folds. The reader fills each card once its message is opened, and says what it can't open, as
 it does for one message.
 
+A card carries only the widgets its messages need (#164): what it says of its message, such as
+that it is opening, is drawn below its line, in the line's widget (:class:`CardLine`), and a
+widget for its links, or for its attachments, is made only once a message of its has some, then
+kept, hidden while its message has none. Its body makes a widget of each run of text and of
+each fold. So a card whose messages have no links and no attachments is its line and its body.
+
 A long conversation shows cards only for the messages near what is in view (#114): at first,
 :data:`SHOWN_CARDS` around the one it opens at, :data:`AROUND` on either side where there are
 as many, and :data:`BATCH` more at a time as what is in view nears either end of those shown,
@@ -47,7 +53,7 @@ never as markup (D20).
 
 from collections.abc import Callable, Sequence
 from datetime import tzinfo
-from typing import Any, NamedTuple, Self
+from typing import Any, ClassVar, NamedTuple, Self
 
 from rich.console import RenderableType
 from rich.style import Style
@@ -66,7 +72,7 @@ from mail_archive.tui.text import count, full_date, one_line, sender
 from mail_archive.tui.theme import STATE_COLORS, UNICODE, Glyphs, color
 from mail_archive.tui.widgets.body import MessageBody
 
-#: What a card's body says until its message is opened.
+#: What a card says below its line until its message is opened.
 OPENING = "Opening…"
 
 #: How many cards the view keeps, shown or hidden, for the conversations that come next: more
@@ -92,7 +98,13 @@ BAR_UNITS = 1000
 
 
 class CardLine(Static):
-    """A card's line: the current mark, its state's glyph, who wrote it, when, and where it is.
+    """A card's line: the current mark, its state's glyph, who wrote it, when, and where it is;
+    then, below it, the card's note, if it has one, such as that its message is opening.
+
+    The note is drawn in the line's widget rather than in one of its own, so that a card whose
+    message has nothing to say carries no widget for it (#164). It takes the theme's muted text
+    color from the ``card-line--note`` component class, as a widget of its own would from its
+    CSS: found as the line is drawn, so a change of theme recolors it.
 
     Drawn again with nothing laid out, as a step marks the current card
     (:meth:`MessageCard.mark`), it is repainted in the rows it was last laid out in, which a
@@ -101,6 +113,53 @@ class CardLine(Static):
     one out of view, as the line of the card a ``k`` step goes to is, only by laying the whole
     screen out again (#222).
     """
+
+    COMPONENT_CLASSES: ClassVar[set[str]] = {"card-line--note"}
+
+    DEFAULT_CSS = """
+    CardLine > .card-line--note { color: $text-muted; }
+    """
+
+    def __init__(self, line: Text, note: Text | None = None, **options: Any) -> None:
+        """Make a card's line.
+
+        Args:
+            line: The line.
+            note: What to say below it; nothing by default.
+            **options: Textual's widget options.
+        """
+        super().__init__(**options)
+        self._line = line
+        self._note = note if note is not None else Text()
+
+    def show(self, line: Text, note: Text, *, layout: bool = True) -> None:
+        """Draw the line and the note again.
+
+        Args:
+            line: The line.
+            note: What to say below it; nothing when it is empty.
+            layout: Lay the card out again too: False only where the line wraps as it did and
+                the note is as it was, as for a mark (#133).
+        """
+        self._line = line
+        self._note = note
+        self.refresh(layout=layout)
+
+    def render(self) -> Text:
+        """The line, then the note below it, if any, in the muted color beneath its own styles.
+
+        Returns:
+            What the widget shows.
+        """
+        if not self._note.plain:
+            return self._line
+        text = self._line.copy()
+        text.append("\n")
+        start = len(text)
+        text.append_text(self._note)
+        muted = self.get_visual_style("card-line--note").rich_style.color
+        text.stylize_before(Style(color=muted), start, len(text))
+        return text
 
     def refresh(
         self,
@@ -127,7 +186,13 @@ class CardLine(Static):
 
 
 class MessageCard(Vertical):
-    """One message of a conversation: its line, then its body, links and attachments.
+    """One message of a conversation: its line, with its note below it, then its body, and its
+    links and attachments when it has some.
+
+    The card makes a widget for its links, or for its attachments, only once a message of its
+    has some, and keeps it, hidden while its message has none, for the messages to come, as its
+    body keeps its widgets (#164): a card whose messages had none carries its line and its body
+    alone.
 
     Attributes:
         row: The message.
@@ -137,7 +202,6 @@ class MessageCard(Vertical):
 
     DEFAULT_CSS = """
     MessageCard { height: auto; margin-bottom: 1; }
-    MessageCard > .card-note { color: $text-muted; }
     MessageCard > MessageBody { height: auto; }
     MessageCard > .card-links { margin-top: 1; }
     """
@@ -174,26 +238,27 @@ class MessageCard(Vertical):
         self._opened = tuple(opened)
         self._links = Text()
         self._attachments = Text()
+        # The widgets of its links and its attachments, once a message of its has some (#164).
+        self._links_list: Static | None = None
+        self._attachments_list: Static | None = None
 
     def compose(self) -> Any:
-        """Lay out its line, a note, its body, its links and its attachments.
+        """Lay out its line, with its note, and its body; and its links and its attachments,
+        if it has some.
 
         Yields:
             The parts.
         """
-        yield CardLine(self._line(), classes="card-line")
-        note = Static(self._note, classes="card-note")
-        note.display = bool(self._note.plain)
-        yield note
+        yield CardLine(self._line(), self._note, classes="card-line")
         body = MessageBody(self._blocks, opened=self._opened, classes="card-body")
         body.display = bool(self._blocks)
         yield body
-        links = Static(self._links, classes="card-links")
-        links.display = bool(self._links.plain)
-        yield links
-        attachments = Static(self._attachments, classes="card-attachments")
-        attachments.display = bool(self._attachments.plain)
-        yield attachments
+        if self._links.plain:
+            self._links_list = Static(self._links, classes="card-links")
+            yield self._links_list
+        if self._attachments.plain:
+            self._attachments_list = Static(self._attachments, classes="card-attachments")
+            yield self._attachments_list
 
     def _line(self) -> Text:
         """Its line: the current mark, its state's glyph, who wrote it, when, and where it is."""
@@ -217,14 +282,14 @@ class MessageCard(Vertical):
 
     def _redraw_line(self, *, layout: bool = True) -> None:
         try:
-            self.query_one(CardLine).update(self._line(), layout=layout)
+            self.query_one(CardLine).show(self._line(), self._note, layout=layout)
         except NoMatches:  # Not composed yet: compose draws it.
             pass
 
     def mark(self, current: bool) -> None:
         """Make the card the current one, or not. Its line is drawn again but not laid out
         again: the mark and the space it replaces are each a cell wide, so the line wraps as
-        it did (#133).
+        it did, and the note below it is as it was (#133).
 
         Args:
             current: Whether the keys act on it.
@@ -260,8 +325,9 @@ class MessageCard(Vertical):
         self._redraw_line()
 
     def reset(self, row: Row, *, current: bool, opened: Sequence[bool] = ()) -> None:
-        """Show another message, not yet opened, in the card: its widgets stay, its body's
-        hidden until the message's body comes, which they then show.
+        """Show another message, not yet opened, in the card: its widgets stay, its body's, its
+        links' and its attachments' hidden until the message's body comes, which they then
+        show.
 
         Args:
             row: The message, with the folder it is in (:attr:`Row.place`).
@@ -278,20 +344,15 @@ class MessageCard(Vertical):
         self._links = Text()
         self._attachments = Text()
         try:
-            note = self.query_one(".card-note", Static)
             body = self.query_one(MessageBody)
-            links = self.query_one(".card-links", Static)
-            attachments = self.query_one(".card-attachments", Static)
         except NoMatches:  # Not composed yet: compose lays out what was given.
             return
         self._redraw_line()
-        note.update(self._note)
-        note.display = True
         body.display = False
-        links.update(self._links)
-        links.display = False
-        attachments.update(self._attachments)
-        attachments.display = False
+        for shown in (self._links_list, self._attachments_list):
+            if shown is not None:
+                shown.update(Text())
+                shown.display = False
 
     def fill(
         self,
@@ -302,7 +363,8 @@ class MessageCard(Vertical):
         attachments: Text | None = None,
     ) -> None:
         """Show what opening the message gave: its body, or a note saying why there is none.
-        Its folds are closed, but for those it was to open.
+        Its folds are closed, but for those it was to open. Its links and its attachments show
+        in the card's widgets for them, made now for a card that has yet to show any (#164).
 
         Args:
             blocks: Its body's blocks, from :func:`~mail_archive.core.mime.fold`.
@@ -316,20 +378,42 @@ class MessageCard(Vertical):
         self._links = links if links is not None else Text()
         self._attachments = attachments if attachments is not None else Text()
         try:
-            note_widget = self.query_one(".card-note", Static)
             body = self.query_one(MessageBody)
-            links_widget = self.query_one(".card-links", Static)
-            attachments_widget = self.query_one(".card-attachments", Static)
         except NoMatches:  # Not composed yet: compose lays out what was given.
             return
-        note_widget.update(self._note)
-        note_widget.display = bool(self._note.plain)
+        self._redraw_line()
         body.show(self._blocks, opened=self._opened)
         body.display = bool(self._blocks)
-        links_widget.update(self._links)
-        links_widget.display = bool(self._links.plain)
-        attachments_widget.update(self._attachments)
-        attachments_widget.display = bool(self._attachments.plain)
+        self._links_list = self._show_list(self._links_list, self._links, "card-links", body)
+        self._attachments_list = self._show_list(
+            self._attachments_list, self._attachments, "card-attachments"
+        )
+
+    def _show_list(
+        self, shown: Static | None, text: Text, name: str, after: Widget | None = None
+    ) -> Static | None:
+        """Show the list of the message's links, or of its attachments: in the card's widget for
+        it, hidden while the list is empty; or, for a card that has none, in one made now and
+        mounted in its place, when there is something to list (#164).
+
+        Args:
+            shown: The card's widget for the list, if it has one.
+            text: The list; empty for none.
+            name: The widget's class.
+            after: The widget to mount a new one after; None for the card's end.
+
+        Returns:
+            The card's widget for the list, if it has one now.
+        """
+        if shown is None:
+            if not text.plain:
+                return None
+            shown = Static(text, classes=name)
+            self.mount(shown, after=after)
+            return shown
+        shown.update(text)
+        shown.display = bool(text.plain)
+        return shown
 
     def toggle_folds(self) -> bool:
         """Open every fold of its body, or close them all once all are open.

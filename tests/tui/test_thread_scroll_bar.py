@@ -21,14 +21,19 @@ import pytest
 from textual._compositor import Compositor
 from textual.pilot import Pilot
 from textual.screen import Screen
-from textual.widgets import Static
 
 from mail_archive.backends import Backends
 from mail_archive.core.listing import Row
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.widgets.reader import Loaded, Problem, ReaderPane
-from mail_archive.tui.widgets.thread import SHOWN_CARDS, ConversationBar, MessageCard, ThreadView
+from mail_archive.tui.widgets.thread import (
+    SHOWN_CARDS,
+    CardLine,
+    ConversationBar,
+    MessageCard,
+    ThreadView,
+)
 from tests.tui.helpers import SIZE, screen_text, settle
 from tests.tui.test_conversations import app_of, made_backends
 from tests.tui.test_long_conversations import (
@@ -654,11 +659,12 @@ async def test_a_read_of_the_mail_as_a_body_arrives_keeps_its_card_where_it_was(
     long_mailbox: Backends, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Opened with its bodies held back, and dragged to its middle, the conversation's cards
-    each say their message is opening. With the top of the view on one card's note, that card's
-    body arrives, which hides the note, and once the frame that lays the body out has left the
-    note out, while the view is still to be put back in place, the conversation is read again
-    with one message fewer: the view keeps the card where it was, rather than show the cards
-    around the current message, the newest, at the scroll from before (#195's known limit)."""
+    each say below their line that their message is opening, in the line's widget (#164). With
+    the top of the view on one card's note, that card's body arrives, which takes the note from
+    its line, and once the frame that lays the body out has laid the line out without it, while
+    the view is still to be put back in place, the conversation is read again with one message
+    fewer: the view keeps the card where it was, rather than show the cards around the current
+    message, the newest, at the scroll from before (#195's known limit)."""
     held: dict[tuple[int, int], Loaded | Problem | None] = {}
     show_message = ReaderPane.show_message
 
@@ -673,21 +679,22 @@ async def test_a_read_of_the_mail_as_a_body_arrives_keeps_its_card_where_it_was(
         reader, view, bar = app.query_one(ReaderPane), thread_view(app), bar_of(app)
         await drag(pilot, bar.size.height - 1, bar.size.height // 2)
         card = next(card for card in view.cards if below_top(app, card) > 0)
-        note = card.query_one(".card-note", Static)
-        y = reader._content_y(note)
-        assert not card.filled and note.display and y is not None
-        reader.scroll_to(y=y, animate=False, immediate=True)  # The note at the top of the view.
+        line = card.query_one(CardLine)
+        y, rows = reader._content_y(line), line.outer_size.height
+        assert not card.filled and y is not None and rows > 1
+        note = 1 - rows  # How far the line's top is above its last row, the note's.
+        reader.scroll_to(y=y - note, animate=False, immediate=True)  # The note at the top.
         await settle(pilot)
-        assert reader._in_view() == (note, 0)
+        assert reader._in_view() == (line, note)
         offset, message, row = below_top(app, card), card.row, reader.row
-        assert offset < 0 and row is not None
+        assert offset == note and row is not None
         show_message(reader, row, message, held[message.kind, message.id])  # Its body arrives.
-        assert card.filled and not note.display
+        assert card.filled
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 10
-        while reader._content_y(note) is not None and loop.time() < deadline:
+        while line.outer_size.height == rows and loop.time() < deadline:
             await asyncio.sleep(0)  # A turn between each of the app's callbacks.
-        assert reader._content_y(note) is None and reader._anchor == (note, 0)
+        assert line.outer_size.height == rows - 1 and reader._anchor == (line, note)
         again = dataclasses.replace(row, members=row.members[1:])
         members = [dataclasses.replace(each) for each in reader.members][1:]  # The oldest gone.
         reader.show_conversation(again)

@@ -455,9 +455,10 @@ class ReaderPane(VerticalScroll):
         Text still to be put back (:meth:`keep_place`, :meth:`_go`) says where it is to be, not
         where the view is: the view can have jumped ahead to about there before the cards are
         laid out again (#134), so that their layout doesn't yet say what is in view. Text that
-        isn't laid out says nothing of where its card is, as a card's note that its body has
-        just hidden, which stays to be put back for a few refreshes: then the first card in view
-        stands for it (#222).
+        isn't laid out says nothing of where its card is, as a widget its card has just hidden,
+        which stays to be put back for a few refreshes: then the first card in view stands for
+        it (#222). A card's note is drawn in its line (#164), which stays laid out as the
+        message's body arrives and the note goes, so the line stands for the note's text.
         """
         pending = self._anchor if self._held is None else None
         if pending is not None and pending[0].is_attached:
