@@ -32,7 +32,7 @@ from mail_archive.core.vault import MAILDIR, Vault, open_vault, retire_account
 from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.demo.mailbox import DemoMailbox
 from tests.archiving import archive, sync
-from tests.conftest import copy_demo
+from tests.conftest import at_once, copy_demo
 from tests.core.test_bin import Crash, crash
 from tests.messages import note
 
@@ -204,7 +204,8 @@ def twin_of(vault: Vault, row: int, folder: str | None = None) -> tuple[int, Pat
 
 @pytest.fixture
 def hashed(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
-    """Count what plans hash: each file :func:`plan_removal` hashes, each time, in order.
+    """Count what plans hash: each file :func:`plan_removal` reads to hash, each time, in order.
+    One that isn't a regular file, or not of the length its row records, isn't read (#215).
 
     Returns:
         The files, a list that grows as they are hashed.
@@ -212,9 +213,11 @@ def hashed(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
     files: list[Path] = []
     hash_file = removal.sha256_file
 
-    def counting(path: Path) -> str:
-        files.append(path)
-        return hash_file(path)
+    def counting(path: Path, **options: int) -> str | None:
+        digest = hash_file(path, **options)
+        if digest is not None:
+            files.append(path)
+        return digest
 
     monkeypatch.setattr(removal, "sha256_file", counting)
     return files
@@ -375,11 +378,11 @@ def test_a_file_whose_bytes_cant_be_read_keeps_nothing(
     tried: list[Path] = []
     hash_file = removal.sha256_file
 
-    def failing(path: Path) -> str:
+    def failing(path: Path, **options: int) -> str | None:
         tried.append(path)
         if why == "EIO":
             raise OSError(errno.EIO, os.strerror(errno.EIO))  # No path: a read that failed.
-        return hash_file(path)
+        return hash_file(path, **options)
 
     mode = stat.S_IMODE(twin.lstat().st_mode)
     with monkeypatch.context() as patch:
@@ -402,6 +405,37 @@ def test_a_file_whose_bytes_cant_be_read_keeps_nothing(
     assert readable is not None and (readable.kept, readable.asks_twice) == (True, False)
 
 
+def test_a_fifo_put_where_a_file_with_the_same_bytes_was_is_never_waited_on(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another file of the same bytes swapped for a FIFO just after a plan looked at it, as
+    #207's review swapped one in: the plan answers at once, as for any file that isn't a regular
+    one, rather than wait for something to open the FIFO for writing, which held up the thread
+    that plans, and a removal's job with the vault's lock. It keeps nothing, so the removal asks
+    twice (#215, acceptance criterion 2)."""
+    with opened(demo) as cache:
+        row = vault_copies(cache, "work")[Place.ONLY_COPY, Detail.NONE][0]
+    _, twin = twin_of(open_vault(demo.vault_root), row)
+    looked = twin.lstat()  # What a look by its name found: the whole file.
+    twin.unlink()
+    os.mkfifo(twin)
+    lstat = os.lstat
+
+    def as_it_was(path: str | Path, *args: object, **options: object) -> os.stat_result:
+        return looked if Path(os.fsdecode(path)) == twin else lstat(path, *args, **options)
+
+    def plan() -> removal.RemovalPlan | None:
+        with opened(demo) as cache:
+            return plan_removal(cache, VAULT, row, demo.vault_root)
+
+    monkeypatch.setattr(os, "lstat", as_it_was)  # The look saw the file; the FIFO came after.
+    planned = at_once(plan, twin)
+
+    assert planned is not None
+    assert (planned.loss, planned.kept, planned.asks_twice) == (Loss.LAST, False, True)
+    assert stat.S_ISFIFO(lstat(twin).st_mode)  # Left as it is.
+
+
 def test_vault_db_can_be_written_while_a_plan_hashes(
     demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -414,7 +448,7 @@ def test_vault_db_can_be_written_while_a_plan_hashes(
     hash_file = removal.sha256_file
     wrote: list[Path] = []
 
-    def writing(path: Path) -> str:
+    def writing(path: Path, **options: int) -> str | None:
         with closing(sqlite3.connect(vault.db_path, timeout=0, isolation_level=None)) as writer:
             writer.execute("BEGIN IMMEDIATE")
             writer.execute(
@@ -422,7 +456,7 @@ def test_vault_db_can_be_written_while_a_plan_hashes(
             )
             writer.execute("COMMIT")  # Refused at once while a read holds vault.db.
         wrote.append(path)
-        return hash_file(path)
+        return hash_file(path, **options)
 
     monkeypatch.setattr(removal, "sha256_file", writing)
     with opened(demo) as cache:

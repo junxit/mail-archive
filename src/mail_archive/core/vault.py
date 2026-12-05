@@ -71,7 +71,7 @@ import tomllib
 import unicodedata
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import AbstractContextManager, closing, nullcontext
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -196,6 +196,14 @@ _HEADER_END = re.compile(rb"\r?\n\r?\n")
 # The random prefix FolderWriter gives each file it writes in tmp/, before the file's name.
 _TEMPORARY_NAME = re.compile(r"[0-9a-f]{16}-(?P<name>.+)")
 
+# How a vault or bin file is opened to be read: never through a symbolic link at its last level,
+# and never waiting on a FIFO, whose plain open waits until something opens it for writing
+# (#215). O_NONBLOCK changes nothing for a regular file.
+_READ_REGULAR = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+
+# How much of a file is read at a time to hash it against a length (sha256_file).
+_READ_CHUNK = 2**18
+
 logger = logging.getLogger(__name__)
 
 # Waits, between looks at a marker that is still being written. Tests replace it.
@@ -231,6 +239,15 @@ class VerificationError(VaultError):
     """A file just written reads back with a different sha256 from the bytes that were fetched.
 
     The file stays where it is, since the vault never deletes a file; ``doctor`` reports it.
+    """
+
+
+class NotRegularFile(OSError):
+    """Something other than a regular file is where a vault or bin file was to be read: a
+    symbolic link, a FIFO, a directory, a socket or a device (:func:`open_regular`, #215).
+
+    Its ``strerror`` says so, and its ``filename`` is the path. Its ``errno`` is ``EINVAL``,
+    which nothing takes for a disk that can't be written at all, as an archive takes ``EIO``.
     """
 
 
@@ -2333,13 +2350,17 @@ def full_fsync(descriptor: int) -> None:
 def fsync_directory(path: Path) -> None:
     """Flush a directory to disk, so that the names just made or removed in it last.
 
+    It is opened as a directory only (``O_DIRECTORY``), so anything else at its path fails at
+    once: a FIFO, which a plain open would wait on until something opened it for writing (#215).
+
     Args:
         path: The directory.
 
     Raises:
+        NotADirectoryError: If something other than a directory is there.
         OSError: If it can't be opened or flushed.
     """
-    descriptor = os.open(path, os.O_RDONLY)
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         full_fsync(descriptor)
     finally:
@@ -2384,38 +2405,115 @@ def _drop_cached(descriptor: int) -> None:
         logger.debug("posix_fadvise refused (%s); a re-read may come from the cache", error)
 
 
-def read_file(path: Path) -> bytes:
-    """Read a vault file's bytes, never through a symbolic link.
+@contextmanager
+def open_regular(path: Path) -> Iterator[tuple[int, os.stat_result]]:
+    """Open a vault or bin file to read or flush it, only while it is a regular file (#215).
+
+    It is opened without following a symbolic link at its last level, and without waiting on a
+    FIFO, as a plain open would until something opened it for writing; then the descriptor
+    itself says what it opened (``fstat``), so nothing swapped in after a look by name is read.
+    The descriptor is closed whatever happens: a directory opened so is never left open, as
+    ``os.fdopen()`` leaves one open when it refuses it.
 
     Args:
         path: The file.
 
-    Returns:
-        Its bytes.
+    Yields:
+        Its descriptor, read-only, and what ``fstat`` says of it.
 
     Raises:
-        OSError: If it can't be read, or is a symbolic link.
+        NotRegularFile: If something other than a regular file is there.
+        OSError: If it can't be opened, as when nothing is there (``FileNotFoundError``), or
+            this user may not read it.
     """
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    with os.fdopen(descriptor, "rb") as file:
-        return file.read()
+    try:
+        descriptor = os.open(path, _READ_REGULAR)
+    except FileNotFoundError, NotADirectoryError:
+        raise
+    except OSError as error:
+        # The open itself refuses a symbolic link (ELOOP, as O_NOFOLLOW asks), a socket
+        # (EOPNOTSUPP on macOS, ENXIO on Linux) and a directory this user may not read (EACCES):
+        # what is there tells those from a regular file that can't be opened.
+        if _other_than_regular(path):
+            raise _not_regular(path) from error
+        raise
+    try:
+        found = os.fstat(descriptor)
+        if not stat.S_ISREG(found.st_mode):
+            raise _not_regular(path)
+        yield descriptor, found
+    finally:
+        os.close(descriptor)
 
 
-def sha256_file(path: Path) -> str:
-    """Hash a file's bytes as they are on disk, never through a symbolic link.
+def _other_than_regular(path: Path) -> bool:
+    """Say whether something other than a regular file is at a path, never following a symbolic
+    link; False when nothing there can be looked at either."""
+    try:
+        return not stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _not_regular(path: Path) -> NotRegularFile:
+    """Say that something other than a regular file is at a path (:class:`NotRegularFile`)."""
+    return NotRegularFile(errno.EINVAL, "not a regular file", os.fspath(path))
+
+
+def read_file(path: Path, limit: int | None = None) -> bytes:
+    """Read a vault or bin file's bytes, never through a symbolic link, and never waiting on a
+    FIFO: through the one descriptor that found it a regular file (:func:`open_regular`).
 
     Args:
         path: The file.
+        limit: The most bytes to read, from its start; None to read it all.
 
     Returns:
-        The sha256, in lowercase hex.
+        Its bytes, or as many of its first ones as ``limit`` says.
 
     Raises:
-        OSError: If the file can't be read, or is a symbolic link.
+        NotRegularFile: If something other than a regular file is there.
+        OSError: If it can't be read, as when it isn't there.
     """
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    with os.fdopen(descriptor, "rb") as file:
-        return hashlib.file_digest(file, "sha256").hexdigest()
+    with open_regular(path) as (descriptor, _), open(descriptor, "rb", closefd=False) as file:
+        return file.read(limit)
+
+
+def sha256_file(path: Path, *, size: int | None = None) -> str | None:
+    """Hash a vault or bin file's bytes as they are on disk, never through a symbolic link, and
+    never waiting on a FIFO: through the one descriptor that found it a regular file
+    (:func:`open_regular`).
+
+    Given the length a row records, its length is read from that descriptor first, and a file
+    of another length isn't read at all; nor is more than that length and one byte of any file
+    read, so one that grows meanwhile is never read to its end (#215).
+
+    Args:
+        path: The file.
+        size: The length it should have, or None to hash it whatever its length.
+
+    Returns:
+        The sha256, in lowercase hex; or None when ``size`` is given and the file's length
+        isn't that.
+
+    Raises:
+        NotRegularFile: If something other than a regular file is there.
+        OSError: If it can't be read, as when it isn't there.
+    """
+    with open_regular(path) as (descriptor, found):
+        if size is None:
+            with open(descriptor, "rb", buffering=0, closefd=False) as file:
+                return hashlib.file_digest(file, "sha256").hexdigest()
+        if found.st_size != size:
+            return None
+        digest, left = hashlib.sha256(), size + 1  # One byte more tells a file that grew.
+        while left:
+            chunk = os.read(descriptor, min(left, _READ_CHUNK))
+            if not chunk:
+                break
+            digest.update(chunk)
+            left -= len(chunk)
+        return digest.hexdigest() if left == 1 else None
 
 
 def message_id_of(data: bytes) -> str | None:
@@ -2553,7 +2651,7 @@ def check_vault_present(root: Path, cause: BaseException | None = None) -> None:
         ) from cause
 
 
-def _make_directories(path: Path, root: Path) -> None:
+def _make_directories(path: Path, root: Path) -> list[Path]:
     """Make a directory and any missing ones above it, inside the vault, for this user only.
 
     Every level below the vault's directory must be a directory of its own, never a symbolic
@@ -2561,9 +2659,18 @@ def _make_directories(path: Path, root: Path) -> None:
     and they would take its files for missing. The vault's directory itself can be a link.
     Each new directory's name is flushed to disk in its parent.
 
+    A level found there already, or made by another process just before this one could make it,
+    is returned instead, unflushed: an earlier run may have made it and stopped, or failed,
+    before it flushed its name, which on exFAT or FAT32 nothing else orders before what goes
+    into it next. The vault bin's moves flush each one before they move a file into it (#215);
+    a folder's writer doesn't, as its files are copies of mail a server holds.
+
     Args:
         path: The directory, inside ``root``.
         root: The vault's directory, which must still exist, with its marker.
+
+    Returns:
+        The levels it found rather than made, from the top down.
 
     Raises:
         VaultGone: If the vault's directory or its marker is gone, as when its drive was
@@ -2573,6 +2680,7 @@ def _make_directories(path: Path, root: Path) -> None:
     """
     check_vault_present(root)
     current = root
+    found: list[Path] = []
     for part in path.relative_to(root).parts:
         current = current / part
         try:
@@ -2592,6 +2700,8 @@ def _make_directories(path: Path, root: Path) -> None:
             )
         if not stat.S_ISDIR(mode):
             raise VaultError(f"{current} is in the way of a folder's directory: it isn't one")
+        found.append(current)
+    return found
 
 
 def clean_temporary_files(tmp: Path, cur: Path) -> tuple[int, list[Path]]:
@@ -2706,6 +2816,9 @@ class FolderWriter:
         self._tmp = self.directory / "tmp"
         _check_account_directory(vault, folder.account)
         for name in ("cur", "new", "tmp"):
+            # The levels found aren't flushed here, unlike the vault bin's (#215): that would be
+            # four flushes or more for each folder an archive writes to, for a loss no one has
+            # seen, of files whose mail a server still holds.
             _make_directories(self.directory / name, vault.root)
         self.removed, self.kept = clean_temporary_files(self._tmp, self._cur)
         self._names: dict[str, str] = {}
@@ -2852,7 +2965,9 @@ class FolderWriter:
         """Accept a file already in ``cur/``, if it holds the same bytes.
 
         Its name may not be on disk yet, if a crash came between its link and the flush of
-        ``cur/``, so the next :meth:`sync` flushes ``cur/`` again.
+        ``cur/``, so the next :meth:`sync` flushes ``cur/`` again. It is hashed through the one
+        descriptor that found it a plain file, so nothing put there after a look by name, such
+        as a FIFO, is read or waited on (#215).
 
         Args:
             name: Its name.
@@ -2864,13 +2979,14 @@ class FolderWriter:
 
         Raises:
             WriteConflict: If it holds different bytes, or isn't a plain file.
+            OSError: If it can't be read.
         """
-        path = self._cur / name
-        if not stat.S_ISREG(os.lstat(path).st_mode):
+        try:
+            found = sha256_file(self._cur / name)
+        except NotRegularFile:
             raise WriteConflict(
                 f"{name} is in the vault, but isn't a plain file; it is left as it is"
-            )
-        found = sha256_file(path)
+            ) from None
         if found != sha256:
             raise WriteConflict(
                 f"{name} is already in the vault, holding different bytes; it is left as it is"

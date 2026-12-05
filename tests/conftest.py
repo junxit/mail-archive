@@ -13,9 +13,10 @@ import logging
 import os
 import shutil
 import sqlite3
+import threading
 import warnings
-from collections.abc import Generator, Iterable, Iterator, MutableMapping
-from contextlib import closing
+from collections.abc import Callable, Generator, Iterable, Iterator, MutableMapping
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -368,6 +369,43 @@ def escaped(path: Path) -> str:
         f"\\{ord(character):03o}" if character in " \t\n\\" else character
         for character in str(path)
     )
+
+
+def at_once[T](call: Callable[[], T], *fifos: Path) -> T:
+    """Run a call that must never wait on a FIFO, so that one that does fails rather than hangs.
+
+    The call runs on a thread of its own. If it hasn't returned within 10 seconds, each FIFO is
+    opened for writing once, which lets a reader waiting in its open go on, and the test fails,
+    as the demo's sweep test does (#215).
+
+    Args:
+        call: The call. It runs on another thread, so it opens its own database connections.
+        *fifos: The FIFOs it might wait on.
+
+    Returns:
+        What it returned.
+    """
+    returned: list[T] = []
+    raised: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            returned.append(call())
+        except BaseException as error:
+            raised.append(error)
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(10)
+    if worker.is_alive():  # Let it go, so that the test can fail rather than hang.
+        for fifo in fifos:
+            with suppress(OSError):
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        worker.join(10)
+        pytest.fail("it waited on a FIFO")
+    if raised:
+        raise raised[0]
+    return returned[0]
 
 
 #: The shared demo mailbox's size and seed: big enough that its folders hold mail of every state

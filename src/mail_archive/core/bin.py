@@ -26,16 +26,25 @@ change in the same step, in two transactions around the rename: the first marks 
 ``moving`` or ``restoring``, and the second ends the move, taking the ``messages`` row out or
 putting it back, once the directories are flushed. A crash between them leaves the mark, and
 :func:`recover`, which every operation here runs first, finishes or undoes the move by where
-the file is, flushing its directories first, as the crashed run may not have (#148). A file is
-never in both places, nor, by this module's doing, in neither. Nothing here ever replaces a
-file: a rename goes ahead only once its target's name is checked to be free, under the vault's
-lock.
+the file is, flushing its directories first, as the crashed run may not have (#148). Before the
+rename, each level of the directory the file goes into that the move found there, rather than
+made, is flushed in its parent too, as a level made is when it is made: an earlier run may have
+made it and stopped short of that flush (#215). A file is never in both places, nor, by this
+module's doing, in neither. Nothing here ever replaces a file: a rename goes ahead only once its
+target's name is checked to be free, under the vault's lock.
 
 **Restoring** (:func:`restore`) puts a file back at its path, and its row back as it was, under
 its old id while that is free, with the journal's links to it. It refuses, changing nothing,
 while the vault holds the message again: a file at its path, a row of its folder with its name
-or its UIDVALIDITY and UID, on Gmail one with its X-GM-MSGID, or a file of the account with the
-same bytes, which D2 says the vault holds once.
+or its UIDVALIDITY and UID, on Gmail one with its X-GM-MSGID, or another file of the account
+that holds the same bytes on the disk, which D2 says the vault holds once. A file rewritten to
+other bytes, or gone, holds them no longer, though its row says it does; one that can't be read
+may, so it stands in the way until it can be (#215).
+
+**Reading.** A file in the vault or the bin is read, hashed or flushed through one descriptor,
+opened without following a symbolic link or waiting on a FIFO, and found a regular file by
+that descriptor before anything is read (:func:`~mail_archive.core.vault.open_regular`): so a
+FIFO put where a file was, even just after a look at it, holds up nothing (#215).
 
 **What was removed** (#124). Removing a file from the vault also records each server copy it
 stood for, in ``vault.db``'s ``removed_mail`` (vault migration 0008), in the transaction that
@@ -107,12 +116,15 @@ from mail_archive.core.vault import (
     BIN,
     LOCAL,
     MAILDIR,
+    NotRegularFile,
     Vault,
     _make_directories,
     check_vault_present,
     folder_segments,
     fsync_directory,
     full_fsync,
+    open_regular,
+    read_file,
     sha256_file,
 )
 
@@ -703,8 +715,18 @@ def _end_restore(vault_db: sqlite3.Connection, entry: Entry) -> int | None:
     return row_id
 
 
-def _conflict(vault_db: sqlite3.Connection, entry: Entry) -> str | None:
+def _conflict(vault: Vault, vault_db: sqlite3.Connection, entry: Entry) -> str | None:
     """Say why the vault can't take an entry back as it was, if it can't.
+
+    ``vault.db`` tells whether its folder's directory is recorded otherwise, and whether the
+    message is recorded again, by its place or by its X-GM-MSGID. Another file of the account
+    with the same bytes stands in the way only while it holds them on the disk (D2): a regular
+    file at its row's path, of the length its row records, whose bytes have the sha256 its row
+    records, as a removal tells one that keeps a message (:mod:`mail_archive.core.removal`).
+    One rewritten to other bytes, or gone, doesn't, so the bin's copy, which may be the
+    account's one whole file of those bytes, can go back (#215). One that can't be looked at or
+    read may hold them, so it stands in the way, named, until it can be read: the vault keeps
+    one file for the same bytes, and a guess could put a second beside it.
 
     Returns:
         Why, or None when nothing stands in the way.
@@ -740,20 +762,34 @@ def _conflict(vault_db: sqlite3.Connection, entry: Entry) -> str | None:
             ).fetchone()
         ):
             return again
+    if entry.account is None:
+        return None
     # The bytes as they came in, and those its row says the server sent, which differ only for
     # a file that changed on disk before it was removed.
     recorded = message.get("sha256") if message is not None else None
-    if (
-        entry.account is not None
-        and vault_db.execute(
-            "SELECT 1 FROM messages WHERE account = ? AND sha256 IN (?, ?) "
-            "AND missing_since IS NULL",
-            (entry.account, entry.sha256, recorded),
-        ).fetchone()
-    ):
+    twins = vault_db.execute(
+        "SELECT f.path, m.file_name, m.size, m.sha256 FROM messages m "
+        "JOIN folders f ON f.id = m.folder_id WHERE m.account = ? AND m.sha256 IN (?, ?) "
+        "AND m.missing_since IS NULL ORDER BY m.id",
+        (entry.account, entry.sha256, recorded),
+    ).fetchall()
+    unread = None
+    for folder_path, file_name, size, sha256 in twins:
+        where = f"{MAILDIR}/{entry.account}/{folder_path}/cur/{file_name}"
+        try:
+            if sha256_file(vault.root / where, size=size) == sha256:
+                return (
+                    "your vault holds the same bytes again, in another file, and it keeps one "
+                    "file for the same bytes"
+                )
+        except FileNotFoundError, NotADirectoryError, NotRegularFile:
+            continue  # Gone, or nothing that holds bytes, as a FIFO or a symbolic link.
+        except OSError as error:
+            unread = unread or f"{where} ({error.strerror or error})"
+    if unread is not None:
         return (
-            "your vault holds the same bytes again, in another file, and it keeps one file for "
-            "the same bytes"
+            f"another file of your vault, {unread}, can't be read to tell whether it holds the "
+            "same bytes, and your vault keeps one file for the same bytes"
         )
     return None
 
@@ -1038,7 +1074,7 @@ def _move_in(
     made = _read(vault_db, _new_entry(vault, vault_db, values))
     target = _in_bin(vault, made)
     try:
-        _make_directories(target.parent, vault.root)
+        _make_flushed(vault, target.parent)
         if _exists(target):  # Its directory is new; checked all the same.
             raise BinError(f"{target} is taken, so nothing was removed")
         os.rename(source, target)
@@ -1056,6 +1092,25 @@ def _move_in(
     held = _read(vault_db, made.id)
     logger.info("Moved a vault file into the bin as entry %d (%s)", held.id, held.reason)
     return held
+
+
+def _make_flushed(vault: Vault, directory: Path) -> None:
+    """Make the directory a move puts a file in, and flush in its parent each level of it that
+    was there already, once a move, before the file goes in (#215).
+
+    :func:`~mail_archive.core.vault._make_directories` flushes each level it makes. One it finds
+    may be one an earlier run made, then stopped or failed before it flushed its name; on exFAT
+    or FAT32, which a vault on an external drive may use (D2), nothing else orders that name
+    before the move, so a power cut could lose the level, and the file the move put in it,
+    while ``vault.db`` records the file there.
+
+    Raises:
+        VaultGone: If the vault's directory or marker is gone.
+        VaultError: If a level is a symbolic link, or not a directory.
+        OSError: If a level can't be made or flushed.
+    """
+    for level in _make_directories(directory, vault.root):
+        fsync_directory(level.parent)
 
 
 def _settle_now(vault: Vault, vault_db: sqlite3.Connection, made: Entry) -> None:
@@ -1120,7 +1175,7 @@ def put_bytes(
     made = _read(vault_db, _new_entry(vault, vault_db, values))
     target = _in_bin(vault, made)
     try:
-        _make_directories(target.parent, vault.root)
+        _make_flushed(vault, target.parent)
         descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(descriptor, "wb") as file:
             file.write(data)
@@ -1216,14 +1271,14 @@ def restore(vault: Vault, vault_db: sqlite3.Connection, entry_id: int) -> Restor
         raise BinError(f"entry {entry_id}'s file isn't in the vault bin: {source}")
     if _exists(target):
         raise BinError(f"a file is at its path again, so it wasn't restored: {target}")
-    why = _conflict(vault_db, found)
+    why = _conflict(vault, vault_db, found)
     if why is not None:
         raise BinError(f"entry {entry_id} wasn't restored: {why}")
     with transaction(vault_db):
         vault_db.execute("UPDATE bin SET state = 'restoring' WHERE id = ?", (found.id,))
     restoring = dataclasses.replace(found, state=RESTORING)
     try:
-        _make_directories(target.parent, vault.root)
+        _make_flushed(vault, target.parent)
         if _exists(target):
             raise BinError(f"a file is at its path again, so it wasn't restored: {target}")
         os.rename(source, target)
@@ -1352,12 +1407,11 @@ def _settle(vault: Vault, vault_db: sqlite3.Connection, found: Entry, flushed: s
         logger.warning("Vault bin entry %d is in the bin and at its path both", found.id)
         return False
     if step is _Step.KEEP_COPY:
-        # put_bytes() may have stopped before it flushed the bytes, or the copy's name.
-        descriptor = os.open(_in_bin(vault, found), os.O_RDONLY | os.O_NOFOLLOW)
-        try:
+        # put_bytes() may have stopped before it flushed the bytes, or the copy's name. Through
+        # a descriptor that finds the copy a regular file, so that nothing put at its path since
+        # it was hashed, as a FIFO, is waited on (#215).
+        with open_regular(_in_bin(vault, found)) as (descriptor, _):
             full_fsync(descriptor)
-        finally:
-            os.close(descriptor)
     _flush(flushed, *changed)
     if step is _Step.HOLD_BACK:
         # Recorded with the hold, so no bin operation's own recovery is needed to tell (#180).
@@ -1421,8 +1475,10 @@ def _settling(vault: Vault, found: Entry) -> tuple[_Step, tuple[Path, ...]]:
     Where its file is is looked at only where that decides, and only a name found missing
     counts as nothing there (:func:`_exists`). A purge, and a copy :func:`put_bytes` was
     writing, are settled by what is in the bin alone. A copy, and a restore's file back at its
-    path, are read to compare their bytes. Nothing changes: :func:`check` decides the same way,
-    to tell an entry the next bin operation settles from one it can't (#149).
+    path, are read to compare their bytes, each through a descriptor that finds it a regular
+    file: anything else there, as a FIFO, raises at once rather than be waited on, and the entry
+    is left as one that can't be read is (#215). Nothing changes: :func:`check` decides the same
+    way, to tell an entry the next bin operation settles from one it can't (#149).
 
     Args:
         vault: The vault.
@@ -1432,6 +1488,7 @@ def _settling(vault: Vault, found: Entry) -> tuple[_Step, tuple[Path, ...]]:
         What recovery does, and the directories it flushes before it records that (#148, #201).
 
     Raises:
+        NotRegularFile: If a file it reads isn't a regular file.
         OSError: If where its file is can't be looked at, or a file can't be read.
         BinError: If its path isn't a vault file's, as only a hand-edited ``vault.db``'s is.
     """
@@ -1504,7 +1561,9 @@ def _flush(flushed: set[Path], *directories: Path) -> None:
     A directory the recovery has flushed already is passed over: a recovery moves nothing, so
     that flush came after every move it settles there. One that isn't there (``ENOENT``,
     ``ENOTDIR``) has no name in it to keep, and is passed over too, as a folder's directory a
-    restore was cut short before making, or ``.bin/`` once it has gone.
+    restore was cut short before making, or ``.bin/`` once it has gone; so is anything else at
+    its path, as a FIFO named ``.bin``, which :func:`fsync_directory` refuses at once, as not a
+    directory, rather than wait on it (#215).
 
     Args:
         flushed: The directories the recovery has flushed; each one this flushes is added.
@@ -1774,7 +1833,7 @@ def _look_as_recovery_would(vault: Vault, entry: Entry) -> None:
     step, changed = _settling(vault, entry)
     for directory in changed:
         try:
-            descriptor = os.open(directory, os.O_RDONLY)
+            descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
         except FileNotFoundError, NotADirectoryError:
             continue
         os.close(descriptor)
@@ -1822,6 +1881,9 @@ def _cant_look(vault: Vault, entry: Entry, error: OSError | BinError) -> str:
 def describe(vault: Vault, entry: Entry) -> tuple[str | None, str | None]:
     """Read who an entry's message is from and its subject, from its headers in the bin.
 
+    The file is read as a regular file only, never waiting on a FIFO, and its descriptor is
+    always closed (:func:`~mail_archive.core.vault.read_file`, #215).
+
     Args:
         vault: The vault.
         entry: The entry.
@@ -1831,9 +1893,7 @@ def describe(vault: Vault, entry: Entry) -> tuple[str | None, str | None]:
         Untrusted text (D20).
     """
     try:
-        descriptor = os.open(_in_bin(vault, entry), os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(descriptor, "rb") as file:
-            head = file.read(_HEAD_BYTES)
+        head = read_file(_in_bin(vault, entry), limit=_HEAD_BYTES)
     except OSError, BinError:
         return None, None
     end = _HEADER_END.search(head)

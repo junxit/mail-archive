@@ -4,6 +4,7 @@ the moves a crash cut short. Every message comes from ``tests.messages``; none i
 import contextlib
 import dataclasses
 import errno
+import hashlib
 import itertools
 import json
 import os
@@ -21,6 +22,7 @@ from pathlib import Path
 import pytest
 
 from mail_archive.core import bin as vault_bin
+from mail_archive.core import vault as vault_module
 from mail_archive.core.bin import HELD, MOVING, PURGING, RESTORING, BinError, Reason
 from mail_archive.core.db import CACHE, connect, transaction
 from mail_archive.core.vault import (
@@ -35,6 +37,7 @@ from mail_archive.core.vault import (
 )
 from mail_archive.demo.fake_server import FakeImapServer
 from tests.archiving import archive, sync
+from tests.conftest import at_once
 from tests.messages import note
 
 WHEN = datetime(2026, 9, 24, 7, 30, tzinfo=UTC)
@@ -1235,10 +1238,18 @@ def parent(path: str) -> str:
 
 
 @contextlib.contextmanager
-def flushes(vault: Vault, vault_db: sqlite3.Connection) -> Iterator[list[Flush]]:
+def flushes(
+    vault: Vault, vault_db: sqlite3.Connection, *, making: bool = False
+) -> Iterator[list[Flush]]:
     """Watch the bin's flushes, through the helpers where core/bin.py imports them: each
     directory fsync_directory() flushes by its path, and each file or directory full_fsync()
     flushes by its descriptor. Each flush still happens.
+
+    Args:
+        vault: The vault.
+        vault_db: Its vault.db.
+        making: Whether to watch, too, the flushes _make_directories() makes in core/vault.py,
+            of the parent of each directory it makes.
 
     Yields:
         The flushes, in the order they were made.
@@ -1270,7 +1281,30 @@ def flushes(vault: Vault, vault_db: sqlite3.Connection) -> Iterator[list[Flush]]
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(vault_bin, "fsync_directory", directory)
         patch.setattr(vault_bin, "full_fsync", descriptor)
+        if making:
+            patch.setattr(vault_module, "fsync_directory", directory)
         yield made
+
+
+def above(path: str) -> list[str]:
+    """The directories each level of a path's own directory is named in, relative to the vault,
+    from the vault's directory down: those a move flushes for the levels it finds (#215)."""
+    return [each.as_posix() for each in reversed(Path(path).parent.parents)]
+
+
+def crash_once_moved(gone: Path) -> Callable[[Path], None]:
+    """Flush a directory by its path as ever, but die at the first flush once a file has left
+    where it was: just after a removal's rename took it from the vault, or a restore's took it
+    from the bin, before either flushed what its rename changed. The flushes of the levels a
+    move found, before its rename, still happen (#215)."""
+    flush = vault_module.fsync_directory  # Not the bin's name, which an earlier one may patch.
+
+    def flushing(path: Path) -> None:
+        if not os.path.lexists(gone):
+            raise Crash
+        flush(path)
+
+    return flushing
 
 
 def fail(*args: object) -> None:
@@ -1284,12 +1318,17 @@ def refuse(*args: object) -> None:
 
 
 def crash_once_back(vault: Vault, entry: vault_bin.Entry) -> Callable[[Path], None]:
-    """Flush as ever, but die at the first flush once an entry's file is back in the bin: just
-    after _put_back() renamed it there."""
+    """Flush as ever, but die at the first flush once an entry's file is back in the bin, after
+    a restore took it out: just after _put_back() renamed it there. The flushes before the
+    restore's own rename, of the levels it found (#215), find it still in the bin."""
     flush = vault_bin.fsync_directory
+    left = False
 
     def flushing(path: Path) -> None:
-        if (vault.root / entry.location).exists():
+        nonlocal left
+        waiting = (vault.root / entry.location).exists()
+        left = left or not waiting
+        if left and waiting:
             raise Crash
         flush(path)
 
@@ -1316,12 +1355,13 @@ def test_a_restore_put_back_in_the_bin_is_flushed_before_its_entry_is_held(
             vault_bin.restore(vault, vault_db, entry.id)
 
     home, waiting = parent(entry.path), parent(entry.location)
-    back, again = {entry.id: (RESTORING, "vault")}, {entry.id: (RESTORING, "bin")}
+    back, in_bin = {entry.id: (RESTORING, "vault")}, {entry.id: (RESTORING, "bin")}
     assert made == [
+        *(Flush(level, in_bin) for level in above(entry.path)),  # The levels it found (#215).
         Flush(home, back),  # restore()'s own, after its rename.
         Flush(waiting, back),
-        Flush(home, again),  # _put_back()'s, after its rename back.
-        Flush(waiting, again),
+        Flush(home, in_bin),  # _put_back()'s, after its rename back.
+        Flush(waiting, in_bin),
     ]
     assert vault_bin.entries(vault_db) == [entry]
     assert (vault.root / entry.location).read_bytes() == data
@@ -1357,8 +1397,10 @@ def test_a_recovery_flushes_what_a_cut_short_move_changed_before_settling_it(
                 vault_bin.put_bytes(vault, vault_db, data, path="Maildir/work/INBOX/cur/1-4:2,.eml")
         else:
             entry = vault_bin.remove(vault, vault_db, row, now=NOW)
-            if move == "restore":
-                patch.setattr(vault_bin, "fsync_directory", crash)  # Just after the rename.
+            if move == "restore":  # Just after the rename.
+                patch.setattr(
+                    vault_bin, "fsync_directory", crash_once_moved(vault.root / entry.location)
+                )
             else:  # Just after the rename back, which restore()'s own flushes came before.
                 patch.setattr(vault_bin, "_end_restore", refuse)
                 patch.setattr(vault_bin, "fsync_directory", crash_once_back(vault, entry))
@@ -1438,9 +1480,10 @@ def test_a_move_an_error_cut_short_after_its_rename_is_flushed_as_it_is_settled(
         assert made == [Flush(parent(held.path), moving), Flush(parent(held.location), moving)]
         assert held.state == HELD and (vault.root / held.location).read_bytes() == data
     else:
-        back = {entry.id: (RESTORING, "vault")}
+        back, in_bin = {entry.id: (RESTORING, "vault")}, {entry.id: (RESTORING, "bin")}
         home, waiting = parent(entry.path), parent(entry.location)
-        assert made == [Flush(home, back), Flush(waiting, back), Flush(BIN, {})]
+        found = [Flush(level, in_bin) for level in above(entry.path)]  # Before it (#215).
+        assert made == [*found, Flush(home, back), Flush(waiting, back), Flush(BIN, {})]
         assert vault_bin.entries(vault_db) == [] and path.read_bytes() == data
         assert rows(vault_db, "SELECT * FROM messages") == before
 
@@ -1485,14 +1528,16 @@ def test_settling_several_moves_in_one_directory_flushes_it_once(
         patch.setattr(vault_bin, "recover", lambda *args: [])  # Dead: the cut-short moves pile up.
         patch.setattr(vault_bin, "_settle_now", lambda *args: None)
         if move == "removal":
-            patch.setattr(vault_bin, "fsync_directory", crash)  # Just after each rename.
-            for row in found:
+            for row in found:  # Just after each rename.
+                moved = crash_once_moved(file_of(vault, vault_db, row))
+                patch.setattr(vault_bin, "fsync_directory", moved)
                 with pytest.raises(Crash):
                     vault_bin.remove(vault, vault_db, row, now=NOW)
         else:
             removed = [vault_bin.remove(vault, vault_db, row, now=NOW) for row in found]
-            patch.setattr(vault_bin, "fsync_directory", crash)  # Just after each rename.
-            for each in removed:
+            for each in removed:  # Just after each rename.
+                moved = crash_once_moved(vault.root / each.location)
+                patch.setattr(vault_bin, "fsync_directory", moved)
                 with pytest.raises(Crash):
                     vault_bin.restore(vault, vault_db, each.id)
     cut = vault_bin.entries(vault_db)
@@ -1522,7 +1567,9 @@ def test_a_move_flushes_what_it_changed_before_it_is_recorded(
     """remove(), restore(), put_bytes() and purge() keep the flushes they have, each before the
     transaction that records the change: the vault's directory and the bin's after a rename, a
     copy's bytes and its directory once written, and the directory a purged file left; then
-    .bin/, once an entry's directories are gone (acceptance criterion 4)."""
+    .bin/, once an entry's directories are gone (acceptance criterion 4). Before its rename, a
+    move flushes each level it found where it puts the file, as the restore's folder's
+    directories and a .bin/ there already (#215); this first removal makes .bin/."""
     row = message_rows(vault_db)[0]
 
     with flushes(vault, vault_db) as removing:
@@ -1533,13 +1580,18 @@ def test_a_move_flushes_what_it_changed_before_it_is_recorded(
 
     with flushes(vault, vault_db) as restoring:
         vault_bin.restore(vault, vault_db, entry.id)
-    back = {entry.id: (RESTORING, "vault")}
-    assert restoring == [Flush(home, back), Flush(waiting, back), Flush(BIN, {})]
+    back, in_bin = {entry.id: (RESTORING, "vault")}, {entry.id: (RESTORING, "bin")}
+    found = [Flush(level, in_bin) for level in above(entry.path)]
+    assert restoring == [*found, Flush(home, back), Flush(waiting, back), Flush(BIN, {})]
 
     with flushes(vault, vault_db) as keeping:
         copy = vault_bin.put_bytes(vault, vault_db, note(4), path=f"{home}/1-4:2,.eml", now=NOW)
     written = {copy.id: (MOVING, "bin")}
-    assert keeping == [Flush(copy.location, written), Flush(parent(copy.location), written)]
+    assert keeping == [
+        Flush(".", {copy.id: (MOVING, "neither")}),  # .bin/, found.
+        Flush(copy.location, written),
+        Flush(parent(copy.location), written),
+    ]
 
     with flushes(vault, vault_db) as purging:
         report = vault_bin.purge(vault, vault_db, older_than=timedelta(0), now=NOW)
@@ -1917,7 +1969,8 @@ class Disk:
         unlink, rmdir = os.unlink, os.rmdir
 
         def by_path(path: Path) -> None:
-            os.close(os.open(path, os.O_RDONLY))  # Fails as fsync_directory() would.
+            # Fails as fsync_directory() would, which opens a directory only (#215).
+            os.close(os.open(path, os.O_RDONLY | os.O_DIRECTORY))
             self._flush(os.stat(path))
 
         def deleting(path: str, *, dir_fd: int | None = None) -> None:
@@ -2098,6 +2151,371 @@ def test_a_crash_or_a_power_cut_at_any_flush_leaves_what_recovery_settles(
     assert len(endings) >= 20
 
 
+# --- Restoring past a rewritten twin (#215) ---------------------------------------------------
+
+
+def archived_elsewhere(
+    server: FakeImapServer,
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    data: bytes,
+) -> Path:
+    """Archive a removed file's bytes again from another folder, to a file of their own, as
+    after another client moved the message there: the vault's other file of the same bytes.
+
+    Returns:
+        That file.
+    """
+    server.add_message("Archive", data, internal_date=WHEN)
+    server.expunge("INBOX", [1])
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    sha256 = hashlib.sha256(data).hexdigest()
+    ((twin,),) = rows(vault_db, "SELECT id FROM messages WHERE sha256 = ?", sha256)
+    return file_of(vault, vault_db, twin)
+
+
+def rewrite(path: Path) -> None:
+    """Rewrite a file to other bytes of the same length, as another program, a sync tool or a
+    disk fault may, though the app never rewrites a file (D2): its last byte changed."""
+    data = bytearray(path.read_bytes())
+    data[-1] ^= 0x01
+    path.write_bytes(bytes(data))
+
+
+@pytest.mark.parametrize("left", ["rewritten", "gone"])
+def test_restoring_goes_ahead_once_no_other_file_holds_the_same_bytes(
+    left: str,
+    archived: FakeImapServer,
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """The vault keeps one file for the same bytes (D2), but a row alone doesn't hold them:
+    once the other file is rewritten to other bytes of the same length, or is gone, the bin's
+    copy is the account's one whole file of those bytes, and restoring it puts it back byte for
+    byte, with its row, rather than leave it for the purge (acceptance criterion 1). The other
+    file is left as it is, for doctor to report."""
+    row = message_rows(vault_db)[0]
+    path = file_of(vault, vault_db, row)
+    data, before = path.read_bytes(), rows(vault_db, "SELECT * FROM messages WHERE id = ?", row)
+    entry = vault_bin.remove(vault, vault_db, row, now=NOW)
+    twin = archived_elsewhere(archived, cache, vault, vault_db, data)
+    with pytest.raises(BinError, match="same bytes"):  # While it holds them, as before.
+        vault_bin.restore(vault, vault_db, entry.id)
+    if left == "rewritten":
+        rewrite(twin)
+    else:
+        twin.unlink()
+
+    restored = vault_bin.restore(vault, vault_db, entry.id)
+
+    assert restored.message_row == row and path.read_bytes() == data
+    assert rows(vault_db, "SELECT * FROM messages WHERE id = ?", row) == before
+    assert vault_bin.entries(vault_db) == []
+    found, relative = doctor(vault, vault_db), twin.relative_to(vault.root).as_posix()
+    if left == "rewritten":
+        assert twin.read_bytes() != data and (found.changed, found.missing) == ([relative], [])
+    else:
+        assert (found.changed, found.missing) == ([], [relative])
+
+
+@pytest.mark.parametrize("why", ["EACCES", "EIO"])
+def test_restoring_is_refused_while_a_file_that_may_hold_the_same_bytes_cant_be_read(
+    why: str,
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """Another file of the same bytes that can't be read, as one this user may not read
+    (EACCES) or one on a failing disk (EIO), may hold them still: the restore is refused,
+    naming it and why, and changes nothing, rather than risk a second file of the same bytes
+    (D2). Once it can be read, holding other bytes, the restore goes ahead."""
+    row = message_rows(vault_db)[0]
+    data = file_of(vault, vault_db, row).read_bytes()
+    entry = vault_bin.remove(vault, vault_db, row, now=NOW)
+    twin = archived_elsewhere(archived, cache, vault, vault_db, data)
+    rewrite(twin)  # Only reading it tells that it holds other bytes.
+    census, before = mail_files(vault), rows(vault_db, "SELECT * FROM messages")
+    hashed = vault_bin.sha256_file
+
+    def failing(path: Path, **options: int) -> str | None:
+        if path == twin:
+            raise OSError(errno.EIO, os.strerror(errno.EIO))  # No path: a read that failed.
+        return hashed(path, **options)
+
+    mode = stat.S_IMODE(twin.lstat().st_mode)
+    with monkeypatch.context() as patch:
+        if why == "EIO":
+            patch.setattr(vault_bin, "sha256_file", failing)
+        else:
+            twin.chmod(0o000)
+        try:
+            if why == "EACCES" and os.access(twin, os.R_OK):
+                pytest.skip("this user can read a file it has no permission for")
+            with pytest.raises(BinError) as refused_so:
+                vault_bin.restore(vault, vault_db, entry.id)
+        finally:
+            twin.chmod(mode)
+
+    reason = os.strerror(errno.EIO if why == "EIO" else errno.EACCES)
+    assert str(refused_so.value) == (
+        f"entry {entry.id} wasn't restored: another file of your vault, "
+        f"{twin.relative_to(vault.root).as_posix()} ({reason}), can't be read to tell whether "
+        "it holds the same bytes, and your vault keeps one file for the same bytes"
+    )
+    assert vault_bin.entries(vault_db) == [entry] and mail_files(vault) == census
+    assert rows(vault_db, "SELECT * FROM messages") == before
+
+    assert vault_bin.restore(vault, vault_db, entry.id).message_row == row
+
+
+# --- Never waiting on a FIFO (#215) -----------------------------------------------------------
+
+
+def on_its_own[T](vault: Vault, call: Callable[[sqlite3.Connection], T]) -> Callable[[], T]:
+    """Make a bin call to run on a thread of its own, with a vault.db connection of its own, as
+    each thread needs (:func:`~tests.conftest.at_once`)."""
+
+    def run() -> T:
+        with contextlib.closing(vault.open_db()) as vault_db:
+            return call(vault_db)
+
+    return run
+
+
+def test_a_fifo_where_the_other_file_was_holds_up_no_restore(
+    archived: FakeImapServer,
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A FIFO put where the other file of the same bytes was holds no bytes, and is never
+    waited on: the restore goes ahead at once, and leaves the FIFO as it is (#215)."""
+    row = message_rows(vault_db)[0]
+    path = file_of(vault, vault_db, row)
+    data = path.read_bytes()
+    entry = vault_bin.remove(vault, vault_db, row, now=NOW)
+    twin = archived_elsewhere(archived, cache, vault, vault_db, data)
+    twin.unlink()
+    os.mkfifo(twin)
+
+    restored = at_once(on_its_own(vault, lambda db: vault_bin.restore(vault, db, entry.id)), twin)
+
+    assert restored.message_row == row and path.read_bytes() == data
+    assert stat.S_ISFIFO(twin.lstat().st_mode)
+
+
+@pytest.mark.parametrize("cut", ["copy", "copy-hashed", "restore"])
+def test_a_fifo_where_recovery_reads_a_file_is_never_waited_on(
+    cut: str,
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A FIFO put where a crash left a file that recovery reads holds nothing up: a copy
+    put_bytes was writing, in the bin, which recovery hashes, or opens to flush once it has
+    hashed it whole (copy-hashed: the FIFO came just after); and a restore's file back at its
+    path, which it hashes. Recovery leaves the entry, as one whose file can't be read; check()
+    counts it as one that can't be looked at, and says why (acceptance criterion 2)."""
+    if cut == "restore":
+        entry = cut_short(monkeypatch, vault, vault_db, message_rows(vault_db)[0], "restore")
+        fifo = vault.root / entry.path
+    else:
+        entry = cut_short_copy(monkeypatch, vault, vault_db, whole=True)
+        fifo = vault.root / entry.location
+    fifo.unlink()
+    os.mkfifo(fifo)
+    if cut == "copy-hashed":  # Hashed whole just before the FIFO came, as recovery decides.
+        hashed = vault_bin.sha256_file
+
+        def whole(path: Path, **options: int) -> str | None:
+            return entry.sha256 if path == fifo else hashed(path, **options)
+
+        monkeypatch.setattr(vault_bin, "sha256_file", whole)
+
+    settled = at_once(on_its_own(vault, lambda db: vault_bin.recover(vault, db)), fifo)
+
+    assert settled == [] and vault_bin.entries(vault_db) == [entry]
+    assert stat.S_ISFIFO(fifo.lstat().st_mode)
+    if cut != "copy-hashed":  # check() hashes it too, where nothing comes between.
+        found = at_once(on_its_own(vault, lambda db: vault_bin.check(vault, db)), fifo)
+        relative = fifo.relative_to(vault.root).as_posix()
+        assert found.unreachable == [(entry, f"{relative}: not a regular file")]
+
+
+def test_a_fifo_named_bin_holds_up_no_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A FIFO put where .bin/ was, as PR #260's review probed, is no directory to flush, and
+    holds up neither check() nor a recovery: a purge cut short after its delete is ended at
+    once, as when .bin/ has gone, and the FIFO is left as it is (#215)."""
+    cut = cut_short_after_the_delete(monkeypatch, vault, vault_db, message_rows(vault_db)[0])
+    fifo = vault.root / BIN
+    shutil.rmtree(fifo)
+    os.mkfifo(fifo)
+
+    found = at_once(on_its_own(vault, lambda db: vault_bin.check(vault, db)), fifo)
+    settled = at_once(on_its_own(vault, lambda db: vault_bin.recover(vault, db)), fifo)
+
+    assert (found.unsettled, found.problems) == ([cut], 0)  # The next bin operation settles it.
+    assert settled == [cut] and vault_bin.entries(vault_db) == []
+    assert stat.S_ISFIFO(fifo.lstat().st_mode)
+
+
+@pytest.mark.parametrize("reads", ["check", "removal"])
+def test_a_fifo_swapped_in_after_a_look_holds_up_neither_check_nor_a_removal(
+    reads: str,
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A FIFO swapped in for a file just after a look by its name found the file: check()'s
+    hash of a held entry counts it as one that can't be looked at, saying why (#149), and a
+    removal's hash of the file it moves refuses it, recording nothing; each at once (#215)."""
+    row = message_rows(vault_db)[0]
+    if reads == "check":
+        entry = vault_bin.remove(vault, vault_db, row, now=NOW)
+        fifo = vault.root / entry.location
+    else:
+        fifo = file_of(vault, vault_db, row)
+    looked = fifo.lstat()  # What the look found: the whole file.
+    fifo.unlink()
+    os.mkfifo(fifo)
+    lstat = os.lstat
+
+    def as_it_was(path: str | Path, *args: object, **options: object) -> os.stat_result:
+        return looked if Path(os.fsdecode(path)) == fifo else lstat(path, *args, **options)
+
+    monkeypatch.setattr(os, "lstat", as_it_was)
+    if reads == "check":
+        found = at_once(on_its_own(vault, lambda db: vault_bin.check(vault, db)), fifo)
+        assert found.unreachable == [(entry, f"{entry.location}: not a regular file")]
+    else:
+        with pytest.raises(vault_module.NotRegularFile):
+            at_once(on_its_own(vault, lambda db: vault_bin.remove(vault, db, row, now=NOW)), fifo)
+        assert vault_bin.entries(vault_db) == [] and message_rows(vault_db)[0] == row
+    assert stat.S_ISFIFO(lstat(fifo).st_mode)
+
+
+def test_describe_never_waits_on_a_fifo_where_an_entrys_file_was(
+    archived: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """bin list and the bin screen name an entry by its headers: a FIFO where its file was in
+    the bin says nothing, at once, rather than hold up the list (acceptance criterion 2)."""
+    entry = vault_bin.remove(vault, vault_db, message_rows(vault_db)[0], now=NOW)
+    fifo = vault.root / entry.location
+    fifo.unlink()
+    os.mkfifo(fifo)
+
+    assert at_once(lambda: vault_bin.describe(vault, entry), fifo) == (None, None)
+
+
+# --- Flushing the levels a move finds (#215) --------------------------------------------------
+
+
+def test_a_move_flushes_each_level_it_found_before_its_rename(
+    archived: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """Each level of the directory a move puts its file in is flushed in its parent, once,
+    before the rename, and so before the move is recorded: the levels it makes as it makes them,
+    and those it finds there, which an earlier run may have made and stopped short of flushing,
+    in a run of their own. A removal into a .bin/ there already, a restore into its folder's
+    directories, a copy of deleted mail into a .bin/ there already, and a restore into a folder
+    whose directories are partly there (acceptance criterion 4)."""
+    first, second = message_rows(vault_db)[:2]
+    vault_bin.remove(vault, vault_db, first, now=NOW)  # Makes .bin/.
+
+    with flushes(vault, vault_db, making=True) as removing:
+        entry = vault_bin.remove(vault, vault_db, second, now=NOW)
+    home, waiting = parent(entry.path), parent(entry.location)
+    made = above(entry.location)[1:]  # Below .bin/, every level is made: the id is new.
+    assert [each.path for each in removing] == [*made, ".", home, waiting]
+    assert [each.entries[entry.id] for each in removing] == [(MOVING, "vault")] * (
+        len(made) + 1
+    ) + [(MOVING, "bin")] * 2
+
+    with flushes(vault, vault_db, making=True) as restoring:
+        vault_bin.restore(vault, vault_db, entry.id)
+    assert [each.path for each in restoring] == [*above(entry.path), home, waiting, BIN]
+    assert [each.entries.get(entry.id) for each in restoring] == [(RESTORING, "bin")] * len(
+        above(entry.path)
+    ) + [(RESTORING, "vault")] * 2 + [None]
+
+    with flushes(vault, vault_db, making=True) as keeping:
+        copy = vault_bin.put_bytes(vault, vault_db, note(5), path=COPY_PATH, now=NOW)
+    made = above(copy.location)[1:]
+    assert [each.path for each in keeping] == [
+        *made,
+        ".",
+        copy.location,
+        parent(copy.location),
+    ]
+
+    elsewhere = "Maildir/work/Gone/cur/1-9:2,.eml"  # A folder the vault has no directory for.
+    gone = vault_bin.put_bytes(vault, vault_db, note(9), path=elsewhere, now=NOW)
+    with flushes(vault, vault_db, making=True) as restoring:
+        vault_bin.restore(vault, vault_db, gone.id)
+    # Maildir/ and work/ found, each flushed in its parent; Gone/ and cur/ made, each so too.
+    made_there, found_there = ["Maildir/work", "Maildir/work/Gone"], [".", "Maildir"]
+    assert sorted(made_there + found_there) == above(elsewhere)
+    assert [each.path for each in restoring] == [
+        *made_there,
+        *found_there,
+        parent(elsewhere),
+        parent(gone.location),
+        BIN,
+    ]
+    assert (vault.root / elsewhere).read_bytes() == note(9)
+
+
+@pytest.mark.parametrize("move", ["removal", "restore", "copy"])
+def test_a_move_whose_found_level_cant_be_flushed_moves_nothing(
+    move: str,
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A level a move found that can't be flushed, as on a failing disk, stops the move before
+    its rename: the error is the caller's, and the move is undone at once, so the file stays
+    where it was and the vault is as it was (#215)."""
+    first, second = message_rows(vault_db)[:2]
+    held = vault_bin.remove(vault, vault_db, first, now=NOW)  # Makes .bin/.
+    path = file_of(vault, vault_db, second)
+    census, before = mail_files(vault), rows(vault_db, "SELECT * FROM messages")
+    flush, failed = vault_bin.fsync_directory, []
+
+    def failing_once(directory: Path) -> None:
+        if not failed:
+            failed.append(directory.relative_to(vault.root).as_posix())
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        flush(directory)
+
+    with monkeypatch.context() as patch, pytest.raises(OSError, match="Input/output"):
+        patch.setattr(vault_bin, "fsync_directory", failing_once)
+        if move == "removal":
+            vault_bin.remove(vault, vault_db, second, now=NOW)
+        elif move == "restore":
+            vault_bin.restore(vault, vault_db, held.id)
+        else:
+            vault_bin.put_bytes(vault, vault_db, note(5), path=COPY_PATH, now=NOW)
+
+    assert failed == ["."]  # The vault's directory, which names .bin/ or Maildir/.
+    assert vault_bin.entries(vault_db) == [held]
+    assert mail_files(vault) == census and rows(vault_db, "SELECT * FROM messages") == before
+    assert path.is_file() and (vault.root / held.location).is_file()
+    assert doctor(vault, vault_db).problems == 0
+
+
 # --- doctor and rebuild-index -----------------------------------------------------------------
 
 
@@ -2233,8 +2651,13 @@ def cut_short(
         patch.setattr(vault_bin, "recover", lambda *args: [])
         if move.startswith("restore"):
             entry = vault_bin.remove(vault, vault_db, message_row, now=NOW)
-        stop = {"removal": "fsync_directory", "restore": "_put_back"}.get(move)
-        patch.setattr(vault_bin, stop or "_make_directories", crash if stop else made_then_crash)
+        if move == "removal":  # Just after its rename, past the flush of a .bin/ found (#215).
+            moved = crash_once_moved(file_of(vault, vault_db, message_row))
+            patch.setattr(vault_bin, "fsync_directory", moved)
+        elif move == "restore":
+            patch.setattr(vault_bin, "_put_back", crash)
+        else:
+            patch.setattr(vault_bin, "_make_directories", made_then_crash)
         with pytest.raises(Crash):
             if move.startswith("restore"):
                 vault_bin.restore(vault, vault_db, entry.id)
