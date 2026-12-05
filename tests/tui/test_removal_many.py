@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 from textual.pilot import Pilot
+from textual.widgets import Static
 
 from mail_archive.backends import Backends
 from mail_archive.core import bin as vault_bin
@@ -33,7 +34,8 @@ from mail_archive.tui.widgets.reader import ReaderPane
 from mail_archive.tui.widgets.sidebar import Sidebar
 from mail_archive.tui.widgets.status_bar import StatusBar
 from mail_archive.tui.work import Job, Reporter
-from tests.tui.helpers import SIZE, app_on, config_of, settle
+from tests.conftest import copy_demo
+from tests.tui.helpers import SIZE, add_keys, app_on, config_of, settle
 from tests.tui.test_actions import Recorder, notes, until
 from tests.tui.test_conversations import START, app_of, made_backends, message
 from tests.tui.test_removal import (
@@ -885,6 +887,48 @@ def test_the_last_copy_question_for_a_selection(
         await asked(pilot, app, ConfirmLastCopy)
 
     assert snap_compare(app_on(demo_mailbox), terminal_size=SIZE, run_before=ask_twice)
+
+
+def question(app: MailArchiveApp) -> str:
+    """What the question on top says, each of its parts as it was given to show, unwrapped."""
+    return "\n".join(str(part.content) for part in app.screen.query(Static))
+
+
+@pytest.mark.parametrize("bound", [True, False], ids=["g b", "none"])
+async def test_the_question_names_the_key_that_shows_the_vault_bin(
+    demo_mailbox: DemoMailbox, tmp_path: Path, bound: bool
+) -> None:
+    """The question, for one message and for a selection, names the key that shows the vault
+    bin, as the note after the removal does; once ``[keys]`` gives that key to another action,
+    which leaves the vault bin's action none, it names only mail-archive bin restore (#181)."""
+    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    if not bound:
+        add_keys(demo, 'go_to_sent = "g b"')
+    shows = "g b shows the vault bin, and " if bound else ""
+    app = app_on(demo)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await open_in_sidebar(pilot, app, "work", "INBOX")
+        await pilot.press("l")
+        await to_row(
+            pilot, app, lambda row: row.kind == SERVER and row.state.place is Place.IN_VAULT
+        )
+        await pilot.press("R")
+        await asked(pilot, app, ConfirmRemoval)
+        said = question(app)
+        assert "Remove this message from your vault?" in said
+        assert f"; until then, {shows}mail-archive bin restore puts it back." in said
+        assert ("shows the vault bin" in said) is bound
+        await pilot.press("escape")
+        await settle(pilot)
+
+        await choose(pilot, app, {Place.IN_VAULT: 2})
+        await pilot.press("R")
+        await asked(pilot, app, ConfirmRemoval)
+        said = question(app)
+        assert "Remove 2 messages from your vault?" in said
+        assert f"; until then, {shows}mail-archive bin restore puts " in said
+        assert ("shows the vault bin" in said) is bound
 
 
 def plan(loss: Loss = Loss.NONE, *, in_trash: bool = False, kept: bool = False) -> RemovalPlan:

@@ -27,8 +27,9 @@ done too.
    archived before ``vault.db`` kept it lacks (#157). Mail the user has removed from the vault
    is left out while the server still has it (#124): a selection of a folder, an account or a
    date range, and so anything automatic, skips it and reports how many it skipped
-   (:attr:`ArchivePlan.removed`), while one that names its messages by id, as ``e`` on a
-   message or a selection does, saves it again and drops the record of its removal.
+   (:attr:`ArchivePlan.removed`), and so does a Gmail label folder's, though it names its rows
+   by id; an archive by hand, as ``e`` on a message or a selection is, saves it again and drops
+   the record of its removal.
 2. :func:`run_archive` works through the pending items, folder by folder. It opens each folder
    with ``EXAMINE`` and skips the items whose UIDVALIDITY no longer matches, since their UIDs
    may now name other messages. Then, in batches of :data:`BATCH_SIZE` messages and at most
@@ -257,8 +258,9 @@ class ArchivePlan:
         matched: How many messages in the header cache the selection matched, whether in the
             vault already or not.
         removed: How many of those it left out because the user had removed them from the
-            vault and the server still has them (#124); always 0 for a selection that names
-            its messages by id, which saves them again.
+            vault and the server still has them (#124); always 0 for an archive by hand
+            (``by_hand``), which saves them again, but not for every selection by id: a Gmail
+            label folder's archive names its rows by id and isn't by hand.
         filled: How many vault rows it filled in from the header cache: what rebuild-index
             couldn't restore from the files, for messages already in the vault.
         filled_threads: How many Gmail vault rows it filled in only the X-GM-THRID of, which a

@@ -1,0 +1,5 @@
+- Fixed: Explorer's docs no longer give the List as why a retired account's mail is a group per message by conversation; it is a choice, kept on 2026-11-27 (#181)
+- Fixed: `ArchivePlan.removed` and the docs say it is 0 for an archive by hand, not for every selection by id, as a Gmail label folder's archive shows (#181)
+- Fixed: `mail-archive archive` names `mail-archive bin restore ID` as the way back for mail it skipped as removed, not archiving the message itself (#181)
+- Fixed: `mail-archive archive` with nothing to do says how much of what matched the vault holds when some of it was removed, as the TUI does (#181)
+- Changed: the "Remove from vault" question names the key that shows the vault bin, `g b`, as the note after the removal does (#181)

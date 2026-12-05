@@ -668,8 +668,9 @@ saved, and 130 when interrupted.
   overwritten, renamed or deleted, even when the server renumbers a folder (a UIDVALIDITY
   change).
 - **Mail you removed from your vault is left alone** while the server still has it: the archive
-  writes no file for it and says how many it skipped. Archiving the message itself saves it again
-  (see Mail you removed from your vault, below).
+  writes no file for it, says how many it skipped, and says that `mail-archive bin restore ID`
+  puts it back while the vault bin keeps it. In the TUI, archiving the message itself saves it
+  again (see Mail you removed from your vault, below).
 - **One file for the same bytes.** A message whose exact bytes a file of the account already
   holds, in any folder, gets no second file, as when another client moves or copies archived
   mail to another folder. It counts as archived, linked in `vault.db` to that file, which stays
