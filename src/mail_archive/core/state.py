@@ -357,8 +357,8 @@ _ANY_COPY_WITHOUT_IDENTITY = f"""EXISTS (
 
 def _server_copy_in_vault_provenance_first() -> str:
     """Build :data:`SERVER_IN_VAULT_PROVENANCE_FIRST`: provenance, identity, the journal, then
-    Message-ID, which only while :data:`_ANY_COPY_WITHOUT_IDENTITY` holds: any copy that way
-    finds is one it counts, so the two say the same."""
+    Message-ID, tested only while :data:`_ANY_COPY_WITHOUT_IDENTITY` holds, which any copy that
+    way finds makes true, so the guard changes no answer."""
     by_identity, by_provenance, by_journal, by_message_id = _server_copy_ways(
         "v.missing_since IS NULL"
     )

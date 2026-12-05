@@ -72,11 +72,12 @@ STARTUP_TARGET = 1.0
 
 #: The bound for Explorer's year level of a 100,000-message folder, read with every count of
 #: each year (#161). #11's target, 100 ms, was for the emails and unread alone, how many were in
-#: the vault following in a second read of about 120 ms in CI; the one read now costs about the
-#: two, the test of each server row for a vault copy being most of it. CI's bench job took a
-#: median of 176.5 ms in the All scope, p95 178.4 ms, on 2026-11-27, and #11's runs saw slow
+#: the vault following in a second read of about 120 ms in CI; the one read costs about the
+#: two, the test of each server row for a vault copy being most of it. Tested provenance first
+#: (#227), CI's bench job took a median of 164.2 ms in the All scope, p95 167.2 ms, on
+#: 2026-12-05, against 180.3 ms by the per-row form in the same run; #11's runs saw slow
 #: runners take up to about 1.9 times a typical one's, so the bound is twice that median.
-YEAR_LEVEL_TARGET = 0.350
+YEAR_LEVEL_TARGET = 0.330
 
 #: How many times the year level is timed in each scope, warm.
 YEAR_RUNS = 20
@@ -380,7 +381,7 @@ async def test_a_100000_message_folder_shows_its_explorer_year_level_with_every_
     (source,) = [
         folder.source for folder in listing.account_folders(cache, "work") if folder.source
     ]
-    explorers = explorer._LEVEL_IN_VAULT
+    provenance_first = explorer._LEVEL_IN_VAULT
     timings: dict[str, list[float]] = {}
     per_row: dict[str, list[float]] = {}
     for mode, level, count in ((Mode.DATE, "year level", YEAR_RUNS), (Mode.SENDER, "domains", 10)):
@@ -388,15 +389,17 @@ async def test_a_100000_message_folder_shows_its_explorer_year_level_with_every_
             name = f"{scope} scope, {level}"
             new = timings[name] = []
             old = per_row[name] = []
-            read_and_draw(cache, source, scope, mode, monkeypatch, explorers)  # Warm.
+            read_and_draw(cache, source, scope, mode, monkeypatch, provenance_first)  # Warm.
             for _ in range(count):
-                elapsed, found = read_and_draw(cache, source, scope, mode, monkeypatch, explorers)
+                elapsed, found = read_and_draw(
+                    cache, source, scope, mode, monkeypatch, provenance_first
+                )
                 new.append(elapsed)
                 elapsed, by_row = read_and_draw(
                     cache, source, scope, mode, monkeypatch, SERVER_IN_VAULT
                 )
                 old.append(elapsed)
-            monkeypatch.setattr(explorer, "_LEVEL_IN_VAULT", explorers)
+            monkeypatch.setattr(explorer, "_LEVEL_IN_VAULT", provenance_first)
             assert found == by_row, name
             if mode is Mode.DATE:
                 assert len(found) >= 4, scope  # The corpus spans four years.
