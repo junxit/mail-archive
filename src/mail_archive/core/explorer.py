@@ -23,8 +23,9 @@ of the same subject apart.
   domain is what follows an address's last ``@``; an address without one is under *(no
   domain)*, and mail without an address under *(no address)* there.
 - **Conversation**: the folder's conversations (#10), newest first, each with its messages in the
-  folder in the scope. A message without a thread yet is a conversation of its own, and so is
-  each of a retired account's (D7), as the List shows them.
+  folder in the scope. A message without a thread yet is a conversation of its own, as the List
+  shows it. So is each of a retired account's (D7), by a choice kept on 2026-11-27, though the
+  List gathers them into their conversations (#116).
 
 **Paths** name a group: its key at each level from the top, as text, so that they keep in
 ``cache.db``'s ``ui_state`` (D19, :class:`Position`): a year ``2026``, a month ``2026-10``, a day

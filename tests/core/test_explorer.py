@@ -614,11 +614,13 @@ def test_conversations_that_tie_page_by_their_keys(
 def test_a_retired_accounts_conversations_are_each_message_on_its_own(
     demo_mailbox: DemoMailbox, tmp_path: Path
 ) -> None:
-    """A retired account's folder lists each message on its own (D7), so by conversation each is
-    a group of one; its other modes count its copies as its List lists them."""
+    """By conversation, each message of a retired account's folder (D7) is a group of one, by a
+    choice kept on 2026-11-27, though the List gathers them into their conversations (#116); its
+    other modes count its copies as its List lists them, each on its own."""
     demo = copy_demo(demo_mailbox, tmp_path / "demo")
     retire_account(demo.vault_root, "work", host="imap.fennick.test", username="robin")
     path = demo.backends.data_dir / CACHE_FILE
+    gathered = 0
     with closing(connect_database(path, CACHE)) as cache:
         with attach_vault(cache, open_vault(demo.vault_root)):
             ((_, folders),) = listing.retired_folders(cache)
@@ -633,9 +635,12 @@ def test_a_retired_accounts_conversations_are_each_message_on_its_own(
                     f"v{row.id}" for row in rows
                 )
                 assert all(shown(group)[0] == 1 for group in conversations)
+                listed_as = listing.size(cache, source, Scope.ALL, conversations=True)
+                gathered += len(rows) - listed_as.rows
                 years = walk(cache, source, Scope.ALL, Mode.DATE, days=False, tz=UTC)
                 assert sum(g.counts.emails for g in years if len(g.path) == 1) == len(rows)
                 assert explorer.groups(cache, source, Scope.SERVER, Mode.DATE, tz=UTC) == []
+    assert gathered > 0, "the List gathers some of them into conversations"
 
 
 def test_a_group_lists_each_message_on_its_own(

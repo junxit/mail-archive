@@ -415,9 +415,10 @@ mail-archive/
   the account, the folder's levels, UIDVALIDITY, UID and `X-GM-MSGID`, under the id of the bin
   entry, which groups the copies of one removal. No archive saves those copies again while the
   server has them (§5.6), and the records outlive the purge of the entry, so mail removed long
-  ago isn't saved again either. They go when the message comes back: an archive that names its
-  messages by id saves it again and drops every record of that removal, as restoring the entry
-  does.
+  ago isn't saved again either. They go when the message comes back: an archive by hand, of
+  messages the user chose by id, saves it again and drops every record of that removal, as
+  restoring the entry does. A Gmail label folder's archive names its rows by id too, but isn't
+  by hand, so it skips them as any folder's archive does.
 - **`cache.db` is disposable.** A re-sync and re-index rebuild it, the same way gmail-archiver's
   index works.
 - **File names follow MailVault's style:** a Maildir info suffix, then `.eml`
@@ -1072,9 +1073,11 @@ a done item of an earlier job, isn't fetched. Nor is mail the user has removed f
 while the server still has it (#124): the selection skips the copies `removed_mail` records
 (§5.3) and says how many (`ArchivePlan.removed`), and a job a crash left active has its pending
 items for them skipped as it is rolled forward, so no archive of a folder, of an account or of a
-date range, and nothing automatic, writes a file for them. An archive that names its messages by
-id archives by hand, so it takes them: the records of their removals go first, every copy each
-removed file stood for, and the planning then treats them as any other mail. Skipped mail gets
+date range, and nothing automatic, writes a file for them. An archive by hand, of messages the
+user chose by id, takes them: the records of their removals go first, every copy each removed
+file stood for, and the planning then treats them as any other mail. A Gmail label folder's
+archive names its rows by id too, but isn't by hand (`start_archive(by_hand=False)`), so it
+skips them as any folder's archive does. Skipped mail gets
 no file, and so no vault copy verified in the job, so #14's delete steps leave it on the server
 (invariant 1 below). Bytes already anywhere in the account's vault
 count as archived (#90): a fetched message whose sha256 is that of a file of the account, in
@@ -1743,8 +1746,9 @@ nothing on the server.
 - **Groupings** (`b`): by Date, years, then months, and with `d` days, by INTERNALDATE in the local
   time zone (D18), newest first, mail without one in a group of its own last; by Sender, domains,
   what follows an address's last `@`, then addresses, as `normalize_address()` wrote them (#3),
-  the most mail first; by Conversation (#10), newest first, a message without a thread yet, and
-  each of a retired account's (D7), on its own, as the List shows them.
+  the most mail first; by Conversation (#10), newest first, a message without a thread yet on its
+  own, as the List shows it, and each of a retired account's (D7) on its own too, by a choice
+  kept on 2026-11-27, though the List gathers them into their conversations (#116).
 - **Counts** come from set-based SQL, never from loading a level's rows: a statement per side, by
   ranges of the folder's index by date for dates. For dates, the years run from the first to the
   last INTERNALDATE of the rows the level lists, and the statement reads the groups' ranges from

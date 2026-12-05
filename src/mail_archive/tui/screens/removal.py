@@ -3,9 +3,10 @@ the second confirmation it takes.
 
 Both are :class:`~mail_archive.tui.screens.Confirmation` screens, so ``Enter`` says yes only once
 what they show can have been read; ``Esc`` and ``q`` say no. The first, :class:`ConfirmRemoval`,
-names the message, says that its file goes to the vault bin and for how long, how many folders a
-file that holds several copies holds it for (D2), whether the server keeps a copy, and that
-archives of its folders then skip it while the server has it, until the message itself is
+names the message, says that its file goes to the vault bin and for how long, and what puts it
+back, with the key that shows the bin, as the note after the removal does (#181); how many
+folders a file that holds several copies holds it for (D2); whether the server keeps a copy; and
+that archives of its folders then skip it while the server has it, until the message itself is
 archived (#124). The second, :class:`ConfirmLastCopy`, comes only when the message is, or may
 be, the last copy anywhere (:attr:`~mail_archive.core.removal.RemovalPlan.asks_twice`), and
 names it so.
@@ -74,10 +75,18 @@ def _conversation(removal: Removals) -> Static | None:
     return Static(Text(subject(row.subject), style="bold"), classes="removal-message")
 
 
+def _shows(removal: Removal | Removals) -> str:
+    """Name the key that shows the vault bin, as the note after the removal does (#181), to
+    begin a clause, such as ``g b shows the vault bin, and``; nothing when ``[keys]`` has left
+    the action none."""
+    return f"{removal.bin_key} shows the vault bin, and " if removal.bin_key else ""
+
+
 def _many(removal: Removals) -> list[str]:
     """What happens to several messages removed at once (#129): where their files go, and for
-    how long; what is passed over; what else the files hold; what the server keeps, Trash
-    included (#220); what archives then skip; what stays; and whether it asks again.
+    how long, and what shows and puts them back; what is passed over; what else the files hold;
+    what the server keeps, Trash included (#220); what archives then skip; what stays; and
+    whether it asks again.
 
     Args:
         removal: The removal.
@@ -98,7 +107,7 @@ def _many(removal: Removals) -> list[str]:
         else f"{whose} {files:,} files go to the vault bin, where they wait {days} before they "
         "are purged"
     )
-    lines = [f"{goes}; until then, mail-archive bin restore {puts}."]
+    lines = [f"{goes}; until then, {_shows(removal)}mail-archive bin restore {puts}."]
     if removal.passed_over:
         other = count(removal.passed_over, "other message")
         of = "of this conversation" if removal.conversation is not None else "chosen"
@@ -216,7 +225,8 @@ class ConfirmRemoval(Confirmation[bool]):
             yield Static(Text("enter remove · esc cancel", style="dim"), classes="removal-keys")
 
     def _what_happens(self) -> Text:
-        """Where its files go, for how long, what else they hold, and what the server keeps."""
+        """Where its files go, for how long, what shows and puts them back, what else they hold,
+        and what the server keeps."""
         if isinstance(self.removal, Removals):
             return Text("\n".join(_many(self.removal)))
         plan, days = self.removal.plan, count(self.removal.days, "day")
@@ -228,7 +238,7 @@ class ConfirmRemoval(Confirmation[bool]):
                 else f"Its {files} files go to the vault bin, where they wait {days} before "
                 "they are purged"
             )
-            + "; until then, mail-archive bin restore puts it back."
+            + f"; until then, {_shows(self.removal)}mail-archive bin restore puts it back."
         ]
         if len(plan.folders) > 1:
             which = "this file" if files == 1 else "these files"

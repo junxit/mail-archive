@@ -1769,9 +1769,15 @@ def _conversation_line(conversation: Gathered, account_width: int) -> str:
 def _nothing_to_archive(account: str, matched: int, *, selected: bool, removed: int = 0) -> str:
     """Say why an archive found nothing to do: no mail matched, the vault holds what matched, or
     what matched is mail removed from the vault, which :func:`_report_removed` then explains
-    (#124)."""
-    if removed:
-        return f"Nothing to archive from {account}."  # _report_removed() says what it skipped.
+    (#124); with some of each, how much of it the vault holds, as the TUI's note says (#181)."""
+    if removed:  # _report_removed() says what it skipped.
+        if matched <= removed:
+            return f"Nothing to archive from {account}."
+        what = "that match" if selected else "that the last sync found there"
+        return (
+            f"Nothing to archive from {account}: the vault already holds {matched - removed:,} "
+            f"of the {matched:,} messages {what}."
+        )
     if not matched:
         what = "no mail that matches" if selected else "no mail there"
         return f"Nothing to archive from {account}: the last sync found {what}."
@@ -1785,12 +1791,13 @@ def _nothing_to_archive(account: str, matched: int, *, selected: bool, removed: 
 
 
 def _report_removed(removed: int) -> None:
-    """Say how much mail an archive left out because it was removed from the vault (#124)."""
+    """Say how much mail an archive left out because it was removed from the vault (#124), and
+    the command line's way back while the vault bin keeps it, as ``bin list`` names it (#181)."""
     if removed:
-        noun = "message" if removed == 1 else "messages"
+        noun, them, puts = ("message", "it", "it") if removed == 1 else ("messages", "them", "one")
         print(
             f"  Skipped {removed:,} {noun} you removed from your vault, which the server still "
-            "has; archiving the message itself saves it again."
+            f"has; while the vault bin keeps {them}, mail-archive bin restore ID puts {puts} back."
         )
 
 
