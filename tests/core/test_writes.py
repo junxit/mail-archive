@@ -523,17 +523,24 @@ def test_a_flag_the_message_has_already_is_refused_as_the_list_being_out_of_date
     assert files(vault) == before
 
 
+@pytest.mark.parametrize("added", [True, False], ids=["a flag added", "a flag taken away"])
 def test_a_change_another_client_takes_back_before_the_fetch_is_refused(
-    cache: sqlite3.Connection, server: FakeImapServer, writer: FakeWritableImapSession
+    cache: sqlite3.Connection, server: FakeImapServer, writer: FakeWritableImapSession, added: bool
 ) -> None:
-    """The store set \\Seen, and another client took it away again before the fetch. The fetch
-    shows a new MODSEQ, but not the change, so the change isn't on the message, and nothing is
-    written down."""
+    """The store set \\Seen, or took it away, and another client changed it back before the
+    fetch. The fetch shows a new MODSEQ, but not the change, so the change isn't on the
+    message, and nothing is written down."""
+    had = set() if added else {"\\Seen"}
+    server.set_flags("INBOX", 1, had)
+    sync(server, cache)
     server.silent_fetch = False
-    server.before("fetch_flags", lambda: server.set_flags("INBOX", 1, []))
+    server.before("fetch_flags", lambda: server.set_flags("INBOX", 1, had))
     with pytest.raises(WriteRefused, match="shows no change to it"):
-        change_flags(writer, cache, copies(cache), add={"\\Seen"})
-    assert flags_in_cache(cache, 1) == frozenset()
+        if added:
+            change_flags(writer, cache, copies(cache), add={"\\Seen"})
+        else:
+            change_flags(writer, cache, copies(cache), remove={"\\Seen"})
+    assert flags_in_cache(cache, 1) == had
 
 
 def test_a_fetch_writes_down_the_flags_the_server_shows(
