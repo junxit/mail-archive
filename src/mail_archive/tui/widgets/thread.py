@@ -782,6 +782,28 @@ class ThreadView(Vertical):
         card.mark(True)
         return card
 
+    def make_current(self, place: int) -> None:
+        """Make a message current, as :meth:`step` does, but show no card for it: its card, if
+        shown, is marked, and the card current until then unmarked, each line drawn again with
+        nothing laid out (#133, #222); a message with no card shown has it marked once
+        :meth:`show`, :meth:`around` or :meth:`extend` shows it, as each marks the current
+        message's card. ``Home`` and ``End`` in the reader make the first message current or the
+        last this way, and their move shows its card (#281).
+
+        Args:
+            place: The message's place among the rows; nothing changes for a place that has
+                no message.
+        """
+        if not 0 <= place < len(self.rows):
+            return
+        old = self.current_card
+        self.current = place
+        card = self.current_card
+        if old is not None and old is not card:
+            old.mark(False)
+        if card is not None:
+            card.mark(True)
+
 
 class Span(NamedTuple):
     """Where the view is among a long conversation's messages, as its scroll bar shows it

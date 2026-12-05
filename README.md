@@ -245,16 +245,17 @@ The TUI:
     with `thread_order = "newest"` (under Configuration), each with where it lives, who wrote
     it, when and the folder it is in, and its text with quotes and signature folded. The
     message its row stands for, its newest in the folder, is marked `▶`, and the reader opens
-    there; in the reader, `j` and `k` mark the next or the one before, and past the last, `j`
-    goes on to the next row. The links, attachments, source and folds keys act on the marked
-    message. Opening and closing folds, or messages arriving as they open, never moves the
-    text you are reading. A long conversation shows the messages near the one you are
-    reading, and more as you scroll or step toward them; a line above and below says how
-    many more there are. Its scroll bar stands for all of its messages: drag the thumb, or
+    there; in the reader, `j` and `k` mark the next or the one before, `home` and `end` the
+    first or the last, and past the last, `j` goes on to the next row. The links,
+    attachments, source and folds keys act on the marked message, and so do the keys that
+    change it on the server. Opening and closing folds, or messages arriving as they open,
+    never moves the text you are reading. A long conversation shows the messages near the one
+    you are reading, and more as you scroll or step toward them; a line above and below says
+    how many more there are. Its scroll bar stands for all of its messages: drag the thumb, or
     click the bar, to go straight to the messages at that place; in the reader, `home` and
-    `end` go straight to its first message and its last. The folds you open stay open
-    while the conversation shows, however far you go from them; it opens afresh with them
-    closed.
+    `end` go straight to its first message or its last, and mark it. The folds you open stay
+    open while the conversation shows, however far you go from them; it opens afresh with
+    them closed.
   - Every string from the mail is shown as plain text: escape sequences and control characters
     can't recolor or move anything in your terminal.
 - **The scope switch** (`z`) picks which of a folder's messages show: **All**, each once;

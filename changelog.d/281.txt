@@ -1,0 +1,5 @@
+- Changed: `Home` and `End` in a conversation make its first or last message current, as a `j` or `k` step to it would (#281)
+- Fixed: `Home` and `End` in a conversation that fits in the reader no longer move the list's cursor, leaving the conversation (#281)
+- Fixed: a `j` or `k` step pressed before the move of `Home`, `End` or a scroll bar drag is made keeps its card in view (#281)
+- Added: Pilot tests cover `Home` and `End` making the message current in conversations of 300, 10 and 2 messages, and a step before their move (#281)
+- Changed: docs/PLAN.md §6.1, README.md and the reader's and thread view's docstrings say that `Home` and `End` make the message current (#281)

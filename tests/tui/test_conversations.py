@@ -26,11 +26,12 @@ from mail_archive.core.sync import sync_account
 from mail_archive.core.vault import open_vault
 from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.demo.mailbox import DemoMailbox, MemoryPasswords
+from mail_archive.tui import writing
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.widgets.body import FoldView
 from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.widgets.reader import ReaderPane
-from mail_archive.tui.widgets.thread import MessageCard, ThreadView
+from mail_archive.tui.widgets.thread import CardLine, MessageCard, ThreadView
 from tests.archiving import archive
 from tests.core.test_conversations import Unreadable, note, unreadable
 from tests.core.test_jobs import leave_gmail
@@ -122,11 +123,12 @@ def made_backends(root: Path, server: FakeImapServer, *, order: str = "oldest") 
     return backends
 
 
-def garden_server() -> FakeImapServer:
-    """The fake server with the made mailbox: the conversation, and two messages on their own."""
+def garden_server(length: int = LENGTH) -> FakeImapServer:
+    """The fake server with the made mailbox: the conversation, of :data:`LENGTH` messages or
+    as many of its first as given, and two messages on their own."""
     server = FakeImapServer()
     server.add_folder("Sent", special_use="\\Sent")
-    for number in range(LENGTH):
+    for number in range(length):
         folder = "Sent" if number % 3 == 2 else "INBOX"
         flags = {"\\Seen"} if folder == "Sent" else set()
         server.add_message(
@@ -318,6 +320,114 @@ async def test_j_past_the_last_message_goes_on_to_the_next_row(garden: Backends)
         await pilot.press("j", "j")
         await settle(pilot, seconds=30)
         assert messages.cursor == 1 and not reader.in_conversation
+
+
+def starred(server: FakeImapServer) -> list[str]:
+    """The Message-IDs of the messages starred on the fake server, in INBOX and Sent."""
+    found: list[str] = []
+    with server.connect() as session:
+        for folder in ("INBOX", "Sent"):
+            session.examine(folder)
+            rows = session.fetch_headers(session.search_all_uids())
+            found += [row.message_id or "" for row in rows if "\\Flagged" in row.flags]
+    return found
+
+
+def current_is(app: MailArchiveApp, place: int, number: int) -> None:
+    """Check that the reader's keys act on the message at a place in the thread view, the made
+    conversation's message of a number: it is current, its card the only one marked, and drawn
+    so; the banner says where it lives, the oldest, number 0, in your vault and the others
+    not; and its body is the one the links, attachments and source keys read."""
+    reader = app.query_one(ReaderPane)
+    view = reader.query_one(ThreadView)
+    shown = cards(app)
+    mark = view.glyphs.cursor
+    drawn = [card.query_one(CardLine).render().plain.startswith(mark) for card in shown]
+    assert reader.current is view.rows[place] is shown[place].row, place
+    assert [card.current for card in shown] == drawn == [card is shown[place] for card in shown]
+    banner = str(reader.query_one("#reader-banner", Static).content)
+    assert ("In your vault" in banner) is (number == 0), banner
+    loaded = reader.loaded
+    assert loaded is not None and f"<garden-{number}@example.com>".encode() in loaded.opened.raw
+
+
+@pytest.mark.parametrize(
+    ("length", "order"),
+    [(10, "oldest"), (2, "newest")],
+    ids=["10 messages, oldest first", "2 that fit in the view, newest first"],
+)
+async def test_home_and_end_make_a_short_conversations_first_and_last_message_current(
+    tmp_path: Path, length: int, order: str
+) -> None:
+    """In a conversation of 21 messages or fewer, each with a card, Home in the reader makes
+    its first message current, in the order the thread view shows them, and End its last, as a
+    step to it would (#281): its card marked, the banner and the keys on it, the write keys too,
+    as s stars it on the server. Then j steps to the second message, and after End, k to the
+    one before the last; past either end, j and k move the list's cursor, as they did. A
+    conversation that fits in the view, which can't scroll, keeps Home and End too, rather than
+    pass them on to the list, whose cursor they took to its first row or its last."""
+    server = garden_server(length)
+    server.add_message("INBOX", single(2), internal_date=START + timedelta(days=30))  # Row 0.
+    backends = made_backends(tmp_path / "short", server, order=order)
+    vault = open_vault(backends.default_vault, create=True, check_mounts=False)
+    with closing(connect(backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        with closing(vault.open_db()) as vault_db:  # The oldest message, and the two notes.
+            oldest = {"before": START + timedelta(minutes=30)}
+            assert archive(server, cache, vault, vault_db, "work", select=oldest) is not None
+    numbers = list(range(length)) if order == "oldest" else list(reversed(range(length)))
+    app = app_of(backends)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        messages, reader = app.query_one(MessageList), app.query_one(ReaderPane)
+        messages.move_to(1)
+        await settle(pilot, seconds=30)
+        assert reader.in_conversation and len(cards(app)) == length
+        assert (reader.max_scroll_y > 0) is (length > 2)
+        await pilot.press("l", "home")
+        await settle(pilot)
+        current_is(app, 0, numbers[0])
+        assert reader.scroll_y == 0 and messages.cursor == 1
+        await pilot.press("s")
+        await until(pilot, lambda: writing.KIND not in app.jobs, "the star")
+        await settle(pilot, seconds=30)
+        assert starred(server) == [f"<garden-{numbers[0]}@example.com>"]
+        await pilot.press("j")
+        await settle(pilot)
+        current_is(app, 1, numbers[1])
+        await pilot.press("end")
+        await settle(pilot)
+        current_is(app, length - 1, numbers[-1])
+        assert reader.scroll_y == reader.max_scroll_y and messages.cursor == 1
+        await pilot.press("k")
+        await settle(pilot)
+        current_is(app, length - 2, numbers[-2])
+        await pilot.press("end", "j")  # Past the last: the list's next row, as before.
+        await settle(pilot, seconds=30)
+        assert messages.cursor == 2 and not reader.in_conversation
+        messages.move_to(1)
+        await settle(pilot, seconds=30)
+        await pilot.press("l", "home", "k")  # Past the first: the row above it.
+        await settle(pilot, seconds=30)
+        assert messages.cursor == 0 and not reader.in_conversation
+
+
+async def test_a_step_before_homes_move_is_made_holds_its_card_in_view(garden: Backends) -> None:
+    """Home, then j in the same frame, before Home's one move to the top of the conversation of
+    50 messages is made (#222): j steps from the first message, which Home made current, to the
+    second, and holds its card at the top of the view, as a step does, rather than have Home's
+    move, made after it, take the view back to the top (#281)."""
+    app = app_of(garden)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        reader = app.query_one(ReaderPane)
+        view = reader.query_one(ThreadView)
+        assert len(view.rows) == LENGTH and view.current == LENGTH - 1
+        reader.action_scroll_home()
+        assert reader.step(1)
+        await settle(pilot)
+        card = view.current_card
+        assert view.current == 1 and card is not None and reader.current is card.row
+        assert offset_in_view(app, card) == 0 and reader.scroll_y > 0
 
 
 async def test_the_thread_view_can_run_newest_first(tmp_path: Path) -> None:

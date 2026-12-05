@@ -3,7 +3,7 @@ message of a long conversation, though the view shows cards only for those near 
 (#114). Its thumb's size is the share of the messages in view, and its place is where they are
 among them; dragged, or clicked, it takes the view to the messages at that place in one move,
 with no more cards shown than #114 allows. ``Home`` and ``End`` in the reader go to the
-conversation's ends in one move too (#222).
+conversation's ends in one move too (#222), and make the message there current (#281).
 
 The mailbox is #114's (:mod:`tests.tui.test_long_conversations`): a note on its own, newest, and
 conversations of 300 and 100 messages, whose cards are all as tall.
@@ -568,21 +568,35 @@ async def test_j_steps_and_scrolls_draw_the_bar_from_the_cards_in_view(
         assert steps <= 6 and count[0] <= 6, (steps, count[0])
 
 
+def keys_on(app: MailArchiveApp, place: int) -> None:
+    """Check that the reader's keys act on the conversation's message at a place: it is current,
+    its card the only one marked (:func:`current_card`), and its body is the one the links,
+    attachments and source keys read, the harbor conversation's message of that number."""
+    current_card(app, place)
+    loaded = app.query_one(ReaderPane).loaded
+    assert loaded is not None and f"<harbor-{place}@example.com>".encode() in loaded.opened.raw
+
+
 async def test_home_and_end_in_the_reader_go_to_the_first_and_last_message_in_one_move(
     long_mailbox: Backends, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """With the reader focused on the conversation of 300 messages, opened at its newest, Home
     takes the view to its first message's card in one move, as dragging the thumb to the top
     does: the cards around it shown at once in place of those before, none a few at a time, and
-    every frame drawn since at the top. End takes it back to the last message's card, as far
-    down as the view goes, in one move too; neither shows more cards than #114 allows, nor takes
-    a callback of the UI thread's over 50 ms (#29's bound). With the list focused, they still
-    move its cursor to its first row and its last (#222)."""
+    every frame drawn since at the top. It makes the first message current too, as a step to it
+    would (#281): its card the one marked, and the keys on it; so j then steps to the second,
+    rather than past the newest to the list's next row. End takes the view back to the last
+    message's card, as far down as the view goes, in one move too, and makes it current, so that
+    k steps to the one before it. Neither shows more cards than #114 allows, nor takes a
+    callback of the UI thread's over 50 ms (#29's bound). With the list focused, they still move
+    its cursor to its first row and its last (#222)."""
     app = app_of(long_mailbox)
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot, seconds=30)
-        await opened(pilot, conversation_at(app, LONG))
+        long = conversation_at(app, LONG)
+        await opened(pilot, long)
         reader, view = app.query_one(ReaderPane), thread_view(app)
+        messages = app.query_one(MessageList)
         await pilot.press("l")
         await settle(pilot)
         assert app.focused is reader
@@ -596,6 +610,11 @@ async def test_home_and_end_in_the_reader_go_to_the_first_and_last_message_in_on
             assert "Message 0 of the harbor plans." in "\n".join(screen_text(app))
             assert shows == [1] and extends == [0]
             assert {frame for frame in drawn if frame != newest} == {(0, 0, SHOWN_CARDS)}, drawn
+            keys_on(app, 0)
+            await stepped(app, "j", 1)
+            await settle(pilot)
+            keys_on(app, 1)
+            assert messages.cursor == long
             drawn.clear()
             await pilot.press("end")
             await settle(pilot)
@@ -608,7 +627,11 @@ async def test_home_and_end_in_the_reader_go_to_the_first_and_last_message_in_on
         since = [frame for frame in drawn if frame[1] != 0]
         assert since[-1] == newest == (end, LONG - SHOWN_CARDS, SHOWN_CARDS), drawn
         assert all(frame[1:] == newest[1:] and end - 3 <= frame[0] for frame in since), drawn
-        messages = app.query_one(MessageList)
+        keys_on(app, LONG - 1)
+        await stepped(app, "k", LONG - 2)
+        await settle(pilot)
+        keys_on(app, LONG - 2)
+        assert messages.cursor == long
         await pilot.press("h", "end")
         await settle(pilot)
         assert app.focused is messages and messages.cursor == messages.rows - 1

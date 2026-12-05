@@ -24,11 +24,12 @@ user confirms, and never over a file (:mod:`~mail_archive.tui.screens.attachment
 (:mod:`~mail_archive.tui.widgets.thread`) in place of one message: every message of it, as the
 list's row counts them, oldest first or newest first as the config says (``thread_order``),
 each filled in as the app opens it. The message the row stands for is current at first, and
-the reader scrolls to it; ``j`` and ``k`` here make the next or the one before current, and the
-banner, the keys for links, attachments and the source, and ``Enter`` and ``space``, which open
-or close its folds, all act on it. Whatever opens or closes, or arrives, the text in view stays
-where it is (:meth:`ReaderPane.keep_place`). A long conversation has cards only for the
-messages near what is in view, and more are shown as the view nears either end of them (#114).
+the reader scrolls to it; ``j`` and ``k`` here make the next or the one before current,
+``Home`` and ``End`` the first or the last (#281), and the banner, the keys for links,
+attachments and the source, and ``Enter`` and ``space``, which open or close its folds, all act
+on it. Whatever opens or closes, or arrives, the text in view stays where it is
+(:meth:`ReaderPane.keep_place`). A long conversation has cards only for the messages near what
+is in view, and more are shown as the view nears either end of them (#114).
 A ``j`` or ``k`` step shows and hides the cards that scrolling to its message would, and
 scrolls there, in the frame that draws the step, so that it lays the cards out once at most
 (#133); a ``k`` step finds the card above the current one, out of view, from the card below
@@ -55,6 +56,7 @@ from typing import Any
 
 from rich.style import Style
 from rich.text import Text
+from textual.actions import SkipAction
 from textual.containers import VerticalScroll
 from textual.geometry import Size
 from textual.scrollbar import ScrollBar
@@ -567,6 +569,9 @@ class ReaderPane(VerticalScroll):
         card = view.step(delta)
         if card is None:
             return False
+        # A move of the view still to be made, as Home's or a drag's, would take the view from
+        # the card the step holds: the step came after it, so it goes in the move's place (#281).
+        self._target = None
         moved = (view.first, len(view.cards)) != shown
         y = None if moved else self._card_top(view, card)
         if y is not None:
@@ -989,22 +994,54 @@ class ReaderPane(VerticalScroll):
         return top + view.styles.gutter.top + region.y, region.height + card.styles.margin.bottom
 
     def action_scroll_home(self) -> None:
-        """``Home``: in a long conversation, whose scroll bar stands for its messages, go to its
-        first message's card in one move, as dragging the bar's thumb to its top does (#222);
-        else scroll to the top, as Textual's own ``Home`` does."""
-        if self._span() is None:
-            super().action_scroll_home()
-        else:
-            self._go_to(0.0)
+        """``Home``: in a conversation, make its first message current and go to the top
+        (:meth:`_go_to_end`); else scroll to the top, as Textual's own ``Home`` does."""
+        self._go_to_end(last=False)
 
     def action_scroll_end(self) -> None:
-        """``End``: in a long conversation, go to its last message's card in one move, as
-        dragging the bar's thumb to its bottom does (#222); else scroll to the end, as
-        Textual's own ``End`` does."""
-        if self._span() is None:
-            super().action_scroll_end()
-        else:
-            self._go_to(1.0)
+        """``End``: in a conversation, make its last message current and go to the end
+        (:meth:`_go_to_end`); else scroll to the end, as Textual's own ``End`` does."""
+        self._go_to_end(last=True)
+
+    def _go_to_end(self, *, last: bool) -> None:
+        """Make a conversation's first message current, or its last, in the order the view shows
+        them, as a step to it would: its card marked, and the banner and the keys on it (#281).
+        Then take the view to that end: in a long conversation, whose scroll bar stands for its
+        messages, to the message's card in one move, as dragging the bar's thumb to that end
+        does (#222), which shows the card; else as Textual's own ``Home`` and ``End`` scroll,
+        for one message too. Where the pane can't scroll, Textual's leave the key to the list,
+        whose cursor it moves: one message does so still, but a conversation keeps the key, so
+        that it doesn't leave the conversation.
+
+        Nothing holds the view there, as nothing holds it after a drag of the bar (#165). A
+        step holds its card's top at the top of the view (:meth:`_scroll_to_card`), and a read
+        of the mail takes the view back there; ``Home`` goes to the top of the pane, with the
+        banner and headers above the first card, and ``End`` to the end of the last card, so a
+        hold would move the view at the next read of the mail. The message made current is in
+        view at either end, and a read of the mail keeps what is in view.
+
+        Args:
+            last: Go to the last message; else to the first.
+        """
+        view = self._thread_view
+        conversation = self.in_conversation
+        if conversation and view is not None and view.rows:
+            view.make_current(len(view.rows) - 1 if last else 0)
+            self.current = view.rows[view.current]
+            self._current_opened()
+            self._draw_banner()
+            self._held = self._anchor = None  # Not a step's card, nor a place to put back.
+        if self._span() is not None:
+            self._go_to(1.0 if last else 0.0)
+            return
+        try:
+            if last:
+                super().action_scroll_end()
+            else:
+                super().action_scroll_home()
+        except SkipAction:
+            if not conversation:
+                raise
 
     def _go_to(self, ratio: float) -> None:
         """Take the view to a place along a long conversation, as its scroll bar's thumb is
