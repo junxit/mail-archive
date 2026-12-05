@@ -23,11 +23,15 @@ needs a test of its own, in three parts:
     :data:`READ_ONLY`: those sync, archive, the watchers and the foreground connection run in,
     and those that choose their sessions' openers. Identifiers, attributes, definitions,
     parameters, keywords, imports and string literals count, and so does a string built from
-    literals alone, with ``+``, an f-string or a literal's ``join``, since ``getattr`` can reach
-    a name through one;
-  - in those modules, a ``getattr``, ``operator.attrgetter`` or ``operator.methodcaller`` whose
-    name is built from anything else, or that is handed on rather than called, as in
-    ``partial(getattr, session)``;
+    literals alone, with ``+``, an f-string or a literal's ``join``, read as the I/O scan reads
+    one (``network_scan.folded``), since a lookup can reach a name through one;
+  - in those modules, a lookup whose name is built from anything else, or that is handed on
+    rather than called, as in ``partial(getattr, session)``: ``getattr``,
+    ``operator.attrgetter`` and ``methodcaller``, ``inspect.getattr_static``, and
+    ``__getattribute__`` or ``__getattr__``, bound or not. An object's namespace, ``vars(x)`` or
+    ``x.__dict__``, fails when read by such a key, or put to any use but reading one key, which
+    hands it on, as in ``vars(x).get(name)``. A lookup by a name that leads to another lookup or
+    to a namespace, such as ``getattr(x, "__dict__")``, hands that one on too;
   - anywhere under ``src/``, an argument that reaches a name in :data:`WRITABLE`, or a lookup
     like those, in a call that starts sync, archive or a watcher (:data:`ENTRIES`). An argument
     reaches what it names; what each of those names is bound to where it is used, in its
@@ -48,10 +52,11 @@ argument reaches, it follows no parameter of a function, no attribute other than
 class attribute through ``self`` or ``cls``, nothing put into a container after it was made,
 and no function of another module: a writable session that comes that way passes it, and is
 refused at run time instead; a hook that comes that way passes, unless its own module is in
-:data:`READ_ONLY`, or the tests by value catch it. It misses names
-built at run time other than for the three lookups: ``vars(x)[name]``, ``x.__dict__[name]``,
-``__getattribute__`` and ``inspect.getattr_static``. Code it can't read at all, such as
-``exec``, is the I/O scan's to refuse.
+:data:`READ_ONLY`, or the tests by value catch it. A name built at run time fails in each
+lookup and namespace above, ``vars(x)[name]``, ``x.__dict__[name]``, ``__getattribute__``,
+``__getattr__`` and ``inspect.getattr_static`` among them since #235, but it passes as a key of
+a container of an object's attributes found by value, such as ``dict(inspect.getmembers(x))``.
+Code it can't read at all, such as ``exec``, is the I/O scan's to refuse.
 """
 
 import argparse
@@ -93,6 +98,7 @@ from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.demo.mailbox import DemoMailbox
 from tests.archiving import ACCOUNT, sync, vault_files
 from tests.conftest import DEMO_SEED
+from tests.core.network_scan import folded
 from tests.core.test_live import watching
 from tests.core.test_state import Mailbox, letter
 from tests.messages import note
@@ -146,8 +152,22 @@ ENTRIES = frozenset(
     {"sync_account", "link_by_bytes", "start_archive", "run_archive", "AccountWatcher", "lend"}
 )
 
-#: The functions that look an attribute up by a name they are given.
-LOOKUPS = frozenset({"getattr", "attrgetter", "methodcaller"})
+#: The functions that look an attribute up by a name they are given: the built-in, operator's,
+#: inspect's and an object's own; and ``vars``, whose namespace's keys are names.
+LOOKUPS = frozenset(
+    {
+        "getattr",
+        "attrgetter",
+        "methodcaller",
+        "getattr_static",
+        "__getattribute__",
+        "__getattr__",
+        "vars",
+    }
+)
+
+#: What a name looked up can lead to that looks names up in turn: a lookup, or a namespace.
+LOOKS_UP = LOOKUPS | {"__dict__"}
 
 #: What a finding of each rule says.
 RULES = {
@@ -328,9 +348,9 @@ class _Module:
             case ast.ImportFrom(module=str() as module):
                 return set(module.split("."))
             case ast.Call(func=func, args=args) if self.lookup(func) == "attrgetter":
-                return {part for arg in args if (text := _folded(arg)) for part in text.split(".")}
+                return {part for arg in args if (text := folded(arg)) for part in text.split(".")}
             case ast.Constant() | ast.BinOp() | ast.JoinedStr() | ast.Call():
-                text = _folded(node)
+                text = folded(node)
                 return set() if text is None else {text}
         return set()
 
@@ -343,13 +363,29 @@ class _Module:
                 return name
         return None
 
+    def namespace(self, node: ast.AST) -> str | None:
+        """The namespace a node is, whose keys are an object's attributes' names: a call of
+        ``vars``, under any name the module imports it as, or an object's ``__dict__``."""
+        match node:
+            case ast.Call(func=func) if self.lookup(func) == "vars":
+                return "vars"
+            case ast.Attribute(attr="__dict__"):
+                return "__dict__"
+        return None
+
     def computed(self, node: ast.AST) -> str | None:
         """The lookup a node makes by a name the scan can't read: a call of one whose name isn't
-        built from string literals alone, or one handed on rather than called.
+        built from string literals alone, or one handed on rather than called; or an object's
+        namespace read by such a key, or put to any use but reading one key, which hands it on.
 
         Returns:
-            ``"getattr"``, ``"attrgetter"`` or ``"methodcaller"``; None for any other node.
+            One of :data:`LOOKUPS`, or ``"__dict__"``; None for any other node.
         """
+        if (namespace := self.namespace(node)) is not None:
+            item = self.parent.get(node)
+            if isinstance(item, ast.Subscript) and item.value is node:
+                return None if _readable_name(item.slice) else namespace
+            return namespace
         if isinstance(node, ast.Call) and (lookup := self.lookup(node.func)) is not None:
             return None if _readable(lookup, node) else lookup
         lookup = self.lookup(node)
@@ -463,41 +499,12 @@ class _Module:
         return Finding(self.path, getattr(node, "lineno", 0), rule, name, ".".join(names[::-1]))
 
 
-def _folded(node: ast.AST) -> str | None:
-    """The string an expression builds from string literals alone: a literal, ``+`` of two, an
-    f-string of them, or a literal's ``join`` of a list or tuple of them.
-
-    Returns:
-        The string; None if the expression is built from anything else.
-    """
-    match node:
-        case ast.Constant(value=str() as text):
-            return text
-        case ast.BinOp(left=left, op=ast.Add(), right=right):
-            parts = [_folded(left), _folded(right)]
-        case ast.JoinedStr(values=values):
-            parts = [_folded(value) for value in values]
-        case ast.FormattedValue(value=value, conversion=-1, format_spec=None):
-            return _folded(value)
-        case ast.Call(
-            func=ast.Attribute(value=glue, attr="join"),
-            args=[ast.List(elts=elts) | ast.Tuple(elts=elts)],
-            keywords=[],
-        ):
-            joiner = _folded(glue)
-            parts = [_folded(elt) for elt in elts]
-            texts = [part for part in parts if part is not None]
-            return None if joiner is None or len(texts) < len(parts) else joiner.join(texts)
-        case _:
-            return None
-    texts = [part for part in parts if part is not None]
-    return None if len(texts) < len(parts) else "".join(texts)
-
-
 def _readable(lookup: str, call: ast.Call) -> bool:
-    """Whether each name a lookup's call looks up is built from string literals alone."""
-    if lookup == "getattr":
+    """Whether each name a lookup's call looks up is one the scan reads (:func:`_readable_name`)."""
+    if lookup in ("getattr", "getattr_static"):
         head, names = call.args[:2], call.args[1:2]
+    elif lookup in ("__getattribute__", "__getattr__"):  # Bound, or a class's: (x, name).
+        head, names = call.args, call.args[-1:]
     elif lookup == "methodcaller":  # Its keywords are the method's.
         head, names = call.args[:1], call.args[:1]
     else:  # attrgetter, which takes names alone.
@@ -506,7 +513,15 @@ def _readable(lookup: str, call: ast.Call) -> bool:
         return False
     if lookup != "methodcaller" and call.keywords:
         return False
-    return all(_folded(name) is not None for name in names)
+    return all(_readable_name(name) for name in names)
+
+
+def _readable_name(node: ast.AST) -> bool:
+    """Whether a name given as a string is built from string literals alone (``folded()``, as
+    the I/O scan reads one), and leads to nothing that looks names up in turn, as
+    ``getattr(x, "__dict__")`` would: a lookup it reaches by name is handed on."""
+    text = folded(node)
+    return text is not None and not LOOKS_UP.intersection(text.split("."))
 
 
 def _is_partial(node: ast.AST) -> bool:
@@ -861,13 +876,75 @@ LOOKED_UP = [
         [(4, "computed", "getattr")],
         id="getattr-handed-on",
     ),
+    pytest.param(
+        """
+        def opener(backends, key):
+            return vars(backends)[key]
+        """,
+        [(3, "computed", "vars")],
+        id="vars-by-a-key-passed-in",
+    ),
+    pytest.param(
+        """
+        def opener(backends, key):
+            return backends.__dict__[key]
+        """,
+        [(3, "computed", "__dict__")],
+        id="dict-by-a-key-passed-in",
+    ),
+    pytest.param(
+        """
+        def opener(backends, key):
+            return backends.__getattribute__(key)
+        """,
+        [(3, "computed", "__getattribute__")],
+        id="getattribute-by-a-key-passed-in",
+    ),
+    pytest.param(
+        """
+        import inspect
+        def opener(backends, key):
+            return inspect.getattr_static(backends, key)
+        """,
+        [(4, "computed", "getattr_static")],
+        id="getattr-static-by-a-key-passed-in",
+    ),
+    pytest.param(
+        """
+        def opener(backends, wrapper, key):
+            object.__getattribute__(backends, key)
+            return wrapper.__getattr__(key)
+        """,
+        [(3, "computed", "__getattribute__"), (4, "computed", "__getattr__")],
+        id="a-classs-getattribute-and-a-wrappers-getattr",
+    ),
+    pytest.param(
+        """
+        def opener(backends, key):
+            namespace = vars(backends)
+            return backends.__dict__.get(key) or namespace[key]
+        """,
+        [(3, "computed", "vars"), (4, "computed", "__dict__")],
+        id="a-namespace-handed-on",
+    ),
+    pytest.param(
+        """
+        import builtins
+        def opener(backends, key):
+            getattr(backends, "__dict__")[key]
+            return vars(builtins)["get" + "attr"](backends, key)
+        """,
+        [(4, "computed", "getattr"), (5, "computed", "vars")],
+        id="a-namespace-or-a-lookup-reached-by-name",
+    ),
 ]
 
 
 @pytest.mark.parametrize(("source", "expected"), LOOKED_UP)
 def test_a_name_built_in_pieces_is_caught(source: str, expected: list[object]) -> None:
     """A write reached through a name built from literals is seen; one built from anything else
-    fails as a name the scan can't read."""
+    fails as a name the scan can't read, in each lookup and namespace, as does a lookup or a
+    namespace handed on, or reached by name."""
     assert _scan_one(SCANNED, source) == expected
 
 
@@ -878,6 +955,12 @@ def test_a_name_built_in_pieces_is_caught(source: str, expected: list[object]) -
         'getattr(session, "exam" + "ine")("INBOX")',
         'operator.attrgetter("account.id", "folder")(event)',
         'operator.methodcaller("examine", "INBOX")(session)',
+        'vars(backends)["open_session"]',
+        'vars(backends)["open_" + "session"]',
+        'backends.__dict__["open_session"]',
+        'backends.__getattribute__("open_session")',
+        'object.__getattribute__(backends, "open_" + "session")',
+        'inspect.getattr_static(backends, "open_session")',
     ],
 )
 def test_a_lookup_by_a_name_the_scan_reads_passes(source: str) -> None:
@@ -1096,6 +1179,15 @@ STARTS = [
         """,
         [(4, "computed", "getattr")],
         id="a-hook-looked-up-by-a-name-built-at-run-time",
+    ),
+    pytest.param(
+        """
+        from mail_archive.core.sync import sync_account
+        def run(session, cache, account, writer, name):
+            sync_account(session, cache, account.id, flags_changed=vars(writer)[name])
+        """,
+        [(4, "computed", "vars")],
+        id="a-hook-read-from-a-namespace-by-a-name-built-at-run-time",
     ),
 ]
 

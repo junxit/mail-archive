@@ -460,18 +460,42 @@ def _targets(node: ast.AST) -> Iterator[str]:
         yield dotted
 
 
-def _literal(node: ast.AST | None) -> str | None:
-    """Read a string literal.
+def folded(node: ast.AST | None) -> str | None:
+    """Read a string built from string literals alone, wherever a name is given as a string.
+
+    A literal counts, and so do ``+`` of two, an f-string of them, and a literal's ``join`` of a
+    list or tuple of them: ``getattr(sock, "send" + "all")`` names ``sendall``, as
+    ``getattr(sock, "sendall")`` does. The read-only scan, in test_read_only_sessions.py, reads
+    the names it is given with this too.
 
     Args:
         node: The node, or None.
 
     Returns:
-        The string, or None if the node isn't a string literal.
+        The string, or None if the node is built from anything else, such as a variable.
     """
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-    return None
+    match node:
+        case ast.Constant(value=str() as text):
+            return text
+        case ast.BinOp(left=left, op=ast.Add(), right=right):
+            parts = [folded(left), folded(right)]
+        case ast.JoinedStr(values=values):
+            parts = [folded(value) for value in values]
+        case ast.FormattedValue(value=value, conversion=-1, format_spec=None):
+            return folded(value)
+        case ast.Call(
+            func=ast.Attribute(value=glue, attr="join"),
+            args=[ast.List(elts=elts) | ast.Tuple(elts=elts)],
+            keywords=[],
+        ):
+            joiner = folded(glue)
+            parts = [folded(elt) for elt in elts]
+            texts = [part for part in parts if part is not None]
+            return None if joiner is None or len(texts) < len(parts) else joiner.join(texts)
+        case _:
+            return None
+    texts = [part for part in parts if part is not None]
+    return None if len(texts) < len(parts) else "".join(texts)
 
 
 def _module_name(path: str) -> str:
@@ -833,7 +857,7 @@ class _Module:
             if the scan can't tell.
         """
         arguments = _arguments(call, _IMPORTERS[function])
-        name = _literal(arguments.get("name")) if arguments is not None else None
+        name = folded(arguments.get("name")) if arguments is not None else None
         if arguments is None or name is None:
             return None, None
         if function == "pkgutil.resolve_name":
@@ -864,7 +888,7 @@ class _Module:
         """
         if isinstance(node, ast.Name) and node.id == "__package__" and node.id not in self.defined:
             return self._package
-        return _literal(node)
+        return folded(node)
 
     def qualified(self, node: ast.AST) -> str | None:
         """Say what a name or a chain of attributes refers to, through the imports.
@@ -875,9 +899,9 @@ class _Module:
         Returns:
             The qualified name, such as ``"imaplib.IMAP4"``: a class defined here gets this
             module's name, an unbound built-in gets ``builtins``, as does ``__builtins__``, a
-            name read from ``__builtins__`` or ``globals()`` by a literal is that name, and a
-            module named by a literal in ``sys.modules`` or an import by name gets that name.
-            None if the node doesn't start from one of those.
+            name read from ``__builtins__`` or ``globals()`` by a string :func:`folded` reads
+            is that name, and a module named so in ``sys.modules`` or an import by name gets
+            that name. None if the node doesn't start from one of those.
         """
         if isinstance(node, ast.Name):
             if node.id in self.bindings:
@@ -894,7 +918,7 @@ class _Module:
             if base is not None and node.attr == "__builtins__":
                 return "builtins"  # Every module's __builtins__ is the same.
             return None if base is None else f"{base}.{node.attr}"
-        if isinstance(node, ast.Subscript) and (key := _literal(node.slice)) is not None:
+        if isinstance(node, ast.Subscript) and (key := folded(node.slice)) is not None:
             if self._globals(node.value):
                 return self.qualified(ast.Name(id=key, ctx=ast.Load()))
             base = self.qualified(node.value)
@@ -1211,7 +1235,8 @@ class _Check:
         """Check one name or attribute, wherever it appears.
 
         Args:
-            node: The node, or an item of ``__builtins__`` or ``globals()`` named by a literal.
+            node: The node, or an item of ``__builtins__`` or ``globals()`` named by a string
+                :func:`folded` reads.
         """
         if node in self.exempt:
             return
@@ -1332,7 +1357,7 @@ class _Check:
             True if the node looks something up by name, whether or not the name can be read.
         """
         if _is(canonical, {"sys.modules"}):
-            self._check_named_module(node, _literal(self._module_key(node)), name)
+            self._check_named_module(node, folded(self._module_key(node)), name)
         elif importer := _is(canonical, _IMPORTERS.keys()):
             imported = None if call is None else self.module.imported_by(importer, call)[0]
             self._check_named_module(node, imported, name)
@@ -1419,9 +1444,10 @@ class _Check:
     def _check_namespace(self, namespace: ast.expr, owner: ast.expr) -> None:
         """Check what is done with an object's namespace, ``vars(x)`` or ``x.__dict__``.
 
-        An attribute read, set or deleted by a literal counts as that attribute, as in
-        ``vars(x)["send"]`` or ``vars(x).update(send=f)``. Any other use hands out or changes
-        every attribute at once, which fails for the guard's module and the allowlist's.
+        An attribute read, set or deleted by a string :func:`folded` reads counts as that
+        attribute, as in ``vars(x)["send"]`` or ``vars(x).update(send=f)``. Any other use hands
+        out or changes every attribute at once, which fails for the guard's module and the
+        allowlist's.
 
         Args:
             namespace: The namespace, as written.
@@ -1455,11 +1481,12 @@ class _Check:
             where: The lookup.
             owner: What the attribute is read from, or None when the lookup doesn't say, as in
                 ``operator.methodcaller("sendall")``.
-            key: The attribute's name. A name built at run time can't be checked, and fails on
-                the guard's module, the allowlist's, and their classes.
+            key: The attribute's name. One built from literals alone counts as the name it
+                builds; one built from anything else can't be checked, and fails on the guard's
+                module, the allowlist's, and their classes.
             context: Whether the attribute is read, assigned or deleted.
         """
-        if (attribute := _literal(key)) is None:
+        if (attribute := folded(key)) is None:
             if owner is not None and self._protected(owner) and not self._in_the_guard():
                 self._add(where, "guard state", self._owner_name(owner))
             return
