@@ -31,7 +31,8 @@ ctrl+r's login works (#271).
 A read that fails, as with a ``password_cmd`` that exits with an error, stands for a while too
 (#236): the reader says why for each message, in the command's words, and runs the command once.
 ctrl+r has the reader's next login read it again, though its sync borrows the watcher's
-connection and reads nothing.
+connection and reads nothing; the reader's words end by naming the key, from the key table
+(#272).
 
 Once a password that couldn't be had is back, the reader's login that works ends the wait of the
 account's watcher, which logs in on its own and watches again, with no sync (#221).
@@ -84,7 +85,7 @@ from tests.conftest import DEMO_SEED
 from tests.core.test_logins import Clock, candidates, watched
 from tests.messages import note
 from tests.scripted_imap import NON_ASCII_PASSWORD
-from tests.tui.helpers import SIZE, app_on, settle
+from tests.tui.helpers import SIZE, add_keys, app_on, settle
 from tests.tui.test_actions import to_folder
 from tests.tui.test_conversations import LENGTH, app_of, cards, garden_server, made_backends
 from tests.tui.test_live import (
@@ -120,6 +121,10 @@ WORK_PROBLEM = (
     "the server refused Work's login, so it isn't tried again until its password changes; "
     "ctrl+r tries again"
 )
+
+#: What ends the reader's words for a message it can't open as its account's password can't be
+#: had, after the read's own: the sync action's key, ctrl+r by default, and what it does (#272).
+READS_AGAIN = "; ctrl+r reads the password again, and opens this message if it can"
 
 
 @pytest.fixture
@@ -1053,12 +1058,16 @@ async def test_a_message_mail_archives_own_refusal_kept_opens_by_itself_once_ctr
 
 # --- One read while it can't be read (#236) ------------------------------------------------------
 
-#: What the reader says of each of work's messages that are only on the server while work's
-#: password_cmd fails: the command's label and the problem, in credentials.py's words (#236).
-WORK_CMD_FAILED = (
-    "can't log in: password_cmd for account 'work' exited with status 3. Run it in a terminal "
-    "to see why; mail-archive never shows its output, which may hold the password"
+#: What reading work's password says while work's password_cmd fails: the command's label and
+#: the problem, in credentials.py's words (#236).
+CMD_FAILED = (
+    "password_cmd for account 'work' exited with status 3. Run it in a terminal to see why; "
+    "mail-archive never shows its output, which may hold the password"
 )
+
+#: What the reader says of each of work's messages that are only on the server meanwhile, then
+#: which key reads the password again (#272).
+WORK_CMD_FAILED = f"can't log in: {CMD_FAILED}{READS_AGAIN}"
 
 #: What the stand-in password_cmd prints before it fails, which nothing may show. Not a password.
 PRINTED = "printed-" + "Kq8vN3"
@@ -1085,9 +1094,9 @@ def runs_of(runs: Path) -> int:
 async def test_a_conversations_messages_run_a_failing_password_cmd_once(tmp_path: Path) -> None:
     """The thread view opens a conversation's 50 messages, only on the server, one after
     another: with the account's password_cmd failing, that runs it once for them all, not once
-    each, and the reader says why for each message, in the command's words, never what it
-    printed. Nothing logs in. Once the read's wait is over, opening the conversation again runs
-    the command once more (#236)."""
+    each, and the reader says why for each message, in the command's words, then which key
+    reads the password again (#272), never what it printed. Nothing logs in. Once the read's
+    wait is over, opening the conversation again runs the command once more (#236)."""
     command, runs = failing_password_cmd(tmp_path)
     garden = made_backends(tmp_path / "garden", garden_server())
     with garden.config_path.open("a") as config:  # Work's table is the file's last.
@@ -1144,7 +1153,7 @@ async def test_ctrl_r_has_the_readers_next_login_read_while_the_watcher_is_conne
         await to_folder(pilot, app, "work", "INBOX")
         first, second = listed(app, Place.SERVER_ONLY)[:2]
         reader = await open_row(app, first)
-        assert reader.problem == Problem(f"can't log in: {WORK_MISSING}")
+        assert reader.problem == Problem(f"can't log in: {WORK_MISSING}{READS_AGAIN}")
         logins.missing.clear()  # Unlocked again.
         reads = logins.reads("work")
         await pilot.press("ctrl+r")
@@ -1205,8 +1214,9 @@ async def test_once_a_password_is_back_the_readers_login_ends_the_watchers_wait(
 # --- Opened again once the password can be had (#266) --------------------------------------------
 
 #: What the reader says of a message of work's that is only on the server while work's keychain
-#: has no password for it, in the words of the tests' logins (#236).
-WORK_CANT_LOG_IN = f"can't log in: {WORK_MISSING}"
+#: has no password for it, in the words of the tests' logins (#236), then which key reads the
+#: password again (#272).
+WORK_CANT_LOG_IN = f"can't log in: {WORK_MISSING}{READS_AGAIN}"
 
 
 def kept_for_password(reader: ReaderPane, account: str = "work") -> bool:
@@ -1520,3 +1530,63 @@ async def test_an_open_given_its_password_problem_after_a_login_worked_opens_aga
             await settle(pilot)
             assert reader.row is row and kept_for_password(reader)
             assert logins.reads("work") == reads and logins.tried("work") == []
+
+
+# --- The key that reads the password again (#272) ------------------------------------------------
+
+#: What reading work's password says while the keychain has none for it, in credentials.py's own
+#: words, which advise adding the account again (#236).
+KEYCHAIN_HAS_NONE = (
+    "the keychain has no password for account 'work'; remove the account and add it again to "
+    "store one"
+)
+
+#: What ends the reader's words for it with the sync action bound to f5 instead (#272).
+F5_READS_AGAIN = "; f5 reads the password again, and opens this message if it can"
+
+
+@pytest.mark.parametrize(
+    ("source", "keys", "ending"),
+    [
+        ("keychain", 'sync = "f5"', F5_READS_AGAIN),
+        ("password_cmd", 'sync = "f5"', F5_READS_AGAIN),
+        ("keychain", 'go_to_sent = "ctrl+r"', ""),  # The sync action is left with no key.
+    ],
+    ids=["keychain", "password_cmd", "no-key"],
+)
+async def test_the_reader_names_the_key_that_reads_the_password_again(
+    demo: DemoMailbox, tmp_path: Path, source: str, keys: str, ending: str
+) -> None:
+    """While work's password can't be had, as the keychain has none for it, or its password_cmd
+    fails, a message of work's that is only on the server says why, in credentials.py's words,
+    then which key reads the password again, as a refused login's words say which key tries
+    again: the sync action's first, from the key table, here f5, never a key written in. With
+    the sync action left with no key, nothing is added. What the command printed is never
+    shown, and nothing logs in (#272)."""
+    config = demo.backends.config_path
+    if source == "password_cmd":  # Work's table is the file's last, until the keys come.
+        command, _ = failing_password_cmd(tmp_path)
+        config.write_text(config.read_text() + f"password_cmd = {json.dumps(command)}\n")
+    add_keys(demo, keys)
+    tried = []
+
+    def log_in(account: Account, *, password: str | None = None) -> ImapSession:
+        del password
+        tried.append(account.id)
+        raise AssertionError("nothing logs in without a password")
+
+    backends = dataclasses.replace(demo.backends, open_session=log_in, read_password=get_password)
+    app = app_on(demo, backends=backends)
+    assert app.keys.keys_for("sync") == ((("f5",),) if ending else ())
+    read = KEYCHAIN_HAS_NONE if source == "keychain" else CMD_FAILED
+    why = f"can't log in: {read}{ending}"
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await to_folder(pilot, app, "work", "INBOX")
+        key = listed(app, Place.SERVER_ONLY)[0]
+        reader = await open_row(app, key)
+        assert reader.problem == Problem(why)
+        assert reader.problem.no_password == where_of(demo, key).account  # Work's.
+        await settle(pilot)
+        assert f"Can't open this message: {why}." in says(app)
+        assert PRINTED not in says(app) and tried == []

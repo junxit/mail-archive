@@ -928,7 +928,10 @@ each folder in an account:
    read that failed answers the reader too, and while the password can't be had nothing reads
    it more often than before. An open on its way as such news came opens again once the reader
    is given it, unless a read has failed since; one that no such news met on its way doesn't,
-   even where its read no longer stands.
+   even where its read no longer stands. The reader's words for it end as a refused login's do,
+   with the sync action's first key, from the key table, and what it does (#272): "ctrl+r
+   reads the password again, and opens this message if it can", or nothing with no key bound.
+   The syncs' and the archive's notes for it don't name the key.
 
 **Conversations (#10).** `core/conversations.py` threads mail with the JWZ algorithm, written
 from its published description (jwz.org/doc/threading.html, which RFC 5256 restates), over each
@@ -1647,7 +1650,8 @@ message from a label folder only removes the label, so the mail stays in All Mai
   key tries again; once a login of the account works, what it showed as refused opens again by
   itself (§5.5, step 9, #125, #155). So does what it couldn't open as the password couldn't be
   had, once a login of the account works or `ctrl+r`'s sync ends, unless the last read of the
-  password failed (#266).
+  password failed (#266). Of such a message, it says why, in the read's words, then which key
+  reads the password again (#272).
 - **The thread view** (`widgets/thread.py`, #10) is the reader on a conversation's row: every
   message the row counts, oldest first or newest first (`thread_order`), each a card with its
   state, sender, date and folder, then its body, folded as one message's is, filled in as the

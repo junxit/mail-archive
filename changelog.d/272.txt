@@ -1,0 +1,3 @@
+- Changed: a message the reader can't open as its account's password can't be had says that `ctrl+r`, or the sync's key in `[keys]`, reads the password again (#272)
+- Added: `Logins.password_problem()` gives those words: the read's own, then the sync action's first key and what it does, or nothing with no key (#272)
+- Changed: README.md and docs/PLAN.md (§5.5 step 9 and §6.1) say the reader names the key that reads the password again (#272)
