@@ -726,10 +726,11 @@ def _audit(event: str, args: tuple[object, ...]) -> None:
 async def test_no_handler_blocks_the_ui_thread_for_more_than_50_ms(
     big: DemoMailbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Through an archive, a search, a sync, a cancel, a removal from the vault, the vault
-    bin's screen, moving about, All Inboxes, saved views and the refreshes they bring, the UI
-    thread opens no file, socket or database (D6), and no callback of its event loop, a handler
-    or the drawing that follows, takes more than 50 ms of its time.
+    """Through an archive, a search, a sync, a cancel, a removal from the vault, of a message
+    and of a selection (#129), the vault bin's screen, moving about, All Inboxes, saved views
+    and the refreshes they bring, the UI thread opens no file, socket or database (D6), and no
+    callback of its event loop, a handler or the drawing that follows, takes more than 50 ms of
+    its time.
 
     Time is the UI thread's own CPU time, which waiting for the GIL doesn't count: the jobs'
     threads hold it in turn. Garbage collection is held off while the test watches, since a
@@ -818,6 +819,33 @@ async def test_no_handler_blocks_the_ui_thread_for_more_than_50_ms(
                 await until(pilot, lambda: "remove" not in app.jobs, "the removal")
                 await settle(pilot)
                 assert any(note.startswith("Removed from your vault: ") for note in notes(app))
+                # R on a selection (#129): three more rows of one message, picked with x, read
+                # on the data thread and asked about once, then a second time for the last
+                # copies; then the job, which removes them all.
+                picked = 0
+                for index in range(messages.rows):
+                    messages.move_to(index)
+                    await settle(pilot)
+                    current = messages.current
+                    if current is not None and current.messages == 1:
+                        await pilot.press("x")
+                        picked += 1
+                        if picked == 3:
+                            break
+                said = len(notes(app))
+                await pilot.press("R")
+                for _ in range(2):
+                    await until(
+                        pilot,
+                        lambda: isinstance(app.screen, Confirmation) or len(notes(app)) > said,
+                        "R's question or note, for the selection",
+                    )
+                    if isinstance(app.screen, Confirmation):
+                        await settle(pilot)
+                        await pilot.press("enter")
+                await until(pilot, lambda: "remove" not in app.jobs, "the selection's removal")
+                await settle(pilot)
+                assert any(note.startswith("Removed 3 messages from your ") for note in notes(app))
                 # g b: the vault bin's screen, with the entry R just made (#128). Reading the
                 # bin is a thread worker's, so the UI thread opens nothing for it.
                 await pilot.press("g", "b")
