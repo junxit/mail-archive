@@ -51,7 +51,9 @@
   ``CredentialError`` again, with its words, reading nothing, so that opening a conversation
   runs a failing ``password_cmd`` once. The app forgets the reads as ``ctrl+r`` starts its sync,
   and as it reads its config again, so the next login reads it: the reader's too, since a sweep
-  that borrows a watcher's connection logs in to nothing.
+  that borrows a watcher's connection logs in to nothing. What the reader couldn't open for it
+  opens again once a login of the account works, as :class:`Logins` posts a
+  :class:`LoginWorked`, or as ``ctrl+r``'s sync ends, unless the last read failed (#266).
 - **The reader's logins (#125)** go through the same one, the app's :class:`Logins`, which it
   holds rather than the live updates, as a run without them opens mail too. While an account's
   login is refused, opening mail that is neither archived nor cached logs in to nothing, and the
@@ -171,6 +173,19 @@ class Unavailable:
     automatic: bool = True
 
 
+@dataclass(frozen=True, slots=True)
+class LoginWorked:
+    """A login of an account that :meth:`Logins.log_in` made has worked, whoever made it: the
+    reader, an archive, a sync or a watcher (#266). The reader then opens again what it couldn't
+    open as the account's password couldn't be had. Live updates take no notice of it.
+
+    Attributes:
+        account: The account id.
+    """
+
+    account: str
+
+
 class LiveChanged(Message):
     """A watcher, or a login, has something to report.
 
@@ -178,7 +193,7 @@ class LiveChanged(Message):
         event: What it reports.
     """
 
-    def __init__(self, event: LiveEvent | Refusal | Unavailable) -> None:
+    def __init__(self, event: LiveEvent | Refusal | Unavailable | LoginWorked) -> None:
         """Make the message.
 
         Args:
@@ -204,8 +219,10 @@ class Logins:
     its way to the server (#156); :meth:`changed` runs on the UI thread, and :meth:`problem` on
     any. Each login :meth:`log_in` makes that works, the reader's, an archive's, a sweep's or a
     watcher's, tells the live updates, if the run has them, on its own thread, so that a watcher
-    waiting for the account's password logs in then (#221). A write's login doesn't, as it
-    doesn't go through :meth:`log_in`.
+    waiting for the account's password logs in then (#221); and the app, from that thread, as a
+    :class:`LoginWorked`, with live updates or without, so that the reader opens again what the
+    account's password kept from opening (#266). A write's login doesn't, as it doesn't go
+    through :meth:`log_in`.
 
     Attributes:
         refused: The accounts whose login a server refused, each with a keyed digest of the
@@ -230,7 +247,8 @@ class Logins:
 
         A login that works, whoever makes it, the reader, an archive or the live updates, ends
         the wait of the account's watcher for its password, if it waits, from this thread: the
-        watcher then logs in on its own (#221).
+        watcher then logs in on its own (#221). It is posted to the app, from this thread too,
+        so that the reader opens again what the password kept from opening (#266).
 
         Args:
             account: The account.
@@ -255,6 +273,7 @@ class Logins:
         live = self._app.live
         if live is not None:  # A run without live updates has no watcher to tell.
             live.login_worked(account.id)
+        _post(self._app, LoginWorked(account.id))  # With live updates or without (#266).
         return session
 
     def refuses(self, account: Account) -> bool:
@@ -750,7 +769,7 @@ def _trying(watcher: AccountWatcher, log_in: Callable[[], ImapSession]) -> Itera
         yield session
 
 
-def _post(app: MailArchiveApp, event: LiveEvent | Refusal | Unavailable) -> None:
+def _post(app: MailArchiveApp, event: LiveEvent | Refusal | Unavailable | LoginWorked) -> None:
     """Hand a watcher's event, or a login's change or end, to the app, on the thread that made
     it.
 

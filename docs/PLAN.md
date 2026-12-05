@@ -890,6 +890,22 @@ each folder in an account:
    its words and the moment are kept, in memory, while it stands: not the error, its traceback,
    or a frame of the read (D16). A read that raises anything else is kept nowhere.
 
+   **Opened again once it can be had (#266).** What the reader couldn't open for a password
+   that couldn't be had, a message or each of a conversation's messages, says why in the read's
+   words, and opens again by itself, through #155's open, once a login of the account works,
+   whoever makes it, the reader, an archive, a sync or a watcher: the app's `Logins.log_in()`
+   posts that news to the UI thread from the login's own thread, as a refusal's end is posted,
+   with live updates or without, and a refusal's end is such news too. A write's login, which
+   doesn't go through `Logins.log_in()`, is news only where it ends a refusal. The end of
+   `ctrl+r`'s sync is news too, since its sweep may borrow a watcher's connection and log in to
+   nothing: then the reader's own open is the next login, and reads the password.
+   Either way it opens again only if the last read of the password didn't fail, as
+   `RefusedLogins.last_read_failed()` says from what #236 keeps, reading nothing: so a sweep's
+   read that failed answers the reader too, and while the password can't be had nothing reads
+   it more often than before. An open on its way as such news came opens again once the reader
+   is given it, unless a read has failed since; one that no such news met on its way doesn't,
+   even where its read no longer stands.
+
 **Conversations (#10).** `core/conversations.py` threads mail with the JWZ algorithm, written
 from its published description (jwz.org/doc/threading.html, which RFC 5256 restates), over each
 message's Message-ID, its References, and the first ID in its In-Reply-To: a message whose
@@ -1561,7 +1577,9 @@ message from a label folder only removes the label, so the mail stays in All Mai
   indexes its HTML text for search, and never marks it read in Phase 1 (D21). While the account's
   login is refused, its foreground session logs in to nothing, and the reader says so, and which
   key tries again; once a login of the account works, what it showed as refused opens again by
-  itself (§5.5, step 9, #125, #155).
+  itself (§5.5, step 9, #125, #155). So does what it couldn't open as the password couldn't be
+  had, once a login of the account works or `ctrl+r`'s sync ends, unless the last read of the
+  password failed (#266).
 - **The thread view** (`widgets/thread.py`, #10) is the reader on a conversation's row: every
   message the row counts, oldest first or newest first (`thread_order`), each a card with its
   state, sender, date and folder, then its body, folded as one message's is, filled in as the

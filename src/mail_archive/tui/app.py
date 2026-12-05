@@ -66,7 +66,9 @@ That connection logs in through :attr:`MailArchiveApp.logins`, as the syncs do, 
 password the account's server refused before (#125). Once a login of the account works, as
 ``ctrl+r``'s does, or a sync's with a changed password, what the reader shows as refused opens
 again by itself, from the row it has: a message, or a conversation's messages that the refusal
-kept from opening, and nothing else (#155).
+kept from opening, and nothing else (#155). So does what the account's password kept from
+opening, as it couldn't be had, once a login of the account works, whoever makes it, or
+``ctrl+r``'s sync ends, unless the last read of the password failed (#266).
 A conversation's row (#10) opens the thread view: its messages are read on the data thread,
 then opened the same way, one after another, the current one first; ``right`` and ``left``
 show and hide them in the list, and ``j`` and ``k`` step through them in the reader.
@@ -190,7 +192,7 @@ from mail_archive.tui.configuring import AccountAdded, LoginTested, ServersFound
 from mail_archive.tui.data import DataUnavailable, MailData
 from mail_archive.tui.hangup import HangupWatch
 from mail_archive.tui.keys import BY_NAME, CHORD_TIMEOUT, KeyTable, display
-from mail_archive.tui.live import LiveChanged, LiveUpdates, Logins
+from mail_archive.tui.live import NO_PASSWORD, LiveChanged, LiveUpdates, Logins, LoginWorked
 from mail_archive.tui.screens.add_account import AddAccountScreen
 from mail_archive.tui.screens.bin import BinScreen
 from mail_archive.tui.screens.help import HelpScreen
@@ -402,7 +404,11 @@ class MailArchiveApp(App[None]):
         self.keys = KeyTable.from_config(config.keys)
         self.data = MailData(backends.data_dir, config.vault, check_mounts=backends.check_mounts)
         self.logins = Logins(self)  # Before the foreground and the live updates, which use it.
-        self.foreground = Foreground(self._open_session)
+        self.foreground = Foreground(self._open_session, no_password=NO_PASSWORD)
+        # For each account, how many times news has come that may end what the reader shows as
+        # kept from opening: a login of it that worked, or ctrl+r's sync's end. An open on its
+        # way as news came looks again once the reader is given it (#266).
+        self._news: dict[str, int] = {}
         self.bodies = BodyCache(backends.data_dir / BODIES_DIR, limit=config.body_cache_bytes)
         self.glyphs = GLYPH_SETS[config.glyphs]
         self.narrow = False
@@ -1085,6 +1091,7 @@ class MailArchiveApp(App[None]):
             reader.show_body(row, Problem("it's gone from the list since it was read"))
             return
         reader.opening(row, fetching=where.vault_file is None)
+        news = self._news.get(where.account, 0)  # So far, as its open begins (#266).
         worker = self.run_worker(
             partial(self._read_message, where, wanted),
             thread=True,
@@ -1098,7 +1105,7 @@ class MailArchiveApp(App[None]):
         except WorkerFailed as failed:  # A bug: said in the reader, never as a traceback.
             result = Problem(f"it couldn't be read ({type(failed.error).__name__})")
         reader.show_body(row, result)
-        self._open_again_if_over(result)
+        self._open_again_if_over(result, news)
         if isinstance(result, Loaded) and not where.indexed and wanted():
             try:
                 await self.data.call(index_opened, where, result.opened.raw)
@@ -1160,6 +1167,7 @@ class MailArchiveApp(App[None]):
             if where is None:
                 reader.show_message(row, member, Problem("it's gone since it was read"))
                 continue
+            news = self._news.get(where.account, 0)  # So far, as its open begins (#266).
             worker = self.run_worker(
                 partial(self._read_message, where, wanted),
                 thread=True,
@@ -1173,7 +1181,7 @@ class MailArchiveApp(App[None]):
             except WorkerFailed as failed:  # A bug: said in its card, never as a traceback.
                 result = Problem(f"it couldn't be read ({type(failed.error).__name__})")
             reader.show_message(row, member, result)
-            self._open_again_if_over(result)
+            self._open_again_if_over(result, news)
             if isinstance(result, Loaded) and not where.indexed and wanted():
                 try:
                     await self.data.call(index_opened, where, result.opened.raw)
@@ -1216,6 +1224,8 @@ class MailArchiveApp(App[None]):
                 return Problem("its account isn't in the config file, so its server isn't read")
             if error.refused:  # Now, or before: then nothing logged in (#125).
                 return Problem(self.logins.problem(where.account), refused=where.account)
+            if error.no_password:  # In the read's words; opened again once it can be had (#266).
+                return Problem(str(error), no_password=where.account)
             return Problem(str(error), offline=error.offline)
         try:
             rendered = render(opened.raw, prefer_html=self.config.prefer_html)
@@ -2068,7 +2078,9 @@ class MailArchiveApp(App[None]):
     def action_sync(self) -> None:
         """Sync every account now, as ``mail-archive sync`` does; and have each account's next
         login read its password, rather than answer from a read in the last half-minute (#152,
-        #236), since a sweep that borrows a watcher's connection logs in to nothing."""
+        #236), since a sweep that borrows a watcher's connection logs in to nothing. As the sync
+        ends, what the reader couldn't open as a password couldn't be had opens again, unless
+        the sync's read of that password failed (#266)."""
         if "sync" in self.jobs:
             self._tell_running("A sync is running already")
             return
@@ -2207,6 +2219,14 @@ class MailArchiveApp(App[None]):
                     exclusive=True,
                     exit_on_error=False,
                 )
+        elif job.kind == "sync" and not job.automatic:  # Ctrl+r's, the only one not automatic.
+            # Ctrl+r had the next login read each password (#236), and its sweep may have
+            # borrowed a watcher's connection, reading none: so what a password that couldn't be
+            # had kept from opening opens again, through the reader's own login, unless the
+            # sweep's read of it failed (#266). Before the refresh, whose read of a conversation
+            # takes this open's place before it has opened anything.
+            for account in self.config.accounts:
+                self._take_news(account.id, refused=False)
         if job.kind == "index":
             self.run_worker(self._refresh_if_changed, group="indexed", exit_on_error=False)
         elif job.kind not in _NOT_MAIL:
@@ -2218,43 +2238,85 @@ class MailArchiveApp(App[None]):
 
     def on_live_changed(self, message: LiveChanged) -> None:
         """Take in what an account's watcher reports (#13), or what a login changed (#112),
-        which is said with live updates or without (#125); and once a login has ended an
-        account's refusal, open again what the reader shows as refused for it (#155)."""
+        which is said with live updates or without (#125); and once a login of an account has
+        worked, as it ends a refusal (#155), or as its own news says (#266), open again what the
+        reader shows as kept from opening for it. Live updates take no notice of a login's own
+        news."""
         event = message.event
+        if isinstance(event, LoginWorked):
+            self._take_news(event.account)
+            return
         if isinstance(event, Refusal):
             self.logins.changed(event)
             if event.reason is None:
-                self._open_again(event.account)
+                self._take_news(event.account)
         if self.live is not None:
             self.live.changed(event)
 
-    def _open_again(self, account: str) -> None:
-        """Open again what the reader shows as refused for an account, whose refusal a login has
-        just ended (#155): the message it shows, or the conversation's messages that the
-        refusal kept from opening, from the row it has, through the same open as a row the
-        list announces, on the data thread and thread workers (D6). The list isn't read again,
-        and nothing else opens again: not what opened, nor another account's mail; and nothing
-        opens for a row the reader has left, or once the run is ending (#179)."""
+    def _take_news(self, account: str, *, refused: bool = True) -> None:
+        """Take in news that may end what the reader shows as kept from opening for an account:
+        that a login of it worked (#155, #266); or that ``ctrl+r``'s sync has ended, whose sweep
+        may have borrowed a watcher's connection and read no password, so that the reader's own
+        login is the next to read it (#266). Then what the reader shows so opens again. The
+        news is counted, for an open on its way meanwhile, which :meth:`_open_again_if_over`
+        looks at again once the reader is given it.
+
+        Args:
+            account: The account id.
+            refused: Whether the news may end a refusal, as a login that worked does; not the
+                end of ``ctrl+r``'s sync, whose own login said how its try of a refusal went.
+        """
+        self._news[account] = self._news.get(account, 0) + 1
+        self._open_again(account, refused=refused)
+
+    def _open_again(self, account: str, *, refused: bool = True) -> None:
+        """Open again what the reader shows as kept from opening for an account: what its
+        refusal kept, once a login has ended the refusal (#155), unless ``refused`` is False;
+        and what its password kept, as it couldn't be had, unless the last read of the password
+        failed, as :meth:`~mail_archive.core.logins.RefusedLogins.last_read_failed` says, reading
+        nothing, so that nothing reads it more often than before while it can't be had (#266).
+        The message the reader shows, or the conversation's messages so kept, from the row it
+        has, through the same open as a row the list announces, on the data thread and thread
+        workers (D6). The list isn't read again, and nothing else opens again: not what opened,
+        nor another account's mail; and nothing opens for a row the reader has left, or once
+        the run is ending (#179).
+
+        Args:
+            account: The account id.
+            refused: Whether what a refusal kept may open again, once the refusal is over.
+        """
         if not self._panes_mounted:
             return
         reader = self.query_one(ReaderPane)
         row = reader.row
-        if row is None or not reader.forget_refused(account):
+        if row is None:
+            return
+        logins = self.logins.refused
+        over = refused and account not in logins  # A login has ended the refusal (#155).
+        had = not logins.last_read_failed(account)  # As far as the last read says (#266).
+        if not reader.forget_problems(account, refused=over, no_password=had):
             return
         opening = self._open_conversation if reader.in_conversation else self._open_message
         self.run_worker(later(opening, row), group="opening", exclusive=True, exit_on_error=False)
 
-    def _open_again_if_over(self, result: Loaded | Problem | None) -> None:
-        """Open again what the reader was just given, if it is a refusal of its account's login
-        that a login has ended since (#155): one that worked while the message was being opened,
-        whose news came first, found nothing to open again.
+    def _open_again_if_over(self, result: Loaded | Problem | None, news: int) -> None:
+        """Open again what the reader was just given, if what kept it from opening has ended
+        since its open began, whose news came first and found nothing to open again: a refusal
+        of its account's login that a login has ended (#155); or its account's password, which
+        couldn't be had, once news of the account has come, unless the last read of the
+        password failed (#266). One that no such news met on its way isn't opened again, though
+        its read may no longer stand.
 
         Args:
             result: What opening a message gave.
+            news: How many times news had come for its account as its open began.
         """
-        account = result.refused if isinstance(result, Problem) else None
-        if account is not None and account not in self.logins.refused:
-            self._open_again(account)
+        if not isinstance(result, Problem):
+            return
+        if result.refused is not None and result.refused not in self.logins.refused:
+            self._open_again(result.refused)
+        elif result.no_password is not None and self._news.get(result.no_password, 0) != news:
+            self._open_again(result.no_password, refused=False)
 
     def _open_screen[S: Screen[Any]](self, kind: type[S]) -> S | None:
         """The screen of a kind on the stack, the topmost, if one is open."""

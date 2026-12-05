@@ -7,10 +7,12 @@ gives them, its body with quotes and signature folded
 (:class:`~mail_archive.tui.widgets.body.MessageBody`), its numbered links and its
 attachments; or why it can't be opened, such as that it isn't available offline. One that its
 account's refused login kept from opening (#125) says so until a login of the account works:
-the reader then forgets it, and the app opens it again (#155). The banner says where the
-message lives, in D10's words, with a hint of what can be done, such as ``e archive`` while it
-is server only (#29's action, by its key in effect), and where the copy shown came from: the
-vault, the On Demand cache, or the server.
+the reader then forgets it, and the app opens it again (#155). So does one that its account's
+password kept from opening, as it couldn't be had (#236), until a login of the account works,
+or ``ctrl+r``'s sync ends, unless the last read of the password failed (#266). The banner says
+where the message lives, in D10's words, with a hint of what can be done, such as ``e archive``
+while it is server only (#29's action, by its key in effect), and where the copy shown came
+from: the vault, the On Demand cache, or the server.
 
 **Keys** are scoped to this pane (D11): ``Enter`` and ``space`` open or close every fold. From
 here or from the list, ``1``-``9`` open a link, ``L`` lists them all, ``o`` saves an attachment
@@ -45,7 +47,7 @@ never as markup (D20).
 
 from bisect import bisect_right
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import tzinfo
 from functools import partial
 from pathlib import Path
@@ -130,11 +132,18 @@ class Problem:
         refused: The account whose server refused its login, now or before, so that nothing
             fetched the message (#125): once a login of it works, the reader opens the message
             again (#155). None for any other reason.
+        no_password: The account whose password couldn't be had, as when the keychain has none
+            for it, or its ``password_cmd`` failed, so that nothing logged in for the message
+            (#236): once a login of it works, or ``ctrl+r``'s sync ends, the reader opens the
+            message again, unless the last read of the password failed (#266). None for any
+            other reason. Not compared: it says what ends the problem, not what the reader says
+            of it, so a ``Problem`` of the same words equals it.
     """
 
     message: str
     offline: bool = False
     refused: str | None = None
+    no_password: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,35 +317,41 @@ class ReaderPane(VerticalScroll):
         self._draw_headers()
         self._draw_body()
 
-    def forget_refused(self, account: str) -> bool:
-        """Forget what the reader shows as refused for an account, whose refusal a login has
-        ended (#155), so that the app can open it again: the message shown, or each of a
-        conversation's messages that the refusal kept from opening, whose cards say they are
-        opening again. What opened, or failed another way, stays.
+    def forget_problems(self, account: str, *, refused: bool, no_password: bool) -> bool:
+        """Forget what the reader shows as kept from opening by an account's login, so that the
+        app can open it again: as refused, once a login has ended the refusal (#155); or as the
+        account's password couldn't be had, once it can be (#266). The message shown, or each
+        of a conversation's messages so kept, whose cards say they are opening again. What
+        opened, or failed another way, stays.
 
         Args:
             account: The account id.
+            refused: Forget what a refusal of the account's login kept from opening.
+            no_password: Forget what the account's password, which couldn't be had, kept.
 
         Returns:
-            Whether it showed anything as refused for the account.
+            Whether it showed anything so kept for the account.
         """
+
+        def kept(result: Loaded | Problem | None) -> bool:
+            return isinstance(result, Problem) and (
+                (refused and result.refused == account)
+                or (no_password and result.no_password == account)
+            )
+
         if not self.in_conversation:
-            if self.problem is None or self.problem.refused != account:
+            if not kept(self.problem):
                 return False
             self.problem = None
             self._draw_body()
             return True
-        refused = {
-            key
-            for key, result in self._opened.items()
-            if isinstance(result, Problem) and result.refused == account
-        }
-        if not refused:
+        forgotten = {key for key, result in self._opened.items() if kept(result)}
+        if not forgotten:
             return False
-        for key in refused:
+        for key in forgotten:
             del self._opened[key]
         view = self.query_one("#reader-thread", ThreadView)
-        cards = [card for card in view.cards if (card.row.kind, card.row.id) in refused]
+        cards = [card for card in view.cards if (card.row.kind, card.row.id) in forgotten]
         if cards:
             self.keep_place(partial(_unfill, cards))
         self._current_opened()
@@ -1380,7 +1395,7 @@ def _card_of(widget: Widget) -> MessageCard | None:
 
 
 def _unfill(cards: Sequence[MessageCard]) -> None:
-    """Show cards as not yet opened, as their messages are to be opened again (#155)."""
+    """Show cards as not yet opened, as their messages are to be opened again (#155, #266)."""
     for card in cards:
         card.reset(card.row, current=card.current, opened=card.opened)
 

@@ -1,0 +1,5 @@
+- Fixed: what the reader couldn't open as its account's password couldn't be had opens again by itself once a login of the account works, with no key (#266)
+- Fixed: ctrl+r opens it too as its sync ends, through the reader's own login, where the sync borrowed a watcher's connection and read no password (#266)
+- Fixed: a conversation opens again only the messages the password kept from opening, each once; nothing opens for a row the reader has left (#266)
+- Changed: `Foreground` takes `no_password`, and `RefusedLogins.last_read_failed()` says from what is kept, reading nothing, whether the last read failed (#266)
+- Changed: README.md and docs/PLAN.md (§5.5 step 9 and §6.1) say when what the password kept from opening opens again (#266)

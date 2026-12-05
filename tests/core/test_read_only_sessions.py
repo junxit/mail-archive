@@ -745,8 +745,8 @@ OPENERS = [
     ),
     pytest.param(
         "tui/app.py",
-        "Foreground(self._open_session)",
-        "Foreground(self.backends.open_writable_session)",
+        "Foreground(self._open_session, no_password=NO_PASSWORD)",
+        "Foreground(self.backends.open_writable_session, no_password=NO_PASSWORD)",
         id="what-the-app-gives-foreground",
     ),
 ]

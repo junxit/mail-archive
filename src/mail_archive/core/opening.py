@@ -102,12 +102,23 @@ class Unavailable(Exception):
         refused: Whether that is because the account's server refused its login, now or with
             the same password before, so that it isn't tried again on its own
             (:class:`~mail_archive.core.logins.LoginRefused`, #125).
+        no_password: Whether that is because the account's password can't be had, as when the
+            keychain has none for it, or its ``password_cmd`` fails: the opener raised one of
+            the errors that :class:`Foreground` was told say so (#266).
     """
 
-    def __init__(self, message: str, *, offline: bool = False, refused: bool = False) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        offline: bool = False,
+        refused: bool = False,
+        no_password: bool = False,
+    ) -> None:
         super().__init__(message)
         self.offline = offline
         self.refused = refused
+        self.no_password = no_password
 
 
 class Skipped(Exception):
@@ -289,20 +300,33 @@ class Foreground:
     the server refuses leaves no session, so the next fetch logs in afresh; an opener that
     passes over a password the server refused before, as the TUI's does (#125), raises
     :class:`~mail_archive.core.logins.LoginRefused` without logging in, and either way the
-    fetch is :class:`Unavailable`, with ``refused`` set.
+    fetch is :class:`Unavailable`, with ``refused`` set. An opener that raises one of the errors
+    it is told say a password can't be had, as the TUI names its ``CredentialError``, which core
+    doesn't import, leaves no session either: the fetch is :class:`Unavailable`, with
+    ``no_password`` set, in the words of any other error the opener raises, so that the TUI can
+    open the message again once the password can be had (#266).
 
     Attributes:
         open_session: Opens a read-only session on an account's server, by its id, as
             :attr:`mail_archive.backends.Backends.open_session` does for its account.
     """
 
-    def __init__(self, open_session: Callable[[str], ImapSession]) -> None:
+    def __init__(
+        self,
+        open_session: Callable[[str], ImapSession],
+        *,
+        no_password: tuple[type[Exception], ...] = (),
+    ) -> None:
         """Describe the connections. None is opened until a fetch needs it.
 
         Args:
             open_session: Opens a session for an account id.
+            no_password: What ``open_session`` raises when the account's password can't be had,
+                as the TUI's ``CredentialError``: a fetch one stops is :class:`Unavailable` with
+                ``no_password`` set (#266).
         """
         self.open_session = open_session
+        self._no_password = no_password
         self._sessions: dict[str, ImapSession] = {}
         self._examined: dict[str, tuple[str, int]] = {}
         self._locks: dict[str, threading.Lock] = {}
@@ -369,7 +393,9 @@ class Foreground:
                     session = self.open_session(account)
                 except ImapError, OSError:
                     raise
-                except Exception as error:  # Such as a password that can't be had.
+                except self._no_password as error:  # The password can't be had (#266).
+                    raise Unavailable(f"can't log in: {error}", no_password=True) from None
+                except Exception as error:  # Such as an account the config no longer lists.
                     raise Unavailable(f"can't log in: {error}") from None
                 self._sessions[account] = session
             return self._fetch(session, account, folder, uidvalidity, uid)
