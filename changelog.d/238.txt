@@ -1,0 +1,7 @@
+- Fixed: `U`, `s`, `m`, `#`, `u` and the read mark on opening no longer log in with a password the account's server refused, which can get it locked (#238)
+- Fixed: a write's login takes its account's turn, so one begun while another is on its way waits for its answer, and a wrong password goes once (#238)
+- Added: a write a refused login stops opens nothing, not even a delete's vault, and says so in the reader's words, with the key that tries again (#238)
+- Changed: a refusal a write's login meets is recorded and said once, so the automatic syncs pass the account over too; one that works ends it (#238)
+- Changed: the writable session opener takes the password read for its login, as the read-only one does, in the CLI, the demo and the tests (#238)
+- Added: tests that the adapter's two writable connection classes keep no record of an AUTHENTICATE PLAIN login, as the read-only two don't (#238)
+- Changed: README.md and docs/PLAN.md (§5.2, §5.5 step 9 and §5.7) count the writes among the logins that pass a refused password over (#238)

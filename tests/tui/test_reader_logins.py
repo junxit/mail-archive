@@ -708,7 +708,9 @@ async def test_a_message_shown_as_refused_opens_by_itself_once_a_login_works(
         assert shows(reader, key) and reader.loaded is not None
         assert fetched(server) == [(where.folder, (where.uid,))] and stored() == [(where.uid,)]
         password = REFUSED if how == "ctrl+r" else CHANGED
-        assert logins.tried("work") == [REFUSED, password, password]  # The sync's, the reader's.
+        # The sync's, the reader's, and the read mark's, which logs in as they do (#238).
+        assert logins.tried("work") == [REFUSED, password, password, password]
+        assert logins.writes("work") == [password]
         assert refusals(app) == [WORK_REFUSED]
 
 

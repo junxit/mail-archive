@@ -519,7 +519,7 @@ async def test_no_accounts_says_how_to_add_one(tmp_path: Path) -> None:
     from mail_archive.config import Config
     from mail_archive.demo.mailbox import MemoryPasswords
 
-    def no_session(account: object) -> object:
+    def no_session(account: object, **_: object) -> object:
         raise AssertionError("the TUI opened a session")
 
     backends = Backends(

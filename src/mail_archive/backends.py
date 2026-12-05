@@ -66,18 +66,22 @@ class WritableSessionOpener(Protocol):
     writes (docs/decisions.md, D9, invariants 1 and 7).
     """
 
-    def __call__(self, account: Account) -> WritableSession:
+    def __call__(self, account: Account, *, password: str | None = None) -> WritableSession:
         """Log in to an account's server, with the writes the TUI's actions need.
 
         Args:
             account: The account.
+            password: The password to log in with, in place of the account's own from the
+                keychain or its ``password_cmd``: the TUI's writes log in with the one the
+                run's refused logins read for them, as every other login of the TUI's does
+                (#238). None for the account's own.
 
         Returns:
             The session, to be used in a ``with`` block.
 
         Raises:
             ImapError: If the server can't be reached or refuses the login.
-            CredentialError: If the account's password can't be had.
+            CredentialError: If the account's own password can't be had.
         """
         ...
 
@@ -139,7 +143,8 @@ class Backends:
             password can't be had. Given a password, it logs in with that one instead.
         open_writable_session: Logs in to an account's server with the writes the TUI's
             actions need (:class:`WritableSessionOpener`, #9). It is a factory of its own, so
-            sync and archive can't reach it (D9): they take ``open_session``.
+            sync and archive can't reach it (D9): they take ``open_session``. Given a password,
+            it logs in with that one instead, as the TUI's writes have it do (#238).
         read_password: Reads an account's own password, from the keychain or its
             ``password_cmd``, as ``open_session`` does before it logs in, but logging in to
             nothing. It raises ``CredentialError`` if the password can't be had. Live updates

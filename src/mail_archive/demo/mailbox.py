@@ -437,11 +437,15 @@ class DemoMailbox:
         """
         return self._server(account).connect()
 
-    def _open_writable_session(self, account: Account) -> WritableSession:
+    def _open_writable_session(
+        self, account: Account, *, password: str | None = None
+    ) -> WritableSession:
         """Open a session on an account's in-memory server that may also change mail (#9).
 
         Args:
             account: The account.
+            password: The password read for the login, as the TUI's writes give it (#238),
+                which the in-memory servers don't ask for.
 
         Returns:
             The session.
@@ -449,6 +453,7 @@ class DemoMailbox:
         Raises:
             ImapConnectionError: If the demo has no server for the account.
         """
+        del password  # Asked for by no server here, and kept in no frame (D16).
         return self._server(account).connect_writable()
 
     def _server(self, account: Account) -> FakeImapServer:

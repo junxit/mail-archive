@@ -349,14 +349,14 @@ class RefusedLogins:
         finally:
             del password, digest, read  # Out of tracebacks that show local variables (D16).
 
-    def log_in(
+    def log_in[S: ImapSession](
         self,
         account: str,
         read_password: Callable[[], str],
-        open_session: Callable[[str], ImapSession],
+        open_session: Callable[[str], S],
         *,
         again: bool = False,
-    ) -> ImapSession:
+    ) -> S:
         """Log in to an account's server, unless it refused the same password before; and only
         once no other login of the account is on its way there (#156).
 
@@ -377,7 +377,8 @@ class RefusedLogins:
                 ``ctrl+r`` does, unless it was refused again since this began, by another login.
 
         Returns:
-            The session.
+            The session, of the kind ``open_session`` opens: the TUI's writes log in through
+            here too (#238).
 
         Raises:
             LoginRefused: If the server refuses the login, or mail-archive can't send it as the

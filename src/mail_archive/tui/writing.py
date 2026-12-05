@@ -19,6 +19,25 @@ actions use: sync and archive take the read-only one (D9, invariants 1 and 7).
   archived. Its confirmation has already said whether the vault holds a copy (D9, invariant 1).
 - :func:`undo` reverses the last of them (``u``), newest first, from the run's in-memory stack.
 
+**Logging in (#238).** A write logs in as every other login of the run does, by the reader's
+rules (#125): through the run's one :class:`~mail_archive.core.logins.RefusedLogins`, which the
+app's :class:`~mail_archive.tui.live.Logins` holds and hands each job. The writable opener is
+wired in here, in :func:`_log_in`, since the tripwire keeps every name that writes out of the
+app and its logins (#178). So a write's login takes its account's turn: begun while the
+reader's, a watcher's or a sync's is on its way, it waits for that one's answer, and takes a
+refusal of the same password for its own (#156). It sends no password the server refused,
+until ``ctrl+r``'s login works or the password changes (#112, #152); a refusal it meets is
+recorded, and said once, as theirs is, so the automatic syncs pass the account over too; and a
+login of its that works ends a refusal.
+
+Before it opens anything, a job asks whether its login would be refused without being tried,
+as an archive does (#151): if it would, it sends nothing and opens nothing, not even the vault a
+delete makes when there is none yet. It says so in the reader's words, with the key that tries
+again (:meth:`~mail_archive.tui.live.Logins.problem`), as a job whose login is refused as it is
+made does. The read mark that opening a message sets says nothing of a refusal, as it says
+nothing when it works: the refusal's own notification said it, and the status bar names the
+account.
+
 **The vault's lock.** A flag change and a delete may touch the vault, so they hold it; a move
 doesn't touch the vault at all, and holds nothing. A job that can't get the lock says so and
 changes nothing.
@@ -36,8 +55,10 @@ import sqlite3
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
+from functools import partial
+from typing import Protocol
 
-from mail_archive.backends import Backends
+from mail_archive.backends import Backends, WritableSessionOpener
 from mail_archive.config import Account, Config
 from mail_archive.core import writes
 from mail_archive.core.bin import BinError
@@ -46,6 +67,7 @@ from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.imap import ImapError, WritableSession
 from mail_archive.core.listing import Folder, Row
+from mail_archive.core.logins import REFUSED_BEFORE, LoginRefused, RefusedLogins
 from mail_archive.core.state import Detail, Place, attach_vault
 from mail_archive.core.sync import LOCK_DIR
 from mail_archive.core.vault import (
@@ -98,6 +120,31 @@ class Change:
     remove: frozenset[str] = frozenset()
     target: MoveFolder | None = None
     listed: MoveFolder | None = None
+
+
+class Logins(Protocol):
+    """How a write logs in, and what it says when a refused login stops it: the app's
+    :class:`~mail_archive.tui.live.Logins`, which holds the run's one
+    :class:`~mail_archive.core.logins.RefusedLogins` (#238). A job uses both on its own thread,
+    never the UI's (D6).
+    """
+
+    @property
+    def refused(self) -> RefusedLogins:
+        """The run's refused logins, which every login of the run goes through."""
+        ...
+
+    def problem(self, account: str) -> str:
+        """Say that a refused login stops work on an account, and which key tries it again,
+        without quoting the server, which the refusal's own notification did.
+
+        Args:
+            account: The account id.
+
+        Returns:
+            The words, for a note to put through ``safe_line()`` (D20).
+        """
+        ...
 
 
 def refusal(row: Row | None, *, account: Account | None) -> str | None:
@@ -183,6 +230,7 @@ def flags(
     stack: UndoStack,
     change: Change,
     *,
+    logins: Logins,
     quiet: bool = False,
 ) -> None:
     """Add or take away flags on one message: a job's body.
@@ -193,7 +241,10 @@ def flags(
         config: The run's config.
         stack: The run's undo stack, which the write is pushed onto.
         change: What to change.
-        quiet: Whether to say nothing when it worked, as opening a message does.
+        logins: How the run logs in: the app's, so that a password a server refused isn't
+            sent again (#238).
+        quiet: Whether to say nothing when it worked, as opening a message does; nor when a
+            refused login stops it, which has been said.
     """
 
     def body(session: WritableSession, cache: sqlite3.Connection, held: _Held) -> None:
@@ -211,7 +262,17 @@ def flags(
         if not quiet:
             reporter.note(f"{done.undo.words}.")
 
-    _run(reporter, backends, config, change.account, body, vault=True, what="change it")
+    _run(
+        reporter,
+        backends,
+        config,
+        logins,
+        change.account,
+        body,
+        vault=True,
+        what="change it",
+        quiet=quiet,
+    )
 
 
 def move(
@@ -220,6 +281,8 @@ def move(
     config: Config,
     stack: UndoStack,
     change: Change,
+    *,
+    logins: Logins,
 ) -> None:
     """Move one message to another folder: a job's body.
 
@@ -229,6 +292,7 @@ def move(
         config: The run's config.
         stack: The run's undo stack.
         change: What to move, and where.
+        logins: How the run logs in (#238).
     """
     target = change.target
     if target is None:
@@ -240,7 +304,7 @@ def move(
         stack.push(done.undo)
         reporter.note(f"{done.undo.words}: {subject(change.row.subject)}.")
 
-    _run(reporter, backends, config, change.account, body, vault=False, what="move it")
+    _run(reporter, backends, config, logins, change.account, body, vault=False, what="move it")
 
 
 def delete(
@@ -249,6 +313,8 @@ def delete(
     config: Config,
     stack: UndoStack,
     change: Change,
+    *,
+    logins: Logins,
 ) -> None:
     """Delete one message to the server's Trash, and write it down: a job's body (D9).
 
@@ -258,6 +324,7 @@ def delete(
         config: The run's config.
         stack: The run's undo stack.
         change: What to delete, and the Trash folder to move it to.
+        logins: How the run logs in (#238).
     """
     trash = change.target
     if trash is None:
@@ -278,7 +345,15 @@ def delete(
     # A delete is written down in the vault's deleted-mail bin (D9), so the vault is made for
     # it if there isn't one yet, as the first archive makes it.
     _run(
-        reporter, backends, config, change.account, body, vault=True, create=True, what="delete it"
+        reporter,
+        backends,
+        config,
+        logins,
+        change.account,
+        body,
+        vault=True,
+        create=True,
+        what="delete it",
     )
 
 
@@ -289,6 +364,8 @@ def undo(
     stack: UndoStack,
     account: Account,
     step: Undoable,
+    *,
+    logins: Logins,
 ) -> None:
     """Reverse the last write: a job's body.
 
@@ -304,6 +381,7 @@ def undo(
         stack: The run's undo stack, which the step comes off once the undo can run.
         account: The account whose server it writes to.
         step: What to reverse.
+        logins: How the run logs in (#238).
     """
 
     def body(session: WritableSession, cache: sqlite3.Connection, held: _Held) -> None:
@@ -311,7 +389,7 @@ def undo(
         said = writes.undo(session, cache, step, vault=held.vault, vault_db=held.vault_db)
         reporter.note(said)
 
-    _run(reporter, backends, config, account, body, vault=True, what="undo it")
+    _run(reporter, backends, config, logins, account, body, vault=True, what="undo it")
 
 
 # --- Running one -------------------------------------------------------------------------------
@@ -362,12 +440,14 @@ def _run(
     reporter: Reporter,
     backends: Backends,
     config: Config,
+    logins: Logins,
     account: Account,
     body: Body,
     *,
     vault: bool,
     what: str,
     create: bool = False,
+    quiet: bool = False,
 ) -> None:
     """Open what a write needs, run it, and turn every error it can expect into a note.
 
@@ -375,17 +455,24 @@ def _run(
         reporter: The job's reporter.
         backends: What the run works on.
         config: The run's config.
+        logins: How the run logs in (#238).
         account: The account whose server it writes to.
         body: What to do, given the session, the cache and the vault it holds.
         vault: Whether it may touch the vault, and so holds the vault's lock.
         what: What it was trying to do, for a refusal: ``"delete it"``.
         create: Whether to make the vault when there isn't one, as a delete does, since it is
             written down there (D9).
+        quiet: Whether to say nothing of a refused login, as the read mark that opening a
+            message sets doesn't: the refusal's own notification said it, and the status bar
+            names the account.
     """
     try:
-        _attempt(backends, config, account, body, vault=vault, create=create)
+        _attempt(backends, config, logins, account, body, vault=vault, create=create)
     except WriteRefused as error:
         reporter.note(f"Didn't {what}: {error}", "warning")
+    except LoginRefused:  # Refused now, or before; in the reader's words, not the server's.
+        if not quiet:
+            reporter.note(f"Can't {what}: {logins.problem(account.id)}", "error")
     except VaultBusy:
         reporter.note(
             f"Can't {what} yet: another mail-archive command is using the vault; try again "
@@ -406,6 +493,7 @@ def _run(
 def _attempt(
     backends: Backends,
     config: Config,
+    logins: Logins,
     account: Account,
     body: Body,
     *,
@@ -414,10 +502,18 @@ def _attempt(
 ) -> None:
     """Do what :func:`_run` says, raising what it can expect.
 
-    ``vault.db`` is attached to the header cache either way, so that the write can tell
-    whether the vault holds a copy; only a job that may change the vault holds its lock and
-    opens its own connection to it.
+    It asks first whether the account's login would be refused without being tried, as an
+    archive does (#151), so that a refusal that stands opens nothing, not even the vault a
+    delete would make (#238). Then ``vault.db`` is attached to the header cache either way, so
+    that the write can tell whether the vault holds a copy; only a job that may change the
+    vault holds its lock and opens its own connection to it. The login comes last, through
+    :func:`_log_in`.
+
+    Raises:
+        LoginRefused: If the account's login is refused, now or before (#238).
     """
+    if logins.refused.refuses(account.id, partial(backends.read_password, account)):
+        raise LoginRefused(REFUSED_BEFORE, tried=False)  # As the login itself would.
     opened = (
         open_vault(config.vault, create=create, check_mounts=backends.check_mounts)
         if create or _vault(config)
@@ -425,19 +521,66 @@ def _attempt(
     )
     with closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
         if opened is None or not vault:
-            with (
-                attach_vault(cache, opened),
-                backends.open_writable_session(account) as session,
-            ):
+            with attach_vault(cache, opened), _log_in(backends, logins, account) as session:
                 body(session, cache, _Held(None, None))
             return
         with (
             vault_lock(backends.data_dir / LOCK_DIR, opened),
             closing(opened.open_db()) as vault_db,
             attach_vault(cache, opened),
-            backends.open_writable_session(account) as session,
+            _log_in(backends, logins, account) as session,
         ):
             body(session, cache, _Held(opened, vault_db))
+
+
+def _log_in(backends: Backends, logins: Logins, account: Account) -> WritableSession:
+    """Log in to change an account's mail, on the job's thread, through the run's refused logins
+    (#238): taking the account's turn, and not with a password its server refused, until that
+    refusal has ended. A refusal it meets is recorded, and said once; a login that works ends
+    one.
+
+    Args:
+        backends: What the run works on: how it reads a password, and its writable opener.
+        logins: How the run logs in.
+        account: The account.
+
+    Returns:
+        The session, to be used in a ``with`` block.
+
+    Raises:
+        LoginRefused: If the server refuses the login, now or before.
+        ImapError: If the server can't be reached, or fails the login only for now; or another
+            login of the account had no answer in time, so that this one wasn't sent.
+        CredentialError: If the account's password can't be read.
+    """
+    return logins.refused.log_in(
+        account.id,
+        partial(backends.read_password, account),
+        partial(_open_with, backends.open_writable_session, account),
+    )
+
+
+def _open_with(
+    open_session: WritableSessionOpener, account: Account, password: str
+) -> WritableSession:
+    """Log in to change an account's mail, with the password read for it.
+
+    However the login ends, the password leaves this frame, which the traceback of a failed
+    login keeps, as when the server can't be reached: a crash screen that shows local
+    variables, as Textual's does, can't show it (D16).
+
+    Args:
+        open_session: The run's writable session opener.
+        account: The account.
+        password: The password.
+
+    Returns:
+        The session.
+    """
+    try:
+        return open_session(account, password=password)
+    finally:
+        del password  # Out of tracebacks that show local variables (D16).
 
 
 def _vault(config: Config) -> bool:

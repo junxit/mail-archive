@@ -36,8 +36,8 @@
   ``AUTH=PLAIN`` for a password outside ASCII, sends nothing, and is passed over, and tried
   again by ``ctrl+r``, as a refused login is. But its notification says the server's
   configuration is in the way, not a wrong password, and what the server would have to offer;
-  the status bar says the account can't be logged in to; and the reader and the archive say
-  that the server's configuration keeps mail-archive out.
+  the status bar says the account can't be logged in to; and the reader, the archive and the
+  writes say that the server's configuration keeps mail-archive out.
 - **A password that can't be had (#126)**, as when the keychain has none for the account, or
   its ``password_cmd`` fails, has the watcher say once that the account has no live updates,
   and why; it then waits as for a refused login, reading the password no more on its own,
@@ -57,12 +57,18 @@
   before it journals anything, so an account whose login is refused is left out of the archive
   without a login and with nothing written, and the archive's own note says which key tries the
   account again.
+- **The writes' logins (#238)** go through it too: ``U``, ``s``, ``m``, ``#``, ``u`` and the
+  read mark on opening. Each job logs in through :attr:`Logins.refused` itself, with an opener
+  that :mod:`~mail_archive.tui.writing` names, since this module names nothing that writes
+  (#178). It asks first, as an archive does, and opens nothing while a refusal stands; its note
+  says why in :meth:`Logins.problem`'s words, and a refusal of its login is recorded, and said,
+  as a sync's is.
 - **One login at a time (#156).** Through it, one login per account goes to its server at a
-  time, whoever makes it. One begun meanwhile waits for that one's answer, a watcher's on its
-  own thread and the others on their thread workers, never on the UI thread, and takes a
-  refusal of the same password for its own: so the reader's login and a watcher's, begun at once
-  as the app starts, send a wrong password once. Meanwhile the reader says it is fetching the
-  message from the server, and keys answer.
+  time, whoever makes it, a write too. One begun meanwhile waits for that one's answer, a
+  watcher's on its own thread and the others on their thread workers, never on the UI thread,
+  and takes a refusal of the same password for its own: so the reader's login and a watcher's,
+  begun at once as the app starts, send a wrong password once. Meanwhile the reader says it is
+  fetching the message from the server, and keys answer.
 - **A server that can't check logins just now (#154)**, as it fails a login with RFC 5530's
   ``[UNAVAILABLE]``, hasn't refused it: nothing is recorded (D16), and the syncs on their own go
   on trying. Each login a watcher or a sweep makes tells the app how it ended, as an
@@ -179,10 +185,11 @@ class LiveChanged(Message):
 class Logins:
     """How the app logs in to its accounts' servers: the reader's foreground connection (#125),
     the archive (#151), the watchers and the syncs (#112), each through the run's one
-    :class:`~mail_archive.core.logins.RefusedLogins`. So once a server refuses an account's
-    password, nothing logs in with it again, not even to open mail or to archive, until it
-    changes or ``ctrl+r`` tries again; and a refusal of the reader's login is recorded, and
-    said, as a sync's is.
+    :class:`~mail_archive.core.logins.RefusedLogins`; and the writes (#238), whose jobs log in
+    through :attr:`refused` with the opener of their own module. So once a server refuses an
+    account's password, nothing logs in with it again, not even to open mail, to archive or to
+    change mail, until it changes or ``ctrl+r`` tries again; and a refusal of the reader's
+    login, or a write's, is recorded, and said, as a sync's is.
 
     The app makes it before its foreground connection and its live updates, and holds it, not
     the live updates: a run without them, as some tests make, opens mail, archives and syncs
@@ -300,9 +307,9 @@ class Logins:
     def problem(self, account: str) -> str:
         """Say why a refused login stops work on an account, now or before, and which key tries
         it again: the reader can't open a message of it (#125), and an archive of it makes no
-        login (#151). It doesn't quote the server, which the refusal's own notification did. A
-        login mail-archive can't send, as the server offers no way to, is the server's
-        configuration, not the password (#153).
+        login (#151), nor does a write (#238). It doesn't quote the server, which the refusal's
+        own notification did. A login mail-archive can't send, as the server offers no way to,
+        is the server's configuration, not the password (#153).
 
         Args:
             account: The account id.

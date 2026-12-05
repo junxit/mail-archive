@@ -44,6 +44,7 @@ from mail_archive.core.imap import (
     ImapLoginError,
     ImapLoginNotOffered,
     ImapSession,
+    WritableSession,
 )
 from mail_archive.core.imap_adapter import GuardedIMAPClient, PasswordLogin, _log_in
 from mail_archive.core.listing import SERVER
@@ -345,9 +346,10 @@ WORK_NO_PASSWORD = f"Work: no live updates: {WORK_MISSING}"
 
 
 class Logins:
-    """The run's reading of passwords and logging in, as a test stands them in: each account's
-    password is the test's to change, as in the keychain, and the servers refuse
-    :data:`REFUSED`, as a provider does once the password was changed elsewhere.
+    """The run's reading of passwords and logging in, as a test stands them in, the writes'
+    logins too (#238): each account's password is the test's to change, as in the keychain, and
+    the servers refuse :data:`REFUSED`, as a provider does once the password was changed
+    elsewhere.
 
     Attributes:
         passwords: Each account's password, by id; :data:`TAKEN` for one not there.
@@ -377,13 +379,17 @@ class Logins:
         self.not_offered: dict[str, ImapLoginNotOffered] = {}
         self.hold: Callable[[Account], None] | None = None
         self._lock = threading.Lock()
-        self._tried: list[tuple[str, str]] = []
+        # Each login's account and password, and whether it was to change mail.
+        self._tried: list[tuple[str, str, bool]] = []
         self._reads: list[str] = []
 
     def backends(self) -> Backends:
         """The demo's backends, with these logins."""
         return dataclasses.replace(
-            self.demo.backends, open_session=self.open_session, read_password=self.read
+            self.demo.backends,
+            open_session=self.open_session,
+            open_writable_session=self.open_writable_session,
+            read_password=self.read,
         )
 
     def read(self, account: Account) -> str:
@@ -402,9 +408,23 @@ class Logins:
 
     def open_session(self, account: Account, *, password: str | None = None) -> ImapSession:
         """Log in with a password, the account's own by default, or refuse it."""
+        self._log_in(account, password, writable=False)
+        return self.demo.servers[account.id].connect()
+
+    def open_writable_session(
+        self, account: Account, *, password: str | None = None
+    ) -> WritableSession:
+        """Log in to change mail, as :meth:`open_session` logs in, or refuse it (#238)."""
+        self._log_in(account, password, writable=True)
+        return self.demo.servers[account.id].connect_writable()
+
+    def _log_in(self, account: Account, password: str | None, *, writable: bool) -> None:
+        """Count a login, hold it if the test says so, then let it through, or refuse it as the
+        server would, fail it only for now (#154), or as the IMAP adapter does a login it can't
+        send (#153)."""
         password = self.read(account) if password is None else password
         with self._lock:
-            self._tried.append((account.id, password))
+            self._tried.append((account.id, password, writable))
         if self.hold is not None:
             self.hold(account)
         not_offered = self.not_offered.get(account.id)
@@ -415,12 +435,18 @@ class Logins:
             raise ImapLoginError(f"{where} refused the login: {UNAVAILABLE}")
         if password in self.refused:
             raise ImapLoginError(f"{where} refused the login: {AUTHENTICATION_FAILED}")
-        return self.demo.servers[account.id].connect()
 
     def tried(self, account: str) -> list[str]:
-        """The passwords each login to an account was tried with, oldest first."""
+        """The passwords each login to an account was tried with, oldest first: a write's
+        too."""
         with self._lock:
-            return [password for one, password in self._tried if one == account]
+            return [password for one, password, _ in self._tried if one == account]
+
+    def writes(self, account: str) -> list[str]:
+        """The passwords each login to change an account's mail was tried with, oldest first
+        (#238)."""
+        with self._lock:
+            return [password for one, password, write in self._tried if one == account and write]
 
 
 def refusals(app: MailArchiveApp) -> list[str]:

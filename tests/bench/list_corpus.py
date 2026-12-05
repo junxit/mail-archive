@@ -59,7 +59,7 @@ class Corpus:
     backends: Backends
 
 
-def _no_session(account: object) -> object:
+def _no_session(account: object, **_: object) -> object:
     raise ImapConnectionError("the list benchmark has no server")
 
 
