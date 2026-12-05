@@ -48,9 +48,9 @@ def _block_widget(block: Block, opened: bool = False) -> Static:
 
 
 def _shown(blocks: Sequence[Block]) -> list[Block]:
-    """The blocks a body shows a widget each for: each fold, and each run of text, as one
-    block with a blank line between its parts, as the space below a widget of each showed them
-    (#164). :func:`~mail_archive.core.mime.fold` makes one block of a run of text already, but
+    """The blocks a body shows a widget each for: each fold, and each run of text as one block,
+    a blank line between its parts, as the space below a widget of each showed them (#164).
+    :func:`~mail_archive.core.mime.fold` already makes one block of each run of text, except
     where a fold between two came to nothing, as a quote of blank lines does."""
     shown: list[Block] = []
     for block in blocks:

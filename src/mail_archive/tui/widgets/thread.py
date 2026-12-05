@@ -253,6 +253,7 @@ class MessageCard(Vertical):
         body = MessageBody(self._blocks, opened=self._opened, classes="card-body")
         body.display = bool(self._blocks)
         yield body
+        self._links_list = self._attachments_list = None
         if self._links.plain:
             self._links_list = Static(self._links, classes="card-links")
             yield self._links_list
