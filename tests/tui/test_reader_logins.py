@@ -772,9 +772,10 @@ async def test_a_conversation_opens_each_refused_message_again_and_no_more(tmp_p
     one login, the reader's own, and none of the ten is opened again: 40 fetches, fewer than the
     conversation's 50 messages (#155).
 
-    ctrl+r's sync waits at the server meanwhile, and the poll is off: the end of either reads
-    the conversation again (#165), which would cut the opening short, as it does any, and open
-    the message under way a second time."""
+    Meanwhile ctrl+r's sync ends, and the poll looks for writes all through: the end of either
+    reads the conversation again (#165), which cuts the opening short, as it does any, but not
+    the read of the message under way, which the opening that follows takes, so that no message
+    is fetched twice (#270)."""
     server = garden_server()
     garden = made_backends(tmp_path / "garden", server)
     archive_garden(garden, server, range(0, LENGTH - 1, 5))  # Ten, but not the row's own.
@@ -788,13 +789,6 @@ async def test_a_conversation_opens_each_refused_message_again_and_no_more(tmp_p
         return server.connect()
 
     app = app_of(dataclasses.replace(garden, open_session=log_in, read_password=lambda _: REFUSED))
-    app.poll_seconds = 3600.0
-    reached, released = threading.Event(), threading.Event()
-
-    def hold() -> None:  # Longer than the test waits for the opens, so its own wait says so.
-        reached.set()
-        assert released.wait(60), "the test never let ctrl+r's sync go"
-
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot, seconds=30)
         reader = app.query_one(ReaderPane)
@@ -811,14 +805,8 @@ async def test_a_conversation_opens_each_refused_message_again_and_no_more(tmp_p
         assert origins() == [Origin.VAULT] * 10 and tried == ["work"]
         refusing = False  # The provider lets the account in again.
         server.calls.clear()
-        server.before("list_folders", hold)  # ctrl+r's sync, once its login has worked.
-        try:
-            await pilot.press("ctrl+r")
-            await until(reached.is_set, "ctrl+r's sync at the server")
-            await until(lambda: len(origins()) == LENGTH, "every message opened", seconds=30)
-            assert len(fetched(server)) == LENGTH - 10
-        finally:
-            released.set()
+        await pilot.press("ctrl+r")
+        await until(lambda: len(origins()) == LENGTH, "every message opened", seconds=30)
         await until(lambda: "sync" not in app.jobs, "ctrl+r's sync")
         await settle(pilot, seconds=30)
         assert sorted(origins()) == sorted([Origin.SERVER] * (LENGTH - 10) + [Origin.VAULT] * 10)
@@ -1377,8 +1365,9 @@ async def test_a_conversation_opens_each_message_its_password_kept_again_and_no_
     each of the 40 opens again with no key, once, through one login, the reader's own, and none
     of the ten is opened again: 40 fetches, fewer than the conversation's 50 messages (#266).
 
-    ctrl+r's sync waits at the server meanwhile, and the poll is off, as in #155's test: the end
-    of either reads the conversation again (#165), which would cut the opening short."""
+    Meanwhile ctrl+r's sync ends, and the poll looks for writes all through, as in #155's test:
+    the end of either reads the conversation again (#165), which cuts the opening short but
+    fetches no message twice (#270)."""
     server = garden_server()
     garden = made_backends(tmp_path / "garden", server)
     archive_garden(garden, server, range(0, LENGTH - 1, 5))  # Ten, but not the row's own.
@@ -1396,14 +1385,7 @@ async def test_a_conversation_opens_each_message_its_password_kept_again_and_no_
         return server.connect()
 
     app = app_of(dataclasses.replace(garden, open_session=log_in, read_password=read))
-    app.poll_seconds = 3600.0
     app.logins.refused.clock = Clock()  # Within the failed read's wait all through.
-    reached, released = threading.Event(), threading.Event()
-
-    def hold() -> None:  # Longer than the test waits for the opens, so its own wait says so.
-        reached.set()
-        assert released.wait(60), "the test never let ctrl+r's sync go"
-
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot, seconds=30)
         reader = app.query_one(ReaderPane)
@@ -1421,14 +1403,8 @@ async def test_a_conversation_opens_each_message_its_password_kept_again_and_no_
         assert origins() == [Origin.VAULT] * 10 and reads == ["work"] and tried == []
         missing = False  # The keychain has it again.
         server.calls.clear()
-        server.before("list_folders", hold)  # ctrl+r's sync, once its login has worked.
-        try:
-            await pilot.press("ctrl+r")
-            await until(reached.is_set, "ctrl+r's sync at the server")
-            await until(lambda: len(origins()) == LENGTH, "every message opened", seconds=30)
-            assert len(fetched(server)) == LENGTH - 10
-        finally:
-            released.set()
+        await pilot.press("ctrl+r")
+        await until(lambda: len(origins()) == LENGTH, "every message opened", seconds=30)
         await until(lambda: "sync" not in app.jobs, "ctrl+r's sync")
         await settle(pilot, seconds=30)
         assert sorted(origins()) == sorted([Origin.SERVER] * (LENGTH - 10) + [Origin.VAULT] * 10)

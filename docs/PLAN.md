@@ -1677,8 +1677,11 @@ message from a label folder only removes the label, so the mail stays in All Mai
   of the TUI's own jobs, the sidebar's counts, the folder's header and the rows in view are
   read again, the cursor staying on its message, and a search runs again. The conversation the
   reader shows is read again too, since the list shows it at its newest message and so its row
-  says nothing about the others (#165). An indexing job's end reads again at once, but only if
-  a database changed.
+  says nothing about the others (#165). That read starts the opening of its messages again, as
+  does an open again of what a refusal kept (#155), or a row of it that the list announces
+  afresh, as after the read mark's write; the opening cut short leaves the read of the message
+  in hand under way, and the new one takes what it gives, so each message is fetched and opened
+  once (#270). An indexing job's end reads again at once, but only if a database changed.
 - **Links are numbered** `[1]`, `[2]`, and so on. Opening one always shows the full URL and asks
   for confirmation. Phase 5 adds the warning when the link's text and target disagree.
 - **The reader** (`core/mime.py`, `core/opening.py`, #8) opens archived mail from its vault file,

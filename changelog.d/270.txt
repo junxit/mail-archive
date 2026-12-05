@@ -1,0 +1,4 @@
+- Fixed: a read of the conversation the reader shows, as after a write, sync or poll, no longer fetches or opens twice the message being opened (#270)
+- Fixed: nor does an open again of what a refusal or a missing password kept, or a row of the same conversation that the list announces afresh (#270)
+- Changed: #155's and #266's 50-message tests no longer hold ctrl+r's sync or stop the poll, and still count each message fetched once (#270)
+- Changed: docs/PLAN.md (§6.1, Refresh) says that an opening cut short leaves the read of its message under way for the next to take (#270)
