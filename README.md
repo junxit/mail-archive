@@ -388,11 +388,12 @@ The TUI:
   was refused is left out of the archive, with nothing saved for it and nothing changed on the
   server, and the archive says the login was refused and which key tries the account again; the
   other accounts of the same `e` are archived as ever. Nor do `U`, `s`, `m`, `#` and `u`: they
-  change nothing, on the server or in your vault, and say the login was refused and that
-  `ctrl+r` tries again; a message you open stays unread on the server meanwhile, without a
-  word, as marking one read says nothing either. A login refused as you open a message, archive
-  or change mail counts too: from then on, the syncs on their own don't log in to the account
-  either.
+  change nothing on the server and write nothing to your vault, and say the login was refused
+  and that `ctrl+r` tries again. Only a `#` refused as it logs in, rather than before, can leave
+  behind the empty vault it made, where there was none. A message you open stays unread on the
+  server meanwhile, without a word, as marking one read says nothing either. A login refused as
+  you open a message, archive or change mail counts too: from then on, the syncs on their own
+  don't log in to the account either.
   A server that says the failure is only for now (`[UNAVAILABLE]`), as when its check of
   logins is down, hasn't refused the login: syncs on their own go on trying it. A notification
   says once, however many tries fail, that the server can't check logins just now, and what it
