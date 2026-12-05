@@ -407,7 +407,8 @@ The TUI:
   below), it also syncs every account, as `ctrl+r` does, but quietly: a notification only for
   what went wrong, and only once. The status bar says `live` while every account is watched, and
   names an account that is offline while the TUI reconnects to it, which it does on its own,
-  after a wait that grows to 5 minutes. A server without IDLE gets a notification, and its new
+  after a wait that grows to 5 minutes, as it logs in again to a server that can't check logins
+  just now (below). A server without IDLE gets a notification, and its new
   mail comes with each sync. An account whose password can't be had, as when the keychain is
   locked or has none for it, or its `password_cmd` fails, gets one too, and the status bar says
   `no password` beside its name, after any account whose login was refused. It is watched
@@ -447,11 +448,14 @@ The TUI:
   you open a message, archive or change mail counts too: from then on, the syncs on their own
   don't log in to the account either.
   A server that says the failure is only for now (`[UNAVAILABLE]`), as when its check of
-  logins is down, hasn't refused the login: syncs on their own go on trying it. A notification
+  logins is down, hasn't refused the login: syncs on their own go on trying it, and so do the
+  live updates, 30 seconds after the first failure, then after a wait that doubles to 5
+  minutes, so the account is watched again soon after the server checks logins, without
+  waiting for the next sync. Each try reads the password, as each sync's does. A notification
   says once, however many tries fail, that the server can't check logins just now, and what it
   said; the status bar says `logins down` beside the account's name, after any account whose
   login was refused or that has no password, until a login works, fails another way, or is
-  refused.
+  refused: while a try can't reach the server, it says the account is offline instead.
   A login mail-archive can't send, as to a server that doesn't offer `AUTH=PLAIN`, which a
   password outside ASCII needs, or that disables `LOGIN` without it, sends nothing. Its
   notification says the server's configuration is in the way, not a wrong password, and what

@@ -1,0 +1,5 @@
+- Fixed: after its server says `[UNAVAILABLE]`, a watcher logs in again on its own, 30 seconds later, then after waits that double to 5 minutes (#326)
+- Added: `core/live.py`'s `LoginsDown`, which a watcher reports for such a failure, with the server's words and its wait, rather than `Refused` (#326)
+- Fixed: while a server can't check logins, a watcher's try that can't reach it shows the account offline in the status bar, not nothing (#326)
+- Changed: `for_now()`, which quotes a server from `[UNAVAILABLE]` on, moves from `tui/live.py` to `core/logins.py`, for the watcher's event too (#326)
+- Changed: README.md and docs/PLAN.md (§5.5 step 9) say a watcher logs in again on its own after `[UNAVAILABLE]`, and what a spell costs (#326)

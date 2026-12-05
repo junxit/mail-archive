@@ -785,14 +785,27 @@ each folder in an account:
    `ctrl+r`, whose sweep tries it anyway; once a sweep's login works, the watcher takes its
    connection and watches again. A failure that the server says is only for now, RFC 5530's
    `[UNAVAILABLE]`, as when its check of logins is down, isn't a refusal: nothing is recorded,
-   and the next sweep logs in again, which the watcher waits for. The TUI's live updates keep
-   that state themselves (#154): each login the watcher or a sweep makes tells them how it
+   and the sweeps log in again. Nor does the watcher wait for them (#326): it reports that
+   state as its own (`LoginsDown`), with the server's words from the code on and its wait, and
+   logs in again on its own 30 seconds later, then after a wait that doubles up to 5 minutes,
+   until a login works. It is the wait that a dropped connection's failures double, so a
+   failure of either kind in a row doubles it, and an `IDLE` that ends as it should starts it
+   over. Not a second, as after a drop: such an outage is seldom over in one, a provider may
+   count each failed login against the account, and each try reads the password, which a
+   `password_cmd` may prompt for. A sweep's login that works first lends the watcher its
+   connection, as after a refusal; a refusal has it wait for a sweep's login, as above; and a
+   try that can't reach the server, or read the password, reports offline, or no password, as
+   ever. With the default `sync_minutes`, a spell of 10 minutes so costs about 7 logins, each
+   with a read of the password, and one of an hour 27, against 3 and 13 before; a watcher that
+   keeps its connection logs in to nothing, however long the spell. The TUI's live updates
+   keep the spell themselves (#154): each login the watcher or a sweep makes tells them how it
    ended, and the first that fails so has a notification say once, quoting the server, that it
    can't check logins just now; the status bar names the account, after any whose login was
    refused or whose watcher waits for its password (#221), and before any offline, until a
-   login ends otherwise or is refused. Such a login has read the password, so an account whose
-   watcher still waits for it is named for its server meanwhile. An automatic sweep leaves that
-   failure to the notification, and `ctrl+r`'s says it as it does any error.
+   login ends otherwise or is refused: a try of the watcher's that can't reach the server then
+   has it named offline. Such a login has read the password, so an account whose watcher still
+   waits for it is named for its server meanwhile. An automatic sweep leaves that failure to
+   the notification, and `ctrl+r`'s says it as it does any error.
    Of the refused password, only a digest is kept, HMAC-SHA256 with a key each run draws at
    random, in memory (D16). The refusal is said once, saying that `ctrl+r` tries again, and the
    status bar names the account while it is passed over.
