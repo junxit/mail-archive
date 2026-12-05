@@ -18,6 +18,8 @@ each walk down is timed beside one that tests the label as before, after the thr
 the same runner, and both read the same rows.
 """
 
+import gc
+import hashlib
 import sqlite3
 import statistics
 import time
@@ -130,25 +132,42 @@ def label_after_thread(column: str, *, first: bool = False) -> str:
 type Render = Callable[[list[Row], int], None]
 
 
-def walk_down(
-    cache: sqlite3.Connection, source: Source, scope: Scope, render: Render
-) -> tuple[list[float], list[Row]]:
+@dataclass(frozen=True)
+class Walk:
+    """A walk down a view's conversations.
+
+    Attributes:
+        timings: How long each page took to read and draw, in seconds.
+        rows: How many rows it read.
+        digest: A digest of every row read, in order, whatever it holds, which another walk
+            that reads the same rows gives too. A walk keeps no row, as the list keeps a few
+            pages, so that what it reads doesn't make each collection of the heap take longer.
+    """
+
+    timings: list[float]
+    rows: int
+    digest: str
+
+
+def walk_down(cache: sqlite3.Connection, source: Source, scope: Scope, render: Render) -> Walk:
     """Read and draw a view's conversations a page at a time, down from the first, by keyset.
 
     Returns:
-        How long each page took, in seconds, and the rows.
+        The walk.
     """
     timings: list[float] = []
-    found: list[Row] = []
+    digest = hashlib.sha256()
+    read = 0
     edge = None
     while True:
         start = time.perf_counter()
         rows = listing.page(cache, source, scope, after=edge, limit=PAGE_ROWS, conversations=True)
-        render(rows, len(found))
+        render(rows, read)
         timings.append(time.perf_counter() - start)
-        found += rows
+        digest.update(repr(rows).encode())
+        read += len(rows)
         if len(rows) < PAGE_ROWS:
-            return timings, found
+            return Walk(timings, read, digest.hexdigest())
         edge = rows[-1].edge
 
 
@@ -294,6 +313,7 @@ async def test_a_page_of_a_gmail_view_renders_in_under_16_ms(
                 for part in (0, 1):
                     messages._draw(row, index, part, width, base)
 
+        gc.collect()  # What building the corpora left, which no run of the app carries.
         with opened(corpus) as cache:
             found = folders(cache)
             for view in VIEWS:
@@ -304,14 +324,14 @@ async def test_a_page_of_a_gmail_view_renders_in_under_16_ms(
                     down = timings[f"{named}, down by keyset"] = []
                     after = before[f"{named}, down by keyset"] = []
                     for _ in range(WALKS):
-                        runs, rows = walk_down(cache, source, scope, render)
-                        down += runs
+                        walk = walk_down(cache, source, scope, render)
+                        down += walk.timings
                         with monkeypatch.context() as patched:
                             patched.setattr(listing, "_labeled", label_after_thread)
-                            runs, as_before = walk_down(cache, source, scope, render)
-                        after += runs
-                        assert rows == as_before, named
-                    assert len(rows) == known.rows, named
+                            old = walk_down(cache, source, scope, render)
+                        after += old.timings
+                        assert walk.digest == old.digest, named  # The same rows.
+                        assert walk.rows == known.rows, named
                     timings[f"{named}, up by keyset"] = walk_up(cache, source, scope, render)
                     timings[f"{named}, jumps by offset"] = jumps(
                         cache, source, scope, known, render
