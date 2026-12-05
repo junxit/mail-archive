@@ -139,6 +139,40 @@ def test_gmail_labels_move_mail_between_views() -> None:
         assert len(writer.search_all_uids()) == 1
 
 
+def test_a_label_named_with_a_space_a_quote_and_an_accent_is_stored_as_gmail_stores_it() -> None:
+    """A label is a name, not an atom, so it may hold a space, a quote or a character outside
+    ASCII: the message gets it, and a label new to the server a folder of its own, which LIST
+    names and which shows the message, as Gmail does (#232)."""
+    server = FakeImapServer(gmail=True)
+    server.add_message("INBOX", PLAIN, internal_date=WHEN, labels=["\\Inbox"])
+    label = 'Suivi "café"'
+    with server.connect_writable() as writer:
+        writer.select("[Gmail]/All Mail")
+        assert list(writer.store_labels([1], [label], add=True).modseqs) == [1]
+        assert writer.fetch_flags([1])[0].gm_labels == {"\\Inbox", label}
+        assert label in {folder.name for folder in writer.list_folders()}
+        writer.select(label)
+        assert len(writer.search_all_uids()) == 1
+
+
+@pytest.mark.parametrize(
+    "label",
+    ["", "Follow" + chr(10) + "up", "Follow" + chr(0x2028) + "up"],
+    ids=["empty", "a line break", "U+2028"],
+)
+def test_a_label_that_cant_be_sent_at_all_is_refused_as_the_adapter_refuses_it(label: str) -> None:
+    """The fake checks a label as the real adapter does (``check_label()``): one that can't be
+    sent at all raises before the store is recorded, and the message keeps its labels (#232)."""
+    server = FakeImapServer(gmail=True)
+    server.add_message("INBOX", PLAIN, internal_date=WHEN, labels=["\\Inbox"])
+    with server.connect_writable() as writer:
+        writer.select("[Gmail]/All Mail")
+        with pytest.raises(ValueError, match="not a label a session can send"):
+            writer.store_labels([1], ["Receipts", label], add=True)
+        assert writer.fetch_flags([1])[0].gm_labels == {"\\Inbox"}
+    assert server.calls.count("UID STORE") == 0
+
+
 def test_a_gmail_move_to_trash_takes_it_out_of_every_label() -> None:
     """Gmail's delete is a move from All Mail to Trash, which no label's folder then shows."""
     server = FakeImapServer(gmail=True)

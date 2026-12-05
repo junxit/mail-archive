@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 
 import pytest
+from imapclient.response_parser import parse_response
 
 from mail_archive.core.imap import NO_UIDPLUS, ImapCommandError
 from mail_archive.core.imap_adapter import (
@@ -19,6 +20,7 @@ from mail_archive.core.imap_adapter import (
     PasswordLogin,
     ReadOnlyImapSession,
     WritableImapSession,
+    _labels,
     connect_writable,
 )
 from mail_archive.core.imap_guard import ReadOnlyViolation
@@ -166,6 +168,109 @@ def test_gmail_labels_go_out_where_the_server_has_them(server: ScriptedServer) -
     sent = bytes(server.received)
     assert b"UID STORE 3 +X-GM-LABELS.SILENT (Receipts)\r\n" in sent
     assert b"UID STORE 3 -X-GM-LABELS.SILENT (\\Inbox)\r\n" in sent
+
+
+@pytest.mark.parametrize(
+    ("label", "wire"),
+    [
+        ("Receipts", b"Receipts"),
+        ("\\Important", b"\\Important"),
+        ("Follow up", b'"Follow up"'),
+        ('Suivi "café"', b'"Suivi \\"caf&AOk-\\""'),
+        ("Été", b"&AMk-t&AOk-"),
+        ("Café & co", b'"Caf&AOk- &- co"'),
+        ("back\\slash", b'"back\\\\slash"'),
+        ("\\Follow up", b'"\\\\Follow up"'),
+        ("50%", b'"50%"'),
+        ("{5}", b'"{5}"'),
+        ("x[y", b'"x[y"'),
+        ("\\x[y", b'"\\\\x[y"'),
+        ("NIL", b'"NIL"'),
+        ("Work/Projects", b"Work/Projects"),
+        ("RTL" + chr(0x202E), b"RTL&IC4-"),
+    ],
+    ids=[
+        "an atom",
+        "a system label",
+        "a space",
+        "a quote and an accent",
+        "accents alone",
+        "an ampersand",
+        "a backslash",
+        "a leading backslash that isn't a system label's",
+        "a wildcard",
+        "what looks like a literal",
+        "a bracket",
+        "a bracket after a backslash",
+        "NIL",
+        "a nested label",
+        "a bidirectional control",
+    ],
+)
+def test_a_gmail_label_goes_out_as_gmail_spells_it(
+    server: ScriptedServer, label: str, wire: bytes
+) -> None:
+    """Gmail sends X-GM-LABELS as IMAP astrings, "encoded in UTF-7 as appropriate", and a label
+    store sends each label the same way (#232): its name in modified UTF-7, as it is when that is
+    an atom, else quoted, with \\ and " escaped; NIL and a [ quoted too, which a parser may read
+    as nil or as opening a section; a system label as the atom it is. Read back as X-GM-LABELS
+    is read, the label is the one the store was given, so the header cache, which keeps labels
+    decoded, agrees with the next sync. The line is printable ASCII, so it needs no literal and
+    the guard passes it."""
+    server.after_login = AFTER_LOGIN + " X-GM-EXT-1"
+    with WritableImapSession(_client()) as writer:
+        writer.select("INBOX")
+        writer.store_labels([3], [label], add=True)
+    assert b"UID STORE 3 +X-GM-LABELS.SILENT (%s)\r\n" % wire in bytes(server.received)
+    (sent,) = parse_response([b"(%s)" % wire])
+    assert _labels(sent) == {label}
+
+
+def test_a_label_goes_as_list_spelled_its_folder(server: ScriptedServer) -> None:
+    """A name that isn't valid modified UTF-7 reads as it is written, so encoding it afresh
+    spells another name. Once the session's LIST has named the label's folder, the label goes
+    as LIST spelled it, as a folder's name does; before, it is encoded (#232)."""
+    server.after_login = AFTER_LOGIN + " X-GM-EXT-1"
+    server.replies["LIST"] = _reply(b'* LIST () "/" INBOX\r\n* LIST () "/" "Odd &!!-"\r\n')
+    with WritableImapSession(_client()) as writer:
+        writer.select("INBOX")
+        writer.store_labels([3], ["Odd &!!-"], add=True)
+        assert [folder.name for folder in writer.list_folders()] == ["INBOX", "Odd &!!-"]
+        writer.store_labels([3], ["Odd &!!-"], add=False)
+    sent = bytes(server.received)
+    assert b'UID STORE 3 +X-GM-LABELS.SILENT ("Odd &-!!-")\r\n' in sent
+    assert b'UID STORE 3 -X-GM-LABELS.SILENT ("Odd &!!-")\r\n' in sent
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "",
+        "Follow" + chr(10) + "up",
+        "Follow" + chr(13) + "up",
+        "Follow" + chr(9) + "up",
+        "Follow" + chr(0) + "up",
+        "Follow" + chr(0x7F) + "up",
+        "Follow" + chr(0x85) + "up",
+        "Follow" + chr(0x2028) + "up",
+        "Follow" + chr(0x2029) + "up",
+        "Follow" + chr(0xD800) + "up",
+    ],
+    ids=["empty", "LF", "CR", "tab", "NUL", "DEL", "NEL", "U+2028", "U+2029", "a lone surrogate"],
+)
+def test_a_label_that_cant_be_sent_at_all_raises_and_sends_nothing(
+    server: ScriptedServer, label: str
+) -> None:
+    """A label may hold a space, a quote or a character outside ASCII, but not what can't be
+    sent at all: no name, a control character, a line break or an unpaired surrogate. Such a
+    label raises before its store goes out, and so do the labels it was sent with (#232)."""
+    server.after_login = AFTER_LOGIN + " X-GM-EXT-1"
+    with WritableImapSession(_client()) as writer:
+        writer.select("INBOX")
+        sent = bytes(server.received)
+        with pytest.raises(ValueError, match="not a label a session can send"):
+            writer.store_labels([3], ["Receipts", label], add=True)
+        assert bytes(server.received) == sent
 
 
 def test_a_move_sends_uid_move_and_reads_the_copyuid(

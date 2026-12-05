@@ -43,8 +43,10 @@ The stack (:class:`UndoStack`) is in memory and goes with the run: undo across r
 of scope, and a `#` that can't be undone is still written down in the deleted-mail bin.
 
 **What stops a write.** :class:`WriteRefused` says why, in words for the user: the server can't
-move mail, the folder was renumbered since the rows were read, the mail isn't on the server, or
-the server refused. It is never a traceback on the screen; the TUI shows it as a note.
+move mail, the folder was renumbered since the rows were read, the mail isn't on the server, a
+Gmail label it would store can't be sent at all, which is found before anything is sent
+(:func:`_sendable`, #232), or the server refused. It is never a traceback on the screen; the
+TUI shows it as a note.
 
 Nothing here imports Textual, and nothing runs on the UI thread (D6). The caller holds
 :func:`~mail_archive.core.vault.vault_lock` around any write that may touch the vault: a flag
@@ -69,7 +71,13 @@ from datetime import UTC, datetime
 from mail_archive.core import bin as vault_bin
 from mail_archive.core.body_cache import BodyCache
 from mail_archive.core.db import transaction
-from mail_archive.core.imap import ImapCommandError, ImapError, WritableSession
+from mail_archive.core.imap import (
+    ImapCommandError,
+    ImapError,
+    WritableSession,
+    check_flag,
+    check_label,
+)
 from mail_archive.core.listing import SERVER, VAULT
 from mail_archive.core.models import AppendResult, SelectInfo, normalize_flags
 from mail_archive.core.state import VAULT_SCHEMA
@@ -961,11 +969,12 @@ def move_messages(
         ValueError: If ``copies`` is empty or names more than one folder.
         WriteRefused: If the target is the folder they are in; on Gmail, a folder that is
             neither a place nor a view, as one only the vault has, or from All Mail, a view
-            the list shows all of them in already; the server can't move mail, it
-            renumbered the folder since the rows were read, it refused the write, or it took
-            the command and moved nothing, as it answers for a UID that no longer names a
-            message: a ``COPYUID`` naming none of them, or on Gmail, under CONDSTORE, label
-            stores naming none (:func:`_confirmed`).
+            the list shows all of them in already, or a label move holding a label that can't
+            be sent at all (:func:`_sendable`), each before anything is sent; the server can't
+            move mail, it renumbered the folder since the rows were read, it refused the
+            write, or it took the command and moved nothing, as it answers for a UID that no
+            longer names a message: a ``COPYUID`` naming none of them, or on Gmail, under
+            CONDSTORE, label stores naming none (:func:`_confirmed`).
     """
     folder, uids = _one_folder(copies)
     here = source if source is not None else copies[0].source
@@ -988,6 +997,10 @@ def move_messages(
         # as the rows name it has no label or flag to take.
         here = copies[0].source
         copies = _not_in_view(copies, target)
+    if by_label:
+        # A label no session can send refuses the whole move before anything is sent, even
+        # the SELECT, rather than once the stores before its own have gone out (#232).
+        _sendable((labels, value) for labels, value, _ in _label_stores(here, target))
     _open(session, folder, copies[0].uidvalidity)
     if by_label:
         return _move_by_label(
@@ -1339,16 +1352,38 @@ def _in_view(copy: ServerCopy, view: MoveFolder) -> bool:
     return labeled and flagged
 
 
-def _relabel(
-    session: WritableSession, uids: tuple[int, ...], here: MoveFolder, target: MoveFolder
-) -> tuple[_LabelStore, ...]:
-    """Send a Gmail label move's stores, with ``±X-GM-LABELS`` (D2).
+def _label_stores(here: MoveFolder, target: MoveFolder) -> tuple[tuple[bool, str, bool], ...]:
+    """Work out a Gmail label move's stores, in the order they go out (D2).
 
     The target's label goes on before the source's comes off, so the mail is never listed in
     neither folder, not even for the moment between the two commands. Gmail's Starred folder
     is a view of the ``\\Flagged`` flag rather than of a label, so it is moved into and out of
     with a flag store. All Mail has neither a label nor a flag, so from it only the target's
     store goes out (#233).
+
+    Args:
+        here: The folder the mail is in.
+        target: Where it goes.
+
+    Returns:
+        Each store: whether it stores a label rather than a flag, the value, and whether it
+        adds it.
+    """
+    planned = (
+        (True, target.label, True),
+        (False, target.flag, True),
+        (True, here.label, False),
+        (False, here.flag, False),
+    )
+    return tuple((labels, value, add) for labels, value, add in planned if value)
+
+
+def _relabel(
+    session: WritableSession, uids: tuple[int, ...], here: MoveFolder, target: MoveFolder
+) -> tuple[_LabelStore, ...]:
+    """Send a Gmail label move's stores, with ``±X-GM-LABELS`` (D2), in the order
+    :func:`_label_stores` gives. :func:`move_messages` has checked their values already, before
+    anything was sent (:func:`_sendable`, #232).
 
     Args:
         session: The session, with the folder the rows are synced from open for writing.
@@ -1362,17 +1397,9 @@ def _relabel(
     Raises:
         WriteRefused: If the server refused a store.
     """
-    planned = (
-        (True, target.label, True),
-        (False, target.flag, True),
-        (True, here.label, False),
-        (False, here.flag, False),
-    )
     sent: list[_LabelStore] = []
     try:
-        for labels, value, add in planned:
-            if not value:
-                continue
+        for labels, value, add in _label_stores(here, target):
             store = session.store_labels if labels else session.store_flags
             reply = store(uids, (value,), add=add)
             sent.append(_LabelStore(labels, frozenset({value}), add, frozenset(reply.modseqs)))
@@ -1919,11 +1946,27 @@ def undo(
         What it did, for a note.
 
     Raises:
-        WriteRefused: If it can't be undone, or the server refused. Each reversal is all or
-            nothing; a later one that fails leaves the ones before it done, and says so.
+        WriteRefused: If it can't be undone, a label or a flag one of its stores would send
+            can't be sent at all (:func:`_sendable`), which is found before anything is sent,
+            or the server refused. Each reversal is all or nothing; a later one that fails
+            leaves the ones before it done, and says so.
     """
     if not step.undoable:
         raise WriteRefused(step.why_not or "there is nothing to undo.")
+    # Every value of every message's stores, checked before anything is sent: one no session
+    # can send refuses the whole undo, rather than once the messages before it are put back
+    # (#232). A label move's undo always passes, since the move's own stores were checked so.
+    _sendable(
+        (labels, value)
+        for reversal in step.reversals
+        for labels, values in (
+            (True, reversal.add_labels),
+            (False, reversal.add_flags),
+            (True, reversal.remove_labels),
+            (False, reversal.remove_flags),
+        )
+        for value in sorted(values)
+    )
     done = 0
     for reversal in step.reversals:
         try:
@@ -2260,6 +2303,55 @@ def _one_folder(copies: Sequence[ServerCopy]) -> tuple[str, tuple[int, ...]]:
         ):
             raise ValueError("a write works on one account's folder, under one UIDVALIDITY")
     return first.folder, tuple(sorted({copy.uid for copy in copies}))
+
+
+def _sendable(values: Iterable[tuple[bool, str]]) -> None:
+    """Refuse a Gmail label move, or an undo, any of whose stores holds a value no session can
+    send, before it sends anything (#232).
+
+    Each value is checked as the session checks it, a label by
+    :func:`~mail_archive.core.imap.check_label` and a flag by
+    :func:`~mail_archive.core.imap.check_flag`, and each only once, however many messages'
+    stores hold it. Checked only by the session, as each store goes out, a value of a later
+    store is refused once an earlier store has gone: a move out of a label that can't be sent
+    added the target's label, then stopped on a ``ValueError`` no caller expected, leaving the
+    mail in both views with nothing to undo.
+
+    Args:
+        values: What the stores will send, in order: for each value, whether it is a label
+            rather than a flag, and the value.
+
+    Raises:
+        WriteRefused: If one of them can't be sent. Nothing was sent.
+    """
+    for labels, value in dict.fromkeys(values):
+        try:
+            if labels:
+                check_label(value)
+            else:
+                check_flag(value)
+        except ValueError:
+            raise WriteRefused(_unsendable(value, labels=labels)) from None
+
+
+def _unsendable(value: str, *, labels: bool) -> str:
+    """Say why a write didn't happen: a label or a flag it would store can't be sent (#232).
+
+    Args:
+        value: The label or the flag. Untrusted text (D20): the name of a server's folder.
+        labels: Whether it is a label rather than a flag.
+
+    Returns:
+        The words, for a note.
+    """
+    if not labels:
+        return f"the flag {value} can't be sent to the server, so nothing was changed."
+    if not value:
+        return "a label with no name can't be sent to the server, so nothing was changed."
+    return (
+        f"the label {value} can't be sent to the server, since a label's name can't hold a "
+        "control character, a line break or invalid Unicode; nothing was changed."
+    )
 
 
 def _one_change(add: Iterable[str], remove: Iterable[str]) -> tuple[frozenset[str], frozenset[str]]:

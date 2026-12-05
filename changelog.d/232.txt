@@ -1,0 +1,5 @@
+- Fixed: on Gmail, `m` and `u` work for a label named with a space, a quote or a letter outside ASCII, sent as Gmail spells it (#232)
+- Fixed: a move out of a label that can't be sent no longer adds the target's label and stops, leaving the mail in both views (#232)
+- Changed: a label move, or its undo, holding a label that can't be sent at all is refused before anything is sent, and the note says why (#232)
+- Changed: the fake server stores labels named with spaces, quotes or accented letters, as Gmail does, and checks them as the adapter does (#232)
+- Changed: docs/PLAN.md §5.6 and README.md say how a label goes to Gmail, and which label names can't be sent (#232)
