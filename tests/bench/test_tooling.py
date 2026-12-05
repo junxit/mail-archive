@@ -1,7 +1,8 @@
 """The benchmarks' own tooling, in the fast suite (#166): a bench's process of its own is never
 left running, the benches name SQLite's, Textual's and Rich's versions, their corpora journal
 what they archive, and the reference a bench scales its bounds by runs none of the app's code
-(#202), nor Textual's or Rich's (#273).
+(#202), and says so when a run has releases of Textual or Rich other than those it was timed
+with (#273).
 
 None of these is a benchmark, so they carry no ``bench`` marker.
 """
@@ -18,8 +19,15 @@ from pathlib import Path
 import pytest
 
 from mail_archive.core.vault import open_vault
-from tests.bench import list_corpus, search_corpus
-from tests.bench.tooling import TYPICAL_REFERENCE, Reference, run_apart, versions
+from tests.bench import list_corpus, search_corpus, tooling
+from tests.bench.tooling import (
+    TIMED_WITH,
+    TYPICAL_REFERENCE,
+    Reference,
+    run_apart,
+    untimed_releases,
+    versions,
+)
 
 
 async def test_a_process_still_running_at_its_timeout_is_killed_and_the_bench_says_so() -> None:
@@ -52,21 +60,18 @@ async def test_a_process_of_its_own_that_fails_fails_the_bench_with_what_it_said
         await run_apart("-c", "import sys; sys.exit('it broke')")
 
 
-async def test_the_reference_runs_none_of_the_apps_code_nor_textuals_or_richs() -> None:
-    """The reference a bench times beside its own work is plain Python: run in a process of its
-    own where Textual and Rich can't be imported, it runs, and imports no module of the app's,
-    Textual's or Rich's. So neither a change to the app nor a release of Textual or Rich can
-    change how long it takes, nor the bounds scaled by it (#273)."""
+async def test_the_reference_runs_none_of_the_apps_code() -> None:
+    """The reference a bench times beside its own work is Textual's alone: run in a process of
+    its own, it imports no module of the app's, so no change to the app can change it."""
     found = await run_apart(
         "-c",
-        "import json, sys; sys.modules.update(textual=None, rich=None);"
-        " from tests.bench.tooling import Reference; reference = Reference(); reference.run();"
-        " print(json.dumps({'runs': len(reference.runs), 'took': reference.runs[0],"
-        " 'loaded': sorted(name for name, module in sys.modules.items() if module is not None"
-        " and name.partition('.')[0] in ('mail_archive', 'textual', 'rich'))}))",
+        "import json, sys; from tests.bench.tooling import Reference; reference = Reference();"
+        " reference.run(); print(json.dumps({'runs': len(reference.runs),"
+        " 'took': reference.runs[0], 'app': sorted(name for name in sys.modules"
+        " if name.partition('.')[0] == 'mail_archive')}))",
     )
     assert found["runs"] == 1 and found["took"] > 0
-    assert found["loaded"] == []
+    assert found["app"] == []
 
 
 def test_a_bound_is_scaled_by_how_long_the_reference_took_against_ci_s_typical_runner() -> None:
@@ -75,6 +80,35 @@ def test_a_bound_is_scaled_by_how_long_the_reference_took_against_ci_s_typical_r
     reference = Reference(runs=[TYPICAL_REFERENCE * 1.5, TYPICAL_REFERENCE * 3, TYPICAL_REFERENCE])
     assert reference.pace == pytest.approx(1.5)
     assert reference.scaled(0.050) == pytest.approx(0.075)
+
+
+def test_a_run_on_other_releases_of_textual_or_rich_says_so_beside_the_reference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The reference is Textual's and Rich's code, so a release of either can move how long it
+    takes, and every bound scaled by it. Beside the reference, a bench run with releases other
+    than those it was timed with names them, and the ones it was timed with; a run with those
+    says no more than how long it took and its pace (#273)."""
+    reference = Reference(runs=[TYPICAL_REFERENCE])
+    took = (
+        f"the reference {TYPICAL_REFERENCE * 1000:.2f} ms beside them, 1.00 times CI's typical"
+        " runner's"
+    )
+    monkeypatch.setattr(tooling, "version", TIMED_WITH.__getitem__)
+    assert untimed_releases() == []
+    assert reference.said() == took
+    others = {"textual": "9.0.0", "rich": "15.1.0"}
+    monkeypatch.setattr(tooling, "version", others.__getitem__)
+    assert untimed_releases() == ["Textual 9.0.0", "Rich 15.1.0"]
+    assert reference.said() == (
+        f"{took} (timed with Textual {TIMED_WITH['textual']} and Rich {TIMED_WITH['rich']},"
+        " not this run's Textual 9.0.0 and Rich 15.1.0, which may have moved it, and the bounds"
+        " with it)"
+    )
+    monkeypatch.setattr(tooling, "version", {**TIMED_WITH, "rich": "15.1.0"}.__getitem__)
+    assert reference.said().endswith(
+        " not this run's Rich 15.1.0, which may have moved it, and the bounds with it)"
+    )
 
 
 def test_the_benches_name_sqlites_textuals_and_richs_versions_beside_pythons() -> None:

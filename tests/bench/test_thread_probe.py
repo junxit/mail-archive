@@ -2,9 +2,10 @@
 so that each meets the same runner as the benches. They print what the bounds read and assert
 nothing. Reverted before the pull request is ready.
 
-Each walk times a candidate reference right after each step or move, in turn: the bench's, the
-bench's three times over, and #202's, Textual's wrap and render of the reference's text, so that
-they can be compared on each kind of runner, each met as the bench meets its own.
+Each walk times a candidate reference right after each step or move, in turn: #214's plain
+Python, the same three times over, and the bench's own, Textual's wrap and render of the
+reference's text, so that they can be compared on each kind of runner, each met as the bench
+meets its own.
 
 Steps, in one app, a walk each, k from the newest message to the first and j back, as the bench:
 
@@ -30,7 +31,6 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
-from textual.content import Content
 
 from mail_archive.backends import Backends
 from mail_archive.tui.app import MailArchiveApp
@@ -57,36 +57,43 @@ from tests.tui.test_long_conversations import (
 
 pytestmark = pytest.mark.bench
 
-#: #202's reference's median on CI's typical runner, as #214 set it.
-TEXTUAL_TYPICAL = 0.00114
+#: The plain-Python candidate's median on CI's typical runner, about 0.35 of the bench's
+#: reference's there (c284f8a's probes).
+PLAIN_TYPICAL = 0.000385
 
 #: How long the hold probe holds the UI thread, in seconds, and in which move.
 HOLD, HELD_MOVE = 0.060, 104
 
-#: #202's reference's text: the reference's lines, each styled, as #202 made them.
-STYLED_LINES = tuple(
-    (text, "bold" if number % 3 == 0 else "dim") for number, text in enumerate(REFERENCE_LINES)
-)
 
-
-def textual_work() -> None:
-    """#202's reference: Textual makes the reference's text, wraps it and renders each line."""
-    for line in Content.assemble(*STYLED_LINES).wrap(REFERENCE_WIDTH):
-        line.render_segments()
+def plain_work() -> None:
+    """#214's plain-Python candidate: the reference's words placed on lines of its width, three
+    times over, and the lines sorted."""
+    lines: list[list[tuple[str, int]]] = []
+    for text, _ in REFERENCE_LINES * 3:
+        line: list[tuple[str, int]] = []
+        used = 0
+        for word in text.split():
+            if used + len(word) > REFERENCE_WIDTH:
+                lines.append(line)
+                line, used = [], 0
+            line.append((word, used))
+            used += len(word) + 1
+        lines.append(line)
+    sorted((len(each), str(each[:2])) for each in lines)
 
 
 def long_work() -> None:
-    """The bench's reference's work three times over: a candidate as long as #202's."""
+    """The plain candidate's work three times over: about as long as the bench's reference."""
     for _ in range(3):
-        reference_work()
+        plain_work()
 
 
 #: The candidate references, each timed right after a step or move in turn, as the bench times
 #: its own: what the step leaves the thread to run on meets each the same way.
 CANDIDATES: tuple[tuple[str, Callable[[], None]], ...] = (
-    ("plain", reference_work),
+    ("plain", plain_work),
     ("long", long_work),
-    ("textual", textual_work),
+    ("textual", reference_work),
 )
 
 
@@ -164,9 +171,9 @@ def said(
         f" {long / textual:.4f}"
     ]
     for name, pace in (
-        ("plain", plain / TYPICAL_REFERENCE),
-        ("long", long / (3 * TYPICAL_REFERENCE)),
-        ("textual", textual / TEXTUAL_TYPICAL),
+        ("plain", plain / PLAIN_TYPICAL),
+        ("long", long / (3 * PLAIN_TYPICAL)),
+        ("textual", textual / TYPICAL_REFERENCE),
     ):
         fails = worst[1][0] >= bound * pace or median >= median_bound * pace
         parts.append(

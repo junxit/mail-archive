@@ -7,10 +7,11 @@ through the 300 messages (#134) but the slowest takes under 50 ms too, and the m
 a bound on the slowest move failed a bench job that a single move took past it (#273).
 
 On another runner the bounds are scaled by how long a reference takes there, timed after each
-step and each move (#202): plain Python wrapping a made message's text, with none of the app's
-code in it, nor Textual's or Rich's (:class:`tests.bench.tooling.Reference`). A loaded runner
-slows the reference as it slows the steps, and a regression in the app slows the steps far more
-than the reference.
+step and each move (#202): Textual laying out a made message's text, with none of the app's
+code in it (:class:`tests.bench.tooling.Reference`). A loaded runner slows the reference as it
+slows the steps, and a regression in the app slows the steps far more than the reference. A
+release of Textual or Rich can move the reference too, so a run with releases other than those
+it was timed with says so beside it (#273).
 
 The mailbox is #114's (:mod:`tests.tui.test_long_conversations`): on the fake server, a note on
 its own, newest, and conversations of 300 and 100 messages, each reply quoting the one before
@@ -154,8 +155,7 @@ async def test_j_and_k_steps_through_300_messages_have_one_over_50_ms_at_most_sc
     said = ", ".join(f"{each * 1000:.1f} ms ({what})" for each, what in worst)
     pace = reference.pace
     read = (
-        f"the reference {reference.median * 1000:.2f} ms beside them, {pace:.2f} times CI's"
-        f" typical runner's, so the slowest step reads as {worst[0][0] / pace * 1000:.1f} ms,"
+        f"{reference.said()}, so the slowest step reads as {worst[0][0] / pace * 1000:.1f} ms,"
         f" the second slowest as {worst[1][0] / pace * 1000:.1f} ms against {TARGET * 1000:g}"
         f" and the median as {median / pace * 1000:.1f} ms against {MEDIAN_TARGET * 1000:g}"
     )
@@ -241,8 +241,7 @@ async def test_thumb_moves_through_300_messages_have_one_over_50_ms_at_most_scal
     said = ", ".join(f"{each * 1000:.1f} ms ({what})" for each, what in worst)
     pace = reference.pace
     read = (
-        f"the reference {reference.median * 1000:.2f} ms beside them, {pace:.2f} times CI's"
-        f" typical runner's, so the slowest move reads as {worst[0][0] / pace * 1000:.1f} ms,"
+        f"{reference.said()}, so the slowest move reads as {worst[0][0] / pace * 1000:.1f} ms,"
         f" the second slowest as {worst[1][0] / pace * 1000:.1f} ms against {SLOWEST * 1000:g}"
         f" and the median as {median / pace * 1000:.1f} ms against"
         f" {MOVE_MEDIAN_TARGET * 1000:g}"

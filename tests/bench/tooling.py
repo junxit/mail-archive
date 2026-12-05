@@ -1,7 +1,7 @@
 """What the benchmarks share: the versions their numbers depend on, a run of Python in a
 process of its own that is never left running (#166), and a reference to time beside a bench's
-own work, so that its bound can move with the runner's load (#202): plain Python, which no
-release of Textual or Rich can change (#273).
+own work, so that its bound can move with the runner's load (#202), which says so when a run
+has releases of Textual or Rich other than those it was timed with (#273).
 """
 
 import asyncio
@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from textual.content import Content
 
 #: The repository's root, where ``python -m tests...`` finds the tests' modules.
 ROOT = Path(__file__).resolve().parents[2]
@@ -25,10 +26,13 @@ ROOT = Path(__file__).resolve().parents[2]
 #: How long a bench's process of its own may run, in seconds, before it is killed.
 TIMEOUT = 600.0
 
-#: The reference's text: a made message's 24 lines, as a card's text is.
+#: The reference's text: a made message's 24 lines, each styled, as a card's lines are.
 REFERENCE_LINES = tuple(
-    f"Line {number} of the reference: the plans for the harbor, the orchard and the mill"
-    " are to be settled before the end of the month, and the minutes sent round after.\n"
+    (
+        f"Line {number} of the reference: the plans for the harbor, the orchard and the mill"
+        " are to be settled before the end of the month, and the minutes sent round after.\n",
+        "bold" if number % 3 == 0 else "dim",
+    )
     for number in range(24)
 )
 
@@ -36,39 +40,49 @@ REFERENCE_LINES = tuple(
 REFERENCE_WIDTH = 70
 
 #: How long :func:`reference_work` takes on CI's typical runner, in seconds of the thread's own
-#: CPU time, by its median beside the j/k steps, with Python 3.15.2 (#273). PROVISIONAL: set
-#: from CI's bench jobs.
-TYPICAL_REFERENCE = 0.00040
+#: CPU time, by its median beside the j/k steps (#202). PROVISIONAL (#273): set again from the
+#: bench jobs since #214.
+TYPICAL_REFERENCE = 0.00110
+
+#: The releases :data:`TYPICAL_REFERENCE` was timed with. The reference is their code, so a
+#: release of either can make it faster or slower beside the app, and move every bound scaled
+#: by it: a bench run with others says so beside the reference (:meth:`Reference.said`, #273).
+TIMED_WITH = {"textual": "8.2.8", "rich": "15.0.0"}
 
 
 def reference_work() -> None:
-    """The reference's work, in plain Python: the reference's text wrapped at
-    :data:`REFERENCE_WIDTH` three times over, each word placed on its line, and the lines then
-    sorted by what they hold (#273). It imports nothing, so neither a change to the app nor a
-    release of Textual or Rich can change how long it takes."""
-    lines: list[list[tuple[str, int]]] = []
-    for text in REFERENCE_LINES * 3:
-        line: list[tuple[str, int]] = []
-        used = 0
-        for word in text.split():
-            if used + len(word) > REFERENCE_WIDTH:
-                lines.append(line)
-                line, used = [], 0
-            line.append((word, used))
-            used += len(word) + 1
-        lines.append(line)
-    sorted((len(each), str(each[:2])) for each in lines)
+    """The reference's work: Textual makes the reference's text, wraps it at
+    :data:`REFERENCE_WIDTH` and renders each line, as it does a card's text. None of the app's
+    code is in it."""
+    for line in Content.assemble(*REFERENCE_LINES).wrap(REFERENCE_WIDTH):
+        line.render_segments()
+
+
+def untimed_releases() -> list[str]:
+    """The releases of Textual and Rich in this run that :data:`TYPICAL_REFERENCE` wasn't timed
+    with (#273).
+
+    Returns:
+        Such as ``["Textual 8.3.0"]``; none on the releases it was timed with.
+    """
+    return [
+        f"{name.title()} {version(name)}"
+        for name, timed in TIMED_WITH.items()
+        if version(name) != timed
+    ]
 
 
 @dataclass
 class Reference:
     """A fixed piece of work, :func:`reference_work`, timed beside a bench's own in the same
-    thread's CPU time (#202). A loaded runner slows it as it slows the app, while it runs none
-    of the app's code, nor Textual's or Rich's (#273), so a bound relative to it moves with the
-    runner's load but not with the app's code or their releases. A regression in the app can
-    still slow it a little, through what the bench's own work leaves the thread to run on:
-    #214's probes, which laid out every card on each step or doubled every callback's time,
-    raised #202's reference by up to 13%, though both still failed the bounds.
+    thread's CPU time (#202). A loaded runner slows it as it slows the app, and it runs none of
+    the app's code, so a bound relative to it moves with the runner's load but not with the
+    app's code. A regression in the app moves it far less than the app's own times, through
+    what the app's work leaves the thread to run on: #214's probes, which laid out every card
+    on each step or doubled every callback's time, raised it by up to 13% on a slow runner,
+    while both still failed a bound. It is Textual's and Rich's code, though, so a release of
+    either can move it, and the bounds with it: a bench says so when it runs on releases other
+    than those it was timed with (:meth:`said`, #273).
 
     Attributes:
         runs: How long each run took, in seconds of the thread's own CPU time.
@@ -103,6 +117,26 @@ class Reference:
             The bound on this runner, in seconds.
         """
         return bound * self.pace
+
+    def said(self) -> str:
+        """Say what the reference took, for a bench to print beside its own numbers: its median
+        and its pace, and any release of Textual or Rich in this run other than those it was
+        timed with, which may have moved it, and every bound scaled by it (#273).
+
+        Returns:
+            Such as ``"the reference 1.12 ms beside them, 1.02 times CI's typical runner's"``.
+        """
+        said = (
+            f"the reference {self.median * 1000:.2f} ms beside them, {self.pace:.2f} times CI's"
+            " typical runner's"
+        )
+        if untimed := untimed_releases():
+            timed = " and ".join(f"{name.title()} {each}" for name, each in TIMED_WITH.items())
+            said += (
+                f" (timed with {timed}, not this run's {' and '.join(untimed)}, which may have"
+                " moved it, and the bounds with it)"
+            )
+        return said
 
 
 def versions() -> str:
