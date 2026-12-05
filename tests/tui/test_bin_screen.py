@@ -333,6 +333,61 @@ async def test_enter_on_a_cut_short_purge_that_cant_be_looked_at_says_so(
     assert not (demo_mailbox.vault_root / entry.path).exists()
 
 
+def held_back_by_a_removal(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> tuple[vault_bin.Entry, vault_bin.Entry]:
+    """Cut a purge of the older entry short, then remove another file, whose removal holds the
+    first back as it starts, and marks it so (#180).
+
+    Returns:
+        The entry held back, as the crash left it, then the other.
+    """
+    (cut,) = remove_rows(demo, REMOVED[1])
+    cut_short_purge(demo, monkeypatch, cut)
+    (other,) = remove_rows(demo, REMOVED[0])
+    assert [(each.state, each.purge_cut_short) for each in entries(demo)] == [
+        (vault_bin.HELD, True),
+        (vault_bin.HELD, False),
+    ]
+    return cut, other
+
+
+async def test_an_entry_held_back_when_its_purge_was_cut_short_says_so(
+    demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An entry whose purge a crash cut short, which a removal held back as it started, is
+    listed as held back when its purge was cut short, as ``bin list`` lists it, and the other
+    entry isn't (#180, acceptance criterion 3)."""
+    cut, other = held_back_by_a_removal(demo_mailbox, monkeypatch)
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        screen = await open_bin(pilot, app)
+        rows = {item.entry.id: screen._entry(item).plain for item in screen.contents.items}
+        shown = text(app)
+    assert rows[cut.id].splitlines()[1].endswith(", held back when its purge was cut short")
+    assert "cut short" not in rows[other.id]
+    assert "held back when its purge was cut short" in shown
+
+
+def test_the_vault_bin_screen_with_an_entry_held_back(
+    demo_mailbox: DemoMailbox,
+    monkeypatch: pytest.MonkeyPatch,
+    snap_compare: Callable[..., bool],
+) -> None:
+    """At 80×24, the row of an entry held back when its purge was cut short says so, wrapped
+    within the box, below the newer entry's (#180)."""
+    held_back_by_a_removal(demo_mailbox, monkeypatch)
+
+    async def show_the_bin(pilot: Pilot[None]) -> None:
+        app = pilot.app
+        assert isinstance(app, MailArchiveApp)
+        await settle(pilot)
+        await open_bin(pilot, app)
+
+    assert snap_compare(app_on(demo_mailbox), terminal_size=NARROW_SIZE, run_before=show_the_bin)
+
+
 def test_the_screen_lists_the_newest_entries_and_counts_the_rest(
     demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -45,7 +45,8 @@ next start.
 **A purge that was cut short.** Every purge here settles first what a crash left mid-purge, and
 that holds an entry back while its file is whole rather than deleting it
 (:func:`mail_archive.core.bin.recover`). Each note says how many files that was, so a purge the
-user's last session was cut short in isn't passed over in silence (#147).
+user's last session was cut short in isn't passed over in silence (#147): those a restore or a
+removal held back too, since the entry's row says so (#180).
 """
 
 import logging
@@ -476,7 +477,8 @@ def restore(reporter: Reporter, backends: Backends, config: Config, item: BinIte
         reporter.note(f"{_CANT_RESTORE} a database can't be used: {error}", "error")
     else:
         # Its own purge had been cut short: settling that held its file back, whole, rather
-        # than deleting it, so the file this put back is the one that came in (#147).
+        # than deleting it, so the file this put back is the one that came in (#147), whether
+        # this restore settled it or an earlier bin operation did (#180).
         held_back = (
             " Its purge had been cut short; its file was held back, not deleted."
             if restored.held_back
@@ -500,7 +502,8 @@ def _restore(backends: Backends, config: Config, entry_id: int) -> vault_bin.Res
 
 
 def _held_back(report: vault_bin.PurgeReport) -> str:
-    """Say what a purge found of a purge an earlier run was cut short in, if it found any.
+    """Say what a purge found of a purge an earlier run was cut short in, if it found any,
+    whichever bin operation held its file back (#180).
 
     A file held back so that was due is purged by this purge too: it is said to be one of the
     files purged, and not also to be held back, so no file is named twice (#149).

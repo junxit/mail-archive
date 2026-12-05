@@ -2,6 +2,7 @@
 the moves a crash cut short. Every message comes from ``tests.messages``; none is real mail."""
 
 import contextlib
+import dataclasses
 import errno
 import itertools
 import json
@@ -980,7 +981,11 @@ def mail_files(vault: Vault) -> Counter[tuple[str, bytes]]:
     )
 
 
-@pytest.mark.parametrize("settles", ["restore", "removal"])
+#: Where the tests' copy of deleted mail that holds a cut-short purge back would be in the vault.
+DELETED_PATH = "Maildir/work/INBOX/cur/1-7:2,.eml"
+
+
+@pytest.mark.parametrize("settles", ["restore", "restore-another", "removal", "copy"])
 def test_settling_what_a_crash_cut_short_deletes_nothing_in_the_vault(
     settles: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -988,17 +993,25 @@ def test_settling_what_a_crash_cut_short_deletes_nothing_in_the_vault(
     vault: Vault,
     vault_db: sqlite3.Connection,
 ) -> None:
-    """Neither path of #147 deletes a file: a restore that settles a cut-short purge first, and
-    a removal that settles a cut-short move first, leave every message file in the vault, the
-    bin's and a tripwire no row records included (acceptance criterion 4, D9 invariant 5)."""
-    first, second = message_rows(vault_db)[:2]
+    """No path of #147 deletes a file: a restore that settles a cut-short purge first, a restore
+    of another entry and a copy of deleted mail that hold it back as they start, and a removal
+    that settles a cut-short move first, leave every message file in the vault, the bin's and a
+    tripwire no row records included, the copy the one file added. Each that holds the entry
+    back marks its row so (acceptance criterion 4, D9 invariant 5; #180's criterion 5)."""
+    first, second, third = message_rows(vault_db)
     tripwire = file_of(vault, vault_db, second).parent / "1700000001-99:2,S.eml"
     tripwire.write_bytes(note(9))  # No row records it: nothing here may touch it.
+    other = vault_bin.remove(vault, vault_db, third, now=NOW)  # Held, and not due.
     cut = cut_short_purge(monkeypatch, vault, vault_db, first)
     before = mail_files(vault)
 
     if settles == "restore":
         assert vault_bin.restore(vault, vault_db, cut.id).held_back
+    elif settles == "restore-another":
+        assert not vault_bin.restore(vault, vault_db, other.id).held_back
+    elif settles == "copy":
+        vault_bin.put_bytes(vault, vault_db, note(7), path=DELETED_PATH, now=NOW)
+        before[(DELETED_PATH.rsplit("/", 1)[1], note(7))] += 1  # The copy, kept in the bin.
     else:
         with monkeypatch.context() as patch:
             # The removal settles the cut-short purge as it starts, then is itself cut short.
@@ -1010,7 +1023,178 @@ def test_settling_what_a_crash_cut_short_deletes_nothing_in_the_vault(
 
     assert mail_files(vault) == before
     assert tripwire.read_bytes() == note(9)
+    if settles != "restore":  # Held back whole, and marked so in its row (#180).
+        held = vault_bin.entry(vault_db, cut.id)
+        assert held is not None and (held.state, held.purge_cut_short) == (HELD, True)
+        assert (vault.root / held.location).is_file()
     assert doctor(vault, vault_db).problems == 1  # The tripwire alone: no row records it.
+
+
+# --- Writing down a purge a crash cut short (#180) --------------------------------------------
+
+
+@pytest.mark.parametrize("holds", ["restore", "removal", "draft", "copy"])
+def test_a_cut_short_purge_another_bin_operation_held_back_is_named_by_the_next_purge(
+    holds: str,
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A purge a crash cut short, held back by a bin operation that isn't a purge as it starts:
+    a restore of another entry, a removal (``R``), a draft revision moving in (#20), or a copy
+    of deleted mail (``#``, #9). Its row says so from then on, so the next purge names it as
+    held back, and deletes it as the due entry it is, rather than taking it for unstarted
+    (acceptance criterion 1)."""
+    first, second = message_rows(vault_db)[:2]
+    other = vault_bin.remove(vault, vault_db, second, now=NOW) if holds == "restore" else None
+    cut = cut_short_purge(monkeypatch, vault, vault_db, first)
+    data = (vault.root / cut.location).read_bytes()
+
+    if other is not None:
+        assert not vault_bin.restore(vault, vault_db, other.id).held_back
+    elif holds == "removal":
+        vault_bin.remove(vault, vault_db, second, now=NOW)
+    elif holds == "draft":
+        draft = vault.root / LOCAL / "work" / "Drafts" / "cur" / "L0123456789abcdef:2,D.eml"
+        draft.parent.mkdir(parents=True)
+        draft.write_bytes(note(5))
+        vault_bin.put(vault, vault_db, draft, Reason.DRAFT, now=NOW)
+    else:
+        vault_bin.put_bytes(vault, vault_db, note(7), path=DELETED_PATH, now=NOW)
+    held = vault_bin.entry(vault_db, cut.id)
+    assert held is not None and (held.state, held.purge_cut_short) == (HELD, True)
+    assert (vault.root / held.location).read_bytes() == data
+
+    report = vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW)
+
+    assert [each.id for each in report.held_back] == [cut.id]
+    assert [each.id for each in report.purged] == [cut.id]  # The rest came in at NOW.
+    assert report.failed == [] and report.left == 0
+    assert not (vault.root / BIN / str(cut.id)).exists()
+
+
+@pytest.mark.parametrize("crashes", [False, True], ids=["commits", "crashes-before-it-commits"])
+def test_the_mark_is_set_in_the_transaction_that_holds_the_entry_back(
+    crashes: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """The recovery that holds a cut-short purge back marks its row in the same transaction:
+    after the one transaction it commits, the entry is held and marked, never held unmarked;
+    and a crash just before that commit leaves it purging and unmarked, as the crash that cut
+    its purge short left it (acceptance criterion 2)."""
+    cut = cut_short_purge(monkeypatch, vault, vault_db, message_rows(vault_db)[0])
+    begin, seen = vault_bin.transaction, []
+
+    @contextlib.contextmanager
+    def watched(connection: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+        """Run a transaction as ever, then read the entry as its commit left it; or die just
+        before the commit, which rolls the transaction back."""
+        with begin(connection):
+            yield connection
+            if crashes:
+                raise Crash
+        found = vault_bin.entry(vault_db, cut.id)
+        seen.append(None if found is None else (found.state, found.purge_cut_short))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "transaction", watched)
+        if crashes:
+            with pytest.raises(Crash):
+                vault_bin.recover(vault, vault_db)
+        else:
+            assert vault_bin.recover(vault, vault_db) == [cut]
+
+    assert seen == ([] if crashes else [(HELD, True)])
+    assert vault_bin.entries(vault_db) == [
+        cut if crashes else dataclasses.replace(cut, state=HELD, purge_cut_short=True)
+    ]
+    assert (vault.root / cut.location).is_file()
+
+
+def refuse_to_delete(*args: object, **options: object) -> None:
+    """Fail as a delete on a failing disk does."""
+    raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+
+@pytest.mark.parametrize(
+    "meanwhile", ["refused-restore", "failed-purge", "undone-restore", "not-due"]
+)
+def test_the_mark_stays_with_the_entry_until_it_is_purged_or_restored(
+    meanwhile: str,
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A held-back entry's row stays marked through what leaves it in the bin: a restore
+    refused while a file is at its path, a purge that can't delete its file, a restore a crash
+    cut short before its rename, and two purges it isn't due for, each of which names it.
+    Restoring it says its file was held back, and takes the mark with the row: the same file
+    removed again is a new entry, unmarked."""
+    row = message_rows(vault_db)[0]
+    cut = cut_short_purge(monkeypatch, vault, vault_db, row, age=timedelta(days=1))
+    assert vault_bin.recover(vault, vault_db) == [cut]
+    data = (vault.root / cut.location).read_bytes()
+
+    if meanwhile == "refused-restore":
+        home = vault.root / cut.path
+        home.write_bytes(note(9))
+        with pytest.raises(BinError, match="a file is at its path again"):
+            vault_bin.restore(vault, vault_db, cut.id)
+        home.unlink()
+    elif meanwhile == "failed-purge":
+        with monkeypatch.context() as patch:
+            patch.setattr(vault_bin.os, "unlink", refuse_to_delete)
+            report = vault_bin.purge(vault, vault_db, older_than=timedelta(0), now=NOW)
+        assert [each.id for each, _ in report.failed] == [cut.id]
+    elif meanwhile == "undone-restore":
+        with monkeypatch.context() as patch:
+            patch.setattr(vault_bin, "_settle_now", lambda *args: None)  # Dead: nothing settles.
+            patch.setattr(vault_bin, "_make_directories", crash)  # Before its rename.
+            with pytest.raises(Crash):
+                vault_bin.restore(vault, vault_db, cut.id)
+        assert [each.state for each in vault_bin.recover(vault, vault_db)] == [RESTORING]
+    else:
+        for _ in range(2):
+            report = vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW)
+            assert ([each.id for each in report.held_back], report.purged) == ([cut.id], [])
+
+    (held,) = vault_bin.entries(vault_db)
+    assert (held.id, held.state, held.purge_cut_short) == (cut.id, HELD, True)
+    assert (vault.root / held.location).read_bytes() == data
+
+    assert vault_bin.restore(vault, vault_db, cut.id).held_back
+    assert vault_bin.entries(vault_db) == []
+    again = vault_bin.remove(vault, vault_db, row, now=NOW)
+    assert again.id != cut.id and not again.purge_cut_short
+
+
+def test_check_lists_each_entry_held_back_when_its_purge_was_cut_short(
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """check() lists the entries whose rows say their purge was cut short, for doctor, as no
+    problem in itself, and whatever else it finds of them: here one whose file later went
+    missing, which is a problem of its own (acceptance criterion 3)."""
+    first, second = message_rows(vault_db)[:2]
+    cut = cut_short_purge(monkeypatch, vault, vault_db, first)
+    plain = vault_bin.remove(vault, vault_db, second, now=NOW)  # Holds the first back.
+    held = dataclasses.replace(cut, state=HELD, purge_cut_short=True)
+
+    found = vault_bin.check(vault, vault_db)
+
+    assert (found.entries, found.cut_short, found.problems) == ([held, plain], [held], 0)
+
+    (vault.root / held.location).unlink()
+    found = vault_bin.check(vault, vault_db)
+
+    assert (found.missing, found.cut_short, found.problems) == ([held], [held], 1)
 
 
 # --- Flushing what a move changed (#148) ------------------------------------------------------
@@ -1839,7 +2023,7 @@ def test_a_crash_or_a_power_cut_at_any_flush_leaves_what_recovery_settles(
     last (:class:`Disk`). After each, check() finds no problem: the entry and its file agree, or
     the entry is one the next bin operation settles. After a last recovery, the entry is gone
     with its file, or held with its file whole. A power cut that would undo nothing is left
-    out, as the same as none."""
+    out, as the same as none. An entry held at the end is marked so in its row (#180)."""
     template = open_vault(tmp_path / "template", create=True)
     with contextlib.closing(template.open_db()) as vault_db:
         if deleting == "purge":  # An entry, due.
@@ -1882,6 +2066,8 @@ def test_a_crash_or_a_power_cut_at_any_flush_leaves_what_recovery_settles(
             found = vault_bin.check(vault, vault_db)
             assert (found.unsettled, found.problems) == ([], 0), f"{case}: at the end, {found}"
             assert {each.state for each in found.entries} <= {HELD}, case
+            # Held only once a recovery held it back, as its row says (#180).
+            assert found.cut_short == found.entries, case
         return Ran(flushes, unlasting, bool(found.entries))
 
     endings = []
