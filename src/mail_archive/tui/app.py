@@ -43,12 +43,13 @@ after ``rebuild-index`` or with a new ``cache.db``: each batch shows at the next
 changes. With nothing to index, it reads no vault file, and the screen isn't read again.
 
 **The vault bin (#33, #128).** ``R`` removes the reader's message from the vault, to the vault
-bin, once confirmed, and twice for the last copy (:mod:`~mail_archive.tui.removing`); and the
-app purges the bin once it has started, for a few seconds at most, on a thread worker. ``g b``
-shows what the bin holds (:mod:`~mail_archive.tui.screens.bin`), read on a thread worker:
-``Enter`` there puts the entry under the cursor back, and ``p`` and ``P`` purge what is due or
-the whole bin, each after a confirmation and as a job under the vault's lock, after which the
-screen and the list read again.
+bin, once confirmed, and twice for the last copy (:mod:`~mail_archive.tui.removing`); out of the
+reader, the list's selection, and on a conversation every message of it, after one question for
+all of them (#129); and the app purges the bin once it has started, for a few seconds at most,
+on a thread worker. ``g b`` shows what the bin holds (:mod:`~mail_archive.tui.screens.bin`),
+read on a thread worker: ``Enter`` there puts the entry under the cursor back, and ``p`` and
+``P`` purge what is due or the whole bin, each after a confirmation and as a job under the
+vault's lock, after which the screen and the list read again.
 
 **Refresh.** Every :data:`POLL_SECONDS`, the data thread looks at ``PRAGMA data_version``
 (:meth:`~mail_archive.tui.data.MailData.changed`); when another connection has written, as
@@ -176,7 +177,7 @@ from mail_archive.core.opening import (
     locate,
     open_message,
 )
-from mail_archive.core.removal import plan_removal
+from mail_archive.core.removal import plan_removal, plan_removals
 from mail_archive.core.search import Query, QueryError, parse_query
 from mail_archive.core.state import Place
 from mail_archive.core.vault import MAILDIR, RetiredAccount
@@ -1526,8 +1527,11 @@ class MailArchiveApp(App[None]):
         self.query_one(ReaderPane).view_source()
 
     def action_remove_from_vault(self) -> None:
-        """Remove the reader's message from the vault, to the vault bin, once confirmed: twice
-        for the last copy (:mod:`~mail_archive.tui.removing`, #33)."""
+        """Remove from the vault, to the vault bin, once confirmed, and twice for the last copy
+        (:mod:`~mail_archive.tui.removing`, #33): out of the reader, the list's selection; else,
+        on a conversation, from its row or the thread view, every message of it; else the
+        reader's message. A selection or a conversation is asked about once for all of its
+        messages (#129)."""
         if "remove" in self.jobs:
             self._tell_running("A removal from your vault is running already")
             return
@@ -1535,7 +1539,16 @@ class MailArchiveApp(App[None]):
         if any(isinstance(screen, asking) for screen in self.screen_stack):
             return
         reader = self.query_one(ReaderPane)
-        row = reader.current if reader.in_conversation else reader.row
+        messages = self.query_one(MessageList)
+        if self.focused is not reader and messages.display and messages.selected:
+            chosen = later(self._ask_removals, sorted(messages.selected), None)
+            self.run_worker(chosen, group="removal", exclusive=True, exit_on_error=False)
+            return
+        row = reader.row
+        if reader.in_conversation and row is not None:  # It stands for every message (#10).
+            whole = later(self._ask_removals, list(row.keys), row)
+            self.run_worker(whole, group="removal", exclusive=True, exit_on_error=False)
+            return
         why = removing.refusal(row)
         if why is not None or row is None:
             self.notify(why or "", markup=False)
@@ -1568,20 +1581,67 @@ class MailArchiveApp(App[None]):
         )
         self.push_screen(ConfirmRemoval(removal), callback=partial(self._removal_said, removal))
 
-    def _removal_said(self, removal: removing.Removal, yes: bool | None) -> None:
+    async def _ask_removals(self, keys: list[tuple[int, int]], conversation: Row | None) -> None:
+        """Read what removing several messages takes, on the data thread, then ask once for all
+        of them (#129).
+
+        Args:
+            keys: The messages, each as ``(kind, id)``.
+            conversation: Their conversation's row, when they are its messages; None for the
+                list's selection.
+        """
+        try:
+            plans = await self.data.call(plan_removals, keys, self.config.vault)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # Shown as a notification, never as a traceback.
+            self.notify(one_line(f"Can't remove them: {error}"), severity="error", markup=False)
+            return
+        of = "of this conversation" if conversation is not None else "chosen"
+        why = removing.nothing_among(plans, of=of)
+        if why is not None:
+            self.notify(why, markup=False)
+            return
+        going = tuple((key, plan) for key, plan in plans.items() if plan is not None and plan.files)
+        names = []
+        for account_id in dict.fromkeys(plan.account for _, plan in going):
+            account = self._account(account_id)
+            name = self._account_name(account) if account is not None else one_line(account_id)
+            names.append((account_id, name))
+        removal = removing.Removals(
+            going,
+            len(plans) - len(going),
+            self.config.bin_retention_days,
+            tuple(names),
+            bin_key=self.keys.shown("vault_bin"),
+            conversation=conversation,
+        )
+        self.push_screen(ConfirmRemoval(removal), callback=partial(self._removal_said, removal))
+
+    def _removal_said(
+        self, removal: removing.Removal | removing.Removals, yes: bool | None
+    ) -> None:
         """Ask again for the last copy, or one that may be; else remove it, once said yes to."""
-        if yes and removal.plan.asks_twice:
+        if yes and removal.asks_twice:
             self.push_screen(ConfirmLastCopy(removal), callback=partial(self._remove, removal))
         elif yes:
             self._remove(removal, True)
 
-    def _remove(self, removal: removing.Removal, yes: bool | None) -> None:
-        """Remove what was confirmed, as a job."""
+    def _remove(self, removal: removing.Removal | removing.Removals, yes: bool | None) -> None:
+        """Remove what was confirmed, as a job. Once the list's selection is, it is cleared, as
+        ``e`` clears it (#129); any other removal deselects what it takes, its messages and
+        their vault rows, whose ids may be given to other messages once they are gone (#300's
+        review)."""
         if not yes:
             return
         if "remove" in self.jobs:
             self._tell_running("A removal from your vault is running already")
             return
+        messages = self.query_one(MessageList)
+        if isinstance(removal, removing.Removals) and removal.conversation is None:
+            messages.deselect_all()
+        else:
+            messages.deselect(removing.taken(removal))
         body = partial(removing.remove, backends=self.backends, config=self.config, removal=removal)
         self.start_job(Job("remove", "Removing from your vault"), body)
 

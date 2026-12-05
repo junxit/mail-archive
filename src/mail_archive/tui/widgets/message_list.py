@@ -33,8 +33,9 @@ one conversation is expanded at a time, and the rows above it don't move, so the
 place. Selecting a conversation's row selects every message of it.
 """
 
+import json
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, tzinfo
 from typing import Any
@@ -51,7 +52,7 @@ from textual.strip import Strip
 from mail_archive.core import listing
 from mail_archive.core.db import read_transaction
 from mail_archive.core.listing import Listed, Matching, Row, Scope, Unified
-from mail_archive.core.state import Place
+from mail_archive.core.state import VAULT_SCHEMA, Place
 from mail_archive.tui.data import MailData
 from mail_archive.tui.text import DATE_WIDTH, fit, list_date, one_line, sender, subject
 from mail_archive.tui.theme import UNICODE, Glyphs
@@ -368,7 +369,8 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
             rows: The rows, in order.
             note: What to say when there are none, or while they are read.
             keep: Keep the cursor on its row, and the selection, as when the same search runs
-                again; else start from the first row, with nothing selected.
+                again, but for messages the rows no longer hold (#300's review); else start
+                from the first row, with nothing selected.
         """
         before, cursor = self.current, self.cursor
         self._generation += 1
@@ -387,6 +389,8 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         self.note = note if not rows else None
         if keep:
             self._place_cursor(before, cursor)
+            listed = {key for row in rows for key in row.keys}
+            self.deselect(self.selected - listed)
         else:
             self.cursor = 0
             self._highlighted = None
@@ -404,7 +408,8 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
 
     def reload(self, source: Listed | None = None) -> None:
         """Read the folder's rows again, as after another process wrote: the cursor stays on
-        its message, and the selection stays; the rows shown stay until the new ones are in.
+        its message, and the selection stays, but for messages whose rows are gone (#300's
+        review); the rows shown stay until the new ones are in.
 
         Args:
             source: The folder as it is now, such as with a vault folder of its own since its
@@ -436,15 +441,16 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         generation: int,
     ) -> None:
         """Count the folder again and read the pages in view, and the expanded conversation's
-        messages, then show them at once."""
+        messages, then show them at once; and deselect the messages whose rows are gone."""
         try:
-            size, pages, members = await self._data.call(
+            size, pages, members, gone = await self._data.call(
                 _pages_again,
                 source,
                 scope,
                 numbers,
                 self.conversations,
                 opened,
+                sorted(self.selected),
                 wanted=lambda: generation == self._generation,
             )
         except Exception as error:  # Shown as a notification, never as a traceback.
@@ -469,6 +475,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         if size.rows == 0:
             self._highlighted = None
             self.post_message(self.Highlighted(None))
+        self.deselect(gone)
         self._want_visible()
         self._announce()
 
@@ -930,6 +937,27 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         self.post_message(self.SelectionChanged(0))
         return True
 
+    def deselect(self, keys: Collection[tuple[int, int]]) -> bool:
+        """Deselect some messages, as those a removal from the vault takes, or whose rows are
+        gone: a vault row's id may be given to another message once its row is gone, so a key
+        left selected could stand for mail never chosen (#300's review).
+
+        Args:
+            keys: The messages, each as ``(kind, id)``.
+
+        Returns:
+            Whether any of them was selected.
+        """
+        dropped = self.selected & set(keys)
+        if not dropped:
+            return False
+        self.selected -= dropped
+        for key in dropped:
+            self._owners.pop(key, None)
+        self.refresh()
+        self.post_message(self.SelectionChanged(len(self.selected)))
+        return True
+
     @property
     def current(self) -> Row | None:
         """The cursor's row, if its page is loaded."""
@@ -1007,16 +1035,22 @@ def _pages_again(
     numbers: list[int],
     conversations: bool = True,
     opened: int | None = None,
-) -> tuple[listing.Size, dict[int, list[Row]], tuple[int, Row, list[Row]] | None]:
+    selected: Sequence[tuple[int, int]] = (),
+) -> tuple[
+    listing.Size, dict[int, list[Row]], tuple[int, Row, list[Row]] | None, set[tuple[int, int]]
+]:
     """Count a folder and read some of its pages on the data thread, on one snapshot: each by
-    keyset from the one before it when that one is full, else by its offset; and the messages
-    of the expanded conversation, by its thread, when the pages still hold its row.
+    keyset from the one before it when that one is full, else by its offset; the messages of the
+    expanded conversation, by its thread, when the pages still hold its row; and which selected
+    messages' rows are gone.
 
     Returns:
-        The folder's size, the pages it still has, by number, and the expanded conversation's
-        row, where it is among the list's own rows, and its messages; or None.
+        The folder's size, the pages it still has, by number, the expanded conversation's row,
+        where it is among the list's own rows, and its messages, or None; and the selected
+        messages whose rows are gone (:func:`_gone`).
     """
     pages: dict[int, list[Row]] = {}
+    members = None
     with read_transaction(cache):
         size = listing.size(cache, source, scope, conversations=conversations)
         for number in numbers:
@@ -1030,10 +1064,50 @@ def _pages_again(
             else:
                 how = {"offset": number * PAGE_ROWS, "size": size}
             pages[number] = _page(cache, source, scope, how, conversations)
-        if opened is not None:
-            for number, rows in pages.items():
-                for offset, row in enumerate(rows):
-                    if row.thread == opened and row.messages > 1:
-                        members = listing.conversation_rows(cache, row.members)
-                        return size, pages, (number * PAGE_ROWS + offset, row, members)
-    return size, pages, None
+        found = [
+            (number * PAGE_ROWS + offset, row)
+            for number, rows in pages.items()
+            for offset, row in enumerate(rows)
+            if opened is not None and row.thread == opened and row.messages > 1
+        ]
+        if found:
+            top, row = found[0]
+            members = (top, row, listing.conversation_rows(cache, row.members))
+        gone = _gone(cache, selected)
+    return size, pages, members, gone
+
+
+def _gone(cache: Any, keys: Sequence[tuple[int, int]]) -> set[tuple[int, int]]:
+    """Find which of some messages' rows are gone: a vault copy whose row ``vault.db`` no longer
+    has, as once it is removed from the vault, and a server row no longer on the server. A
+    vault row's id may be given to another message once its row is gone (#300's review).
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached, in a read.
+        keys: The messages, each as ``(kind, id)``.
+
+    Returns:
+        Those gone.
+    """
+    vault_ids = [row_id for kind, row_id in keys if kind == listing.VAULT]
+    server_ids = [row_id for kind, row_id in keys if kind == listing.SERVER]
+    here: set[tuple[int, int]] = set()
+    if vault_ids:
+        here.update(
+            (listing.VAULT, row_id)
+            for (row_id,) in cache.execute(
+                f"SELECT id FROM {VAULT_SCHEMA}.messages "  # noqa: S608 - built from constants
+                "WHERE id IN (SELECT value FROM json_each(?))",
+                (json.dumps(vault_ids),),
+            )
+        )
+    if server_ids:
+        here.update(
+            (listing.SERVER, row_id)
+            for (row_id,) in cache.execute(
+                "SELECT id FROM server_messages "
+                "WHERE id IN (SELECT value FROM json_each(?)) AND present = 1",
+                (json.dumps(server_ids),),
+            )
+        )
+    return set(keys) - here

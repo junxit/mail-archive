@@ -1,5 +1,6 @@
 """What removing a message from the vault takes (#33): its files, the folders they hold it for,
-and whether it is, or may be, the last copy, which takes a second confirmation."""
+and whether it is, or may be, the last copy, which takes a second confirmation; and what
+removing several at once takes (#129)."""
 
 import errno
 import hashlib
@@ -19,7 +20,7 @@ from mail_archive.core import removal
 from mail_archive.core.db import CACHE, CACHE_FILE, transaction
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.listing import SERVER, VAULT
-from mail_archive.core.removal import Loss, plan_removal
+from mail_archive.core.removal import Loss, plan_removal, plan_removals
 from mail_archive.core.state import (
     VAULT_SCHEMA,
     Detail,
@@ -460,6 +461,73 @@ def test_a_file_with_the_same_bytes_keeps_nothing_while_a_move_to_the_bin_names_
         undone = plan_removal(cache, VAULT, row, demo.vault_root)
     assert cut_short is not None and (cut_short.kept, cut_short.asks_twice) == (False, True)
     assert undone is not None and (undone.kept, undone.asks_twice) == (True, False)
+
+
+# --- Several at once (#129) -------------------------------------------------------------------
+
+
+def test_plans_read_together_are_each_as_read_alone(demo: DemoMailbox) -> None:
+    """Several rows' plans, read in one go, are each the plan :func:`plan_removal` reads alone
+    when no file of theirs holds another's bytes: each row once, in the order given, and none
+    for a row that is gone."""
+    with opened(demo) as cache:
+        copies = vault_copies(cache, "work")
+        ids = [row for (row,) in cache.execute("SELECT id FROM server_messages WHERE present = 1")]
+        states = server_row_states(cache, ids)
+        archived = next(row for row in ids if states[row].place is Place.IN_VAULT)
+        server_only = next(row for row in ids if states[row].place is Place.SERVER_ONLY)
+        keys = [
+            (VAULT, copies[Place.ONLY_COPY, Detail.NONE][0]),
+            (SERVER, archived),
+            (VAULT, 10**9),
+            (SERVER, server_only),
+            (VAULT, copies[Place.IN_VAULT, Detail.NONE][0]),
+        ]
+        together = plan_removals(cache, [*keys, keys[1]], demo.vault_root)
+        alone = {key: plan_removal(cache, *key, demo.vault_root) for key in keys}
+
+    assert list(together) == keys
+    assert together == alone
+    assert together[VAULT, 10**9] is None and together[SERVER, server_only] is not None
+    assert [plan.loss for plan in together.values() if plan is not None and plan.files] == [
+        Loss.LAST,
+        Loss.NONE,
+        Loss.NONE,
+    ]
+
+
+def test_a_file_the_removal_takes_too_keeps_nothing(demo: DemoMailbox, hashed: list[Path]) -> None:
+    """Two files of the same bytes, as a vault from before #90 may hold, each keep the other's
+    message while only one is removed; removed together, both go, so neither keeps the other:
+    each is the last copy, and asks twice, and neither is read to tell. A third file of the same
+    bytes, which the removal doesn't take, keeps them both again."""
+    with opened(demo) as cache:
+        row = vault_copies(cache, "work")[Place.ONLY_COPY, Detail.NONE][0]
+    vault = open_vault(demo.vault_root)
+    twin, _ = twin_of(vault, row)
+    keys = [(VAULT, row), (VAULT, twin)]
+    with opened(demo) as cache:
+        alone = [plan_removal(cache, *key, demo.vault_root) for key in keys]
+        hashed.clear()
+        together = plan_removals(cache, keys, demo.vault_root)
+
+    assert [(plan.kept, plan.asks_twice) for plan in alone if plan is not None] == [
+        (True, False),
+        (True, False),
+    ]
+    assert [
+        (plan.loss, plan.kept, plan.asks_twice) for plan in together.values() if plan is not None
+    ] == [(Loss.LAST, False, True), (Loss.LAST, False, True)]
+    assert hashed == []
+
+    _, third = twin_of(vault, twin)
+    with opened(demo) as cache:
+        kept = plan_removals(cache, keys, demo.vault_root)
+    assert [(plan.kept, plan.asks_twice) for plan in kept.values() if plan is not None] == [
+        (True, False),
+        (True, False),
+    ]
+    assert hashed == [third]  # Read once, though it keeps both.
 
 
 # --- On a server of the tests' own ------------------------------------------------------------
