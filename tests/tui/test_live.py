@@ -7,7 +7,8 @@ mail-archive can't send, as the server offers no way to, is said to be the serve
 configuration, not a wrong password, and the status bar tells it from a refused one, as a
 snapshot of each shows (#153). A server that can't check logins just now, as it says
 [UNAVAILABLE], is said once a spell, and named in the status bar after a refused login, as a
-snapshot shows too (#154).
+snapshot shows too (#154). An account whose watcher waits for its password is named there after
+a refused one and before the rest, as a snapshot shows as well (#221).
 
 Each test builds a small demo of its own, whose in-memory servers it changes as another client
 would, and runs the app with live updates on and short timings.
@@ -48,7 +49,7 @@ from mail_archive.core.imap import (
 )
 from mail_archive.core.imap_adapter import GuardedIMAPClient, PasswordLogin, _log_in
 from mail_archive.core.listing import SERVER
-from mail_archive.core.live import Ended, NoPassword, Refused, Watching
+from mail_archive.core.live import Ended, NoPassword, Offline, Refused, Watching
 from mail_archive.core.logins import REREAD_AFTER
 from mail_archive.core.opening import Origin
 from mail_archive.core.state import Place
@@ -340,9 +341,11 @@ WORK_UNAVAILABLE = (
 )
 
 #: What reading work's password says while the keychain has none for it, and what the note of
-#: work's watcher, waiting for it, says then (#126).
+#: work's watcher, waiting for it, says then (#126); and what the status bar says of work
+#: meanwhile (#221).
 WORK_MISSING = "the keychain has no password for account 'work'"
 WORK_NO_PASSWORD = f"Work: no live updates: {WORK_MISSING}"
+WORK_WAITING = "Work: no password"
 
 
 class Logins:
@@ -670,31 +673,37 @@ async def test_an_account_added_again_has_its_password_read_at_once(demo: DemoMa
 
 
 @pytest.mark.parametrize(
-    ("name", "said"),
+    ("name", "why", "said"),
     [
-        ("Forward Email", "Forward Ema…: login refused"),  # The preset's name, a cell too long.
-        ("メールのアーカイブ", "メールのア …: login refused"),  # Two cells each; a space for half.
+        ("Forward Email", "refused", "Forward Ema…: login refused"),  # The preset's, a cell long.
+        ("メールのアーカイブ", "refused", "メールのア …: login refused"),  # 2 cells each; a space.
+        ("Forward Email", "missing", "Forward Email: no password"),  # It just fits (#221).
+        ("メールのアーカイブ", "missing", "メールのアー …: no password"),
+        # Controls go, a line break is a space, and what looks like markup is drawn as it is.
+        (f"Fo{chr(0x1B)}rw{chr(0x202E)}ard [b]\nX", "missing", "Forward [b] X: no password"),
     ],
 )
-async def test_a_long_names_refusal_leaves_the_key_hints_their_room(
-    demo: DemoMailbox, name: str, said: str
+async def test_a_long_names_note_leaves_the_key_hints_their_room(
+    demo: DemoMailbox, name: str, why: str, said: str
 ) -> None:
-    """However long the name of an account whose login was refused, the status bar's note of
-    it shortens the name, counting the cells each character takes, so that the key hints still
-    fit at 120 columns (#112)."""
+    """However long the name of an account whose login was refused (#112), or whose watcher
+    waits for its password (#221), the status bar's note of it shortens the name, counting the
+    cells each character takes, so that the key hints still fit at 120 columns. The name is
+    drawn as one line of plain text, as a config file edited by hand can hold anything (D20)."""
     backends = demo.backends
     account = make_account(
         {"id": "forward", "name": name, "email": "me@forward.test", "host": "imap.forward.test"}
     )
     add_account(account, backends.config_path, default_vault=backends.default_vault, required=True)
     demo.servers[account.id] = FakeImapServer()
-    logins = Logins(demo, refused="forward")
+    logins = Logins(demo, refused="forward" if why == "refused" else None)
+    if why == "missing":
+        logins.missing.add("forward")
+    ending = ": login refused" if why == "refused" else ": no password"
     app = live_app(demo, backends=logins.backends())
     async with app.run_test(size=SIZE) as pilot:
         status = app.query_one(StatusBar)
-        await until(
-            lambda: (status.live or "").endswith(": login refused"), "forward's refusal shown"
-        )
+        await until(lambda: (status.live or "").endswith(ending), "forward's note shown")
         await until(lambda: "sync" not in app.jobs, "the first sync")
         await settle(pilot)
         assert shown(app, "q quit") == 1, f"no key hints beside {status.live!r}"
@@ -955,10 +964,11 @@ async def test_once_a_missing_password_is_back_a_syncs_login_watches_the_account
     demo: DemoMailbox, how: str
 ) -> None:
     """With work's password missing as the TUI starts, its watcher says so once, and waits,
-    reading the password no more on its own (#126). Once the password is back, the first sync
-    whose login works, the periodic one once the last failed read's half-minute is over (#236),
-    or ctrl+r's, lends the watcher its connection: work is watched again with no second login,
-    and its new mail comes in without a key."""
+    reading the password no more on its own (#126), while the status bar names work (#221).
+    Once the password is back, the first sync whose login works, the periodic one once the last
+    failed read's half-minute is over (#236), or ctrl+r's, lends the watcher its connection:
+    work is watched again with no second login, the status bar says live, and its new mail comes
+    in without a key."""
     logins = Logins(demo)
     logins.missing.add("work")
     app = live_app(demo, backends=logins.backends())
@@ -972,7 +982,7 @@ async def test_once_a_missing_password_is_back_a_syncs_login_watches_the_account
         await pilot.pause(2 * live.first_backoff)  # A watcher that tried again would have read.
         assert logins.reads("work") == reads and logins.tried("work") == []
         assert [thread.is_alive() for thread in live.threads()] == [True, True]
-        assert status.live is None
+        assert status.live == WORK_WAITING and status.live_warning
         logins.missing.clear()  # As once the keychain is unlocked.
         if how == "periodic":
             clock.advance(REREAD_AFTER)  # A minute apart at the least: past the last read's wait.
@@ -1016,6 +1026,107 @@ async def test_an_account_added_again_has_a_password_that_couldnt_be_had_read_at
         assert app.start_sync(app.config.accounts, automatic=True)
         await until(lambda: status.live == "live", "work watched again")
         assert logins.reads("work") == reads + 1 and logins.tried("work") == [TAKEN]
+
+
+async def test_an_account_waiting_for_its_password_is_named_after_a_refused_one(
+    demo: DemoMailbox,
+) -> None:
+    """While personal's login is refused and work's password can't be had, the status bar names
+    personal: only the user can mend either, and a refusal comes first. Once a sync logs in with
+    personal's changed password, it names work, beside the key hints at 120 columns, and goes on
+    naming work, not personal, once personal is offline (#221)."""
+    logins, clock = Logins(demo, refused="personal"), Clock()
+    logins.missing.add("work")
+    app = live_app(demo, backends=logins.backends())
+    assert app.live is not None
+    live = app.live
+    live.first_backoff = 60.0  # Personal, once dropped, stays offline while the test looks.
+    app.logins.refused.clock = clock
+    async with app.run_test(size=SIZE) as pilot:
+        status = app.query_one(StatusBar)
+        await until(lambda: status.live == "Personal: login refused", "personal's refusal")
+        await until(lambda: isinstance(live._states.get("work"), NoPassword), "work's wait")
+        await until(lambda: "sync" not in app.jobs, "the first sync")
+        await pilot.pause()
+        assert status.live == "Personal: login refused"
+        logins.passwords["personal"] = CHANGED
+        clock.advance(REREAD_AFTER)  # Past the wait since its last read (#152).
+        live.sync_all()  # What the periodic sync's timer runs, every sync_minutes.
+        await until(lambda: status.live == WORK_WAITING, "work named")
+        await until(lambda: "sync" not in app.jobs, "the sync")
+        await until(lambda: isinstance(live._states.get("personal"), Watching), "personal's IDLE")
+        personal = demo.servers["personal"]
+        personal.fail("idle")
+        personal.add_message("INBOX", note(907))  # Ends the IDLE under way; the next one drops.
+        await until(lambda: isinstance(live._states.get("personal"), Offline), "personal offline")
+        await settle(pilot)
+        assert status.live == WORK_WAITING and status.live_warning
+        assert shown(app, WORK_WAITING) == 1 and shown(app, "q quit") == 1
+
+
+async def test_accounts_waiting_for_their_passwords_are_counted(demo: DemoMailbox) -> None:
+    """With both accounts' passwords missing, the status bar counts the accounts that wait for
+    theirs, as it counts refused ones, rather than name one (#221)."""
+    logins = Logins(demo)
+    logins.missing.update({"personal", "work"})
+    app = live_app(demo, backends=logins.backends())
+    async with app.run_test(size=SIZE) as pilot:
+        status = app.query_one(StatusBar)
+        await until(lambda: status.live == "2 accounts: no password", "both accounts counted")
+        await until(lambda: "sync" not in app.jobs, "the first sync")
+        await settle(pilot)
+        assert status.live_warning and shown(app, "q quit") == 1
+
+
+async def test_once_a_syncs_login_reads_the_password_a_server_down_is_named_instead(
+    demo: DemoMailbox,
+) -> None:
+    """While work's watcher waits for its password, the status bar names work as waiting for it.
+    Once the password is back, and a sync's login reads it but work's server can't check logins
+    just now, the status bar says so of work instead, as the password no longer keeps work from
+    being watched; once the server checks logins again, the next sync's login works, and work is
+    watched again (#154, #221)."""
+    logins, clock = Logins(demo), Clock()
+    logins.missing.add("work")
+    app = live_app(demo, backends=logins.backends())
+    app.logins.refused.clock = clock
+    async with app.run_test(size=SIZE) as pilot:
+        assert app.live is not None
+        live, status = app.live, app.query_one(StatusBar)
+        await until(lambda: status.live == WORK_WAITING, "work named")
+        await until(lambda: "sync" not in app.jobs, "the first sync")
+        logins.missing.clear()  # The keychain has it again,
+        logins.unavailable.add("work")  # but work's server can't check logins just now.
+        clock.advance(REREAD_AFTER)  # Past the failed read's half-minute (#236).
+        live.sync_all()  # What the periodic sync's timer runs, every sync_minutes.
+        await until(lambda: status.live == "Work: logins down", "work's server named")
+        await until(lambda: "sync" not in app.jobs, "the sync")
+        assert isinstance(live._states.get("work"), NoPassword)  # The watcher still waits.
+        logins.unavailable.clear()  # The server checks logins again.
+        live.sync_all()
+        await until(lambda: status.live == "live", "work watched again")
+        await until(lambda: "sync" not in app.jobs, "the sync")
+        await pilot.pause()
+        assert logins.tried("work") == [TAKEN, TAKEN]  # Each sync's: the watcher took the last.
+        assert no_live_updates(app) == [WORK_NO_PASSWORD]
+
+
+def test_a_snapshot_of_an_account_waiting_for_its_password(
+    demo: DemoMailbox, snap_compare: Callable[..., bool]
+) -> None:
+    """Snapshot: work's watcher waits for its password, as the keychain has none for it, and the
+    status bar names work beside the key hints (#221). The notifications, the watcher's and the
+    first sync's, which can come in either order, are cleared before it is taken."""
+    logins = Logins(demo)
+    logins.missing.add("work")
+    app = live_app(demo, backends=logins.backends())
+
+    async def shown_waiting(pilot: Pilot[None]) -> None:
+        await noted(pilot, app, WORK_WAITING)
+        app.clear_notifications()
+        await settle(pilot)
+
+    assert snap_compare(app, terminal_size=SIZE, run_before=shown_waiting)
 
 
 async def test_a_server_without_idle_ends_its_watcher_and_no_sync_starts_it_again(

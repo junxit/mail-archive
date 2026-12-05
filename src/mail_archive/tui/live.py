@@ -41,9 +41,13 @@
 - **A password that can't be had (#126)**, as when the keychain has none for the account, or
   its ``password_cmd`` fails, has the watcher say once that the account has no live updates,
   and why; it then waits as for a refused login, reading the password no more on its own,
-  until a sync's login works, the periodic one's or ``ctrl+r``'s: it takes that connection, and
-  the status bar says ``live`` again once every account is watched. A read that fails stands
-  for the logins after it for half a minute too, refused or not (#236): they raise its
+  until a sync's login works, the periodic one's or ``ctrl+r``'s: it takes that connection.
+  The reader's login or an archive's that works ends the wait too, though they keep their
+  sessions (D6): :class:`Logins` tells the watcher, on that login's thread, and it logs in on
+  its own, without waiting for the next sync (#221); a write's login, which doesn't go through
+  :meth:`Logins.log_in`, doesn't. Meanwhile the status bar names the account, and says ``live``
+  again once every account is watched. A read that fails stands for the logins after it for
+  half a minute too, refused or not (#236): they raise its
   ``CredentialError`` again, with its words, reading nothing, so that opening a conversation
   runs a failing ``password_cmd`` once. The app forgets the reads as ``ctrl+r`` starts its sync,
   and as it reads its config again, so the next login reads it: the reader's too, since a sweep
@@ -77,7 +81,8 @@
   said; the status bar names the account meanwhile. An automatic sync leaves that failure to the
   notification, and ``ctrl+r``'s sync says its own, as it does any error.
 - **The status bar** says ``live`` while every account is watched, names an account whose login
-  was refused, or can't be sent (#153), else one whose server can't check logins just now
+  was refused, or can't be sent (#153), else one whose watcher waits for its password (#221),
+  since only the user can mend either, else one whose server can't check logins just now
   (#154), and else one that is offline while its watcher reconnects.
 """
 
@@ -129,9 +134,10 @@ SWEEP_DELAY = 10.0
 REFUSED_TIMEOUT = 15.0
 
 #: The most cells the status bar's note of a refused login takes, or of a server that can't
-#: check logins (#154), its account's name shortened to fit, so that the default key hints still
-#: fit beside it at 120 columns: of the bar's 118 inside its padding, the legend takes 62, the gap
-#: before the note 3 and the hints 25, which need one more to show (#112).
+#: check logins (#154), or of a watcher waiting for its password (#221), its account's name
+#: shortened to fit, so that the default key hints still fit beside it at 120 columns: of the
+#: bar's 118 inside its padding, the legend takes 62, the gap before the note 3 and the hints 25,
+#: which need one more to show (#112).
 LIVE_CELLS = 27
 
 #: How long, at most, the app's run waits for the watchers' threads once a signal, or the
@@ -196,7 +202,10 @@ class Logins:
     too. Logging in, :meth:`refuses` and :meth:`sessions` run on the thread that needs the
     session, never the UI's (D6), which is where a login waits for another of its account's on
     its way to the server (#156); :meth:`changed` runs on the UI thread, and :meth:`problem` on
-    any.
+    any. Each login :meth:`log_in` makes that works, the reader's, an archive's, a sweep's or a
+    watcher's, tells the live updates, if the run has them, on its own thread, so that a watcher
+    waiting for the account's password logs in then (#221). A write's login doesn't, as it
+    doesn't go through :meth:`log_in`.
 
     Attributes:
         refused: The accounts whose login a server refused, each with a keyed digest of the
@@ -219,6 +228,10 @@ class Logins:
         """Log in to an account's server, read-only, on the caller's thread, never the UI's
         (D6): unless the server refused the same password before, and this doesn't try again.
 
+        A login that works, whoever makes it, the reader, an archive or the live updates, ends
+        the wait of the account's watcher for its password, if it waits, from this thread: the
+        watcher then logs in on its own (#221).
+
         Args:
             account: The account.
             again: Try even the password the server refused, as ``ctrl+r``'s sync does.
@@ -233,12 +246,16 @@ class Logins:
                 again, with nothing read (#236).
         """
         backends = self._app.backends
-        return self.refused.log_in(
+        session = self.refused.log_in(
             account.id,
             partial(backends.read_password, account),
             partial(_open_with, backends.open_session, account),
             again=again,
         )
+        live = self._app.live
+        if live is not None:  # A run without live updates has no watcher to tell.
+            live.login_worked(account.id)
+        return session
 
     def refuses(self, account: Account) -> bool:
         """Whether :meth:`log_in` would be refused without logging in, on the caller's thread,
@@ -335,8 +352,9 @@ class LiveUpdates:
     follow mail leaving.
 
     Every method runs on the UI thread, except :meth:`sessions`, which a sync calls on its job's
-    thread, and the logins and reports that watchers and syncs make on theirs: each login tells
-    the app how it ended, as an :class:`Unavailable` (#154).
+    thread, :meth:`login_worked`, which any login that works calls on its own (#221), and the
+    logins and reports that watchers and syncs make on theirs: each login tells the app how it
+    ended, as an :class:`Unavailable` (#154).
 
     Attributes:
         idle_seconds: How long each ``IDLE`` lasts before it is re-issued.
@@ -476,6 +494,19 @@ class LiveUpdates:
             return _trying(watcher, log_in)
         return watcher.lend(log_in)
 
+    def login_worked(self, account: str) -> None:
+        """End the wait of an account's watcher for its password, as a login of the account has
+        just worked, whoever made it: on that login's thread, never the UI's (D6, #221). The
+        watcher then logs in on its own, as the reader's session and an archive's are their
+        own; one that has a connection, or waits after a refused login, carries on as it was.
+
+        Args:
+            account: The account id.
+        """
+        watcher = self._watchers.get(account)
+        if watcher is not None:
+            watcher.login_worked()
+
     def changed(self, event: LiveEvent | Refusal | Unavailable) -> None:
         """Take in what a watcher reports, or what a login changed, which the app's
         :class:`Logins` has said, or how a login for live updates ended (#154).
@@ -499,10 +530,14 @@ class LiveUpdates:
             if event.sweep_wanted:
                 self.sweep_soon(event.account)
             return
+        before = self._states.get(event.account)
         self._states[event.account] = event
         if isinstance(event, Watching):  # Its login worked, whichever thread said what first.
             self._unavailable.discard(event.account)
-        if isinstance(event, Ended | NoPassword) and event.reason is not None:
+        # Said once a wait for the password, though the watcher's own login, once another login
+        # has worked, can find it gone again (#221).
+        again = isinstance(event, NoPassword) and isinstance(before, NoPassword)
+        if isinstance(event, Ended | NoPassword) and event.reason is not None and not again:
             self._app.notify(
                 one_line(f"{_name(self._app, event.account)}: no live updates: {event.reason}"),
                 severity="warning",
@@ -613,9 +648,18 @@ class LiveUpdates:
     def _show(self) -> None:
         """Say in the status bar whether mail is live, or which account's login was refused, or
         can't be logged in to as its server offers no way to send the login (#153), or else
-        whose server can't check logins just now (#154), or else which is offline."""
+        whose watcher waits for its password (#221), or else whose server can't check logins
+        just now (#154), or else which is offline."""
         app, refused_logins = self._app, self._logins.refused
         refused = [a.id for a in app.config.accounts if a.id in refused_logins]
+        # Not one whose server a later login found can't check logins: it read the password (#154).
+        no_password = [
+            a.id
+            for a in app.config.accounts
+            if isinstance(self._states.get(a.id), NoPassword)
+            and a.id not in refused_logins
+            and a.id not in self._unavailable
+        ]
         unavailable = [
             a.id
             for a in app.config.accounts
@@ -639,6 +683,10 @@ class LiveUpdates:
             by_servers = all(refused_logins.needs(one) is None for one in refused)
             rest = ": login refused" if by_servers else ": can't log in"
             status.set_live(_fitted(said, rest), warning=True)
+        elif no_password:  # Next: only the user can mend it too, as a refusal.
+            one = len(no_password) == 1
+            said = _name(app, no_password[0]) if one else f"{len(no_password)} accounts"
+            status.set_live(_fitted(said, ": no password"), warning=True)
         elif unavailable:  # After a refusal, and apart from being offline: the server answers.
             one = len(unavailable) == 1
             said = _name(app, unavailable[0]) if one else f"{len(unavailable)} accounts"

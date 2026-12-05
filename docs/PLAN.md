@@ -740,7 +740,15 @@ each folder in an account:
    waits as after a refused login (below), reading the password no more on its own, since each
    sweep reads it anyway, unless a read failed in the 30 seconds before it (#236, below), and
    watches again on the connection of the first sweep whose login works, the periodic one's or
-   `ctrl+r`'s, with no login of its own. Every
+   `ctrl+r`'s, with no login of its own. The reader's login or an archive's that works ends the
+   wait too (#221), though they keep their own sessions (D6): the app's `Logins.log_in()`
+   tells the watcher from that login's thread, and the watcher then logs in on its own, rather
+   than wait up to `sync_minutes` for the next sweep, whose login it makes in its stead. A
+   write's login doesn't, as it doesn't go through `Logins.log_in()`; nor does a login that
+   worked before the watcher's own last began, so no failure of its own is followed by another
+   at once. Meanwhile the status bar names the
+   account, after any whose login was refused, since only the user can mend either, and before
+   any whose server can't check logins or that is offline. Every
    `sync_minutes` (5 by default), and once as it starts, the TUI sweeps every account, as
    `ctrl+r` does, quietly, on the same connection. Both yield to another sync's lock: the sweep
    leaves that account to it, and the watcher tries again 10 seconds later. A folder sync that
@@ -759,8 +767,10 @@ each folder in an account:
    that state themselves (#154): each login the watcher or a sweep makes tells them how it
    ended, and the first that fails so has a notification say once, quoting the server, that it
    can't check logins just now; the status bar names the account, after any whose login was
-   refused and before any offline, until a login ends otherwise or is refused. An automatic
-   sweep leaves that failure to the notification, and `ctrl+r`'s says it as it does any error.
+   refused or whose watcher waits for its password (#221), and before any offline, until a
+   login ends otherwise or is refused. Such a login has read the password, so an account whose
+   watcher still waits for it is named for its server meanwhile. An automatic sweep leaves that
+   failure to the notification, and `ctrl+r`'s says it as it does any error.
    Of the refused password, only a digest is kept, HMAC-SHA256 with a key each run draws at
    random, in memory (D16). The refusal is said once, saying that `ctrl+r` tries again, and the
    status bar names the account while it is passed over.

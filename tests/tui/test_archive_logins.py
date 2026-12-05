@@ -7,7 +7,8 @@ refused and which key tries the account again, without repeating what the refusa
 notification said. The other accounts of the same ``e`` are archived as ever. A login the
 server refuses as the archive makes it is recorded and said once, and leaves that account the
 same way. ``ctrl+r``'s login, once it works, or a changed password ends the refusal, and the
-next ``e`` archives.
+next ``e`` archives. Once a password that couldn't be had is back, the archive's login that works
+ends the wait of the account's watcher, which logs in on its own and watches again (#221).
 
 Each test builds a small demo of its own, and stands in for reading passwords and logging in
 with tests/tui/test_live.py's :class:`~tests.tui.test_live.Logins`, which counts the logins, or
@@ -22,6 +23,7 @@ import pytest
 from textual.pilot import Pilot
 
 from mail_archive.config import Account, Config
+from mail_archive.core.db import CACHE_FILE
 from mail_archive.core.imap import ImapSession
 from mail_archive.core.logins import REREAD_AFTER, LoginRefused
 from mail_archive.core.state import Place
@@ -33,19 +35,24 @@ from mail_archive.tui import archiving
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.archiving import ArchiveRequest
 from mail_archive.tui.widgets.sidebar import AllInboxes, Sidebar
+from mail_archive.tui.widgets.status_bar import StatusBar
 from mail_archive.tui.work import Job, Reporter
 from tests.conftest import DEMO_SEED
 from tests.core.test_logins import Clock, candidates
+from tests.messages import note
 from tests.tui.helpers import SIZE, app_on, config_of, settle
 from tests.tui.test_actions import Recorder, to_folder, vault_rows
 from tests.tui.test_live import (
     CHANGED,
     REFUSED,
+    TAKEN,
     WORK_REFUSED,
+    WORK_WAITING,
     Logins,
     live_app,
     notes,
     refusals,
+    subjects,
     until,
 )
 from tests.tui.test_live import refused as work_refused
@@ -238,6 +245,50 @@ async def test_the_next_archive_logs_in_once_the_refusal_is_over(
         assert logins.tried("work")[tried:] == [logins.passwords["work"]]  # One login, its own.
         assert [one for one in said if " from INBOX · Work" in one], said
         assert "work" not in app.logins.refused
+    assert len(vault_rows(demo, "work")) > rows
+
+
+async def test_once_a_password_is_back_an_archives_login_ends_the_watchers_wait(
+    demo: DemoMailbox,
+) -> None:
+    """While work's password can't be had, its watcher waits, reading it no more, and the status
+    bar names work. Once the keychain has it again, and the failed read's half-minute is over
+    (#236), e on work's INBOX makes the first login that works, which ends the watcher's wait:
+    the watcher logs in on its own, the status bar says live, and new mail in work's INBOX comes
+    in without a key, with no sync run. Each login reads the password once, the archive's and
+    then the watcher's (#221).
+
+    The reader moves to a message in the vault first, so that it makes no login of its own."""
+    logins, clock = Logins(demo), Clock()
+    logins.missing.add("work")
+    app = live_app(demo, backends=logins.backends())
+    app.logins.refused.clock = clock
+    async with app.run_test(size=SIZE) as pilot:
+        assert app.live is not None
+        live, status = app.live, app.query_one(StatusBar)
+        await until(lambda: status.live == WORK_WAITING, "work named in the status bar")
+        await until(lambda: "sync" not in app.jobs, "the first sync")
+        await to_folder(pilot, app, "work", "INBOX")
+        reader = await open_row(app, listed(app, Place.IN_VAULT)[0])
+        assert reader.loaded is not None
+        reads, rows = logins.reads("work"), len(vault_rows(demo, "work"))
+        await pilot.pause(2 * live.first_backoff)  # A watcher that tried again would have read.
+        assert logins.reads("work") == reads and logins.tried("work") == []
+        server = demo.servers["work"]
+        sweeps = server.calls.count("status", folder="Archive")  # Only a sweep looks there.
+        logins.missing.clear()  # As once the keychain is unlocked,
+        clock.advance(REREAD_AFTER)  # and the failed read's half-minute is over.
+        await pilot.press("e")
+        said = await archive_ended(pilot, app)
+        assert [one for one in said if " from INBOX · Work" in one], said
+        await until(lambda: status.live == "live", "work watched again")
+        server.add_message("INBOX", note(906))  # Only IDLE can bring it in now.
+        cache_path = demo.backends.data_dir / CACHE_FILE
+        await until(lambda: "Note 906" in subjects(cache_path, "work", "INBOX"), "work's new mail")
+        await pilot.pause()
+        assert server.calls.count("status", folder="Archive") == sweeps and "sync" not in app.jobs
+        assert logins.tried("work") == [TAKEN, TAKEN]  # The archive's, then the watcher's own.
+        assert logins.reads("work") == reads + 2
     assert len(vault_rows(demo, "work")) > rows
 
 

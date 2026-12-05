@@ -39,8 +39,13 @@ decides.
 the same way, reading the password no more on its own, since the sweeps read it anyway (one
 begun within half a minute of a read that failed answers from that read instead, as
 :class:`~mail_archive.core.logins.RefusedLogins` keeps it, #236): the first sweep whose login
-works lends it the connection. Where passwords come from isn't core's to know, so the errors
-that say one can't be had are the caller's to name, as ``no_password``.
+works lends it the connection. So does another login of the account that the caller tells the
+watcher has worked, with :meth:`AccountWatcher.login_worked`, from that login's thread, as the
+TUI does of the reader's and an archive's, which keep their own sessions (D6): the watcher then
+logs in on its own, as it would after a dropped connection, rather than wait for the next sweep
+(#221). Only a login that works after the watcher's own last began ends the wait. Where
+passwords come from isn't core's to know, so the errors that say one can't be had are the
+caller's to name, as ``no_password``.
 
 **Locking.** The watcher's folder sync holds the account's sync lock
 (:func:`~mail_archive.core.sync.account_lock`), and yields to any other sync that holds it, in
@@ -157,7 +162,7 @@ class Refused:
 class NoPassword:
     """The account's password can't be had, as when the keychain has none for it, or its
     ``password_cmd`` fails: the watcher waits, reading it no more on its own, until a sweep that
-    borrows the connection logs in (#126).
+    borrows the connection logs in (#126), or another login of the account works (#221).
 
     Attributes:
         account: The account id.
@@ -214,8 +219,9 @@ class _CantWatch(Exception):
 class AccountWatcher:
     """One account's background connection: in ``IDLE`` while no sweep borrows it.
 
-    :meth:`run` is the body of the watcher's own thread; :meth:`lend` and :meth:`stop` may be
-    called from any other thread. Every event goes to ``report``, on the watcher's thread.
+    :meth:`run` is the body of the watcher's own thread; :meth:`lend`, :meth:`login_worked` and
+    :meth:`stop` may be called from any other thread. Every event goes to ``report``, on the
+    watcher's thread.
 
     Attributes:
         account: The account id.
@@ -246,8 +252,9 @@ class AccountWatcher:
             report: Told each event.
             no_password: What ``open_session`` raises when the account's password can't be
                 had, as the TUI's ``CredentialError``, which core doesn't import: after one,
-                the watcher waits for a sweep's login, as after a refused one (#126). Any
-                other error but ``ImapError`` ends the watching.
+                the watcher waits for a sweep's login, as after a refused one (#126), or for
+                :meth:`login_worked` (#221). Any other error but ``ImapError`` ends the
+                watching.
             idle_seconds: How long one ``IDLE`` lasts.
             retry_seconds: How soon a folder sync that a lock kept out tries again.
             first_backoff: The first wait before reconnecting.
@@ -269,6 +276,9 @@ class AccountWatcher:
         self._held = False
         self._waiting = 0
         self._lent = False  # Whether a sweep has had the connection since the watcher had it.
+        # Whether a login of the account has worked, whoever made it, since the watcher's own
+        # last began: it ends a wait for the password (#221).
+        self._worked = False
         self._stopping = False
         # Why watching can't go on, once a login on any thread returned a session that can
         # write: the watcher's thread then ends, saying so.
@@ -291,6 +301,21 @@ class AccountWatcher:
             self._condition.notify_all()
         if session is not None:
             session.abort()
+
+    def login_worked(self) -> None:
+        """Note that a login of the account worked, whoever made it, from any thread (#221).
+
+        A watcher that waits for its password, as it can't be had (``no_password``), then logs
+        in on its own, rather than wait for a sweep's login: as the reader's login, or an
+        archive's, keeps its session, and the next sweep may be minutes away. Nothing else
+        changes: a watcher that has a connection keeps it, one that waits after a refused login
+        waits on, and one that waits to reconnect waits its time out. Only a login that worked
+        after the watcher's own last began counts, so one from before can't end the wait that
+        a failure of its own login starts.
+        """
+        with self._condition:
+            self._worked = True
+            self._condition.notify_all()
 
     @contextmanager
     def lend(self, open_session: Callable[[], ImapSession] | None = None) -> Iterator[ImapSession]:
@@ -388,6 +413,7 @@ class AccountWatcher:
             session, lent = self._take()
             after_sweep = after_sweep or lent
             wait: float | None = backoff  # Before connecting again; None until a sweep has.
+            password = False  # Whether it waits for its password, as any login that works ends.
             try:
                 if session is None:
                     session = self._connect()
@@ -426,10 +452,11 @@ class AccountWatcher:
                 self._report(Refused(self.account, reason))
             except self._no_password as error:
                 # The password can't be had (#126). Each sweep reads it anyway, so the watcher
-                # reads it no more, and waits for a sweep's login, whose connection it then takes.
+                # reads it no more, and waits for a sweep's login, whose connection it then takes,
+                # or for another login of the account to work, then logs in itself (#221).
                 if self._stopping:
                     raise _Stopping from None
-                wait = None
+                wait, password = None, True
                 self._watching = False
                 # Only the kind in the log, as run() logs an error it doesn't know (D16).
                 kind = type(error).__name__
@@ -451,14 +478,16 @@ class AccountWatcher:
             finally:
                 self._give_back(session)
             if session is None:
-                self._pause(wait)
+                self._pause(wait, password=password)
 
     def _take(self) -> tuple[ImapSession | None, bool]:
         """Take the connection, once no sweep holds it or waits for it.
 
         Returns:
             The session, or None when there is none, and whether a sweep has had it since the
-            watcher last did.
+            watcher last did. With none, the watcher logs in on its own next, so the logins
+            that worked before are forgotten: only one after it ends the wait for the password
+            that a failure of it starts (#221).
 
         Raises:
             _Stopping: When asked to stop.
@@ -473,6 +502,8 @@ class AccountWatcher:
                 raise _CantWatch(self._cant_watch)
             self._held = True
             lent, self._lent = self._lent, False
+            if self._session is None:
+                self._worked = False
             return self._session, lent
 
     def _give_back(self, session: ImapSession | None) -> None:
@@ -494,12 +525,14 @@ class AccountWatcher:
         """
         return self._stopping or self._waiting > 0
 
-    def _pause(self, seconds: float | None) -> None:
+    def _pause(self, seconds: float | None, *, password: bool = False) -> None:
         """Wait before reconnecting, unless stopped, or a sweep opened a connection meanwhile,
-        or its login ended the watching.
+        or its login ended the watching; or, while the watcher waits for its password, until a
+        login of the account works, whoever makes it (#221).
 
         Args:
             seconds: How long; None to wait until one of those.
+            password: Whether the watcher waits for its password, which it can't have.
         """
         with self._condition:
             self._condition.wait_for(
@@ -507,9 +540,16 @@ class AccountWatcher:
                     self._stopping
                     or self._cant_watch is not None
                     or (self._session is not None and not self._held)
+                    or (password and self._worked)
                 ),
                 timeout=seconds,
             )
+            # Its own login is next, unless a sweep has a connection for it, or holds one, or the
+            # watching is over.
+            again = password and self._worked and self._session is None
+            again = again and not (self._stopping or self._held) and self._cant_watch is None
+        if again:
+            logger.info("a login of %s worked, so watching it logs in again", self.account)
 
     def _connect(self, open_session: Callable[[], ImapSession] | None = None) -> ImapSession:
         """Open a connection, for this watcher or a sweep that borrows it.
