@@ -449,14 +449,20 @@ def test_a_flag_change_the_stores_reply_names_nothing_for_is_confirmed_by_a_fetc
     flag: str,
     words: str,
     letters: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The server takes the store but sends no untagged FETCH for it, as RFC 7162 allows for a
     .SILENT store under CONDSTORE. A fetch shows the flag on the message with a MODSEQ above the
     HIGHESTMODSEQ the write's SELECT reported, so the change is written down as if the reply had
-    named it: in the cache, in the vault file's name, and in the words the note shows."""
+    named it: in the cache, in the vault file's name, and in the words the note shows. The log
+    says the reply named nothing, which is how the owner tells Gmail's answer."""
     archive(server, cache, vault, vault_db)
     server.silent_fetch = False
-    done = change_flags(writer, cache, copies(cache), add={flag}, vault=vault, vault_db=vault_db)
+    with caplog.at_level("INFO", logger="mail_archive.core.writes"):
+        done = change_flags(
+            writer, cache, copies(cache), add={flag}, vault=vault, vault_db=vault_db
+        )
+    assert "didn't name 1 of its messages; a fetch showed 1 of those changed" in caplog.text
     assert sent_by(server, writer) == ["SELECT", "UID STORE", "UID FETCH"]
     assert (done.uids, done.modseqs, done.flags) == ((1,), {}, {1: {flag}})
     assert done.undo.words == words

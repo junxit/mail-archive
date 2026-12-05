@@ -713,6 +713,9 @@ def _changed_since(
     3.1.2.2), leaves nothing to compare with, and a server refuses a ``FETCH`` of ``MODSEQ``
     there, so nothing is fetched.
 
+    Each fetch is logged with its counts alone, so the log shows which answer a server gives a
+    ``.SILENT`` store: on Gmail, unobserved before #203.
+
     Args:
         session: The session, with the folder open for writing, on a server with CONDSTORE.
         uids: The UIDs the store's reply didn't name.
@@ -729,7 +732,7 @@ def _changed_since(
     """
     if not uids or before is None:
         return {}
-    return {
+    shown = {
         row.uid: row.flags
         for row in session.fetch_flags(uids)
         if row.modseq is not None
@@ -737,6 +740,12 @@ def _changed_since(
         and added <= row.flags
         and not removed & row.flags
     }
+    logger.info(
+        "a flag store's reply didn't name %d of its messages; a fetch showed %d of those changed",
+        len(uids),
+        len(shown),
+    )
+    return shown
 
 
 def _flag_words(added: frozenset[str], removed: frozenset[str], count: int) -> str:
