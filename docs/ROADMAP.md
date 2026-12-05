@@ -70,11 +70,11 @@ Read your mail, keep your mail, with nothing able to change a server. Exit crite
 | [#7](https://github.com/junxit/mail-archive/issues/7) | TUI: panes, message list and keys | [#5](https://github.com/junxit/mail-archive/issues/5), [#6](https://github.com/junxit/mail-archive/issues/6) | [#8](https://github.com/junxit/mail-archive/issues/8), [#29](https://github.com/junxit/mail-archive/issues/29), [#30](https://github.com/junxit/mail-archive/issues/30), [#91](https://github.com/junxit/mail-archive/issues/91), [#92](https://github.com/junxit/mail-archive/issues/92), [#93](https://github.com/junxit/mail-archive/issues/93), [#94](https://github.com/junxit/mail-archive/issues/94), [#179](https://github.com/junxit/mail-archive/issues/179) |
 | [#29](https://github.com/junxit/mail-archive/issues/29) | TUI actions: archive, search and sync | [#7](https://github.com/junxit/mail-archive/issues/7) | [#9](https://github.com/junxit/mail-archive/issues/9), [#13](https://github.com/junxit/mail-archive/issues/13) |
 | [#30](https://github.com/junxit/mail-archive/issues/30) | TUI: settings, add-account, light theme, glyph sets and narrow layout | [#7](https://github.com/junxit/mail-archive/issues/7) | [#34](https://github.com/junxit/mail-archive/issues/34), [#198](https://github.com/junxit/mail-archive/issues/198) |
-| [#8](https://github.com/junxit/mail-archive/issues/8) | Reader: MIME rendering, links and attachments | [#7](https://github.com/junxit/mail-archive/issues/7) | [#9](https://github.com/junxit/mail-archive/issues/9), [#10](https://github.com/junxit/mail-archive/issues/10), [#21](https://github.com/junxit/mail-archive/issues/21), [#33](https://github.com/junxit/mail-archive/issues/33), [#113](https://github.com/junxit/mail-archive/issues/113), [#165](https://github.com/junxit/mail-archive/issues/165) |
+| [#8](https://github.com/junxit/mail-archive/issues/8) | Reader: MIME rendering, links and attachments | [#7](https://github.com/junxit/mail-archive/issues/7) | [#9](https://github.com/junxit/mail-archive/issues/9), [#10](https://github.com/junxit/mail-archive/issues/10), [#21](https://github.com/junxit/mail-archive/issues/21), [#33](https://github.com/junxit/mail-archive/issues/33), [#113](https://github.com/junxit/mail-archive/issues/113), [#165](https://github.com/junxit/mail-archive/issues/165), [#279](https://github.com/junxit/mail-archive/issues/279), [#283](https://github.com/junxit/mail-archive/issues/283) |
 
 ### Phase 2: Everyday client (P1)
 
-Another try at unreadable headers, a check that a new vault's drive is mounted, matching renumbered or moved mail by its bytes, follow-ups to the config, the demo, the archive, doctor, search, its bench and the TUI, the vault bin and its follow-ups, server writes and their follow-ups, conversations and their follow-ups, Explorer and its follow-ups, unified inbox, views and their follow-ups, live updates, logins and their follow-ups, auto-detection, follow-ups to the suite and the bench themselves, and corrections to text that later changes made untrue. Exit criteria: [PLAN §7](PLAN.md#7-roadmap). Rows are in build order.
+Another try at unreadable headers, a check that a new vault's drive is mounted, matching renumbered or moved mail by its bytes, follow-ups to sync, the config, the demo, the archive, doctor, search, its bench, the reader and the TUI, the vault bin and its follow-ups, server writes and their follow-ups, conversations and their follow-ups, Explorer and its follow-ups, unified inbox, views and their follow-ups, live updates, logins and their follow-ups, auto-detection, follow-ups to the suite and the bench themselves, and corrections to text that later changes made untrue. Exit criteria: [PLAN §7](PLAN.md#7-roadmap). Rows are in build order.
 
 | # | Ticket | Builds on | Unblocks |
 |---|---|---|---|
@@ -94,9 +94,10 @@ Another try at unreadable headers, a check that a new vault's drive is mounted, 
 | [#137](https://github.com/junxit/mail-archive/issues/137) | TUI: don't spin when standard input isn't a terminal | [#93](https://github.com/junxit/mail-archive/issues/93) | nothing yet |
 | [#219](https://github.com/junxit/mail-archive/issues/219) | TUI: retry the indexing after an archive's own fails, or one fails unexpectedly | [#131](https://github.com/junxit/mail-archive/issues/131) | nothing yet |
 | [#198](https://github.com/junxit/mail-archive/issues/198) | Config: place a new setting without tomlkit's private API | [#30](https://github.com/junxit/mail-archive/issues/30) | [#216](https://github.com/junxit/mail-archive/issues/216) |
-| [#216](https://github.com/junxit/mail-archive/issues/216) | Config: end the lines an edit adds as a CRLF file's lines end | [#198](https://github.com/junxit/mail-archive/issues/198) | nothing yet |
+| [#216](https://github.com/junxit/mail-archive/issues/216) | Config: end the lines an edit adds as a CRLF file's lines end | [#198](https://github.com/junxit/mail-archive/issues/198) | [#288](https://github.com/junxit/mail-archive/issues/288) |
+| [#288](https://github.com/junxit/mail-archive/issues/288) | Config: leave a blank line before an account added after a last line with no line break | [#216](https://github.com/junxit/mail-archive/issues/216) | nothing yet |
 | [#33](https://github.com/junxit/mail-archive/issues/33) | Vault bin: remove from vault, restore and purge | [#8](https://github.com/junxit/mail-archive/issues/8) | [#9](https://github.com/junxit/mail-archive/issues/9), [#20](https://github.com/junxit/mail-archive/issues/20), [#124](https://github.com/junxit/mail-archive/issues/124), [#128](https://github.com/junxit/mail-archive/issues/128), [#129](https://github.com/junxit/mail-archive/issues/129), [#130](https://github.com/junxit/mail-archive/issues/130), [#147](https://github.com/junxit/mail-archive/issues/147), [#148](https://github.com/junxit/mail-archive/issues/148), [#149](https://github.com/junxit/mail-archive/issues/149), [#150](https://github.com/junxit/mail-archive/issues/150), [#220](https://github.com/junxit/mail-archive/issues/220) |
-| [#9](https://github.com/junxit/mail-archive/issues/9) | Server writes: flags, move, delete, append and undo | [#8](https://github.com/junxit/mail-archive/issues/8), [#29](https://github.com/junxit/mail-archive/issues/29), [#33](https://github.com/junxit/mail-archive/issues/33) | [#14](https://github.com/junxit/mail-archive/issues/14), [#18](https://github.com/junxit/mail-archive/issues/18), [#176](https://github.com/junxit/mail-archive/issues/176), [#177](https://github.com/junxit/mail-archive/issues/177), [#178](https://github.com/junxit/mail-archive/issues/178), [#180](https://github.com/junxit/mail-archive/issues/180), [#203](https://github.com/junxit/mail-archive/issues/203), [#231](https://github.com/junxit/mail-archive/issues/231), [#238](https://github.com/junxit/mail-archive/issues/238) |
+| [#9](https://github.com/junxit/mail-archive/issues/9) | Server writes: flags, move, delete, append and undo | [#8](https://github.com/junxit/mail-archive/issues/8), [#29](https://github.com/junxit/mail-archive/issues/29), [#33](https://github.com/junxit/mail-archive/issues/33) | [#14](https://github.com/junxit/mail-archive/issues/14), [#18](https://github.com/junxit/mail-archive/issues/18), [#176](https://github.com/junxit/mail-archive/issues/176), [#177](https://github.com/junxit/mail-archive/issues/177), [#178](https://github.com/junxit/mail-archive/issues/178), [#180](https://github.com/junxit/mail-archive/issues/180), [#203](https://github.com/junxit/mail-archive/issues/203), [#231](https://github.com/junxit/mail-archive/issues/231), [#238](https://github.com/junxit/mail-archive/issues/238), [#265](https://github.com/junxit/mail-archive/issues/265) |
 | [#124](https://github.com/junxit/mail-archive/issues/124) | Archive: skip mail removed from the vault | [#33](https://github.com/junxit/mail-archive/issues/33) | [#181](https://github.com/junxit/mail-archive/issues/181) |
 | [#128](https://github.com/junxit/mail-archive/issues/128) | TUI: a vault bin view | [#33](https://github.com/junxit/mail-archive/issues/33) | [#181](https://github.com/junxit/mail-archive/issues/181), [#226](https://github.com/junxit/mail-archive/issues/226) |
 | [#129](https://github.com/junxit/mail-archive/issues/129) | Vault bin: remove a selection or a conversation at once | [#33](https://github.com/junxit/mail-archive/issues/33) | nothing yet |
@@ -105,47 +106,58 @@ Another try at unreadable headers, a check that a new vault's drive is mounted, 
 | [#148](https://github.com/junxit/mail-archive/issues/148) | Vault bin: flush each directory a restore or a recovery changes | [#33](https://github.com/junxit/mail-archive/issues/33) | [#201](https://github.com/junxit/mail-archive/issues/201), [#215](https://github.com/junxit/mail-archive/issues/215) |
 | [#149](https://github.com/junxit/mail-archive/issues/149) | Vault bin: count an entry that can't be looked at as a problem | [#33](https://github.com/junxit/mail-archive/issues/33) | [#201](https://github.com/junxit/mail-archive/issues/201), [#218](https://github.com/junxit/mail-archive/issues/218) |
 | [#150](https://github.com/junxit/mail-archive/issues/150) | Vault bin: compare twins by hash, not length alone | [#33](https://github.com/junxit/mail-archive/issues/33) | [#215](https://github.com/junxit/mail-archive/issues/215) |
-| [#176](https://github.com/junxit/mail-archive/issues/176) | Server writes: check what Gmail's label stores answer, as a move's is checked | [#9](https://github.com/junxit/mail-archive/issues/9) | [#231](https://github.com/junxit/mail-archive/issues/231), [#232](https://github.com/junxit/mail-archive/issues/232), [#233](https://github.com/junxit/mail-archive/issues/233) |
+| [#176](https://github.com/junxit/mail-archive/issues/176) | Server writes: check what Gmail's label stores answer, as a move's is checked | [#9](https://github.com/junxit/mail-archive/issues/9) | [#231](https://github.com/junxit/mail-archive/issues/231), [#232](https://github.com/junxit/mail-archive/issues/232), [#233](https://github.com/junxit/mail-archive/issues/233), [#268](https://github.com/junxit/mail-archive/issues/268), [#269](https://github.com/junxit/mail-archive/issues/269) |
 | [#177](https://github.com/junxit/mail-archive/issues/177) | IMAP guard: refuse a write whose UID set names every message | [#9](https://github.com/junxit/mail-archive/issues/9) | nothing yet |
 | [#178](https://github.com/junxit/mail-archive/issues/178) | Safety: widen the AST tripwire that keeps Phase 1 code from writing to a server | [#9](https://github.com/junxit/mail-archive/issues/9) | [#234](https://github.com/junxit/mail-archive/issues/234), [#235](https://github.com/junxit/mail-archive/issues/235), [#238](https://github.com/junxit/mail-archive/issues/238) |
-| [#233](https://github.com/junxit/mail-archive/issues/233) | Server writes: never move Gmail mail out of All Mail to put it in a label view | [#176](https://github.com/junxit/mail-archive/issues/176) | nothing yet |
+| [#233](https://github.com/junxit/mail-archive/issues/233) | Server writes: never move Gmail mail out of All Mail to put it in a label view | [#176](https://github.com/junxit/mail-archive/issues/176) | [#265](https://github.com/junxit/mail-archive/issues/265), [#268](https://github.com/junxit/mail-archive/issues/268), [#269](https://github.com/junxit/mail-archive/issues/269) |
 | [#203](https://github.com/junxit/mail-archive/issues/203) | Server writes: confirm a flag change without relying on what a server sends under `.SILENT` | [#9](https://github.com/junxit/mail-archive/issues/9) | nothing yet |
 | [#231](https://github.com/junxit/mail-archive/issues/231) | Server writes: keep a large move or delete from slowing with the square of its size | [#9](https://github.com/junxit/mail-archive/issues/9), [#176](https://github.com/junxit/mail-archive/issues/176) | nothing yet |
 | [#232](https://github.com/junxit/mail-archive/issues/232) | Server writes: store Gmail labels whose names hold a space, a quote or a non-ASCII character | [#176](https://github.com/junxit/mail-archive/issues/176) | nothing yet |
-| [#234](https://github.com/junxit/mail-archive/issues/234) | Safety: refuse a writable session in sync, archive and the watchers at run time | [#178](https://github.com/junxit/mail-archive/issues/178) | nothing yet |
+| [#265](https://github.com/junxit/mail-archive/issues/265) | Sync: clear the dirty mark only if no write set it after the sweep began | [#9](https://github.com/junxit/mail-archive/issues/9), [#233](https://github.com/junxit/mail-archive/issues/233) | nothing yet |
+| [#268](https://github.com/junxit/mail-archive/issues/268) | Server writes: store no label a Gmail message has already, so undo never takes it off | [#176](https://github.com/junxit/mail-archive/issues/176), [#233](https://github.com/junxit/mail-archive/issues/233) | nothing yet |
+| [#269](https://github.com/junxit/mail-archive/issues/269) | Server writes: what m does to a conversation's message in a Gmail view, and the picker's words for a label | [#176](https://github.com/junxit/mail-archive/issues/176), [#233](https://github.com/junxit/mail-archive/issues/233) | nothing yet |
+| [#234](https://github.com/junxit/mail-archive/issues/234) | Safety: refuse a writable session in sync, archive and the watchers at run time | [#178](https://github.com/junxit/mail-archive/issues/178) | [#267](https://github.com/junxit/mail-archive/issues/267) |
 | [#235](https://github.com/junxit/mail-archive/issues/235) | Tests: catch the lookups by built names that both static tripwires miss | [#178](https://github.com/junxit/mail-archive/issues/178) | nothing yet |
-| [#180](https://github.com/junxit/mail-archive/issues/180) | Vault bin: record a cut-short purge on disk, in a vault migration | [#9](https://github.com/junxit/mail-archive/issues/9), [#147](https://github.com/junxit/mail-archive/issues/147) | nothing yet |
-| [#201](https://github.com/junxit/mail-archive/issues/201) | Vault bin: flush the deletes a purge or a discard makes before recording them | [#148](https://github.com/junxit/mail-archive/issues/148), [#149](https://github.com/junxit/mail-archive/issues/149) | nothing yet |
+| [#267](https://github.com/junxit/mail-archive/issues/267) | Safety: refuse a writable session in the reader's foreground connection at run time | [#234](https://github.com/junxit/mail-archive/issues/234) | nothing yet |
+| [#180](https://github.com/junxit/mail-archive/issues/180) | Vault bin: record a cut-short purge on disk, in a vault migration | [#9](https://github.com/junxit/mail-archive/issues/9), [#147](https://github.com/junxit/mail-archive/issues/147) | [#284](https://github.com/junxit/mail-archive/issues/284) |
+| [#201](https://github.com/junxit/mail-archive/issues/201) | Vault bin: flush the deletes a purge or a discard makes before recording them | [#148](https://github.com/junxit/mail-archive/issues/148), [#149](https://github.com/junxit/mail-archive/issues/149) | [#284](https://github.com/junxit/mail-archive/issues/284) |
 | [#215](https://github.com/junxit/mail-archive/issues/215) | Vault bin: restore past a rewritten twin, never wait on a FIFO, and flush the directories a move finds | [#148](https://github.com/junxit/mail-archive/issues/148), [#150](https://github.com/junxit/mail-archive/issues/150) | nothing yet |
-| [#218](https://github.com/junxit/mail-archive/issues/218) | Doctor: carry on past what it can't read, and say what the next bin command does with each entry | [#147](https://github.com/junxit/mail-archive/issues/147), [#149](https://github.com/junxit/mail-archive/issues/149) | nothing yet |
+| [#218](https://github.com/junxit/mail-archive/issues/218) | Doctor: carry on past what it can't read, and say what the next bin command does with each entry | [#147](https://github.com/junxit/mail-archive/issues/147), [#149](https://github.com/junxit/mail-archive/issues/149) | [#284](https://github.com/junxit/mail-archive/issues/284) |
 | [#220](https://github.com/junxit/mail-archive/issues/220) | Vault bin: what a confirmed removal does once its server copy has moved to Trash | [#33](https://github.com/junxit/mail-archive/issues/33) | nothing yet |
-| [#226](https://github.com/junxit/mail-archive/issues/226) | Vault bin: say a bin job is running before asking, and snapshot the screen at 80x24 | [#128](https://github.com/junxit/mail-archive/issues/128) | nothing yet |
+| [#226](https://github.com/junxit/mail-archive/issues/226) | Vault bin: say a bin job is running before asking, and snapshot the screen at 80x24 | [#128](https://github.com/junxit/mail-archive/issues/128) | [#283](https://github.com/junxit/mail-archive/issues/283) |
+| [#283](https://github.com/junxit/mail-archive/issues/283) | TUI: fit the link list and the attachment dialog at 80x24, and say one older bin entry in the singular | [#8](https://github.com/junxit/mail-archive/issues/8), [#226](https://github.com/junxit/mail-archive/issues/226) | nothing yet |
+| [#284](https://github.com/junxit/mail-archive/issues/284) | Vault bin: say what a purge whose flush failed did, and when the next bin command ends it | [#180](https://github.com/junxit/mail-archive/issues/180), [#201](https://github.com/junxit/mail-archive/issues/201), [#218](https://github.com/junxit/mail-archive/issues/218) | nothing yet |
 | [#10](https://github.com/junxit/mail-archive/issues/10) | Conversations: JWZ threading and thread view | [#8](https://github.com/junxit/mail-archive/issues/8) | [#11](https://github.com/junxit/mail-archive/issues/11), [#12](https://github.com/junxit/mail-archive/issues/12), [#19](https://github.com/junxit/mail-archive/issues/19), [#22](https://github.com/junxit/mail-archive/issues/22), [#103](https://github.com/junxit/mail-archive/issues/103), [#104](https://github.com/junxit/mail-archive/issues/104), [#114](https://github.com/junxit/mail-archive/issues/114), [#115](https://github.com/junxit/mail-archive/issues/115), [#116](https://github.com/junxit/mail-archive/issues/116), [#136](https://github.com/junxit/mail-archive/issues/136), [#157](https://github.com/junxit/mail-archive/issues/157), [#160](https://github.com/junxit/mail-archive/issues/160), [#165](https://github.com/junxit/mail-archive/issues/165) |
 | [#11](https://github.com/junxit/mail-archive/issues/11) | Explorer: browse by date, sender and conversation | [#10](https://github.com/junxit/mail-archive/issues/10) | [#161](https://github.com/junxit/mail-archive/issues/161), [#162](https://github.com/junxit/mail-archive/issues/162), [#163](https://github.com/junxit/mail-archive/issues/163), [#181](https://github.com/junxit/mail-archive/issues/181), [#229](https://github.com/junxit/mail-archive/issues/229) |
 | [#12](https://github.com/junxit/mail-archive/issues/12) | Unified inbox, account colors and saved views | [#10](https://github.com/junxit/mail-archive/issues/10) | [#17](https://github.com/junxit/mail-archive/issues/17), [#23](https://github.com/junxit/mail-archive/issues/23), [#32](https://github.com/junxit/mail-archive/issues/32), [#132](https://github.com/junxit/mail-archive/issues/132), [#135](https://github.com/junxit/mail-archive/issues/135), [#163](https://github.com/junxit/mail-archive/issues/163) |
-| [#161](https://github.com/junxit/mail-archive/issues/161) | Explorer: page a big level, and count in vault in its first read | [#11](https://github.com/junxit/mail-archive/issues/11) | [#204](https://github.com/junxit/mail-archive/issues/204), [#227](https://github.com/junxit/mail-archive/issues/227), [#228](https://github.com/junxit/mail-archive/issues/228) |
-| [#162](https://github.com/junxit/mail-archive/issues/162) | Explorer: a wide date span exceeds SQLite's 500-term compound SELECT | [#11](https://github.com/junxit/mail-archive/issues/11) | nothing yet |
+| [#161](https://github.com/junxit/mail-archive/issues/161) | Explorer: page a big level, and count in vault in its first read | [#11](https://github.com/junxit/mail-archive/issues/11) | [#204](https://github.com/junxit/mail-archive/issues/204), [#227](https://github.com/junxit/mail-archive/issues/227), [#228](https://github.com/junxit/mail-archive/issues/228), [#275](https://github.com/junxit/mail-archive/issues/275), [#285](https://github.com/junxit/mail-archive/issues/285) |
+| [#162](https://github.com/junxit/mail-archive/issues/162) | Explorer: a wide date span exceeds SQLite's 500-term compound SELECT | [#11](https://github.com/junxit/mail-archive/issues/11) | [#275](https://github.com/junxit/mail-archive/issues/275), [#282](https://github.com/junxit/mail-archive/issues/282) |
 | [#163](https://github.com/junxit/mail-archive/issues/163) | Explorer: browse All Inboxes and a saved view | [#11](https://github.com/junxit/mail-archive/issues/11), [#12](https://github.com/junxit/mail-archive/issues/12) | nothing yet |
 | [#204](https://github.com/junxit/mail-archive/issues/204) | Explorer: don't let a page read land on a level a reload replaced | [#161](https://github.com/junxit/mail-archive/issues/161) | nothing yet |
 | [#227](https://github.com/junxit/mail-archive/issues/227) | Explorer: count in vault with fewer lookups for a level of dates or senders | [#161](https://github.com/junxit/mail-archive/issues/161) | nothing yet |
 | [#228](https://github.com/junxit/mail-archive/issues/228) | Explorer: count a sender level once, and reload a long level in bounded reads | [#161](https://github.com/junxit/mail-archive/issues/161) | nothing yet |
 | [#229](https://github.com/junxit/mail-archive/issues/229) | Explorer: keep the cursor's message in a group's messages | [#11](https://github.com/junxit/mail-archive/issues/11) | nothing yet |
+| [#282](https://github.com/junxit/mail-archive/issues/282) | Explorer: put mail at the calendar's edges in its date groups, and read December 9999's days | [#162](https://github.com/junxit/mail-archive/issues/162) | nothing yet |
 | [#103](https://github.com/junxit/mail-archive/issues/103) | Conversations: thread vault copies the header cache has no row for | [#10](https://github.com/junxit/mail-archive/issues/10) | [#157](https://github.com/junxit/mail-archive/issues/157), [#158](https://github.com/junxit/mail-archive/issues/158), [#159](https://github.com/junxit/mail-archive/issues/159), [#160](https://github.com/junxit/mail-archive/issues/160), [#230](https://github.com/junxit/mail-archive/issues/230) |
 | [#157](https://github.com/junxit/mail-archive/issues/157) | Conversations: thread Gmail vault-only copies by X-GM-THRID | [#10](https://github.com/junxit/mail-archive/issues/10), [#103](https://github.com/junxit/mail-archive/issues/103) | nothing yet |
-| [#158](https://github.com/junxit/mail-archive/issues/158) | Search: mail-archive search threads what it indexes | [#6](https://github.com/junxit/mail-archive/issues/6), [#103](https://github.com/junxit/mail-archive/issues/103) | [#224](https://github.com/junxit/mail-archive/issues/224) |
+| [#158](https://github.com/junxit/mail-archive/issues/158) | Search: mail-archive search threads what it indexes | [#6](https://github.com/junxit/mail-archive/issues/6), [#103](https://github.com/junxit/mail-archive/issues/103) | [#224](https://github.com/junxit/mail-archive/issues/224), [#289](https://github.com/junxit/mail-archive/issues/289) |
 | [#159](https://github.com/junxit/mail-archive/issues/159) | Search: is:needs-reply counts a reply that is only in the vault | [#6](https://github.com/junxit/mail-archive/issues/6), [#103](https://github.com/junxit/mail-archive/issues/103) | [#223](https://github.com/junxit/mail-archive/issues/223) |
-| [#160](https://github.com/junxit/mail-archive/issues/160) | Conversations: compute VAULT_THREAD once per row | [#10](https://github.com/junxit/mail-archive/issues/10), [#103](https://github.com/junxit/mail-archive/issues/103) | [#230](https://github.com/junxit/mail-archive/issues/230) |
+| [#160](https://github.com/junxit/mail-archive/issues/160) | Conversations: compute VAULT_THREAD once per row | [#10](https://github.com/junxit/mail-archive/issues/10), [#103](https://github.com/junxit/mail-archive/issues/103) | [#230](https://github.com/junxit/mail-archive/issues/230), [#285](https://github.com/junxit/mail-archive/issues/285) |
 | [#230](https://github.com/junxit/mail-archive/issues/230) | Bench: time the list on a Gmail-shaped corpus and a new cache.db, then test a vault row's label first | [#103](https://github.com/junxit/mail-archive/issues/103), [#160](https://github.com/junxit/mail-archive/issues/160) | nothing yet |
+| [#285](https://github.com/junxit/mail-archive/issues/285) | Explorer: work a copy's thread out once per row in a level read to its end, and check every statement's plan | [#160](https://github.com/junxit/mail-archive/issues/160), [#161](https://github.com/junxit/mail-archive/issues/161) | nothing yet |
 | [#114](https://github.com/junxit/mail-archive/issues/114) | Conversations: build a long thread's cards lazily | [#10](https://github.com/junxit/mail-archive/issues/10) | [#133](https://github.com/junxit/mail-archive/issues/133), [#134](https://github.com/junxit/mail-archive/issues/134), [#164](https://github.com/junxit/mail-archive/issues/164) |
 | [#115](https://github.com/junxit/mail-archive/issues/115) | TUI: shorten garbage-collection pauses on the UI thread | [#10](https://github.com/junxit/mail-archive/issues/10) | [#164](https://github.com/junxit/mail-archive/issues/164), [#166](https://github.com/junxit/mail-archive/issues/166) |
 | [#116](https://github.com/junxit/mail-archive/issues/116) | Retired accounts: search and threads from the vault alone | [#10](https://github.com/junxit/mail-archive/issues/10), [#92](https://github.com/junxit/mail-archive/issues/92) | [#223](https://github.com/junxit/mail-archive/issues/223), [#224](https://github.com/junxit/mail-archive/issues/224) |
 | [#223](https://github.com/junxit/mail-archive/issues/223) | Search: count a retired account's own address as me | [#116](https://github.com/junxit/mail-archive/issues/116), [#159](https://github.com/junxit/mail-archive/issues/159) | nothing yet |
 | [#224](https://github.com/junxit/mail-archive/issues/224) | Retired accounts: thread their copies in rethread() too, and prefer the open folder's copy | [#116](https://github.com/junxit/mail-archive/issues/116), [#158](https://github.com/junxit/mail-archive/issues/158) | nothing yet |
+| [#289](https://github.com/junxit/mail-archive/issues/289) | TUI: gather search results into conversations | [#158](https://github.com/junxit/mail-archive/issues/158) | nothing yet |
 | [#133](https://github.com/junxit/mail-archive/issues/133) | Conversations: bound a j/k step's UI-thread time, and keep a hidden card's folds | [#114](https://github.com/junxit/mail-archive/issues/114) | [#202](https://github.com/junxit/mail-archive/issues/202) |
-| [#134](https://github.com/junxit/mail-archive/issues/134) | Conversations: a scroll bar for the whole conversation | [#114](https://github.com/junxit/mail-archive/issues/114) | [#222](https://github.com/junxit/mail-archive/issues/222) |
-| [#222](https://github.com/junxit/mail-archive/issues/222) | Conversations: Home and End in one move, a k step without a full layout, and the place kept | [#134](https://github.com/junxit/mail-archive/issues/134) | nothing yet |
+| [#134](https://github.com/junxit/mail-archive/issues/134) | Conversations: a scroll bar for the whole conversation | [#114](https://github.com/junxit/mail-archive/issues/114) | [#222](https://github.com/junxit/mail-archive/issues/222), [#273](https://github.com/junxit/mail-archive/issues/273) |
+| [#222](https://github.com/junxit/mail-archive/issues/222) | Conversations: Home and End in one move, a k step without a full layout, and the place kept | [#134](https://github.com/junxit/mail-archive/issues/134) | [#281](https://github.com/junxit/mail-archive/issues/281), [#287](https://github.com/junxit/mail-archive/issues/287) |
 | [#164](https://github.com/junxit/mail-archive/issues/164) | Conversations: fewer widgets per card | [#114](https://github.com/junxit/mail-archive/issues/114), [#115](https://github.com/junxit/mail-archive/issues/115) | nothing yet |
-| [#202](https://github.com/junxit/mail-archive/issues/202) | Bench: make the j/k step bench's bound relative to its runner | [#133](https://github.com/junxit/mail-archive/issues/133) | [#240](https://github.com/junxit/mail-archive/issues/240) |
+| [#281](https://github.com/junxit/mail-archive/issues/281) | Conversations: make the first or last message current on Home and End | [#222](https://github.com/junxit/mail-archive/issues/222) | nothing yet |
+| [#287](https://github.com/junxit/mail-archive/issues/287) | Conversations: find a j step's card from the card above it, and draft a report for Textual | [#222](https://github.com/junxit/mail-archive/issues/222) | nothing yet |
+| [#202](https://github.com/junxit/mail-archive/issues/202) | Bench: make the j/k step bench's bound relative to its runner | [#133](https://github.com/junxit/mail-archive/issues/133) | [#240](https://github.com/junxit/mail-archive/issues/240), [#273](https://github.com/junxit/mail-archive/issues/273), [#274](https://github.com/junxit/mail-archive/issues/274), [#275](https://github.com/junxit/mail-archive/issues/275) |
 | [#136](https://github.com/junxit/mail-archive/issues/136) | Conversations: thread a minimal row by its own header | [#10](https://github.com/junxit/mail-archive/issues/10), [#65](https://github.com/junxit/mail-archive/issues/65) | [#242](https://github.com/junxit/mail-archive/issues/242), [#244](https://github.com/junxit/mail-archive/issues/244) |
 | [#242](https://github.com/junxit/mail-archive/issues/242) | Conversations: thread a Gmail minimal row by X-GM-THRID, and one cached before 0010 by its header | [#136](https://github.com/junxit/mail-archive/issues/136) | [#244](https://github.com/junxit/mail-archive/issues/244) |
 | [#244](https://github.com/junxit/mail-archive/issues/244) | Conversations: date a minimal row by its Date header, and count its reply in is:needs-reply | [#136](https://github.com/junxit/mail-archive/issues/136), [#242](https://github.com/junxit/mail-archive/issues/242) | nothing yet |
@@ -153,28 +165,38 @@ Another try at unreadable headers, a check that a new vault's drive is mounted, 
 | [#135](https://github.com/junxit/mail-archive/issues/135) | Views: unique names ignoring case beyond ASCII | [#12](https://github.com/junxit/mail-archive/issues/12) | [#217](https://github.com/junxit/mail-archive/issues/217) |
 | [#217](https://github.com/junxit/mail-archive/issues/217) | Views: refuse a name with an invisible format character | [#135](https://github.com/junxit/mail-archive/issues/135) | nothing yet |
 | [#225](https://github.com/junxit/mail-archive/issues/225) | TUI: Esc from a view gives back what was under it, or an empty list | [#132](https://github.com/junxit/mail-archive/issues/132) | nothing yet |
-| [#165](https://github.com/junxit/mail-archive/issues/165) | Tests: steady the suite's flakes under load | [#8](https://github.com/junxit/mail-archive/issues/8), [#10](https://github.com/junxit/mail-archive/issues/10) | [#179](https://github.com/junxit/mail-archive/issues/179), [#240](https://github.com/junxit/mail-archive/issues/240), [#245](https://github.com/junxit/mail-archive/issues/245) |
+| [#165](https://github.com/junxit/mail-archive/issues/165) | Tests: steady the suite's flakes under load | [#8](https://github.com/junxit/mail-archive/issues/8), [#10](https://github.com/junxit/mail-archive/issues/10) | [#179](https://github.com/junxit/mail-archive/issues/179), [#240](https://github.com/junxit/mail-archive/issues/240), [#245](https://github.com/junxit/mail-archive/issues/245), [#270](https://github.com/junxit/mail-archive/issues/270) |
 | [#166](https://github.com/junxit/mail-archive/issues/166) | Bench: measure the locks indexing and syncing take | [#113](https://github.com/junxit/mail-archive/issues/113), [#115](https://github.com/junxit/mail-archive/issues/115) | [#240](https://github.com/junxit/mail-archive/issues/240), [#241](https://github.com/junxit/mail-archive/issues/241) |
 | [#179](https://github.com/junxit/mail-archive/issues/179) | TUI: survive the reader's handlers running at start-up and on cancellation | [#7](https://github.com/junxit/mail-archive/issues/7), [#165](https://github.com/junxit/mail-archive/issues/165) | [#237](https://github.com/junxit/mail-archive/issues/237) |
 | [#181](https://github.com/junxit/mail-archive/issues/181) | Text: correct six claims that later changes made untrue | [#11](https://github.com/junxit/mail-archive/issues/11), [#124](https://github.com/junxit/mail-archive/issues/124), [#128](https://github.com/junxit/mail-archive/issues/128) | nothing yet |
-| [#237](https://github.com/junxit/mail-archive/issues/237) | TUI: end quietly when a quit cancels a vault bin read, an attachment save or a view save | [#179](https://github.com/junxit/mail-archive/issues/179) | nothing yet |
-| [#240](https://github.com/junxit/mail-archive/issues/240) | Bench: bound the GC bench's moments relative to its runner, and mend run_apart()'s timeouts | [#165](https://github.com/junxit/mail-archive/issues/165), [#166](https://github.com/junxit/mail-archive/issues/166), [#202](https://github.com/junxit/mail-archive/issues/202) | nothing yet |
+| [#237](https://github.com/junxit/mail-archive/issues/237) | TUI: end quietly when a quit cancels a vault bin read, an attachment save or a view save | [#179](https://github.com/junxit/mail-archive/issues/179) | [#279](https://github.com/junxit/mail-archive/issues/279) |
+| [#240](https://github.com/junxit/mail-archive/issues/240) | Bench: bound the GC bench's moments relative to its runner, and mend run_apart()'s timeouts | [#165](https://github.com/junxit/mail-archive/issues/165), [#166](https://github.com/junxit/mail-archive/issues/166), [#202](https://github.com/junxit/mail-archive/issues/202) | [#274](https://github.com/junxit/mail-archive/issues/274) |
 | [#241](https://github.com/junxit/mail-archive/issues/241) | Locks: keep a big archive plan and a sync's threading from holding up opened mail | [#166](https://github.com/junxit/mail-archive/issues/166) | nothing yet |
-| [#245](https://github.com/junxit/mail-archive/issues/245) | Tests: steady the demo's signal test, and the tests that fail under load | [#5](https://github.com/junxit/mail-archive/issues/5), [#165](https://github.com/junxit/mail-archive/issues/165) | nothing yet |
+| [#245](https://github.com/junxit/mail-archive/issues/245) | Tests: steady the demo's signal test, and the tests that fail under load | [#5](https://github.com/junxit/mail-archive/issues/5), [#165](https://github.com/junxit/mail-archive/issues/165) | [#276](https://github.com/junxit/mail-archive/issues/276), [#277](https://github.com/junxit/mail-archive/issues/277) |
+| [#273](https://github.com/junxit/mail-archive/issues/273) | Bench: let one slow move pass the drag bench, bound its median, and recalibrate the reference | [#134](https://github.com/junxit/mail-archive/issues/134), [#202](https://github.com/junxit/mail-archive/issues/202) | nothing yet |
+| [#274](https://github.com/junxit/mail-archive/issues/274) | Bench: bound the objects the GC bench's collections walk, time the reference beside them, and give its processes timeouts | [#202](https://github.com/junxit/mail-archive/issues/202), [#240](https://github.com/junxit/mail-archive/issues/240) | nothing yet |
+| [#275](https://github.com/junxit/mail-archive/issues/275) | Bench: bound Explorer's year level relative to its runner | [#161](https://github.com/junxit/mail-archive/issues/161), [#162](https://github.com/junxit/mail-archive/issues/162), [#202](https://github.com/junxit/mail-archive/issues/202) | nothing yet |
+| [#276](https://github.com/junxit/mail-archive/issues/276) | TUI: hand each worker a function, never a coroutine object | [#245](https://github.com/junxit/mail-archive/issues/245) | nothing yet |
+| [#277](https://github.com/junxit/mail-archive/issues/277) | Tests: read every notification through said(), and check that drawn() keeps settled's conditions | [#245](https://github.com/junxit/mail-archive/issues/245) | nothing yet |
+| [#279](https://github.com/junxit/mail-archive/issues/279) | Reader: save an attachment whole or not at all, even while the run ends | [#8](https://github.com/junxit/mail-archive/issues/8), [#237](https://github.com/junxit/mail-archive/issues/237) | nothing yet |
 | [#13](https://github.com/junxit/mail-archive/issues/13) | Live updates: IDLE and periodic sync | [#29](https://github.com/junxit/mail-archive/issues/29) | [#25](https://github.com/junxit/mail-archive/issues/25), [#112](https://github.com/junxit/mail-archive/issues/112), [#151](https://github.com/junxit/mail-archive/issues/151) |
 | [#112](https://github.com/junxit/mail-archive/issues/112) | Live updates: skip a refused login, own threads for watchers | [#13](https://github.com/junxit/mail-archive/issues/13) | [#125](https://github.com/junxit/mail-archive/issues/125), [#126](https://github.com/junxit/mail-archive/issues/126), [#151](https://github.com/junxit/mail-archive/issues/151), [#152](https://github.com/junxit/mail-archive/issues/152), [#153](https://github.com/junxit/mail-archive/issues/153), [#154](https://github.com/junxit/mail-archive/issues/154), [#156](https://github.com/junxit/mail-archive/issues/156) |
 | [#125](https://github.com/junxit/mail-archive/issues/125) | Live updates: don't log in to open mail for an account whose login was refused | [#112](https://github.com/junxit/mail-archive/issues/112) | [#152](https://github.com/junxit/mail-archive/issues/152), [#155](https://github.com/junxit/mail-archive/issues/155), [#156](https://github.com/junxit/mail-archive/issues/156) |
 | [#126](https://github.com/junxit/mail-archive/issues/126) | Live updates: restart a watcher that ended for a missing password | [#112](https://github.com/junxit/mail-archive/issues/112) | [#221](https://github.com/junxit/mail-archive/issues/221), [#236](https://github.com/junxit/mail-archive/issues/236), [#239](https://github.com/junxit/mail-archive/issues/239) |
 | [#151](https://github.com/junxit/mail-archive/issues/151) | Archive: don't log in with a password the server refused | [#13](https://github.com/junxit/mail-archive/issues/13), [#112](https://github.com/junxit/mail-archive/issues/112) | nothing yet |
 | [#152](https://github.com/junxit/mail-archive/issues/152) | Logins: read an account's password once while its login is refused | [#112](https://github.com/junxit/mail-archive/issues/112), [#125](https://github.com/junxit/mail-archive/issues/125) | [#236](https://github.com/junxit/mail-archive/issues/236) |
-| [#153](https://github.com/junxit/mail-archive/issues/153) | Live updates: say a login our own code refused is ours | [#112](https://github.com/junxit/mail-archive/issues/112) | nothing yet |
+| [#153](https://github.com/junxit/mail-archive/issues/153) | Live updates: say a login our own code refused is ours | [#112](https://github.com/junxit/mail-archive/issues/112) | [#271](https://github.com/junxit/mail-archive/issues/271) |
 | [#154](https://github.com/junxit/mail-archive/issues/154) | Live updates: a status note while a server says `[UNAVAILABLE]` | [#112](https://github.com/junxit/mail-archive/issues/112) | nothing yet |
-| [#155](https://github.com/junxit/mail-archive/issues/155) | Reader: open the shown message again once a refusal ends | [#125](https://github.com/junxit/mail-archive/issues/125) | nothing yet |
+| [#155](https://github.com/junxit/mail-archive/issues/155) | Reader: open the shown message again once a refusal ends | [#125](https://github.com/junxit/mail-archive/issues/125) | [#266](https://github.com/junxit/mail-archive/issues/266), [#270](https://github.com/junxit/mail-archive/issues/270), [#271](https://github.com/junxit/mail-archive/issues/271) |
 | [#156](https://github.com/junxit/mail-archive/issues/156) | Logins: avoid two refused logins at start-up | [#112](https://github.com/junxit/mail-archive/issues/112), [#125](https://github.com/junxit/mail-archive/issues/125) | [#238](https://github.com/junxit/mail-archive/issues/238), [#239](https://github.com/junxit/mail-archive/issues/239) |
 | [#221](https://github.com/junxit/mail-archive/issues/221) | Live updates: name an account waiting for its password, and end the wait at any login that works | [#126](https://github.com/junxit/mail-archive/issues/126) | nothing yet |
-| [#236](https://github.com/junxit/mail-archive/issues/236) | Logins: read an account's password once while it can't be read | [#126](https://github.com/junxit/mail-archive/issues/126), [#152](https://github.com/junxit/mail-archive/issues/152) | nothing yet |
+| [#236](https://github.com/junxit/mail-archive/issues/236) | Logins: read an account's password once while it can't be read | [#126](https://github.com/junxit/mail-archive/issues/126), [#152](https://github.com/junxit/mail-archive/issues/152) | [#266](https://github.com/junxit/mail-archive/issues/266), [#272](https://github.com/junxit/mail-archive/issues/272) |
 | [#238](https://github.com/junxit/mail-archive/issues/238) | Logins: log in to write through RefusedLogins, as every other login does | [#9](https://github.com/junxit/mail-archive/issues/9), [#156](https://github.com/junxit/mail-archive/issues/156), [#167](https://github.com/junxit/mail-archive/issues/167), [#178](https://github.com/junxit/mail-archive/issues/178) | nothing yet |
 | [#239](https://github.com/junxit/mail-archive/issues/239) | Logins: end a stopped watcher's wait for its turn at once | [#126](https://github.com/junxit/mail-archive/issues/126), [#156](https://github.com/junxit/mail-archive/issues/156) | nothing yet |
+| [#266](https://github.com/junxit/mail-archive/issues/266) | Reader: open the shown message again once its account's password can be had | [#155](https://github.com/junxit/mail-archive/issues/155), [#236](https://github.com/junxit/mail-archive/issues/236) | nothing yet |
+| [#270](https://github.com/junxit/mail-archive/issues/270) | Conversations: fetch a message once when a re-read cuts its conversation's opening short | [#155](https://github.com/junxit/mail-archive/issues/155), [#165](https://github.com/junxit/mail-archive/issues/165) | nothing yet |
+| [#271](https://github.com/junxit/mail-archive/issues/271) | Logins: say a login mail-archive never sent as its own, and test the reader's reopen after one | [#153](https://github.com/junxit/mail-archive/issues/153), [#155](https://github.com/junxit/mail-archive/issues/155) | nothing yet |
+| [#272](https://github.com/junxit/mail-archive/issues/272) | Reader: whether to name ctrl+r for a password that can't be had | [#236](https://github.com/junxit/mail-archive/issues/236) | nothing yet |
 | [#34](https://github.com/junxit/mail-archive/issues/34) | Server auto-detection | [#30](https://github.com/junxit/mail-archive/issues/30) | [#107](https://github.com/junxit/mail-archive/issues/107) |
 
 ### Phase 3: Clear the server safely (P1)
@@ -260,6 +282,7 @@ flowchart LR
         T219["219. An archive's failed indexing retried"]
         T198["198. Settings placed by tomlkit's public API"]
         T216["216. Config edits keep CRLF line endings"]
+        T288["288. A blank line before an added account"]
         T33["33. Vault bin"]
         T9["9. Server writes"]
         T124["124. Archives skip mail removed from the vault"]
@@ -277,14 +300,20 @@ flowchart LR
         T203["203. Flag changes checked by an owed reply"]
         T231["231. Big moves and deletes in linear time"]
         T232["232. Gmail labels with spaces and accents"]
+        T265["265. Sweeps keep a later write's dirty mark"]
+        T268["268. No label stored that a message has already"]
+        T269["269. What m does in a Gmail view's conversations"]
         T234["234. Writable sessions refused at run time"]
         T235["235. Built names caught by both tripwires"]
+        T267["267. Writable sessions refused in the reader too"]
         T180["180. Cut-short purges written down"]
         T201["201. The bin's deletes flushed first"]
         T215["215. Restores past rewritten twins, no FIFO waits"]
         T218["218. Doctor carries on past what it can't read"]
         T220["220. Removals whose server copy moved to Trash"]
         T226["226. A running bin job said before asking"]
+        T283["283. Link and attachment dialogs fit 80x24"]
+        T284["284. Words for a purge whose flush failed"]
         T10["10. Conversations"]
         T11["11. Explorer"]
         T12["12. Unified inbox and views"]
@@ -306,6 +335,10 @@ flowchart LR
         T236["236. One password read while it fails"]
         T238["238. Writes log in as every other login does"]
         T239["239. Stopped watchers stop waiting at once"]
+        T266["266. The reader opens again with the password back"]
+        T270["270. One fetch per message through a re-read"]
+        T271["271. Logins never sent said as ours"]
+        T272["272. Whether the reader names ctrl+r"]
         T34["34. Server auto-detection"]
         T103["103. Vault copies in their threads"]
         T114["114. Long threads' cards made lazily"]
@@ -313,9 +346,12 @@ flowchart LR
         T116["116. Retired accounts' search and threads"]
         T223["223. A retired account's address as me"]
         T224["224. Retired accounts' copies threaded alike"]
+        T289["289. Search results gathered into conversations"]
         T133["133. Bounded j and k steps, kept folds"]
         T134["134. Whole-conversation scroll bar"]
         T222["222. Home and End in one move"]
+        T281["281. Home and End make a message current"]
+        T287["287. j steps find a card from the one above"]
         T136["136. Minimal rows threaded by their header"]
         T242["242. Gmail and older minimal rows threaded"]
         T244["244. Minimal rows dated by their Date"]
@@ -324,6 +360,7 @@ flowchart LR
         T159["159. Vault-only replies end needs-reply"]
         T160["160. A row's thread worked out once"]
         T230["230. List benches for Gmail and a new cache.db"]
+        T285["285. Explorer works a thread out once per row"]
         T161["161. Explorer pages a big level"]
         T162["162. Explorer's wide date spans"]
         T163["163. Explorer browses views"]
@@ -331,6 +368,7 @@ flowchart LR
         T227["227. Fewer lookups for Explorer's in-vault counts"]
         T228["228. Sender levels counted once, reloads bounded"]
         T229["229. Explorer keeps the cursor's message"]
+        T282["282. Mail at the calendar's edges in date groups"]
         T164["164. Fewer widgets per card"]
         T202["202. A relative bound on j and k steps"]
         T165["165. Steadier tests under load"]
@@ -342,6 +380,12 @@ flowchart LR
         T240["240. A relative GC bound, mended timeouts"]
         T241["241. Shorter lock holds for opened mail"]
         T245["245. Steadier signal and load tests"]
+        T273["273. A drag median bound, a recalibrated reference"]
+        T274["274. The GC bench's walks bounded, with timeouts"]
+        T275["275. A relative bound on Explorer's year level"]
+        T276["276. Workers handed functions, not coroutines"]
+        T277["277. Kept notes in every test, drawn as settled"]
+        T279["279. Attachments saved whole or not at all"]
     end
     subgraph Phase3["Phase 3: Clear the server safely"]
         T14["14. Archive and delete engine"]
@@ -399,6 +443,8 @@ flowchart LR
     T114 --> T134
     T133 --> T202
     T134 --> T222
+    T222 --> T281
+    T222 --> T287
     T10 --> T136
     T65 --> T136
     T136 --> T242
@@ -416,6 +462,7 @@ flowchart LR
     T161 --> T227
     T161 --> T228
     T11 --> T229
+    T162 --> T282
     T10 --> T157
     T103 --> T157
     T6 --> T158
@@ -426,10 +473,13 @@ flowchart LR
     T103 --> T160
     T103 --> T230
     T160 --> T230
+    T160 --> T285
+    T161 --> T285
     T116 --> T223
     T159 --> T223
     T116 --> T224
     T158 --> T224
+    T158 --> T289
     T114 --> T164
     T115 --> T164
     T29 --> T13
@@ -454,6 +504,13 @@ flowchart LR
     T178 --> T238
     T126 --> T239
     T156 --> T239
+    T155 --> T266
+    T236 --> T266
+    T155 --> T270
+    T165 --> T270
+    T153 --> T271
+    T155 --> T271
+    T236 --> T272
     T9 --> T14
     T9 --> T176
     T9 --> T177
@@ -463,8 +520,15 @@ flowchart LR
     T9 --> T231
     T176 --> T231
     T176 --> T232
+    T9 --> T265
+    T233 --> T265
+    T176 --> T268
+    T233 --> T268
+    T176 --> T269
+    T233 --> T269
     T178 --> T234
     T178 --> T235
+    T234 --> T267
     T14 --> T15
     T15 --> T16
     T12 --> T17
@@ -513,9 +577,15 @@ flowchart LR
     T149 --> T218
     T33 --> T220
     T128 --> T226
+    T8 --> T283
+    T226 --> T283
+    T180 --> T284
+    T201 --> T284
+    T218 --> T284
     T30 --> T34
     T30 --> T198
     T198 --> T216
+    T216 --> T288
     T18 --> T107
     T34 --> T107
     T28 --> T44
@@ -548,6 +618,17 @@ flowchart LR
     T166 --> T241
     T5 --> T245
     T165 --> T245
+    T134 --> T273
+    T202 --> T273
+    T202 --> T274
+    T240 --> T274
+    T161 --> T275
+    T162 --> T275
+    T202 --> T275
+    T245 --> T276
+    T245 --> T277
+    T8 --> T279
+    T237 --> T279
 ```
 
 ## Order of work
@@ -576,12 +657,12 @@ login, builds on #55 and #62, so it can start once #62 is merged.
 | Lane | Order |
 |---|---|
 | Server writes and safe deletion | #33 → #9 (also needs #29) → #14 → #15 → #16; #14 → #31 |
-| Server writes' follow-ups | #9 → #176, #177 and #178; #176 → #233 → #203 → #231 → #232, one at a time; #178 → #234 and #235 |
-| The vault bin's follow-ups | #33 → #124, #128, #129, #130, #147, #148, #149, #150 and #220; #180 after #147 and #9; #201 after #148 and #149; #215 after #148 and #150; #218 after #147 and #149; #226 after #128 |
+| Server writes' follow-ups | #9 → #176, #177 and #178; #176 → #233 → #203 → #231 → #232, one at a time; #178 → #234 and #235; #267 after #234; #265 after #9 and #233, and #268 and #269 after #176 and #233 |
+| The vault bin's follow-ups | #33 → #124, #128, #129, #130, #147, #148, #149, #150 and #220; #180 after #147 and #9; #201 after #148 and #149; #215 after #148 and #150; #218 after #147 and #149; #226 after #128; #284 after #180, #201 and #218 |
 | Compose | #9 → #18 → #19 (also needs #10) → #20 (also needs #33) |
-| Conversations and views | #10 → #11, #12, #103, #114, #115, #116 (also needs #92) and #136 (also needs #65); #114 → #133 → #134, both after #115; #222 after #134; #202 after #133; #164 after #114 and #115; #103 → #157 and #160 (also needing #10), and #158 and #159 (also needing #6); #230 after #103 and #160; #223 after #116 and #159, and #224 after #116 and #158; #136 → #242 → #244; #12 → #17, #23, #32, #132 and #135; #217 after #135, and #225 after #132 |
-| Explorer's follow-ups | #11 → #161, #162 and #229; #204, #227 and #228 after #161; #163 after #11 and #12 |
-| Live updates and logins | #13 (after #29) → #25 and #112; #112 → #125, #126, #153, #154 and #151 (also needs #13); #125 → #155, and #152 and #156 (also needing #112); #126 → #221, #236 (also needs #152) and #239 (also needs #156); #238 after #9, #156, #167 and #178 |
+| Conversations and views | #10 → #11, #12, #103, #114, #115, #116 (also needs #92) and #136 (also needs #65); #114 → #133 → #134, both after #115; #222 after #134, and #281 and #287 after #222; #202 after #133; #164 after #114 and #115; #103 → #157 and #160 (also needing #10), and #158 and #159 (also needing #6); #230 after #103 and #160; #223 after #116 and #159, and #224 after #116 and #158; #289 after #158; #136 → #242 → #244; #12 → #17, #23, #32, #132 and #135; #217 after #135, and #225 after #132 |
+| Explorer's follow-ups | #11 → #161, #162 and #229; #204, #227 and #228 after #161; #163 after #11 and #12; #282 after #162, and #285 after #160 and #161 |
+| Live updates and logins | #13 (after #29) → #25 and #112; #112 → #125, #126, #153, #154 and #151 (also needs #13); #125 → #155, and #152 and #156 (also needing #112); #126 → #221, #236 (also needs #152) and #239 (also needs #156); #238 after #9, #156, #167 and #178; #155 → #266 (also needs #236), #270 (also needs #165) and #271 (also needs #153); #272 after #236 |
 | Account setup | #34, after #30 → #107 (also needs #18) |
 | Extras that need only Phase 1 or #10 | #21 after #8, #22 and #104 after #10 |
 | The rest of Phase 5 | #24 after #19, #26 after #18 |
@@ -633,15 +714,33 @@ builds only on #30, part of Phase 1, so it can start at once.
 #216, which ends each line a config edit adds as the file's own lines end, so that a file with
 CRLF line endings keeps them, builds only on #198, so it can start once #198 is merged.
 
+#288, which leaves a blank line before an account that `account add` adds after a last line with
+no line break, builds only on #216, so it can start once #216 is merged.
+
 #219, which tries the indexing again after an archive's own indexing fails, or one fails in a way
 the job doesn't expect, builds only on #131; and #237, which has the vault bin's read, an
 attachment's save and a view's save end quietly when a quit cancels them, only on #179. So each
 can start once that one ticket is merged.
 
+#279, which saves an attachment whole or not at all, even while the run ends, builds on #8 and
+#237; and #283, which fits the link list and the attachment dialog at 80x24 and says one older
+bin entry in the singular, on #8 and #226. #8 is part of Phase 1, so #279 can start once #237 is
+merged, and #283 once #226 is.
+
 #240, which bounds the GC bench's collections relative to its runner and mends `run_apart()`'s
 timeouts, builds on #165, #166 and #202; #241, which keeps a big archive plan and a sync's
 threading from holding up opened mail, on #166; and #245, which steadies the demo's signal test
 and the tests that fail under load, on #165 and #5. So each can start once those are merged.
+
+#273, which lets one slow move pass the drag bench, bounds its median move and recalibrates the
+reference the thread benches' bounds scale by, builds on #134 and #202; #274, which bounds the
+objects the GC bench's collections walk, times the reference beside them and gives the bench's
+processes timeouts, on #202 and #240; and #275, which bounds Explorer's year level relative to its
+runner, on #161, #162 and #202. So each can start once those are merged.
+
+#276, which hands each of the TUI's workers a function, never a coroutine object, and #277, which
+has the TUI's tests read every notification through `said()` and checks that `drawn()` keeps
+`MailArchiveApp.settled`'s conditions, build only on #245, so each can start once #245 is merged.
 
 **Phases are milestones, not gates.** A ticket can start as soon as everything it builds on is
 merged. A phase is done only when its manual checks (below) pass.
@@ -656,35 +755,58 @@ merged. A phase is done only when its manual checks (below) pass.
   - #103 and #136 both add threading headers that the header cache's rows lack;
   - #114, #115, #133, #134, #222 and #164 all change the thread view's cards, and are built in
     that order;
+  - #164, #281 and #287 all change the thread view and `ReaderPane`;
   - #124 and #129 both change what a removal from the vault does;
   - #129, #181 and #220 all change `ConfirmRemoval`'s words or the removal job's re-check;
   - #128 and #130 both change what the vault bin lists;
+  - #180, #283 and #284 all change what the bin screen and a purge say;
   - #130 and #218 both change what `doctor` says of the vault bin's strays;
   - #125 and #126 both change how live updates log in;
   - #126, #221, #234 and #239 all change `AccountWatcher`;
-  - #153, #154, #155 and #221 all change what the status bar says of an account, or what a login
-    that works sets off;
+  - #153, #154, #155, #221, #266 and #271 all change what the status bar says of an account, or
+    what a login that works sets off;
+  - #238 and #271 both change what `Logins.problem()` says, or where it is said;
   - #176 changes `core/writes.py`'s moves, which #14's engine reuses;
   - #176 and #203 both change how `core/writes.py` reads what a store answers;
   - #231, #232 and #233 change `core/writes.py` with #176 and #203: after #176, #233 comes first,
     then #203, #231 and #232, one at a time;
-  - #178, #234 and #235 all change the read-only safety net in
+  - #265 and #268 change `core/writes.py` too, and land one at a time with #203, #231 and #232;
+  - #268 and #269 both change what `m` does in a Gmail view;
+  - #238 and #269 both change the write jobs in `tui/writing.py`;
+  - #178, #234, #235 and #267 all change the read-only safety net in
     `tests/core/test_read_only_sessions.py`;
-  - #147, #148, #149, #150, #180, #201, #215 and #218 all change `core/bin.py`'s recover and
-    restore paths;
+  - #147, #148, #149, #150, #180, #201, #215, #218 and #284 all change `core/bin.py`'s recover
+    and restore paths;
   - #157, #180 and #223 may each add a vault migration, which takes the next free number, so
     they land one at a time;
+  - #244 and #265 may each add a cache migration, which takes the next free number, so they land
+    one at a time;
   - #151, #152, #156, #236, #238 and #239 all change how a login is made;
-  - #155 and #179 both change how the app opens the reader's message;
+  - #155, #179, #266 and #270 all change how the app opens the reader's message;
+  - #266, #267 and #272 all change `Foreground._attempt()`, the reader's login, or what the
+    reader says when it fails;
+  - #279 and #283 both change saving an attachment: how it is written, and how its dialog fits;
   - #157, #158, #159, #160, #223 and #224 all change how vault copies are threaded or searched;
+  - #289 gathers a search's and a view's hits into conversations, through reads that #157, #163,
+    #224 and #229 change too;
   - #157, #241 and #242 all change how `core/conversations.py` threads;
   - #157, #230 and #244 all change the list's statements, or what `is:needs-reply` reads;
-  - #161 and #230 both change the list bench, and #230 is worth landing before #157, whose cost
-    it measures, though #157 doesn't wait for it;
+  - #161, #228, #230 and #275 all change the list bench, and #230 is worth landing before #157,
+    whose cost it measures, though #157 doesn't wait for it;
+  - #227 and #275 both set the bound on Explorer's year level, `YEAR_LEVEL_TARGET`, and whichever
+    lands second carries the other's change over;
   - #240 and #241 both change the lock bench;
+  - #273, #274 and #275 all change or use the benches' reference in `tests/bench/tooling.py`, and
+    are built in that order;
+  - #164 changes the cards #273's benches time, so #273 is worth landing after it, though it
+    doesn't wait for it;
   - #245 changes test files that #126, #131, #137, #161 and #221 change too;
+  - #276 changes `run_worker()` calls in functions that #129, #219 and #229 change too;
+  - #277 changes test files that #181, #204, #219, #221, #223, #224, #227, #228, #229 and #239
+    change too;
   - #163 and #225 both change what `v` and `Esc` do from a view;
-  - #161, #162, #163, #204, #227, #228 and #229 all change Explorer's reads or where it was left;
+  - #161, #162, #163, #204, #227, #228, #229, #282 and #285 all change Explorer's reads or where
+    it was left;
   - #204 and #228 both change how Explorer's tree reads a level again on a reload.
 
 ## How a step gets done

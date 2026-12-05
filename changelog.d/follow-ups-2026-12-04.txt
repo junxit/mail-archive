@@ -1,0 +1,1 @@
+- Added: 22 follow-ups to the roadmap, #265 to #277, #279, #281 to #285 and #287 to #289: server writes, logins, the reader, Explorer, the benches and the TUI (follow-ups-2026-12-04)
