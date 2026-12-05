@@ -853,7 +853,7 @@ each folder in an account:
    refused says so: so as the app starts on a server-only message of an account whose password
    is wrong, the reader's login and the watcher's send it once, not twice, and a write begun
    meanwhile sends it not at all. Otherwise it logs in once the first has its answer, with a
-   session of its own, so the account keeps its two connections (D6), and a write its third.
+   session of its own, so the account keeps its separate connections (D6), a write's included.
    Each login reads its password before it waits, so a keychain prompt nobody answers holds up
    only the login that asked for it; and the wait lets go of `RefusedLogins`'s lock, which the
    status bar takes on the UI thread to ask which account is refused. Meanwhile keys answer, and
@@ -1323,13 +1323,14 @@ message from a label folder only removes the label, so the mail stays in All Mai
 
 ### 5.7 Concurrency
 
-- **Two IMAP connections per account.** IMAPClient is synchronous. A background connection handles
-  sync and IDLE; a foreground connection handles opening messages. Opening mail
+- **Separate IMAP connections per account.** IMAPClient is synchronous. A background connection
+  handles sync and IDLE; a foreground connection handles opening messages. Opening mail
   never waits behind a sync, in line with MailVault's rule that a lagging click is a defect.
-  A write (#9) opens a third, writable connection for the job that makes it and logs out at its
-  end, so the connections that read can't write, and the TUI runs one write job at a time, so
-  two writes never race on one account. Its login goes through the same refused logins as the
-  other two's, so not with a password the server refused (§5.5, step 9, #238). The
+  An archive opens a read-only connection of its own for its job. A write (#9) opens a writable
+  connection of its own for the job that makes it and logs out at its end, so the connections
+  that read can't write, and the TUI runs one write job at a time, so two writes never race on
+  one account. Its login goes through the same refused logins as the others', so not with a
+  password the server refused (§5.5, step 9, #238). The
   background connection belongs to the account's watcher (`core/live.py`, §5.5 step 9), on a
   thread of its own rather than a Textual thread worker (#112): the workers share the event
   loop's pool, CPUs plus 4 threads, so a few watchers on a small machine would leave none for a

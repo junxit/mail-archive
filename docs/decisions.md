@@ -196,8 +196,15 @@ the trigram tokenizer, `hashlib` and `tomllib`.
   needs.
   - Changed 2026-11-18, for #112, as the owner approved. Watchers used to run in thread workers
     too, and enough accounts could use up the pool (#101).
-- **Two IMAP connections per account.** A background connection handles sync and IDLE. A
-  foreground connection opens messages and changes flags, so a sync never delays a click.
+- **Separate IMAP connections per account.** A background connection handles sync and IDLE. A
+  foreground connection opens messages, so a sync never delays a click. Both only read, as does
+  the one an archive opens for its job. A flag change, a move, a plain delete or an undo (#9),
+  and the read mark that opening a message sets (D21), each opens a writable connection for the
+  job that makes it and logs out at its end, so the connections that read can't write (D9).
+  - Changed 2026-12-05, as the owner approved. It used to say an account had two connections,
+    the foreground one changing flags too, and didn't name an archive's. #9's pull request,
+    #172, put every change on a writable connection of its own instead, so the foreground one
+    only reads ([PLAN §5.7](PLAN.md#57-concurrency)).
 
 ## D7. Where things live
 
