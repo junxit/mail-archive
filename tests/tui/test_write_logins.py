@@ -19,6 +19,7 @@ import dataclasses
 import inspect
 import logging
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import NoReturn
 
@@ -32,7 +33,7 @@ from mail_archive.core.imap import ImapConnectionError, ImapLoginError, ImapSess
 from mail_archive.core.listing import Row
 from mail_archive.core.logins import REREAD_AFTER, LoginRefused, RefusedLogins
 from mail_archive.core.state import MessageState, Place
-from mail_archive.core.writes import MoveFolder, UndoStack
+from mail_archive.core.writes import MoveFolder, Undoable, UndoStack
 from mail_archive.demo import MIN_SIZE
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui import writing
@@ -363,6 +364,24 @@ def body() -> tuple[Recorder, Reporter]:
     return recorder, Reporter(recorder, Job(writing.KIND, writing.WORDS))  # type: ignore[arg-type]
 
 
+def server_only() -> Row:
+    """A row of a message only on the server, as a write's job is given: no job here gets as far
+    as looking it up."""
+    return Row(
+        kind=0,
+        id=1,
+        internal_date=None,
+        date=None,
+        from_name=None,
+        from_address=None,
+        subject=None,
+        unread=True,
+        starred=False,
+        attachment=False,
+        state=MessageState(Place.SERVER_ONLY),
+    )
+
+
 def test_a_refusal_that_stands_stops_a_write_before_it_opens_anything(
     demo: DemoMailbox, tmp_path: Path
 ) -> None:
@@ -377,19 +396,7 @@ def test_a_refusal_that_stands_stops_a_write_before_it_opens_anything(
     )
     config = dataclasses.replace(config_of(demo.backends), vault=tmp_path / "no vault yet")
     (work,) = [one for one in config.accounts if one.id == "work"]
-    row = Row(
-        kind=0,
-        id=1,
-        internal_date=None,
-        date=None,
-        from_name=None,
-        from_address=None,
-        subject=None,
-        unread=True,
-        starred=False,
-        attachment=False,
-        state=MessageState(Place.SERVER_ONLY),
-    )
+    row = server_only()
     stack, trash = UndoStack(), MoveFolder("Trash", special_use="\\Trash")
     recorder, reporter = body()
     change = writing.Change(work, row, target=trash)
@@ -402,6 +409,74 @@ def test_a_refusal_that_stands_stops_a_write_before_it_opens_anything(
     seen = writing.Change(work, row, add=frozenset({"\\Seen"}))
     writing.flags(reporter, backends, config, stack, seen, logins=words, quiet=True)
     assert recorder.notes == [] and len(stack) == 0
+
+
+class Racing(RefusedLogins):
+    """Refused logins whose refusal of an account lands just after a job has asked, as the
+    refusal of a login already on its way would: the job's own login is the first to meet it."""
+
+    def refuses(self, account: str, read_password: Callable[[], str]) -> bool:
+        """Answer as ever, then record a refusal of the account's login, made just now."""
+        answer = super().refuses(account, read_password)
+        refuse(self, account)
+        return answer
+
+
+#: Each write's job, and what it says when a refused login stops it: nothing for the read mark.
+JOBS = {
+    "U": "Can't change it: the server refused work's login; ctrl+r tries again",
+    "m": "Can't move it: the server refused work's login; ctrl+r tries again",
+    "#": "Can't delete it: the server refused work's login; ctrl+r tries again",
+    "u": "Can't undo it: the server refused work's login; ctrl+r tries again",
+    "the read mark": None,
+}
+
+
+@pytest.mark.parametrize("job", JOBS)
+def test_a_writes_login_never_tries_again_a_password_refused_since_it_asked(
+    demo: DemoMailbox, job: str
+) -> None:
+    """A write's login never tries a refused password again, as only ctrl+r's does: when the
+    refusal lands after the job has asked, as a refusal of a login already on its way would, the
+    job's own login passes the password over, and the opener never gets it. The job says why in
+    the reader's words, or the read mark nothing, pushes nothing, and leaves u's step on the
+    stack, to try again (#238)."""
+    words = Words()
+    words.refused = Racing()
+    sent: list[str | None] = []
+
+    def opener(account: Account, *, password: str | None = None) -> NoReturn:
+        sent.append(password)  # What a login sent, refused as the server refuses it.
+        raise ImapLoginError("imap.fennick.test:993 refused the login: [AUTHENTICATIONFAILED] no")
+
+    backends = dataclasses.replace(
+        demo.backends, open_writable_session=opener, read_password=lambda account: REFUSED
+    )
+    config = config_of(demo.backends)
+    (work,) = [one for one in config.accounts if one.id == "work"]
+    change, stack = writing.Change(work, server_only()), UndoStack()
+    step = Undoable(kind="flags", account="work", words="Starred it.", undo_words="Unstarred it.")
+    if job == "u":
+        stack.push(step)
+    recorder, reporter = body()
+    seen = dataclasses.replace(change, add=frozenset({"\\Seen"}))
+    if job == "U":
+        writing.flags(reporter, backends, config, stack, seen, logins=words)
+    elif job == "m":
+        moved = dataclasses.replace(change, target=MoveFolder("Archive"))
+        writing.move(reporter, backends, config, stack, moved, logins=words)
+    elif job == "#":
+        trashed = dataclasses.replace(change, target=MoveFolder("Trash", special_use="\\Trash"))
+        writing.delete(reporter, backends, config, stack, trashed, logins=words)
+    elif job == "u":
+        writing.undo(reporter, backends, config, stack, work, step, logins=words)
+    else:
+        writing.flags(reporter, backends, config, stack, seen, logins=words, quiet=True)
+    assert sent == []  # Its login passed REFUSED over: it never reached the opener.
+    said = JOBS[job]
+    assert recorder.notes == ([] if said is None else [(said, "error")])
+    kept = [step] if job == "u" else []  # The undo's step stays, to try again.
+    assert len(stack) == len(kept) and stack.last is (kept[0] if kept else None)
 
 
 def test_no_frame_of_a_writes_failed_login_holds_the_password(
