@@ -1,0 +1,1 @@
+- Added: 19 follow-ups to the roadmap, #339, #340, #342 to #348 and #350 to #359: server writes, logins, search, Explorer, views, the benches and the config (follow-ups-2026-12-05-b)
