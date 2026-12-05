@@ -12,8 +12,9 @@ import hashlib
 import itertools
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import closing
+from datetime import UTC
 from functools import partial
 from pathlib import Path
 
@@ -24,6 +25,7 @@ from textual.widgets.tree import TreeNode
 from mail_archive.config import Account, remove_account
 from mail_archive.core import listing
 from mail_archive.core.db import CACHE, CACHE_FILE, VAULT, connect, transaction
+from mail_archive.core.identity import normalize_address
 from mail_archive.core.listing import SERVER as SERVER_ROW
 from mail_archive.core.listing import VAULT as VAULT_ROW
 from mail_archive.core.listing import Folder, Scope
@@ -39,8 +41,9 @@ from mail_archive.core.vault import (
 )
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui import archiving
-from mail_archive.tui.app import MailArchiveApp
+from mail_archive.tui.app import SEARCH_LIMIT, MailArchiveApp
 from mail_archive.tui.configuring import NewAccount, add
+from mail_archive.tui.screens.view import ViewScreen
 from mail_archive.tui.widgets.message_list import PAGE_ROWS, RETIRED_SERVER, MessageList
 from mail_archive.tui.widgets.reader import ReaderPane
 from mail_archive.tui.widgets.sidebar import NodeData, Sidebar
@@ -49,6 +52,7 @@ from mail_archive.tui.work import Job
 from tests.conftest import copy_demo
 from tests.core.test_removal import twin_of
 from tests.tui.helpers import NOW, SIZE, app_on, config_of, screen_text, settle
+from tests.tui.test_actions import until
 
 #: C0 and C1 controls but newline and tab, DEL, and the bidirectional controls U+202A to U+202E
 #: and U+2066 to U+2069 (D20), written as code points, never literally.
@@ -315,6 +319,70 @@ async def test_a_search_finds_a_retired_accounts_vault_copies_alone(retired: Ret
         reader = app.query_one(ReaderPane)
         assert reader.problem is None
         assert reader.loaded is not None and reader.loaded.opened.origin is Origin.VAULT
+    assert "work" not in retired.opened
+
+
+def found_as_core_finds(demo: DemoMailbox, query: str, me: Iterable[str]) -> listing.Found:
+    """What core's search finds, with ``work`` retired, as the TUI's search runs it, for some
+    addresses as me."""
+    with closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        with attach_vault(cache, open_vault(demo.vault_root)):
+            return listing.found(
+                cache, query, retired=["work"], limit=SEARCH_LIMIT, tz=UTC, me=me, now=NOW
+            )
+
+
+def works(found: listing.Found) -> list[listing.Row]:
+    """``work``'s rows among those a search found, each a vault copy (#116)."""
+    rows = [row for row in found.rows if found.places[row.kind, row.id][0] == "work"]
+    assert all(row.kind == VAULT_ROW for row in rows)
+    return rows
+
+
+async def test_a_retired_accounts_own_address_is_me_in_a_search_and_a_view(
+    retired: Retired,
+) -> None:
+    """``work``'s address, which vault.db recorded as ``account remove`` retired it, is still me
+    (#223): a search's ``to:me``, ``from:me`` and ``is:needs-reply`` find what core's search
+    finds with it among my addresses, ``work``'s vault copies among them, of which it finds none
+    without it; and so does a view saved from the last, in the list and in Explorer. Nothing
+    logs in to its server."""
+    work = normalize_address(retired.work.email)
+    app = retired.app()
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        mine = app.config.addresses
+        assert work is not None and work not in mine
+        me = app._me()
+        assert me == {*mine, work}
+        for query in ("to:me", "from:me", "is:needs-reply"):
+            await pilot.press("slash", *query, "enter")
+            await settle(pilot)
+            search = app._search
+            assert search is not None and search.found is not None
+            expected = found_as_core_finds(retired.demo, query, me)
+            assert search.found.rows == expected.rows
+            assert works(expected)
+            assert not works(found_as_core_finds(retired.demo, query, mine))
+            await pilot.press("escape")
+            await settle(pilot)
+
+        await pilot.press("slash", *"is:needs-reply", "enter")
+        await settle(pilot)
+        await pilot.press("N")  # Saved as a view, which opens and runs as views do (#12).
+        await settle(pilot)
+        assert isinstance(app.screen, ViewScreen)
+        await pilot.press(*"waiting", "enter", "enter")
+        await until(pilot, lambda: not isinstance(app.screen, ViewScreen), "the form to close")
+        await settle(pilot)
+        view = app._view_shown()
+        assert view is not None and (view.name, view.query) == ("waiting", "is:needs-reply")
+        search = app._search
+        assert search is not None and search.view == view and search.found is not None
+        expected = found_as_core_finds(retired.demo, view.query, me)
+        assert search.found.rows == expected.rows and works(expected)
+        explored = app._explored(view)
+        assert isinstance(explored, listing.Matching) and explored.me == tuple(sorted(me))
     assert "work" not in retired.opened
 
 

@@ -1,11 +1,11 @@
 """Search's "me" (#12): from:me, to:me and is:needs-reply, over a mailbox whose conversations
 (#10) run through INBOX and Sent, where some mail is only in the vault.
 
-"Me" is the addresses search is given, which the config's accounts give it
-(:attr:`mail_archive.config.Config.addresses`). is:needs-reply is mail to me, not from me,
-with no later message from me in its conversation, a reply only in the vault included (#159):
-over that mailbox with a new cache.db, and over generated mail and the demo mailbox, against
-working it out the slow way.
+"Me" is the addresses search is given, which the config's accounts give it, with each retired
+account's that vault.db recorded (:meth:`mail_archive.config.Config.me`, #223). is:needs-reply
+is mail to me, not from me, with no later message from me in its conversation, a reply only in
+the vault included (#159): over that mailbox with a new cache.db, and over generated mail and
+the demo mailbox, against working it out the slow way.
 """
 
 import json
@@ -19,12 +19,13 @@ from pathlib import Path
 
 import pytest
 
+from mail_archive.config import Config
 from mail_archive.core import search as search_module
 from mail_archive.core.conversations import update_indexed
 from mail_archive.core.db import CACHE, CACHE_FILE, connect, transaction
 from mail_archive.core.search import BodyKey, Hit, index_vault, search
 from mail_archive.core.state import attach_vault
-from mail_archive.core.vault import open_vault, retire_account
+from mail_archive.core.vault import open_vault, retire_account, retired_accounts
 from mail_archive.demo.generator import AccountShape, account_spec
 from mail_archive.demo.mailbox import DemoMailbox
 from tests.archiving import generated_server
@@ -549,6 +550,50 @@ def test_a_retired_accounts_reply_only_in_the_vault_counts(box: Mailbox, tmp_pat
     assert [subject for _, subject in needs_reply()] == [PLANS, FOLLOW_UP, QUESTION, ANSWERED, OLD]
     thread_the_vault(box, retired=(ACCOUNT,))
     assert needs_reply() == [("vault", PLANS), ("vault", FOLLOW_UP), ("vault", OLD)]
+
+
+def test_a_retired_accounts_own_address_is_me_as_vault_db_recorded_it(
+    box: Mailbox, tmp_path: Path
+) -> None:
+    """Retired, with no account left in the config file, the account's address is still me, as
+    vault.db recorded it from its entry, in any case (#223): to:me finds its mail to it, from:me
+    what it sent, and is:needs-reply the mail to it that no later message from me answers, my
+    replies only in the vault among them (#159). With no address recorded, as for an account
+    retired before vault.db kept one, none of its mail is mine, as before."""
+    box.archive(folder="Sent")
+    retire_account(
+        box.vault.root, ACCOUNT, host="imap.example", username="tobias", email="Tobias@Example.ORG"
+    )
+    new_cache(box, tmp_path, sync=False)
+    thread_the_vault(box, retired=(ACCOUNT,))
+    config = Config(path=tmp_path / "config.toml", vault=box.vault.root)  # Lists no account.
+
+    def me() -> frozenset[str]:
+        return config.me(retired_accounts(box.vault.root).values())
+
+    def found(query: str) -> list[tuple[str, str]]:
+        with attach_vault(box.cache, box.vault):
+            hits = search(box.cache, query, me=me(), retired=[ACCOUNT]).hits
+        return [(hit.kind, hit.subject or "") for hit in hits]
+
+    assert me() == {ME}
+    assert found("to:me") == [
+        ("vault", TO_SELF),
+        ("vault", PLANS),  # Cc, in capitals.
+        ("vault", FOLLOW_UP),
+        ("vault", QUESTION),
+        ("vault", ANSWERED),
+        ("vault", OLD),
+    ]
+    assert found("from:me") == [("vault", TO_SELF), ("vault", MY_REPLY), ("vault", MY_OLD_REPLY)]
+    assert found("is:needs-reply") == [("vault", PLANS), ("vault", FOLLOW_UP), ("vault", OLD)]
+
+    with transaction(box.vault_db):
+        box.vault_db.execute("UPDATE retired_accounts SET email = NULL")
+
+    assert me() == frozenset()
+    for query in ("to:me", "from:me", "is:needs-reply"):
+        assert found(query) == []
 
 
 # --- is:needs-reply, the slow way ----------------------------------------------------------------

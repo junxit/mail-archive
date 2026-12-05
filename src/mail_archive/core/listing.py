@@ -2133,11 +2133,12 @@ def retired_folders(cache: sqlite3.Connection) -> list[tuple[RetiredAccount, lis
         cache: The header cache, with ``vault.db`` attached.
 
     Returns:
-        Each retired account with mail in the vault, by id, and its folders, INBOX first, then
-        by name. An id the config file lists again is here too, if its resume didn't finish.
+        Each retired account with mail in the vault, by id, with the address ``vault.db``
+        recorded for it (#223), and its folders, INBOX first, then by name. An id the config
+        file lists again is here too, if its resume didn't finish.
     """
     statement = f"""
-        SELECT account, host, username, retired_at FROM {VAULT_SCHEMA}.retired_accounts
+        SELECT account, host, username, retired_at, email FROM {VAULT_SCHEMA}.retired_accounts
         ORDER BY account
         """  # noqa: S608 - built from constants
     found = []

@@ -1772,7 +1772,8 @@ def search(
         offset: How many to pass over first, for the next page.
         tz: The time zone that ``before:`` and ``after:`` days are in; None for the local one.
         me: My addresses, for ``from:me``, ``to:me`` and ``is:needs-reply``
-            (:attr:`mail_archive.config.Config.addresses`), each as
+            (:meth:`mail_archive.config.Config.me`: the config file's accounts', and the
+            retired accounts' that ``vault.db`` recorded), each as
             :func:`~mail_archive.core.identity.normalize_address` writes it. With none, they
             match nothing.
         now: The time a time ago counts back from, such as ``after:30d``'s; None for now.
