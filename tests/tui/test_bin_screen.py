@@ -28,7 +28,7 @@ from mail_archive.tui.screens.removal import ConfirmRemoval
 from mail_archive.tui.text import size
 from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.work import Job, Reporter
-from tests.core.test_bin import Crash, crash, out_of_sight
+from tests.core.test_bin import Crash, crash, fail, out_of_sight
 from tests.tui.helpers import NARROW_SIZE, SIZE, app_on, config_of, screen_text, settle
 from tests.tui.test_actions import Recorder, notes, until
 from tests.tui.test_removal import entries, to_row, to_scope
@@ -291,7 +291,7 @@ async def test_enter_on_an_entry_whose_purge_was_cut_short_puts_it_back(
     async with app.run_test(size=SIZE, notifications=True) as pilot:
         await settle(pilot)
         await open_bin(pilot, app)
-        assert "being purged when mail-archive stopped" in text(app)
+        assert "left mid-purge" in text(app)
         await pilot.press("enter")
         await asked(pilot, app, ConfirmRestore)
         await pilot.press("enter")
@@ -307,9 +307,9 @@ async def test_enter_on_a_cut_short_purge_that_cant_be_looked_at_says_so(
     demo_mailbox: DemoMailbox,
 ) -> None:
     """While a half-purged entry's place in the bin can't be looked at, the restore ``Enter``
-    asks for is refused and changes nothing, and the note says the entry was being purged and
-    can't be looked at, not that it was being moved, nor that its file is in neither place or
-    both (#149, and #174's review)."""
+    asks for is refused and changes nothing, and the note says the entry was left mid-purge and
+    its place can't be looked at or flushed, as a failed flush leaves one too (#284), not that it
+    was being moved, nor that its file is in neither place or both (#149, and #174's review)."""
     (entry,) = remove_rows(demo_mailbox, REMOVED[0])
     data = (demo_mailbox.vault_root / entry.location).read_bytes()
     with closing(vault_of(demo_mailbox).open_db()) as vault_db, transaction(vault_db):
@@ -325,12 +325,51 @@ async def test_enter_on_a_cut_short_purge_that_cant_be_looked_at_says_so(
             await worked(pilot, app)
             said = notes(app)[-1]
     assert said == (
-        f"Can't put it back: entry {entry.id} was being purged when mail-archive stopped, and "
-        "its file in the bin can't be looked at: see mail-archive doctor"
+        f"Can't put it back: entry {entry.id} was left mid-purge, and its place in the bin can't "
+        "be looked at or flushed: see mail-archive doctor"
     )
     assert [each.state for each in entries(demo_mailbox)] == [vault_bin.PURGING]
     assert (demo_mailbox.vault_root / entry.location).read_bytes() == data
     assert not (demo_mailbox.vault_root / entry.path).exists()
+
+
+def unflushed_purge(demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch) -> list[vault_bin.Entry]:
+    """Purge the whole bin with the flush after each delete failing, as on a failing disk: each
+    entry's file is deleted, and the entry left mid-purge (#201).
+
+    Returns:
+        The entries so left, as the purge left them.
+    """
+    vault = vault_of(demo)
+    with closing(vault.open_db()) as vault_db, monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "full_fsync", fail)  # _delete()'s, after its delete.
+        report = vault_bin.purge(vault, vault_db, older_than=timedelta(0))
+    left = [each for each in entries(demo) if each.state == vault_bin.PURGING]
+    assert [each.id for each, _ in report.unflushed] == [each.id for each in left]
+    return left
+
+
+async def test_an_entry_a_failed_flush_left_mid_purge_says_so_not_that_mail_archive_stopped(
+    demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A purge whose delete couldn't be flushed leaves its entry mid-purge, its file gone, though
+    mail-archive didn't stop: the row says the entry was left mid-purge, as ``bin list`` does,
+    and the screen nowhere says mail-archive stopped; reading settles nothing (#284, acceptance
+    criterion 1)."""
+    remove_rows(demo_mailbox, REMOVED[0])
+    (left,) = unflushed_purge(demo_mailbox, monkeypatch)
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        screen = await open_bin(pilot, app)
+        (item,) = screen.contents.items
+        row = screen._entry(item).plain
+        shown = text(app)
+    assert row.splitlines()[1].endswith(", left mid-purge")
+    assert "left mid-purge" in shown and "mail-archive stopped" not in shown
+    assert [(each.id, each.state) for each in entries(demo_mailbox)] == [
+        (left.id, vault_bin.PURGING)
+    ]
 
 
 def held_back_by_a_removal(
@@ -642,6 +681,31 @@ def test_a_restore_of_an_entry_that_went_says_so(demo_mailbox: DemoMailbox) -> N
     assert said == [(f"Can't put it back: the vault bin has no entry {entry.id}", "error")]
 
 
+def test_a_restore_says_which_purge_its_recovery_finished(
+    demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a purge whose delete couldn't be flushed, putting another entry back finishes that
+    purge as its job starts, and the note says so after what it put back (#284, acceptance
+    criterion 3)."""
+    old, other = remove_rows(demo_mailbox, *ages_ago(40, 1))
+    with monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "full_fsync", fail)  # _delete()'s, after its delete.
+        run_job(demo_mailbox, removing.purge, everything=False)
+    item = removing.BinItem(other, None, "Catching up", purge_after=other.removed_at)
+
+    said = run_job(demo_mailbox, removing.restore, item=item)
+
+    assert said == [
+        (
+            f"Back in your vault: Catching up. Entry {other.id} left the vault bin, and its file "
+            f"is at {other.path} again. The purge of vault bin entry {old.id}, cut short after "
+            "its file was deleted, has been finished.",
+            "information",
+        )
+    ]
+    assert entries(demo_mailbox) == []
+
+
 async def test_enter_on_a_row_the_list_has_dropped_asks_nothing(
     demo_mailbox: DemoMailbox,
 ) -> None:
@@ -756,6 +820,75 @@ def test_a_purge_that_cant_delete_a_file_says_so_and_keeps_the_entry(
     assert "not a regular file" in said[0][0]
     assert [each.id for each in entries(demo_mailbox)] == [entry.id]
     assert waiting.is_dir()
+
+
+@pytest.mark.parametrize("files", [1, 2])
+def test_a_purge_whose_delete_cant_be_flushed_says_so_and_the_next_one_finishes_it(
+    files: int, demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A purge whose deletes can't be flushed, as on a failing disk, says the files were
+    deleted, that the deletes may not last until their directories are flushed, and that the
+    next vault bin operation finishes the purge, not that they stay to be tried again; the next
+    purge says which entries' purges it finished, and that nothing else was purged (#284,
+    acceptance criteria 2 and 3)."""
+    made = remove_rows(demo_mailbox, *ages_ago(*range(41, 41 - files, -1)))  # Oldest first.
+    with monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "full_fsync", fail)  # _delete()'s, after its delete.
+        said = run_job(demo_mailbox, removing.purge, everything=False)
+
+    if files == 1:
+        deleted = (
+            f"Deleted 1 file from the vault bin, {made[0].location}, but flushing its directory "
+            "failed (the flush failed), so the delete may not last until it is flushed; the next "
+            "vault bin operation finishes the purge."
+        )
+        finished = (
+            f"The purge of vault bin entry {made[0].id}, cut short after its file was deleted, "
+            "has been finished."
+        )
+    else:
+        deleted = (
+            f"Deleted 2 files from the vault bin, such as {made[0].location}, but flushing their "
+            "directories failed (the flush failed), so the deletes may not last until they are "
+            "flushed; the next vault bin operation finishes the purge."
+        )
+        finished = (
+            f"The purges of vault bin entries {made[0].id} and {made[1].id}, cut short after "
+            "their files were deleted, have been finished."
+        )
+    assert said == [(deleted, "warning")]
+    assert [each.state for each in entries(demo_mailbox)] == [vault_bin.PURGING] * files
+    assert not any((demo_mailbox.vault_root / each.location).exists() for each in made)
+
+    said = run_job(demo_mailbox, removing.purge, everything=False)
+
+    assert said == [
+        (
+            f"{finished} Nothing else was purged: the vault bin holds nothing that has waited "
+            "30 days.",
+            "information",
+        )
+    ]
+    assert entries(demo_mailbox) == []
+
+
+def test_a_purge_never_says_a_file_it_deleted_was_held_back_whole(
+    demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An entry held back from a purge a crash cut short, due now, whose delete this purge can't
+    flush: the purge says its file was deleted, and not that it was held back whole rather than
+    deleted (#284)."""
+    (entry,) = remove_rows(demo_mailbox, *ages_ago(40))
+    cut_short_purge(demo_mailbox, monkeypatch, entry)
+    with monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "full_fsync", fail)  # _delete()'s, after its delete.
+        said = run_job(demo_mailbox, removing.purge, everything=False)
+
+    ((note, severity),) = said
+    assert severity == "warning"
+    assert note.startswith(f"Deleted 1 file from the vault bin, {entry.location}, but flushing ")
+    assert "held back" not in note
+    assert [each.state for each in entries(demo_mailbox)] == [vault_bin.PURGING]
 
 
 @pytest.mark.parametrize("deleting", [False, True])

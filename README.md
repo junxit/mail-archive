@@ -937,7 +937,8 @@ uv run mail-archive bin purge --older-than 7
   you may not read, `bin restore` refuses and names it.
 - The TUI purges the bin as it starts, for a few seconds at most, and says what it deleted;
   while another command uses the vault, it waits for the next start. `bin purge` exits with 0
-  when it deleted every entry due, and 2 when one couldn't be, which it names.
+  when it deleted every entry due, and 2 when one couldn't be, or its delete couldn't be
+  flushed to the disk, which it names.
 - Only the purge deletes a file of the vault's, and only below `.bin/`: it never follows a
   symbolic link there, and leaves anything else alone. On the bin screen, only `p` and `P` ask
   to purge, each after its question.
@@ -953,6 +954,12 @@ uv run mail-archive bin purge --older-than 7
   half-moved entry back, since settling that can take it out of the bin; `mail-archive doctor`
   lists both kinds, each with what the next bin command does with it: it finishes or undoes a
   move, holds back a purge whose file is whole, and ends one whose file has gone.
+- A purge whose delete can't be flushed to the disk, as on a failing drive, says so: the file was
+  deleted, but the delete may not last until its directory is flushed, and the next bin command
+  finishes the purge. Until then, `bin list`, the bin screen and `doctor` say the entry was
+  "left mid-purge", as they say of one a crash left so. Whichever command finishes a purge cut
+  short after its delete, by a crash or by such a flush, names the entry: `bin purge`,
+  `bin restore`, and the TUI's purge, `Enter` on the bin screen and `R`.
 - No bin command settles a half-moved or half-restored entry whose file is in the bin and at its
   path both, nor a half-restored one whose file is back with other bytes, or whose message
   `vault.db` records again, as after it was archived again: each stays as it is. `doctor` says

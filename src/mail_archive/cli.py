@@ -2085,8 +2085,9 @@ def _report_bin(binned: BinCheck) -> None:
 
 
 def _stopped(entry: Entry) -> str | None:
-    """Say what an entry was in the middle of when mail-archive stopped, and that a purge of it
-    was cut short before, if its row says so (#180); None for an entry that simply waits."""
+    """Say what an entry was left in the middle of, by a crash or, for a purge, a delete whose
+    flush failed (#284), and that a purge of it was cut short before, if its row says so (#180);
+    None for an entry that simply waits."""
     said = vault_bin.STATE_WORDS.get(entry.state)
     if said is not None and entry.purge_cut_short:
         return f"{said}, {vault_bin.CUT_SHORT_WORDS}"
@@ -2145,7 +2146,23 @@ def _bin_restore(args: argparse.Namespace, backends: Backends) -> int:
             f"  entry {args.id} was being purged when mail-archive stopped; its file was held "
             "back, not deleted"
         )
+    _report_finished(restored.finished, "this restore")
     return 0
+
+
+def _report_finished(finished: Sequence[Entry], by: str) -> None:
+    """Name each purge cut short after its delete, by a crash or by a flush that failed, which
+    the recovery a bin command ran first finished, its file gone (#284).
+
+    Args:
+        finished: Their entries, as :func:`mail_archive.core.bin.finished_purges` gives them.
+        by: The command, as its lines name it, such as ``this purge``.
+    """
+    for entry in finished:
+        print(
+            f"  entry {entry.id}'s purge had been cut short after its file was deleted, and {by} "
+            "finished it"
+        )
 
 
 def _bin_purge(args: argparse.Namespace, backends: Backends) -> int:
@@ -2156,18 +2173,31 @@ def _bin_purge(args: argparse.Namespace, backends: Backends) -> int:
         report = vault_bin.purge(vault, vault_db, older_than=timedelta(days=days))
     for entry, why in report.failed:
         print(f"  couldn't purge entry {entry.id}, {safe_line(entry.location)}: {safe_line(why)}")
+    # Its file has gone, but a power cut could bring it back until its directory is flushed: the
+    # entry stays mid-purge, and the next bin command's recovery finishes the purge (#201, #284).
+    for entry, why in report.unflushed:
+        print(
+            f"  couldn't finish purging entry {entry.id}, {safe_line(entry.location)}: its file "
+            f"was deleted, but flushing its directory failed ({safe_line(why)}), so the delete "
+            "may not last until it is flushed; the next bin command finishes the purge"
+        )
     # A purge an earlier run was cut short in left its entry whole in the bin, and a recovery,
     # this one's or an earlier bin command's, held it back rather than taking it for unstarted,
     # as its row says (#147, #180). One that was due, this purge then took: it is one of those
-    # purged, not also one held back (#149).
+    # purged, not also one held back (#149). One whose delete this purge couldn't flush isn't
+    # whole any more, and the line above names it (#284).
     purged = {entry.id for entry in report.purged}
+    unflushed = {entry.id for entry, _ in report.unflushed}
     for entry in report.held_back:
+        if entry.id in unflushed:
+            continue
         became = (
             "this purge finished it"
             if entry.id in purged
             else "was held back whole rather than deleted"
         )
         print(f"  entry {entry.id} was being purged when mail-archive stopped, and {became}")
+    _report_finished(report.finished, "this purge")
     age = f"{_count(days, 'day')} ago or more"
     if report.purged:
         which = f": those removed {age}" if days else ""
@@ -2175,10 +2205,11 @@ def _bin_purge(args: argparse.Namespace, backends: Backends) -> int:
             f"Purged {_entries(len(report.purged))} from the vault bin, "
             f"{_size(report.bytes)}{which}."
         )
-    elif not report.failed:
+    elif not report.failed and not report.unflushed:
         held = f"holds nothing removed {age}" if days else "is empty"
-        print(f"Nothing to purge: the vault bin {held}.")
-    return 2 if report.failed else 0
+        nothing = "Nothing else to purge" if report.finished else "Nothing to purge"
+        print(f"{nothing}: the vault bin {held}.")
+    return 2 if report.failed or report.unflushed else 0
 
 
 def _rebuild_index(args: argparse.Namespace, backends: Backends) -> int:
