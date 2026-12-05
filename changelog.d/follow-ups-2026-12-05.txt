@@ -1,0 +1,1 @@
+- Added: 21 follow-ups to the roadmap, #305 to #313, #315 to #324, #326 and #328: the vault bin, server writes, logins and views; removed #269, closed by the owner (follow-ups-2026-12-05)
