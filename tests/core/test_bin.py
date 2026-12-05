@@ -211,6 +211,25 @@ def test_removing_then_restoring_gives_back_the_same_bytes_and_row(
     assert doctor(vault, vault_db).problems == 0
 
 
+def test_a_gmail_copy_comes_back_from_the_bin_with_its_conversation(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A Gmail copy's row keeps its X-GM-THRID in the bin, as it keeps every column, so a
+    restored copy threads into its conversation once Gmail has dropped the message (#157)."""
+    server = FakeImapServer(gmail=True)
+    server.add_message("INBOX", note(0), gm_msgid=101, gm_thrid=7, internal_date=WHEN)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    ((row, thrid),) = rows(vault_db, "SELECT id, gm_thrid FROM messages")
+    assert thrid == 7
+
+    entry = vault_bin.remove(vault, vault_db, row, now=NOW)
+
+    assert entry.message is not None and entry.message["gm_thrid"] == 7
+    vault_bin.restore(vault, vault_db, entry.id)
+    assert rows(vault_db, "SELECT id, gm_msgid, gm_thrid FROM messages") == [(row, 101, 7)]
+
+
 def test_a_file_that_holds_several_copies_is_removed_and_restored_for_all_of_them(
     server: FakeImapServer, cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
 ) -> None:

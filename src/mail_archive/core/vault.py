@@ -3699,10 +3699,10 @@ def rebuild_index(
     new name. From each file in a folder's ``cur/`` it re-derives the account, the folder,
     UIDVALIDITY, UID, the sha256, the size and the Message-ID. What it can't re-derive it
     keeps from the file's row: when it was archived, when its server copy went, X-GM-MSGID,
-    RFC822.SIZE, INTERNALDATE and Gmail labels, and the folder's name as the server spells
-    it. A file without a row gets one, which takes its modification time as when it was
-    archived and leaves the rest unknown; an archive later fills that in from the header
-    cache.
+    X-GM-THRID (#157), RFC822.SIZE, INTERNALDATE and Gmail labels, and the folder's name as
+    the server spells it. A file without a row gets one, which takes its modification time as
+    when it was archived and leaves the rest unknown; an archive later fills that in from the
+    header cache, while it has a row of the message.
 
     No row is ever deleted, and no record of what the server sent is replaced:
 

@@ -48,6 +48,7 @@ from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.demo.mailbox import DemoMailbox
 from tests.archiving import archive
 from tests.conftest import copy_demo
+from tests.core.test_jobs import leave_gmail
 from tests.core.test_listing import reference
 from tests.core.test_removal import twin_of
 from tests.messages import crlf
@@ -500,6 +501,92 @@ def test_with_a_new_cache_db_archived_conversations_show_once_with_every_message
                         shown = conversation_rows(cache, row.members)
                         assert len(shown) == row.messages
                         assert keys_of(cache, shown) == members_of(cache, row.thread)
+
+
+@pytest.mark.parametrize("index_first", [True, False], ids=["indexed-first", "synced-first"])
+def test_on_gmail_with_a_new_cache_db_mail_only_in_the_vault_shows_in_gmails_conversations(
+    tmp_path: Path, index_first: bool
+) -> None:
+    """On Gmail, mail archived, then gone from Gmail, shows in its conversation once cache.db is
+    new, by the X-GM-THRID the vault kept for it, though no message names another in its
+    References: a reply in the conversation of the mail still on Gmail, and a conversation that
+    left Gmail whole as one, in INBOX, a view of All Mail. Every scope agrees with the slow way,
+    and the rows the thread view shows are each row's messages (#157)."""
+    server = FakeImapServer(gmail=True)
+    when = datetime(2026, 9, 21, 8, 0, tzinfo=UTC)
+    placed = {  # Each message's bytes, INTERNALDATE and X-GM-THRID.
+        "dana": (note("dana"), when, 7),
+        "tobias": (note("tobias", subject="Re: Plans for Friday"), when + timedelta(hours=1), 7),
+        "priya": (note("priya", subject="Re: Plans for Friday"), when + timedelta(2), 7),
+        "sam": (note("sam", subject="Other"), when + timedelta(1), 9),
+        "kim": (note("kim", subject="Lunch"), when + timedelta(3), 11),
+        "lee": (note("lee", subject="Re: Lunch"), when + timedelta(4), 11),
+    }
+    uids = {
+        name: server.add_message(
+            "[Gmail]/All Mail", raw, labels={"\\Inbox"}, internal_date=date, gm_thrid=thrid
+        )
+        for name, (raw, date, thrid) in placed.items()
+    }
+    vault = open_vault(tmp_path / "vault", create=True)
+    path = tmp_path / CACHE_FILE
+    with closing(connect(path, CACHE)) as cache, closing(vault.open_db()) as vault_db:
+        with server.connect() as session:
+            assert sync_account(session, cache, "work").swept
+        done = archive(server, cache, vault, vault_db, "work")
+        assert done is not None and done.total == len(placed)
+    for name in ("dana", "tobias", "priya", "lee"):
+        leave_gmail(server, uids[name])
+    for each in tmp_path.glob(f"{CACHE_FILE}*"):
+        each.unlink()  # Disposable (D8).
+
+    with closing(connect(path, CACHE)) as cache:
+
+        def index() -> None:
+            with attach_vault(cache, vault):
+                found = index_vault(cache, vault, source=BodyText.HTML, reader=read_document)
+            assert found.indexed == len(placed)
+            update_indexed(cache)  # As the TUI does once it has indexed.
+
+        if index_first:
+            index()
+        with server.connect() as session:
+            assert sync_account(session, cache, "work").swept
+        if not index_first:
+            index()
+        with attach_vault(cache, vault):
+            (inbox,) = [
+                folder.source
+                for folder in account_folders(cache, "work")
+                if folder.name == "INBOX" and folder.source is not None
+            ]
+            rows = page(cache, inbox, Scope.ALL, conversations=True)
+            assert [(row.kind, row.subject, row.messages) for row in rows] == [
+                (SERVER, "Lunch", 2),
+                (VAULT, "Re: Plans for Friday", 3),
+                (SERVER, "Other", 1),
+            ]
+            lunch, plans = (conversation_rows(cache, row.members) for row in rows[:2])
+            assert [(row.kind, row.from_address) for row in lunch] == [
+                (SERVER, "kim@example.com"),
+                (VAULT, "lee@example.com"),
+            ]
+            assert [(row.kind, row.from_address) for row in plans] == [
+                (VAULT, "dana@example.com"),
+                (VAULT, "tobias@example.com"),
+                (VAULT, "priya@example.com"),
+            ]
+            assert rows[1].thread is not None and conversation(cache, rows[1].thread) == plans
+            for scope in Scope:
+                wanted = grouped(cache, inbox, scope)
+                found = forward(cache, inbox, scope, 2)
+                assert [row.edge for row in found] == wanted
+                assert [row.edge for row in backward(cache, inbox, scope, 2)] == wanted
+                for row in found:
+                    assert row.thread is not None
+                    shown = conversation_rows(cache, row.members)
+                    assert len(shown) == row.messages
+                    assert keys_of(cache, shown) == members_of(cache, row.thread)
 
 
 # --- A search's hits gathered into their conversations (#158) ----------------------------------

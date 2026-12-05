@@ -23,9 +23,10 @@ done too.
    once: INBOX and labels are views of All Mail (D2). The same selection, asked for again,
    resumes the active job that has it, adding any messages that match since. A vault row that
    lacks what rebuild-index couldn't restore, such as RFC822.SIZE, is filled in from the header
-   cache's row for its message, with no fetch. Mail the user has removed from the vault is left
-   out while the server still has it (#124): a selection of a folder, an account or a date
-   range, and so anything automatic, skips it and reports how many it skipped
+   cache's row for its message, with no fetch, and so is a Gmail row's X-GM-THRID, which a row
+   archived before ``vault.db`` kept it lacks (#157). Mail the user has removed from the vault
+   is left out while the server still has it (#124): a selection of a folder, an account or a
+   date range, and so anything automatic, skips it and reports how many it skipped
    (:attr:`ArchivePlan.removed`), while one that names its messages by id, as ``e`` on a
    message or a selection does, saves it again and drops the record of its removal.
 2. :func:`run_archive` works through the pending items, folder by folder. It opens each folder
@@ -153,6 +154,10 @@ _VAULT_WIDE = frozenset(
     {errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EIO, errno.ENXIO, errno.ENODEV}
 )
 
+#: A header cache row's X-GM-THRID, Gmail's conversation: a header row's own, else what the
+#: minimal fetch read of a minimal row, kept in a column of its own (cache migration 0011).
+_GM_THRID = "coalesce(gm_thrid, minimal_gm_thrid)"
+
 logger = logging.getLogger(__name__)
 
 
@@ -222,6 +227,9 @@ class Item:
         size: Its RFC822.SIZE, as sync cached it.
         internal_date: Its INTERNALDATE, in Unix seconds, or None when sync couldn't read it.
         labels: Its Gmail labels as a JSON array, as sync cached them, or None off Gmail.
+        gm_thrid: Its X-GM-THRID on Gmail, its conversation, as sync cached it (#157); None
+            off Gmail, and when sync couldn't read it or the item was journaled before
+            ``vault.db`` kept it.
     """
 
     id: int
@@ -233,6 +241,7 @@ class Item:
     size: int
     internal_date: int | None
     labels: str | None
+    gm_thrid: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,7 +260,8 @@ class ArchivePlan:
             vault and the server still has them (#124); always 0 for a selection that names
             its messages by id, which saves them again.
         filled: How many vault rows it filled in from the header cache: what rebuild-index
-            couldn't restore from the files, for messages already in the vault.
+            couldn't restore from the files, for messages already in the vault, and the
+            X-GM-THRID of a Gmail row archived before ``vault.db`` kept it (#157).
         server: What the header cache knows of the account's folders (:func:`server_folders`),
             with which :func:`run_archive` tells the folder a directory rebuild-index recorded
             belongs to, as the selection did; None when the cache lists no folder of the
@@ -434,6 +444,7 @@ class _Candidate:
     size: int
     internal_date: int | None
     labels: str | None
+    gm_thrid: int | None
 
 
 class _Archived:
@@ -590,7 +601,8 @@ def start_archive(
     server, is done. And each of the account's vault rows that lacks what rebuild-index
     couldn't restore is filled in from the header cache's row for its message, whether that is
     still on the server or not: X-GM-MSGID, RFC822.SIZE, INTERNALDATE, labels and so the
-    identity. The caller holds :func:`~mail_archive.core.vault.vault_lock`.
+    identity, and X-GM-THRID, which a row archived before ``vault.db`` kept it lacks too
+    (#157). The caller holds :func:`~mail_archive.core.vault.vault_lock`.
 
     Args:
         vault: The vault, where a file a crash left for a message that has left the server
@@ -707,7 +719,7 @@ def _start_archive(
         new = [c for c in selection.candidates if (c.folder, c.uidvalidity, c.uid) not in journaled]
         vault_db.executemany(
             "INSERT INTO job_items (job_id, folder, delimiter, uidvalidity, uid, gm_msgid, size, "
-            "internal_date, labels) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "internal_date, labels, gm_thrid) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
                 (
                     job_id,
@@ -719,6 +731,7 @@ def _start_archive(
                     c.size,
                     c.internal_date,
                     c.labels,
+                    c.gm_thrid,
                 )
                 for c in new
             ],
@@ -839,6 +852,10 @@ def _fill_from_cache(
     same message by its Message-ID, where both have one. A Gmail row whose labels aren't known
     yet, as for a message whose headers sync couldn't read (#56), counts as lacking them.
 
+    Then each Gmail row that lacks only its X-GM-THRID, as one archived before ``vault.db``
+    kept it does (#157), takes it from the cache's rows of its message, found by its
+    X-GM-MSGID (:func:`_fill_threads`).
+
     Args:
         vault_db: ``vault.db``, in a transaction.
         cache: The header cache.
@@ -856,8 +873,33 @@ def _fill_from_cache(
         "OR (m.gm_msgid IS NOT NULL AND m.labels IS NULL))",
         (account,),
     ).fetchall()
-    if not lacking:
-        return 0
+    filled: set[int] = set()
+    if lacking:
+        filled = _fill_by_place(vault_db, cache, account, server, lacking)
+    return len(filled | _fill_threads(vault_db, cache, account))
+
+
+def _fill_by_place(
+    vault_db: sqlite3.Connection,
+    cache: sqlite3.Connection,
+    account: str,
+    server: ServerFolders | None,
+    lacking: Sequence[tuple[int, int, int, int, str | None, str | None, str]],
+) -> set[int]:
+    """Fill in rows from the header cache's rows of their messages, by folder, UIDVALIDITY and
+    UID, as :func:`_fill_from_cache` says.
+
+    Args:
+        vault_db: ``vault.db``, in a transaction.
+        cache: The header cache.
+        account: The account id.
+        server: What the header cache knows of the account's folders, or None.
+        lacking: Each row's id, folder row, UIDVALIDITY, UID and Message-ID, with its folder's
+            name and levels.
+
+    Returns:
+        The rows that changed.
+    """
     by_name: dict[str, int] = {}
     listed: dict[tuple[str, ...], list[int]] = defaultdict(list)
     unlisted: dict[tuple[str, ...], list[int]] = defaultdict(list)
@@ -872,7 +914,7 @@ def _fill_from_cache(
             continue
         (listed if is_listed else unlisted)[levels].append(cache_id)
     sources: dict[int, list[int]] = {}  # vault.db's folder row -> the cache folders to fill from
-    filled = 0
+    filled: set[int] = set()
     for row_id, folder_id, uidvalidity, uid, message_id, name, segments in lacking:
         if folder_id not in sources:
             if name is not None:
@@ -885,8 +927,8 @@ def _fill_from_cache(
                     sources[folder_id] = unlisted.get(tuple(json.loads(segments)), [])
         for cache_folder in sources[folder_id]:
             found = cache.execute(
-                "SELECT gm_msgid, size, internal_date, labels, message_id FROM server_messages "
-                "WHERE folder_id = ? AND uidvalidity = ? AND uid = ?",
+                f"SELECT gm_msgid, size, internal_date, labels, message_id, {_GM_THRID} "  # noqa: S608
+                "FROM server_messages WHERE folder_id = ? AND uidvalidity = ? AND uid = ?",
                 (cache_folder, uidvalidity, uid),
             ).fetchone()
             if found is None:
@@ -901,10 +943,56 @@ def _fill_from_cache(
                 rfc822_size=found[1],
                 internal_date=found[2],
                 labels=found[3],
+                gm_thrid=found[5],
             ):
-                filled += 1
+                filled.add(row_id)
             break
     return filled
+
+
+def _fill_threads(
+    vault_db: sqlite3.Connection, cache: sqlite3.Connection, account: str
+) -> set[int]:
+    """Fill in the X-GM-THRID of the account's Gmail rows that lack it, from the header cache.
+
+    A row archived before ``vault.db`` kept it has none (#157). Each takes the one the cache
+    holds for its message, found by its X-GM-MSGID, which the message keeps in every folder of
+    the account and across a UIDVALIDITY change, whether the message is still on the server or
+    has left it; one the cache has no row of with the id, as when its message left Gmail
+    before this ``cache.db`` was made, keeps none, and is looked for again at the next start.
+    A row whose file rebuild-index found missing is left, as the other fill-ins leave it: the
+    file written for it takes the id with the row.
+
+    Args:
+        vault_db: ``vault.db``, in a transaction.
+        cache: The header cache.
+        account: The account id.
+
+    Returns:
+        The rows that changed.
+    """
+    lacking = {
+        vault_identity(gm_msgid, None, None): (row_id, gm_msgid)
+        for row_id, gm_msgid in vault_db.execute(
+            "SELECT id, gm_msgid FROM messages WHERE account = ? AND gm_msgid IS NOT NULL "
+            "AND gm_thrid IS NULL AND missing_since IS NULL",
+            (account,),
+        )
+    }
+    if not lacking:
+        return set()
+    found = cache.execute(
+        f"SELECT identity, {_GM_THRID} FROM server_messages "  # noqa: S608 - a constant
+        "WHERE account = ? AND identity IN (SELECT value FROM json_each(?)) "
+        f"AND {_GM_THRID} IS NOT NULL",
+        (account, json.dumps(list(lacking))),
+    ).fetchall()
+    filled = {lacking[identity]: thrid for identity, thrid in found}
+    vault_db.executemany(
+        "UPDATE messages SET gm_thrid = ? WHERE id = ? AND gm_msgid = ? AND gm_thrid IS NULL",
+        [(thrid, row_id, gm_msgid) for (row_id, gm_msgid), thrid in filled.items()],
+    )
+    return {row_id for row_id, _ in filled}
 
 
 def _take_back(
@@ -985,7 +1073,9 @@ def _select(
     rows = cache.execute(
         """
         SELECT f.name, f.delimiter, m.uidvalidity, m.uid, m.gm_msgid, m.size, m.internal_date,
-            m.labels
+            m.labels,
+            -- Only beside an X-GM-MSGID, as vault.db keeps it (#157).
+            CASE WHEN m.gm_msgid IS NOT NULL THEN coalesce(m.gm_thrid, m.minimal_gm_thrid) END
         FROM server_messages m JOIN folders f ON f.id = m.folder_id
         WHERE m.account = :account AND m.present = 1 AND m.superseded = 0
             AND f.listed = 1 AND f.swept = 1 AND f.selectable = 1
@@ -1084,7 +1174,7 @@ def _roll_forward(
     """
     rows = vault_db.execute(
         "SELECT i.id, i.folder, i.delimiter, i.uidvalidity, i.uid, i.gm_msgid, i.size, "
-        "i.internal_date, i.labels FROM job_items i JOIN jobs j ON j.id = i.job_id "
+        "i.internal_date, i.labels, i.gm_thrid FROM job_items i JOIN jobs j ON j.id = i.job_id "
         "WHERE j.kind = ? AND j.account = ? AND j.state = ? AND i.state = ? "
         "ORDER BY i.folder, i.uid, i.id",
         (ARCHIVE, account, JobState.ACTIVE, ItemState.PENDING),
@@ -1103,6 +1193,7 @@ def _roll_forward(
                 rfc822_size=item.size,
                 internal_date=item.internal_date,
                 labels=item.labels,
+                gm_thrid=item.gm_thrid,
             )
             _end(vault_db, item, ItemState.DONE, message=row)
             found += 1
@@ -1352,11 +1443,14 @@ def _fill_in(
     rfc822_size: int | None,
     internal_date: int | None,
     labels: str | None,
+    gm_thrid: int | None,
 ) -> bool:
     """Fill in what a vault row lacks, from what the server reports for its message.
 
     A row that rebuild-index restored doesn't know the X-GM-MSGID, RFC822.SIZE, INTERNALDATE
-    or labels, nor so the identity. Nothing the row has changes.
+    or labels, nor so the identity; nor the X-GM-THRID, which no row archived before
+    ``vault.db`` kept it has either (#157). Nothing the row has changes, and the X-GM-THRID is
+    taken only with the X-GM-MSGID it came with, once the row has that one.
 
     Args:
         vault_db: ``vault.db``, in a transaction.
@@ -1365,30 +1459,33 @@ def _fill_in(
         rfc822_size: Its RFC822.SIZE.
         internal_date: Its INTERNALDATE, if known.
         labels: Its Gmail labels as a JSON array, or None.
+        gm_thrid: Its X-GM-THRID on Gmail, its conversation, if known.
 
     Returns:
         True if the row changed.
     """
     row = vault_db.execute(
-        "SELECT gm_msgid, message_id, rfc822_size, identity, internal_date, labels "
+        "SELECT gm_msgid, message_id, rfc822_size, identity, internal_date, labels, gm_thrid "
         "FROM messages WHERE id = ?",
         (message,),
     ).fetchone()
     if row is None:
         return False
-    old_gm, message_id, old_size, old_identity, old_date, old_labels = row
+    old_gm, message_id, old_size, old_identity, old_date, old_labels, old_thrid = row
     size = old_size if old_size is not None else rfc822_size
     date = old_date if old_date is not None else internal_date
     kept = old_labels if old_labels is not None else labels
     for gm in (old_gm if old_gm is not None else gm_msgid, old_gm):
         identity = old_identity or vault_identity(gm, message_id, size)
-        values = (gm, size, identity, date, kept)
-        if values == (old_gm, old_size, old_identity, old_date, old_labels):
+        reported = gm is not None and gm == gm_msgid  # The X-GM-THRID came with this X-GM-MSGID.
+        thrid = gm_thrid if old_thrid is None and reported else old_thrid
+        values = (gm, size, identity, date, kept, thrid)
+        if values == (old_gm, old_size, old_identity, old_date, old_labels, old_thrid):
             return False
         try:
             vault_db.execute(
                 "UPDATE messages SET gm_msgid = ?, rfc822_size = ?, identity = ?, "
-                "internal_date = ?, labels = ? WHERE id = ?",
+                "internal_date = ?, labels = ?, gm_thrid = ? WHERE id = ?",
                 (*values, message),
             )
         except sqlite3.IntegrityError:
@@ -1432,7 +1529,7 @@ def pending_items(vault_db: sqlite3.Connection, job: Job) -> list[Item]:
         Item(*row)
         for row in vault_db.execute(
             "SELECT id, folder, delimiter, uidvalidity, uid, gm_msgid, size, internal_date, "
-            "labels FROM job_items WHERE job_id = ? AND state = ? ORDER BY folder, uid",
+            "labels, gm_thrid FROM job_items WHERE job_id = ? AND state = ? ORDER BY folder, uid",
             (job.id, ItemState.PENDING),
         )
     ]
@@ -1783,12 +1880,13 @@ def _store(
                 rfc822_size=rfc822_size,
                 internal_date=item.internal_date,
                 labels=item.labels,
+                gm_thrid=item.gm_thrid,
             )
             return message, None
         cursor = vault_db.execute(
             "INSERT INTO messages (account, folder_id, uidvalidity, uid, gm_msgid, message_id, "
-            "identity, rfc822_size, size, sha256, file_name, internal_date, labels, archived_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "identity, rfc822_size, size, sha256, file_name, internal_date, labels, gm_thrid, "
+            "archived_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 account,
                 folder_id,
@@ -1803,6 +1901,7 @@ def _store(
                 written.name,
                 item.internal_date,
                 item.labels,
+                item.gm_thrid if item.gm_msgid is not None else None,
                 now,
             ),
         )
@@ -2576,6 +2675,7 @@ class _ArchiveRun:
                             rfc822_size=item.size,
                             internal_date=item.internal_date,
                             labels=item.labels,
+                            gm_thrid=item.gm_thrid,
                         )
                     self.db.execute(
                         "UPDATE job_items SET state = ?, message = ?, error = ? WHERE id = ?",
