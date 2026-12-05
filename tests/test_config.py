@@ -738,6 +738,43 @@ def test_add_ends_the_accounts_lines_as_a_crlf_files_lines_end(text: str, added:
     assert path.read_bytes() == crlf(added).encode()
 
 
+# HAND_WRITTEN up to the last account's last key, with no line break after it.
+WORK_ENDS = HAND_WRITTEN[: HAND_WRITTEN.index("\n# The work server is slow.")]
+
+
+@pytest.mark.parametrize(
+    ("text", "added"),
+    [
+        (WORK_ENDS, WORK_ENDS + "\n\n" + SPARE_TABLE),
+        # A comment that hugs the account's keys stays with them.
+        (
+            WORK_ENDS + "\n# The work server is slow.",
+            WORK_ENDS + "\n# The work server is slow.\n\n" + SPARE_TABLE,
+        ),
+        # One after a blank line introduces what follows, so it goes after the new account.
+        (
+            WORK_ENDS + "\n\n# More to come.",
+            WORK_ENDS + "\n\n" + SPARE_TABLE + "\n# More to come.\n",
+        ),
+    ],
+    ids=["key", "comment", "comment-after-a-blank-line"],
+)
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["LF", "CRLF"])
+def test_add_leaves_a_blank_line_after_a_last_line_with_no_line_break(
+    newline: str, text: str, added: str
+) -> None:
+    """After a last line with no line break, the last account's key or a comment after it,
+    account add leaves one blank line before the new account, and gives the text it gives on
+    that file with a line break at its end; in a file whose lines end in CRLF, every new line
+    ends in CRLF (#288)."""
+    path = write_config(text.replace("\n", newline))
+    add_account(spare(), config_path(), default_vault=default_vault())
+    assert path.read_bytes() == added.replace("\n", newline).encode()
+    write_config((text + "\n").replace("\n", newline))
+    add_account(spare(), config_path(), default_vault=default_vault())
+    assert path.read_bytes() == added.replace("\n", newline).encode()
+
+
 @pytest.mark.parametrize(
     ("text", "saved"),
     [

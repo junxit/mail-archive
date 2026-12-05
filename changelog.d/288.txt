@@ -1,0 +1,1 @@
+- Fixed: `account add` and the TUI's add-account form leave a blank line before the new account when the config file's last line has no line break (#288)
