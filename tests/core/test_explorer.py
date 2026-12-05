@@ -492,6 +492,83 @@ def test_a_level_of_1000_years_reads_without_a_compound_select(
                 cache.execute("SELECT 1 UNION ALL SELECT 2")
 
 
+def check_senders(cache: sqlite3.Connection, source: Source, scope: Scope) -> int:
+    """Check that each level of a folder's sender groups, read whole, counts what the List's
+    rows grouped by sender in Python count.
+
+    Returns:
+        How many groups were checked.
+    """
+    rows = listed(cache, source, scope)
+    groups = walk(cache, source, scope, Mode.SENDER, days=False, tz=UTC)
+    for group in groups:
+        level = len(group.path) - 1
+        members = [
+            row
+            for row in rows
+            if all(
+                key_of(row, Mode.SENDER, depth, UTC, None, False) == group.path[depth]
+                for depth in range(level + 1)
+            )
+        ]
+        assert shown(group) == tally(members), (source.name, scope, group.path)
+    return len(groups)
+
+
+def test_a_levels_in_vault_count_is_the_lists_whichever_way_a_copy_is_found(
+    demo_mailbox: DemoMailbox, tmp_path: Path
+) -> None:
+    """Every level of dates and senders, in every scope, counts in the vault what the List
+    does (#227), though it tests its rows in another order: in the work INBOX, server rows whose
+    copy only one way finds, its identity, provenance, the journal or its Message-ID, each in
+    the vault; one whose copy's file is missing, not; and the rest, which several ways find."""
+    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    path = demo.backends.data_dir / CACHE_FILE
+    with closing(connect_database(path, CACHE)) as cache:
+        with attach_vault(cache, open_vault(demo.vault_root)):
+            source = work_inbox(cache)
+            found = cache.execute(
+                "SELECT s.id, v.id FROM server_messages s JOIN vault.messages v "
+                "ON v.uidvalidity = s.uidvalidity AND v.uid = s.uid "
+                "WHERE s.folder_id = ? AND s.present = 1 AND v.folder_id = ? "
+                "AND v.missing_since IS NULL ORDER BY s.id LIMIT 5",
+                (source.server_folder, source.vault_folders[0]),
+            ).fetchall()
+            assert len(found) == 5
+            ways = ("identity", "provenance", "journal", "message-id", "missing")
+            server = {way: row for way, (row, _) in zip(ways, found, strict=True)}
+            copy = {way: row for way, (_, row) in zip(ways, found, strict=True)}
+            # Away from its UID, provenance can't find a copy; without the archive's item, nor
+            # the journal; without an identity, nor the identity; without a Message-ID, nor that.
+            changes = {
+                "identity": ("uid = uid + 1000000", True),
+                "provenance": ("identity = NULL, message_id = NULL", True),
+                "journal": ("identity = NULL, message_id = NULL, uid = uid + 1000000", False),
+                "message-id": ("identity = NULL, uid = uid + 1000000", True),
+                "missing": ("missing_since = 1", False),
+            }
+            with closing(open_vault(demo.vault_root).open_db()) as vault_db:
+                with transaction(vault_db):
+                    for way, (columns, drop_item) in changes.items():
+                        vault_db.execute(
+                            f"UPDATE messages SET {columns} WHERE id = ?",  # noqa: S608 - own
+                            (copy[way],),
+                        )
+                        if drop_item:
+                            vault_db.execute(
+                                "DELETE FROM job_items WHERE message = ?", (copy[way],)
+                            )
+            states = {row.id: row.state.place for row in listed(cache, source, Scope.SERVER)}
+            assert {way: states[server[way]] for way in ways} == {
+                **dict.fromkeys(ways[:4], Place.IN_VAULT),
+                "missing": Place.SERVER_ONLY,
+            }
+            for scope in Scope:
+                for days in (False, True):
+                    assert check_dates(cache, source, scope, UTC, days=days), scope
+                assert check_senders(cache, source, scope), scope
+
+
 @pytest.mark.parametrize("scope", list(Scope))
 def test_pages_give_the_unpaged_levels_groups_in_its_order(
     cache: sqlite3.Connection, sources: dict[tuple[str, str], Source], scope: Scope

@@ -290,8 +290,8 @@ def evidence_from_copies(
 # the server" also makes that server row "in your vault", and a search shows the message once.
 
 
-def _server_copy_in_vault(copy: str) -> str:
-    """Build the test for a vault copy of a server row's message.
+def _server_copy_ways(copy: str) -> tuple[str, str, str, str]:
+    """Build the tests for a vault copy of a server row's message, one per way.
 
     A copy is found by identity, by provenance, by the archive journal, which links the UID a
     job found a message under to the copy that held its bytes, or, for a copy whose identity
@@ -302,35 +302,77 @@ def _server_copy_in_vault(copy: str) -> str:
         copy: What the vault row ``v`` must also meet to count.
 
     Returns:
-        A boolean SQL expression over ``s`` and ``f``.
+        A boolean SQL expression over ``s`` and ``f`` for each way: by identity, by
+        provenance, by the journal, and by Message-ID.
     """
-    return f"""(
-    (s.identity IS NOT NULL AND EXISTS (
+    by_identity = f"""(s.identity IS NOT NULL AND EXISTS (
         SELECT 1 FROM {VAULT_SCHEMA}.messages v
         WHERE v.account = s.account AND v.identity = s.identity AND {copy}
-    ))
-    OR EXISTS (
+    ))"""  # noqa: S608 - built from constants
+    by_provenance = f"""EXISTS (
         SELECT 1 FROM {VAULT_SCHEMA}.folders vf JOIN {VAULT_SCHEMA}.messages v
             ON v.folder_id = vf.id AND v.uidvalidity = s.uidvalidity AND v.uid = s.uid
         WHERE vf.account = s.account AND vf.name = f.name AND {copy}
-    )
-    OR EXISTS (
+    )"""  # noqa: S608 - built from constants
+    by_journal = f"""EXISTS (
         SELECT 1 FROM {VAULT_SCHEMA}.job_items i
             JOIN {VAULT_SCHEMA}.jobs j ON j.id = i.job_id
             JOIN {VAULT_SCHEMA}.messages v ON v.id = i.message
         WHERE i.folder = f.name AND i.uidvalidity = s.uidvalidity AND i.uid = s.uid
             AND i.state = 'done' AND j.account = s.account AND {copy}
-    )
-    OR (s.message_id IS NOT NULL AND EXISTS (
+    )"""  # noqa: S608 - built from constants
+    by_message_id = f"""(s.message_id IS NOT NULL AND EXISTS (
         SELECT 1 FROM {VAULT_SCHEMA}.messages v
         WHERE v.account = s.account AND v.message_id = s.message_id AND v.identity IS NULL
             AND v.size = s.size AND {copy}
-    ))
-)"""  # noqa: S608 - built from constants
+    ))"""  # noqa: S608 - built from constants
+    return by_identity, by_provenance, by_journal, by_message_id
+
+
+def _server_copy_in_vault(copy: str) -> str:
+    """Build the test for a vault copy of a server row's message: any of its ways
+    (:func:`_server_copy_ways`), by identity first.
+
+    Args:
+        copy: What the vault row ``v`` must also meet to count.
+
+    Returns:
+        A boolean SQL expression over ``s`` and ``f``.
+    """
+    return "(" + " OR ".join(_server_copy_ways(copy)) + ")"
 
 
 #: A vault copy of the server row's message, whose file is there.
 SERVER_IN_VAULT = _server_copy_in_vault("v.missing_since IS NULL")
+
+#: Whether the vault holds a copy, whose file is there, that only its Message-ID can match:
+#: one without an identity, as rebuild-index restores before its size is filled in. Evaluated
+#: once a statement, as :data:`ANY_BACKED_UP` is, so that while there is none, the Message-ID
+#: way costs a server row no lookup.
+_ANY_COPY_WITHOUT_IDENTITY = f"""EXISTS (
+    SELECT 1 FROM {VAULT_SCHEMA}.messages v
+    WHERE v.identity IS NULL AND v.message_id IS NOT NULL AND v.missing_since IS NULL
+)"""  # noqa: S608 - a constant
+
+
+def _server_copy_in_vault_provenance_first() -> str:
+    """Build :data:`SERVER_IN_VAULT_PROVENANCE_FIRST`: provenance, identity, the journal, then
+    Message-ID, which only while :data:`_ANY_COPY_WITHOUT_IDENTITY` holds: any copy that way
+    finds is one it counts, so the two say the same."""
+    by_identity, by_provenance, by_journal, by_message_id = _server_copy_ways(
+        "v.missing_since IS NULL"
+    )
+    by_message_id = f"({_ANY_COPY_WITHOUT_IDENTITY} AND {by_message_id})"
+    return f"({by_provenance} OR {by_identity} OR {by_journal} OR {by_message_id})"
+
+
+#: :data:`SERVER_IN_VAULT`, exactly, tested in the order that costs the rows of a folder, as
+#: Explorer counts a level of them (#227), the fewest lookups. SQLite stops at the first way
+#: that finds a copy, so a row in the vault costs the lookups up to it, and a row without one
+#: all of them. Most of a folder's archived rows were archived from it, so provenance finds them
+#: first, by numbers, in a lookup that costs well under the identity's by text. And a row
+#: without a copy is spared the Message-ID way's lookup while no copy can be found that way.
+SERVER_IN_VAULT_PROVENANCE_FIRST = _server_copy_in_vault_provenance_first()
 
 #: Whether any vault copy at all is on the backup drive: evaluated once a statement, so that
 #: the backup's probes cost nothing until the backup mirror (#16) has verified a copy. As a

@@ -1761,10 +1761,18 @@ nothing on the server.
   a JSON list, not a term of a compound SELECT each, of which SQLite takes 500: a wild date,
   such as year 1, widens the level without breaking it (#162). The read that finds a group counts
   all of it (#161): its emails, its unread, and how many of its server rows have a vault copy,
-  by the List's own test (`SERVER_IN_VAULT`), so no group waits for a second read. A vault copy
-  is in the vault. So a group counts the List's rows in it, in the same scope. A sender's
-  domains are counted from its addresses, a statement per side over each row's address read
-  without its body joined, which only a row whose headers sync couldn't read has.
+  by the List's own test (`SERVER_IN_VAULT`), so no group waits for a second read. A level of
+  dates or senders tests its rows by that test's ways in another order
+  (`SERVER_IN_VAULT_PROVENANCE_FIRST`, #227): SQLite stops at the first way that finds a copy,
+  and most of a folder's archived rows were archived from it, so provenance, a lookup by
+  numbers, finds them before the identity's lookup by text would; and a row without a copy is
+  spared the Message-ID way's lookup while the vault holds no copy that only that way finds.
+  Finding the copies from the vault's side instead costs lookups for every copy, whatever the
+  level holds, so it costs more wherever the copies outnumber the level's rows, as on a month
+  of a big folder, or on a folder that archive & delete has cleared. A vault copy is in the
+  vault. So a group counts the List's rows in it, in the same scope. A sender's domains are
+  counted from its addresses, a statement per side over each row's address read without its
+  body joined, which only a row whose headers sync couldn't read has.
 - **Pages** (#161): the tree reads a level a page at a time (`explorer.page`, 100 groups), by
   keyset after the page's last group, and the next page once the cursor or the view comes
   within a screen of it, on the data thread, so a key never waits for one; `End` reads the rest.

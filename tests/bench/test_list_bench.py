@@ -17,9 +17,11 @@ messages, and so are the ungrouped pages that Explorer's groups and saved views 
 
 Explorer's levels show as the tree shows them: a page of groups is read, each with its emails,
 how many are in the vault and how many are unread, in the one read
-(:func:`mail_archive.core.explorer.page`), and drawn. The year level is one page; the
-conversations are tens of thousands, read a page at a time, and the whole level, read unpaged
-(:func:`mail_archive.core.explorer.groups`), is reported beside the first page.
+(:func:`mail_archive.core.explorer.page`), and drawn. The year level is one page, read beside
+the per-row form it was counted by before #227, on the same runner, with the domains reported
+beside it; the conversations are tens of thousands, read a page at a time, and the whole
+level, read unpaged (:func:`mail_archive.core.explorer.groups`), is reported beside the first
+page.
 """
 
 import asyncio
@@ -44,7 +46,7 @@ from mail_archive.core.db import CACHE, CACHE_FILE, connect
 from mail_archive.core.explorer import Mode
 from mail_archive.core.listing import Matching, Scope
 from mail_archive.core.search import parse_query
-from mail_archive.core.state import Place, attach_vault
+from mail_archive.core.state import SERVER_IN_VAULT, Place, attach_vault
 from mail_archive.core.vault import open_vault
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.widgets.explorer import ExplorerTree, counts_text, label_of
@@ -334,32 +336,73 @@ async def test_with_a_warm_cache_the_main_screen_is_painted_in_under_a_second(
     assert reads == []
 
 
+def read_and_draw(
+    cache: sqlite3.Connection,
+    source: listing.Source,
+    scope: Scope,
+    mode: Mode,
+    monkeypatch: pytest.MonkeyPatch,
+    in_vault: str,
+) -> tuple[float, list[explorer.Group]]:
+    """Read a top level of Explorer and draw its lines, as the tree shows a level, testing its
+    server rows for a vault copy by a form of the List's test.
+
+    Returns:
+        How long it took, in seconds, and the groups.
+    """
+    monkeypatch.setattr(explorer, "_LEVEL_IN_VAULT", in_vault)
+    start = time.perf_counter()
+    found = explorer.groups(cache, source, scope, mode, tz=UTC)
+    drawn = [f"{label_of(group)} {counts_text(group)}" for group in found]
+    elapsed = time.perf_counter() - start
+    assert len(drawn) == len(found)
+    return elapsed, found
+
+
 async def test_a_100000_message_folder_shows_its_explorer_year_level_with_every_count(
-    corpus: Corpus, cache: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+    corpus: Corpus,
+    cache: sqlite3.Connection,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """In each scope, Explorer's year level of the 100,000-message folder is counted and drawn
     under :data:`YEAR_LEVEL_TARGET` at the median and at p95, warm, as the tree shows a level:
     its groups with every count, their emails, how many are in the vault and how many unread,
-    in one read (#161). The TUI's time from `v` to the years on the screen is reported, which
-    adds the key, the layout and the data thread's queue to the reading, as the page
-    benchmark's timings don't."""
+    in one read (#161).
+
+    Each read is followed by one that tests the server rows for a vault copy by the List's test
+    in its own order, as #161 counted (:data:`~mail_archive.core.state.SERVER_IN_VAULT`), so
+    that both are timed on the same runner, a run of each in turn: the order Explorer tests
+    them in reads the year level faster wherever it has server rows (#227), and both give the
+    same groups. The domains, the sender level's top, are timed and reported beside it, each
+    way. The TUI's time from `v` to the years on the screen is reported, which adds the key, the
+    layout and the data thread's queue to the reading, as the page benchmark's timings don't."""
     (source,) = [
         folder.source for folder in listing.account_folders(cache, "work") if folder.source
     ]
+    explorers = explorer._LEVEL_IN_VAULT
     timings: dict[str, list[float]] = {}
-    for scope in Scope:
-        explorer.groups(cache, source, scope, Mode.DATE, tz=UTC)  # Warm.
-        runs = timings[f"{scope} scope, year level"] = []
-        for _ in range(YEAR_RUNS):
-            start = time.perf_counter()
-            years = explorer.groups(cache, source, scope, Mode.DATE, tz=UTC)
-            drawn = [f"{label_of(group)} {counts_text(group)}" for group in years]
-            runs.append(time.perf_counter() - start)
-        assert len(drawn) >= 4, scope  # The corpus spans four years.
-        assert (
-            sum(group.counts.emails for group in years) == listing.size(cache, source, scope).rows
-        )
-        assert sum(group.counts.in_vault for group in years) > 0, scope
+    per_row: dict[str, list[float]] = {}
+    for mode, level, count in ((Mode.DATE, "year level", YEAR_RUNS), (Mode.SENDER, "domains", 10)):
+        for scope in Scope:
+            name = f"{scope} scope, {level}"
+            new = timings[name] = []
+            old = per_row[name] = []
+            read_and_draw(cache, source, scope, mode, monkeypatch, explorers)  # Warm.
+            for _ in range(count):
+                elapsed, found = read_and_draw(cache, source, scope, mode, monkeypatch, explorers)
+                new.append(elapsed)
+                elapsed, by_row = read_and_draw(
+                    cache, source, scope, mode, monkeypatch, SERVER_IN_VAULT
+                )
+                old.append(elapsed)
+            monkeypatch.setattr(explorer, "_LEVEL_IN_VAULT", explorers)
+            assert found == by_row, name
+            if mode is Mode.DATE:
+                assert len(found) >= 4, scope  # The corpus spans four years.
+                emails = sum(group.counts.emails for group in found)
+                assert emails == listing.size(cache, source, scope).rows
+                assert sum(group.counts.in_vault for group in found) > 0, scope
     shown: list[float] = []
     app = app_on(corpus)
     async with app.run_test(size=SCREEN) as pilot:
@@ -380,17 +423,28 @@ async def test_a_100000_message_folder_shows_its_explorer_year_level_with_every_
             await settle(pilot, seconds=60)
             await pilot.press("v")
             await settle(pilot, seconds=60)
-    reported = {"the TUI, from v to the year level": shown}
+
+    def line(name: str, runs: list[float]) -> str:
+        return (
+            f"    {name:<40} median {statistics.median(runs) * 1000:6.1f} ms, "
+            f"p95 {p95(runs) * 1000:6.1f} ms, slowest {max(runs) * 1000:6.1f} ms"
+        )
+
     with capsys.disabled():
-        print(f"\n  Explorer's year level of the {SIZE:,}-message folder, every count:")
-        for name, runs in {**timings, **reported}.items():
-            print(
-                f"    {name:<40} median {statistics.median(runs) * 1000:6.1f} ms, "
-                f"p95 {p95(runs) * 1000:6.1f} ms, slowest {max(runs) * 1000:6.1f} ms"
-            )
-    for name, runs in timings.items():
+        print(f"\n  Explorer's year level and domains of the {SIZE:,}-message folder, every count:")
+        for name, runs in timings.items():
+            old = per_row[name]
+            change = statistics.median(runs) / statistics.median(old) - 1
+            print(line(name, runs))
+            print(f"{line('  by the per-row form', old)} ({change:+.0%})")
+        print(line("the TUI, from v to the year level", shown))
+    for scope in Scope:
+        name = f"{scope} scope, year level"
+        runs = timings[name]
         assert statistics.median(runs) < YEAR_LEVEL_TARGET, name
         assert p95(runs) < YEAR_LEVEL_TARGET, name
+        if scope is not Scope.VAULT:  # Which lists no server rows to test.
+            assert statistics.median(runs) < statistics.median(per_row[name]), name
 
 
 #: A view as big as the folder: its query finds each of the folder's messages, in each scope.
