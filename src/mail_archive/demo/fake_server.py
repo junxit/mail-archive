@@ -72,6 +72,7 @@ from mail_archive.core.imap import (
     ImapError,
     check_appended,
     check_flag,
+    check_label,
     decode_bytes,
     decode_text,
     first_message_id,
@@ -2199,9 +2200,12 @@ class FakeWritableImapSession(FakeImapSession):
     def store_labels(self, uids: Iterable[int], labels: Iterable[str], *, add: bool) -> StoreResult:
         """Add or take away Gmail labels, with ``UID STORE ±X-GM-LABELS.SILENT``.
 
+        A label is checked as the real adapter checks it (:func:`check_label`), so it may hold
+        a space, a quote or a character outside ASCII, as Gmail's labels may (#232).
+
         Args:
             uids: The UIDs.
-            labels: The labels.
+            labels: The labels, decoded.
             add: True to add them.
 
         Returns:
@@ -2209,6 +2213,7 @@ class FakeWritableImapSession(FakeImapSession):
 
         Raises:
             ImapCommandError: On a server without ``X-GM-EXT-1``.
+            ValueError: If a label can't be sent at all. Nothing is recorded.
         """
         if "X-GM-EXT-1" not in self._server.capabilities:
             raise ImapCommandError("BAD X-GM-LABELS needs X-GM-EXT-1, which this server lacks")
@@ -2319,7 +2324,7 @@ class FakeWritableImapSession(FakeImapSession):
             What the server reported.
         """
         wanted = _uid_set(uids)
-        checked = [check_flag(value) for value in values]
+        checked = [check_label(value) if labels else check_flag(value) for value in values]
         given = frozenset(checked) if labels else normalize_flags(checked)
         if not wanted or not given:
             return StoreResult()

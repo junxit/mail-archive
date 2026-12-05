@@ -374,7 +374,10 @@ The TUI:
     The note says it was labeled, and `u` takes that label off again. A message the list
     already shows in that folder is left as it is, and the note says so. A folder only your
     vault has, such as All Mail's old name after Gmail's language changed, is no label on
-    Gmail, so nothing can be moved to it there, and the note says so. A label move is
+    Gmail, so nothing can be moved to it there, and the note says so. A label named with
+    spaces, quotes or letters outside ASCII moves like any other; one whose name holds a
+    control character or a line break can't be sent to Gmail, so nothing is moved to or from
+    it, and the note says so. A label move is
     written down only for mail the server reports it changed; for mail it reports no change
     for, as when another client deleted or relabeled it since the last sync, the note says the
     server changed nothing, and the list catches up at the next sync. Whether Gmail reports

@@ -1287,6 +1287,27 @@ change made first can't hide it, since a write moves the folder's cached HIGHEST
 while its own `SELECT` shows the cache in step. The undo's own stores are read the same way:
 one none of whose stores names the message is refused, and the row stays as the move left it.
 
+**How a label goes to Gmail (#232).** Google's IMAP extensions page has `X-GM-LABELS` as a
+list of IMAP astrings, "encoded in UTF-7 as appropriate", and shows a label with a space
+quoted in a `FETCH`. A store sends each label the same way (`imap_adapter`'s `_label()`): a
+system label, such as `\Inbox`, as the atom it is; any other label is a name, as LIST gives a
+label's folder, so it goes as `_wire_name()` spells a folder, as LIST spelled it where the
+session has listed it, else in modified UTF-7, which `_labels()` decodes; then as it is when
+that is an atom, else as a quoted string with `\` and `"` escaped. `NIL` and a name holding
+`[` are quoted too, since a parser may read the atom `NIL` as nil, and a `[` as opening a
+section, as IMAPClient's does. The line stays printable ASCII, so it needs no literal, and the
+wire guard passes it. The writable session lists nothing, so its labels are encoded, as its
+`SELECT` encodes a folder's name. A flag keeps an atom's rules (`imap.check_flag()`), while a
+label may hold a space, a quote or a character outside ASCII: it is refused only when it can't
+be sent at all (`imap.check_label()`), for an empty name, a control character, a line break or
+an unpaired surrogate, by the adapter and the fake server alike. A move, and an undo, check
+every value their stores will send before they send anything, even the `SELECT`, so such a
+label refuses the whole of it, saying why; checked store by store, a move out of such a label
+had added the target's label before the store taking its own away was refused, and the mail
+was left in both views with nothing to undo. The header cache keeps labels decoded, as sync
+writes them: only the wire spelling changes. How Gmail takes a `STORE` of a quoted label is
+unobserved, since Google's page shows one only in a `FETCH`.
+
 **From All Mail itself (#233).** A search's hit, a row of All Mail opened in the sidebar and a
 conversation's message are listed under All Mail, the folder sync sweeps (D2), so they have no
 view to leave. `m` from there to a label view is one store, `+X-GM-LABELS` of the view's label

@@ -43,6 +43,7 @@ import email.errors
 import email.header
 import email.utils
 import re
+import unicodedata
 from collections.abc import Callable, Iterable, Iterator
 from datetime import UTC, datetime, timedelta, timezone
 from types import TracebackType
@@ -485,10 +486,15 @@ class WritableSession(ImapSession, Protocol):
         Mail, Trash or Spam is a view over a label, so moving mail between them is a label
         change rather than a move (D2).
 
+        Each label goes as Gmail spells it in ``X-GM-LABELS`` (#232): a system label, such as
+        ``\\Inbox``, as the atom it is, and any other as an IMAP astring of its name in
+        modified UTF-7, quoted where it isn't an atom. So a label may hold a space, a quote or
+        a character outside ASCII, as a flag may not.
+
         Args:
             uids: The UIDs, in any order.
-            labels: The labels, such as ``\\Inbox`` or ``Receipts``. An empty set sends
-                nothing.
+            labels: The labels, decoded, such as ``\\Inbox``, ``Receipts`` or ``Follow up``.
+                An empty set sends nothing.
             add: True to add them, False to take them away.
 
         Returns:
@@ -497,7 +503,8 @@ class WritableSession(ImapSession, Protocol):
         Raises:
             ImapCommandError: If the server doesn't offer ``X-GM-EXT-1``, no folder is open,
                 the folder is read-only, or the server refuses the store.
-            ValueError: If a UID is below 1, or a label can't be sent.
+            ValueError: If a UID is below 1, or a label can't be sent at all
+                (:func:`check_label`). Nothing is then sent.
         """
         ...
 
@@ -609,31 +616,73 @@ def refuse_writable(session: ImapSession, what: str) -> None:
 _BARE_BREAK = re.compile(rb"\r(?!\n)|(?<!\r)\n")
 
 
-# What a flag or a Gmail label may not hold: IMAP's atom-specials, less the leading backslash
-# of a system flag, and the space, which str.isprintable() counts as printable. With
-# non-printable characters refused too, no flag can end the list it goes in, or start another
-# command.
-_FLAG_SPECIALS = frozenset('(){%*"\\] ')
+# What an IMAP atom may not hold besides what isn't printable ASCII: RFC 3501's atom-specials,
+# the space among them, which str.isprintable() counts as printable. So no atom can end the
+# list it goes in, or start another command.
+_ATOM_SPECIALS = frozenset('(){%*"\\] ')
+
+
+def is_atom(text: str) -> bool:
+    """Say whether text can go on the wire as an IMAP atom, as it is (RFC 3501, section 9).
+
+    Args:
+        text: The text.
+
+    Returns:
+        True when it is printable ASCII, not empty, and holds no space, parenthesis, ``{``,
+        ``%``, ``*``, quote, backslash or ``]``.
+    """
+    return bool(text) and text.isascii() and text.isprintable() and not _ATOM_SPECIALS & set(text)
 
 
 def check_flag(flag: str) -> str:
-    """Check a flag or a Gmail label, as every session checks them alike.
+    """Check a flag, as every session checks them alike.
 
     Args:
-        flag: The flag, such as ``\\Seen``, ``$Forwarded`` or a label's name.
+        flag: The flag, such as ``\\Seen`` or ``$Forwarded``.
 
     Returns:
         The flag, unchanged.
 
     Raises:
-        ValueError: If it can't be sent as an IMAP atom: empty, or holding white space, a
-            control character, a quote, a bracket, a brace, ``%``, ``*``, a backslash other
-            than a leading one, or a character outside ASCII.
+        ValueError: If it can't be sent as an IMAP atom, with a backslash before it for a
+            system flag: empty, or holding white space, a control character, a quote, a
+            bracket, a brace, ``%``, ``*``, a backslash other than a leading one, or a
+            character outside ASCII.
     """
-    body = flag[1:] if flag.startswith("\\") else flag
-    if not body or not body.isascii() or not body.isprintable() or _FLAG_SPECIALS & set(body):
-        raise ValueError(f"not a flag or label a session can send: {flag!r}")
+    if not is_atom(flag[1:] if flag.startswith("\\") else flag):
+        raise ValueError(f"not a flag a session can send: {flag!r}")
     return flag
+
+
+# What no Gmail label can hold, by Unicode category: a control character (Cc: C0, DEL and C1,
+# so CR, LF and NEL), a line or paragraph separator (Zl, Zp: U+2028 and U+2029), or an unpaired
+# surrogate (Cs), which isn't text, so neither UTF-16 nor modified UTF-7 can encode it.
+_NOT_IN_A_LABEL = frozenset({"Cc", "Zl", "Zp", "Cs"})
+
+
+def check_label(label: str) -> str:
+    """Check a Gmail label, as every session checks them alike (#232).
+
+    A label isn't a flag. It is a system label, such as ``\\Inbox``, which goes as the atom it
+    is, or else a name, as LIST gives the label's folder, which goes as Gmail spells it in
+    ``X-GM-LABELS``: an IMAP astring, quoted where it isn't an atom, in modified UTF-7. So it
+    may hold a space, a quote, a backslash or a character outside ASCII, and only what can't
+    be sent at all is refused.
+
+    Args:
+        label: The label, decoded, such as ``\\Inbox``, ``Receipts`` or ``Follow up``.
+
+    Returns:
+        The label, unchanged.
+
+    Raises:
+        ValueError: If it is empty, or holds a control character, a line break or an unpaired
+            surrogate.
+    """
+    if not label or any(unicodedata.category(char) in _NOT_IN_A_LABEL for char in label):
+        raise ValueError(f"not a label a session can send: {label!r}")
+    return label
 
 
 def check_appended(raw: bytes) -> bytes:

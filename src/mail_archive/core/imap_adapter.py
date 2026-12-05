@@ -62,7 +62,7 @@ import os
 import re
 import ssl
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from types import TracebackType
@@ -85,8 +85,10 @@ from mail_archive.core.imap import (
     ImapLoginNotOffered,
     check_appended,
     check_flag,
+    check_label,
     decode_text,
     first_message_id,
+    is_atom,
     parse_date,
     parse_header_fields,
     threading_fields,
@@ -1786,14 +1788,16 @@ class WritableImapSession(ReadOnlyImapSession):
         Returns:
             The MODSEQs the server reported.
         """
-        return self._store(uids, flags, item="FLAGS", add=add)
+        return self._store(uids, [check_flag(flag) for flag in flags], item="FLAGS", add=add)
 
     def store_labels(self, uids: Iterable[int], labels: Iterable[str], *, add: bool) -> StoreResult:
         """Add or take away Gmail labels with ``UID STORE ±X-GM-LABELS.SILENT``.
 
+        Each label goes as Gmail spells it (:meth:`_label`).
+
         Args:
             uids: The UIDs.
-            labels: The labels.
+            labels: The labels, decoded.
             add: True to add them.
 
         Returns:
@@ -1801,14 +1805,51 @@ class WritableImapSession(ReadOnlyImapSession):
         """
         if not self._gmail:
             raise ImapCommandError("this server has no X-GM-EXT-1, so it has no Gmail labels")
-        return self._store(uids, labels, item="X-GM-LABELS", add=add)
+        written = [self._label(label) for label in labels]
+        return self._store(uids, written, item="X-GM-LABELS", add=add)
+
+    def _label(self, label: str) -> str:
+        """Spell a Gmail label for a store as Gmail spells it in ``X-GM-LABELS`` (#232).
+
+        Google's IMAP extensions page has ``X-GM-LABELS`` as a list of IMAP astrings, "encoded
+        in UTF-7 as appropriate", and shows a label with a space quoted in a ``FETCH``. So a
+        system label, such as ``\\Inbox``, goes as the atom it is. Any other is a name, as LIST
+        gives a label's folder, and goes as :meth:`_wire_name` spells a folder: as LIST spelled
+        it, where this session has listed it, else in modified UTF-7, which :func:`_labels`
+        decodes; then as it is when it can go as an atom, else quoted (:func:`_astring`).
+
+        Args:
+            label: The label, decoded, as the header cache keeps it.
+
+        Returns:
+            Its spelling on the wire, which is printable ASCII, so it needs no literal and the
+            guard passes it.
+
+        Raises:
+            ValueError: If it can't be sent at all (:func:`~mail_archive.core.imap.check_label`).
+            ImapCommandError: If LIST spelled its folder in a form that can't be sent back, or
+                gave its name to more than one folder.
+        """
+        check_label(label)
+        if label.startswith("\\") and _plain(label[1:]):
+            return label
+        return _astring(self._wire_name(label))
 
     def _store(
-        self, uids: Iterable[int], values: Iterable[str], *, item: str, add: bool
+        self, uids: Iterable[int], written: Sequence[str], *, item: str, add: bool
     ) -> StoreResult:
-        """Send one ``UID STORE`` per batch of UIDs, and gather the MODSEQs it reports."""
+        """Send one ``UID STORE`` per batch of UIDs, and gather the MODSEQs it reports.
+
+        Args:
+            uids: The UIDs.
+            written: The flags or labels, as they go on the wire, checked already.
+            item: ``"FLAGS"`` or ``"X-GM-LABELS"``.
+            add: True to add them.
+
+        Returns:
+            The MODSEQs the server reported.
+        """
         wanted = _wanted(uids)
-        written = [check_flag(value) for value in values]
         self._require_open()
         if not wanted or not written:
             return StoreResult()
@@ -2370,6 +2411,36 @@ def _quoted(wire: bytes) -> str:
         The quoted string.
     """
     return '"' + wire.decode("ascii").replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _plain(text: str) -> bool:
+    """Say whether a name can go on the wire unquoted, as an atom.
+
+    ``NIL``, in any case, and a name holding ``[`` can't, though RFC 3501's grammar makes each
+    an atom: a parser may read the atom ``NIL`` as nil, and a ``[`` as opening a section that
+    runs to a ``]``, as IMAPClient's does.
+
+    Args:
+        text: The name.
+
+    Returns:
+        True when it is an atom (:func:`~mail_archive.core.imap.is_atom`) that is neither.
+    """
+    return is_atom(text) and "[" not in text and text.upper() != "NIL"
+
+
+def _astring(wire: bytes) -> str:
+    """Write a name as an IMAP astring: as it is when it can go unquoted (:func:`_plain`), else
+    as a quoted string.
+
+    Args:
+        wire: The name, in ASCII without control characters, as :meth:`_wire_name` gives it.
+
+    Returns:
+        The astring.
+    """
+    text = wire.decode("ascii")
+    return text if _plain(text) else _quoted(wire)
 
 
 def _status_reply(data: list[object], wire: bytes) -> dict[bytes, object]:

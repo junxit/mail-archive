@@ -10,6 +10,9 @@ copy while the server has the mail (D9, invariant 3).
 ``m`` from All Mail itself, where a search's hit is listed, adds the target view's label and
 takes none away, so no ``UID MOVE`` ever takes mail out of All Mail to put it in a view (#233).
 
+A label is a name, so it may hold a space, a quote or a character outside ASCII; only one that
+can't be sent at all refuses the move, or the undo, before anything is sent (#232).
+
 Every message comes from ``tests.messages``; none is real mail.
 """
 
@@ -18,7 +21,7 @@ import json
 import sqlite3
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -71,6 +74,14 @@ SPAM = MoveFolder("[Gmail]/Spam", special_use="\\Junk")
 #: search's hit or a row of All Mail opened in the sidebar: a folder sync sweeps, so it has no
 #: label or flag of its own (#233).
 ALL = MoveFolder(ALL_MAIL, special_use="\\All")
+
+#: A label named with a space, a quote and an accented letter, as Gmail's web view lets a user
+#: name one, and its view, whose label is its folder's name as LIST gives it, decoded (#232).
+SUIVI = 'Suivi "café"'
+FOLLOW_UP = MoveFolder(SUIVI, label=SUIVI)
+
+#: A label no session can send: its name holds a line break (#232).
+BROKEN = MoveFolder("Follow" + chr(10) + "up", label="Follow" + chr(10) + "up")
 
 IN_VAULT = MessageState(Place.IN_VAULT)
 
@@ -927,6 +938,120 @@ def test_undo_never_moves_mail_out_of_all_mail_into_a_view(
     assert into_a_view(moves) == []
 
 
+# --- Labels named with a space, a quote or an accent (#232) -------------------------------------
+
+
+def test_m_between_inbox_and_a_label_named_with_a_space_a_quote_and_an_accent(
+    gmail: Gmail,
+) -> None:
+    """m from INBOX to a label named with a space, a quote and an accented letter, then u; m to
+    it again, then from it back to INBOX, then u. Each m moves the message, on the server and in
+    the lists, and each u puts it back. #9's check took a label for a flag: it refused such a
+    label as a ValueError no caller expected, before the move into it sent anything, and after
+    the move out of it had added INBOX's label, leaving the message in both views with nothing
+    to undo."""
+    gmail.server.add_folder(SUIVI)  # A label of the user's, with no mail yet.
+    gmail.sync()
+
+    def where() -> tuple[frozenset[str] | None, set[str]]:
+        return gmail.labels(1), gmail.lists()
+
+    in_inbox = ({"\\Inbox"}, {ALL_MAIL, "INBOX"})
+    in_the_label = ({SUIVI}, {ALL_MAIL, SUIVI})
+    there = gmail.move(FOLLOW_UP)
+    assert (there.uids, there.undo.words) == ((1,), f"Moved it to {SUIVI}")
+    assert where() == in_the_label
+    assert undo(gmail.writer, gmail.cache, there.undo) == "Moved it back to INBOX."
+    assert where() == in_inbox
+    gmail.move(FOLLOW_UP)
+    back = gmail.move(INBOX, source=FOLLOW_UP)
+    assert (back.uids, back.undo.words) == ((1,), "Moved it to INBOX")
+    assert where() == in_inbox
+    assert undo(gmail.writer, gmail.cache, back.undo) == f"Moved it back to {SUIVI}."
+    assert where() == in_the_label
+    assert gmail.places() == [IN_VAULT, IN_VAULT]
+
+
+def test_the_cache_holds_such_a_label_as_the_next_sync_writes_it(gmail: Gmail) -> None:
+    """The header cache keeps labels decoded, as sync writes them; only the wire spelling
+    changes. After a move into the label, its undo, a move out of it and that move's undo, the
+    row's labels read back exactly as the next sync writes them, so it finds All Mail changed,
+    by the stores, and writes no message's flags or labels (#232)."""
+    gmail.server.add_folder(SUIVI)
+    gmail.sync()
+
+    def the_next_sync() -> tuple[bool, int]:
+        """Whether STATUS showed All Mail unchanged, and how many rows the sync rewrote."""
+        with gmail.server.connect() as reader:
+            synced = sync_account(reader, gmail.cache, ACCOUNT)
+        (found,) = [folder for folder in synced.folders if folder.folder == ALL_MAIL]
+        return found.unchanged, found.changed
+
+    there = gmail.move(FOLLOW_UP)
+    assert gmail.row(1) == (True, {SUIVI}, frozenset())
+    assert the_next_sync() == (False, 0)
+    undo(gmail.writer, gmail.cache, there.undo)
+    assert the_next_sync() == (False, 0)
+    gmail.move(FOLLOW_UP)
+    back = gmail.move(INBOX, source=FOLLOW_UP)
+    assert gmail.row(1) == (True, {"\\Inbox"}, frozenset())
+    assert the_next_sync() == (False, 0)
+    undo(gmail.writer, gmail.cache, back.undo)
+    assert gmail.row(1) == (True, {SUIVI}, frozenset())
+    assert the_next_sync() == (False, 0)
+
+
+#: What a move, or an undo, says when a label it would store can't be sent at all (#232).
+CANT_BE_SENT = (
+    f"the label {BROKEN.label} can't be sent to the server, since a label's name can't hold a "
+    "control character, a line break or invalid Unicode; nothing was changed."
+)
+
+
+@pytest.mark.parametrize("way", ["into it", "out of it"])
+def test_a_label_that_cant_be_sent_refuses_the_move_before_anything_is_sent(
+    gmail: Gmail, way: str
+) -> None:
+    """A label no session can send, as one whose name holds a line break, refuses the whole move
+    before anything is sent, not even its SELECT, and the refusal says why. Out of such a label,
+    each store checked only as it went out, the store adding INBOX's label went first, and the
+    one taking the label away was refused after it. Nothing is written down, and there is
+    nothing to undo (#232)."""
+    if way == "into it":
+        target, source, labels = BROKEN, INBOX, {"\\Inbox"}
+    else:
+        gmail.relabel(1, [BROKEN.label])  # As Gmail could have it, and the last sync saw.
+        gmail.sync()
+        target, source, labels = INBOX, BROKEN, {BROKEN.label}
+    gmail.server.calls.clear()
+    with pytest.raises(WriteRefused) as refused:
+        gmail.move(target, source=source)
+    assert str(refused.value) == CANT_BE_SENT
+    assert on_the_wire(gmail) == []
+    assert gmail.labels(1) == labels
+    assert gmail.row(1) == (True, labels, frozenset())
+
+
+def test_a_label_that_cant_be_sent_refuses_the_undo_before_anything_is_sent(gmail: Gmail) -> None:
+    """An undo is checked as a move is: every value its stores will send, for every message,
+    before anything is sent. No move leaves one whose label can't be sent, since the move's own
+    stores were checked first; one that held such a label anyway, for its second message, is
+    refused whole, with nothing sent, not even a SELECT, rather than stopping after putting the
+    first message back. The refusal says why, and both rows stay as the move left them."""
+    done = gmail.move(RECEIPTS, 1, 2)
+    first, second = done.undo.reversals
+    step = replace(
+        done.undo, reversals=(first, replace(second, add_labels=frozenset({BROKEN.label})))
+    )
+    gmail.server.calls.clear()
+    with pytest.raises(WriteRefused) as refused:
+        undo(gmail.writer, gmail.cache, step)
+    assert str(refused.value) == CANT_BE_SENT
+    assert on_the_wire(gmail) == []
+    assert (gmail.labels(1), gmail.labels(2)) == ({"Receipts"}, {"Receipts"})
+    assert (gmail.row(1)[1], gmail.row(2)[1]) == ({"Receipts"}, {"Receipts"})
+
+
 # --- Only copy, in no case ----------------------------------------------------------------------
 
 
@@ -1001,6 +1126,14 @@ def _trashed_from_all_mail_and_back(gmail: Gmail) -> None:
     undo(gmail.writer, gmail.cache, gmail.move(TRASH, source=ALL).undo)
 
 
+def _moved_into_a_label_named_with_a_space_and_back(gmail: Gmail) -> None:
+    undo(gmail.writer, gmail.cache, gmail.move(FOLLOW_UP).undo)
+
+
+def _refused_for_a_label_that_cant_be_sent(gmail: Gmail) -> None:
+    gmail.move(BROKEN)
+
+
 SCENARIOS: dict[str, Callable[[Gmail], None]] = {
     "moved": _moved,
     "moved and undone": _moved_and_undone,
@@ -1017,6 +1150,8 @@ SCENARIOS: dict[str, Callable[[Gmail], None]] = {
     "deleted before the label": _deleted_before_the_label,
     "deleted before the label comes off": _deleted_before_the_label_comes_off,
     "trashed from All Mail and back": _trashed_from_all_mail_and_back,
+    "into a label named with a space and back": _moved_into_a_label_named_with_a_space_and_back,
+    "refused for a label that can't be sent": _refused_for_a_label_that_cant_be_sent,
 }
 
 

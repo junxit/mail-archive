@@ -21,6 +21,7 @@ from mail_archive.core.listing import SERVER as SERVER_ROW
 from mail_archive.core.listing import Folder, Row
 from mail_archive.core.models import MoveResult
 from mail_archive.core.state import MessageState, Place
+from mail_archive.core.sync import sync_account
 from mail_archive.core.vault import MAILDIR, open_vault, sha256_file
 from mail_archive.core.writes import NOT_IN_VAULT
 from mail_archive.demo.fake_server import FakeWritableImapSession
@@ -529,6 +530,76 @@ async def test_a_move_out_of_trash_into_inbox_leaves_no_undo_out_of_all_mail(
         assert len(sent) == moved
         places = {ALL_MAIL, "[Gmail]/Trash", "[Gmail]/Spam"}
         assert [each for each in sent if each[0] == ALL_MAIL and each[1] not in places] == []
+
+
+#: A Gmail label named with a space, a quote and an accented letter, and one whose name holds a
+#: line break, which no session can send (#232).
+SUIVI = 'Suivi "café"'
+BROKEN = "Broken" + chr(10) + "label"
+
+
+async def test_m_and_u_between_inbox_and_a_label_named_with_a_space_a_quote_and_an_accent(
+    demo: DemoMailbox,
+) -> None:
+    """The owner's check, on the demo's Gmail account (#232): m a message from INBOX to a label
+    named with a space, a quote and an accented letter, then u; m it there again, then from
+    there back to INBOX, then u. Each m moves it and each u puts it back, on the server, and the
+    notes say so. m to a label whose name no session can send is refused before anything is
+    sent, with a note that says why, never one that says the job stopped."""
+    server = demo.servers[GMAIL]
+    server.add_folder(SUIVI)
+    server.add_folder(BROKEN)
+    with (
+        closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache,
+        server.connect() as reader,
+    ):
+        sync_account(reader, cache, GMAIL)  # So that the sidebar and the picker list them.
+    app = app_on(demo)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await to_folder(pilot, app, GMAIL, "INBOX")
+        await pilot.press("l")
+        await settle(pilot)
+        row = await cursor_on(pilot, app, lambda r: r.kind == SERVER_ROW and r.messages == 1)
+        _, uid = uid_of(demo, row)
+        labels, _ = gmail_state(demo, uid)
+        labeled = labels - {"\\Inbox"} | {SUIVI}
+
+        def it(wanted: Row) -> bool:
+            return (wanted.kind, wanted.id) == (row.kind, row.id)
+
+        await m_to(pilot, app, "Suivi")
+        assert gmail_state(demo, uid)[0] == labeled
+        assert any(note.startswith(f"Moved it to {SUIVI}: ") for note in notes(app)), notes(app)
+        await pilot.press("u")
+        await done(pilot, app)
+        assert gmail_state(demo, uid)[0] == labels
+        assert notes(app)[-1] == "Moved it back to INBOX.", notes(app)
+        await cursor_on(pilot, app, it)
+        await m_to(pilot, app, "Suivi")
+        assert gmail_state(demo, uid)[0] == labeled
+        await to_folder(pilot, app, GMAIL, SUIVI)
+        await pilot.press("l")
+        await settle(pilot)
+        await cursor_on(pilot, app, it)
+        await m_to(pilot, app, "INBOX")
+        assert gmail_state(demo, uid)[0] == labels
+        assert notes(app)[-1].startswith("Moved it to INBOX: "), notes(app)
+        await pilot.press("u")
+        await done(pilot, app)
+        assert gmail_state(demo, uid)[0] == labeled
+        assert notes(app)[-1] == f"Moved it back to {SUIVI}.", notes(app)
+        stores = server.calls.count("UID STORE")
+        await cursor_on(pilot, app, it)
+        await m_to(pilot, app, "Broken")
+        assert notes(app)[-1] == (
+            "Didn't move it: the label Broken label can't be sent to the server, since a "
+            "label's name can't hold a control character, a line break or invalid Unicode; "
+            "nothing was changed."
+        ), notes(app)
+        assert server.calls.count("UID STORE") == stores
+        assert gmail_state(demo, uid)[0] == labeled
+        assert not any("stopped" in note for note in notes(app)), notes(app)
 
 
 async def test_escape_in_the_picker_moves_nothing(demo: DemoMailbox) -> None:
