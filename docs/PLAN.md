@@ -1592,11 +1592,11 @@ message from a label folder only removes the label, so the mail stays in All Mai
   state, sender, date and folder, then its body, folded as one message's is, filled in as the
   app opens each, the current one first, then those nearest it. The message the row stands for
   is current, marked `▶`, and the view scrolls to it; `j` and `k` in the reader make the next or
-  the one before current, and past the last `j` moves the list on. The banner, the links,
-  attachments and source keys, and the folds keys act on the current message. A change above
-  what is in view, a body arriving or folds opening, keeps that text where it is on the screen,
-  measured in the pane's own layout, which scrolling doesn't move. The chat view (#22) shows the
-  same rows and bodies.
+  the one before current, and past the last `j` moves the list on; `Home` and `End` make the
+  first or the last current (#281). The banner, the links, attachments and source keys, and the
+  folds keys act on the current message. A change above what is in view, a body arriving or
+  folds opening, keeps that text where it is on the screen, measured in the pane's own layout,
+  which scrolling doesn't move. The chat view (#22) shows the same rows and bodies.
   - **Cards near the view (#114).** Only the messages near what is in view have cards: at
     first, 21 around the current one, 10 on either side where there are as many, and 5 more
     at a time where what is in view comes within a screen of either end of them, the text in
@@ -1651,13 +1651,20 @@ message from a label folder only removes the label, so the mail stays in All Mai
     in place, what is in view is the text it is to put back, or, where that text isn't laid
     out, as a widget its card has just hidden, the first card in view (#222).
     `Home` and `End` in the reader go to the first message's card and the last's in one move,
-    as dragging the thumb to the bar's top or bottom does (#222). The mouse wheel and the other
-    keys scroll as before, and a conversation of 21 at most, which has a card for each message,
-    has Textual's own bar, and `Home` and `End` scroll as Textual's do. Textual draws the frame
-    that lays out changed cards before the view can be put in place, after it: so a move of
-    the thumb, a step that changes the cards shown, or a scroll that shows or hides cards
-    above the text in view, also scrolls at once to where the card or the text will be, each
-    card taken to be as tall as its message's card was, or as the cards on average.
+    as dragging the thumb to the bar's top or bottom does (#222), and make that message
+    current, as a step to it would (#281). Like a drag, and unlike a step, they hold nothing
+    there: `Home` goes to the top of the pane, above the first card, and `End` to the end of
+    the last, so a hold, which keeps a card's top at the top of the view, would move the view
+    at the next read of the mail; the message is in view at either end, and a read of the mail
+    keeps what is in view. A step pressed before such a move is made, theirs or a drag's,
+    replaces it. The mouse wheel and the other keys scroll as before, and a conversation of 21 at
+    most, which has a card for each message, has Textual's own bar, and `Home` and `End` scroll
+    as Textual's do, making the message current all the same; where the conversation fits in
+    the view, they keep the key rather than leave it to the list, as Textual's would. Textual
+    draws the frame that lays out changed cards before the view can be put in place, after it:
+    so a move of the thumb, a step that changes the cards shown, or a scroll that shows or hides
+    cards above the text in view, also scrolls at once to where the card or the text will be,
+    each card taken to be as tall as its message's card was, or as the cards on average.
 - **Progress appears in the status bar, never as a modal.** Toasts use Textual's `notify`.
 
 ### 6.2 Keys
