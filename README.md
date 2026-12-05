@@ -832,11 +832,15 @@ uv run mail-archive rebuild-index
 
 `doctor` exits with 0 when it finds no problem and 2 when it finds one; it lists each file by its
 path in the vault, and a folder directory renamed since in letter case. Files that an
-interrupted archive left in a folder's `tmp/` are mentioned, but aren't problems. The vault bin
+interrupted archive left in a folder's `tmp/` are mentioned, but aren't problems. A directory or
+a file it can't read, as one you may not read, is a problem too: it names it, with why, and
+checks the rest of the vault and the bin. The files `vault.db` records in a directory it can't
+read are neither checked nor counted as missing, and it says how many there are. The vault bin
 is left out of the check, and listed after it, entry by entry (the first 20), with any of its
-files that are missing, changed or unknown to `vault.db`, and any entry that can't be looked at,
-as in a directory you may not read, which are problems of the bin's. Each of those is named
-with what can't be looked at and why.
+files that are missing, changed or unknown to `vault.db`, any directory in it that can't be
+read, any entry that can't be looked at, as in a directory you may not read, and any entry no
+bin command settles (see The vault bin, below), which are problems of the bin's. Each of those
+is named with why: what can't be read or looked at, or what stands in the way.
 
 `rebuild-index` re-derives each file's record from its name, its place and its bytes, and keeps
 what those can't tell from the record it had: when it was archived, its size and date on the
@@ -850,10 +854,12 @@ the record of what the server sent:
 - a file moved to another folder's `cur/`, under the same name, takes its record along;
 - a folder directory renamed only in letter case keeps its records, which take the new name.
 
-Anything that isn't a vault file is left out and named. The ids of removed accounts (see Account
-ids never change, below) are kept only in `vault.db`, so the files can't give them back: it names
-each account whose mail the vault holds that the config file doesn't list, and says how to retire
-its id again, which is to add the account with the server and user name its mail came from, then
+Anything that isn't a vault file is left out and named. A directory under `Maildir/` it can't
+read, as one you may not read, stops it with an error before it changes anything, since it can't
+tell a file there from one that is gone. The ids of removed accounts (see Account ids never
+change, below) are kept only in `vault.db`, so the files can't give them back: it names each
+account whose mail the vault holds that the config file doesn't list, and says how to retire its
+id again, which is to add the account with the server and user name its mail came from, then
 remove it. It exits with 0 when every file was indexed, every record's file is there, unchanged,
 and every account is listed or retired, and with 2 otherwise. The files themselves never change.
 A vault whose `vault.db` is missing refuses every other command until `rebuild-index` has run;
@@ -919,7 +925,12 @@ uv run mail-archive bin purge --older-than 7
   was cut short had left it, and `bin restore ID`, or `Enter` on the bin screen, puts it back
   and says its file was held back rather than deleted. The bin screen still won't put a
   half-moved entry back, since settling that can take it out of the bin; `mail-archive doctor`
-  lists both kinds.
+  lists both kinds, each with what the next bin command does with it: it finishes or undoes a
+  move, holds back a purge whose file is whole, and ends one whose file has gone.
+- No bin command settles a half-moved or half-restored entry whose file is in the bin and at its
+  path both, a half-restored one whose file is back with other bytes, or one whose message
+  `vault.db` records again, as after it was archived again: each stays as it is. `doctor` says
+  which, and counts it as a problem.
 - An entry whose place can't be looked at, as in a directory you may not read, or on a failing
   disk, can't be settled: it stays as it is until it can be. `doctor` counts it as a problem and
   names what can't be looked at, and `bin restore` refuses it.

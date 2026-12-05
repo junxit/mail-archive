@@ -36,10 +36,11 @@ from mail_archive.core import vault as vault_module
 from mail_archive.core.db import DatabaseError
 from mail_archive.core.imap import ImapCommandError, ImapSession
 from mail_archive.core.sync import LOCK_DIR
-from mail_archive.core.vault import DB_FILE, MAILDIR, MARKER, open_vault, retired_accounts
+from mail_archive.core.vault import BIN, DB_FILE, MAILDIR, MARKER, open_vault, retired_accounts
 from mail_archive.credentials import store_password
 from mail_archive.demo.fake_server import FakeImapServer
 from tests.conftest import Binds, MemoryKeyring, write_bind, write_fstab
+from tests.core.test_bin import out_of_sight
 from tests.messages import INVOICE, PLAIN, note
 from tests.test_cli import answer_prompts
 from tests.test_config import write_config
@@ -407,6 +408,59 @@ def test_doctor_finds_a_modified_a_missing_and_an_orphan_file_and_exits_2(
         "  not in vault.db: Maildir/work/INBOX/cur/77-1:2,.eml",
         "Found 3 problems: 1 missing, 1 changed, 1 not in vault.db.",
     ]
+
+
+def test_doctor_carries_on_past_a_folder_it_cant_read(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """With one folder's cur/ this user may not read, doctor names it, with why, and how many
+    files vault.db records there, calls none of them missing, checks the other folder and the
+    vault bin, and exits 2 (#218, acceptance criterion 1)."""
+    assert main(["archive", "--account", "work"]) == 0
+    stray = vault_root() / BIN / "99" / "stray.eml"  # Found only if the bin is checked too.
+    stray.parent.mkdir(parents=True)
+    stray.write_bytes(note(8))
+    capsys.readouterr()
+
+    with out_of_sight(vault_root() / MAILDIR / "work" / "INBOX" / "cur"):
+        assert main(["doctor"]) == 2
+
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith(f"Checked 1 file in {vault_root()}, ")
+    assert lines[1:] == [
+        "  can't be read: Maildir/work/INBOX/cur: Permission denied; vault.db records 2 files "
+        "under it, not checked and not counted as missing",
+        "The vault bin holds 0 entries, 0 bytes, left out of the check above:",
+        "  not in vault.db: .bin/99/stray.eml",
+        "Found 1 problem: 0 missing, 0 changed, 0 not in vault.db, 1 can't be read.",
+        "Found 1 problem in the vault bin: 0 missing, 0 changed, 1 not in vault.db.",
+    ]
+
+
+def test_rebuild_index_stops_at_a_folder_it_cant_read_and_marks_nothing_missing(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """rebuild-index can't tell a file it can't see from one that is gone, so with one folder's
+    cur/ this user may not read, it stops, naming it, as it always has, and changes nothing:
+    none of that folder's rows is marked missing (#218, acceptance criterion 2)."""
+    assert main(["archive", "--account", "work"]) == 0
+    cur = vault_root() / MAILDIR / "work" / "INBOX" / "cur"
+
+    def rows() -> list[tuple]:
+        with closing(open_vault(vault_root()).open_db()) as vault_db:
+            return vault_db.execute("SELECT * FROM messages ORDER BY id").fetchall()
+
+    before = rows()
+    capsys.readouterr()
+
+    with out_of_sight(cur):
+        assert main(["rebuild-index"]) == 1
+
+    assert capsys.readouterr().err == (
+        f"mail-archive: error: [Errno {errno.EACCES}] Permission denied: '{cur}'\n"
+    )
+    assert rows() == before
+    assert main(["doctor"]) == 0
 
 
 def test_doctor_without_a_vault_says_so(capsys: pytest.CaptureFixture[str]) -> None:

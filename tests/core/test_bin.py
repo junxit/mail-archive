@@ -23,7 +23,7 @@ import pytest
 
 from mail_archive.core import bin as vault_bin
 from mail_archive.core import vault as vault_module
-from mail_archive.core.bin import HELD, MOVING, PURGING, RESTORING, BinError, Reason
+from mail_archive.core.bin import HELD, MOVING, PURGING, RESTORING, BinError, Reason, Step
 from mail_archive.core.db import CACHE, connect, transaction
 from mail_archive.core.vault import (
     BIN,
@@ -900,7 +900,8 @@ def test_a_move_whose_file_cant_be_looked_at_is_left_as_it_is(
         found = vault_bin.check(vault, vault_db)  # Counted as a problem, as it is left (#149).
     assert report.purged == [] and vault_bin.entries(vault_db) == [cut]
     assert (found.unsettled, [each for each, _ in found.unreachable]) == ([], [cut])
-    assert vault_bin.check(vault, vault_db).unsettled == [cut]
+    finish = Step.FINISH_MOVE if move == "removal" else Step.FINISH_RESTORE
+    assert vault_bin.check(vault, vault_db).unsettled == [(cut, finish)]
 
     assert vault_bin.recover(vault, vault_db) == [cut]
 
@@ -1741,7 +1742,7 @@ def test_a_cut_short_purge_whose_directory_is_gone_flushes_the_nearest_one_there
         shutil.rmtree(vault.root / BIN / str(cut.id))
         nearest = BIN
     found = vault_bin.check(vault, vault_db)
-    assert (found.unsettled, found.problems) == ([cut], 0)
+    assert (found.unsettled, found.problems) == ([(cut, Step.END_PURGE)], 0)
 
     with flushes(vault, vault_db) as made:
         assert vault_bin.recover(vault, vault_db) == [cut]
@@ -1802,7 +1803,7 @@ def test_a_purge_whose_delete_cant_be_flushed_is_left_for_the_next_bin_operation
     (left,) = vault_bin.entries(vault_db)
     assert (left.state, place(vault, left.id, left.path)) == (PURGING, "neither")
     found = vault_bin.check(vault, vault_db)
-    assert (found.unsettled, found.missing, found.problems) == ([left], [], 0)
+    assert (found.unsettled, found.missing, found.problems) == ([(left, Step.END_PURGE)], [], 0)
     census = mail_files(vault)
 
     with flushes(vault, vault_db) as made, monkeypatch.context() as patch:
@@ -1851,7 +1852,7 @@ def test_a_restore_cut_short_before_its_folders_directory_was_made_is_settled(
     assert (cut.state, place(vault, cut.id, cut.path)) == (RESTORING, "bin")
     assert not home.parent.is_dir()
     found = vault_bin.check(vault, vault_db)
-    assert (found.unsettled, found.problems) == ([cut], 0)
+    assert (found.unsettled, found.problems) == ([(cut, Step.UNDO_RESTORE)], 0)
 
     with flushes(vault, vault_db) as made:
         assert vault_bin.recover(vault, vault_db) == [cut]
@@ -2384,7 +2385,10 @@ def test_a_fifo_named_bin_holds_up_no_recovery(
     found = at_once(on_its_own(vault, lambda db: vault_bin.check(vault, db)), fifo)
     settled = at_once(on_its_own(vault, lambda db: vault_bin.recover(vault, db)), fifo)
 
-    assert (found.unsettled, found.problems) == ([cut], 0)  # The next bin operation settles it.
+    assert (found.unsettled, found.problems) == (
+        [(cut, Step.END_PURGE)],
+        0,
+    )  # The next one ends it.
     assert settled == [cut] and vault_bin.entries(vault_db) == []
     assert stat.S_ISFIFO(fifo.lstat().st_mode)
 
@@ -2590,9 +2594,9 @@ def test_check_takes_a_file_a_disk_lists_decomposed_for_its_entrys(
     entry = vault_bin.remove(vault, vault_db, row, now=NOW)
     walk = os.walk
 
-    def decomposing(top: Path) -> Iterator[tuple[str, list[str], list[str]]]:
+    def decomposing(top: Path, **options: object) -> Iterator[tuple[str, list[str], list[str]]]:
         """Walk as such a disk lists the names, decomposed."""
-        for walked, directories, files in walk(top):
+        for walked, directories, files in walk(top, **options):
             below = unicodedata.normalize("NFD", Path(walked).relative_to(vault.root).as_posix())
             spelled = [unicodedata.normalize("NFD", file) for file in files]
             yield str(vault.root / below), directories, spelled
@@ -2726,7 +2730,11 @@ def test_check_counts_an_entry_whose_place_cant_be_looked_at(
     assert found.problems == 1
     assert vault_db.total_changes == changes and vault_bin.entries(vault_db) == [entry]
     again = vault_bin.check(vault, vault_db)
-    assert (again.unsettled, again.unreachable) == ([] if state == HELD else [entry], [])
+    settles = {MOVING: Step.FINISH_MOVE, RESTORING: Step.FINISH_RESTORE, PURGING: Step.HOLD_BACK}
+    assert (again.unsettled, again.unreachable) == (
+        [] if state == HELD else [(entry, settles[state])],
+        [],
+    )
     assert again.problems == 0
 
 
@@ -2749,6 +2757,28 @@ def cut_short_copy(
     if not whole:
         (vault.root / cut.location).write_bytes(note(4)[:10])
     return cut
+
+
+def taken(cut: vault_bin.Entry, after: vault_bin.Entry | None) -> Step:
+    """Tell the step a recovery took with an entry a crash left unsettled by what it was doing,
+    and what is left of it: held in the bin, or gone from it (#218).
+
+    Args:
+        cut: The entry as the crash left it.
+        after: The entry once the recovery settled it, or None once it left the bin.
+    """
+    if after is None:  # Finished out of the bin, undone before it was in, ended or cleared.
+        if cut.state == PURGING:
+            return Step.END_PURGE
+        if cut.state == RESTORING:
+            return Step.FINISH_RESTORE
+        return Step.CLEAR_COPY if cut.written else Step.UNDO_MOVE
+    assert after.state == HELD
+    if cut.state == PURGING:
+        return Step.HOLD_BACK
+    if cut.state == RESTORING:
+        return Step.UNDO_RESTORE
+    return Step.KEEP_COPY if cut.written else Step.FINISH_MOVE
 
 
 @pytest.mark.parametrize("mode", [0o000, 0o300], ids=["unsearchable", "unreadable"])
@@ -2779,10 +2809,11 @@ def test_check_says_an_entry_cant_be_looked_at_just_when_recovery_leaves_it(
     """An oracle: whatever move, purge or copy a crash cut short, and whichever cur/ of its this
     user may not search, or may search but not read, check() counts the entry as one that can't
     be looked at exactly when the recovery of the next bin operation leaves it as it is, and
-    lists it as unsettled, no problem, when that recovery settles it (#149). A purge held back,
-    and a removal undone before its rename, flush nothing, so a cur/ that can't be read doesn't
-    stop them; a purge, or a copy's clearing, cut short after its delete flushes the bin's cur/
-    it deleted from first (#201); a purge and a copy need nothing of the vault's folder."""
+    lists it as unsettled, no problem, when that recovery settles it (#149), with the step that
+    recovery takes, as what is left of the entry shows (#218). A purge held back, and a removal
+    undone before its rename, flush nothing, so a cur/ that can't be read doesn't stop them; a
+    purge, or a copy's clearing, cut short after its delete flushes the bin's cur/ it deleted
+    from first (#201); a purge and a copy need nothing of the vault's folder."""
     row = message_rows(vault_db)[0]
     if move.startswith("purge"):
         cut = cut_short_purge(monkeypatch, vault, vault_db, row)
@@ -2800,11 +2831,17 @@ def test_check_says_an_entry_cant_be_looked_at_just_when_recovery_leaves_it(
 
     if settled:
         assert settled == [cut]
-        assert (found.unsettled, found.unreachable, found.problems) == ([cut], [], 0)
+        step = taken(cut, vault_bin.entry(vault_db, cut.id))
+        assert (found.unsettled, found.unreachable) == ([(cut, step)], [])
     else:
         assert vault_bin.entries(vault_db) == [cut]
-        assert found.unsettled == [] and found.problems == 1
+        assert found.unsettled == []
         assert [each for each, _ in found.unreachable] == [cut]
+    # A cur/ of the bin's that can't be listed hides whether a stray is in it: one problem of its
+    # own, unless the line of an entry that can't be looked at for it names it already (#218).
+    listed = f"{directory.relative_to(vault.root).as_posix()}: Permission denied"
+    assert found.unreadable == ([listed] if where == "bin" and settled else [])
+    assert found.problems == len(found.unreachable) + len(found.unreadable)
     # Which of the cases recovery settles, so that the oracle is seen to cover both outcomes.
     expected = {
         ("purge", "vault"): True,
@@ -2870,6 +2907,20 @@ def test_a_held_entry_whose_bytes_cant_be_read_cant_be_looked_at(
     assert (found.missing, found.changed, found.problems) == ([], [], 2)
 
 
+@contextlib.contextmanager
+def tripwires(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Make every call that could change the vault or vault.db a tripwire, meanwhile: settling,
+    flushing, moving, deleting, making a directory, and any transaction."""
+    with monkeypatch.context() as patch:
+        for name in ("transaction", "fsync_directory", "full_fsync", "_make_directories"):
+            patch.setattr(vault_bin, name, crash)
+        for name in ("_delete", "_prune", "_forget", "_discard", "_end_put", "_end_restore"):
+            patch.setattr(vault_bin, name, crash)
+        for name in ("rename", "replace", "unlink", "rmdir", "link", "mkdir"):
+            patch.setattr(vault_bin.os, name, crash)
+        yield
+
+
 def test_check_settles_flushes_moves_and_deletes_nothing(
     monkeypatch: pytest.MonkeyPatch,
     archived: FakeImapServer,
@@ -2887,16 +2938,11 @@ def test_check_settles_flushes_moves_and_deletes_nothing(
     census, before = mail_files(vault), vault_bin.entries(vault_db)
     changes = vault_db.total_changes
 
-    with out_of_sight(vault.root / BIN / str(restoring.id)), monkeypatch.context() as patch:
-        for name in ("transaction", "fsync_directory", "full_fsync", "_make_directories"):
-            patch.setattr(vault_bin, name, crash)
-        for name in ("_delete", "_prune", "_forget", "_discard", "_end_put", "_end_restore"):
-            patch.setattr(vault_bin, name, crash)
-        for name in ("rename", "replace", "unlink", "rmdir", "link", "mkdir"):
-            patch.setattr(vault_bin.os, name, crash)
+    with out_of_sight(vault.root / BIN / str(restoring.id)), tripwires(monkeypatch):
         found = vault_bin.check(vault, vault_db)
 
-    assert (found.unsettled, [each for each, _ in found.unreachable]) == ([moving], [restoring])
+    unreachable = [each for each, _ in found.unreachable]
+    assert (found.unsettled, unreachable) == ([(moving, Step.FINISH_MOVE)], [restoring])
     assert found.missing == found.changed == [] and held in found.entries
     assert vault_db.total_changes == changes and vault_bin.entries(vault_db) == before
     assert mail_files(vault) == census
@@ -2938,6 +2984,176 @@ def test_restore_refuses_an_entry_that_cant_be_looked_at_and_says_why(
     assert vault_bin.entries(vault_db) == [cut]
     assert mail_files(vault) == census
     assert rows(vault_db, "SELECT * FROM messages") == before
+
+
+# --- What the next bin operation does with each entry (#218) ---------------------------------
+
+
+def record_again(vault_db: sqlite3.Connection, entry: vault_bin.Entry) -> None:
+    """Record an entry's message in vault.db again, under a new id, as archiving it again
+    would."""
+    assert entry.message is not None
+    values = {name: value for name, value in entry.message.items() if name != "id"}
+    columns = ", ".join(f'"{name}"' for name in values)
+    marks = ", ".join("?" for _ in values)
+    with transaction(vault_db):
+        vault_db.execute(
+            f"INSERT INTO messages ({columns}) VALUES ({marks})",  # noqa: S608 - its columns
+            tuple(values.values()),
+        )
+
+
+def left_as_it_is(
+    monkeypatch: pytest.MonkeyPatch,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    message_row: int,
+    why: str,
+) -> vault_bin.Entry:
+    """Leave a removal or a restore of a row's file between its two transactions, as a crash
+    would, so that recovery leaves it as it is: with its file in the bin and at its path both
+    (``both``), a restore's file back at its path with other bytes (``other-bytes``), or a
+    restore's message that vault.db records again (``recorded-again``).
+
+    Returns:
+        Its entry, as the crash left it.
+    """
+    cut = cut_short(
+        monkeypatch, vault, vault_db, message_row, "removal" if why == "both" else "restore"
+    )
+    home = vault.root / cut.path
+    if why == "both":  # A copy put back by hand, the bin's still there.
+        shutil.copy2(vault.root / cut.location, home)
+    elif why == "other-bytes":
+        home.write_bytes(note(9))
+    else:
+        record_again(vault_db, cut)
+    return cut
+
+
+def on_disk(vault: Vault) -> dict[str, tuple[int, int, int, bytes | None]]:
+    """Take in every file and directory under the vault but vault.db's own: its inode, size and
+    modification time, and a file's bytes."""
+    found = {}
+    for path in sorted(vault.root.rglob("*")):
+        if path.name.startswith(vault_module.DB_FILE):
+            continue
+        seen = path.lstat()
+        data = path.read_bytes() if stat.S_ISREG(seen.st_mode) else None
+        found[path.relative_to(vault.root).as_posix()] = (
+            seen.st_ino,
+            seen.st_size,
+            seen.st_mtime_ns,
+            data,
+        )
+    return found
+
+
+#: What recovery does with the entry each case of the oracle below leaves, so that the oracle
+#: is seen to cover every step.
+RECOVERY_DOES = {
+    "removal-before": Step.UNDO_MOVE,
+    "removal": Step.FINISH_MOVE,
+    "restore-before": Step.UNDO_RESTORE,
+    "restore": Step.FINISH_RESTORE,
+    "purge": Step.HOLD_BACK,
+    "purge-deleted": Step.END_PURGE,
+    "copy": Step.KEEP_COPY,
+    "copy-partial": Step.CLEAR_COPY,
+    "both": Step.LEAVE_BOTH,
+    "other-bytes": Step.LEAVE_OTHER_BYTES,
+    "recorded-again": Step.LEAVE_RECORDED,
+}
+
+#: What recovery logs as it leaves an entry as it is, for each reason (_settle()).
+LEAVING = {
+    "is in the bin and at its path both": Step.LEAVE_BOTH,
+    "the file at its path has other bytes": Step.LEAVE_OTHER_BYTES,
+    "vault.db records its file again": Step.LEAVE_RECORDED,
+}
+
+
+@pytest.mark.parametrize("case", list(RECOVERY_DOES))
+def test_check_says_what_the_next_bin_operation_does_with_each_entry(
+    case: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """An oracle (#218): whatever a crash cut short, check() says what the recovery of the next
+    bin operation does with the entry. One it settles is unsettled, no problem, with the step
+    it takes, as what is left of the entry shows; one it leaves as it is, as it logs why, is
+    left, with that why, which counts as a problem. check() only reads: every call that could
+    change the vault or vault.db is a tripwire meanwhile, and afterwards every file and
+    directory, each one's inode, size, modification time and bytes, and vault.db, are as they
+    were."""
+    row = message_rows(vault_db)[0]
+    if case.startswith("purge"):
+        cut = cut_short_purge(monkeypatch, vault, vault_db, row)
+        if case == "purge-deleted":  # Cut short just after the delete, before its flush.
+            (vault.root / cut.location).unlink()
+    elif case.startswith("copy"):
+        cut = cut_short_copy(monkeypatch, vault, vault_db, whole=case == "copy")
+    elif case in ("both", "other-bytes", "recorded-again"):
+        cut = left_as_it_is(monkeypatch, vault, vault_db, row, case)
+    else:
+        cut = cut_short(monkeypatch, vault, vault_db, row, case)
+    before, records = on_disk(vault), rows(vault_db, "SELECT * FROM messages")
+    changes = vault_db.total_changes
+
+    with tripwires(monkeypatch):
+        found = vault_bin.check(vault, vault_db)
+
+    assert on_disk(vault) == before and vault_db.total_changes == changes
+    assert rows(vault_db, "SELECT * FROM messages") == records
+    assert vault_bin.entries(vault_db) == [cut]
+    with caplog.at_level("WARNING", logger=vault_bin.__name__):
+        settled = vault_bin.recover(vault, vault_db)
+    if settled:
+        assert settled == [cut]
+        step = taken(cut, vault_bin.entry(vault_db, cut.id))
+        assert (found.unsettled, found.left, found.problems) == ([(cut, step)], [], 0)
+    else:
+        assert vault_bin.entries(vault_db) == [cut]
+        (step,) = [step for saying, step in LEAVING.items() if saying in caplog.text]
+        assert (found.unsettled, found.left, found.problems) == ([], [(cut, step)], 1)
+    assert found.unreachable == []
+    assert step is RECOVERY_DOES[case]
+    assert set(RECOVERY_DOES.values()) == set(Step)
+
+
+@pytest.mark.parametrize("where", ["stray", "listing", "entry", "bin"])
+def test_check_counts_a_directory_in_the_bin_it_cant_read_once(
+    where: str,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A directory under .bin/ that can't be listed hides whether a stray is in it, so check()
+    names it, with why, and counts it as a problem of the bin's (#218): one with a stray in it
+    that no entry names, at mode 0000, as #193's review probed (``stray``); an entry's own
+    directory that can be searched but not listed, so its entry can still be looked at
+    (``listing``); and .bin/ itself, which hides every entry's place too (``bin``). An entry's
+    own directory that can't be searched either makes its entry one that can't be looked at,
+    whose line names it: that one isn't counted again (``entry``)."""
+    entry = vault_bin.remove(vault, vault_db, message_rows(vault_db)[0], now=NOW)
+    if where == "stray":
+        directory = vault.root / BIN / "99"
+        directory.mkdir()
+        (directory / "stray.eml").write_bytes(note(8))
+    else:
+        directory = vault.root / BIN if where == "bin" else vault.root / BIN / str(entry.id)
+
+    with out_of_sight(directory, 0o300 if where == "listing" else 0o000):
+        found = vault_bin.check(vault, vault_db)
+
+    named = f"{directory.relative_to(vault.root).as_posix()}: Permission denied"
+    unreachable = [each for each, _ in found.unreachable]
+    assert found.unreadable == ([] if where == "entry" else [named])
+    assert unreachable == ([entry] if where in ("entry", "bin") else [])
+    assert found.strays == [] and found.problems == (2 if where == "bin" else 1)
 
 
 def test_rebuild_index_leaves_the_bin_alone(

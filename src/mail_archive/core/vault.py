@@ -69,7 +69,7 @@ import string
 import time
 import tomllib
 import unicodedata
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -3176,6 +3176,32 @@ class _Found:
     name: FileName | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _Unlisted:
+    """A directory under ``Maildir/`` that :func:`_scan` couldn't list, so nothing below it was
+    seen (#218).
+
+    Attributes:
+        kind: ``"maildir"``, ``Maildir/`` itself; ``"folder"``, an account's directory or a
+            folder's, which hides that folder's files and its subfolders'; ``"cur"``, a folder's
+            ``cur/``, which hides that folder's files alone; or ``"other"``, anything else, as
+            ``new/``, ``tmp/`` or a directory the vault doesn't make, which hides none of the
+            files ``vault.db`` records.
+        relative: Its path under the vault's directory, with ``/`` between levels.
+        error: Why it couldn't be listed.
+        account: The account id, for an account's directory, a folder's, or one of a folder's
+            ``cur/``, ``new/`` and ``tmp/``.
+        components: The folder's directory names, under the account's: none for the account's
+            own directory.
+    """
+
+    kind: str
+    relative: str
+    error: OSError
+    account: str = ""
+    components: tuple[str, ...] = ()
+
+
 @dataclass(slots=True)
 class _Scan:
     """What :func:`_scan` found under ``Maildir/``.
@@ -3184,10 +3210,12 @@ class _Scan:
         files: Every file, in name order, hidden ones left out.
         directories: Every folder directory: what its names, under the account's directory,
             decode to, by account and those names.
+        unlisted: Every directory it couldn't list, in the order it met them.
     """
 
     files: list[_Found] = field(default_factory=list)
     directories: dict[tuple[str, tuple[str, ...]], tuple[str, ...]] = field(default_factory=dict)
+    unlisted: list[_Unlisted] = field(default_factory=list)
 
 
 def _scan(vault: Vault) -> _Scan:
@@ -3196,7 +3224,8 @@ def _scan(vault: Vault) -> _Scan:
     Hidden files and directories, whose names start with ``.``, are not messages in Maildir,
     and macOS makes some of its own, such as ``.DS_Store``, and ``._`` files on exFAT. A
     symbolic link is never followed: it isn't the vault's, as the writer never writes through
-    one.
+    one. A directory it can't list, as one this user may not read, is noted with why, and the
+    walk goes on past it (#218): nothing below it is seen, so its files can't be told missing.
 
     Args:
         vault: The vault.
@@ -3209,8 +3238,11 @@ def _scan(vault: Vault) -> _Scan:
         scan.files.append(_Found("other", vault.maildir, MAILDIR))
         return scan
     try:
-        entries = sorted(os.scandir(vault.maildir), key=lambda entry: entry.name)
+        entries = _listing(vault.maildir)
     except FileNotFoundError:
+        return scan
+    except OSError as error:
+        scan.unlisted.append(_Unlisted("maildir", MAILDIR, error))
         return scan
     for entry in entries:
         if entry.name.startswith("."):
@@ -3219,8 +3251,18 @@ def _scan(vault: Vault) -> _Scan:
         if entry.is_dir(follow_symlinks=False) and _ACCOUNT_ID.fullmatch(entry.name):
             _scan_folder(vault, scan, entry.name, path, (), ())
         else:
-            scan.files.extend(_others(vault, path))
+            _others(vault, scan, path)
     return scan
+
+
+def _listing(directory: Path) -> list[os.DirEntry[str]]:
+    """List a directory in name order, closing it whatever happens.
+
+    Raises:
+        OSError: If it can't be listed.
+    """
+    with os.scandir(directory) as found:
+        return sorted(found, key=lambda entry: entry.name)
 
 
 def _scan_folder(
@@ -3241,19 +3283,25 @@ def _scan_folder(
         components: Its folder's directory names, under the account's; none for the account's.
         segments: What they decode to.
     """
-    for entry in sorted(os.scandir(directory), key=lambda entry: entry.name):
+    try:
+        entries = _listing(directory)
+    except OSError as error:
+        relative = directory.relative_to(vault.root).as_posix()
+        scan.unlisted.append(_Unlisted("folder", relative, error, account, components))
+        return
+    for entry in entries:
         if entry.name.startswith("."):
             continue
         path = Path(entry.path)
         if not entry.is_dir(follow_symlinks=False):
-            scan.files.extend(_others(vault, path))
+            _others(vault, scan, path)
         elif components and entry.name in _MAILDIR_SUBDIRECTORIES:
-            scan.files.extend(_scan_maildir(vault, account, path, components))
+            _scan_maildir(vault, scan, account, path, components)
         else:
             try:
                 segment = decode_segment(entry.name)
             except ValueError:
-                scan.files.extend(_others(vault, path))
+                _others(vault, scan, path)
                 continue
             below = (*components, entry.name)
             scan.directories[(account, below)] = (*segments, segment)
@@ -3262,55 +3310,65 @@ def _scan_folder(
 
 def _scan_maildir(
     vault: Vault,
+    scan: _Scan,
     account: str,
     directory: Path,
     components: tuple[str, ...],
-) -> Iterator[_Found]:
-    """Classify the files in a folder's ``cur/``, ``new/`` or ``tmp/``.
+) -> None:
+    """Classify the files in a folder's ``cur/``, ``new/`` or ``tmp/``, and anything below it
+    as ``"other"``.
 
     Args:
         vault: The vault.
+        scan: Where to note what it finds.
         account: The account id.
         directory: The ``cur/``, ``new/`` or ``tmp/``.
         components: The folder's directory names.
-
-    Yields:
-        Each file in it, and anything below it as ``"other"``.
     """
-    for entry in sorted(os.scandir(directory), key=lambda entry: entry.name):
+    try:
+        entries = _listing(directory)
+    except OSError as error:
+        kind = "cur" if directory.name == "cur" else "other"  # new/ and tmp/ hold no record's.
+        relative = directory.relative_to(vault.root).as_posix()
+        scan.unlisted.append(_Unlisted(kind, relative, error, account, components))
+        return
+    for entry in entries:
         if entry.name.startswith("."):
             continue
         path = Path(entry.path)
         relative = path.relative_to(vault.root).as_posix()
         if not entry.is_file(follow_symlinks=False):
-            yield from _others(vault, path)
+            _others(vault, scan, path)
         elif directory.name == "tmp":
-            yield _Found("temporary", path, relative)
+            scan.files.append(_Found("temporary", path, relative))
         elif directory.name == "cur" and (name := parse_file_name(entry.name)) is not None:
-            yield _Found("message", path, relative, account, components, name)
+            scan.files.append(_Found("message", path, relative, account, components, name))
         else:
-            yield _Found("other", path, relative)
+            scan.files.append(_Found("other", path, relative))
 
 
-def _others(vault: Vault, path: Path) -> Iterator[_Found]:
-    """Yield a file, or every file below a directory, as not the vault's.
+def _others(vault: Vault, scan: _Scan, path: Path) -> None:
+    """Note a file, or every file below a directory, as not the vault's: each as ``"other"``,
+    leaving out hidden ones; and each directory below it that can't be listed.
 
     Args:
         vault: The vault.
+        scan: Where to note what it finds.
         path: The file or directory.
-
-    Yields:
-        Each file, as ``"other"``, leaving out hidden ones.
     """
     if not path.is_dir() or path.is_symlink():
-        yield _Found("other", path, path.relative_to(vault.root).as_posix())
+        scan.files.append(_Found("other", path, path.relative_to(vault.root).as_posix()))
         return
-    for top, directories, files in os.walk(path):
+    unlisted: list[OSError] = []
+    for top, directories, files in os.walk(path, onerror=unlisted.append):
         directories[:] = sorted(name for name in directories if not name.startswith("."))
         for name in sorted(files):
             if not name.startswith("."):
                 file = Path(top) / name
-                yield _Found("other", file, file.relative_to(vault.root).as_posix())
+                scan.files.append(_Found("other", file, file.relative_to(vault.root).as_posix()))
+    for error in unlisted:  # os.walk() names the directory it couldn't list.
+        where = path if error.filename is None else Path(os.fsdecode(error.filename))
+        scan.unlisted.append(_Unlisted("other", where.relative_to(vault.root).as_posix(), error))
 
 
 def _nfd(text: str) -> str:
@@ -3499,6 +3557,10 @@ class DoctorReport:
         temporary: Files that interrupted writes left in a folder's ``tmp/``. They are harmless,
             and the next archive of that folder removes them, unless ``cur/`` holds a file of
             the same name.
+        unreadable: Directories it couldn't list, and files it couldn't read, by path: each
+            with the system's reason, and how many files ``vault.db`` records under it, none for
+            a file. Those files can't be told missing or changed, so they are neither checked
+            nor counted as missing (#218).
     """
 
     files: int = 0
@@ -3508,11 +3570,19 @@ class DoctorReport:
     orphans: list[str] = field(default_factory=list)
     renamed: list[tuple[str, str]] = field(default_factory=list)
     temporary: list[str] = field(default_factory=list)
+    unreadable: list[tuple[str, str, int]] = field(default_factory=list)
 
     @property
     def problems(self) -> int:
-        """How many missing, changed and orphan files, and renamed directories, there are."""
-        return len(self.missing) + len(self.changed) + len(self.orphans) + len(self.renamed)
+        """How many missing, changed, orphan and unreadable files, and renamed and unreadable
+        directories, there are."""
+        return (
+            len(self.missing)
+            + len(self.changed)
+            + len(self.orphans)
+            + len(self.renamed)
+            + len(self.unreadable)
+        )
 
 
 def doctor(
@@ -3530,16 +3600,17 @@ def doctor(
     nothing in the vault changes. The caller holds :func:`vault_lock`, so that
     an archive under way can't make a file look stray before its row is written.
 
+    A directory it can't list, or a file it can't read, as one this user may not read, is noted
+    with why, and the check goes on (#218). The files ``vault.db`` records under a directory it
+    couldn't list are counted with it: they can't be told missing, so they never are.
+
     Args:
         vault: The vault.
         connection: ``vault.db``.
-        progress: Called after each file is hashed.
+        progress: Called after each file is hashed, or found unreadable.
 
     Returns:
         What it found.
-
-    Raises:
-        OSError: If a directory can't be read.
     """
     scan = _scan(vault)
     rows = _folder_rows(connection)
@@ -3562,28 +3633,94 @@ def doctor(
     keyed = [(entry, _file_key(matching, entry)) for entry in scan.files]
     hashable = sum(1 for _, key in keyed if key in recorded)
     seen: set[tuple[int, str]] = set()
+    done = 0
     for entry, key in keyed:
         if entry.kind == "temporary":
             report.temporary.append(entry.relative)
         elif key is None or key not in recorded:
             report.orphans.append(entry.relative)
         else:
-            seen.add(key)
-            report.files += 1
-            report.bytes += entry.path.stat().st_size
-            if sha256_file(entry.path) != recorded[key]:
-                report.changed.append(entry.relative)
+            seen.add(key)  # On the disk, whether or not it can be read: never missing.
+            done += 1
+            try:
+                size = entry.path.stat().st_size
+                digest = sha256_file(entry.path)
+            except OSError as error:
+                report.unreadable.append((entry.relative, error.strerror or str(error), 0))
+            else:
+                report.files += 1
+                report.bytes += size
+                if digest != recorded[key]:
+                    report.changed.append(entry.relative)
             if progress is not None:
-                progress(Checked(report.files, hashable))
-    report.missing = sorted(
-        f"{MAILDIR}/{account}/{path}/cur/{file_name}"
-        for folder_id, account, path, file_name in connection.execute(
-            "SELECT m.folder_id, m.account, f.path, m.file_name FROM messages m "
-            "JOIN folders f ON f.id = m.folder_id"
-        )
-        if (folder_id, file_name) not in seen
-    )
+                progress(Checked(done, hashable))
+    hidden = _hidden(rows, matching, scan)
+    unchecked: Counter[str] = Counter()
+    for folder_id, account, path, file_name in connection.execute(
+        "SELECT m.folder_id, m.account, f.path, m.file_name FROM messages m "
+        "JOIN folders f ON f.id = m.folder_id"
+    ):
+        if (folder_id, file_name) in seen:
+            continue
+        if folder_id in hidden:
+            unchecked[hidden[folder_id]] += 1
+        else:
+            report.missing.append(f"{MAILDIR}/{account}/{path}/cur/{file_name}")
+    report.missing.sort()
+    for unlisted in scan.unlisted:
+        why = unlisted.error.strerror or str(unlisted.error)
+        report.unreadable.append((unlisted.relative, why, unchecked[unlisted.relative]))
+    report.unreadable.sort()
     return report
+
+
+def _hidden(rows: list[_FolderRow], matching: _Matching, scan: _Scan) -> dict[int, str]:
+    """Find the folders whose files a directory that :func:`_scan` couldn't list hides (#218).
+
+    A folder's files are hidden by its directory's ``cur/``, by its directory, by a folder's
+    above it, by its account's or by ``Maildir/``: by whichever of those couldn't be listed, as
+    nothing below one that couldn't be is seen. Its directory is the one :func:`_match_folders`
+    matched it to; a folder whose directory wasn't found, below a directory that was listed,
+    isn't hidden, so its files are missing.
+
+    Args:
+        rows: The folder rows.
+        matching: Which directory each row was matched to.
+        scan: What is on disk, and what couldn't be listed.
+
+    Returns:
+        The path of the directory that hides each such folder's files, by its row's id.
+    """
+    maildir = next((each.relative for each in scan.unlisted if each.kind == "maildir"), None)
+    unlisted = {
+        (each.kind, each.account, each.components): each.relative
+        for each in scan.unlisted
+        if each.kind in ("folder", "cur")
+    }
+    places = {row.id: place for place, row in matching.rows.items()}
+    by_id = {row.id: row for row in rows}
+    within: dict[int, str | None] = {}
+
+    def hides(row: _FolderRow) -> str | None:
+        """Find the directory that hides everything in the row's directory, if one does."""
+        if row.id not in within:
+            within[row.id] = None  # Rows that loop, as only a hand-edited vault.db's could.
+            place = places.get(row.id)
+            if place is not None:  # Its directory was seen, so each one above it was listed.
+                within[row.id] = unlisted.get(("folder", *place))
+            elif row.parent_id is None:
+                within[row.id] = unlisted.get(("folder", row.account, ())) or maildir
+            elif (parent := by_id.get(row.parent_id)) is not None:
+                within[row.id] = hides(parent)
+        return within[row.id]
+
+    hidden = {}
+    for row in rows:
+        place = places.get(row.id)
+        found = hides(row) or (None if place is None else unlisted.get(("cur", *place)))
+        if found is not None:
+            hidden[row.id] = found
+    return hidden
 
 
 def _file_key(matching: _Matching, entry: _Found) -> tuple[int, str] | None:
@@ -3715,6 +3852,10 @@ def rebuild_index(
     The files themselves are never touched, and the job journal is left alone. The caller
     holds :func:`vault_lock`.
 
+    A directory under ``Maildir/`` that can't be listed stops it before anything changes, as
+    it always has: what is under it can't be told missing, and a row marked missing is no copy,
+    so the next archive would fetch the message again (#218).
+
     Args:
         vault: The vault, opened with ``rebuilding=True`` if ``vault.db`` was lost.
         connection: ``vault.db``.
@@ -3725,10 +3866,13 @@ def rebuild_index(
         What it did.
 
     Raises:
-        OSError: If a directory or file can't be read.
+        OSError: If a directory or file can't be read: the first directory that couldn't be
+            listed, or the file.
     """
     report = RebuildReport()
     scan = _scan(vault)
+    if scan.unlisted:
+        raise scan.unlisted[0].error
     messages = [entry for entry in scan.files if entry.kind == "message"]
     report.skipped = [entry.relative for entry in scan.files if entry.kind == "other"]
     hashed: list[tuple[_Found, str, int, str | None, int]] = []
