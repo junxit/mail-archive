@@ -2,5 +2,7 @@
 - Changed: `R` in the thread view removes every message of the conversation, as `e` archives it, rather than only the current card's message (#129)
 - Added: the question counts the files that go, the messages passed over or in Trash, and the last copies, which a second question counts by why (#129)
 - Added: files removed together keep none of each other's messages, so two of the same bytes are the last copy, and take the second question (#129)
-- Fixed: a removal of several files that stops partway names each file removed, with its vault bin entry, and each not removed, with why (#129)
+- Fixed: a removal of several files that stops partway names each file removed, with its vault bin entry, where it stopped and why, and what it didn't try (#129)
 - Added: `ctrl+x` stops a removal of several messages between messages; what went stays in the vault bin, and the note says what didn't (#129)
+- Added: a removal of several messages reads each one's plan again just before its files move, and stops there if a sync has changed it since its question (#129)
+- Changed: a removal deselects the messages it takes, and the list drops a selected message whose row is gone each time it reads its mail again (#129)

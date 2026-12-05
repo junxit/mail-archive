@@ -25,9 +25,12 @@ user to ask again (#147).
 
 **One file at a time** (#129). The files go to the vault bin one at a time, each entry kept as
 it is made; a job asked to stop, as ``ctrl+x`` and the app's exit ask, starts no other message.
-A removal that stops partway, at a file that can't be moved or as it was asked to, leaves what
-went in the vault bin there, and its note names the files removed, with their entries, and
-those not removed, with why.
+A sync writes the header cache without the vault's lock, so a plan can change while files
+move: before each message after the first, the job reads its plan again, the files still to go
+counted as leaving, and stops there if it has changed since its question (#300's review). A
+removal that stops partway, at a file that can't be moved, at a plan that changed, or as it was
+asked to, leaves what went in the vault bin there, and its note names the files removed, with
+their entries, where it stopped and why, and the files it didn't try.
 
 **The bin screen** (``g b``, and in the command palette) shows what the bin holds
 (:mod:`~mail_archive.tui.screens.bin`). :func:`read_bin` reads it on a thread worker, taking no
@@ -59,6 +62,7 @@ removal held back too, since the entry's row says so (#180).
 """
 
 import logging
+import os
 import sqlite3
 import threading
 import time
@@ -74,7 +78,7 @@ from mail_archive.core import bin as vault_bin
 from mail_archive.core.bin import BinError
 from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError
 from mail_archive.core.db import connect as connect_database
-from mail_archive.core.listing import Row
+from mail_archive.core.listing import VAULT, Row
 from mail_archive.core.removal import Loss, RemovalPlan, VaultFile, plan_removals
 from mail_archive.core.state import Place, attach_vault
 from mail_archive.core.sync import LOCK_DIR
@@ -211,6 +215,27 @@ class _Changed(Exception):
         self.finished = finished
 
 
+@dataclass(frozen=True, slots=True)
+class _Failed:
+    """The file a removal's job stopped at, as its move failed.
+
+    Attributes:
+        file: The file.
+        why: Why its move failed, as a note says it.
+        entry: The vault bin entry its move left, if it left one: its rename may have happened
+            before the error, or its record ended too.
+        left_vault: Whether the file has left the vault for the vault bin all the same: its
+            entry ended, or its file is in the bin and no longer at its path, a move the next
+            vault bin operation finishes (:func:`mail_archive.core.bin.recover`); None when
+            that can't be told.
+    """
+
+    file: VaultFile
+    why: str
+    entry: vault_bin.Entry | None = None
+    left_vault: bool | None = False
+
+
 @dataclass(slots=True)
 class _Done:
     """What a removal's job did, once the plans it read again let it go ahead.
@@ -219,22 +244,24 @@ class _Done:
         removed: Each file in the vault bin, with its entry, in the order the plans hold them:
             those whose cut-short move the recovery finished (#147) first, then those moved.
         finished: How many of them the recovery finished.
-        failed: The file the job stopped at, why, and the entry it left for that file, if it
-            left one, as a move cut short after its rename; None when it stopped at none.
+        failed: The file whose move the job stopped at, if it stopped at one.
+        changed: The files of the message the job stopped before, as its plan, read again just
+            before they would move, had changed since its question; empty when it didn't.
         left: The files it didn't try, once it stopped.
         stopped: Whether it stopped because its job was asked to, between messages.
     """
 
     removed: list[tuple[VaultFile, vault_bin.Entry]] = field(default_factory=list)
     finished: int = 0
-    failed: tuple[VaultFile, str, vault_bin.Entry | None] | None = None
+    failed: _Failed | None = None
+    changed: list[VaultFile] = field(default_factory=list)
     left: list[VaultFile] = field(default_factory=list)
     stopped: bool = False
 
     @property
     def partway(self) -> bool:
         """Whether it stopped with something left that it was confirmed to remove."""
-        return self.failed is not None or bool(self.left)
+        return self.failed is not None or bool(self.changed) or bool(self.left)
 
 
 def refusal(row: Row | None) -> str | None:
@@ -344,11 +371,22 @@ def _said(done: _Done, removal: Removal | Removals) -> tuple[str, Severity]:
         The note, and how it is shown.
     """
     entries = [entry for _, entry in done.removed]
+    if not entries and done.changed:  # Before any file moved; the job checks first, so rare.
+        return _changed(_Changed(1, []), removal), "warning"
     if not entries and done.failed is not None:  # It stopped at its first file.
-        file, why, left = done.failed
+        failed = done.failed
         if isinstance(removal, Removal):
-            return f"{_CANT} {why}", "error"
-        return f"{_CANT_MANY} {_failed(file, why, left)}; nothing was removed.", "error"
+            return f"{_CANT} {failed.why}", "error"
+        said = f"{_CANT_MANY} {_failed(failed)}"
+        if failed.left_vault is False:
+            return f"{said}; nothing was removed.", "error"
+        # The file has left the vault all the same, or may have: that isn't said (#300's review).
+        others = len(done.left)
+        if others == 1:
+            said += ". The other file wasn't tried"
+        elif others:
+            said += f". The other {others:,} files weren't tried"
+        return f"{said}.", "error"
     if done.partway:
         return _partway(done, removal), "warning"
     if isinstance(removal, Removal):
@@ -401,8 +439,9 @@ def _wait_many(entries: list[vault_bin.Entry], removal: Removals, *, one: bool) 
 
 
 def _partway(done: _Done, removal: Removal | Removals) -> str:
-    """Say what a removal that stopped partway did: the files it removed, each with its entry,
-    and those it didn't, with why (#129). What went to the vault bin stays there.
+    """Say what a removal that stopped partway did: the files it removed, each with its entry;
+    where it stopped, and why; and the files it didn't try (#129). What went to the vault bin
+    stays there.
 
     Args:
         done: What it did, at least one file removed.
@@ -412,7 +451,7 @@ def _partway(done: _Done, removal: Removal | Removals) -> str:
         The note.
     """
     removed = done.removed
-    total = len(removed) + (done.failed is not None) + len(done.left)
+    total = len(removed) + (done.failed is not None) + len(done.changed) + len(done.left)
     if isinstance(removal, Removal):
         what = subject(removal.row.subject)
     else:
@@ -424,13 +463,16 @@ def _partway(done: _Done, removal: Removal | Removals) -> str:
         rest = [entry.id for _, entry in removed[FILES_NAMED:]]
         named.append(f"and {len(rest):,} more, as entries {_ids(rest)}")
     said += f" In the vault bin: {'; '.join(named)}."
-    not_removed = []
     if done.failed is not None:
-        not_removed.append(_failed(*done.failed))
+        said += f" Stopped at {_failed(done.failed)}."
+    if done.changed:
+        said += (
+            f" Stopped at {_paths([file.path for file in done.changed])}: what removing its "
+            "message takes changed since you were asked, as after a sync; ask again for what "
+            "wasn't removed."
+        )
     if done.left:
-        paths = _paths([file.path for file in done.left])
-        not_removed.append(paths if done.stopped else f"{paths}, not tried once it stopped")
-    said += f" Not removed: {'; '.join(not_removed)}."
+        said += f" Not tried: {_paths([file.path for file in done.left])}."
     days = count(removal.days, "day")
     shows = f"{removal.bin_key} shows the vault bin, and " if removal.bin_key else ""
     restore = (
@@ -441,23 +483,32 @@ def _partway(done: _Done, removal: Removal | Removals) -> str:
     return f"{said} What went waits in the vault bin for {days}; {shows}{restore}."
 
 
-def _failed(file: VaultFile, why: str, left: vault_bin.Entry | None) -> str:
-    """Name the file a removal stopped at, and why; and the entry its move left, if one: a move
-    cut short after its rename, which the next vault bin operation finishes or undoes by where
-    the file is (:func:`mail_archive.core.bin.recover`).
+def _failed(failed: _Failed) -> str:
+    """Name the file a removal stopped at, and why; and, when its move left an entry, where the
+    file is: in the vault bin, its entry ended or its move finished by the next vault bin
+    operation; or still in the vault, its entry dropped by that operation
+    (:func:`mail_archive.core.bin.recover`).
 
     Returns:
         The words.
     """
-    said = f"{file.path}: {why}"
-    if left is None:
+    said = f"{failed.file.path}: {failed.why}"
+    entry = failed.entry
+    if entry is None:
         return said
-    if left.state == vault_bin.HELD:
-        return f"{said}, though it went to the vault bin as entry {left.id}"
-    return (
-        f"{said}; it is half-moved, as vault bin entry {left.id}, which the next vault bin "
-        "operation finishes or undoes"
-    )
+    if entry.state == vault_bin.HELD:
+        return f"{said}; it went to the vault bin all the same, as entry {entry.id}"
+    if failed.left_vault:
+        return (
+            f"{said}; it left the vault for the vault bin, as entry {entry.id}, whose move the "
+            "next vault bin operation finishes"
+        )
+    if failed.left_vault is False:
+        return (
+            f"{said}; it stays in the vault, and the next vault bin operation drops its entry "
+            f"{entry.id}"
+        )
+    return f"{said}; the next vault bin operation settles its move, as vault bin entry {entry.id}"
 
 
 def _paths(paths: Sequence[str]) -> str:
@@ -516,6 +567,24 @@ def _asked(removal: Removal | Removals) -> tuple[tuple[tuple[int, int], RemovalP
     return removal.plans
 
 
+def taken(removal: Removal | Removals) -> set[tuple[int, int]]:
+    """Name what a removal takes, as the list names messages, ``(kind, id)``: each message it
+    was confirmed to take, and each of their files' vault rows, which the list shows in the
+    Vault scope, and whose ids may be given to other messages once they are gone (#300's
+    review).
+
+    Args:
+        removal: The removal, as confirmed.
+
+    Returns:
+        The keys.
+    """
+    asked = _asked(removal)
+    return {key for key, _ in asked} | {
+        (VAULT, file.row) for _, plan in asked for file in plan.files
+    }
+
+
 def _remove(
     backends: Backends, config: Config, removal: Removal | Removals, stop: threading.Event
 ) -> _Done:
@@ -540,30 +609,33 @@ def _remove(
         closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache,
         vault_lock(backends.data_dir / LOCK_DIR, vault),
         closing(vault.open_db()) as vault_db,
+        # Attached for the whole job, which reads each message's plan again as it goes; no read
+        # stays open while a file moves, so vault.db's writer never waits for it.
+        attach_vault(cache, vault),
     ):
         # Settle first what a crash or an error left mid-move, so that the plans are read again
         # with each file where it is: a twin whose removal that finishes keeps nothing.
         settled = vault_bin.recover(vault, vault_db)
-        with attach_vault(cache, vault):
-            now = plan_removals(cache, [key for key, _ in asked], vault.root)
+        now = plan_removals(cache, [key for key, _ in asked], vault.root)
         finished = _finished(vault_db, settled, [file for _, plan in asked for file in plan.files])
         gone = {file.row for file, _ in finished}
         changed = sum(_differs(now[key], plan, gone) for key, plan in asked)
         if changed:
             raise _Changed(changed, [entry for _, entry in finished])
-        return _move(vault, vault_db, [now[key] for key, _ in asked], finished, stop)
+        return _move(_Mover(vault, vault_db, cache, stop), asked, now, finished)
 
 
 def _differs(now: RemovalPlan | None, asked: RemovalPlan, gone: set[int]) -> bool:
     """Whether a message's plan, read again under the vault's lock, keeps the job from going
-    ahead: other files than it was confirmed to take, but for those whose cut-short move the
-    recovery has just finished, which wait in the vault bin (#147); or a plan for the worse
-    (:func:`_worse`).
+    ahead: other files than it was confirmed to take, but for those no longer in the vault, as
+    those whose cut-short move the recovery has just finished, which wait in the vault bin
+    (#147), and those the job has moved; or a plan for the worse (:func:`_worse`).
 
     Args:
         now: The plan read again, or None when the row is gone.
         asked: The plan as confirmed.
-        gone: The ``messages`` rows of the files the recovery finished moving to the bin.
+        gone: The ``messages`` rows of the files no longer in the vault: those the recovery
+            finished moving to the bin, and those the job has moved there since.
 
     Returns:
         Whether it does.
@@ -574,52 +646,124 @@ def _differs(now: RemovalPlan | None, asked: RemovalPlan, gone: set[int]) -> boo
     return now.files != left or _worse(now, asked)
 
 
+@dataclass(frozen=True, slots=True)
+class _Mover:
+    """What a removal's job moves files with, under the vault's lock.
+
+    Attributes:
+        vault: The vault, whose lock the job holds.
+        vault_db: ``vault.db``.
+        cache: The header cache, with ``vault.db`` attached, which plans are read from.
+        stop: Set when the job is asked to stop.
+    """
+
+    vault: Vault
+    vault_db: sqlite3.Connection
+    cache: sqlite3.Connection
+    stop: threading.Event
+
+
 def _move(
-    vault: Vault,
-    vault_db: sqlite3.Connection,
-    plans: Sequence[RemovalPlan | None],
+    job: _Mover,
+    asked: Sequence[tuple[tuple[int, int], RemovalPlan]],
+    now: Mapping[tuple[int, int], RemovalPlan | None],
     finished: list[tuple[VaultFile, vault_bin.Entry]],
-    stop: threading.Event,
 ) -> _Done:
     """Move each message's files to the vault bin, one at a time, keeping each entry as it is
     made (#129).
 
-    A file that two of them hold (D2) moves once. Between messages, a job asked to stop starts
-    no other. At a file that can't be moved, it stops: what went to the bin stays there.
+    A file that two of them hold (D2) moves once. Before each message after the first, a job
+    asked to stop starts no other, and the message's plan is read again: a sync writes the
+    header cache without the vault's lock, so a plan can change while files move, and one that
+    has changed since its question stops the job there, as the check before the first move
+    does. That read counts every file still to go as leaving, as the question's did, so that no
+    two of them keep each other. At a file that can't be moved, it stops too; whatever stops it,
+    what went to the bin stays there.
 
     Args:
-        vault: The vault, whose lock the caller holds.
-        vault_db: ``vault.db``.
-        plans: Each message's plan, as read again, in order.
+        job: What it moves the files with.
+        asked: Each message, as ``(kind, id)``, with its plan as confirmed, in order.
+        now: Each message's plan, as the job read it again before its first move.
         finished: The files of this removal whose cut-short move the recovery finished, with
             their entries: in the bin already (#147).
-        stop: Set when the job is asked to stop.
 
     Returns:
         What it did.
     """
     done = _Done(removed=list(finished), finished=len(finished))
+    gone = {file.row for file, _ in finished}
     moving: list[list[VaultFile]] = []
     seen: set[int] = set()
-    for plan in plans:
+    for key, _ in asked:
+        plan = now[key]
         mine = [file for file in (plan.files if plan is not None else ()) if file.row not in seen]
         seen.update(file.row for file in mine)
         moving.append(mine)
-    (since,) = vault_db.execute("SELECT coalesce(max(id), 0) FROM bin").fetchone()
-    for index, mine in enumerate(moving):
-        if index and mine and stop.is_set():
+    (since,) = job.vault_db.execute("SELECT coalesce(max(id), 0) FROM bin").fetchone()
+    for index, ((key, plan), mine) in enumerate(zip(asked, moving, strict=True)):
+        if index and mine and job.stop.is_set():
             done.stopped = True
             done.left = [file for rest in moving[index:] for file in rest]
             return done
+        if index and mine:
+            still = [file.row for rest in moving[index:] for file in rest]
+            try:
+                again = plan_removals(job.cache, [key], job.vault.root, leaving=still)[key]
+            except Exception as error:  # Said as where it stopped, with what went before it.
+                done.failed = _Failed(mine[0], _why(error))
+                done.left = mine[1:] + [file for rest in moving[index + 1 :] for file in rest]
+                return done
+            if _differs(again, plan, gone):
+                done.changed = mine
+                done.left = [file for rest in moving[index + 1 :] for file in rest]
+                return done
         for at, file in enumerate(mine):
             try:
-                entry = vault_bin.remove(vault, vault_db, file.row)
+                entry = vault_bin.remove(job.vault, job.vault_db, file.row)
             except Exception as error:  # Each entry made so far is said: noted, not raised.
-                done.failed = (file, _why(error), _left(vault_db, file.row, since))
+                done.failed = _stopped_at(job, file, error, since)
                 done.left = mine[at + 1 :] + [each for rest in moving[index + 1 :] for each in rest]
                 return done
             done.removed.append((file, entry))
+            gone.add(file.row)
     return done
+
+
+def _stopped_at(job: _Mover, file: VaultFile, error: Exception, since: int) -> _Failed:
+    """Say what a file whose move failed left: why, the entry it left, if any, and whether the
+    file has left the vault all the same, by where it is.
+
+    Args:
+        job: What the job moves files with.
+        file: The file.
+        error: What its move raised.
+        since: The newest entry the bin had before the job's first move.
+
+    Returns:
+        The file the job stopped at.
+    """
+    why = _why(error)
+    entry = _left(job.vault_db, file.row, since)
+    if entry is None:
+        return _Failed(file, why)
+    if entry.state == vault_bin.HELD:
+        return _Failed(file, why, entry, left_vault=True)
+    in_bin = _there(job.vault.root / entry.location)
+    at_home = _there(job.vault.root / entry.path)
+    if in_bin is None or at_home is None or in_bin == at_home:
+        return _Failed(file, why, entry, left_vault=None)  # Its recovery decides.
+    return _Failed(file, why, entry, left_vault=in_bin)
+
+
+def _there(path: Path) -> bool | None:
+    """Whether a name is there, without following a link: None when it can't be looked at."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError, NotADirectoryError:
+        return False
+    except OSError:
+        return None
+    return True
 
 
 def _left(vault_db: sqlite3.Connection, row: int, since: int) -> vault_bin.Entry | None:

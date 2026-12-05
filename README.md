@@ -318,11 +318,15 @@ The TUI:
     vault, those whose only server copies are in the server's Trash, and those that are, or may
     be, the last copy, which a second question counts by why. `esc` at either removes nothing.
     If any message's plan has changed for the worse by the time the removal runs, nothing is
-    removed, and it says to ask again. The selection is cleared once the removal starts, as `e`
-    clears it.
-  - **Stopped partway.** Files go to the bin one at a time. If one can't be moved, or `ctrl+x`
-    stops the removal between messages, what went stays in the bin, and the note names the files
-    removed, each with its entry in the bin, and those not removed, with why.
+    removed, and it says to ask again; each message's plan is read again just before its files
+    move, too, and if a sync has changed it meanwhile, the removal stops there. The selection is
+    cleared once the removal starts, as `e` clears it; any removal deselects what it takes, and
+    a selected message whose row is gone, as when another command removed it, is deselected
+    once the list reads its mail again.
+  - **Stopped partway.** Files go to the bin one at a time. If one can't be moved, a message's
+    plan has changed, or `ctrl+x` stops the removal between messages, what went stays in the
+    bin, and the note names the files removed, each with its entry in the bin, where it stopped
+    and why, and the files it didn't try.
 - **The vault bin** (`g b`) lists what left your vault, newest first, with what
   `mail-archive bin list` shows of each entry: its id, when it was removed and why, its size and
   purge date, its path in the vault, and its sender and subject; then what the bin holds in all.
