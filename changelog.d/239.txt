@@ -1,0 +1,3 @@
+- Fixed: q no longer waits up to 30 seconds for an account's watcher that waits its turn to log in behind another login, and that watcher sends no login then (#239)
+- Changed: an archive begun while a login of the account is on its way waits for that login's answer, so a refusal it brings leaves the account out unjournaled (#239)
+- Changed: README.md and docs/PLAN.md (§5.5 step 9 and §5.7) say that q ends a watcher's wait for its turn, and that an archive waits for a login on its way (#239)

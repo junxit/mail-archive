@@ -63,6 +63,13 @@ one, for the watcher or for a sweep that borrows its connection, is refused befo
 (:func:`~mail_archive.core.imap.refuse_writable`): it is closed, the caller gets the
 ``TypeError``, and the watching ends, saying why.
 
+**Stopping.** :meth:`AccountWatcher.stop` ends an ``IDLE`` within a second, closing the
+connection. A login of the watcher's own that waits for its account's turn behind another login
+(:class:`~mail_archive.core.logins.RefusedLogins`, #156) stops waiting at once, and one whose turn
+has come isn't sent, through the :class:`~mail_archive.core.logins.LoginStop` that the caller
+hands both the watcher, as ``login_stop``, and the logins its ``open_session`` makes (#239). A
+login already sent goes on until the server answers it, or it times out.
+
 Typical usage example, on a thread of the caller's:
 
     watcher = AccountWatcher(account.id, partial(open_session, account), data_dir, report)
@@ -91,6 +98,7 @@ from mail_archive.core.imap import (
     ImapSession,
     refuse_writable,
 )
+from mail_archive.core.logins import LoginStop
 from mail_archive.core.models import SelectInfo
 from mail_archive.core.sync import (
     LOCK_DIR,
@@ -235,6 +243,7 @@ class AccountWatcher:
         report: Callable[[LiveEvent], object],
         *,
         no_password: tuple[type[Exception], ...] = (),
+        login_stop: LoginStop | None = None,
         idle_seconds: float = IDLE_SECONDS,
         retry_seconds: float = RETRY_SECONDS,
         first_backoff: float = FIRST_BACKOFF,
@@ -255,6 +264,11 @@ class AccountWatcher:
                 the watcher waits for a sweep's login, as after a refused one (#126), or for
                 :meth:`login_worked` (#221). Any other error but ``ImapError`` ends the
                 watching.
+            login_stop: Set as the watcher is asked to stop, on :meth:`stop`'s thread: the
+                stop that the caller hands the logins ``open_session`` makes, as
+                :meth:`~mail_archive.core.logins.RefusedLogins.log_in` takes it, so that one
+                waiting for its account's turn stops waiting at once, and one not yet sent
+                isn't (#239). None for an ``open_session`` that heeds none.
             idle_seconds: How long one ``IDLE`` lasts.
             retry_seconds: How soon a folder sync that a lock kept out tries again.
             first_backoff: The first wait before reconnecting.
@@ -263,6 +277,7 @@ class AccountWatcher:
         self.account = account
         self._open_session = open_session
         self._no_password = no_password
+        self._login_stop = login_stop
         self._cache_path = data_dir / CACHE_FILE
         self._lock_dir = data_dir / LOCK_DIR
         self._report = report
@@ -292,13 +307,16 @@ class AccountWatcher:
     def stop(self) -> None:
         """Ask the watcher to stop, and close the background connection, from any thread.
 
-        An ``IDLE`` ends within a second, without a ``DONE``; the thread then reports
-        :class:`Ended`.
+        An ``IDLE`` ends within a second, without a ``DONE``; a login of the watcher's own that
+        waits for its account's turn stops waiting at once, through ``login_stop``, and one not
+        yet sent isn't (#239). The thread then reports :class:`Ended`.
         """
         with self._condition:
             self._stopping = True
             session = self._session
             self._condition.notify_all()
+        if self._login_stop is not None:
+            self._login_stop.set()
         if session is not None:
             session.abort()
 
