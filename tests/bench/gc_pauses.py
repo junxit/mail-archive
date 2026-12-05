@@ -126,7 +126,7 @@ def made_server() -> FakeImapServer:
     return server
 
 
-def _no_writes(account: object) -> object:
+def _no_writes(account: object, **_: object) -> object:
     """Refuse a writable session: the benchmark only reads (D9, invariant 7)."""
     raise ImapConnectionError("the GC benchmark has no session that writes")
 

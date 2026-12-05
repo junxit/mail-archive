@@ -121,7 +121,10 @@ unfreezes them as it ends. Nothing read from the mail is frozen, since it can be
 which a frozen collector would never free.
 
 **Seams for what follows.** #9's server writes run as jobs, with
-:meth:`MailArchiveApp.start_job`, and refresh through the same path. The add-account screen's
+:meth:`MailArchiveApp.start_job`, and refresh through the same path. Each is handed
+:attr:`MailArchiveApp.logins`, which it logs in through with the writable opener that only
+:mod:`~mail_archive.tui.writing` names, so not with a password the account's server refused
+(#238). The add-account screen's
 Look up (#34) is a job of the same kind as its test and add, whose progress and result go to
 the screen that asked.
 """
@@ -317,9 +320,9 @@ class MailArchiveApp(App[None]):
         keys: The keys in effect.
         data: The header cache and the vault, read on a thread of their own.
         logins: How the app logs in to its accounts' servers, the reader's connections, the
-            watchers and the syncs alike, so that a password a server refused isn't tried
-            again on its own (#112, #125). The app's, made first, since a run without live
-            updates opens mail and syncs too.
+            watchers and the syncs alike, the archive and the writes too, so that a password a
+            server refused isn't tried again on its own (#112, #125, #151, #238). The app's,
+            made first, since a run without live updates opens mail and syncs too.
         foreground: The foreground IMAP connections, which fetch the mail the reader opens.
         bodies: The On Demand cache, ``bodies/`` in the app data dir, which keeps that mail.
         glyphs: The glyph set.
@@ -1686,6 +1689,7 @@ class MailArchiveApp(App[None]):
             config=self.config,
             stack=self.undo_stack,
             change=change,
+            logins=self.logins,  # So a refused password isn't sent again (#238).
             quiet=quiet,
         )
         self.start_job(Job(writing.KIND, writing.WORDS), body)
@@ -1722,6 +1726,7 @@ class MailArchiveApp(App[None]):
             config=self.config,
             stack=self.undo_stack,
             change=dataclasses.replace(change, target=target),
+            logins=self.logins,
         )
         self._start_write(body)
 
@@ -1759,6 +1764,7 @@ class MailArchiveApp(App[None]):
             config=self.config,
             stack=self.undo_stack,
             change=change,
+            logins=self.logins,
         )
         self._start_write(body)
 
@@ -1797,6 +1803,7 @@ class MailArchiveApp(App[None]):
             stack=self.undo_stack,
             account=account,
             step=step,
+            logins=self.logins,
         )
         self._start_write(body)
 

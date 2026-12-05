@@ -387,8 +387,12 @@ The TUI:
   of a conversation that the refusal held back. Nor does `e`: an account whose login
   was refused is left out of the archive, with nothing saved for it and nothing changed on the
   server, and the archive says the login was refused and which key tries the account again; the
-  other accounts of the same `e` are archived as ever. A login refused as you open a message or
-  archive counts too: from then on, the syncs on their own don't log in to the account either.
+  other accounts of the same `e` are archived as ever. Nor do `U`, `s`, `m`, `#` and `u`: they
+  change nothing, on the server or in your vault, and say the login was refused and that
+  `ctrl+r` tries again; a message you open stays unread on the server meanwhile, without a
+  word, as marking one read says nothing either. A login refused as you open a message, archive
+  or change mail counts too: from then on, the syncs on their own don't log in to the account
+  either.
   A server that says the failure is only for now (`[UNAVAILABLE]`), as when its check of
   logins is down, hasn't refused the login: syncs on their own go on trying it. A notification
   says once, however many tries fail, that the server can't check logins just now, and what it
@@ -398,12 +402,12 @@ The TUI:
   password outside ASCII needs, or that disables `LOGIN` without it, sends nothing. Its
   notification says the server's configuration is in the way, not a wrong password, and what
   the server would have to offer; the status bar says the account can't be logged in to, and
-  opening mail and `e` say so too. Syncs on their own pass it over all the same, and `ctrl+r`
-  tries it again, since a server's configuration can change.
+  opening mail, `e` and the changes to mail say so too. Syncs on their own pass it over all the
+  same, and `ctrl+r` tries it again, since a server's configuration can change.
   Nor does a wrong password go twice as the TUI starts: one login per account goes to its
-  server at a time, and one begun meanwhile, such as the message you open while the account's
-  live updates log in, waits for that one's answer; a refusal answers both. Keys answer
-  meanwhile, and the message says it is fetching from the server.
+  server at a time, and one begun meanwhile, such as the message you open, or the change you
+  make, while the account's live updates log in, waits for that one's answer; a refusal
+  answers both. Keys answer meanwhile, and the message says it is fetching from the server.
   Of the refused password, the TUI keeps only a keyed digest, in memory, while it runs.
 - **Up to date.** Every two seconds the TUI looks for changes another process made, such as a
   `mail-archive sync` in another terminal, and shows them, the cursor staying on its message.

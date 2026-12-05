@@ -913,17 +913,19 @@ def open_session(account: Account, *, password: str | None = None) -> ImapSessio
     return connect(account.host, account.port, tls=account.tls, login=login)
 
 
-def open_writable_session(account: Account) -> WritableSession:
+def open_writable_session(account: Account, *, password: str | None = None) -> WritableSession:
     """Log in to an account's IMAP server with the writes the TUI's actions need (#9): the
     writable session factory of a run that isn't a demo
     (:attr:`~mail_archive.backends.Backends.open_writable_session`).
 
     It is a factory of its own, apart from :func:`open_session`, so sync and archive can't open
-    a session that writes (docs/decisions.md, D9). The password is fetched for the login and
-    not kept.
+    a session that writes (docs/decisions.md, D9). The password, fetched for the login or
+    given, isn't kept.
 
     Args:
         account: The account.
+        password: The password to log in with, as the TUI's writes give the one the run's
+            refused logins read for them (#238); None to fetch the account's own.
 
     Returns:
         The session. Use it in a ``with`` block, which logs out at the end.
@@ -936,7 +938,8 @@ def open_writable_session(account: Account) -> WritableSession:
     # Imported here, so that commands that never connect don't pay for loading IMAPClient.
     from mail_archive.core.imap_adapter import PasswordLogin, connect_writable
 
-    login = PasswordLogin(account.username, get_password(account))
+    login = PasswordLogin(account.username, get_password(account) if password is None else password)
+    del password  # Keep it out of tracebacks that show local variables.
     return connect_writable(account.host, account.port, tls=account.tls, login=login)
 
 

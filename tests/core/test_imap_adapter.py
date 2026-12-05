@@ -92,16 +92,17 @@ def server(monkeypatch: pytest.MonkeyPatch) -> ScriptedServer:
     return scripted
 
 
-def plain_client(*, login: bool = True) -> GuardedIMAPClient:
+def plain_client(*, login: bool = True, writable: bool = False) -> GuardedIMAPClient:
     """Open a guarded client in plain text, as only tests do, and log in.
 
     Args:
         login: Whether to log in.
+        writable: Whether its connection is a writable one, as the TUI's writes have (#9).
 
     Returns:
         The client.
     """
-    client = GuardedIMAPClient(HOST, 143, ssl=False)
+    client = GuardedIMAPClient(HOST, 143, ssl=False, writable=writable)
     if login:
         client.login("ines", PASSWORD)
     return client
@@ -836,30 +837,52 @@ def test_the_connection_keeps_no_record_of_a_login(
     assert leaked(kept, "ines", password) == []
 
 
-def unwrapped_tls_client() -> GuardedIMAPClient:
+def unwrapped_tls_client(*, writable: bool = False) -> GuardedIMAPClient:
     """Open a guarded client whose connection speaks TLS from the first byte, as only tests do.
 
     The scripted server speaks no TLS, so the client's context hands the socket back as it is.
     connect() would refuse to log in on such a connection; a test logs in with _log_in().
+
+    Args:
+        writable: Whether its connection is a writable one, as the TUI's writes have (#9).
 
     Returns:
         The client, not logged in.
     """
     context = verified_context()
     context.wrap_socket = lambda sock, **kwargs: sock  # type: ignore[method-assign]
-    return GuardedIMAPClient(HOST, 993, ssl=True, ssl_context=context)
+    return GuardedIMAPClient(HOST, 993, ssl=True, ssl_context=context, writable=writable)
 
 
-#: Runs a test on each of the adapter's connection classes, which both mix in _Unrecorded. The
-#: test gets a function that opens a client on the scripted server, not logged in, and the class.
-both_connections = pytest.mark.parametrize(
+#: Each of the adapter's connection classes, all of which mix in _Unrecorded: the two that read,
+#: and the two that write (#9), which subclass them (#238). With each, a function that opens a
+#: client on the scripted server, not logged in, on a connection of that class.
+CONNECTIONS = [
+    (lambda: plain_client(login=False), imap_adapter._PlainConnection),
+    (unwrapped_tls_client, imap_adapter._TLSConnection),
+    (lambda: plain_client(login=False, writable=True), imap_adapter._WritablePlainConnection),
+    (lambda: unwrapped_tls_client(writable=True), imap_adapter._WritableTLSConnection),
+]
+
+#: Runs a test on each of them. The test gets the function that opens the client, and the class.
+each_connection = pytest.mark.parametrize(
     ("open_client", "connection"),
-    [
-        (lambda: plain_client(login=False), imap_adapter._PlainConnection),
-        (unwrapped_tls_client, imap_adapter._TLSConnection),
-    ],
-    ids=["plain", "TLS"],
+    CONNECTIONS,
+    ids=["plain", "TLS", "writable plain", "writable TLS"],
 )
+
+
+def test_each_connection_class_is_one_the_record_tests_run_on() -> None:
+    """Every connection class the adapter has is among those #167's tests below run on, the
+    writable ones too, so that none can go unchecked, as those did until #238."""
+    classes = {
+        value
+        for value in vars(imap_adapter).values()
+        if isinstance(value, type)
+        and issubclass(value, imaplib.IMAP4)
+        and value.__module__ == imap_adapter.__name__
+    }
+    assert classes == {connection for _, connection in CONNECTIONS}
 
 
 def log_in_by_plain(
@@ -927,7 +950,7 @@ def recorded_login(client: GuardedIMAPClient, username: str, password: str) -> l
     return [form for form in dict.fromkeys(forms) if any(form in line for line in lines)]
 
 
-@both_connections
+@each_connection
 @pytest.mark.parametrize("refused", [False, True], ids=["accepted", "refused"])
 @pytest.mark.parametrize("password", [PASSWORD, NON_ASCII_PASSWORD], ids=["ASCII", "outside ASCII"])
 def test_the_connection_keeps_no_record_of_an_authenticate_plain_login(
@@ -939,16 +962,16 @@ def test_the_connection_keeps_no_record_of_an_authenticate_plain_login(
 ) -> None:
     """imaplib sends PLAIN's message as a literal, which it doesn't record, but it records the
     lines around it: AUTHENTICATE, the server's challenge, and its answer, which can name the
-    user. Both of the adapter's connections keep no record at all, so nothing of the username,
-    the password or the base64 of either, whether the server takes the login or refuses it, and
-    whether the password is in ASCII or not."""
+    user. None of the adapter's connections keeps a record at all, the writable ones' included
+    (#238), so nothing of the username, the password or the base64 of either, whether the
+    server takes the login or refuses it, and whether the password is in ASCII or not."""
     client = log_in_by_plain(monkeypatch, open_client, password, refused=refused)
     assert type(client._imap) is connection
     assert recorded_login(client, "ines", password) == []
     assert client._imap._cmd_log == {}
 
 
-@both_connections
+@each_connection
 def test_imaplib_would_record_a_plain_login_but_for_unrecorded(
     monkeypatch: pytest.MonkeyPatch,
     open_client: Callable[[], GuardedIMAPClient],

@@ -252,7 +252,8 @@ mail-archive/
 │       │                       (the settings' saves, a new account's login test and add),
 │       │                       removing.py (remove from vault, the bin screen's reads, restores
 │       │                       and purges, the bin's purge at start) and writing.py (U, s, m, #,
-│       │                       u and \Seen on open) use it
+│       │                       u and \Seen on open, which log in through live.py's logins with
+│       │                       the writable opener, which only writing.py names) use it
 │       ├── text.py             one-line fields, dates, fitting text to cells
 │       ├── theme.py            dark and light themes, state colors, glyph sets
 │       ├── widgets/            sidebar, message_list (virtual), list_header, search_box,
@@ -771,9 +772,9 @@ each folder in an account:
    configuration can change. But its notification says the server's configuration is in the
    way, not a wrong password, and what the server would have to offer; the status bar says the
    account can't be logged in to, as it does of several accounts once any is such; and the
-   reader and the archive say the server's configuration keeps mail-archive out. A username or
-   password holding a character that no login can carry isn't sent either, but a changed
-   password mends that, so it is said as a refused login is.
+   reader, the archive and the writes (#238) say the server's configuration keeps mail-archive
+   out. A username or password holding a character that no login can carry isn't sent either,
+   but a changed password mends that, so it is said as a refused login is.
 
    **Opening mail (#125)** logs in through the same `RefusedLogins`, which the app holds
    (`Logins` in `tui/live.py`) rather than its live updates, since a run without them opens mail
@@ -806,15 +807,30 @@ each folder in an account:
    next archive takes that job up. `ctrl+r`'s sweep, then a changed password, each end the
    refusal, and the next `e` archives.
 
+   **Changing mail (#238)** logs in through that same `Logins` too: `U`, `s`, `m`, `#`, `u` and
+   the read mark that opening a message sets, each on its job's thread, by the reader's rules.
+   The tripwire keeps every name that writes out of the app and its logins (#178), so the
+   writable opener is wired in `tui/writing.py`, and the app hands each write job its `Logins`,
+   whose `RefusedLogins` the job logs in through. Before a write opens anything, it asks whether
+   its login would be refused without being tried, as an archive does: if it would, it sends
+   nothing, opens nothing, not even the vault a delete makes when there is none yet, and says
+   the login was refused and which key tries the account again, in the reader's words. A write
+   whose login the server refuses as it is made says the same; the refusal is recorded and said
+   once, as a sweep's is, so the automatic sweeps pass the account over too. A write's login
+   that works ends a refusal, as any other does. The read mark says nothing of a refusal, as it
+   says nothing when it works: the refusal's own notification said it, and the status bar
+   names the account.
+
    **One login in flight (#156).** Of an account's logins, one at a time goes to its server,
-   whoever makes it: the watcher, a sweep, the reader or an archive. Which waits is which came
-   second: a login on its way goes on, and one begun meanwhile waits for its answer, on its own
-   thread, the watcher's or a thread worker's, never the UI thread. If the server refused the
-   same password, the waiting login takes that refusal for its own, without logging in, even for
-   `ctrl+r`, since the answer came after it began, and only the login that was refused says so:
-   so as the app starts on a server-only message of an account whose password is wrong, the
-   reader's login and the watcher's send it once, not twice. Otherwise it logs in once the first
-   has its answer, with a session of its own, so the account keeps its two connections (D6).
+   whoever makes it: the watcher, a sweep, the reader, an archive or a write. Which waits is
+   which came second: a login on its way goes on, and one begun meanwhile waits for its answer,
+   on its own thread, the watcher's or a thread worker's, never the UI thread. If the server
+   refused the same password, the waiting login takes that refusal for its own, without logging
+   in, even for `ctrl+r`, since the answer came after it began, and only the login that was
+   refused says so: so as the app starts on a server-only message of an account whose password
+   is wrong, the reader's login and the watcher's send it once, not twice, and a write begun
+   meanwhile sends it not at all. Otherwise it logs in once the first has its answer, with a
+   session of its own, so the account keeps its two connections (D6), and a write its third.
    Each login reads its password before it waits, so a keychain prompt nobody answers holds up
    only the login that asked for it; and the wait lets go of `RefusedLogins`'s lock, which the
    status bar takes on the UI thread to ask which account is refused. Meanwhile keys answer, and
@@ -838,11 +854,11 @@ each folder in an account:
 
    **One read while it can't be read (#236).** A read that fails, as when the keychain has no
    password for the account or can't be used, or the `password_cmd` fails or times out, stands
-   for the same 30 seconds, refused or not: the logins after it, the reader's, an archive's and
-   the automatic sweeps', raise its `CredentialError` again, with the same words, reading
-   nothing. So a conversation runs a failing `password_cmd` once, not once per message, and the
-   reader says why for each, as the syncs and the archive say it. The TUI names the kind to
-   `RefusedLogins` (`no_password`), as it does to the watchers (#126), so a watcher whose login
+   for the same 30 seconds, refused or not: the logins after it, the reader's, an archive's, a
+   write's and the automatic sweeps', raise its `CredentialError` again, with the same words,
+   reading nothing. So a conversation runs a failing `password_cmd` once, not once per message,
+   and the reader says why for each, as the syncs and the archive say it. The TUI names the kind
+   to `RefusedLogins` (`no_password`), as it does to the watchers (#126), so a watcher whose login
    is answered from such a read waits for a sweep's login as after its own. The last read is
    the one that answers: one that works ends the 30 seconds, as one that finds the refused
    password does, which then starts its own, and one that fails ends that one's. Each read that
@@ -1260,7 +1276,8 @@ message from a label folder only removes the label, so the mail stays in All Mai
   never waits behind a sync, in line with MailVault's rule that a lagging click is a defect.
   A write (#9) opens a third, writable connection for the job that makes it and logs out at its
   end, so the connections that read can't write, and the TUI runs one write job at a time, so
-  two writes never race on one account. The
+  two writes never race on one account. Its login goes through the same refused logins as the
+  other two's, so not with a password the server refused (§5.5, step 9, #238). The
   background connection belongs to the account's watcher (`core/live.py`, §5.5 step 9), on a
   thread of its own rather than a Textual thread worker (#112): the workers share the event
   loop's pool, CPUs plus 4 threads, so a few watchers on a small machine would leave none for a
@@ -1272,9 +1289,9 @@ message from a label folder only removes the label, so the mail stays in All Mai
   its exit doesn't wait for). Every network call has a timeout (30 seconds), and an `IDLE` only
   waits a second at a time for a reply to begin, so a server that stops answering ends the
   session rather than hang it, and the app's exit closes a watcher's connection within the
-  second. The two connections' logins don't go to the server at once: one login per account is
-  on its way at a time, and another waits for its answer on its own thread, so a wrong password
-  goes once (§5.5, step 9, #156).
+  second. The connections' logins, a write's too, don't go to the server at once: one login per
+  account is on its way at a time, and another waits for its answer on its own thread, so a
+  wrong password goes once (§5.5, step 9, #156).
 - **The UI thread never touches the network or the disk.** Network and disk writes run in Textual
   thread workers, and the watchers' on their threads (above). The TUI's reads of SQLite run on a
   data thread of its own (`tui/data.py`, one thread worker with one connection), since an
