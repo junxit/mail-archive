@@ -1326,10 +1326,11 @@ message from a label folder only removes the label, so the mail stays in All Mai
 - **Separate IMAP connections per account.** IMAPClient is synchronous. A background connection
   handles sync and IDLE; a foreground connection handles opening messages. Opening mail
   never waits behind a sync, in line with MailVault's rule that a lagging click is a defect.
-  A write (#9) opens a third, writable connection for the job that makes it and logs out at its
-  end, so the connections that read can't write, and the TUI runs one write job at a time, so
-  two writes never race on one account. Its login goes through the same refused logins as the
-  other two's, so not with a password the server refused (§5.5, step 9, #238). The
+  An archive opens a read-only connection of its own for its job. A write (#9) opens a writable
+  connection of its own for the job that makes it and logs out at its end, so the connections
+  that read can't write, and the TUI runs one write job at a time, so two writes never race on
+  one account. Its login goes through the same refused logins as the others', so not with a
+  password the server refused (§5.5, step 9, #238). The
   background connection belongs to the account's watcher (`core/live.py`, §5.5 step 9), on a
   thread of its own rather than a Textual thread worker (#112): the workers share the event
   loop's pool, CPUs plus 4 threads, so a few watchers on a small machine would leave none for a

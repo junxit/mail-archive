@@ -48,7 +48,7 @@ servers differ on which one ``ENVELOPE`` reports. This one's reports the first, 
 identity rows take the first either way, as they read it from the header section, so a test
 can show that a message's identity doesn't depend on the server's choice.
 
-Sessions on one server may run in different threads, as the TUI's two connections per account
+Sessions on one server may run in different threads, as the TUI's connections per account
 do (D6). Each session is used by one thread at a time, as a real connection is.
 """
 
