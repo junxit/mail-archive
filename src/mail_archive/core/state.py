@@ -355,24 +355,35 @@ _ANY_COPY_WITHOUT_IDENTITY = f"""EXISTS (
 )"""  # noqa: S608 - a constant
 
 
-def _server_copy_in_vault_provenance_first() -> str:
-    """Build :data:`SERVER_IN_VAULT_PROVENANCE_FIRST`: provenance, identity, the journal, then
-    Message-ID, tested only while :data:`_ANY_COPY_WITHOUT_IDENTITY` holds, which any copy that
-    way finds makes true, so the guard changes no answer."""
+#: A vault copy of the server row's message, whose file is there, found by identity alone, and
+#: by provenance alone: two of :data:`SERVER_IN_VAULT`'s ways.
+SERVER_IN_VAULT_BY_IDENTITY, SERVER_IN_VAULT_BY_PROVENANCE = _server_copy_ways(
+    "v.missing_since IS NULL"
+)[:2]
+
+
+def _server_copy_in_vault_by(*, provenance_first: bool) -> str:
+    """Build :data:`SERVER_IN_VAULT` in another order: identity and provenance, either first,
+    then the journal, then Message-ID, tested only while :data:`_ANY_COPY_WITHOUT_IDENTITY`
+    holds, which any copy that way finds makes true, so the guard changes no answer."""
     by_identity, by_provenance, by_journal, by_message_id = _server_copy_ways(
         "v.missing_since IS NULL"
     )
     by_message_id = f"({_ANY_COPY_WITHOUT_IDENTITY} AND {by_message_id})"
-    return f"({by_provenance} OR {by_identity} OR {by_journal} OR {by_message_id})"
+    first = [by_provenance, by_identity] if provenance_first else [by_identity, by_provenance]
+    return "(" + " OR ".join([*first, by_journal, by_message_id]) + ")"
 
 
-#: :data:`SERVER_IN_VAULT`, exactly, tested in the order that costs the rows of a folder, as
-#: Explorer counts a level of them (#227), the fewest lookups. SQLite stops at the first way
-#: that finds a copy, so a row in the vault costs the lookups up to it, and a row without one
-#: all of them. Most of a folder's archived rows were archived from it, so provenance finds them
-#: first, by numbers, in a lookup that costs well under the identity's by text. And a row
-#: without a copy is spared the Message-ID way's lookup while no copy can be found that way.
-SERVER_IN_VAULT_PROVENANCE_FIRST = _server_copy_in_vault_provenance_first()
+#: :data:`SERVER_IN_VAULT`, exactly, tested in the orders that cost a level of a folder's rows,
+#: as Explorer counts one (#227), the fewest lookups, whichever finds more of its rows first.
+#: SQLite stops at the first way that finds a copy, so a row in the vault costs the lookups up
+#: to it, and a row without one all of them. Where a folder's rows were archived from it,
+#: provenance finds them, by numbers, in a lookup that costs well under the identity's by text;
+#: where they were archived from another folder, as mail moved after it was archived, provenance
+#: finds none, and testing it first would cost each of them a lookup. Either way, a row without
+#: a copy is spared the Message-ID way's lookup while no copy can be found that way.
+SERVER_IN_VAULT_PROVENANCE_FIRST = _server_copy_in_vault_by(provenance_first=True)
+SERVER_IN_VAULT_IDENTITY_FIRST = _server_copy_in_vault_by(provenance_first=False)
 
 #: Whether any vault copy at all is on the backup drive: evaluated once a statement, so that
 #: the backup's probes cost nothing until the backup mirror (#16) has verified a copy. As a

@@ -31,8 +31,14 @@ from mail_archive.core.conversations import VAULT_THREAD
 from mail_archive.core.db import CACHE, CACHE_FILE, transaction
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.explorer import UNDATED, Group, Mode, Position
-from mail_archive.core.listing import SERVER, Row, Scope, Source
-from mail_archive.core.state import Place, attach_vault
+from mail_archive.core.listing import SERVER, Matching, Row, Scope, Source
+from mail_archive.core.search import parse_query
+from mail_archive.core.state import (
+    SERVER_IN_VAULT_IDENTITY_FIRST,
+    SERVER_IN_VAULT_PROVENANCE_FIRST,
+    Place,
+    attach_vault,
+)
 from mail_archive.core.vault import open_vault, retire_account
 from mail_archive.demo.mailbox import DemoMailbox
 from tests.conftest import copy_demo
@@ -515,13 +521,20 @@ def check_senders(cache: sqlite3.Connection, source: Source, scope: Scope) -> in
     return len(groups)
 
 
+@pytest.mark.parametrize("first", ["provenance", "identity"])
 def test_a_levels_in_vault_count_is_the_lists_whichever_way_a_copy_is_found(
-    demo_mailbox: DemoMailbox, tmp_path: Path
+    demo_mailbox: DemoMailbox, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str
 ) -> None:
     """Every level of dates and senders, in every scope, counts in the vault what the List
-    does (#227), though it tests its rows in another order: in the work INBOX, server rows whose
-    copy only one way finds, its identity, provenance, the journal or its Message-ID, each in
-    the vault; one whose copy's file is missing, not; and the rest, which several ways find."""
+    does (#227), though it tests its rows in another order, either one: in the work INBOX,
+    server rows whose copy only one way finds, its identity, provenance, the journal or its
+    Message-ID, each in the vault; one whose copy's file is missing, not; and the rest, which
+    several ways find."""
+    order = {
+        "provenance": SERVER_IN_VAULT_PROVENANCE_FIRST,
+        "identity": SERVER_IN_VAULT_IDENTITY_FIRST,
+    }[first]
+    monkeypatch.setattr(explorer, "_level_in_vault", lambda cache, side: order)
     demo = copy_demo(demo_mailbox, tmp_path / "demo")
     path = demo.backends.data_dir / CACHE_FILE
     with closing(connect_database(path, CACHE)) as cache:
@@ -567,6 +580,43 @@ def test_a_levels_in_vault_count_is_the_lists_whichever_way_a_copy_is_found(
                 for days in (False, True):
                     assert check_dates(cache, source, scope, UTC, days=days), scope
                 assert check_senders(cache, source, scope), scope
+
+
+def test_a_level_tests_its_rows_first_by_the_way_that_finds_more_of_them(
+    demo_mailbox: DemoMailbox, tmp_path: Path
+) -> None:
+    """A level tests its server rows for a vault copy by provenance first where their copies
+    were archived from their folder, as the work INBOX's were, and by identity first once those
+    copies are filed under another folder, where provenance finds none of them, as with mail
+    moved after it was archived (#227); and a view's mail, which spans folders, by identity
+    first, as the List does. Either way, a level's counts are the List's."""
+    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    path = demo.backends.data_dir / CACHE_FILE
+    with closing(connect_database(path, CACHE)) as cache:
+        with attach_vault(cache, open_vault(demo.vault_root)):
+            source = work_inbox(cache)
+            (server,) = explorer._level_sides(source, Scope.SERVER, Mode.DATE, (), UTC)
+            assert explorer._level_in_vault(cache, server) == SERVER_IN_VAULT_PROVENANCE_FIRST
+            view = Matching(parse_query("in:inbox"))
+            (spanning,) = explorer._level_sides(view, Scope.SERVER, Mode.DATE, (), UTC)
+            assert explorer._level_in_vault(cache, spanning) == SERVER_IN_VAULT_IDENTITY_FIRST
+            with closing(open_vault(demo.vault_root).open_db()) as vault_db:
+                with transaction(vault_db):
+                    elsewhere = vault_db.execute(
+                        "INSERT INTO folders (account, segments, name, path, path_key) "
+                        "VALUES ('work', '[\"Elsewhere\"]', 'Elsewhere', 'Elsewhere', 'elsewhere')"
+                    ).lastrowid
+                    for folder in source.vault_folders:
+                        vault_db.execute(
+                            "UPDATE messages SET folder_id = ? WHERE folder_id = ?",
+                            (elsewhere, folder),
+                        )
+            assert explorer._level_in_vault(cache, server) == SERVER_IN_VAULT_IDENTITY_FIRST
+            moved = work_inbox(cache)
+            assert moved.vault_folders == ()
+            for days in (False, True):
+                assert check_dates(cache, moved, Scope.SERVER, UTC, days=days)
+            assert check_senders(cache, moved, Scope.SERVER)
 
 
 @pytest.mark.parametrize("scope", list(Scope))

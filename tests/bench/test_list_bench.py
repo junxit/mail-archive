@@ -31,7 +31,7 @@ import sqlite3
 import statistics
 import time
 import tracemalloc
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing
 from datetime import UTC
 from pathlib import Path
@@ -46,7 +46,12 @@ from mail_archive.core.db import CACHE, CACHE_FILE, connect
 from mail_archive.core.explorer import Mode
 from mail_archive.core.listing import Matching, Scope
 from mail_archive.core.search import parse_query
-from mail_archive.core.state import SERVER_IN_VAULT, Place, attach_vault
+from mail_archive.core.state import (
+    SERVER_IN_VAULT,
+    SERVER_IN_VAULT_PROVENANCE_FIRST,
+    Place,
+    attach_vault,
+)
 from mail_archive.core.vault import open_vault
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.widgets.explorer import ExplorerTree, counts_text, label_of
@@ -337,21 +342,27 @@ async def test_with_a_warm_cache_the_main_screen_is_painted_in_under_a_second(
     assert reads == []
 
 
+def per_row(cache: sqlite3.Connection, side: object) -> str:
+    """Test a level's server rows for a vault copy as #161 did: by the List's test, in its own
+    order, whatever the level holds."""
+    return SERVER_IN_VAULT
+
+
 def read_and_draw(
     cache: sqlite3.Connection,
     source: listing.Source,
     scope: Scope,
     mode: Mode,
     monkeypatch: pytest.MonkeyPatch,
-    in_vault: str,
+    level_in_vault: Callable[[sqlite3.Connection, object], str],
 ) -> tuple[float, list[explorer.Group]]:
     """Read a top level of Explorer and draw its lines, as the tree shows a level, testing its
-    server rows for a vault copy by a form of the List's test.
+    server rows for a vault copy by the form a level's choice gives.
 
     Returns:
         How long it took, in seconds, and the groups.
     """
-    monkeypatch.setattr(explorer, "_LEVEL_IN_VAULT", in_vault)
+    monkeypatch.setattr(explorer, "_level_in_vault", level_in_vault)
     start = time.perf_counter()
     found = explorer.groups(cache, source, scope, mode, tz=UTC)
     drawn = [f"{label_of(group)} {counts_text(group)}" for group in found]
@@ -373,33 +384,32 @@ async def test_a_100000_message_folder_shows_its_explorer_year_level_with_every_
 
     Each read is followed by one that tests the server rows for a vault copy by the List's test
     in its own order, as #161 counted (:data:`~mail_archive.core.state.SERVER_IN_VAULT`), so
-    that both are timed on the same runner, a run of each in turn: the order Explorer tests
-    them in reads the year level faster wherever it has server rows (#227), and both give the
-    same groups. The domains, the sender level's top, are timed and reported beside it, each
-    way. The TUI's time from `v` to the years on the screen is reported, which adds the key, the
-    layout and the data thread's queue to the reading, as the page benchmark's timings don't."""
+    that both are timed on the same runner, a run of each in turn: the order Explorer chooses
+    for a level (#227), provenance first in this folder, whose copies were archived from it,
+    reads the year level faster wherever it has server rows, and both give the same groups. The
+    domains, the sender level's top, are timed and reported beside it, each way. The TUI's time
+    from `v` to the years on the screen is reported, which adds the key, the layout and the data
+    thread's queue to the reading, as the page benchmark's timings don't."""
     (source,) = [
         folder.source for folder in listing.account_folders(cache, "work") if folder.source
     ]
-    provenance_first = explorer._LEVEL_IN_VAULT
+    chosen = explorer._level_in_vault
+    (server,) = explorer._level_sides(source, Scope.SERVER, Mode.DATE, (), UTC)
+    assert chosen(cache, server) == SERVER_IN_VAULT_PROVENANCE_FIRST
     timings: dict[str, list[float]] = {}
-    per_row: dict[str, list[float]] = {}
+    by_rows: dict[str, list[float]] = {}
     for mode, level, count in ((Mode.DATE, "year level", YEAR_RUNS), (Mode.SENDER, "domains", 10)):
         for scope in Scope:
             name = f"{scope} scope, {level}"
             new = timings[name] = []
-            old = per_row[name] = []
-            read_and_draw(cache, source, scope, mode, monkeypatch, provenance_first)  # Warm.
+            old = by_rows[name] = []
+            read_and_draw(cache, source, scope, mode, monkeypatch, chosen)  # Warm.
             for _ in range(count):
-                elapsed, found = read_and_draw(
-                    cache, source, scope, mode, monkeypatch, provenance_first
-                )
+                elapsed, found = read_and_draw(cache, source, scope, mode, monkeypatch, chosen)
                 new.append(elapsed)
-                elapsed, by_row = read_and_draw(
-                    cache, source, scope, mode, monkeypatch, SERVER_IN_VAULT
-                )
+                elapsed, by_row = read_and_draw(cache, source, scope, mode, monkeypatch, per_row)
                 old.append(elapsed)
-            monkeypatch.setattr(explorer, "_LEVEL_IN_VAULT", provenance_first)
+            monkeypatch.setattr(explorer, "_level_in_vault", chosen)
             assert found == by_row, name
             if mode is Mode.DATE:
                 assert len(found) >= 4, scope  # The corpus spans four years.
@@ -436,7 +446,7 @@ async def test_a_100000_message_folder_shows_its_explorer_year_level_with_every_
     with capsys.disabled():
         print(f"\n  Explorer's year level and domains of the {SIZE:,}-message folder, every count:")
         for name, runs in timings.items():
-            old = per_row[name]
+            old = by_rows[name]
             change = statistics.median(runs) / statistics.median(old) - 1
             print(line(name, runs))
             print(f"{line('  by the per-row form', old)} ({change:+.0%})")
@@ -447,7 +457,7 @@ async def test_a_100000_message_folder_shows_its_explorer_year_level_with_every_
         assert statistics.median(runs) < YEAR_LEVEL_TARGET, name
         assert p95(runs) < YEAR_LEVEL_TARGET, name
         if scope is not Scope.VAULT:  # Which lists no server rows to test.
-            assert statistics.median(runs) < statistics.median(per_row[name]), name
+            assert statistics.median(runs) < statistics.median(by_rows[name]), name
 
 
 #: A view as big as the folder: its query finds each of the folder's messages, in each scope.

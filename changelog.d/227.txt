@@ -1,4 +1,4 @@
-- Changed: Explorer's date and sender levels look for a row's vault copy where it was archived from first: same counts, a quarter sooner in an archived folder (#227)
+- Changed: Explorer's date and sender levels look a row's vault copy up first where it came from, when that finds more: a quarter sooner in an archived folder (#227)
 - Changed: those levels skip the Message-ID lookup for a row without a copy while the vault holds no copy that only that lookup can find (#227)
 - Changed: the list benchmark times Explorer's year level beside the per-row form it replaces, and its domains, and holds it to twice the new CI median (#227)
 - Changed: docs/PLAN.md (§6.3) says in what order Explorer's levels of dates and senders look for a row's vault copy (#227)

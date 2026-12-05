@@ -1827,35 +1827,45 @@ def test_the_sql_fragments_are_never_null(mailbox: Mailbox) -> None:
 WAYS = ("identity", "provenance", "journal", "message-id")
 
 
-def found_by(mailbox: Mailbox) -> dict[int, tuple[int, int, frozenset[str]]]:
-    """Test each of INBOX's present server rows for a vault copy, three ways round.
+def found_by(mailbox: Mailbox) -> dict[int, tuple[tuple[int, ...], frozenset[str]]]:
+    """Test each of INBOX's present server rows for a vault copy by the List's test, by its
+    orders Explorer reads a level by, and by each of its ways on its own.
 
     Returns:
-        For each row, by its UID: what SERVER_IN_VAULT says, what Explorer's order of it says
-        (SERVER_IN_VAULT_PROVENANCE_FIRST), and the ways that find a copy, each on its own.
+        For each row, by its UID: what SERVER_IN_VAULT, SERVER_IN_VAULT_PROVENANCE_FIRST and
+        SERVER_IN_VAULT_IDENTITY_FIRST say, and the ways that find a copy.
     """
     from mail_archive.core import state
 
     ways = state._server_copy_ways("v.missing_since IS NULL")
-    tests = ", ".join([state.SERVER_IN_VAULT, state.SERVER_IN_VAULT_PROVENANCE_FIRST, *ways])
+    orders = (
+        state.SERVER_IN_VAULT,
+        state.SERVER_IN_VAULT_PROVENANCE_FIRST,
+        state.SERVER_IN_VAULT_IDENTITY_FIRST,
+    )
+    assert ways[:2] == (state.SERVER_IN_VAULT_BY_IDENTITY, state.SERVER_IN_VAULT_BY_PROVENANCE)
     statement = (
-        f"SELECT s.uid, {tests} FROM server_messages s JOIN folders f ON f.id = s.folder_id "  # noqa: S608
+        f"SELECT s.uid, {', '.join([*orders, *ways])} "  # noqa: S608
+        "FROM server_messages s JOIN folders f ON f.id = s.folder_id "
         "WHERE f.name = 'INBOX' AND s.present = 1"
     )
     with attach_vault(mailbox.cache, mailbox.vault):
         rows = mailbox.cache.execute(statement).fetchall()
     return {
-        uid: (listed, ordered, frozenset(way for way, hit in zip(WAYS, each, strict=True) if hit))
-        for uid, listed, ordered, *each in rows
+        uid: (
+            tuple(each[: len(orders)]),
+            frozenset(way for way, hit in zip(WAYS, each[len(orders) :], strict=True) if hit),
+        )
+        for uid, *each in rows
     }
 
 
-def test_explorers_order_of_the_in_vault_test_finds_what_the_lists_does(mailbox: Mailbox) -> None:
-    """Explorer's order of the in-vault test (#227) says what the List's says for every server
-    row: one whose copy only its identity finds, only provenance, only the journal or only its
-    Message-ID; one that several ways find; one whose copy's file is missing; and one with no
-    copy. So it does while the vault holds no copy that only a Message-ID can find, when that
-    way's lookup is skipped, and once it holds one."""
+def test_explorers_orders_of_the_in_vault_test_find_what_the_lists_does(mailbox: Mailbox) -> None:
+    """Explorer's orders of the in-vault test (#227), provenance or identity first, say what the
+    List's says for every server row: one whose copy only its identity finds, only provenance,
+    only the journal or only its Message-ID; one that several ways find; one whose copy's file
+    is missing; and one with no copy. So they do while the vault holds no copy that only a
+    Message-ID can find, when that way's lookup is skipped, and once it holds one."""
     tokens = ("identity", "provenance", "journal", "message-id", "several", "missing")
     uids = {token: mailbox.add("INBOX", letter(token)) for token in tokens}
     mailbox.sync()
@@ -1890,12 +1900,12 @@ def test_explorers_order_of_the_in_vault_test_finds_what_the_lists_does(mailbox:
         "none": set(),
     }
     found = found_by(mailbox)
-    assert {token: set(found[uid][2]) for token, uid in uids.items()} == expected
-    assert all(listed == ordered == bool(ways) for listed, ordered, ways in found.values())
+    assert {token: set(found[uid][1]) for token, uid in uids.items()} == expected
+    assert all(says == (bool(ways),) * 3 for says, ways in found.values())
 
     with transaction(mailbox.vault_db):  # A copy that only its Message-ID finds.
         change("message-id", "identity = NULL, uid = uid + 1000")
     expected["message-id"] = {"message-id"}
     found = found_by(mailbox)
-    assert {token: set(found[uid][2]) for token, uid in uids.items()} == expected
-    assert all(listed == ordered == bool(ways) for listed, ordered, ways in found.values())
+    assert {token: set(found[uid][1]) for token, uid in uids.items()} == expected
+    assert all(says == (bool(ways),) * 3 for says, ways in found.values())
