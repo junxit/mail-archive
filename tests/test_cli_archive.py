@@ -445,6 +445,48 @@ def test_rebuild_index_restores_a_deleted_vault_db(
     assert len(cur_files()) == 3
 
 
+def test_after_an_upgrade_an_archive_says_it_filled_in_gmail_conversation_ids(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Gmail mail an earlier version archived gets its conversation id at the next archive, from
+    the header cache, which says so in words of its own: rebuild-index never ran, and nothing
+    else was filled in (#157). So does an archive that has mail to save."""
+    write_config(PERSONAL)
+    server = servers["personal"] = FakeImapServer(gmail=True)
+    for gm_msgid, message in ((101, PLAIN), (102, INVOICE)):
+        server.add_message("INBOX", message, gm_msgid=gm_msgid, internal_date=WHEN)
+    assert main(["sync"]) == 0
+    assert main(["archive", "--account", "personal"]) == 0
+    with closing(open_vault(vault_root()).open_db()) as vault_db:
+        vault_db.execute("UPDATE messages SET gm_thrid = NULL")  # As a vault.db from before 0012.
+    capsys.readouterr()
+
+    assert main(["archive", "--account", "personal"]) == 0
+
+    assert capsys.readouterr().out.splitlines() == [
+        "Nothing to archive from personal: the vault already holds all the mail that the last "
+        "sync found there.",
+        "  Filled in 2 vault records from the header cache, with the Gmail conversation ids an "
+        "earlier version didn't keep.",
+    ]
+    with closing(open_vault(vault_root()).open_db()) as vault_db:
+        vault_db.execute("UPDATE messages SET gm_thrid = NULL WHERE gm_msgid = 101")
+    server.add_message("INBOX", note(1), gm_msgid=103, internal_date=WHEN)
+    assert main(["sync"]) == 0
+    capsys.readouterr()
+
+    assert main(["archive", "--account", "personal"]) == 0
+
+    out = capsys.readouterr().out.splitlines()
+    assert out[0].startswith(f"Archiving personal (imap.gmail.com) into {vault_root()}: 1 message,")
+    assert out[1] == (
+        "  Filled in 1 vault record from the header cache, with the Gmail conversation id an "
+        "earlier version didn't keep."
+    )
+    assert not any("rebuild-index" in line for line in out)
+    assert len(cur_files()) == 3
+
+
 def test_rebuild_index_keeps_the_records_of_missing_and_changed_files(
     work: FakeImapServer, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -627,7 +627,8 @@ def test_on_gmail_an_archive_fills_in_the_x_gm_thrid_of_rows_archived_before(
     """A Gmail row archived before vault.db kept its X-GM-THRID gets it at the start of an
     archive of the account, whatever it selects, from the header cache's rows of its message,
     found by its X-GM-MSGID, after All Mail's UIDVALIDITY changed too, which its row's numbers
-    no longer find; with nothing fetched, and once (#157)."""
+    no longer find; with nothing fetched, and once. It counts apart from what rebuild-index
+    couldn't restore, which no rebuild-index left here (#157)."""
     server = gmail_conversations()
     sync(server, cache)
     archive(server, cache, vault, vault_db)
@@ -639,10 +640,11 @@ def test_on_gmail_an_archive_fills_in_the_x_gm_thrid_of_rows_archived_before(
 
     plan = start_archive(vault, vault_db, cache, ACCOUNT, folder="[Gmail]/All Mail")
 
-    assert (plan.job, plan.filled) == (None, 3)
+    assert (plan.job, plan.filled, plan.filled_threads) == (None, 0, 3)
     assert len(server.calls) == 0
     assert rows(vault_db, GMAIL_IDS) == CONVERSATIONS
-    assert start_archive(vault, vault_db, cache, ACCOUNT).filled == 0  # Once is enough.
+    again = start_archive(vault, vault_db, cache, ACCOUNT)
+    assert (again.filled, again.filled_threads) == (0, 0)  # Once is enough.
 
 
 def test_a_gmail_row_whose_message_no_cache_db_left_has_keeps_no_x_gm_thrid(
@@ -659,10 +661,32 @@ def test_a_gmail_row_whose_message_no_cache_db_left_has_keeps_no_x_gm_thrid(
 
     with closing(connect(tmp_path / "new-cache.db", CACHE)) as new:
         sync(server, new)
-        assert start_archive(vault, vault_db, new, ACCOUNT).filled == 2
-        assert start_archive(vault, vault_db, new, ACCOUNT).filled == 0
+        assert start_archive(vault, vault_db, new, ACCOUNT).filled_threads == 2
+        assert start_archive(vault, vault_db, new, ACCOUNT).filled_threads == 0
 
     assert rows(vault_db, GMAIL_IDS) == [(101, 7), (102, 7), (103, None)]
+
+
+def test_on_gmail_a_row_given_only_its_x_gm_thrid_by_its_place_counts_with_the_threads(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A row archived before vault.db kept its X-GM-THRID, of a message whose headers sync
+    couldn't read, lacks its date and labels for good, so the fill-in by folder and UID takes
+    it up; it takes only its X-GM-THRID there, which counts with the X-GM-THRIDs filled in,
+    never with what rebuild-index couldn't restore (#157)."""
+    server = gmail_conversations()
+    with server.connect() as session:
+        reading = Unreadable(session, frozenset({2}))  # The invoice, in All Mail.
+        assert sync_account(reading, cache, ACCOUNT).swept  # type: ignore[arg-type]
+    archive(server, cache, vault, vault_db)
+    vault_db.execute("UPDATE messages SET gm_thrid = NULL")  # As a vault.db from before 0012.
+    lacking = "SELECT gm_msgid FROM messages WHERE internal_date IS NULL AND labels IS NULL"
+    assert rows(vault_db, lacking) == [(102,)]
+
+    plan = start_archive(vault, vault_db, cache, ACCOUNT)
+
+    assert (plan.job, plan.filled, plan.filled_threads) == (None, 0, 3)
+    assert rows(vault_db, GMAIL_IDS) == CONVERSATIONS
 
 
 def test_on_gmail_rebuild_index_keeps_what_the_files_cant_tell(
@@ -1105,6 +1129,7 @@ def test_after_rebuild_index_an_archive_fills_in_what_it_couldnt_restore(
         plan = start_archive(vault, rebuilt, cache, ACCOUNT)
 
         assert (plan.job, plan.filled, plan.matched) == (None, len(before), len(before))
+        assert plan.filled_threads == 0  # Each X-GM-THRID came with the rest (#157).
         assert len(server.calls) == 0
         assert rows(rebuilt, f"SELECT {columns} FROM messages ORDER BY uid") == before  # noqa: S608
         assert start_archive(vault, rebuilt, cache, ACCOUNT).filled == 0  # Once is enough.

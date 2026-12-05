@@ -1390,6 +1390,7 @@ def _archive(args: argparse.Namespace, backends: Backends) -> int:
                 )
                 _report_removed(plan.removed)
                 _report_filled(plan.filled)
+                _report_filled_threads(plan.filled_threads)
                 return 0
             noun = "message" if plan.pending == 1 else "messages"
             print(
@@ -1398,6 +1399,7 @@ def _archive(args: argparse.Namespace, backends: Backends) -> int:
             )
             _report_removed(plan.removed)
             _report_filled(plan.filled)
+            _report_filled_threads(plan.filled_threads)
             if plan.resumed:
                 print(f"  Carrying on with archive job {plan.job.id}, which a run didn't finish.")
             progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
@@ -1800,6 +1802,17 @@ def _report_filled(filled: int) -> None:
             f"  Filled in {filled:,} vault {noun} from the header cache, with what rebuild-index "
             "couldn't restore from the files, such as each message's size and date on the "
             "server."
+        )
+
+
+def _report_filled_threads(filled: int) -> None:
+    """Say how many vault records an archive gave the Gmail conversation id that an earlier
+    version didn't keep, from the header cache, if any (#157)."""
+    if filled:
+        noun, ids = ("record", "id") if filled == 1 else ("records", "ids")
+        print(
+            f"  Filled in {filled:,} vault {noun} from the header cache, with the Gmail "
+            f"conversation {ids} an earlier version didn't keep."
         )
 
 

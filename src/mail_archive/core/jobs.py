@@ -260,8 +260,10 @@ class ArchivePlan:
             vault and the server still has them (#124); always 0 for a selection that names
             its messages by id, which saves them again.
         filled: How many vault rows it filled in from the header cache: what rebuild-index
-            couldn't restore from the files, for messages already in the vault, and the
-            X-GM-THRID of a Gmail row archived before ``vault.db`` kept it (#157).
+            couldn't restore from the files, for messages already in the vault.
+        filled_threads: How many Gmail vault rows it filled in only the X-GM-THRID of, which a
+            row archived before ``vault.db`` kept it lacks (#157); a row that took more, as a
+            row rebuild-index restored does, counts in ``filled`` alone.
         server: What the header cache knows of the account's folders (:func:`server_folders`),
             with which :func:`run_archive` tells the folder a directory rebuild-index recorded
             belongs to, as the selection did; None when the cache lists no folder of the
@@ -276,6 +278,7 @@ class ArchivePlan:
     matched: int = 0
     removed: int = 0
     filled: int = 0
+    filled_threads: int = 0
     server: ServerFolders | None = None
 
 
@@ -679,7 +682,7 @@ def _start_archive(
         archived = _Archived(vault_db, account, server)
         removed = _take_back(cache, vault_db, account, params, by_hand=by_hand)
         _roll_forward(vault, vault_db, cache, account, archived, removed, now)
-        filled = _fill_from_cache(vault_db, cache, account, server)
+        filled, filled_threads = _fill_from_cache(vault_db, cache, account, server)
         selection = _select(cache, account, params, archived, removed)
         if selection.removed:
             logger.info(
@@ -701,6 +704,7 @@ def _start_archive(
                     matched=selection.matched,
                     removed=selection.removed,
                     filled=filled,
+                    filled_threads=filled_threads,
                     server=server,
                 )
             job_id = vault_db.execute(
@@ -752,6 +756,7 @@ def _start_archive(
                 matched=selection.matched,
                 removed=selection.removed,
                 filled=filled,
+                filled_threads=filled_threads,
                 server=server,
             )
     return ArchivePlan(
@@ -763,6 +768,7 @@ def _start_archive(
         matched=selection.matched,
         removed=selection.removed,
         filled=filled,
+        filled_threads=filled_threads,
         server=server,
     )
 
@@ -838,7 +844,7 @@ def _fill_from_cache(
     cache: sqlite3.Connection,
     account: str,
     server: ServerFolders | None,
-) -> int:
+) -> tuple[int, int]:
     """Fill in the account's vault rows that lack what rebuild-index couldn't restore.
 
     Each takes what its message's row in the header cache has, found by folder, UIDVALIDITY
@@ -863,7 +869,9 @@ def _fill_from_cache(
         server: What the header cache knows of the account's folders, or None.
 
     Returns:
-        How many rows changed.
+        How many rows took what rebuild-index couldn't restore, with their X-GM-THRID or not;
+        and how many took only their X-GM-THRID, as rows archived before ``vault.db`` kept it
+        do (#157).
     """
     lacking = vault_db.execute(
         "SELECT m.id, m.folder_id, m.uidvalidity, m.uid, m.message_id, f.name, f.segments "
@@ -874,9 +882,12 @@ def _fill_from_cache(
         (account,),
     ).fetchall()
     filled: set[int] = set()
+    threads: set[int] = set()
     if lacking:
-        filled = _fill_by_place(vault_db, cache, account, server, lacking)
-    return len(filled | _fill_threads(vault_db, cache, account))
+        filled, threads = _fill_by_place(vault_db, cache, account, server, lacking)
+    threads |= _fill_threads(vault_db, cache, account)
+    # A row that took more as well, as a rebuilt row does, counts in the first alone.
+    return len(filled), len(threads - filled)
 
 
 def _fill_by_place(
@@ -885,7 +896,7 @@ def _fill_by_place(
     account: str,
     server: ServerFolders | None,
     lacking: Sequence[tuple[int, int, int, int, str | None, str | None, str]],
-) -> set[int]:
+) -> tuple[set[int], set[int]]:
     """Fill in rows from the header cache's rows of their messages, by folder, UIDVALIDITY and
     UID, as :func:`_fill_from_cache` says.
 
@@ -898,7 +909,8 @@ def _fill_by_place(
             name and levels.
 
     Returns:
-        The rows that changed.
+        The rows that took what rebuild-index couldn't restore, with their X-GM-THRID or not;
+        and the rows that took only their X-GM-THRID.
     """
     by_name: dict[str, int] = {}
     listed: dict[tuple[str, ...], list[int]] = defaultdict(list)
@@ -915,6 +927,7 @@ def _fill_by_place(
         (listed if is_listed else unlisted)[levels].append(cache_id)
     sources: dict[int, list[int]] = {}  # vault.db's folder row -> the cache folders to fill from
     filled: set[int] = set()
+    threads: set[int] = set()
     for row_id, folder_id, uidvalidity, uid, message_id, name, segments in lacking:
         if folder_id not in sources:
             if name is not None:
@@ -936,7 +949,7 @@ def _fill_by_place(
             cached_id = found[4]
             if message_id is not None and cached_id is not None and cached_id != message_id:
                 continue
-            if _fill_in(
+            restored, threaded = _fill_in(
                 vault_db,
                 row_id,
                 gm_msgid=found[0],
@@ -944,10 +957,13 @@ def _fill_by_place(
                 internal_date=found[2],
                 labels=found[3],
                 gm_thrid=found[5],
-            ):
+            )
+            if restored:
                 filled.add(row_id)
+            elif threaded:
+                threads.add(row_id)
             break
-    return filled
+    return filled, threads
 
 
 def _fill_threads(
@@ -1444,7 +1460,7 @@ def _fill_in(
     internal_date: int | None,
     labels: str | None,
     gm_thrid: int | None,
-) -> bool:
+) -> tuple[bool, bool]:
     """Fill in what a vault row lacks, from what the server reports for its message.
 
     A row that rebuild-index restored doesn't know the X-GM-MSGID, RFC822.SIZE, INTERNALDATE
@@ -1462,7 +1478,8 @@ def _fill_in(
         gm_thrid: Its X-GM-THRID on Gmail, its conversation, if known.
 
     Returns:
-        True if the row changed.
+        Whether the row took any of what rebuild-index couldn't restore, and whether it took
+        its X-GM-THRID: both False when it didn't change.
     """
     row = vault_db.execute(
         "SELECT gm_msgid, message_id, rfc822_size, identity, internal_date, labels, gm_thrid "
@@ -1470,8 +1487,9 @@ def _fill_in(
         (message,),
     ).fetchone()
     if row is None:
-        return False
+        return False, False
     old_gm, message_id, old_size, old_identity, old_date, old_labels, old_thrid = row
+    old = (old_gm, old_size, old_identity, old_date, old_labels, old_thrid)
     size = old_size if old_size is not None else rfc822_size
     date = old_date if old_date is not None else internal_date
     kept = old_labels if old_labels is not None else labels
@@ -1480,8 +1498,8 @@ def _fill_in(
         reported = gm is not None and gm == gm_msgid  # The X-GM-THRID came with this X-GM-MSGID.
         thrid = gm_thrid if old_thrid is None and reported else old_thrid
         values = (gm, size, identity, date, kept, thrid)
-        if values == (old_gm, old_size, old_identity, old_date, old_labels, old_thrid):
-            return False
+        if values == old:
+            return False, False
         try:
             vault_db.execute(
                 "UPDATE messages SET gm_msgid = ?, rfc822_size = ?, identity = ?, "
@@ -1490,8 +1508,8 @@ def _fill_in(
             )
         except sqlite3.IntegrityError:
             continue  # Its X-GM-MSGID is another row's; that row stands, and this one keeps none.
-        return True
-    return False
+        return values[:-1] != old[:-1], thrid != old_thrid
+    return False, False
 
 
 def load_job(vault_db: sqlite3.Connection, job_id: int) -> Job:
