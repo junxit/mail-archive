@@ -1682,12 +1682,13 @@ message from a label folder only removes the label, so the mail stays in All Mai
     above the current card at the top of the view, and Textual finds a widget out of view
     only by laying the whole screen out again: so a card's line is drawn again in the rows it
     was last laid out in, and the card a `k` step goes to is found from the card below it, by
-    the rows it took when last laid out (#222). The first window is as many cards as the view
-    shows at most, so that stepping from near an end, as from the newest message, reuses
-    cards rather than shows more: a card shown from hidden costs more than one reused. The
-    first time the view shows a long conversation, it makes as many cards as stepping
-    through one shows at once, the rest hidden, since a card made in a step takes frames of
-    its own to lay out.
+    the rows it took when last laid out (#222). A `j` step's card, out of view below a current
+    card taller than the view, is found from the card above it, by the rows that card took
+    (#287). The first window is as many cards as the view shows at most, so that stepping from
+    near an end, as from the newest message, reuses cards rather than shows more: a card shown
+    from hidden costs more than one reused. The first time the view shows a long conversation,
+    it makes as many cards as stepping through one shows at once, the rest hidden, since a card
+    made in a step takes frames of its own to lay out.
     `tests/bench/test_thread_bench.py` times each step through 300 messages in the UI
     thread's time, all that it sets off counted, and bounds every step but the slowest at
     40 ms and the median at 7.5 ms on a runner as fast as CI's typical one: one step may

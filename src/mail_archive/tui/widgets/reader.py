@@ -34,7 +34,8 @@ is in view, and more are shown as the view nears either end of them (#114).
 A ``j`` or ``k`` step shows and hides the cards that scrolling to its message would, and
 scrolls there, in the frame that draws the step, so that it lays the cards out once at most
 (#133); a ``k`` step finds the card above the current one, out of view, from the card below
-it, rather than have Textual lay the whole screen out to find it (#222). The pane's scroll bar
+it, and a ``j`` step the card below a current one taller than the view from the card above it,
+rather than have Textual lay the whole screen out to find it (#222, #287). The pane's scroll bar
 stands for all of a long conversation's messages
 (:class:`~mail_archive.tui.widgets.thread.ConversationBar`): dragging its thumb, or clicking
 it, takes the view to the messages at that place in one move (#134), and ``Home`` and ``End``
@@ -709,7 +710,11 @@ class ReaderPane(VerticalScroll):
         A card out of view just above a card in view, as the one a ``k`` step goes to is, above
         the current card at the top of the view, starts where the card below it does, less the
         space Textual's vertical layout leaves between them and the rows the card took when it
-        was last laid out. Any other card, or one that has yet to be laid out, is looked for."""
+        was last laid out. A card out of view just below a card in view, as the one a ``j`` step
+        goes to is, below a current card taller than the view, starts where the card above it
+        does, plus the rows that card took when it was last laid out and the space between them
+        (#287). Any other card, or one whose rows, or the card above's, are yet to be laid out, is
+        looked for."""
         if self.can_view_partial(card):
             return self._content_y(card)
         index = view.cards.index(card)
@@ -719,6 +724,12 @@ class ReaderPane(VerticalScroll):
             rows = card.outer_size.height
             if y is not None and rows:
                 return y - max(card.styles.margin.bottom, below.styles.margin.top) - rows
+        if index > 0:
+            above = view.cards[index - 1]
+            y = self._content_y(above) if self.can_view_partial(above) else None
+            rows = above.outer_size.height
+            if y is not None and rows:
+                return y + rows + max(above.styles.margin.bottom, card.styles.margin.top)
         return self._content_y(card)
 
     @property
