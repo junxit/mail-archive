@@ -328,7 +328,14 @@ def found_as_core_finds(demo: DemoMailbox, query: str, me: Iterable[str]) -> lis
     with closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
         with attach_vault(cache, open_vault(demo.vault_root)):
             return listing.found(
-                cache, query, retired=["work"], limit=SEARCH_LIMIT, tz=UTC, me=me, now=NOW
+                cache,
+                query,
+                retired=["work"],
+                limit=SEARCH_LIMIT,
+                tz=UTC,
+                me=me,
+                now=NOW,
+                conversations=True,  # As the TUI's search gathers them (#289).
             )
 
 
