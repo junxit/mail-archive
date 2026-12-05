@@ -1230,6 +1230,9 @@ def _move_by_label(
         for copy in moved:
             _change_labels(cache, copy.row, add=added, remove=removed)
     account = copies[0].account
+    # What each store took is worked out once for the move: worked out for each message, as a
+    # new set of every UID the store named, it took time growing with the move's square (#231).
+    took = [(store, _confirmed(store.named, owed=owed)) for store in stores]
     # The labels were stored in the folder the rows are synced from, All Mail, where a Gmail
     # message lives and keeps its UID (D2); the label views have UIDs of their own, which no
     # reply named, so the undo works here.
@@ -1241,7 +1244,7 @@ def _move_by_label(
             uid=copy.uid,
             cache_row=copy.row,
             relabeled=True,
-            **_undoing(stores, copy.uid, owed=owed),
+            **_undoing(took, copy.uid),
         )
         for copy in moved
     )
@@ -1378,7 +1381,9 @@ def _relabel(
     return tuple(sent)
 
 
-def _undoing(stores: Sequence[_LabelStore], uid: int, *, owed: bool) -> dict[str, frozenset[str]]:
+def _undoing(
+    stores: Sequence[tuple[_LabelStore, set[int] | None]], uid: int
+) -> dict[str, frozenset[str]]:
     """Work out what undo must store to put one message's labels back.
 
     It is the reverse of each store that took the message, by :func:`_confirmed`. A store
@@ -1387,9 +1392,10 @@ def _undoing(stores: Sequence[_LabelStore], uid: int, *, owed: bool) -> dict[str
     one it never had.
 
     Args:
-        stores: The stores the move sent, from :func:`_relabel`.
+        stores: The stores the move sent, from :func:`_relabel`, each with the UIDs
+            :func:`_confirmed` reads its reply as taking, or None when it can't tell: worked
+            out once for the whole move, not for each message (#231).
         uid: The message's UID.
-        owed: Whether the server advertises CONDSTORE.
 
     Returns:
         :class:`Reversal`'s ``add_labels``, ``remove_labels``, ``add_flags`` and
@@ -1401,8 +1407,7 @@ def _undoing(stores: Sequence[_LabelStore], uid: int, *, owed: bool) -> dict[str
         "add_flags": frozenset(),
         "remove_flags": frozenset(),
     }
-    for store in stores:
-        took = _confirmed(store.named, owed=owed)
+    for store, took in stores:
         if took is not None and uid not in took:
             continue
         key = f"{'remove' if store.add else 'add'}_{'labels' if store.labels else 'flags'}"
@@ -1627,8 +1632,10 @@ def plain_delete(
     when = int(moment.timestamp())
     moved = move_messages(session, cache, copies, trash)
     # Only what the move really moved is written down: on a server without MOVE, a message its
-    # UID COPY didn't name is still in its folder, so nothing says it was deleted.
-    gone = [copy for copy in copies if copy.uid in set(moved.uids)]
+    # UID COPY didn't name is still in its folder, so nothing says it was deleted. The set is
+    # made once, not once a message (#231).
+    took = set(moved.uids)
+    gone = [copy for copy in copies if copy.uid in took]
     # Now that the mail has left the folder, so a move the server refuses leaves no entry
     # behind. The bytes are in the On Demand cache, on this machine, so the move doesn't
     # take them away.
@@ -1637,11 +1644,12 @@ def plain_delete(
     # Both are keyed by the UID the message had before the move, which is the one every
     # reversal can be traced back to; its own UID is the Trash UID, which a message the move
     # gave no COPYUID for has none of.
+    old_uids = _uids_by_row(gone)
     reversals = tuple(
         replace(
             reversal,
-            deleted_row=rows.get(_uid_of(gone, reversal)),
-            bin_entry=kept.get(_uid_of(gone, reversal)),
+            deleted_row=rows.get(_uid_of(old_uids, reversal)),
+            bin_entry=kept.get(_uid_of(old_uids, reversal)),
         )
         for reversal in moved.undo.reversals
     )
@@ -1663,20 +1671,38 @@ def plain_delete(
     )
 
 
-def _uid_of(copies: Sequence[ServerCopy], reversal: Reversal) -> int:
-    """Find the UID a reversal's message had before it was moved.
+def _uids_by_row(copies: Sequence[ServerCopy]) -> dict[int, int]:
+    """Map each message's header cache row to the UID it had before it was moved.
+
+    It is made once for a delete, so that each reversal's old UID is a lookup in it rather
+    than a scan of every message, which took time growing with the delete's square (#231).
+    Where two copies name one row, the first one's UID is kept, as a scan in order finds it.
 
     Args:
         copies: The messages.
+
+    Returns:
+        Each row's UID.
+    """
+    uids: dict[int, int] = {}
+    for copy in copies:
+        uids.setdefault(copy.row, copy.uid)
+    return uids
+
+
+def _uid_of(uids: Mapping[int, int], reversal: Reversal) -> int:
+    """Find the UID a reversal's message had before it was moved.
+
+    Args:
+        uids: Each message's header cache row, mapped to its UID (:func:`_uids_by_row`).
         reversal: The reversal, whose UID is the one in Trash.
 
     Returns:
         The old UID, or 0 when none matches, which keeps the lookup harmless.
     """
-    for copy in copies:
-        if copy.row == reversal.cache_row:
-            return copy.uid
-    return 0
+    if reversal.cache_row is None:
+        return 0
+    return uids.get(reversal.cache_row, 0)
 
 
 def _keep_bytes(

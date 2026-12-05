@@ -1,0 +1,4 @@
+- Fixed: a move of many consecutive UIDs reads the COPYUID that names them in time growing with their number, not with its square (#231)
+- Fixed: a plain delete of many messages works out what moved, and each undo step's records, in time growing with their number, not its square (#231)
+- Fixed: a Gmail label move of many messages works out each message's undo in time growing with their number, not with its square (#231)
+- Added: checks that a move of 50,000 UIDs, a plain delete of 80,000 messages and a label move of 160,000 stay far under what each took before (#231)
