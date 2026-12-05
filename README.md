@@ -781,7 +781,7 @@ Every term must match. A term matches inside words, and ignores case and accents
 |---|---|
 | `word`, `"a phrase"` | Anywhere: the subject, the sender's and recipients' names and addresses, and the body of archived mail |
 | `from:x`, `to:x`, `subject:x` | In that field; `to:` covers Cc too. The value can be a quoted phrase: `from:"Ines Moreau"` |
-| `from:me`, `to:me` | From, or to (To or Cc), one of your addresses: each account's `email` in the config file |
+| `from:me`, `to:me` | From, or to (To or Cc), one of your addresses: each account's `email` in the config file, and each retired account's, as `vault.db` recorded it when the account was removed |
 | `has:attachment` | Mail with an attachment |
 | `is:unread`, `is:read`, `is:starred` | Its flags; for mail only in your vault, the flags in its file's name |
 | `is:needs-reply` | Mail to you, not from you, outside Junk and Trash, with no later message from you in its conversation: your reply in Sent counts, archived or not, and so does one since deleted, or one only in your vault, but never a draft |
@@ -796,7 +796,10 @@ Every term must match. A term matches inside words, and ignores case and accents
 - **Retired accounts** (see Account ids never change, below) are searched through your vault
   alone: their archived mail is found, and nothing else of theirs, since nothing logs in to a
   server the config file no longer names. Adding an account again under a retired id brings its
-  server's mail back to search.
+  server's mail back to search. A retired account's address is still yours in `from:me`, `to:me`
+  and `is:needs-reply`, as `vault.db` recorded it when `account remove` retired the account; one
+  retired by an earlier version has no address recorded, so its mail is yours only where another
+  account's address is on it.
 - **Short terms.** A term of one or two characters is too short for the index: it matches
   subjects, names and addresses, but not bodies.
 - **Bodies.** The text of archived mail is searched, its HTML parts converted to text included,
@@ -1285,7 +1288,8 @@ archived (decision D7).
 - **Removing an account retires its id.** `mail-archive account remove <id>` takes the account
   out of the config file and its password out of the keychain, as for any account. If the vault
   holds mail from it, that mail stays, untouched, and `vault.db` records the id as retired, with
-  the account's server and user name. It says so:
+  the account's server and user name, and its address (`email`), which search still takes as
+  yours (`from:me`, above). It says so:
 
   ```text
   Its mail stays in the vault at /Users/me/MailArchive, and the id 'work' is retired: an account added with that id again, for the same user on the same server, carries on with it.

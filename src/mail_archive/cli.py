@@ -1507,7 +1507,9 @@ def _search(args: argparse.Namespace, backends: Backends) -> int:
     marked = (config.vault / MARKER).is_file()
     vault = open_vault(config.vault, check_mounts=mounts) if marked else None
     # A retired id the config file lists again searches as any other account does (D7, #116).
-    retired = retired_accounts(config.vault).keys() - {account.id for account in config.accounts}
+    # Each other retired account's address, as vault.db recorded it, is still me (#223).
+    records = retired_accounts(config.vault)
+    retired = records.keys() - {account.id for account in config.accounts}
     with contextlib.closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
         if vault is not None:
             with attach_vault(cache, vault):
@@ -1523,7 +1525,7 @@ def _search(args: argparse.Namespace, backends: Backends) -> int:
                     account=args.account,
                     retired=retired,
                     limit=limit,
-                    me=config.addresses,
+                    me=config.me(records.values()),
                 )
                 known = sweeps(cache)
                 together = None if args.flat else gathered(cache, results.hits, retired=retired)

@@ -27,6 +27,7 @@ from mail_archive.config import (
     unused_color,
 )
 from mail_archive.core.sync import LOCK_DIR
+from mail_archive.core.vault import RetiredAccount
 
 HAND_WRITTEN = """\
 # My mail. Hand-written; mail-archive keeps these comments.
@@ -267,6 +268,24 @@ quit = "ctrl+q"
     assert config.sync_minutes == 15
     assert config.bin_retention_days == 7
     assert config.mark_read_on_open is False
+
+
+def test_me_is_the_accounts_addresses_and_each_retired_ones_recorded() -> None:
+    """Search's "me" (#12) is each account's address, and each retired account's that vault.db
+    recorded as it was retired (#223), every one as normalize_address() writes it. A record with
+    none, as one made before vault.db kept it, adds none, and an id the file lists again is its
+    entry's account, whose address is the file's."""
+    write_config(HAND_WRITTEN)
+    config = load_config(config_path(), default_vault=default_vault())
+    mine = {"jade@example.com", "jade@work.example"}
+    assert config.addresses == mine
+    assert config.me(()) == mine
+    records = [
+        RetiredAccount("old", "imap.old.example", "jade", 1, "Jade@Old.Example"),
+        RetiredAccount("older", "imap.older.example", "jade@older.example", 2),
+        RetiredAccount("work", "mail.work.example", "jade@work.example", 3, "jade@then.example"),
+    ]
+    assert config.me(records) == {*mine, "jade@old.example"}
 
 
 def test_account_defaults() -> None:

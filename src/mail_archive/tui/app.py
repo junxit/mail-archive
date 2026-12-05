@@ -754,6 +754,13 @@ class MailArchiveApp(App[None]):
         archived mail read them so (#116)."""
         return frozenset(entry.id for entry in self._accounts if entry.retired)
 
+    def _me(self) -> frozenset[str]:
+        """Who a search or a view takes as me: the config file's accounts' addresses, and each
+        of the sidebar's retired accounts' that ``vault.db`` recorded (:meth:`Config.me`,
+        #223), as :meth:`_retired` reads them."""
+        accounts = [entry.account for entry in self._accounts]
+        return self.config.me(each for each in accounts if isinstance(each, RetiredAccount))
+
     def _no_folder(self) -> str:
         """What the list says while no account has a folder: how to add one, or to sync."""
         if not self.config.accounts:
@@ -2569,7 +2576,7 @@ class MailArchiveApp(App[None]):
     async def _read_search(self, search: _Search, keep: bool) -> None:
         """Read what a search finds, and show it in the list."""
         messages = self.query_one(MessageList)
-        me, now = self.config.addresses, self._now()
+        me, now = self._me(), self._now()
         inside = search.inside[0] if search.inside is not None else None
         try:
             found = await self.data.call(
@@ -2773,7 +2780,7 @@ class MailArchiveApp(App[None]):
         return Matching(
             query,
             retired=tuple(sorted(self._retired())),
-            me=tuple(sorted(self.config.addresses)),
+            me=tuple(sorted(self._me())),
             now=self._now(),
             tz=self._tz,
         )

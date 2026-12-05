@@ -299,7 +299,8 @@ mail-archive/
 - **The vault holds only what cannot be re-derived.** `Maildir/` is the archive. `vault.db` holds
   each folder's directory, provenance (account, folder, UIDVALIDITY, UID, `X-GM-MSGID`, Message-ID,
   RFC822.SIZE, sha256, size, file name, `archived_at`, `server_gone_at`, and Gmail labels and
-  `X-GM-THRID`), the retired accounts, the job journal, what the user has removed from the vault
+  `X-GM-THRID`), the retired accounts (each one's server, login and, from vault migration 0013,
+  address, #223), the job journal, what the user has removed from the vault
   (`removed_mail`, below), what the two bins hold, tags and saved views. It travels and is
   backed up with the mail. `X-GM-THRID`, the message's conversation on Gmail (vault migration
   0012, #157), is there because nothing can tell it once the message has left Gmail: a file's
@@ -1462,7 +1463,8 @@ message from a label folder only removes the label, so the mail stays in All Mai
     each of them once, in the state its folder shows, and none of its header cache rows, so
     its mail that was never archived, which nothing can open, doesn't show: `search()` takes
     the retired ids, since `core` never reads the config file, and the caller gives them (the
-    TUI from the sidebar's accounts, `mail-archive search` from `vault.db` less the file's).
+    TUI from the sidebar's accounts, `mail-archive search` from `vault.db` less the file's),
+    with the address each one's record holds among my addresses (#223, Search below).
     Its folders list each conversation once, as any account's do, and the row's count, its
     messages and the thread view take only its copies: of a message's copies, the one archived
     from the folder, where it has one (#224). A copy's thread is still its server copies'
@@ -1549,8 +1551,12 @@ message from a label folder only removes the label, so the mail stays in All Mai
   account, and the newest 400 hits fill the list in place of the folder until `Esc`, a row
   each, never gathered into conversations, as `mail-archive search --flat` prints them (§5.4).
   Its "me", in `from:me`, `to:me` and `is:needs-reply`, is the config's account addresses
-  (`Config.addresses`, where #18 adds identities'), and a time ago such as `after:30d` counts
-  back from the app's clock, in the local time zone (D18).
+  (`Config.addresses`, where #18 adds identities'), with each retired account's own address
+  that `vault.db` recorded as `account remove` retired it (vault migration 0013, #223): the
+  caller gives them, from the records it reads for the retired ids (`Config.me()`), as core
+  never reads the config file, so an id the file lists again is the file's account. One retired
+  before 0013 has no address, and its mail is mine only where a listed address is on it. A time
+  ago such as `after:30d` counts back from the app's clock, in the local time zone (D18).
 - **Indexing at the start (#94).** Once the first folder is open, the TUI indexes the vault
   files not indexed yet, HTML parts' text included, as `mail-archive search` does before it
   searches (`index_vault()`, §5.4): a job on a thread worker of its own, not the data thread's,

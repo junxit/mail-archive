@@ -1441,12 +1441,16 @@ class RetiredAccount:
         host: The IMAP server its mail came from.
         username: The login its mail came from.
         retired_at: When it was retired, in Unix seconds.
+        email: Its own address, as its config entry wrote it when it was retired, which search
+            still takes as mine (#223); None for one retired before ``vault.db`` kept it (vault
+            migration 0013).
     """
 
     account: str
     host: str
     username: str
     retired_at: int
+    email: str | None = None
 
     def matches(self, host: str, username: str) -> bool:
         """Say whether an account is this one: the same user on the same server.
@@ -1488,6 +1492,10 @@ def normal_host(host: str) -> str:
 def retired_accounts(root: Path) -> dict[str, RetiredAccount]:
     """List the retired accounts, reading ``vault.db`` without changing it.
 
+    Nothing migrates it first, as loading the config reads it, so it may be one made before
+    vault migration 0013 kept each account's address: its records read with none, as they
+    would once migrated.
+
     Args:
         root: The vault's directory, from the config file.
 
@@ -1497,7 +1505,12 @@ def retired_accounts(root: Path) -> dict[str, RetiredAccount]:
     Raises:
         sqlite3.Error: If ``vault.db`` can't be read.
     """
-    rows = _query(root, "SELECT account, host, username, retired_at FROM retired_accounts")
+    kept = _query(root, "SELECT 1 FROM pragma_table_info('retired_accounts') WHERE name = 'email'")
+    email = "email" if kept else "NULL"
+    rows = _query(
+        root,
+        f"SELECT account, host, username, retired_at, {email} FROM retired_accounts",  # noqa: S608
+    )
     return {row[0]: RetiredAccount(*row) for row in rows}
 
 
@@ -1507,20 +1520,23 @@ def retire_account(
     *,
     host: str,
     username: str,
+    email: str | None = None,
     clock: Callable[[], datetime] = _now,
 ) -> RetiredAccount:
     """Record an account as retired, keeping its id for its mail in the vault (D7).
 
     Nothing in the vault changes but this record. Retiring an account already retired, as one
     listed again whose resume didn't finish, records it again as of now, keeping the server and
-    user name first recorded. Another account can't take over that record: the id stays the
-    first account's.
+    user name first recorded, with the address given now, if one is. Another account can't
+    take over that record: the id stays the first account's.
 
     Args:
         root: The vault's directory.
         account: The account's id.
         host: Its IMAP server.
         username: Its login.
+        email: Its own address, as its config entry writes it, which search still takes as mine
+            once it is retired (#223); None for none, or to keep the one recorded.
         clock: Tells the time.
 
     Returns:
@@ -1537,10 +1553,12 @@ def retire_account(
     now = int(clock().timestamp())
     with closing(connect(path, VAULT)) as connection, transaction(connection):
         row = connection.execute(
-            "SELECT host, username FROM retired_accounts WHERE account = ?", (account,)
+            "SELECT host, username, email FROM retired_accounts WHERE account = ?", (account,)
         ).fetchone()
         if row is not None:
-            existing = RetiredAccount(account, row[0], row[1], now)
+            existing = RetiredAccount(
+                account, row[0], row[1], now, row[2] if email is None else email
+            )
             if not existing.matches(host, username):
                 raise VaultError(
                     f"its id is retired already, for user {existing.username!r} on "
@@ -1550,14 +1568,15 @@ def retire_account(
                     "out of the config file by hand"
                 )
             connection.execute(
-                "UPDATE retired_accounts SET retired_at = ? WHERE account = ?", (now, account)
+                "UPDATE retired_accounts SET retired_at = ?, email = ? WHERE account = ?",
+                (now, existing.email, account),
             )
             return existing
-        retired = RetiredAccount(account, host, username, now)
+        retired = RetiredAccount(account, host, username, now, email)
         connection.execute(
-            "INSERT INTO retired_accounts (account, host, username, retired_at) "
-            "VALUES (?, ?, ?, ?)",
-            (retired.account, retired.host, retired.username, retired.retired_at),
+            "INSERT INTO retired_accounts (account, host, username, retired_at, email) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (retired.account, retired.host, retired.username, retired.retired_at, retired.email),
         )
     return retired
 

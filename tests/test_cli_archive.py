@@ -1052,6 +1052,22 @@ def test_the_library_retires_on_remove_and_resumes_on_add(work: FakeImapServer) 
     assert add_account(home, config_path(), default_vault=default_vault()) is None
 
 
+def test_removing_an_account_records_its_own_address_apart_from_its_login(
+    work: FakeImapServer,
+) -> None:
+    """vault.db records the address the entry wrote, as it wrote it, beside the login its mail
+    came from, which only some servers make the address, for search's "me" (#223)."""
+    write_config(WORK.replace("jade@work.example", "Jade@Work.example") + 'username = "jade"\n')
+    assert main(["archive", "--account", "work"]) == 0
+    assert main(["account", "remove", "work"]) == 0
+    (retired,) = retired_accounts(vault_root()).values()
+    assert (retired.host, retired.username, retired.email) == (
+        "mail.work.example",
+        "jade",
+        "Jade@Work.example",
+    )
+
+
 def test_removing_an_account_with_no_mail_in_the_vault_retires_nothing(
     work: FakeImapServer, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -23,7 +23,7 @@ from typing import Any
 import pytest
 
 from mail_archive.core import vault as vault_module
-from mail_archive.core.db import CACHE, connect
+from mail_archive.core.db import CACHE, VAULT, connect, load_migrations, migrate, schema_version
 from mail_archive.core.jobs import server_folders
 from mail_archive.core.vault import (
     DB_FILE,
@@ -2153,6 +2153,53 @@ def test_a_retirement_keeps_its_first_record(vault: Vault, vault_db: sqlite3.Con
         with pytest.raises(VaultError, match="its id is retired already, for user 'jade'"):
             retire_account(vault.root, ACCOUNT, host=host, username=username)
     assert retired_accounts(vault.root)[ACCOUNT].host == first.host
+
+
+def test_a_retirement_records_the_accounts_address(
+    vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """vault.db keeps the address the account's entry wrote, as it wrote it, beside the server
+    and login its mail came from, for search's "me" (#223). Retired again, the record takes the
+    address given then, and keeps its own when none is given; refused, it stays as it was."""
+    first = retire_account(
+        vault.root, ACCOUNT, host="mail.work.example", username="jade", email="Jade@Work.example"
+    )
+    assert first.email == "Jade@Work.example"
+    assert retired_accounts(vault.root) == {ACCOUNT: first}
+    again = retire_account(
+        vault.root, ACCOUNT, host="mail.work.example", username="jade", email="jade.n@work.example"
+    )
+    assert (again.username, again.email) == ("jade", "jade.n@work.example")
+    assert retired_accounts(vault.root) == {ACCOUNT: again}
+    kept = retire_account(vault.root, ACCOUNT, host="mail.work.example", username="jade")
+    assert kept.email == "jade.n@work.example"
+    assert retired_accounts(vault.root) == {ACCOUNT: kept}
+    with pytest.raises(VaultError, match="its id is retired already"):
+        retire_account(vault.root, ACCOUNT, host="h", username="u", email="other@else.example")
+    assert retired_accounts(vault.root) == {ACCOUNT: kept}
+
+
+def test_a_vault_db_from_before_addresses_reads_its_retirements_with_none(
+    vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A vault.db made before vault migration 0013 (#223), which loading the config reads before
+    anything migrates it, lists each retired account with no address, and stays at its version.
+    Opened, it is migrated, and its records still have none: nothing tells what it was."""
+    retire_account(
+        vault.root, ACCOUNT, host="mail.work.example", username="jade", email="jade@work.example"
+    )
+    migrations = load_migrations(VAULT)
+    (number,) = [each.number for each in migrations if each.name == "retired_addresses"]
+    migrate(vault_db, migrations, number - 1)
+
+    (record,) = retired_accounts(vault.root).values()
+
+    assert (record.account, record.host, record.username) == (ACCOUNT, "mail.work.example", "jade")
+    assert record.email is None
+    assert schema_version(vault_db) == number - 1
+    with closing(vault.open_db()) as opened:
+        assert schema_version(opened) == len(migrations)
+    assert retired_accounts(vault.root) == {ACCOUNT: record}
 
 
 @pytest.mark.parametrize(

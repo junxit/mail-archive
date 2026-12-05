@@ -268,8 +268,8 @@ class Config:
 
     @property
     def addresses(self) -> frozenset[str]:
-        """My addresses: what search's ``from:me``, ``to:me`` and ``is:needs-reply`` take as
-        me (#12). Each account's address, as
+        """My accounts' addresses, which search's ``from:me``, ``to:me`` and ``is:needs-reply``
+        take as me (#12), with the retired accounts' (:meth:`me`). Each account's address, as
         :func:`~mail_archive.core.identity.normalize_address` writes it; #18 adds each
         identity's here."""
         return frozenset(
@@ -277,6 +277,27 @@ class Config:
             for address in (normalize_address(account.email) for account in self.accounts)
             if address is not None
         )
+
+    def me(self, retired: Iterable[RetiredAccount]) -> frozenset[str]:
+        """Who search's ``from:me``, ``to:me`` and ``is:needs-reply`` take as me: my accounts'
+        addresses (:attr:`addresses`), and each retired account's own, as ``vault.db`` recorded
+        it when the account was retired (D7, #223). An id this file lists again is its
+        account's, whose address is the file's; a record with no address, as one made before
+        ``vault.db`` kept it, adds none.
+
+        Args:
+            retired: The retired accounts, as ``vault.db`` records them. The caller reads them,
+                as it does for search's retired ids, since search never reads the config file.
+
+        Returns:
+            The addresses, each as :func:`~mail_archive.core.identity.normalize_address`
+            writes it.
+        """
+        listed = {account.id for account in self.accounts}
+        recorded = (
+            normalize_address(record.email) for record in retired if record.account not in listed
+        )
+        return self.addresses | {address for address in recorded if address is not None}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -819,7 +840,8 @@ def remove_account(
     An account whose mail is in the vault is retired first (D7). Its mail stays as it is, and
     ``vault.db`` records the id as retired, with the account's server and login, so that
     loading no longer asks for it, and only that user on that server can carry on with its mail
-    (:func:`add_account`). An entry under an id retired already for another user or server,
+    (:func:`add_account`); and with its address, which search still takes as mine
+    (:meth:`Config.me`, #223). An entry under an id retired already for another user or server,
     which loading refuses, as one added while the vault's drive wasn't connected, never
     archived any mail: it is taken out, and the retirement stays as it was recorded. The
     vault's lock is held meanwhile, so an archive under way can't write the account's first
@@ -862,7 +884,11 @@ def remove_account(
                 retired = retired_accounts(config.vault).get(account_id)
                 if retired is None or retired.matches(removed.host, removed.username):
                     retired = retire_account(
-                        config.vault, account_id, host=removed.host, username=removed.username
+                        config.vault,
+                        account_id,
+                        host=removed.host,
+                        username=removed.username,
+                        email=removed.email,
                     )
                 # Else the id is retired for another account, whose mail the vault keeps under
                 # it: this entry, which loading refuses, never archived any, so it goes, and

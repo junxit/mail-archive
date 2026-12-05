@@ -29,7 +29,8 @@ from mail_archive.config import (
 )
 from mail_archive.core import listing
 from mail_archive.core import vault as vault_module
-from mail_archive.core.db import CACHE, CACHE_FILE, connect, transaction
+from mail_archive.core.db import CACHE, CACHE_FILE, connect, load_migrations, migrate, transaction
+from mail_archive.core.db import VAULT as VAULT_DB
 from mail_archive.core.imap import ImapSession
 from mail_archive.core.listing import SERVER, VAULT, Scope, account_folders, gathered
 from mail_archive.core.models import HeaderRow
@@ -43,6 +44,7 @@ from mail_archive.core.vault import (
     Vault,
     message_file_name,
     open_vault,
+    retire_account,
     vault_lock,
 )
 from mail_archive.demo.fake_server import FakeImapServer, FakeImapSession
@@ -324,6 +326,99 @@ def test_a_retired_accounts_mail_is_searched_from_its_vault_copies_alone(
     assert main(["search", "state:server"]) == 0
     (line,) = capsys.readouterr().out.splitlines()
     assert "  ☁  " in line and line.endswith("Invoice LU-2026-0917")
+
+
+#: My reply to Ines's lunch question (PLAIN), in its conversation by its References.
+LUNCH_REPLY = crlf(
+    """\
+Date: Thu, 24 Sep 2026 11:30:00 +0200
+From: Tobias Klein <tobias@example.org>
+To: Ines Moreau <ines@example.com>
+Subject: Re: Lunch on Friday?
+Message-ID: <lunch-reply@example.org>
+In-Reply-To: <lunch-friday@example.com>
+References: <lunch-friday@example.com>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Friday works.
+"""
+)
+
+
+def retire_tobias(server: FakeImapServer) -> Account:
+    """Give work the address its mail is to, add my reply to the lunch question to its INBOX,
+    sync, archive INBOX, and take work out of the config file, as account remove does: its id
+    is retired, with its address (#223).
+
+    Returns:
+        work's config entry, as it was removed.
+    """
+    write_config(WORK.replace("jade@work.example", "Tobias@Example.org"))
+    server.add_message("INBOX", LUNCH_REPLY, internal_date=WHEN + timedelta(hours=2))
+    assert main(["sync"]) == 0
+    assert main(["archive", "--account", "work", "--folder", "INBOX"]) == 0
+    removed, retirement = remove_account(
+        "work", config_path(), lock_dir=data_dir() / LOCK_DIR, default_vault=default_vault()
+    )
+    assert retirement is not None and retirement.email == "Tobias@Example.org"
+    return removed
+
+
+def found_subjects(capsys: pytest.CaptureFixture[str], query: str) -> list[str]:
+    """Search, a message a line, and give each hit's subject, newest first."""
+    capsys.readouterr()
+    assert main(["search", "--flat", query]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    if lines == ["No messages match."]:
+        return []
+    return [line.rsplit("  ", 1)[-1] for line in lines]
+
+
+def test_a_retired_accounts_own_address_is_still_me(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Once the id is retired (D7), its address is still me, as account remove recorded it
+    (#223): to:me finds its archived mail to it, from:me what it sent, and is:needs-reply the
+    mail to it that no later message from me answers. An id the config file lists again is its
+    entry's account, whose address alone is mine, whatever vault.db still records."""
+    removed = retire_tobias(server)
+
+    assert found_subjects(capsys, "to:me") == ["Note 1", "Lunch on Friday?"]
+    assert found_subjects(capsys, "from:me") == ["Re: Lunch on Friday?"]
+    assert found_subjects(capsys, "is:needs-reply") == ["Note 1"]
+
+    add_account(removed, config_path(), default_vault=default_vault())
+    retire_account(  # As a resume that didn't finish leaves it, with another address.
+        configured_vault(),
+        "work",
+        host=removed.host,
+        username=removed.username,
+        email="ines@example.com",
+    )
+    assert found_subjects(capsys, "from:me") == ["Re: Lunch on Friday?"]
+    assert found_subjects(capsys, "to:me") == ["Note 1", "Lunch on Friday?", "Invoice LU-2026-0917"]
+
+
+def test_a_retirement_recorded_before_addresses_were_kept_searches_as_before(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A vault.db made before vault migration 0013, whose retirement records no address, loads,
+    and search reads it and migrates it: that account's mail is nobody's, as before #223, so
+    to:me, from:me and is:needs-reply find none of it, while the rest of search finds it."""
+    retire_tobias(server)
+    path = configured_vault() / DB_FILE
+    migrations = load_migrations(VAULT_DB)
+    (number,) = [each.number for each in migrations if each.name == "retired_addresses"]
+    with closing(connect(path, VAULT_DB)) as vault_db:
+        migrate(vault_db, migrations, number - 1)
+
+    for query in ("to:me", "from:me", "is:needs-reply"):
+        assert found_subjects(capsys, query) == []
+    assert found_subjects(capsys, "lunch") == ["Re: Lunch on Friday?", "Lunch on Friday?"]
+    with closing(connect(path, VAULT_DB)) as vault_db:
+        records = vault_db.execute("SELECT account, email FROM retired_accounts").fetchall()
+    assert records == [("work", None)]
 
 
 HTML_MENU = crlf(

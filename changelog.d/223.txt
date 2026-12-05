@@ -1,0 +1,4 @@
+- Added: vault migration 0013 adds `retired_accounts.email`, which `account remove` fills with the entry's address as it retires the account (#223)
+- Changed: a retired account's recorded address is me in `from:me`, `to:me` and `is:needs-reply`, in `mail-archive search` and the TUI's search and views (#223)
+- Added: `Config.me()` gives search's "me": the listed accounts' addresses, with the retired ones' from the records the caller reads (#223)
+- Changed: README.md and docs/PLAN.md §5.3 and §6.1 say who search's "me" is, and that a retired account's record keeps its address (#223)

@@ -1030,6 +1030,41 @@ def test_the_vault_gmail_thread_ids_migration_keeps_every_row_up_and_down(
         assert schema(blank) == schema(new)
 
 
+def test_the_vault_retired_addresses_migration_keeps_every_row_up_and_down(
+    blank: sqlite3.Connection, tmp_path: Path
+) -> None:
+    """The vault migration that keeps a retired account's address (#223) applies to a vault.db
+    with retired accounts: it adds retired_accounts.email, NULL on every row, as an account
+    retired before it has no address, and keeps every row as it was. Its Down section drops it,
+    keeping every row too, and Up again leaves the schema as a new vault.db has it."""
+    migrations = load_migrations(VAULT)
+    number = numbered(VAULT, "retired_addresses")
+    migrate(blank, migrations, number - 1)
+    blank.execute(
+        "INSERT INTO retired_accounts (account, host, username, retired_at) VALUES "
+        "('work', 'mail.work.example', 'jade', 1), ('home', 'imap.home.example', 'a@home.test', 2)"
+    )
+    columns = [row[1] for row in blank.execute("PRAGMA table_info(retired_accounts)")]
+    before = blank.execute("SELECT * FROM retired_accounts ORDER BY account").fetchall()
+
+    migrate(blank, migrations, number)
+
+    added = [row[1] for row in blank.execute("PRAGMA table_info(retired_accounts)")]
+    assert added == [*columns, "email"]
+    kept = blank.execute("SELECT * FROM retired_accounts ORDER BY account").fetchall()
+    assert kept == [(*row, None) for row in before]
+    blank.execute("UPDATE retired_accounts SET email = 'Jade@Work.example' WHERE account = 'work'")
+    assert_consistent(blank)
+
+    migrate(blank, migrations, number - 1)
+
+    assert blank.execute("SELECT * FROM retired_accounts ORDER BY account").fetchall() == before
+    assert_consistent(blank)
+    migrate(blank, migrations)
+    with closing(connect(tmp_path / "new.db", VAULT)) as new:
+        assert schema(blank) == schema(new)
+
+
 def test_the_cache_vault_gmail_threads_migration_keeps_every_body_up_and_down(
     blank: sqlite3.Connection,
 ) -> None:
