@@ -1541,12 +1541,12 @@ class MailArchiveApp(App[None]):
         reader = self.query_one(ReaderPane)
         messages = self.query_one(MessageList)
         if self.focused is not reader and messages.display and messages.selected:
-            chosen = self._ask_removals(sorted(messages.selected), None)
+            chosen = later(self._ask_removals, sorted(messages.selected), None)
             self.run_worker(chosen, group="removal", exclusive=True, exit_on_error=False)
             return
         row = reader.row
         if reader.in_conversation and row is not None:  # It stands for every message (#10).
-            whole = self._ask_removals(list(row.keys), row)
+            whole = later(self._ask_removals, list(row.keys), row)
             self.run_worker(whole, group="removal", exclusive=True, exit_on_error=False)
             return
         why = removing.refusal(row)
