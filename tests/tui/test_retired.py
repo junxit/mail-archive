@@ -9,6 +9,7 @@ sessions are recorded, so a test can tell that nothing tried to log in to ``work
 
 import dataclasses
 import hashlib
+import itertools
 import json
 import re
 from collections.abc import Callable
@@ -21,13 +22,21 @@ from textual.pilot import Pilot
 from textual.widgets.tree import TreeNode
 
 from mail_archive.config import Account, remove_account
+from mail_archive.core import listing
 from mail_archive.core.db import CACHE, CACHE_FILE, VAULT, connect, transaction
 from mail_archive.core.listing import SERVER as SERVER_ROW
 from mail_archive.core.listing import VAULT as VAULT_ROW
-from mail_archive.core.listing import Folder
+from mail_archive.core.listing import Folder, Scope
 from mail_archive.core.opening import Origin
+from mail_archive.core.state import attach_vault
 from mail_archive.core.sync import LOCK_DIR
-from mail_archive.core.vault import DB_FILE, RetiredAccount, retire_account, retired_accounts
+from mail_archive.core.vault import (
+    DB_FILE,
+    RetiredAccount,
+    open_vault,
+    retire_account,
+    retired_accounts,
+)
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui import archiving
 from mail_archive.tui.app import MailArchiveApp
@@ -38,6 +47,7 @@ from mail_archive.tui.widgets.sidebar import NodeData, Sidebar
 from mail_archive.tui.widgets.thread import ThreadView
 from mail_archive.tui.work import Job
 from tests.conftest import copy_demo
+from tests.core.test_removal import twin_of
 from tests.tui.helpers import NOW, SIZE, app_on, config_of, screen_text, settle
 
 #: C0 and C1 controls but newline and tab, DEL, and the bidirectional controls U+202A to U+202E
@@ -345,6 +355,80 @@ async def test_a_retired_accounts_folder_lists_conversations_from_its_vault_copi
         assert threads  # Its INBOX holds conversations of more than one copy.
     assert "work" not in retired.opened
     assert vault_files(retired.demo.vault_root) == before
+
+
+def twinned(demo: DemoMailbox) -> tuple[str, int, int, int]:
+    """Give one of the retired INBOX's copies a twin in another of its folders, as a vault from
+    before #90 may hold a message archived from both: a copy, with an identity, of a
+    conversation of several messages that the folder holds none of, so that the twin is that
+    conversation's row there (#224).
+
+    Returns:
+        The folder's name, the copy, its twin, and the twin's place in the folder's list.
+    """
+    vault = open_vault(demo.vault_root)
+    with closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        with attach_vault(cache, vault):
+            ((_, folders),) = listing.retired_folders(cache)
+            sources = {each.name: each.source for each in folders if each.source is not None}
+            listed = {
+                name: listing.page(cache, source, Scope.ALL, conversations=True, limit=1000)
+                for name, source in sources.items()
+            }
+            for row, name in itertools.product(listed["INBOX"], sorted(listed)):
+                # Another folder, not one nested in another, which the sidebar may show folded,
+                # that holds none of a conversation of several messages.
+                if name == "INBOX" or "." in name or row.messages < 2:
+                    continue
+                if row.thread in {each.thread for each in listed[name]}:
+                    continue
+                copies = [
+                    each.id
+                    for each in listing.conversation_rows(cache, row.members)
+                    if each.place == "INBOX"
+                    and cache.execute(
+                        "SELECT identity IS NOT NULL FROM vault.messages WHERE id = ?", (each.id,)
+                    ).fetchone()[0]
+                ]
+                if copies:
+                    break
+            else:
+                raise AssertionError("no conversation of the retired INBOX to twin")
+        twin, _ = twin_of(vault, copies[0], name)
+        with attach_vault(cache, vault):
+            rows = listing.page(cache, sources[name], Scope.ALL, conversations=True, limit=1000)
+    index = next(n for n, row in enumerate(rows) if (row.kind, row.id) == (VAULT_ROW, twin))
+    return name, copies[0], twin, index
+
+
+async def test_a_retired_folder_shows_its_own_copy_of_a_message_archived_from_two_folders(
+    retired: Retired,
+) -> None:
+    """Where the vault holds a message twice, archived from INBOX and from another folder, as a
+    vault from before #90 may, that folder's conversation shows its own copy of it: the copy
+    its row in the list is, which the thread view shows in that folder, and not INBOX's copy,
+    whose row id is the lower (#224). Nothing logs in to its server."""
+    name, copy, twin, index = twinned(retired.demo)
+    app = retired.app()
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await open_in_sidebar(pilot, app, "work", name)
+        messages = app.query_one(MessageList)
+        messages.move_to(index)
+        await settle(pilot)
+        row = messages.current
+        assert row is not None and (row.kind, row.id) == (VAULT_ROW, twin) and row.messages > 1
+        assert (VAULT_ROW, twin) in row.keys and (VAULT_ROW, copy) not in row.keys
+        reader = app.query_one(ReaderPane)
+        assert reader.in_conversation and reader.row is row
+        shown = reader.query_one(ThreadView).rows
+        assert [(each.kind, each.id) for each in shown] == [
+            (each.kind, each.id) for each in reader.members
+        ]
+        assert len(shown) == row.messages
+        places = {(each.kind, each.id): each.place for each in shown}
+        assert places.get((VAULT_ROW, twin)) == name and (VAULT_ROW, copy) not in places
+    assert "work" not in retired.opened
 
 
 async def test_a_retired_id_the_config_lists_again_is_listed_once(retired: Retired) -> None:

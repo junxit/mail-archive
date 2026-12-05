@@ -1,0 +1,4 @@
+- Fixed: `core.conversations.rethread()` takes the retired ids, as `update()` does, and keeps a retired account's copies in their conversations (#224)
+- Fixed: a conversation shows the open folder's vault copy of a message archived from two folders, in its row's messages and the thread view (#224)
+- Added: a test that, with a new `cache.db`, `mail-archive search` gathers a retired account's copies into the conversations its folders list (#224)
+- Changed: docs/PLAN.md §5.5 and §6.1 say which copy of a message a folder's conversation shows, and that `rethread()` threads a retired account's (#224)

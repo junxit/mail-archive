@@ -1,7 +1,8 @@
 """The message list's conversations (#10): each conversation once in a folder, at its newest row,
 with every message of it, across the account's folders, against the demo mailbox; and with a
 new cache.db, by the vault copies' own files (#103). A search's hits gathered into the same
-conversations, for ``mail-archive search`` (#158).
+conversations, for ``mail-archive search`` (#158). A message archived from two folders, shown
+in each by that folder's copy (#224).
 
 Pages are checked against the folder's rows worked out the slow way, as the list's own tests
 do (:func:`tests.core.test_listing.reference`), then grouped in Python by thread.
@@ -42,12 +43,13 @@ from mail_archive.core.mime import read_document
 from mail_archive.core.search import BodyKey, BodyText, Hit, index_vault, search
 from mail_archive.core.state import Detail, Place, attach_vault, vault_row_states
 from mail_archive.core.sync import sync_account
-from mail_archive.core.vault import open_vault, retire_account
+from mail_archive.core.vault import Vault, open_vault, retire_account
 from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.demo.mailbox import DemoMailbox
 from tests.archiving import archive
 from tests.conftest import copy_demo
 from tests.core.test_listing import reference
+from tests.core.test_removal import twin_of
 from tests.messages import crlf
 
 
@@ -772,3 +774,109 @@ def test_a_retired_accounts_hits_are_gathered_from_its_copies_alone(
                     assert each.senders == shown[each.thread].senders, query
                     many += each.messages > 1
             assert many
+
+
+# --- A message archived from two folders shows the folder's own copy (#224) --------------------
+
+
+def archived_twice(tmp_path: Path) -> tuple[FakeImapServer, Vault, dict[str, int], tuple[int, int]]:
+    """Archive a conversation, Dana's message in INBOX, Tobias's reply in Sent and Priya's reply
+    to both in INBOX; then give Dana's copy a twin in Sent, as a vault from before #90 may hold a
+    message archived from two folders. The twin's row id is the higher.
+
+    Returns:
+        The server; the vault; each message's UID, by its sender's name; and Dana's two copies,
+        INBOX's then Sent's.
+    """
+    server = FakeImapServer()
+    server.add_folder("Sent", special_use="\\Sent")
+    when = datetime(2026, 9, 21, 8, 0, tzinfo=UTC)
+    placed = {
+        "dana": ("INBOX", note("dana"), when),
+        "tobias": ("Sent", note("tobias", "dana"), when + timedelta(hours=1)),
+        "priya": ("INBOX", note("priya", "dana", "tobias"), when + timedelta(2)),
+    }
+    uids = {
+        name: server.add_message(folder, raw, internal_date=date)
+        for name, (folder, raw, date) in placed.items()
+    }
+    vault = open_vault(tmp_path / "vault", create=True)
+    with closing(connect(tmp_path / CACHE_FILE, CACHE)) as cache, closing(vault.open_db()) as db:
+        with server.connect() as session:
+            assert sync_account(session, cache, "work").swept
+        done = archive(server, cache, vault, db, "work")
+        assert done is not None and done.total == len(placed)
+        (dana,) = db.execute(
+            "SELECT id FROM messages WHERE message_id = '<dana@example.com>'"
+        ).fetchone()
+    twin, _ = twin_of(vault, dana, "Sent")
+    assert twin > dana
+    return server, vault, uids, (dana, twin)
+
+
+def test_a_retired_folder_shows_its_own_copy_of_a_message_archived_from_two_folders(
+    tmp_path: Path,
+) -> None:
+    """Where a retired account's vault holds a message twice, archived from two folders, a
+    conversation in either folder shows that folder's copy of it, in the row's messages and so
+    in the thread view, with its folder, as a server row in the list's own folder stands for
+    its message; not the copy with the lower row id. Each message is still there once (#224).
+    With a new cache.db, whose threads come from the copies' own files (#116)."""
+    _, vault, _, (dana, twin) = archived_twice(tmp_path)
+    retire_account(vault.root, "work", host="imap.example", username="tobias")
+    for each in tmp_path.glob(f"{CACHE_FILE}*"):
+        each.unlink()  # Disposable (D8); nothing syncs a retired account to fill it again.
+
+    with closing(connect(tmp_path / CACHE_FILE, CACHE)) as cache:
+        with attach_vault(cache, vault):
+            index_vault(cache, vault, source=BodyText.HTML, reader=read_document)
+        assert update_indexed(cache, retired=["work"]).copies == 3
+        with attach_vault(cache, vault):
+            for source in retired_sources(cache):
+                copy = {"INBOX": dana, "Sent": twin}[source.name]
+                for scope in (Scope.ALL, Scope.VAULT):
+                    (row,) = page(cache, source, scope, conversations=True)
+                    shown = conversation_rows(cache, row.members)
+                    assert [(each.kind, each.from_address, each.place) for each in shown] == [
+                        (VAULT, "dana@example.com", source.name),
+                        (VAULT, "tobias@example.com", "Sent"),
+                        (VAULT, "priya@example.com", "INBOX"),
+                    ], (source.name, scope)
+                    assert shown[0].id == copy and row.messages == 3
+                    assert row.thread is not None
+                    folders = source.vault_folders
+                    found = conversation(cache, row.thread, vault_folders=folders, retired=True)
+                    assert found == shown
+
+
+def test_a_listed_folders_vault_scope_shows_its_own_copy_of_a_message_archived_twice(
+    tmp_path: Path,
+) -> None:
+    """The same in a listed account's folders, where a message the server no longer has is in
+    its conversations by a vault copy: in the Vault scope, and in All, each folder's copy of it
+    stands for it there, beside the server's rows of the others (#224). The vault is indexed,
+    as the TUI does as it starts, so that the twin, which no row of its folder holds, has a
+    sender to show."""
+    server, vault, uids, (dana, twin) = archived_twice(tmp_path)
+    server.expunge("INBOX", [uids["dana"]])  # Now only in the vault.
+
+    with closing(connect(tmp_path / CACHE_FILE, CACHE)) as cache:
+        with server.connect() as session:
+            assert sync_account(session, cache, "work").swept
+        with attach_vault(cache, vault):
+            index_vault(cache, vault, source=BodyText.HTML, reader=read_document)
+            sources = {
+                folder.name: folder.source
+                for folder in account_folders(cache, "work")
+                if folder.source is not None
+            }
+            for name, copy in (("INBOX", dana), ("Sent", twin)):
+                for scope in (Scope.VAULT, Scope.ALL):
+                    (row,) = page(cache, sources[name], scope, conversations=True)
+                    shown = conversation_rows(cache, row.members)
+                    assert [(each.kind, each.from_address, each.place) for each in shown] == [
+                        (VAULT, "dana@example.com", name),
+                        (SERVER, "tobias@example.com", "Sent"),
+                        (SERVER, "priya@example.com", "INBOX"),
+                    ], (name, scope)
+                    assert shown[0].id == copy and row.messages == 3

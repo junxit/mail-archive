@@ -895,11 +895,13 @@ Message-ID, References and In-Reply-To, which indexing (§6.1) keeps in its row 
 (migration 0008), so `cache.db` stays disposable (D8). That row is threaded with the account's
 other messages, by the update after a sync's folder, after the TUI's indexing, or after
 `mail-archive search`'s (#158), once the account has had a complete sweep: until then, a copy
-of mail in a folder not synced yet looks the same. A vault copy's thread is its server copies',
-else its own row's, so the list, a row's messages, the thread view and `mail-archive search`
-(#158) count it in its conversation, and so does `is:needs-reply`, whose reply it can be
-(#159); once a sync writes a row of its message, that row takes the copy's place. On Gmail,
-such copies thread with one another by JWZ, apart from Gmail's own conversations.
+of mail in a folder not synced yet looks the same. A retired account's copies wait for none,
+since none will come (§6.1), and so it is when an account's threads are all worked out again
+(`rethread()`, #224). A vault copy's thread is its server copies', else its own row's, so the
+list, a row's messages, the thread view and `mail-archive search` (#158) count it in its
+conversation, and so does `is:needs-reply`, whose reply it can be (#159); once a sync writes a
+row of its message, that row takes the copy's place. On Gmail, such copies thread with one
+another by JWZ, apart from Gmail's own conversations.
 
 **Complete account sweeps.** Only a complete sweep of the account can produce the "only copy"
 state ([D9](decisions.md#d9-safety-invariants), invariant 3). A sweep is complete when, in one
@@ -1326,9 +1328,12 @@ message from a label folder only removes the label, so the mail stays in All Mai
     mail on the server in the folder shows at its newest such row; one whose mail there is only
     in the vault, at its newest vault copy. The row says who wrote the conversation and how many
     messages it holds, `(5) ▸`: its present server rows, a message once, and its vault copies
-    the server has none of, from every folder, whatever the scope. `→` and a click on `▸` show
-    those messages below the row, one conversation at a time, the rows above not moving; `←`
-    hides them. Selecting the row, or `e` on it, takes every message of it.
+    the server has none of, from every folder, whatever the scope. A message is there as the
+    folder's own copy of it where it has one: its row there, or of its vault copies, the one
+    archived from there, as for a message a vault from before #90 holds from two folders
+    (#224); else its first. `→` and a click on `▸` show those messages below the row, one
+    conversation at a time, the rows above not moving; `←` hides them. Selecting the row, or
+    `e` on it, takes every message of it.
 - **The scope switch** (`z`, under the folders) picks a folder's rows: **All**, every message once,
   the server's rows and the vault copies the server has no present copy of; **Server**, what the
   server has, server only or in your vault; **Vault**, the folder's own vault copies, in your vault
@@ -1361,13 +1366,15 @@ message from a label folder only removes the label, so the mail stays in All Mai
     the retired ids, since `core` never reads the config file, and the caller gives them (the
     TUI from the sidebar's accounts, `mail-archive search` from `vault.db` less the file's).
     Its folders list each conversation once, as any account's do, and the row's count, its
-    messages and the thread view take only its copies. A copy's thread is still its server
-    copies' (`VAULT_THREAD`, §5.5), so an existing `cache.db` threads them as it always did;
-    with a new one, which holds no row of its mail, they are threaded by their own files
-    (#103) without waiting for a complete sweep, since none will ever come, and the first row
-    its threads belong to is written then. An id the config file lists again searches and
-    threads as any other account's, and once a sync writes rows of its mail, those rows take
-    the copies' place.
+    messages and the thread view take only its copies: of a message's copies, the one archived
+    from the folder, where it has one (#224). A copy's thread is still its server copies'
+    (`VAULT_THREAD`, §5.5), so an existing `cache.db` threads them as it always did; with a new
+    one, which holds no row of its mail, they are threaded by their own files (#103) without
+    waiting for a complete sweep, since none will ever come, and the first row its threads
+    belong to is written then: by the TUI's indexing, by `mail-archive search`'s (#158), and
+    when its threads are all worked out again (`rethread()`, #224), which keeps them. An id
+    the config file lists again searches and threads as any other account's, and once a sync
+    writes rows of its mail, those rows take the copies' place.
 - **All Inboxes** (#12, `g a`), above the accounts in the sidebar with their INBOXes' unread
   mail added up, lists every account's INBOX as one (`Unified` in `core/listing.py`): each
   folder's sides are read as on their own and merged in the list's order, keyset pages,

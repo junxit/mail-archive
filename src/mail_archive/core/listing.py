@@ -73,13 +73,15 @@ newest row there in the scope, which carries the conversation's messages
 (:attr:`Row.members`) and who wrote them. A conversation is a thread of
 :mod:`mail_archive.core.conversations`, across the account's folders, Sent included: its
 messages are its present server rows, each message once, and its vault copies the server has no
-present copy of, as the All scope counts them, whatever the scope. In the All scope, a
-conversation with mail on the server in the folder shows at its newest such row; one whose mail
-there is only in the vault, at its newest vault copy. A row without a thread yet stands for a
-conversation of its own. :func:`conversation_rows` reads a conversation's messages as rows, with
-the folder each is in, for the thread view and the list's expanded conversation, so the count a
-row shows is the number of messages they show. A retired account's conversation is its vault
-copies alone, every one of them, since nothing reads its server (D7, #116).
+present copy of, as the All scope counts them, whatever the scope. A message is there as the
+folder's own copy of it where it has one: its row there, or of its vault copies, the one
+archived from there (#224); else its first. In the All scope, a conversation with mail on the
+server in the folder shows at its newest such row; one whose mail there is only in the vault, at
+its newest vault copy. A row without a thread yet stands for a conversation of its own.
+:func:`conversation_rows` reads a conversation's messages as rows, with the folder each is in,
+for the thread view and the list's expanded conversation, so the count a row shows is the number
+of messages they show. A retired account's conversation is its vault copies alone, every one of
+them, since nothing reads its server (D7, #116).
 
 Typical usage example:
 
@@ -1228,7 +1230,8 @@ WHERE s.thread IN (SELECT value FROM json_each(:threads)) AND s.present = 1
 
 def _vault_members(*, retired: bool) -> str:
     """Build the statement that reads some threads' vault copies, with each one's key, as
-    :data:`_SERVER_MEMBERS` gives a server row's.
+    :data:`_SERVER_MEMBERS` gives a server row's, and its folder, so that a list's own copy of a
+    message can stand for it there (#224).
 
     The copies are found as their threads are
     (:data:`~mail_archive.core.conversations.VAULT_THREAD`): through their rows of the header
@@ -1248,7 +1251,7 @@ def _vault_members(*, retired: bool) -> str:
     kept = "" if retired else f"AND NOT {VAULT_ON_SERVER} "
     return f"""
 SELECT o.thread, v.id, v.internal_date, coalesce(v.internal_date, o.internal_date, o.date),
-    coalesce(v.identity, 'v' || v.id), o.from_name, o.from_address
+    coalesce(v.identity, 'v' || v.id), v.folder_id, o.from_name, o.from_address
 FROM server_messages o
     JOIN {VAULT_SCHEMA}.messages v ON v.account = o.account AND v.identity = o.identity
     JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id
@@ -1256,7 +1259,7 @@ WHERE o.thread IN (SELECT value FROM json_each(:threads)) AND {gone}
     o.identity IS NOT NULL AND v.missing_since IS NULL {kept}
 UNION
 SELECT o.thread, v.id, v.internal_date, coalesce(v.internal_date, o.internal_date, o.date),
-    coalesce(v.identity, 'v' || v.id), o.from_name, o.from_address
+    coalesce(v.identity, 'v' || v.id), v.folder_id, o.from_name, o.from_address
 FROM server_messages o JOIN folders g ON g.id = o.folder_id
     JOIN {VAULT_SCHEMA}.folders vf ON vf.account = g.account AND vf.name = g.name
     JOIN {VAULT_SCHEMA}.messages v
@@ -1267,7 +1270,7 @@ UNION
 {
         own_copies(
             "b.thread, v.id, v.internal_date, coalesce(v.internal_date, b.date), "
-            "coalesce(v.identity, 'v' || v.id), b.from_name, b.from_address",
+            "coalesce(v.identity, 'v' || v.id), v.folder_id, b.from_name, b.from_address",
             "b.thread IN (SELECT value FROM json_each(:threads)) AND v.missing_since IS NULL "
             + ("" if retired else f"AND NOT {VAULT_ON_SERVER}"),
         )
@@ -1291,7 +1294,12 @@ class _Members:
 
 
 def _conversations(
-    cache: sqlite3.Connection, threads: Iterable[int], prefer: int | None, *, retired: bool = False
+    cache: sqlite3.Connection,
+    threads: Iterable[int],
+    prefer: int | None,
+    *,
+    vault_folders: Iterable[int] = (),
+    retired: bool = False,
 ) -> dict[int, _Members]:
     """Read some conversations' messages: each thread's present server rows, a message once,
     and its vault copies the server has no present copy of, as the All scope counts them.
@@ -1301,6 +1309,9 @@ def _conversations(
         threads: The threads.
         prefer: The folder whose copy of a message stands for it, as the list's own; None for
             the first copy.
+        vault_folders: The vault folders whose copy of a message stands for it before its other
+            vault copies, as the list's own (:attr:`Source.vault_folders`, #224), as ``prefer``
+            does among its server rows; none for the first copy, by row id.
         retired: The threads' account is retired (D7): a conversation's messages are its vault
             copies alone, every one of them, since nothing reads its server, so none of its
             server rows is read here.
@@ -1325,13 +1336,19 @@ def _conversations(
             if held is None or rank < held[0]:
                 order = (shown is None, shown or 0, SERVER, row_id)
                 chosen[key] = (rank, order, Edge(internal, SERVER, row_id), (name, address))
+    own = frozenset(vault_folders)
     statement = _RETIRED_MEMBERS if retired else _VAULT_MEMBERS
-    copies = sorted(cache.execute(statement, params), key=lambda each: each[1])
-    for thread, row_id, internal, shown, key, name, address in copies:
+    # A message's server row, read above, stands for it before any copy; of its copies, one in
+    # the list's own folder, else the first by row id.
+    copies = sorted(
+        cache.execute(statement, params), key=lambda each: (each[5] not in own, each[1])
+    )
+    for thread, row_id, internal, shown, key, folder, name, address in copies:
         chosen = found.setdefault(thread, {})
         if key not in chosen:
+            rank = (folder not in own, row_id)
             order = (shown is None, shown or 0, VAULT, row_id)
-            chosen[key] = ((False, row_id), order, Edge(internal, VAULT, row_id), (name, address))
+            chosen[key] = (rank, order, Edge(internal, VAULT, row_id), (name, address))
     result: dict[int, _Members] = {}
     for thread, chosen in found.items():
         ordered = sorted(chosen.values(), key=lambda each: each[1])
@@ -1390,8 +1407,9 @@ def _with_conversations(
 ) -> list[Row]:
     """Give each row its conversation: its thread, the thread's messages and their senders; but
     the rows of only some of a folder's (#11), which stand for one message each. Each folder's
-    own copy of a message stands for it; a retired account's conversations are its vault copies
-    alone (D7)."""
+    own copy of a message stands for it: its server row there, or of its vault copies, the one
+    archived from there (#224); a retired account's conversations are its vault copies alone
+    (D7)."""
     folders = {
         source.account: source
         for source in _sources(listed)
@@ -1407,7 +1425,13 @@ def _with_conversations(
     members: dict[int, _Members] = {}
     for account, ids in by_account.items():
         source = folders[account]
-        members |= _conversations(cache, ids, source.server_folder, retired=source.retired)
+        members |= _conversations(
+            cache,
+            ids,
+            source.server_folder,
+            vault_folders=source.vault_folders,
+            retired=source.retired,
+        )
     shown = []
     for row in found:
         thread = threads.get((row.kind, row.id))
@@ -1454,7 +1478,12 @@ def conversation_rows(cache: sqlite3.Connection, members: Sequence[Edge]) -> lis
 
 
 def conversation(
-    cache: sqlite3.Connection, thread: int, *, folder: int | None = None, retired: bool = False
+    cache: sqlite3.Connection,
+    thread: int,
+    *,
+    folder: int | None = None,
+    vault_folders: Iterable[int] = (),
+    retired: bool = False,
 ) -> list[Row]:
     """Read a conversation's messages as rows, oldest first, as a row of it would list them.
 
@@ -1462,6 +1491,9 @@ def conversation(
         cache: The header cache, with ``vault.db`` attached.
         thread: Its thread id.
         folder: The folder whose copy of a message stands for it; None for the first copy.
+        vault_folders: The vault folders whose copy of a message stands for it before its other
+            vault copies, as a folder's own (:attr:`Source.vault_folders`, #224); none for the
+            first copy.
         retired: Its account is retired (D7): its messages are its vault copies alone, as a
             retired folder's rows carry them (:func:`page`).
 
@@ -1469,7 +1501,10 @@ def conversation(
         The rows, each with the folder it is in; none for a thread with no messages.
     """
     with read_transaction(cache):
-        members = _conversations(cache, (thread,), folder, retired=retired).get(thread)
+        found = _conversations(
+            cache, (thread,), folder, vault_folders=vault_folders, retired=retired
+        )
+        members = found.get(thread)
         return conversation_rows(cache, members.edges) if members is not None else []
 
 
