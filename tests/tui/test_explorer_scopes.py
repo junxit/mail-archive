@@ -144,15 +144,25 @@ async def test_v_shows_all_inboxes_as_a_tree_of_every_inbox(
 async def test_explorer_browses_a_view_by_what_its_query_finds(
     demo_mailbox: DemoMailbox, cache: sqlite3.Connection
 ) -> None:
-    """``v`` on a view shows it in Explorer, the view still shown: its levels are the rows its
-    query finds, adding up to what its search finds; a month's messages are its rows of that
-    month, each matching its query; ``/`` searches inside the month, and Esc gives the view's
-    tree back; Esc then gives back the folder under the view."""
+    """``S`` in a view's List searches inside the view, and the header's hint and Esc both give
+    the view back. ``v`` on a view shows it in Explorer, the view still shown: its levels are
+    the rows its query finds, adding up to what its search finds; a month's messages are its
+    rows of that month, each matching its query; ``/`` searches inside the month, and the hint
+    and Esc give the view's tree back; Esc then gives back the folder under the view."""
     app = app_on(demo_mailbox)
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot)
         under = app.folder
         await to_view(pilot, app, "Starred")
+        await pilot.press("S", *"-is:unread", "enter")
+        await settle(pilot)
+        note = app.query_one(ListHeader).note
+        assert note is not None and "-is:unread  in Starred" in note.plain
+        assert "back to Starred" in note.plain, note.plain
+        await pilot.press("escape")
+        await settle(pilot)
+        view = app._view_shown()
+        assert view is not None and view.name == "Starred" and not app._exploring()
         await pilot.press("v")
         await settle(pilot)
         view = app._view_shown()
@@ -188,6 +198,7 @@ async def test_explorer_browses_a_view_by_what_its_query_finds(
         assert all((row.kind, row.id) in inside and not row.unread for row in found.rows)
         note = app.query_one(ListHeader).note
         assert note is not None and f"in Starred › {month.path[0]} › {month.label}" in note.plain
+        assert "back to Starred" in note.plain, note.plain
         await pilot.press("escape")
         await settle(pilot)
         shown_view = app._view_shown()

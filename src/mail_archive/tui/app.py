@@ -2488,7 +2488,8 @@ class MailArchiveApp(App[None]):
         else:
             note.append(f"{count(len(found.rows), 'message')} found", style="dim")
         keys = self.keys.keys_for("clear")
-        back = self._folder_label()
+        inside = self._view_back(search)  # What Esc gives back, as close_search() does.
+        back = one_line(inside.name) if inside is not None else self._folder_label()
         if keys and back is not None:
             note.append(f"\n{display(keys[0])} back to {back}", style="dim")
         title = one_line(view.name) if view is not None else "Search"
@@ -2505,13 +2506,11 @@ class MailArchiveApp(App[None]):
         search = self._search
         self._end_search()
         messages = self.query_one(MessageList)
-        back = search.back if search is not None else None
-        if back is not None:
-            view = next((each for each in self._views if each.id == back.id), None)
-            if view is not None and self.open_view(view, keep=False):
-                tree = self.query_one(ExplorerTree)
-                (tree if self._tree_shown() else messages).focus()
-                return
+        view = self._view_back(search) if search is not None else None
+        if view is not None and self.open_view(view, keep=False):
+            tree = self.query_one(ExplorerTree)
+            (tree if self._tree_shown() else messages).focus()
+            return
         if search is not None:
             under = self.folder if self.folder is not None else self._first_folder()
             if under is not None:
@@ -2520,6 +2519,15 @@ class MailArchiveApp(App[None]):
                 self._show_no_folder()
         self._keep_left(ui_state.ALL_INBOXES if isinstance(self.folder, AllInboxes) else None)
         messages.focus()
+
+    def _view_back(self, search: _Search) -> View | None:
+        """The view ``Esc`` gives back from a search typed inside it (#163), as it is now, which
+        the header's hint names too; None for any other search, or when the view has gone
+        since, as the folder under it is given back then."""
+        back = search.back
+        if back is None:
+            return None
+        return next((each for each in self._views if each.id == back.id), None)
 
     def _end_search(self) -> None:
         """Forget the search, and hide its box."""
