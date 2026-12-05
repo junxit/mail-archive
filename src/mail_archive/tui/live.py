@@ -37,7 +37,12 @@
   again by ``ctrl+r``, as a refused login is. But its notification says the server's
   configuration is in the way, not a wrong password, and what the server would have to offer;
   the status bar says the account can't be logged in to; and the reader, the archive and the
-  writes say that the server's configuration keeps mail-archive out.
+  writes say that the server's configuration keeps mail-archive out. A login whose username or
+  password holds a character mail-archive can't send, such as a control character or a NUL,
+  sends nothing either, and is passed over the same way (#271): its notification says which,
+  and that a changed password mends it, as a refused login's does; the status bar says the
+  account can't be logged in to; and the reader, the archive and the writes say that
+  mail-archive didn't send the login.
 - **A password that can't be had (#126)**, as when the keychain has none for the account, or
   its ``password_cmd`` fails, has the watcher say once that the account has no live updates,
   and why; it then waits as for a refused login, reading the password no more on its own,
@@ -87,9 +92,9 @@
   said; the status bar names the account meanwhile. An automatic sync leaves that failure to the
   notification, and ``ctrl+r``'s sync says its own, as it does any error.
 - **The status bar** says ``live`` while every account is watched, names an account whose login
-  was refused, or can't be sent (#153), else one whose watcher waits for its password (#221),
-  since only the user can mend either, else one whose server can't check logins just now
-  (#154), and else one that is offline while its watcher reconnects.
+  was refused, or can't be sent (#153, #271), else one whose watcher waits for its password
+  (#221), since only the user can mend either, else one whose server can't check logins just
+  now (#154), and else one that is offline while its watcher reconnects.
 """
 
 import threading
@@ -359,7 +364,9 @@ class Logins:
         it again: the reader can't open a message of it (#125), and an archive of it makes no
         login (#151), nor does a write (#238). It doesn't quote the server, which the refusal's
         own notification did. A login mail-archive can't send, as the server offers no way to,
-        is the server's configuration, not the password (#153).
+        is the server's configuration, not the password (#153). One whose username or password
+        holds a character mail-archive can't send is mail-archive's, which didn't send it, not
+        the server's, and a changed password mends it (#271).
 
         Args:
             account: The account id.
@@ -373,6 +380,12 @@ class Logins:
             return (
                 f"the server's configuration keeps mail-archive from logging in to {name}, as it "
                 f"doesn't offer {needs}{_again(self._app)}"
+            )
+        if self.refused.unsent(account):  # No more of the password than the adapter's words.
+            return (
+                f"mail-archive didn't send {name}'s login, as its username or password holds a "
+                "character mail-archive can't send, so it isn't tried again until its password "
+                f"changes{_again(self._app)}"
             )
         return (
             f"the server refused {name}'s login, so it isn't tried again until its password "
@@ -689,9 +702,10 @@ class LiveUpdates:
 
     def _show(self) -> None:
         """Say in the status bar whether mail is live, or which account's login was refused, or
-        can't be logged in to as its server offers no way to send the login (#153), or else
-        whose watcher waits for its password (#221), or else whose server can't check logins
-        just now (#154), or else which is offline."""
+        can't be logged in to as mail-archive sent nothing of its login, its server offering no
+        way to send it (#153), or its username or password holding a character mail-archive
+        can't send (#271), or else whose watcher waits for its password (#221), or else whose
+        server can't check logins just now (#154), or else which is offline."""
         app, refused_logins = self._app, self._logins.refused
         refused = [a.id for a in app.config.accounts if a.id in refused_logins]
         # Not one whose server a later login found can't check logins: it read the password (#154).
@@ -720,9 +734,9 @@ class LiveUpdates:
         # Short, so the key hints still fit at 120 columns.
         if refused:  # First: unlike being offline, it doesn't end on its own.
             said = _name(app, refused[0]) if len(refused) == 1 else f"{len(refused)} accounts"
-            # A login mail-archive couldn't send was refused by no server (#153); "can't log
-            # in" is true of every account named, whichever refused it.
-            by_servers = all(refused_logins.needs(one) is None for one in refused)
+            # A login mail-archive couldn't send was refused by no server (#153, #271); "can't
+            # log in" is true of every account named, whichever refused it.
+            by_servers = not any(refused_logins.unsent(one) for one in refused)
             rest = ": login refused" if by_servers else ": can't log in"
             status.set_live(_fitted(said, rest), warning=True)
         elif no_password:  # Next: only the user can mend it too, as a refusal.

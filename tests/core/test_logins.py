@@ -5,7 +5,9 @@ in memory, which no repr, error or traceback shows (D16).
 Work that writes before it connects asks first, with ``refuses()``, which makes no login (#151).
 
 A login mail-archive can't send, as the server offers no way to, is passed over as a refusal is,
-and says what the server would have to offer (#153).
+and says what the server would have to offer (#153). So is one whose password holds a character
+mail-archive can't send; and a login passed over after any of mail-archive's own refusals says
+that mail-archive couldn't send it, in the log too, never that the server refused it (#271).
 
 One login per account goes to the server at a time (#156): a second, begun meanwhile, waits for
 the first's answer and takes its refusal for its own, so that a wrong password goes once. The
@@ -46,14 +48,16 @@ from mail_archive.core.imap import (
     ImapConnectionError,
     ImapLoginError,
     ImapLoginNotOffered,
+    ImapLoginUnsendable,
     ImapSession,
 )
-from mail_archive.core.live import AccountWatcher, Ended, NoPassword, Offline
+from mail_archive.core.live import AccountWatcher, Ended, NoPassword, Offline, Refused
 from mail_archive.core.logins import (
     LOGIN_WAIT,
     REFUSED_BEFORE,
     REREAD_AFTER,
     STOPPED,
+    UNSENT_BEFORE,
     LoginRefused,
     LoginStop,
     Refusal,
@@ -85,6 +89,9 @@ class Server:
         needs: What it would have to offer for mail-archive to send a login, as when it disables
             LOGIN and doesn't offer AUTH=PLAIN: then every login fails as the IMAP adapter fails
             it, before anything is sent (#153), though this counts it; None while it offers a way.
+        unsendable: The passwords that hold a character mail-archive can't send, each with what
+            the IMAP adapter says as it fails a login with it, before anything is sent (#271),
+            though this counts it.
         unavailable: What it says as it fails every login only for now, as when its check of
             logins is down; None while it checks them.
         gate: While set to an event that isn't set, each login is held at the server, before its
@@ -99,6 +106,7 @@ class Server:
         self.logins: list[str] = []
         self.refuses = {REFUSED}
         self.needs: str | None = None
+        self.unsendable: dict[str, str] = {}
         self.unavailable: str | None = None
         self.gate: threading.Event | None = None
         self.reached = threading.Event()
@@ -116,6 +124,8 @@ class Server:
             if self.gate is not None:
                 self.reached.set()
                 assert self.gate.wait(10), "the test never let the login go"
+            if password in self.unsendable:  # As the adapter looks, before what it offers.
+                raise ImapLoginUnsendable(self.unsendable[password])
             if self.needs is not None:
                 raise ImapLoginNotOffered(NOT_OFFERED, needs=self.needs)
             if self.unavailable is not None:
@@ -330,6 +340,125 @@ def test_a_refusal_by_the_server_after_one_mail_archive_couldnt_send_is_the_serv
         refused.log_in("work", reading(REFUSED), server.open_session)  # Changed, and refused.
     assert error.value.tried and "work" in refused and refused.needs("work") is None
     assert changes == [Refusal("work", NOT_OFFERED, "AUTH=PLAIN"), Refusal("work", REASON)]
+
+
+# --- A login mail-archive never sent, said as its own (#271) -------------------------------------
+
+#: What the IMAP adapter says as it sends nothing of a login whose password holds a control
+#: character, or a NUL beside a character outside ASCII, which needs AUTHENTICATE PLAIN (#271).
+CONTROL = (
+    "the username or password holds a control character other than tab, which LOGIN can't send "
+    "safely"
+)
+NUL = (
+    "the username or password holds a NUL or invalid Unicode, which mail-archive can't send in "
+    "any login"
+)
+
+#: Passwords that mail-archive can't send, each with what the IMAP adapter says of it. Not real.
+UNSENDABLE = {
+    "control character": ("unsendable-" + "Gf8\x01hN5", CONTROL),
+    "NUL": ("ünsendable-" + "Gf8\x00hN5", NUL),
+}
+
+#: Each kind of login mail-archive sends nothing of (#153, #271).
+OWN = ["not offered", *UNSENDABLE]
+
+
+def sending_nothing(server: Server, kind: str) -> tuple[str, str]:
+    """Have a server's logins fail as the IMAP adapter fails a login it sends nothing of, of a
+    kind: as the server offers no way to send it (#153), or as the password holds a character
+    mail-archive can't send (#271).
+
+    Returns:
+        The password whose logins fail so, and what the adapter says of them.
+    """
+    if kind == "not offered":
+        server.needs = "AUTH=PLAIN"
+        return TAKEN, NOT_OFFERED
+    password, words = UNSENDABLE[kind]
+    server.unsendable[password] = words
+    return password, words
+
+
+@pytest.mark.parametrize("kind", OWN)
+def test_a_login_passed_over_after_mail_archives_own_refusal_says_it_sent_nothing(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, kind: str
+) -> None:
+    """A login passed over after mail-archive's own refusal, which sent nothing of the login, as
+    the server offers no way to send it (#153) or the password holds a character mail-archive
+    can't send, is refused, and logged, in words that say mail-archive couldn't send it before,
+    never that the server refused it: read lately or now, and a watcher's, which logs them as it
+    waits. unsent() says so while that refusal stands, and no log record holds the password.
+    Once the password changes to one the server refuses, the refusal is the server's, and the
+    login passed over after it says REFUSED_BEFORE, as ever (#271)."""
+    caplog.set_level(logging.DEBUG)
+    clock, changes = Clock(), []
+    refused, server = RefusedLogins(changes.append, clock=clock), Server()
+    password, words = sending_nothing(server, kind)
+    assert not refused.unsent("work")
+    with pytest.raises(LoginRefused) as first:
+        refused.log_in("work", reading(password), server.open_session)
+    assert first.value.tried and str(first.value) == words and refused.unsent("work")
+    with pytest.raises(LoginRefused) as lately:  # Answered from the first's read (#152).
+        refused.log_in("work", reading(password), server.open_session)
+    clock.advance(REREAD_AFTER)
+    with pytest.raises(LoginRefused) as now:  # Read again, and found the same.
+        refused.log_in("work", reading(password), server.open_session)
+    for passed in (lately.value, now.value):
+        assert not passed.tried and str(passed) == UNSENT_BEFORE
+    assert refused.refuses("work", reading(password))
+    log_in = partial(refused.log_in, "work", reading(password), server.open_session)
+    with watching(log_in, tmp_path) as (_, events):
+        assert events.wait_for(Refused) == [Refused("work", UNSENT_BEFORE)]
+    assert server.logins == [password] and len(changes) == 1
+    logged = [f"{record.getMessage()} {record.args!r}" for record in caplog.records]
+    assert len([one for one in logged if UNSENT_BEFORE in one]) >= 3  # Each passed over.
+    assert not [one for one in logged if "server refused" in one or "refused this" in one]
+    shown = candidates(refused, password)
+    assert not [one for one in logged if any(text in one for text in shown)]
+    server.needs = None  # As the server offers AUTH=PLAIN by then.
+    clock.advance(REREAD_AFTER)
+    with pytest.raises(LoginRefused) as by_server:  # Changed, and refused by the server.
+        refused.log_in("work", reading(REFUSED), server.open_session)
+    assert by_server.value.tried and str(by_server.value) == REASON
+    assert not refused.unsent("work") and changes[-1] == Refusal("work", REASON)
+    with pytest.raises(LoginRefused) as passed_over:
+        refused.log_in("work", reading(REFUSED), server.open_session)
+    assert not passed_over.value.tried and str(passed_over.value) == REFUSED_BEFORE
+    with refused.log_in("work", reading(TAKEN), server.open_session, again=True):
+        pass
+    assert not refused.unsent("work") and "work" not in refused
+
+
+@pytest.mark.parametrize("kind", OWN)
+def test_a_login_that_waited_takes_mail_archives_own_refusal_in_its_words(
+    caplog: pytest.LogCaptureFixture, kind: str
+) -> None:
+    """Two logins begun at once with a password mail-archive can't send, or to a server that
+    offers no way to, as the reader's and a watcher's are as the app starts: the second waits for
+    the first's answer, then takes that refusal for its own, in the first's words, the IMAP
+    adapter's, and logs that mail-archive couldn't send the login, not that the server refused
+    it (#156, #271)."""
+    caplog.set_level(logging.DEBUG)
+    changes: list[Refusal] = []
+    refused, server = RefusedLogins(changes.append), Server()
+    password, words = sending_nothing(server, kind)
+    turns = watched(refused)
+    server.gate = threading.Event()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(refused.log_in, "work", reading(password), server.open_session)
+        assert server.reached.wait(10)
+        second = pool.submit(refused.log_in, "work", reading(password), server.open_session)
+        assert turns.waiting.wait(10), "the second login didn't wait for the first's answer"
+        server.gate.set()
+        answers = [refusal_of(first), refusal_of(second)]
+    assert [answer.tried for answer in answers] == [True, False]
+    assert [str(answer) for answer in answers] == [words, words]
+    assert server.logins == [password] and len(changes) == 1 and refused.unsent("work")
+    logged = [record.getMessage() for record in caplog.records]
+    assert "mail-archive couldn't send work's login just now; no login" in logged
+    assert not [one for one in logged if "server refused" in one or "refused this" in one]
 
 
 def test_one_accounts_refusal_leaves_the_others_alone() -> None:
@@ -1119,7 +1248,7 @@ def test_a_read_that_stands_is_said_nowhere_and_kept_as_its_moment(
     kept = {name: getattr(refused, name) for name in RefusedLogins.__slots__}
     assert set(kept) == {
         *("_answered", "_digests", "_ended", "_key", "_lock", "_needs", "_no_password"),
-        *("_read", "_report", "_turns", "_unread", "clock", "reread_after", "wait"),
+        *("_read", "_report", "_turns", "_unread", "_unsent", "clock", "reread_after", "wait"),
     }
     shown = candidates(refused, REFUSED)
     for name, value in kept.items():

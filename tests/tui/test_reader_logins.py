@@ -22,6 +22,12 @@ Once a login of the account works, ctrl+r's or a sync's with a changed password,
 shows as refused opens again with no key (#155): the message, or each of a conversation's
 messages that the refusal kept from opening, once, and nothing for a row the reader has left.
 
+A login mail-archive refuses itself, sending nothing, as its password holds a character it can't
+send, is said as mail-archive's, never as the server's: the reader says mail-archive didn't send
+it, and the status bar that the account can't be logged in to. What such a refusal, or one as
+the server offers no way to send the login, kept from opening opens again with no key too, once
+ctrl+r's login works (#271).
+
 A read that fails, as with a ``password_cmd`` that exits with an error, stands for a while too
 (#236): the reader says why for each message, in the command's words, and runs the command once.
 ctrl+r has the reader's next login read it again, though its sync borrows the watcher's
@@ -77,24 +83,33 @@ from tests.archiving import archive
 from tests.conftest import DEMO_SEED
 from tests.core.test_logins import Clock, candidates, watched
 from tests.messages import note
+from tests.scripted_imap import NON_ASCII_PASSWORD
 from tests.tui.helpers import SIZE, app_on, settle
 from tests.tui.test_actions import to_folder
 from tests.tui.test_conversations import LENGTH, app_of, cards, garden_server, made_backends
 from tests.tui.test_live import (
     CHANGED,
+    NO_AUTH_PLAIN,
     REFUSED,
     TAKEN,
+    UNSENDABLE_PASSWORDS,
     WORK_MISSING,
     WORK_NO_PASSWORD,
+    WORK_NOT_OFFERED,
     WORK_REFUSED,
     WORK_WAITING,
     Logins,
+    account_of,
+    cant_send,
     frames_of,
     live_app,
     no_live_updates,
+    not_offered,
+    notes,
     refusals,
     started,
     subjects,
+    unsendable,
     until,
 )
 from tests.tui.test_live import refused as work_refused
@@ -923,6 +938,117 @@ async def test_a_refusal_that_ends_while_a_message_opens_still_opens_it_again(
         # The same row, not one the list announced again: the refusal opened it again.
         assert reader.row is row and reader.loaded.opened.origin is Origin.SERVER
         assert logins.tried("work") == [REFUSED] * 3
+
+
+# --- Mail-archive's own refusals (#271) ----------------------------------------------------------
+
+#: What the reader says of a message of work's it can't open while mail-archive refuses work's
+#: login itself, sending nothing, as its password holds a character mail-archive can't send; and
+#: what the notification of that refusal says after the IMAP adapter's words (#271).
+WORK_UNSENDABLE = (
+    "mail-archive didn't send Work's login, as its username or password holds a character "
+    "mail-archive can't send, so it isn't tried again until its password changes; ctrl+r tries "
+    "again"
+)
+UNSENDABLE_THEN = (
+    "Syncs on their own won't log in to it until its password changes; ctrl+r tries again."
+)
+
+
+async def cant_log_in(app: MailArchiveApp) -> StatusBar:
+    """Wait until the status bar says work can't be logged in to, and the first sync has ended.
+
+    Returns:
+        The status bar.
+    """
+    status = app.query_one(StatusBar)
+    await until(lambda: status.live == "Work: can't log in", "work's note in the status bar")
+    await until(lambda: "sync" not in app.jobs, "the first sync")
+    return status
+
+
+@pytest.mark.parametrize("holds", list(UNSENDABLE_PASSWORDS))
+async def test_a_login_mail_archive_cant_send_for_what_it_holds_is_said_as_its_own(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch, holds: str
+) -> None:
+    """Work's password holds a control character, or a NUL, which mail-archive can't send:
+    nothing of work's login goes to its server, and the syncs on their own don't try it again.
+    The status bar says work can't be logged in to, as for a login its server offers no way to
+    send (#153); the reader, opening work's mail that is only on the server, says that
+    mail-archive didn't send the login, and that a changed password mends it, in the words the
+    archive and the writes say too; the notification keeps its words, the IMAP adapter's, and
+    says a changed password mends it; and nothing says the server refused it (#271)."""
+    password = UNSENDABLE_PASSWORDS[holds]
+    logins = Logins(demo)
+    logins.passwords["work"] = password
+    app = live_app(demo, backends=logins.backends())
+    error = unsendable(monkeypatch, account_of(app, "work"), password)
+    logins.unsendable[password] = error
+    async with app.run_test(size=SIZE) as pilot:
+        status = await cant_log_in(app)
+        assert app.start_sync(app.config.accounts, automatic=True)  # As every sync_minutes.
+        await until(lambda: "sync" not in app.jobs, "an automatic sync")
+        await to_folder(pilot, app, "work", "INBOX")
+        reader = await open_row(app, listed(app, Place.SERVER_ONLY)[0])
+        problem = reader.problem
+        assert problem is not None and problem.refused == "work" and reader.loaded is None
+        assert problem.message == WORK_UNSENDABLE == app.logins.problem("work")
+        await settle(pilot)
+        assert f"Can't open this message: {WORK_UNSENDABLE}." in says(app)
+        assert status.live == "Work: can't log in" and status.live_warning
+        assert logins.tried("work") == [password]
+        said = [one for one in notes(app) if "password changes" in one]
+        assert said == [f"Work: {error}. {UNSENDABLE_THEN}"]
+        assert not [one for one in notes(app) if "refused" in one]
+        assert refusals(app) == [] and cant_send(app) == []
+
+
+@pytest.mark.parametrize("kind", ["not offered", "control-character"])
+async def test_a_message_mail_archives_own_refusal_kept_opens_by_itself_once_ctrl_r_logs_in(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """The reader shows a message of work's that is only on the server as refused by
+    mail-archive itself, which sent nothing of work's login: as work's server offers no
+    AUTH=PLAIN, which its password outside ASCII needs (#153), or as the password holds a
+    control character. Once the server offers AUTH=PLAIN, or the password has changed, ctrl+r's
+    login works, which ends that refusal as it ends one by the server, and the message opens
+    with no key in between: fetched once, through one login of the reader's own (#155, #271)."""
+    logins = Logins(demo)
+    app = live_app(demo, backends=logins.backends())
+    work = account_of(app, "work")
+    if kind == "not offered":
+        password = logins.passwords["work"] = NON_ASCII_PASSWORD
+        logins.not_offered["work"] = not_offered(monkeypatch, work, NO_AUTH_PLAIN, password)
+        words, then = WORK_NOT_OFFERED, password
+    else:
+        password = logins.passwords["work"] = UNSENDABLE_PASSWORDS[kind]
+        logins.unsendable[password] = unsendable(monkeypatch, work, password)
+        words, then = WORK_UNSENDABLE, CHANGED
+    server = demo.servers["work"]
+    async with app.run_test(size=SIZE) as pilot:
+        status = await cant_log_in(app)
+        await to_folder(pilot, app, "work", "INBOX")
+        key = listed(app, Place.SERVER_ONLY)[0]
+        reader = await open_row(app, key)
+        problem = reader.problem
+        assert problem is not None and problem.refused == "work" and problem.message == words
+        where = where_of(demo, key)
+        server.calls.clear()
+        if kind == "not offered":
+            del logins.not_offered["work"]  # As once the server offers AUTH=PLAIN.
+        else:
+            logins.passwords["work"] = CHANGED  # The keychain has one mail-archive can send.
+        await pilot.press("ctrl+r")
+        await until(lambda: shows(reader, key) and reader.loaded is not None, "the message")
+        await until(lambda: status.live == "live", "work watched again")
+        await until(lambda: not app.jobs, "ctrl+r's sync")
+        await settle(pilot)
+        assert shows(reader, key) and reader.loaded is not None
+        assert reader.loaded.opened.origin is Origin.SERVER and words not in says(app)
+        assert fetched(server) == [(where.folder, (where.uid,))]
+        # Mail-archive's own refusal as the app started, then ctrl+r's login, and the reader's.
+        assert logins.tried("work") == [password, then, then]
+        assert "work" not in app.logins.refused and not app.logins.refused.unsent("work")
 
 
 # --- One read while it can't be read (#236) ------------------------------------------------------

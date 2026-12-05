@@ -35,6 +35,7 @@ from mail_archive.core.imap import (
     ImapConnectionError,
     ImapLoginError,
     ImapLoginNotOffered,
+    ImapLoginUnsendable,
     ImapSession,
 )
 from mail_archive.core.imap_adapter import (
@@ -438,7 +439,8 @@ def test_a_password_login_cant_send_is_refused_unsent(
 ) -> None:
     """LOGIN can't carry a line break or a NUL, and the guard passes no other control
     character than tab: nothing of such a login is sent. A changed password mends that, not the
-    server's configuration (#153)."""
+    server's configuration (#153), and the error says it is mail-archive's refusal, not the
+    server's (#271)."""
     client = plain_client(login=False)
     sent = bytes(server.received)
     with pytest.raises(ImapLoginError, match="can't send") as caught:
@@ -446,6 +448,8 @@ def test_a_password_login_cant_send_is_refused_unsent(
     assert bytes(server.received) == sent
     assert caught.value.__context__ is None
     assert not isinstance(caught.value, ImapLoginNotOffered)
+    assert isinstance(caught.value, ImapLoginUnsendable)
+    assert password not in str(caught.value)
 
 
 @pytest.mark.parametrize("disabled", [False, True], ids=["LOGIN allowed", "LOGINDISABLED"])
@@ -609,7 +613,8 @@ def test_a_plain_login_cant_send_is_refused_unsent(
 ) -> None:
     """A NUL would end a part of the PLAIN message early, and UTF-8 can't encode a lone
     surrogate: nothing of such a login is sent, not even AUTHENTICATE. No server's
-    configuration would carry it, so it isn't one the server stands in the way of (#153)."""
+    configuration would carry it, so it isn't one the server stands in the way of (#153), and
+    the error says it is mail-archive's refusal, not the server's (#271)."""
     client = plain_client(login=False)
     sent = bytes(server.received)
     with pytest.raises(ImapLoginError, match="NUL or invalid Unicode") as caught:
@@ -617,6 +622,8 @@ def test_a_plain_login_cant_send_is_refused_unsent(
     assert bytes(server.received) == sent
     assert caught.value.__context__ is None
     assert not isinstance(caught.value, ImapLoginNotOffered)
+    assert isinstance(caught.value, ImapLoginUnsendable)
+    assert password not in str(caught.value)
 
 
 def test_plain_answers_one_challenge_and_cancels_any_other() -> None:

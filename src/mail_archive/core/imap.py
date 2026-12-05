@@ -126,6 +126,15 @@ class ImapLoginNotOffered(ImapLoginError):
         self.needs = needs
 
 
+class ImapLoginUnsendable(ImapLoginError):
+    """The username or password holds a character that mail-archive can't send in a login, so it
+    sent none of it: a control character other than tab, which ``LOGIN`` can't send safely, or a
+    NUL or a lone surrogate, which ``AUTHENTICATE PLAIN`` can't carry either. The server refused
+    nothing, and its configuration isn't in the way: a changed password mends it (#271). The
+    message says which kind of character, and nothing else of the password.
+    """
+
+
 @runtime_checkable
 class ImapSession(Protocol):
     """A logged-in IMAP connection that reads mail and never changes it.

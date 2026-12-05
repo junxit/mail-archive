@@ -5,7 +5,8 @@ An account whose login was refused is passed over until ctrl+r or a new password
 watchers' threads are their own, so that jobs and opening mail always have one (#112). A login
 mail-archive can't send, as the server offers no way to, is said to be the server's
 configuration, not a wrong password, and the status bar tells it from a refused one, as a
-snapshot of each shows (#153). A server that can't check logins just now, as it says
+snapshot of each shows (#153), and so it tells one whose password holds a control character or a
+NUL, which mail-archive can't send (#271). A server that can't check logins just now, as it says
 [UNAVAILABLE], is said once a spell, and named in the status bar after a refused login, as a
 snapshot shows too (#154). An account whose watcher waits for its password is named there after
 a refused one and before the rest, as a snapshot shows as well (#221).
@@ -44,6 +45,7 @@ from mail_archive.core.imap import (
     ImapConnectionError,
     ImapLoginError,
     ImapLoginNotOffered,
+    ImapLoginUnsendable,
     ImapSession,
     WritableSession,
 )
@@ -363,6 +365,9 @@ class Logins:
             password, as when its check of logins is down (RFC 5530's ``[UNAVAILABLE]``).
         not_offered: The accounts whose server offers no way to send the login, each with what
             the IMAP adapter raises then, sending nothing (#153, :func:`not_offered`).
+        unsendable: The passwords that hold a character mail-archive can't send, each with what
+            the IMAP adapter raises for a login with one, sending nothing (#271,
+            :func:`unsendable`).
         hold: Called with each login's account once the server has it, before its answer, on
             the login's thread: a test can hold a login there, as a slow server does (#156).
     """
@@ -380,6 +385,7 @@ class Logins:
         self.refused = {REFUSED}
         self.unavailable: set[str] = set()
         self.not_offered: dict[str, ImapLoginNotOffered] = {}
+        self.unsendable: dict[str, ImapLoginUnsendable] = {}
         self.hold: Callable[[Account], None] | None = None
         self._lock = threading.Lock()
         # Each login's account and password, and whether it was to change mail.
@@ -424,12 +430,15 @@ class Logins:
     def _log_in(self, account: Account, password: str | None, *, writable: bool) -> None:
         """Count a login, hold it if the test says so, then let it through, or refuse it as the
         server would, fail it only for now (#154), or as the IMAP adapter does a login it can't
-        send (#153)."""
+        send (#153, #271)."""
         password = self.read(account) if password is None else password
         with self._lock:
             self._tried.append((account.id, password, writable))
         if self.hold is not None:
             self.hold(account)
+        unsendable = self.unsendable.get(password)
+        if unsendable is not None:  # As the adapter raises it, before what the server offers.
+            raise ImapLoginUnsendable(str(unsendable))
         not_offered = self.not_offered.get(account.id)
         if not_offered is not None:  # Each login's own, as the adapter raises it (#153).
             raise ImapLoginNotOffered(str(not_offered), needs=not_offered.needs)
@@ -777,6 +786,36 @@ def not_offered(
     return error.value
 
 
+#: Passwords that mail-archive can't send, by what they hold: a control character, which LOGIN
+#: can't send safely; and a NUL beside characters outside ASCII, which need AUTHENTICATE PLAIN,
+#: whose message a NUL would end (#271). Neither is real.
+UNSENDABLE_PASSWORDS = {
+    "control-character": "correct" + "\x01horse",
+    "NUL": "córrect" + "\x00hörse",
+}
+
+
+def unsendable(
+    monkeypatch: pytest.MonkeyPatch, account: Account, password: str
+) -> ImapLoginUnsendable:
+    """What the IMAP adapter raises as it logs in to an account's server, scripted as the tests'
+    servers are, with a password it can't send: so that the test's logins fail as the adapter's
+    would, sending nothing (tests/core/test_imap_adapter.py pins the rest, #271).
+
+    Returns:
+        The error, which says what kind of character the password holds, and nothing else of it.
+    """
+    script = ScriptedServer()
+    with monkeypatch.context() as patched:
+        patched.setattr(socket, "create_connection", script.accept)
+        client = GuardedIMAPClient(account.host, account.port, ssl=False)
+    sent, where = bytes(script.received), f"{account.host}:{account.port}"
+    with pytest.raises(ImapLoginUnsendable) as error:
+        _log_in(client, PasswordLogin(account.username, password), where)
+    assert bytes(script.received) == sent, "the login reached the server"
+    return error.value
+
+
 def account_of(app: MailArchiveApp, account: str) -> Account:
     """An account of the app's config, by id."""
     (found,) = [one for one in app.config.accounts if one.id == account]
@@ -880,7 +919,7 @@ async def test_the_status_bar_tells_a_login_mail_archive_cant_send_from_a_refuse
         assert app.logins.refused.needs("personal") is None
 
 
-@pytest.mark.parametrize("whose", ["mail-archive", "server"])
+@pytest.mark.parametrize("whose", ["mail-archive", "server", *UNSENDABLE_PASSWORDS])
 def test_a_snapshot_of_each_kind_of_refusal(
     demo: DemoMailbox,
     monkeypatch: pytest.MonkeyPatch,
@@ -888,8 +927,9 @@ def test_a_snapshot_of_each_kind_of_refusal(
     whose: str,
 ) -> None:
     """Snapshots: work's login one mail-archive can't send, as its server disables LOGIN without
-    AUTH=PLAIN; and one its server refused. Each shows in the status bar's note, beside the key
-    hints, and in the notification (#153)."""
+    AUTH=PLAIN (#153), or as its password holds a control character, or a NUL (#271); and one
+    its server refused. Each shows in the status bar's note, beside the key hints, and in the
+    notification."""
     logins = Logins(demo, refused="work" if whose == "server" else None)
     app = live_app(demo, backends=logins.backends())
     said = "Work: login refused"
@@ -897,6 +937,10 @@ def test_a_snapshot_of_each_kind_of_refusal(
         logins.passwords["work"] = PASSWORD
         work = account_of(app, "work")
         logins.not_offered["work"] = not_offered(monkeypatch, work, LOGIN_DISABLED, PASSWORD)
+        said = "Work: can't log in"
+    elif whose in UNSENDABLE_PASSWORDS:  # Mail-archive's own refusal too, of what it holds.
+        password = logins.passwords["work"] = UNSENDABLE_PASSWORDS[whose]
+        logins.unsendable[password] = unsendable(monkeypatch, account_of(app, "work"), password)
         said = "Work: can't log in"
     # The note shows however slowly the run gets to the snapshot; how long isn't drawn.
     monkeypatch.setattr("mail_archive.tui.live.REFUSED_TIMEOUT", 600.0)
