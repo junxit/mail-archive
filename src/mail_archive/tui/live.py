@@ -649,7 +649,7 @@ class LiveUpdates:
         just now (#154), or else which is offline."""
         app, refused_logins = self._app, self._logins.refused
         refused = [a.id for a in app.config.accounts if a.id in refused_logins]
-        # Not one whose server a login since has asked, which read its password to (#154).
+        # Not one whose server a later login found can't check logins: it read the password (#154).
         no_password = [
             a.id
             for a in app.config.accounts
