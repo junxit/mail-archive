@@ -13,6 +13,7 @@ import sqlite3
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -32,6 +33,7 @@ from mail_archive.core.listing import (
     account_folders,
     conversation,
     conversation_rows,
+    found,
     gathered,
     last_page,
     page,
@@ -671,6 +673,52 @@ def test_folders_not_grouped_list_every_row_as_before(
         assert all(row.thread is None and not row.members for row in rows)
 
 
+def test_the_tuis_search_gathers_its_hits_as_mail_archive_search_does(
+    cache: sqlite3.Connection,
+) -> None:
+    """With conversations, found() shows a search's hits as gathered() gathers them, as the TUI's
+    search lists them (#289): a conversation of more than one message with more than one hit is
+    one row, at its newest hit, which stands for its hits alone, its keys, and holds the
+    conversation's messages for the thread view, that hit among them, each message of it saying
+    whether it is a hit; any other hit is its own row, as without. Each hit is one row's, once,
+    and the counts are the hits' and the conversations'."""
+    many = 0
+    for query in GATHERED:
+        flat = found(cache, query, limit=400)
+        shown = found(cache, query, limit=400, conversations=True)
+        together = gathered(cache, search(cache, query, limit=400).hits)
+        assert (shown.places, shown.more) == (flat.places, flat.more), query
+        assert (shown.matches, shown.conversations) == (len(flat.rows), len(together)), query
+        alone = {(row.kind, row.id): row for row in flat.rows}
+        rows = iter(shown.rows)
+        for each in together:
+            edges = tuple(edge_of(hit) for hit in each.hits)
+            keys = tuple((edge.kind, edge.id) for edge in edges)
+            if len(edges) < 2 or each.messages < 2:
+                assert [next(rows) for _ in keys] == [alone[key] for key in keys], query
+                continue
+            row = next(rows)
+            assert row == replace(
+                alone[keys[0]],
+                thread=each.thread,
+                members=each.members,
+                senders=each.senders,
+                hits=edges,
+            ), query
+            assert row.keys == keys and row.messages == each.messages > 1, query
+            messages = conversation_rows(cache, row.members, row.hits)
+            held = [(message.kind, message.id) for message in messages]
+            assert keys[0] in held, query  # The thread view opens at it.
+            matched = [(message.kind, message.id) for message in messages if message.matches]
+            assert set(matched) == set(keys) & set(held) and len(matched) == row.matching >= 1
+            for message, key in zip(messages, held, strict=True):  # x and e: the hits alone.
+                assert message.keys == ((key,) if message.matches else ()), query
+            many += 1
+        assert next(rows, None) is None, query
+        assert sorted(key for row in shown.rows for key in row.keys) == sorted(alone), query
+    assert many
+
+
 def test_every_row_of_the_demo_is_threaded(cache: sqlite3.Connection) -> None:
     """The demo's sync threads all its mail, into conversations of up to many messages."""
     (unthreaded,) = cache.execute(
@@ -967,3 +1015,48 @@ def test_a_listed_folders_vault_scope_shows_its_own_copy_of_a_message_archived_t
                         (SERVER, "priya@example.com", "INBOX"),
                     ], (name, scope)
                     assert shown[0].id == copy and row.messages == 3
+
+
+def test_a_searchs_conversation_shows_the_copy_of_a_message_it_found(tmp_path: Path) -> None:
+    """Where the vault holds Dana's message twice, archived from INBOX and from Sent, and the
+    server no longer has it, a search of Sent finds the copy archived from there and Tobias's
+    reply: one row, at the reply, standing for those two hits alone, whose conversation holds
+    Sent's copy of Dana's message, not the copy with the lower row id, so that the thread view
+    shows both hits as matches, and Priya's reply as not one (#289). INBOX's conversation keeps
+    INBOX's own copy (#224)."""
+    server, vault, uids, (dana, twin) = archived_twice(tmp_path)
+    server.expunge("INBOX", [uids["dana"]])  # Now only in the vault.
+
+    with closing(connect(tmp_path / CACHE_FILE, CACHE)) as cache:
+        with server.connect() as session:
+            assert sync_account(session, cache, "work").swept
+        with attach_vault(cache, vault):
+            index_vault(cache, vault, source=BodyText.HTML, reader=read_document)
+            (reply,) = cache.execute(
+                "SELECT id FROM server_messages WHERE message_id = '<tobias@example.com>'"
+            ).fetchone()
+            shown = found(cache, "in:sent", conversations=True)
+            assert (shown.matches, shown.conversations) == (2, 1)
+            (row,) = shown.rows
+            assert (row.kind, row.id, row.messages, row.matching) == (SERVER, reply, 3, 2)
+            assert row.keys == ((SERVER, reply), (VAULT, twin))
+            messages = conversation_rows(cache, row.members, row.hits)
+            assert [
+                (each.kind, each.id, each.from_address, each.place, each.matches)
+                for each in messages
+            ] == [
+                (VAULT, twin, "dana@example.com", "Sent", True),
+                (SERVER, reply, "tobias@example.com", "Sent", True),
+                (SERVER, messages[2].id, "priya@example.com", "INBOX", False),
+            ]
+            assert [each.keys for each in messages] == [((VAULT, twin),), ((SERVER, reply),), ()]
+            inbox = next(
+                folder.source
+                for folder in account_folders(cache, "work")
+                if folder.name == "INBOX" and folder.source is not None
+            )
+            (listed,) = page(cache, inbox, Scope.ALL, conversations=True)
+            assert listed.members[0] == Edge(listed.members[0].date, VAULT, dana)
+            assert not listed.hits and listed.keys == tuple(
+                (edge.kind, edge.id) for edge in listed.members
+            )

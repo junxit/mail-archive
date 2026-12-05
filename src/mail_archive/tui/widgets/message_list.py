@@ -31,6 +31,13 @@ account, each with the folder it is in when that is another, oldest first or new
 the config says (``thread_order``), and :meth:`~MessageList.collapse_conversation` hides them;
 one conversation is expanded at a time, and the rows above it don't move, so the list keeps its
 place. Selecting a conversation's row selects every message of it.
+
+**A search's conversations (#289).** A search's rows are gathered into conversations too, each
+at its newest hit (:func:`mail_archive.core.listing.found` with ``conversations``), and such a
+row stands for its hits alone: it says how many of its messages match, ``(3 of 5) ▸``, and
+selecting it selects only those. Expanded, it shows the whole conversation, the messages that
+don't match muted; those stand for no message, so they can't be selected. Run again, the search
+gives the expanded conversation's messages read again with its rows, which stay shown.
 """
 
 import json
@@ -359,7 +366,12 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         self._want_visible()
 
     def show_rows(
-        self, rows: Sequence[Row], *, note: str | None = None, keep: bool = False
+        self,
+        rows: Sequence[Row],
+        *,
+        note: str | None = None,
+        keep: bool = False,
+        opened: tuple[Row, Sequence[Row]] | None = None,
     ) -> None:
         """List rows given whole, such as a search's, in place of a folder's.
 
@@ -371,6 +383,9 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
             keep: Keep the cursor on its row, and the selection, as when the same search runs
                 again, but for messages the rows no longer hold (#300's review); else start
                 from the first row, with nothing selected.
+            opened: A conversation's row among them, with its messages, read again, to show
+                below it, as when the same search runs again while they show (#289); None
+                for none.
         """
         before, cursor = self.current, self.cursor
         self._generation += 1
@@ -381,6 +396,11 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         self._known = True
         self._loading.clear()
         self._opened = None
+        if opened is not None:
+            row, members = opened
+            top = next((index for index, each in enumerate(rows) if each == row), None)
+            if top is not None:
+                self._opened = self._open(top, row, members)
         self._count = listing.Size(len(rows), sum(row.internal_date is not None for row in rows))
         self._pages = OrderedDict(
             (number, list(rows[start : start + PAGE_ROWS]))
@@ -389,7 +409,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         self.note = note if not rows else None
         if keep:
             self._place_cursor(before, cursor)
-            listed = {key for row in rows for key in row.keys}
+            listed = {key for row in rows for key in row.keys}  # A search's row's: its hits.
             self.deselect(self.selected - listed)
         else:
             self.cursor = 0
@@ -706,21 +726,25 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         return self.get_component_rich_style(f"message-list--{name}", partial=True)
 
     def _tag(self, row: Row) -> str:
-        """What a conversation's row says after who wrote it, such as `` (5) ▸``; empty for a
-        row of one message."""
+        """What a conversation's row says after who wrote it, such as `` (5) ▸``; for a
+        search's, how many of its messages match, `` (3 of 5) ▸`` (#289); empty for a row of
+        one message."""
         if row.messages < 2:
             return ""
         opened = self._opened is not None and self._opened.row is row
-        return f" ({row.messages:,}) {OPEN if opened else CLOSED}"
+        held = f"{row.matching:,} of {row.messages:,}" if row.hits else f"{row.messages:,}"
+        return f" ({held}) {OPEN if opened else CLOSED}"
 
     def _draw(self, row: Row, index: int, part: int, width: int, base: Style) -> Strip:
         """Draw one of a row's two lines: one of the list's own, or, set in, a message of the
-        expanded conversation."""
+        expanded conversation; one of a search's that doesn't match, muted (#289)."""
         chosen = self._chosen(row)
         if index == self.cursor:
             base = base + self._style("cursor")
         elif chosen:
             base = base + self._style("selected")
+        if row.matches is False:  # Told apart from the matches, which x and e take alone.
+            base = base + self._style("muted")
         glyphs = self.glyphs
         unread = self._style("unread") if row.unread else Style()
         muted = base + self._style("muted")
@@ -805,9 +829,10 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         self.move(pages * max(1, self.size.height // ROW_HEIGHT))
 
     def toggle_selection(self) -> None:
-        """Select the cursor's row, or deselect it: a conversation's row, every message of it."""
+        """Select the cursor's row, or deselect it: a conversation's row, every message of it;
+        a search's, its hits alone, and a message of it that doesn't match, none (#289)."""
         row = self.row_at(self.cursor)
-        if row is None:
+        if row is None or not row.keys:
             return
         keys = set(row.keys)
         if self._chosen(row):
@@ -819,8 +844,9 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         self.post_message(self.SelectionChanged(len(self.selected)))
 
     def _chosen(self, row: Row) -> bool:
-        """Whether a row is selected: every message it stands for."""
-        return all(key in self.selected for key in row.keys)
+        """Whether a row is selected: every message it stands for; never one that stands for
+        none, as a search's message that doesn't match (#289)."""
+        return bool(row.keys) and all(key in self.selected for key in row.keys)
 
     def account_of(self, key: tuple[int, int]) -> str | None:
         """The account of a message the list shows, as its row says: one selected, or one the
@@ -844,11 +870,12 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         any other's; the rows above don't move.
 
         Returns:
-            Whether the cursor is on a conversation of more than one message.
+            Whether the cursor is on a conversation of more than one message, of a folder or of
+            a search (#289).
         """
         top, member = self._split(self.cursor)
         row = self.row_at(self.cursor) if member is None else None
-        if row is None or row.messages < 2 or self.source is None:
+        if row is None or row.messages < 2:
             return False
         if self._opened is not None and self._opened.row is row:
             return True
@@ -862,11 +889,13 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         return True
 
     async def _read_members(self, top: int, row: Row, generation: int) -> None:
-        """Read a conversation's messages on the data thread, then show them below its row."""
+        """Read a conversation's messages on the data thread, then show them below its row: a
+        search's, each saying whether it matches (#289)."""
         try:
             members = await self._data.call(
                 listing.conversation_rows,
                 row.members,
+                row.hits,
                 wanted=lambda: generation == self._generation,
             )
         except Exception as error:  # Shown as a notification, never as a traceback.

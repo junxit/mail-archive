@@ -244,18 +244,18 @@ The TUI:
   - **A conversation** shows as one stack: every message of it, oldest first, or newest first
     with `thread_order = "newest"` (under Configuration), each with where it lives, who wrote
     it, when and the folder it is in, and its text with quotes and signature folded. The
-    message its row stands for, its newest in the folder, is marked `▶`, and the reader opens
-    there; in the reader, `j` and `k` mark the next or the one before, `home` and `end` the
-    first or the last, and past the last, `j` goes on to the next row. The links,
-    attachments, source and folds keys act on the marked message, and so do the keys that
-    change it on the server. Opening and closing folds, or messages arriving as they open,
-    never moves the text you are reading. A long conversation shows the messages near the one
-    you are reading, and more as you scroll or step toward them; a line above and below says
-    how many more there are. Its scroll bar stands for all of its messages: drag the thumb, or
-    click the bar, to go straight to the messages at that place; in the reader, `home` and
-    `end` go straight to its first message or its last, and mark it. The folds you open stay
-    open while the conversation shows, however far you go from them; it opens afresh with
-    them closed.
+    message its row stands for, its newest in the folder, or a search's newest match, is marked
+    `▶`, and the reader opens there; in the reader, `j` and `k` mark the next or the one
+    before, `home` and `end` the first or the last, and past the last, `j` goes on to the next
+    row. The links, attachments, source and folds keys act on the marked message, and so do
+    the keys that change it on the server. Opening and closing folds, or messages arriving as
+    they open, never moves the text you are reading. A long conversation shows the messages
+    near the one you are reading, and more as you scroll or step toward them; a line above and
+    below says how many more there are. Its scroll bar stands for all of its messages: drag
+    the thumb, or click the bar, to go straight to the messages at that place; in the reader,
+    `home` and `end` go straight to its first message or its last, and mark it. The folds you
+    open stay open while the conversation shows, however far you go from them; it opens
+    afresh with them closed.
   - Every string from the mail is shown as plain text: escape sequences and control characters
     can't recolor or move anything in your terminal.
 - **The scope switch** (`z`) picks which of a folder's messages show: **All**, each once;
@@ -286,19 +286,29 @@ The TUI:
     you opened the view over, as from its list. Each keeps its own place in Explorer.
 - **Archive** (`e`) saves mail to your vault, as `mail-archive archive` does: in the list, the
   selected messages, or the one under the cursor, every message of a conversation's row
-  included; in Explorer, the groups selected with `x`, or the one under the cursor, each every
-  message of it on the server; in the reader, its message, or a conversation's; in the sidebar,
-  the folder under the cursor, or on an account, all its mail. On Gmail, INBOX and labels are
+  included, but of a search's conversation, its matches alone (see Search, below); in Explorer,
+  the groups selected with `x`, or the one under the cursor, each every message of it on the
+  server; in the reader, its message, or a conversation's; in the sidebar, the folder under
+  the cursor, or on an account, all its mail. On Gmail, INBOX and labels are
   archived from All Mail, once per message; mail in Trash or Spam can't be. The status bar
   shows how far it has got, and `ctrl+x` stops it after the batch in hand: what it archived
   stays, and `e` again archives the rest. Nothing on the server changes.
 - **Search** (`/`) opens a box above the list; `enter` runs the query, with the syntax of
   `mail-archive search` (below), over every account, and the newest 400 messages that match
-  fill the list, a row each, as `mail-archive search --flat` prints them. `esc` gives the
-  folder back. In Explorer, `/` searches inside the group under the cursor, or the group whose
-  messages show; `S` searches the whole folder shown, All Inboxes, or the view shown, in the List
-  too: inside a view, what both its query and yours match. `esc` gives Explorer, or the view,
-  back where it was.
+  fill the list, gathered into their conversations as `mail-archive search` prints them, and
+  so do a saved view's. The list's header says how many messages match, and how many
+  conversations hold them. `esc` gives the folder back. In Explorer, `/` searches inside the
+  group under the cursor, or the group whose messages show; `S` searches the whole folder shown,
+  All Inboxes, or the view shown, in the List too: inside a view, what both its query and yours
+  match. `esc` gives Explorer, or the view, back where it was.
+  - **A conversation with several matches** shows once, at its newest match, and stands for
+    the messages that match alone: it says how many of its messages do, such as
+    `Sam Lee, Priya Nair (2 of 5) ▸`, and `x` selects, `e` archives and `R` removes only those,
+    never its other messages. `→` shows all of its messages below it, those that don't match
+    dimmed, which `x` and `e` leave alone, saying so; the reader shows the whole conversation,
+    at its newest match, each match's card ending in `matches`. The keys that act on the
+    reader's message, such as `#`, act on the one it shows, as in a folder. A message on its
+    own, or a conversation's only match, is a row of its own.
 - **Indexing as it opens.** Once the first folder shows, the TUI indexes the archived mail that
   isn't indexed yet, as `mail-archive search` does, while you read: so that its bodies can be
   found, and every copy in your vault shows its sender and subject, even one the header cache
@@ -319,7 +329,8 @@ The TUI:
   the question didn't say, nothing is removed, and it says to ask again; the next question says
   what changed. As it starts, the TUI purges from the bin what has waited `bin_retention_days`.
   - **Several at once.** With rows selected (`x`), `R` in the list removes every selected
-    message; on a conversation, from its row or the thread view, every message of it. One
+    message; on a conversation, from its row or the thread view, every message of it, but on a
+    search's conversation, the messages of it that match alone, as the question says. One
     question counts what goes: the messages and their files, those passed over as not in your
     vault, those whose only server copies are in the server's Trash, and those that are, or may
     be, the last copy, which a second question counts by why. `esc` at either removes nothing.
@@ -481,7 +492,7 @@ The TUI:
 |---|---|---|
 | `j`, `↓` / `k`, `↑` | Next / previous message; in the sidebar, the next or previous folder, which opens; in a conversation in the reader, its next or previous message | `next_message`, `previous_message` |
 | `pgdn`, `pgup`, `home`, `end` | A page down or up; the first or last message | `page_down`, `page_up`, `first_message`, `last_message` |
-| `x`, `space` | Select or deselect the message, or every message of a conversation's row, in the list; in Explorer, the group | `select` |
+| `x`, `space` | Select or deselect the message, or every message of a conversation's row, in the list; of a search's conversation, its matches alone; in Explorer, the group | `select` |
 | `enter` | Read the message, in the list: the reader takes the focus, and below 100 columns the list's place. In Explorer, open the group | `open_message` |
 | `→` / `←` | Show / hide a conversation's messages below its row, in the list; in Explorer, a group's groups below it, `←` going to its parent once they are hidden | `expand_thread`, `collapse_thread` |
 | `enter`, `space` | Show or hide quoted text and the signature, in the reader | `toggle_folds` |
@@ -495,7 +506,7 @@ The TUI:
 | `m` | Move the message to another folder, picked from a list. In the reader or the list | `move` |
 | `#` | Delete the message: to the server's Trash, once confirmed. In the reader or the list | `delete` |
 | `u` | Undo the last change to a server: a flag, a move or a delete | `undo` |
-| `R` | Remove the message from your vault, to the vault bin, once confirmed; twice for the last copy. In the list, the selection if there is one; on a conversation, every message of it, from its row or the thread view, after one question for all of them. In the reader or the list | `remove_from_vault` |
+| `R` | Remove the message from your vault, to the vault bin, once confirmed; twice for the last copy. In the list, the selection if there is one; on a conversation, every message of it, from its row or the thread view, after one question for all of them; of a search's conversation, its matches alone. In the reader or the list | `remove_from_vault` |
 | `g b` | Show the vault bin: `enter` puts the entry under the cursor back, `p` purges what is due, `P` the whole bin, each once confirmed | `vault_bin` |
 | `/` | Search all your mail; in Explorer, the group under the cursor, or whose messages show | `search` |
 | `S` | Search the whole folder shown, All Inboxes, or the view shown | `search_folder` |

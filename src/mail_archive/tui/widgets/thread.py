@@ -1,7 +1,8 @@
 """The thread view: a conversation's messages as one stack, in the reader (#10, docs/PLAN.md §6.1).
 
 Each message is a card: a line saying where it lives, who wrote it, when, and the folder it is
-in, then its body, with its quotes and signature folded as the reader folds one message's
+in, and of a search's conversation whether it is one of the search's hits (#289), then its
+body, with its quotes and signature folded as the reader folds one message's
 (:class:`~mail_archive.tui.widgets.body.MessageBody`, from :func:`mail_archive.core.mime.fold`),
 its links and its attachments. One card is the current one, marked: the reader's keys for links,
 attachments and the source act on its message, and ``Enter`` and ``space`` open or close its
@@ -74,6 +75,11 @@ from mail_archive.tui.widgets.body import MessageBody
 
 #: What a card says below its line until its message is opened.
 OPENING = "Opening…"
+
+#: What the line of a card says, at its end, when its message is one of a search's hits: of a
+#: search's conversation, the thread view shows every message, and tells the matches apart
+#: (#289).
+MATCHES = "matches"
 
 #: How many cards the view keeps, shown or hidden, for the conversations that come next: more
 #: shown at once have more made, which go once fewer are.
@@ -262,7 +268,8 @@ class MessageCard(Vertical):
             yield self._attachments_list
 
     def _line(self) -> Text:
-        """Its line: the current mark, its state's glyph, who wrote it, when, and where it is."""
+        """Its line: the current mark, its state's glyph, who wrote it, when, and where it is;
+        then, for a search's hit, that it matches (#289)."""
         row = self.row
         line = Text()
         line.append(f"{self._glyphs.cursor if self.current else ' '} ", style="bold")
@@ -275,6 +282,9 @@ class MessageCard(Vertical):
             line.append(f" · {when}", style="dim")
         if row.place:
             line.append(f" · {one_line(row.place)}", style="dim")
+        if row.matches:
+            line.append(" · ", style="dim")
+            line.append(MATCHES, style="bold")
         return line
 
     def on_mount(self) -> None:
