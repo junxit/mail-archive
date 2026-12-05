@@ -1,0 +1,1 @@
+- Changed: D6 says the foreground connection only reads, and that each change to mail opens a writable connection of its own for its job (d6-connections)
