@@ -532,15 +532,14 @@ def test_doctor_counts_an_entry_no_bin_command_settles_and_says_why(
 
     moved = "moved" if why == "both" else "restored"
     lines = capsys.readouterr().out.splitlines()
-    assert (
-        f"  being {moved} when mail-archive stopped: entry {entry.id}, {entry.location}; "
-        f"{LEFT_WORDS[why]}, so no bin command settles it"
-    ) in lines
+    assert [line for line in lines if f"entry {entry.id}," in line] == [
+        f"  being {moved} when mail-archive stopped: entry {entry.id}, {entry.location}; the next "
+        f"bin command leaves it as it is: {LEFT_WORDS[why]}, so no bin command settles it"
+    ]
     assert (
         "Found 1 problem in the vault bin: 0 missing, 0 changed, 0 not in vault.db, 1 left "
         "unsettled."
     ) in lines
-    assert not any("the next bin command" in line for line in lines)
     assert held() == [entry] and messages() == before
 
 

@@ -2385,10 +2385,8 @@ def test_a_fifo_named_bin_holds_up_no_recovery(
     found = at_once(on_its_own(vault, lambda db: vault_bin.check(vault, db)), fifo)
     settled = at_once(on_its_own(vault, lambda db: vault_bin.recover(vault, db)), fifo)
 
-    assert (found.unsettled, found.problems) == (
-        [(cut, Step.END_PURGE)],
-        0,
-    )  # The next one ends it.
+    # The next bin operation ends the purge, as its file has gone.
+    assert (found.unsettled, found.problems) == ([(cut, Step.END_PURGE)], 0)
     assert settled == [cut] and vault_bin.entries(vault_db) == []
     assert stat.S_ISFIFO(fifo.lstat().st_mode)
 

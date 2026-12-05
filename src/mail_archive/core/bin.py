@@ -1824,9 +1824,9 @@ def check(vault: Vault, vault_db: sqlite3.Connection) -> BinCheck:
     at, or read, can't be told missing or changed, and is counted as one that can't be looked
     at too. Each entry whose row says its purge was cut short is listed apart too, whatever
     else is said of it (#180). Every directory under ``.bin/`` is listed for strays: one that
-    can't be is counted once, and not at all where an entry that can't be looked at is in it
-    for that same directory (#218). Nothing is settled, flushed, moved or deleted (D9,
-    invariant 5).
+    can't be is counted once, unless it is in the own directory of an entry that can't be
+    looked at, whose line names it or a path below it (#218). Nothing is settled, flushed,
+    moved or deleted (D9, invariant 5).
 
     Args:
         vault: The vault.
@@ -1837,7 +1837,7 @@ def check(vault: Vault, vault_db: sqlite3.Connection) -> BinCheck:
     """
     report = BinCheck(entries=entries(vault_db))
     named = set()
-    # Each entry that can't be looked at for a directory: its own, and what of it its line names.
+    # Each entry that can't be looked at: its own directory, and the path its line names.
     looked: list[tuple[str, str]] = []
     for each in report.entries:
         named.add(_composed(each.location))

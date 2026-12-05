@@ -928,7 +928,7 @@ uv run mail-archive bin purge --older-than 7
   lists both kinds, each with what the next bin command does with it: it finishes or undoes a
   move, holds back a purge whose file is whole, and ends one whose file has gone.
 - No bin command settles a half-moved or half-restored entry whose file is in the bin and at its
-  path both, a half-restored one whose file is back with other bytes, or one whose message
+  path both, nor a half-restored one whose file is back with other bytes, or whose message
   `vault.db` records again, as after it was archived again: each stays as it is. `doctor` says
   which, and counts it as a problem.
 - An entry whose place can't be looked at, as in a directory you may not read, or on a failing

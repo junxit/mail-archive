@@ -2061,8 +2061,8 @@ def _report_bin(binned: BinCheck) -> None:
     for entry, step in binned.left:
         said = _stopped(entry) or "left unsettled by mail-archive"
         print(
-            f"  {said}: entry {entry.id}, {safe_line(entry.location)}; {_LEAVES[step]}, so no "
-            "bin command settles it"
+            f"  {said}: entry {entry.id}, {safe_line(entry.location)}; the next bin command "
+            f"leaves it as it is: {_LEAVES[step]}, so no bin command settles it"
         )
     for entry in binned.cut_short:  # Whichever bin command held it back, its row says so (#180).
         if entry.state != vault_bin.HELD:
