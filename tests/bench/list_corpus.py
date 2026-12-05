@@ -25,7 +25,7 @@ header cache has no row of those, so their copies are threaded through their own
 ``bodies`` (#103), by the X-GM-THRID ``vault.db`` records (#157), once indexing has read them.
 Their bodies are the documents the first corpus's indexing read, as indexing the same files
 again would read them. Both are 50,000 messages, half the folder's, so that CI's bench job
-builds them in about the time it builds the folder (#230).
+builds the two in less time than the folder alone (#230).
 
 Each is a run's whole world, like the demo's: a config file naming the vault and the account, an
 app data dir with the cache, and the vault, in one directory.
