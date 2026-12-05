@@ -1264,6 +1264,12 @@ def _append_account(document: TOMLDocument, fields: Mapping[str, object]) -> Non
         table.update(fields)
         table.trivia.indent = "\n"
         last = accounts[-1].value
+        end = last.body[-1][1]
+        if not isinstance(end, Whitespace) and "\n" not in end.trivia.trail:
+            # The file's last line, a key or a comment after the account's keys, gets the line
+            # break it lacks, so the edit gives what it gives when the file has one: else the
+            # indent could only end that line, and leave no blank line before the account (#288).
+            end.trivia.trail += "\n"
         lines = _pop_trailing(last)
         blank = next(
             (n for n, item in enumerate(lines) if isinstance(item, Whitespace)), len(lines)
