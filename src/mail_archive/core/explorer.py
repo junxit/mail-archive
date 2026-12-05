@@ -35,7 +35,10 @@ of the same subject apart.
 **Counts** come from set-based SQL, never from loading a level's rows, and the read that finds a
 group counts all of it (#161): its emails, how many are unread, and how many are in the vault,
 which tests each server row as the List's states do
-(:data:`~mail_archive.core.state.SERVER_IN_VAULT`). A vault copy is in the vault.
+(:data:`~mail_archive.core.state.SERVER_IN_VAULT`); a level of dates or senders, by the same
+test's ways in the order that costs its rows the fewest lookups, provenance or identity first
+by which finds more of a sample of them (:func:`_level_in_vault`, #227). A vault copy is in
+the vault.
 
 **Pages** (#161): a level is read a page at a time, by keyset, after the last group of the page
 before (:func:`page`); :func:`groups` reads it whole. A level of conversations, which can hold
@@ -103,6 +106,10 @@ from mail_archive.core.listing import server_rows as _listed_server_rows
 from mail_archive.core.search import _day_start
 from mail_archive.core.state import (
     SERVER_IN_VAULT,
+    SERVER_IN_VAULT_BY_IDENTITY,
+    SERVER_IN_VAULT_BY_PROVENANCE,
+    SERVER_IN_VAULT_IDENTITY_FIRST,
+    SERVER_IN_VAULT_PROVENANCE_FIRST,
     VAULT_ON_SERVER,
     VAULT_SCHEMA,
     vault_copy_on_server,
@@ -507,12 +514,57 @@ class Page:
     more: bool
 
 
-def _sums(side: _Side) -> str:
+#: How many of a folder's present rows :func:`_level_in_vault` tests each way, to choose the
+#: order a level of it tests its rows in.
+_SAMPLE = 128
+
+#: Of a folder's first present rows, how many provenance finds a copy of, and how many identity
+#: alone does.
+_SAMPLED = f"""
+    SELECT coalesce(sum(by_place), 0), coalesce(sum(by_identity), 0) FROM (
+        SELECT {SERVER_IN_VAULT_BY_PROVENANCE} AS by_place,
+            ({SERVER_IN_VAULT_BY_IDENTITY} AND NOT {SERVER_IN_VAULT_BY_PROVENANCE}) AS by_identity
+        FROM server_messages s JOIN folders f ON f.id = s.folder_id
+        WHERE s.folder_id = :explorer_folder AND s.present = 1 LIMIT :explorer_sample
+    )
+    """  # noqa: S608 - built from constants
+
+
+def _level_in_vault(cache: sqlite3.Connection, side: _Side) -> str:
+    """Choose how a level of dates or senders tests each of its server rows for a vault copy
+    (#227): by the List's own test, :data:`~mail_archive.core.state.SERVER_IN_VAULT`, exactly,
+    in the order that costs the level the fewest lookups.
+
+    A folder's first present rows, :data:`_SAMPLE` of them at most, read through its index
+    whatever the level keeps, are tested by provenance and by identity. Provenance comes first
+    while it finds at least as many of them as identity finds alone: their copies were archived
+    from the folder, and a lookup by provenance costs well under one by identity. Otherwise, as
+    in a folder of mail moved there after it was archived, identity comes first, as the List has
+    it; and so it does for a view's mail, which spans folders (#163). A level of conversations,
+    which counts a page's, keeps the List's test.
+
+    Returns:
+        The test, over a server row ``s`` and its folder ``f``.
+    """
+    if side.kind != SERVER:
+        return SERVER_IN_VAULT  # Unused: a vault side counts no server row.
+    folder = side.params.get("server_folder")  # A folder's server side reads only that one.
+    if folder is None:
+        return SERVER_IN_VAULT_IDENTITY_FIRST
+    params = {"explorer_folder": folder, "explorer_sample": _SAMPLE}
+    by_place, by_identity = cache.execute(_SAMPLED, params).fetchone()
+    if by_place >= by_identity:
+        return SERVER_IN_VAULT_PROVENANCE_FIRST
+    return SERVER_IN_VAULT_IDENTITY_FIRST
+
+
+def _sums(side: _Side, in_vault: str = SERVER_IN_VAULT) -> str:
     """What a side's rows add up to besides how many they are: how many are unread, then how
-    many are server rows with a vault copy, by the List's own test. A vault copy is in the
-    vault, and :attr:`Counts.in_vault` counts it so, so the vault side adds none here."""
+    many are server rows with a vault copy, by the List's own test, in the order given. A vault
+    copy is in the vault, and :attr:`Counts.in_vault` counts it so, so the vault side adds none
+    here."""
     if side.kind == SERVER:
-        return f"coalesce(sum({_SERVER_UNREAD}), 0), coalesce(sum({SERVER_IN_VAULT}), 0)"
+        return f"coalesce(sum({_SERVER_UNREAD}), 0), coalesce(sum({in_vault}), 0)"
     return f"coalesce(sum({_VAULT_UNREAD}), 0), 0"
 
 
@@ -538,7 +590,8 @@ def _by_date(
         without rows.
     """
     column = _date_column(side)
-    counted = f"SELECT json_array(count(*), {_sums(side)}) FROM {side.rows} WHERE {side.where}"  # noqa: S608
+    sums = _sums(side, _level_in_vault(cache, side))
+    counted = f"SELECT json_array(count(*), {sums}) FROM {side.rows} WHERE {side.where}"  # noqa: S608
     statement = f"""
         SELECT bucket.value ->> 'key', CASE WHEN bucket.value ->> 'after' IS NULL
             THEN ({counted} AND {column} IS NULL)
@@ -591,8 +644,9 @@ def _by_address(
     else:
         address, name = VAULT_FROM_ADDRESS, VAULT_FROM_NAME
         rows = _VAULT_SHOWN_ROWS if side.shown is None else side.shown
+    sums = _sums(side, _level_in_vault(cache, side))
     statement = f"""
-        SELECT coalesce({address}, '') AS explorer_key, count(*), {_sums(side)},
+        SELECT coalesce({address}, '') AS explorer_key, count(*), {sums},
             max({_date_column(side)}), {name}
         FROM {rows} WHERE {side.where}
         GROUP BY explorer_key

@@ -31,8 +31,14 @@ from mail_archive.core.conversations import VAULT_THREAD
 from mail_archive.core.db import CACHE, CACHE_FILE, transaction
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.explorer import UNDATED, Group, Mode, Position
-from mail_archive.core.listing import SERVER, Row, Scope, Source
-from mail_archive.core.state import Place, attach_vault
+from mail_archive.core.listing import SERVER, Matching, Row, Scope, Source
+from mail_archive.core.search import parse_query
+from mail_archive.core.state import (
+    SERVER_IN_VAULT_IDENTITY_FIRST,
+    SERVER_IN_VAULT_PROVENANCE_FIRST,
+    Place,
+    attach_vault,
+)
 from mail_archive.core.vault import open_vault, retire_account
 from mail_archive.demo.mailbox import DemoMailbox
 from tests.conftest import copy_demo
@@ -490,6 +496,127 @@ def test_a_level_of_1000_years_reads_without_a_compound_select(
             assert explorer.groups(cache, source, Scope.ALL, Mode.DATE, tz=UTC) == years
             with pytest.raises(sqlite3.OperationalError, match="too many terms in compound"):
                 cache.execute("SELECT 1 UNION ALL SELECT 2")
+
+
+def check_senders(cache: sqlite3.Connection, source: Source, scope: Scope) -> int:
+    """Check that each level of a folder's sender groups, read whole, counts what the List's
+    rows grouped by sender in Python count.
+
+    Returns:
+        How many groups were checked.
+    """
+    rows = listed(cache, source, scope)
+    groups = walk(cache, source, scope, Mode.SENDER, days=False, tz=UTC)
+    for group in groups:
+        level = len(group.path) - 1
+        members = [
+            row
+            for row in rows
+            if all(
+                key_of(row, Mode.SENDER, depth, UTC, None, False) == group.path[depth]
+                for depth in range(level + 1)
+            )
+        ]
+        assert shown(group) == tally(members), (source.name, scope, group.path)
+    return len(groups)
+
+
+@pytest.mark.parametrize("first", ["provenance", "identity"])
+def test_a_levels_in_vault_count_is_the_lists_whichever_way_a_copy_is_found(
+    demo_mailbox: DemoMailbox, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    """Every level of dates and senders, in every scope, counts in the vault what the List
+    does (#227), though it tests its rows in another order, either one: in the work INBOX,
+    server rows whose copy only one way finds, its identity, provenance, the journal or its
+    Message-ID, each in the vault; one whose copy's file is missing, not; and the rest, which
+    several ways find."""
+    order = {
+        "provenance": SERVER_IN_VAULT_PROVENANCE_FIRST,
+        "identity": SERVER_IN_VAULT_IDENTITY_FIRST,
+    }[first]
+    monkeypatch.setattr(explorer, "_level_in_vault", lambda cache, side: order)
+    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    path = demo.backends.data_dir / CACHE_FILE
+    with closing(connect_database(path, CACHE)) as cache:
+        with attach_vault(cache, open_vault(demo.vault_root)):
+            source = work_inbox(cache)
+            found = cache.execute(
+                "SELECT s.id, v.id FROM server_messages s JOIN vault.messages v "
+                "ON v.uidvalidity = s.uidvalidity AND v.uid = s.uid "
+                "WHERE s.folder_id = ? AND s.present = 1 AND v.folder_id = ? "
+                "AND v.missing_since IS NULL ORDER BY s.id LIMIT 5",
+                (source.server_folder, source.vault_folders[0]),
+            ).fetchall()
+            assert len(found) == 5
+            ways = ("identity", "provenance", "journal", "message-id", "missing")
+            server = {way: row for way, (row, _) in zip(ways, found, strict=True)}
+            copy = {way: row for way, (_, row) in zip(ways, found, strict=True)}
+            # Away from its UID, provenance can't find a copy; without the archive's item, nor
+            # the journal; without an identity, nor the identity; without a Message-ID, nor that.
+            changes = {
+                "identity": ("uid = uid + 1000000", True),
+                "provenance": ("identity = NULL, message_id = NULL", True),
+                "journal": ("identity = NULL, message_id = NULL, uid = uid + 1000000", False),
+                "message-id": ("identity = NULL, uid = uid + 1000000", True),
+                "missing": ("missing_since = 1", False),
+            }
+            with closing(open_vault(demo.vault_root).open_db()) as vault_db:
+                with transaction(vault_db):
+                    for way, (columns, drop_item) in changes.items():
+                        vault_db.execute(
+                            f"UPDATE messages SET {columns} WHERE id = ?",  # noqa: S608 - own
+                            (copy[way],),
+                        )
+                        if drop_item:
+                            vault_db.execute(
+                                "DELETE FROM job_items WHERE message = ?", (copy[way],)
+                            )
+            states = {row.id: row.state.place for row in listed(cache, source, Scope.SERVER)}
+            assert {way: states[server[way]] for way in ways} == {
+                **dict.fromkeys(ways[:4], Place.IN_VAULT),
+                "missing": Place.SERVER_ONLY,
+            }
+            for scope in Scope:
+                for days in (False, True):
+                    assert check_dates(cache, source, scope, UTC, days=days), scope
+                assert check_senders(cache, source, scope), scope
+
+
+def test_a_level_tests_its_rows_first_by_the_way_that_finds_more_of_them(
+    demo_mailbox: DemoMailbox, tmp_path: Path
+) -> None:
+    """A level tests its server rows for a vault copy by provenance first where their copies
+    were archived from their folder, as the work INBOX's were, and by identity first once those
+    copies are filed under another folder, where provenance finds none of them, as with mail
+    moved after it was archived (#227); and a view's mail, which spans folders, by identity
+    first, as the List does. Either way, a level's counts are the List's."""
+    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    path = demo.backends.data_dir / CACHE_FILE
+    with closing(connect_database(path, CACHE)) as cache:
+        with attach_vault(cache, open_vault(demo.vault_root)):
+            source = work_inbox(cache)
+            (server,) = explorer._level_sides(source, Scope.SERVER, Mode.DATE, (), UTC)
+            assert explorer._level_in_vault(cache, server) == SERVER_IN_VAULT_PROVENANCE_FIRST
+            view = Matching(parse_query("in:inbox"))
+            (spanning,) = explorer._level_sides(view, Scope.SERVER, Mode.DATE, (), UTC)
+            assert explorer._level_in_vault(cache, spanning) == SERVER_IN_VAULT_IDENTITY_FIRST
+            with closing(open_vault(demo.vault_root).open_db()) as vault_db:
+                with transaction(vault_db):
+                    elsewhere = vault_db.execute(
+                        "INSERT INTO folders (account, segments, name, path, path_key) "
+                        "VALUES ('work', '[\"Elsewhere\"]', 'Elsewhere', 'Elsewhere', 'elsewhere')"
+                    ).lastrowid
+                    for folder in source.vault_folders:
+                        vault_db.execute(
+                            "UPDATE messages SET folder_id = ? WHERE folder_id = ?",
+                            (elsewhere, folder),
+                        )
+            assert explorer._level_in_vault(cache, server) == SERVER_IN_VAULT_IDENTITY_FIRST
+            moved = work_inbox(cache)
+            assert moved.vault_folders == ()
+            for days in (False, True):
+                assert check_dates(cache, moved, Scope.SERVER, UTC, days=days)
+            assert check_senders(cache, moved, Scope.SERVER)
 
 
 @pytest.mark.parametrize("scope", list(Scope))
