@@ -1,0 +1,3 @@
+- Fixed: a TUI worker replaced or ended before it starts leaves no coroutine never awaited, whose warning failed whatever test ran under -W error (#276)
+- Added: later() in tui/work.py hands a worker a method with its arguments, named as before and described without them, as the 15 such calls now do (#276)
+- Added: a scan fails any run_worker() call in the TUI handed a coroutine object, and a Pilot test replaces a worker before it starts and finds none (#276)

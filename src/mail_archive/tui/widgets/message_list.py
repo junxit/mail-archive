@@ -56,6 +56,7 @@ from mail_archive.tui.data import MailData
 from mail_archive.tui.text import DATE_WIDTH, fit, list_date, one_line, sender, subject
 from mail_archive.tui.theme import UNICODE, Glyphs
 from mail_archive.tui.widgets.body import CLOSED, OPEN
+from mail_archive.tui.work import later
 
 #: What the list reads: a folder, or a unified list of folders, such as All Inboxes (#12).
 type Listed = Source | Unified
@@ -320,7 +321,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
             return
         generation = self._generation
         self.run_worker(
-            self._read_size(source, scope, generation), group="list", exit_on_error=False
+            later(self._read_size, source, scope, generation), group="list", exit_on_error=False
         )
 
     async def _read_size(self, source: Listed, scope: Scope, generation: int) -> None:
@@ -416,7 +417,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         numbers = sorted({*self._visible_pages(), self._split(self.cursor)[0] // PAGE_ROWS})
         opened = self._opened.row.thread if self._opened is not None else None
         self.run_worker(
-            self._read_again(self.source, self.scope, numbers, opened, generation),
+            later(self._read_again, self.source, self.scope, numbers, opened, generation),
             group="list",
             exit_on_error=False,
         )
@@ -587,7 +588,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         self._loading.add(number)
         generation = self._generation
         self.run_worker(
-            self._read_page(self.source, self.scope, number, generation),
+            later(self._read_page, self.source, self.scope, number, generation),
             group="list",
             exit_on_error=False,
         )
@@ -842,7 +843,9 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         generation = self._generation
         self.workers.cancel_group(self, "conversation")
         self.run_worker(
-            self._read_members(top, row, generation), group="conversation", exit_on_error=False
+            later(self._read_members, top, row, generation),
+            group="conversation",
+            exit_on_error=False,
         )
         return True
 

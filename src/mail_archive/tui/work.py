@@ -22,6 +22,11 @@ it exits, so that none keeps the process waiting for longer than a step.
 refresh that :class:`JobEnded` brings. So is live updates' periodic sync (#13), which is
 :attr:`Job.automatic`: the app shows its progress, but only notes that something went wrong.
 
+**Async workers (#276).** The TUI hands every worker a function, never a coroutine object: a
+method of no arguments as itself, or :func:`later`'s, which calls one with its arguments once
+the worker starts. A worker cancelled before it starts, as one an exclusive worker replaces,
+runs nothing; a coroutine object made for it would be left never awaited.
+
 Typical usage example, as the app's :meth:`~mail_archive.tui.app.MailArchiveApp.start_job` does
 it:
 
@@ -37,8 +42,9 @@ it:
 
 import logging
 import threading
-from collections.abc import Callable
-from typing import Literal
+from collections.abc import Awaitable, Callable, Coroutine
+from functools import wraps
+from typing import Any, Literal
 
 from textual.message import Message
 from textual.message_pump import MessagePump
@@ -222,3 +228,32 @@ def run_body(app: MessagePump, job: Job, body: Callable[[Reporter], None]) -> No
         reporter.note(f"{job.words} stopped: {reason}", "error")
     finally:
         reporter.post(JobEnded(job))
+
+
+def later[**P, R](
+    function: Callable[P, Awaitable[R]], /, *args: P.args, **kwargs: P.kwargs
+) -> Callable[[], Coroutine[Any, Any, R]]:
+    """Make a coroutine function and its arguments into what ``run_worker()`` is handed: a
+    function of none, which calls it with them once the worker starts (#276).
+
+    Calling it at once would make a coroutine object, which a worker cancelled before it
+    starts, as one an exclusive worker replaces, leaves never awaited; Python warns of that as
+    it frees it, in whatever runs then. Unlike a ``partial()`` of it, what this makes has its
+    name, which Textual names the worker after, as it did the coroutine's; and a ``repr()`` as
+    short as the coroutine's, which Textual describes the worker by, so the arguments, such as
+    a search's hits, aren't written out on the UI thread.
+
+    Args:
+        function: What the worker awaits, such as a method of the app.
+        *args: Its positional arguments.
+        **kwargs: Its keyword arguments.
+
+    Returns:
+        A coroutine function of no arguments, named as ``function`` is.
+    """
+
+    @wraps(function)
+    async def work() -> R:
+        return await function(*args, **kwargs)
+
+    return work
