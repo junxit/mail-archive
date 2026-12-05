@@ -312,6 +312,17 @@ The TUI:
   the removal runs, a sync has found the server's copy gone, or only in the server's Trash, which
   the question didn't say, nothing is removed, and it says to ask again; the next question says
   what changed. As it starts, the TUI purges from the bin what has waited `bin_retention_days`.
+  - **Several at once.** With rows selected (`x`), `R` in the list removes every selected
+    message; on a conversation, from its row or the thread view, every message of it. One
+    question counts what goes: the messages and their files, those passed over as not in your
+    vault, those whose only server copies are in the server's Trash, and those that are, or may
+    be, the last copy, which a second question counts by why. `esc` at either removes nothing.
+    If any message's plan has changed for the worse by the time the removal runs, nothing is
+    removed, and it says to ask again. The selection is cleared once the removal starts, as `e`
+    clears it.
+  - **Stopped partway.** Files go to the bin one at a time. If one can't be moved, or `ctrl+x`
+    stops the removal between messages, what went stays in the bin, and the note names the files
+    removed, each with its entry in the bin, and those not removed, with why.
 - **The vault bin** (`g b`) lists what left your vault, newest first, with what
   `mail-archive bin list` shows of each entry: its id, when it was removed and why, its size and
   purge date, its path in the vault, and its sender and subject; then what the bin holds in all.
@@ -467,7 +478,7 @@ The TUI:
 | `m` | Move the message to another folder, picked from a list. In the reader or the list | `move` |
 | `#` | Delete the message: to the server's Trash, once confirmed. In the reader or the list | `delete` |
 | `u` | Undo the last change to a server: a flag, a move or a delete | `undo` |
-| `R` | Remove the message from your vault, to the vault bin, once confirmed; twice for the last copy. In the reader or the list | `remove_from_vault` |
+| `R` | Remove the message from your vault, to the vault bin, once confirmed; twice for the last copy. In the list, the selection if there is one; on a conversation, every message of it, from its row or the thread view, after one question for all of them. In the reader or the list | `remove_from_vault` |
 | `g b` | Show the vault bin: `enter` puts the entry under the cursor back, `p` purges what is due, `P` the whole bin, each once confirmed | `vault_bin` |
 | `/` | Search all your mail; in Explorer, the group under the cursor, or whose messages show | `search` |
 | `S` | Search the whole folder shown, All Inboxes, or the view shown | `search_folder` |
@@ -845,7 +856,8 @@ files can't give back, then run `rebuild-index`.
 Nothing leaves the vault by accident. What leaves it waits in `.bin/` in the vault, for
 `bin_retention_days` (30 by default, see The config file, below), then is purged for good:
 
-- mail you remove from the vault (`R` in the TUI), with its record;
+- mail you remove from the vault (`R` in the TUI: a message, a selection or a conversation),
+  with its record;
 - copies of mail you delete (`#` in the TUI) that was fetched to be read but never archived;
 - later, superseded draft revisions.
 

@@ -209,7 +209,8 @@ mail-archive/
 │   │   ├── bin.py              the vault bin, .bin/: moves in and out, restore, recovery after a
 │   │   │                       crash, the purge, the one code that deletes a vault file, and
 │   │   │                       the record of what was removed, which archives skip
-│   │   ├── removal.py          what removing a message takes: its files, and if it is the last copy
+│   │   ├── removal.py          what removing a message takes: its files, and if it is the last copy;
+│   │   │                       several at once, whose files keep none of the others' (#129)
 │   │   ├── state.py            per-message state derivation
 │   │   ├── listing.py          the message list's pages, by keyset, per scope; sidebar folders;
 │   │   │                       several folders as one, such as All Inboxes; some of a folder's
@@ -250,7 +251,8 @@ mail-archive/
 │       ├── work.py             jobs: network and disk work on thread workers, their progress,
 │       │                       notes and cancel; archiving.py, syncing.py, configuring.py
 │       │                       (the settings' saves, a new account's login test and add),
-│       │                       removing.py (remove from vault, the bin screen's reads, restores
+│       │                       removing.py (remove from vault, a message, a selection or a
+│       │                       conversation, a file at a time; the bin screen's reads, restores
 │       │                       and purges, the bin's purge at start) and writing.py (U, s, m, #,
 │       │                       u and \Seen on open, which log in through live.py's logins with
 │       │                       the writable opener, which only writing.py names) use it
@@ -1638,7 +1640,7 @@ MailVault's defaults are kept wherever a terminal can deliver them. All keys can
 | Reply / reply all / forward / compose | `r` / `a` / `f` / `c` | same | 4 |
 | Snooze, privacy mode | `b`, `Cmd+Shift+P` | none (out of scope) | none |
 | *TUI additions:* archive & delete | menu | `D`, then the review screen | 3 |
-| *TUI addition:* remove from vault, to the vault bin | none listed | `R`, then one question, two for the last copy | 2 |
+| *TUI addition:* remove from vault, to the vault bin: the message, the list's selection, or a conversation's every message | none listed | `R`, then one question for all of them, two for the last copy | 2 |
 | *TUI addition:* the vault bin: put an entry back, purge | none listed | `g b`; `Enter`, `p` and `P` there, each with one question | 2 |
 | Bulk operations | menu | `B` | 3 |
 | List ↔ Explorer, scope All/Server/Vault | toggles | `v`, `z` | 1, 2 |
