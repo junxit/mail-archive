@@ -1638,7 +1638,10 @@ makes no mailbox, moves no file, and changes nothing on the server.
   full, ties at the edge by key; then the page's conversations are counted from their threads.
   A level of dates, bounded by the calendar, and one of senders, ordered by its counts, are
   counted whole and kept to the page. A restored position reads its level on to its group, and
-  a refresh as many groups as the tree had.
+  a refresh as many groups as the tree had. A page asked for while a refresh reads is added only
+  if its level still ends on the group it was read after; if a write has moved that end, the
+  page is dropped and the next read from the new one. `End`, pressed then or still reading when
+  a refresh comes, goes on to the last group once the refresh is in (#204).
 - **A group's rows** are the folder's `Source` kept to the group (`Source.within`), whose rows
   the List shows each on its own, never gathered into conversations, which reach past the group.
   `Enter` on a month, a day, an address or a conversation lists them in the tree's place, with

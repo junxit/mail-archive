@@ -2,16 +2,20 @@
 conversation, with each group's counts; Enter opens a group, Backspace goes up, `x` selects a
 group and `e` archives it, `/` searches inside a group and `S` the whole folder; and where it
 was left survives a restart (D19). A level is read a page at a time, each group with all its
-counts in the read that finds it (#161)."""
+counts in the read that finds it (#161); a page or `end` asked for while a reload reads the
+level again lands on the level as the reload left it (#204)."""
 
 import dataclasses
 import sqlite3
+import threading
 from collections.abc import Iterator
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
+from textual.pilot import Pilot
 
 from mail_archive.core import explorer, listing
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
@@ -21,6 +25,7 @@ from mail_archive.core.state import Place, attach_vault
 from mail_archive.core.vault import open_vault
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui.app import MailArchiveApp
+from mail_archive.tui.widgets import explorer as explorer_widget
 from mail_archive.tui.widgets.explorer import ExplorerBar, ExplorerTree, counts_text
 from mail_archive.tui.widgets.list_header import ListHeader
 from mail_archive.tui.widgets.message_list import MessageList
@@ -82,6 +87,85 @@ async def to_group(pilot: object, tree: ExplorerTree, path: tuple[str, ...]) -> 
         await settle(pilot)  # type: ignore[arg-type]
     current = tree.current
     assert current is not None and current.path == path
+
+
+class HeldRead:
+    """The data thread's next read of a level, held until the test lets it go, as a reload's
+    read of a big level takes its time: what the tree asks for meanwhile is read after it, in
+    the order asked (:class:`~mail_archive.tui.data.MailData`).
+
+    Attributes:
+        reached: Set once the read is held.
+        released: Set by the test to let it go.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Hold the next read asked for once :meth:`arm` is called.
+
+        Args:
+            monkeypatch: Where the tree's read of a level is replaced.
+        """
+        self._armed = threading.Event()
+        self.reached = threading.Event()
+        self.released = threading.Event()
+        read = explorer_widget._level
+
+        def level(*args: Any) -> explorer.Page:
+            if self._armed.is_set():
+                self._armed.clear()
+                self.reached.set()
+                assert self.released.wait(10), "the test never let the read go"
+            return read(*args)
+
+        monkeypatch.setattr(explorer_widget, "_level", level)
+
+    def arm(self) -> None:
+        """Hold the next read of a level."""
+        self._armed.set()
+
+    async def wait(self, pilot: Pilot[None]) -> None:
+        """Wait until the read is held."""
+        await until(pilot, self.reached.is_set, "the held read")
+
+    async def reload(self, pilot: Pilot[None], tree: ExplorerTree) -> None:
+        """Read the tree again, as the poll does once another process has written, and wait
+        until the reload's read is held."""
+        self.arm()
+        tree.reload()
+        await self.wait(pilot)
+
+
+async def read_ahead(pilot: Pilot[None], tree: ExplorerTree) -> None:
+    """Press `pagedown` until the cursor comes within a screen of its level's last group, which
+    starts the read of the level's next page."""
+    for _ in range(10):
+        if tree.busy:
+            return
+        await pilot.press("pagedown")
+    assert tree.busy, "no key started the next page"
+
+
+def server_rows(cache: sqlite3.Connection, source: Source, group: Group) -> list[int]:
+    """A conversation's server rows in a folder, as the List lists the group's messages."""
+    within = explorer.within(Mode.CONVERSATION, group.path)
+    rows = listing.page(cache, dataclasses.replace(source, within=within), Scope.ALL, limit=1000)
+    return [row.id for row in rows if row.kind == SERVER]
+
+
+def move_ahead(cache: sqlite3.Connection, source: Source, level: list[Group], start: int) -> None:
+    """Move a conversation to the top of its level, as a reply to it does once synced: the
+    first from a place in the level on with mail on the server, one of whose rows gets a date
+    newer than any. To the groups before that place, it is a group added ahead of their end."""
+    newest = level[0].newest
+    assert newest is not None
+    for group in level[start:]:
+        rows = server_rows(cache, source, group)
+        if rows:
+            cache.execute(
+                "UPDATE server_messages SET internal_date = ? WHERE id = ?", (newest + 60, rows[0])
+            )
+            return
+    raise AssertionError("no conversation from there on has mail on the server")
 
 
 async def test_v_shows_the_folder_as_a_tree_and_v_brings_back_the_list(
@@ -580,3 +664,134 @@ async def test_a_change_elsewhere_reads_the_tree_again(
         assert tree.current is not None and tree.current.path == shown(tree)[1].path
         status = app.query_one(StatusBar)
         assert status.selected == 0
+
+
+async def test_a_page_read_while_a_reload_reads_leaves_out_no_group_added_ahead(
+    demo_mailbox: DemoMailbox, cache: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A key that starts a level's next page while a reload reads the level, with a group added
+    ahead of the level's end in between: the reloaded level ends a group before the one the
+    page was read after, so the page isn't added to it, and the tree reads on from its own last
+    group. It shows the groups an unpaged read gives, the old last one too (#204)."""
+    monkeypatch.setattr(explorer, "PAGE", 5)
+    held = HeldRead(monkeypatch)
+    app = app_on(demo_mailbox)
+    app.poll_seconds = 3600.0  # Only the test reads the tree again.
+    async with app.run_test(size=NARROW_SIZE) as pilot:
+        await settle(pilot)
+        folder = opened(app)
+        await pilot.press("v", "b", "b")
+        await settle(pilot)
+        tree = app.query_one(ExplorerTree)
+        whole = counted(cache, folder.source, Scope.ALL, Mode.CONVERSATION)
+        await held.reload(pilot, tree)
+        await read_ahead(pilot, tree)
+        move_ahead(cache, folder.source, whole, tree.lines + explorer.PAGE)
+        held.released.set()
+        await settle(pilot)
+        level = counted(cache, folder.source, Scope.ALL, Mode.CONVERSATION)
+        assert shown(tree) == level[: tree.lines]
+        await pilot.press("end")
+        await settle(pilot)
+        assert shown(tree) == level
+
+
+async def test_a_page_read_while_a_reload_reads_shows_no_group_twice_once_some_are_gone(
+    demo_mailbox: DemoMailbox, cache: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same with groups taken away ahead of the level's end in between, as a sync does once
+    their mail is deleted elsewhere: the reloaded level ends further down than the group the
+    page was read after, so the page, which holds groups the reload read too, isn't added to
+    it, and no group shows twice (#204)."""
+    monkeypatch.setattr(explorer, "PAGE", 5)
+    held = HeldRead(monkeypatch)
+    app = app_on(demo_mailbox)
+    app.poll_seconds = 3600.0  # Only the test reads the tree again.
+    async with app.run_test(size=NARROW_SIZE) as pilot:
+        await settle(pilot)
+        folder = opened(app)
+        await pilot.press("v", "b", "b")
+        await settle(pilot)
+        tree = app.query_one(ExplorerTree)
+        whole = counted(cache, folder.source, Scope.ALL, Mode.CONVERSATION)
+        # Between the cursor's group and the last, with no vault copy that would keep them in
+        # the folder: the reload reads as many groups as before, in one read.
+        gone = [group for group in whole[1 : tree.lines - 1] if not group.counts.in_vault][:3]
+        assert len(gone) == 3
+        await held.reload(pilot, tree)
+        await read_ahead(pilot, tree)
+        rows = [(row,) for group in gone for row in server_rows(cache, folder.source, group)]
+        cache.executemany("UPDATE server_messages SET present = 0 WHERE id = ?", rows)
+        held.released.set()
+        await settle(pilot)
+        level = counted(cache, folder.source, Scope.ALL, Mode.CONVERSATION)
+        assert len(level) == len(whole) - len(gone)
+        assert shown(tree) == level[: tree.lines]
+        await pilot.press("end")
+        await settle(pilot)
+        assert shown(tree) == level
+
+
+@pytest.mark.parametrize("whole", [False, True], ids=["paged", "read-whole"])
+async def test_end_while_a_reload_reads_reaches_the_levels_last_group(
+    demo_mailbox: DemoMailbox,
+    cache: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+    whole: bool,
+) -> None:
+    """`end` pressed while a reload reads the level, with a group added ahead of its end in
+    between, goes on to the level's last group once the reload is in, and the tree shows every
+    group of the level: whether the rest of the level was still to read, or the tree had read
+    it whole, so that `end` is done at once, before the reload is in (#204)."""
+    monkeypatch.setattr(explorer, "PAGE", 5)
+    held = HeldRead(monkeypatch)
+    app = app_on(demo_mailbox)
+    app.poll_seconds = 3600.0  # Only the test reads the tree again.
+    async with app.run_test(size=NARROW_SIZE) as pilot:
+        await settle(pilot)
+        folder = opened(app)
+        await pilot.press("v", "b", "b")
+        await settle(pilot)
+        tree = app.query_one(ExplorerTree)
+        before = counted(cache, folder.source, Scope.ALL, Mode.CONVERSATION)
+        start = tree.lines + explorer.PAGE
+        if whole:
+            for keys in (["end"], ["home"]):
+                await pilot.press(*keys)
+                await settle(pilot)
+            assert shown(tree) == before
+        await held.reload(pilot, tree)
+        await pilot.press("end")
+        move_ahead(cache, folder.source, before, start)
+        held.released.set()
+        await settle(pilot)
+        level = counted(cache, folder.source, Scope.ALL, Mode.CONVERSATION)
+        assert shown(tree) == level
+        assert tree.current == level[-1]
+
+
+async def test_a_reload_while_end_reads_still_ends_on_the_last_group(
+    demo_mailbox: DemoMailbox, cache: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reload that comes while `end` reads a paged level, as the poll can bring during a
+    sync: once the reload's levels are in, `end` goes on to the level's last group (#204)."""
+    monkeypatch.setattr(explorer, "PAGE", 5)
+    held = HeldRead(monkeypatch)
+    app = app_on(demo_mailbox)
+    app.poll_seconds = 3600.0  # Only the test reads the tree again.
+    async with app.run_test(size=NARROW_SIZE) as pilot:
+        await settle(pilot)
+        folder = opened(app)
+        await pilot.press("v", "b", "b")
+        await settle(pilot)
+        tree = app.query_one(ExplorerTree)
+        level = counted(cache, folder.source, Scope.ALL, Mode.CONVERSATION)
+        assert tree.lines < len(level)
+        held.arm()
+        await pilot.press("end")
+        await held.wait(pilot)
+        tree.reload()
+        held.released.set()
+        await settle(pilot)
+        assert shown(tree) == level
+        assert tree.current == level[-1]
