@@ -5,6 +5,7 @@ server, with a real vault and header cache, so what they write down is checked a
 they send.
 """
 
+import contextlib
 import hashlib
 import json
 import sqlite3
@@ -18,6 +19,7 @@ import pytest
 from mail_archive.core import bin as vault_bin
 from mail_archive.core.body_cache import BodyCache
 from mail_archive.core.db import CACHE, connect, transaction
+from mail_archive.core.imap import ImapCommandError, ImapConnectionError
 from mail_archive.core.listing import SERVER, VAULT
 from mail_archive.core.state import (
     Detail,
@@ -136,6 +138,11 @@ def flags_in_cache(cache: sqlite3.Connection, uid: int) -> frozenset[str]:
         (uid,),
     ).fetchone()
     return frozenset(json.loads(value))
+
+
+def sent_by(server: FakeImapServer, writer: FakeWritableImapSession) -> list[str]:
+    """The IMAP commands one session sent, oldest first."""
+    return [call.command for call in server.calls.matching(session=writer.number) if call.command]
 
 
 def present_uids(cache: sqlite3.Connection, folder: str) -> list[int]:
@@ -368,6 +375,7 @@ def test_a_renumbered_folder_refuses_the_write(
     assert server.calls.count("UID STORE") == 0
 
 
+@pytest.mark.parametrize("silent_fetch", [True, False], ids=["a MODSEQ reply", "no reply"])
 @pytest.mark.parametrize("flag", ["\\Seen", "\\Flagged"], ids=["U", "s"])
 def test_a_flag_change_to_a_retired_uid_is_refused_rather_than_written_down(
     cache: sqlite3.Connection,
@@ -376,19 +384,23 @@ def test_a_flag_change_to_a_retired_uid_is_refused_rather_than_written_down(
     vault_db: sqlite3.Connection,
     writer: FakeWritableImapSession,
     flag: str,
+    silent_fetch: bool,
 ) -> None:
     """Another client has taken the message away since the sync, so the UID STORE names nothing
-    and, under CONDSTORE, the server reports no mod-sequence for it. That is the evidence a
-    store has instead of a COPYUID, so the change is refused: the cache keeps the flags it had,
-    and above all the vault file keeps its name, rather than recording a change the server
-    never took."""
+    and, under CONDSTORE, the server reports no mod-sequence for it, whether or not it sends one
+    for a .SILENT store; the fetch that stands in for that reply shows no message under the UID
+    (#203). That is the evidence a store has instead of a COPYUID, so the change is refused: the
+    cache keeps the flags it had, and above all the vault file keeps its name, rather than
+    recording a change the server never took."""
     archive(server, cache, vault, vault_db)
     before = files(vault)
     chosen = copies(cache)
     server.expunge("INBOX", [1])
-    with pytest.raises(WriteRefused, match="changed nothing"):
+    server.silent_fetch = silent_fetch
+    with pytest.raises(WriteRefused, match="shows no change to it: it is gone"):
         change_flags(writer, cache, chosen, add={flag}, vault=vault, vault_db=vault_db)
-    assert server.calls.count("UID STORE") == 1  # It was sent, and its answer was read.
+    assert server.calls.count("UID STORE") == 1  # It was sent, and its answer was read,
+    assert sent_by(server, writer)[-1] == "UID FETCH"  # and so was the fetch's.
     assert flags_in_cache(cache, 1) == frozenset()
     assert files(vault) == before
 
@@ -412,11 +424,283 @@ def test_a_flag_change_without_condstore_stands_on_the_servers_word(
                 done = change_flags(
                     writer, cache, chosen, add={"\\Seen"}, vault=vault, vault_db=vault_db
                 )
-            assert done.modseqs == {}  # Nothing was owed, so nothing was reported.
+            assert done.modseqs == {}  # Nothing was owed, so nothing was reported,
+            assert sent_by(server, writer) == ["SELECT", "UID STORE", "LOGOUT"]  # nor fetched.
             assert done.uids == (1,)
             assert flags_in_cache(cache, 1) == {"\\Seen"}
             assert parse_file_name(done.renamed[0].now).letters == "S"  # type: ignore[union-attr]
             assert vault_states(cache, (1,)) == {1: MessageState(Place.IN_VAULT)}
+
+
+# --- Flags, on a server that sends no FETCH for a .SILENT store (#203) ---------------------------
+
+
+@pytest.mark.parametrize(
+    ("flag", "words", "letters"),
+    [("\\Seen", "Marked it read", "S"), ("\\Flagged", "Starred it", "F")],
+    ids=["U", "s"],
+)
+def test_a_flag_change_the_stores_reply_names_nothing_for_is_confirmed_by_a_fetch(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+    flag: str,
+    words: str,
+    letters: str,
+) -> None:
+    """The server takes the store but sends no untagged FETCH for it, as RFC 7162 allows for a
+    .SILENT store under CONDSTORE. A fetch shows the flag on the message with a MODSEQ above the
+    HIGHESTMODSEQ the write's SELECT reported, so the change is written down as if the reply had
+    named it: in the cache, in the vault file's name, and in the words the note shows."""
+    archive(server, cache, vault, vault_db)
+    server.silent_fetch = False
+    done = change_flags(writer, cache, copies(cache), add={flag}, vault=vault, vault_db=vault_db)
+    assert sent_by(server, writer) == ["SELECT", "UID STORE", "UID FETCH"]
+    assert (done.uids, done.modseqs, done.flags) == ((1,), {}, {1: {flag}})
+    assert done.undo.words == words
+    assert flags_in_cache(cache, 1) == {flag}
+    assert parse_file_name(done.renamed[0].now).letters == letters  # type: ignore[union-attr]
+    assert doctor(vault, vault_db).problems == 0
+
+
+def test_a_fetched_modseq_never_moves_the_cached_highestmodseq(
+    cache: sqlite3.Connection, server: FakeImapServer, writer: FakeWritableImapSession
+) -> None:
+    """Only a MODSEQ the store's own reply names goes into the folder's cached HIGHESTMODSEQ. A
+    fetch comes later, so the MODSEQ it shows may be another client's newer change to the same
+    message, made after a change to another message the cache hasn't read: taking it would
+    have the next CHANGEDSINCE skip that one. Left alone, the next sync reads this write's own
+    change again, which changes nothing, and still finds the other client's."""
+    (before,) = cache.execute("SELECT highest_modseq FROM folders WHERE name = 'INBOX'").fetchone()
+    server.silent_fetch = False
+
+    def another_client() -> None:
+        server.set_flags("INBOX", 2, ["\\Answered"])
+        server.set_flags("INBOX", 1, ["\\Seen", "\\Flagged"])
+
+    server.before("fetch_flags", another_client)
+    done = change_flags(writer, cache, copies(cache), add={"\\Seen"})
+    assert done.flags == {1: {"\\Seen", "\\Flagged"}}
+    (after,) = cache.execute("SELECT highest_modseq FROM folders WHERE name = 'INBOX'").fetchone()
+    assert after == before
+    sync(server, cache)
+    assert flags_in_cache(cache, 2) == {"\\Answered"}
+
+
+def test_a_store_whose_reply_names_every_message_draws_no_fetch(
+    cache: sqlite3.Connection, server: FakeImapServer, writer: FakeWritableImapSession
+) -> None:
+    """Where the store's reply names each message with a MODSEQ, as Dovecot's does, that is the
+    answer: nothing more is sent, so a server that reports costs no extra round trip."""
+    done = change_flags(writer, cache, copies(cache, (1, 2)), add={"\\Seen"})
+    assert done.uids == (1, 2)
+    assert sent_by(server, writer) == ["SELECT", "UID STORE"]
+
+
+@pytest.mark.parametrize("silent_fetch", [True, False], ids=["a MODSEQ reply", "no reply"])
+def test_a_flag_the_message_has_already_is_refused_as_the_list_being_out_of_date(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+    silent_fetch: bool,
+) -> None:
+    """Webmail marked the message read since the sync, so U's store had nothing to change on it.
+    The fetch shows \\Seen, but with the MODSEQ the message had when the write opened the
+    folder: nothing has changed it since. Taken as this write's change, its undo would mark
+    unread a message that was read before U, so it is refused, as the list being out of date,
+    and nothing is written down."""
+    archive(server, cache, vault, vault_db)
+    before = files(vault)
+    server.set_flags("INBOX", 1, ["\\Seen"])
+    server.silent_fetch = silent_fetch
+    with pytest.raises(WriteRefused, match="its flags weren't as the list says"):
+        change_flags(writer, cache, copies(cache), add={"\\Seen"}, vault=vault, vault_db=vault_db)
+    assert flags_in_cache(cache, 1) == frozenset()
+    assert files(vault) == before
+
+
+def test_a_change_another_client_takes_back_before_the_fetch_is_refused(
+    cache: sqlite3.Connection, server: FakeImapServer, writer: FakeWritableImapSession
+) -> None:
+    """The store set \\Seen, and another client took it away again before the fetch. The fetch
+    shows a new MODSEQ, but not the change, so the change isn't on the message, and nothing is
+    written down."""
+    server.silent_fetch = False
+    server.before("fetch_flags", lambda: server.set_flags("INBOX", 1, []))
+    with pytest.raises(WriteRefused, match="shows no change to it"):
+        change_flags(writer, cache, copies(cache), add={"\\Seen"})
+    assert flags_in_cache(cache, 1) == frozenset()
+
+
+def test_a_fetch_writes_down_the_flags_the_server_shows(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+) -> None:
+    """Webmail starred the message since the sync, so the list shows no star. The fetch that
+    confirms U shows the server's flags, star and all, and those are what the cache and the
+    vault file's name take, rather than the list's with \\Seen added. Undo takes away only the
+    \\Seen that U added, and is confirmed by its own fetch."""
+    archive(server, cache, vault, vault_db)
+    server.set_flags("INBOX", 1, ["\\Flagged"])
+    server.silent_fetch = False
+    done = change_flags(
+        writer, cache, copies(cache), add={"\\Seen"}, vault=vault, vault_db=vault_db
+    )
+    assert done.flags == {1: {"\\Seen", "\\Flagged"}}
+    assert flags_in_cache(cache, 1) == {"\\Seen", "\\Flagged"}
+    assert parse_file_name(done.renamed[0].now).letters == "FS"  # type: ignore[union-attr]
+    assert undo(writer, cache, done.undo, vault=vault, vault_db=vault_db) == "Marked it unread."
+    assert flags_in_cache(cache, 1) == {"\\Flagged"}
+    with server.connect() as reader:
+        reader.examine("INBOX")
+        assert reader.fetch_flags([1])[0].flags == {"\\Flagged"}
+    letters = sorted(parse_file_name(name).letters for name in files(vault))  # type: ignore[union-attr]
+    assert letters == ["", "", "F"]  # The star stays in the name; the S went with the undo.
+
+
+def test_only_the_messages_a_fetch_shows_changed_are_written_down(
+    cache: sqlite3.Connection, server: FakeImapServer, writer: FakeWritableImapSession
+) -> None:
+    """Of two messages, another client deleted one since the sync, so the fetch shows only the
+    other: only it is written down, counted and undone."""
+    server.silent_fetch = False
+    server.expunge("INBOX", [1])
+    done = change_flags(writer, cache, copies(cache, (1, 2)), add={"\\Seen"})
+    assert done.uids == (2,)
+    assert done.undo.words == "Marked it read"
+    assert [reversal.uid for reversal in done.undo.reversals] == [2]
+    assert (flags_in_cache(cache, 1), flags_in_cache(cache, 2)) == (frozenset(), {"\\Seen"})
+
+
+@pytest.mark.parametrize("error", [ImapCommandError, ImapConnectionError], ids=["NO", "dropped"])
+def test_a_fetch_that_fails_leaves_the_change_for_the_next_sync(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+    error: type[Exception],
+) -> None:
+    """The store went through, but the fetch that checks it failed, so nothing shows what it
+    changed: nothing is written down, the refusal says the change may be on the server, and the
+    next sync brings it."""
+    archive(server, cache, vault, vault_db)
+    before = files(vault)
+    server.silent_fetch = False
+    server.fail("fetch_flags", error=error)
+    with pytest.raises(WriteRefused, match="the fetch that checks what it changed failed"):
+        change_flags(writer, cache, copies(cache), add={"\\Seen"}, vault=vault, vault_db=vault_db)
+    assert flags_in_cache(cache, 1) == frozenset()
+    assert files(vault) == before
+    sync(server, cache)
+    assert flags_in_cache(cache, 1) == {"\\Seen"}
+
+
+@pytest.mark.parametrize("silent_fetch", [True, False], ids=["a MODSEQ reply", "no reply"])
+@pytest.mark.parametrize("since", ["deleted", "put back"])
+def test_an_undo_the_server_shows_no_change_for_is_refused(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+    since: str,
+    silent_fetch: bool,
+) -> None:
+    """Since U, another client deleted the message, or marked it unread itself, so the undo's
+    store had nothing to change, and neither its reply nor the fetch after it shows a change.
+    The undo of a flag change is read by the same rule as the change (#203): it is refused,
+    says why, and leaves the cache and the vault file's name as U left them, rather than
+    recording a change the server never took."""
+    archive(server, cache, vault, vault_db)
+    server.silent_fetch = silent_fetch
+    done = change_flags(
+        writer, cache, copies(cache), add={"\\Seen"}, vault=vault, vault_db=vault_db
+    )
+    marked = files(vault)
+    if since == "deleted":
+        server.expunge("INBOX", [1])
+    else:
+        server.set_flags("INBOX", 1, [])
+    with pytest.raises(WriteRefused, match="another client has put its flags back already"):
+        undo(writer, cache, done.undo, vault=vault, vault_db=vault_db)
+    assert flags_in_cache(cache, 1) == {"\\Seen"}
+    assert files(vault) == marked
+
+
+def test_an_undo_whose_fetch_fails_is_left_for_the_next_sync(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+) -> None:
+    """The undo's store went through, but the fetch that checks it failed, so nothing is written
+    down and the refusal says the change may be on the server; the next sync brings it."""
+    archive(server, cache, vault, vault_db)
+    server.silent_fetch = False
+    done = change_flags(
+        writer, cache, copies(cache), add={"\\Seen"}, vault=vault, vault_db=vault_db
+    )
+    marked = files(vault)
+    server.fail("fetch_flags", error=ImapCommandError)
+    with pytest.raises(WriteRefused, match="the fetch that checks what it changed failed"):
+        undo(writer, cache, done.undo, vault=vault, vault_db=vault_db)
+    assert flags_in_cache(cache, 1) == {"\\Seen"}
+    assert files(vault) == marked
+    sync(server, cache)
+    assert flags_in_cache(cache, 1) == frozenset()
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "marked read",
+        "marked read and undone",
+        "read already",
+        "taken back before the fetch",
+        "the fetch failed",
+    ],
+)
+def test_no_answer_to_a_flag_change_makes_a_vault_copy_read_as_only_copy(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+    scenario: str,
+) -> None:
+    """Whatever the fetch that stands in for the store's reply shows, and whatever undo then
+    does, the message is still on the server, so its vault copy never reads as only copy: not
+    after the write, and not after the sweep that follows it (D9, invariant 3). A flag change
+    never takes a row out of its folder's list."""
+    archive(server, cache, vault, vault_db)
+    server.silent_fetch = False
+    if scenario == "read already":
+        server.set_flags("INBOX", 1, ["\\Seen"])
+    elif scenario == "taken back before the fetch":
+        server.before("fetch_flags", lambda: server.set_flags("INBOX", 1, []))
+    elif scenario == "the fetch failed":
+        server.fail("fetch_flags", error=ImapCommandError)
+    with contextlib.suppress(WriteRefused):
+        done = change_flags(
+            writer, cache, copies(cache), add={"\\Seen"}, vault=vault, vault_db=vault_db
+        )
+        if scenario == "marked read and undone":
+            undo(writer, cache, done.undo, vault=vault, vault_db=vault_db)
+    states = vault_states(cache, (1, 2, 3))
+    assert Place.ONLY_COPY not in {state.place for state in states.values()}
+    sync(server, cache)
+    assert sweep(cache) == (1, 0)
+    states = vault_states(cache, (1, 2, 3))
+    assert Place.ONLY_COPY not in {state.place for state in states.values()}
 
 
 def test_a_flag_change_sync_found_renames_the_file(

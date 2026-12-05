@@ -2,7 +2,8 @@
 
 What writes share with real servers is checked by the contract suite, in
 ``tests/contract/test_writes.py``. These tests cover what only the fake server offers: which
-commands a write records, what Gmail mode does with a move, and a write a test makes fail.
+commands a write records, what Gmail mode does with a move, a write a test makes fail, and a
+server that sends no untagged FETCH for a ``.SILENT`` store (#203).
 """
 
 from collections.abc import Callable
@@ -165,6 +166,31 @@ def test_a_store_with_nothing_to_change_names_no_modseq() -> None:
         assert writer.store_labels([1], ["Receipts"], add=False).modseqs == {}
         assert writer.store_flags([1], ["\\Flagged"], add=False).modseqs == {}
         assert list(writer.store_labels([1], ["Receipts"], add=True).modseqs) == [1]
+        assert list(writer.store_flags([1], ["\\Flagged"], add=True).modseqs) == [1]
+
+
+def test_a_server_that_sends_no_fetch_under_silent_still_changes_the_mail() -> None:
+    """``silent_fetch=False`` stands for a server that sends no untagged FETCH for a .SILENT
+    store, as RFC 7162 allows (#203): a store of flags or labels reports no MODSEQ, under
+    CONDSTORE too, but the change is made, and a fetch shows it with a new MODSEQ."""
+    server = FakeImapServer(silent_fetch=False)
+    server.add_message("INBOX", note(1), internal_date=WHEN)
+    with server.connect_writable() as writer:
+        opened = writer.select("INBOX")
+        assert "CONDSTORE" in writer.capabilities()
+        assert opened.highest_modseq is not None
+        assert writer.store_flags([1], ["\\Seen"], add=True).modseqs == {}
+        (row,) = writer.fetch_flags([1])
+        assert row.flags == {"\\Seen"}
+        assert row.modseq is not None and row.modseq > opened.highest_modseq
+    gmail = FakeImapServer(gmail=True)
+    gmail.add_message("INBOX", PLAIN, internal_date=WHEN, labels=["\\Inbox"])
+    gmail.silent_fetch = False  # It can change between calls, as a test needs.
+    with gmail.connect_writable() as writer:
+        writer.select("[Gmail]/All Mail")
+        assert writer.store_labels([1], ["Receipts"], add=True).modseqs == {}
+        assert writer.fetch_flags([1])[0].gm_labels == {"\\Inbox", "Receipts"}
+        gmail.silent_fetch = True
         assert list(writer.store_flags([1], ["\\Flagged"], add=True).modseqs) == [1]
 
 

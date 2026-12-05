@@ -8,7 +8,8 @@ integration job, which is what #9's first acceptance criterion asks for.
 What they check is the ticket's Scope: flag changes, moves and deletes round-trip, ``APPEND``
 returns the new UID, the ``UID COPY`` fallback stands in for a server without MOVE, and a
 server without UIDPLUS disables moves with a reason rather than send a plain ``EXPUNGE``
-(D9, invariant 2).
+(D9, invariant 2). They also check what a flag change reads when a store's reply names
+nothing: a fetch's MODSEQ, against the HIGHESTMODSEQ the ``SELECT`` reported (#203).
 """
 
 from collections.abc import Iterator
@@ -147,6 +148,44 @@ def test_a_store_with_nothing_to_change_reports_no_modseq(
     assert writer.store_flags([uid], ["\\Seen"], add=True).modseqs == {}
     assert writer.store_flags([uid], ["\\Flagged"], add=False).modseqs == {}
     assert flags_of(writer, uid) == {"\\Seen"}
+
+
+def test_a_fetch_after_a_store_shows_the_change_with_a_newer_modseq(
+    server: ContractServer, writer: WritableSession
+) -> None:
+    """Under CONDSTORE a fetch after a store shows the flag stored, with a MODSEQ above the
+    HIGHESTMODSEQ the SELECT before the store reported: what a flag change reads when the
+    store's own reply names nothing, as a server may for a .SILENT store (#203)."""
+    uid = server.append("INBOX", note(1), internal_date=WHEN)
+    opened = writer.select("INBOX")
+    if "CONDSTORE" not in writer.capabilities():
+        pytest.skip("without CONDSTORE nothing is owed, so nothing is fetched")
+    assert opened.highest_modseq is not None
+    writer.store_flags([uid], ["\\Seen"], add=True)
+    (row,) = writer.fetch_flags([uid])
+    assert "\\Seen" in row.flags
+    assert row.modseq is not None
+    assert row.modseq > opened.highest_modseq
+
+
+def test_a_store_with_nothing_to_change_leaves_the_modseq_as_it_was(
+    server: ContractServer, writer: WritableSession
+) -> None:
+    """A store with nothing to change on a message leaves its MODSEQ at or below the
+    HIGHESTMODSEQ the SELECT before the store reported, as RFC 7162 section 3.1.11 says a
+    server should. So the fetch after it shows the message unchanged, and a flag it had
+    already isn't taken for the write's own change, which undo would then take away (#203)."""
+    uid = server.append("INBOX", note(1), internal_date=WHEN)
+    writer.select("INBOX")
+    if "CONDSTORE" not in writer.capabilities():
+        pytest.skip("without CONDSTORE nothing is owed, so nothing is fetched")
+    writer.store_flags([uid], ["\\Seen"], add=True)
+    opened = writer.select("INBOX")
+    assert opened.highest_modseq is not None
+    writer.store_flags([uid], ["\\Seen"], add=True)
+    (row,) = writer.fetch_flags([uid])
+    assert row.modseq is not None
+    assert row.modseq <= opened.highest_modseq
 
 
 def test_a_move_round_trips(server: ContractServer, writer: WritableSession) -> None:

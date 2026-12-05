@@ -39,6 +39,8 @@ and ``X-GM-LABELS``.
 
 **Capabilities.** ``FakeImapServer(without={"CONDSTORE"})`` is a server without CONDSTORE, and
 the same works for MOVE, UIDPLUS and the rest of :data:`CAPABILITIES`.
+``FakeImapServer(silent_fetch=False)`` keeps CONDSTORE but answers a ``.SILENT`` store with no
+untagged ``FETCH``, as RFC 7162 allows and no real server is known to do (#203).
 
 **Two Message-ID fields.** RFC 5322 allows one, but nothing stops a sender writing two, and
 servers differ on which one ``ENVELOPE`` reports. This one's reports the first, and
@@ -554,6 +556,9 @@ class FakeImapServer:
 
     Attributes:
         calls: Every call the sessions have made.
+        silent_fetch: Whether a ``.SILENT`` store draws an untagged ``FETCH`` with the MODSEQ
+            of each message it changed, under CONDSTORE, as the ``silent_fetch`` argument
+            says. A test may change it at any time.
     """
 
     def __init__(
@@ -563,6 +568,7 @@ class FakeImapServer:
         delimiter: str = "/",
         without: Iterable[str] = (),
         envelope_message_id: Literal["first", "last"] = "first",
+        silent_fetch: bool = True,
     ) -> None:
         """Start a server with only INBOX, or with Gmail's folders.
 
@@ -575,6 +581,13 @@ class FakeImapServer:
             envelope_message_id: Which Message-ID field ``ENVELOPE`` reports for a message
                 that has more than one: the ``"first"``, or the ``"last"``, as Dovecot's does.
                 Header rows and identity rows hold the first either way.
+            silent_fetch: Whether a ``.SILENT`` store of flags or labels, under CONDSTORE,
+                draws an untagged ``FETCH`` with the MODSEQ of each message it changed, as
+                Dovecot's does and RFC 7162's Example 14 shows. False stands for a server that
+                sends none, which RFC 7162 allows, since its MUST is a store with
+                ``UNCHANGEDSINCE``'s (section 3.1.3): the server #203 guards against. No real
+                server is known to answer so; what Gmail sends is unobserved. The store still
+                changes the mail, and a fetch shows it.
 
         Raises:
             ValueError: If the delimiter isn't one character, or Gmail's; if ``without`` names
@@ -612,6 +625,7 @@ class FakeImapServer:
         self._session_count = 0
         self._rules: list[_Rule] = []
         self.calls = CallLog()
+        self.silent_fetch = silent_fetch
         if gmail:
             for name, attribute, label in _GMAIL_FOLDERS:
                 self._create_folder(name, attribute, label)
@@ -1335,7 +1349,8 @@ class FakeImapServer:
             even with ``.SILENT``. A message it had nothing to change on keeps its
             mod-sequence and is reported with none, as RFC 7162 section 3.1.11 says a server
             should and Dovecot does (the contract suite checks both), so a store's reply names
-            just the messages it changed.
+            just the messages it changed. With :attr:`silent_fetch` False it reports none at
+            all, though it changes the mail all the same (#203).
 
         Raises:
             ImapCommandError: If no folder is open for writing.
@@ -1365,7 +1380,7 @@ class FakeImapServer:
                 message.modseq = folder.highest_modseq = modseq
             if (reported := self._modseq_if_supported(modseq)) is not None:
                 modseqs[uid] = reported
-        return StoreResult(modseqs)
+        return StoreResult(modseqs if self.silent_fetch else {})
 
     def _move(
         self, session: FakeImapSession, uids: tuple[int, ...], folder: str

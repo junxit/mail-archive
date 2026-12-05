@@ -1126,12 +1126,14 @@ its confirmation says when the vault has no copy (invariant 1).
 STORE`, naming a message that is no longer there is a tagged `OK` all the same, so the UIDs
 asked for say nothing about what the write took. What a UID can be read in is a per-message
 reply, and each write has one, owed by one capability: a move's `COPYUID`, owed by UIDPLUS, and
-a flag change's untagged `FETCH` MODSEQ, owed by CONDSTORE (RFC 7162's Example 14, in §3.1.4,
-shows it even under `.SILENT`, and Dovecot's is checked in CI; §3.1.11 means silence can't be
-read as a no-op). One rule in `writes._confirmed` reads both — some UIDs named is taken as
-complete, so a UID missing from it didn't take; none named while the capability is advertised
-means the write took nothing; none named without it means nothing was owed and nothing can be
-told.
+a flag change's MODSEQ, owed by CONDSTORE. A flag change reads the MODSEQ the `.SILENT` store's
+untagged `FETCH` carries where the server sends one, as Dovecot does in CI and RFC 7162's
+Example 14 (§3.1.4) shows; no RFC owes that `FETCH` (§3.1.3's MUST is `UNCHANGEDSINCE`'s, and
+RFC 3501 §6.4.6 says `.SILENT` prevents it), so for the UIDs it doesn't name a `UID FETCH`
+of `FLAGS` and `MODSEQ` follows, which every server answers for each message it holds (#203).
+One rule in `writes._confirmed` reads both — some UIDs named is taken as complete, so a UID
+missing from it didn't take; none named while the capability is advertised means the write
+took nothing; none named without it means nothing was owed and nothing can be told.
 
 For a move, a UID a `COPYUID` doesn't name therefore didn't move, and
 neither did anything when a server that advertises UIDPLUS sends no `COPYUID` at all; either way
@@ -1150,14 +1152,29 @@ present row, and the `dirty` mark the move set can't stand in for it, since a sw
 the source folder's `STATUS` just before the move completes after it and clears the mark
 (#233).
 
-For a flag change, a UID the `STORE` reported no mod-sequence for is refused under CONDSTORE,
-and neither the cache's flags nor the vault file's name is written for it: the server answers
-that way both for a message that is gone and for one whose flags were already not what the list
-thought, and in both of those the flags the list worked out are wrong. Without CONDSTORE nothing
-is owed, so the server's word stands and a stale row's flags can still be written and its file
-renamed. Nothing else is at stake there: a flag change never clears `present`, so unlike a move
-it cannot make a vault copy read as only copy, and no `dirty` mark is needed for it; the next
-sync's flag sweep puts the row and the name right.
+For a flag change under CONDSTORE (`writes._changed_since`), a UID the store's reply named with
+a MODSEQ took, and its row takes the flags the list worked out. Of the rest, a UID the fetch
+shows with the change made and a MODSEQ above the HIGHESTMODSEQ the write's own `SELECT`
+reported changed since that `SELECT`, as the reply would have said, and its row takes the flags
+the fetch shows, which may hold another client's changes too. Any other UID is refused, and
+neither the cache's flags nor the vault file's name is written for it: one the fetch doesn't
+show is gone; one it shows unchanged since the `SELECT` had the flags already, a store with
+nothing to change leaving the MODSEQ alone (RFC 7162 §3.1.11; the contract suite checks it
+against Dovecot), and taken as the write's change its undo would take away a flag it had
+before; one it shows without the change didn't keep it. In each of those the list is out of date, and the refusal
+says to sync. A fetch that fails refuses the change too, saying it may be on the server. A
+folder whose `SELECT` reports no HIGHESTMODSEQ (NOMODSEQ) leaves nothing to compare with, so
+nothing is fetched there and a store whose reply names nothing is refused, as before #203.
+The fetched MODSEQs never go into the folder's cached HIGHESTMODSEQ: only the store's own do,
+under the rule above, so a server that sends no reply costs the next sync a re-read of its own
+change, never a skipped one. Without CONDSTORE nothing is owed and nothing is fetched, so the
+server's word stands and a stale row's flags can still be written and its file renamed.
+Nothing else is at stake there: a flag change never clears `present`, so unlike a move it
+cannot make a vault copy read as only copy, and no `dirty` mark is needed for it; the next
+sync's flag sweep puts the row and the name right. The undo of a flag change is read the same
+way, by its store's reply or a fetch after it: one that shows no change to the message, gone
+or put back already by another client, is refused, and leaves the row and the file's name as
+the change left them.
 
 A Gmail label move (`m` between two label views, D2) is up to four stores on All Mail's UIDs:
 `+X-GM-LABELS` of the target's label, `+FLAGS (\Flagged)` into Starred, `-X-GM-LABELS` of the
@@ -1203,9 +1220,10 @@ neither a place nor a view, as one only the vault has, which the picker lists to
 label to add, and from a view the store taking the view's label away would go out alone.
 Moves to Trash and Spam stay real moves, as `#` sends them, and so do moves out of them.
 
-The rule rests on the server sending the untagged `FETCH` for what a `.SILENT` store changed,
-as Dovecot does; RFC 7162 requires it only of a store with `UNCHANGEDSINCE` (§3.1.3), and
-what Gmail sends for a label store is unobserved. If Gmail sends none, every label move and its
+A label move rests on the server sending the untagged `FETCH` for what a `.SILENT` store
+changed, as Dovecot does, which a flag change no longer does (#203); RFC 7162 requires it only
+of a store with `UNCHANGEDSINCE` (§3.1.3), and what Gmail sends for a label store is
+unobserved. If Gmail sends none, every label move and its
 undo still happens on the server, but reads as the third row: the app says the server changed
 nothing, writes nothing down, and the list trails the server until the next sync. If it sends
 one for flag stores and none for label stores, a move into Starred is confirmed by its flag

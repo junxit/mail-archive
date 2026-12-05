@@ -457,8 +457,9 @@ class WritableSession(ImapSession, Protocol):
 
         Sends ``UID STORE <set> +FLAGS.SILENT (...)``, or ``-FLAGS.SILENT`` to take them away.
         ``.SILENT`` keeps the server from sending every message's whole flag list back; under
-        CONDSTORE it still reports each MODSEQ, which the result carries so the caller can tell
-        its own change from another client's.
+        CONDSTORE a server may still report each MODSEQ, as Dovecot does, which the result
+        carries so the caller can tell its own change from another client's. None is owed
+        (RFC 7162 section 3.1.3), so a caller that needs one fetches it (#203).
 
         Args:
             uids: The UIDs, in any order. Repeats are stored once.

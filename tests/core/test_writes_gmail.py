@@ -40,9 +40,11 @@ from mail_archive.core.state import (
 from mail_archive.core.sync import sync_account
 from mail_archive.core.vault import Vault, open_vault, parse_file_name
 from mail_archive.core.writes import (
+    FlagsChanged,
     Moved,
     MoveFolder,
     ServerCopy,
+    Undoable,
     UndoStack,
     WriteRefused,
     change_flags,
@@ -540,6 +542,41 @@ def test_a_label_move_without_condstore_stands_on_the_servers_word(tmp_path: Pat
             MessageState(Place.IN_VAULT, Detail.SERVER_COPY_IN_TRASH),
             IN_VAULT,
         ]
+
+
+# --- Flags, on a Gmail that sends no FETCH for a .SILENT store (#203) ---------------------------
+
+
+def test_u_s_and_their_undo_follow_a_gmail_that_names_nothing_under_silent(gmail: Gmail) -> None:
+    """The owner's check on Gmail, against a Gmail that sends no untagged FETCH for a .SILENT
+    store, which its answer may be (#203). U on an unread message, then s: each is written
+    down at once, and still shows after a sync. u takes back the s, then the U, and the next
+    sync agrees. A fetch confirms each one, the vault file's name follows, and the message
+    stays in All Mail, so its vault copy reads as the server's throughout (D9, invariant 3)."""
+    gmail.server.silent_fetch = False
+    held = {"vault": gmail.vault, "vault_db": gmail.vault_db}
+
+    def flag(added: str) -> FlagsChanged:
+        return change_flags(gmail.writer, gmail.cache, gmail.copies(1), add={added}, **held)
+
+    def back(step: Undoable) -> str:
+        return undo(gmail.writer, gmail.cache, step, **held)
+
+    read = flag("\\Seen")
+    assert read.undo.words == "Marked it read"
+    assert (gmail.row(1)[2], gmail.letters(1)) == ({"\\Seen"}, "S")
+    starred = flag("\\Flagged")
+    assert starred.undo.words == "Starred it"
+    gmail.sync()
+    assert (gmail.row(1)[2], gmail.letters(1)) == ({"\\Seen", "\\Flagged"}, "FS")
+    assert back(starred.undo) == "Unstarred it."
+    assert back(read.undo) == "Marked it unread."
+    assert (gmail.row(1)[2], gmail.letters(1)) == (frozenset(), "")
+    gmail.sync()
+    found = gmail.on_server(1)
+    assert found is not None
+    assert (found.flags, gmail.row(1)[2], gmail.letters(1)) == (frozenset(), frozenset(), "")
+    assert gmail.places() == [IN_VAULT, IN_VAULT]
 
 
 # --- From All Mail itself (#233) ----------------------------------------------------------------
