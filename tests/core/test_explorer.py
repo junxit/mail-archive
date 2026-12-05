@@ -13,7 +13,10 @@ ties at a page's edge included.
 
 A level of dates holds the List's rows bucketed by date, however many years it spans (#162):
 its years run between the first and last dates of the rows it lists, and it reads them all
-without a term of a compound SELECT each, so a folder dated from year 1 to today browses.
+without a term of a compound SELECT each, so a folder dated from year 1 to today browses. At
+the calendar's edges (#282), mail dated 9999-12-31, or at a moment the zone's calendar can't
+hold, before 0001-01-01 or past 9999-12-31 there, is in the first or last day's groups, which
+reach the earliest and latest moments; and December 9999's days read.
 """
 
 import dataclasses
@@ -21,7 +24,7 @@ import sqlite3
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import closing
-from datetime import UTC, datetime, timedelta, timezone, tzinfo
+from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 
 import pytest
@@ -425,6 +428,206 @@ def test_a_folder_dated_from_year_1_to_today_browses_by_date(
             newest = datetime.fromtimestamp(today, tz).year
             assert [years[0].key, years[-2].key, years[-1].key] == [str(newest), "1", UNDATED]
             assert newest > cache.getlimit(sqlite3.SQLITE_LIMIT_COMPOUND_SELECT)  # Its years.
+
+
+#: The paths of the date groups at the calendar's edges (#282): year 1, its January and that
+#: month's 1st; year 9999, its December and that month's 31st. A year before 1000 has fewer
+#: digits.
+FIRST_DAY = ("1", "1-01", "1-01-01")
+LAST_DAY = ("9999", "9999-12", "9999-12-31")
+
+
+def group_rows(
+    cache: sqlite3.Connection, source: Source, scope: Scope, group: Group, tz: tzinfo
+) -> list[tuple[int, int]]:
+    """Check that a date group's rows, as the TUI lists them, are the rows it counts, and give
+    them, by their side and id, in the List's order."""
+    within = explorer.within(Mode.DATE, group.path, tz=tz)
+    assert within is not None, group.path
+    rows = listed(cache, dataclasses.replace(source, within=within), scope)
+    assert tally(rows) == shown(group), (scope, group.path)
+    return [(row.kind, row.id) for row in rows]
+
+
+@pytest.mark.parametrize("tz", ZONES, ids=["utc", "west"])
+def test_mail_dated_9999_12_31_is_in_its_year_its_month_and_its_day(
+    demo_mailbox: DemoMailbox, tmp_path: Path, tz: tzinfo
+) -> None:
+    """Mail dated 9999-12-31 at midday, the calendar's last day, is in year 9999's group,
+    December 9999's and that day's, in every scope, which list it as each holding it, and every
+    level, with days and without, holds what the List's rows bucketed by date give (#282).
+    Year 9999 and December 9999 used to end where that day starts, and its days couldn't be
+    read."""
+    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    path = demo.backends.data_dir / CACHE_FILE
+    with closing(connect_database(path, CACHE)) as cache:
+        with attach_vault(cache, open_vault(demo.vault_root)):
+            source = work_inbox(cache)
+            server = next(row for row in listed(cache, source, Scope.ALL) if row.kind == SERVER)
+            copy = listed(cache, source, Scope.VAULT)[0]
+            midday = int(datetime(9999, 12, 31, 12, tzinfo=tz).timestamp())
+            redate(cache, demo, {(SERVER, server.id): midday, (copy.kind, copy.id): midday})
+            for scope in Scope:
+                for days in (False, True):
+                    check_dates(cache, source, scope, tz, days=days)
+                rows = listed(cache, source, scope)
+                dated = [(row.kind, row.id) for row in rows if row.internal_date == midday]
+                assert dated, scope  # The server row in All and Server, the copy in Vault.
+                for depth in range(len(LAST_DAY)):
+                    parent = LAST_DAY[:depth]
+                    level = explorer.groups(
+                        cache, source, scope, Mode.DATE, parent, days=True, tz=tz
+                    )
+                    assert level[0].key == LAST_DAY[depth], (scope, parent)  # Newest first.
+                    assert group_rows(cache, source, scope, level[0], tz) == dated, (scope, parent)
+
+
+@pytest.mark.parametrize("tz", ZONES, ids=["utc", "west"])
+def test_december_9999s_days_read_and_each_lists_the_rows_it_counts(
+    demo_mailbox: DemoMailbox, tmp_path: Path, tz: tzinfo
+) -> None:
+    """December 9999's day level reads, whole and a page at a time, in every scope (#282): its
+    31st holds the mail dated that day in the zone up to the last second it has, and each day's
+    rows, as the TUI lists them, are the rows it counts. A place kept on that day reads back,
+    where reading it used to fail ("date value out of range")."""
+    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    path = demo.backends.data_dir / CACHE_FILE
+    with closing(connect_database(path, CACHE)) as cache:
+        with attach_vault(cache, open_vault(demo.vault_root)):
+            source = work_inbox(cache)
+            day_of = {  # Moments in December 9999 in the zone, by the day they are dated.
+                int(datetime(9999, 12, day, *time, tzinfo=tz).timestamp()): f"9999-12-{day:02d}"
+                for day, *time in ((1, 0, 0, 0), (30, 23, 59, 59), (31, 0, 0, 0), (31, 23, 59, 59))
+            }
+            server = [row for row in listed(cache, source, Scope.ALL) if row.kind == SERVER]
+            copies = listed(cache, source, Scope.VAULT)
+            redate(
+                cache,
+                demo,
+                {
+                    (row.kind, row.id): moment
+                    for rows in (server[: len(day_of)], copies[: len(day_of)])
+                    for row, moment in zip(rows, day_of, strict=True)
+                },
+            )
+            assert explorer.valid(Mode.DATE, LAST_DAY, days=True)
+            kept = Position(True, Mode.DATE, True, LAST_DAY, rows=True)
+            assert Position.loads(kept.dumps()) == kept
+            december = LAST_DAY[:2]
+            for scope in Scope:
+                rows = listed(cache, source, scope)
+                members: dict[str, list[tuple[int, int]]] = {}
+                for row in rows:
+                    if row.internal_date in day_of:
+                        members.setdefault(day_of[row.internal_date], []).append((row.kind, row.id))
+                days = explorer.groups(cache, source, scope, Mode.DATE, december, days=True, tz=tz)
+                assert [group.key for group in days] == sorted(members, reverse=True), scope
+                assert days[0].key == LAST_DAY[-1], scope
+                for group in days:
+                    assert group_rows(cache, source, scope, group, tz) == members[group.key]
+                paged_days = paged(
+                    cache, source, scope, Mode.DATE, december, limit=1, days=True, tz=tz
+                )
+                assert paged_days == days, scope
+
+
+@pytest.mark.parametrize("tz", ZONES, ids=["utc", "west"])
+def test_mail_the_zones_calendar_cant_date_is_in_its_edge_groups(
+    demo_mailbox: DemoMailbox, tmp_path: Path, tz: tzinfo
+) -> None:
+    """Mail at a moment past 9999-12-31 in the zone, which no date there holds, is in year
+    9999's group, December 9999's and its 31st's, and mail before 0001-01-01 there in year 1's,
+    its January's and its 1st's (#282), in every scope. Every level, with days and without,
+    holds what the List's rows bucketed by date give, those two read as dated on those days.
+    Seven hours west, the moment before 0001-01-01 is one UTC's calendar holds."""
+    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    path = demo.backends.data_dir / CACHE_FILE
+    with closing(connect_database(path, CACHE)) as cache:
+        with attach_vault(cache, open_vault(demo.vault_root)):
+            source = work_inbox(cache)
+            past = int(datetime(9999, 12, 31, 23, 59, 59, tzinfo=tz).timestamp()) + 3600
+            before = int(datetime(1, 1, 1, tzinfo=tz).timestamp()) - 3600
+            server = [row for row in listed(cache, source, Scope.ALL) if row.kind == SERVER]
+            first, second = server[:2]
+            one, other = listed(cache, source, Scope.VAULT)[:2]
+            redate(
+                cache,
+                demo,
+                {
+                    (SERVER, first.id): past,
+                    (SERVER, second.id): before,
+                    (one.kind, one.id): past,
+                    (other.kind, other.id): before,
+                },
+            )
+            # Midday UTC on the calendar's last and first days, which both zones date those days.
+            read_as = {
+                past: int(datetime(9999, 12, 31, 12, tzinfo=UTC).timestamp()),
+                before: int(datetime(1, 1, 1, 12, tzinfo=UTC).timestamp()),
+            }
+            for scope in Scope:
+                rows = listed(cache, source, scope)
+                as_read = [
+                    dataclasses.replace(
+                        row, internal_date=read_as.get(row.internal_date, row.internal_date)
+                    )
+                    for row in rows
+                ]
+                for days in (False, True):
+                    for parent, groups in date_groups(as_read, tz, days=days).items():
+                        found = explorer.groups(
+                            cache, source, scope, Mode.DATE, parent, days=days, tz=tz
+                        )
+                        assert [(g.key, shown(g)) for g in found] == groups, (scope, parent)
+                for moment, edge in ((past, LAST_DAY), (before, FIRST_DAY)):
+                    dated = {(row.kind, row.id) for row in rows if row.internal_date == moment}
+                    assert dated, scope
+                    for depth in range(len(edge)):
+                        level = explorer.groups(
+                            cache, source, scope, Mode.DATE, edge[:depth], days=True, tz=tz
+                        )
+                        (group,) = [group for group in level if group.key == edge[depth]]
+                        held = set(group_rows(cache, source, scope, group, tz))
+                        assert dated <= held, (scope, group.path)
+
+
+@pytest.mark.parametrize("tz", ZONES, ids=["utc", "west"])
+def test_only_the_groups_at_the_calendars_edges_reach_past_its_days(tz: tzinfo) -> None:
+    """A date group's rows are those from when its first day starts in the zone to when the day
+    after its last does, as search's ``after:`` and ``before:`` take them (D18), as before #282,
+    and each group starts where the one before it ends; but year 1, its January and that
+    month's 1st start at the least integer SQLite holds, and year 9999, its December and that
+    month's 31st end at the greatest, so that no row is dated before or past them all."""
+
+    def starts(day: date) -> int:
+        """When a day starts in the zone."""
+        return int(datetime(day.year, day.month, day.day, tzinfo=tz).timestamp())
+
+    def bounds(path: tuple[str, ...]) -> tuple[object, ...]:
+        """The first moment a group's rows hold and the first after them, as it reads them."""
+        within = explorer.within(Mode.DATE, path, tz=tz)
+        assert within is not None, path
+        return tuple(value for _, value in within.params)
+
+    # Each level's groups, oldest first, by path and first day.
+    years = [((str(year),), date(year, 1, 1)) for year in range(1, 10000)]
+    first_months = [(("1", f"1-{month:02d}"), date(1, month, 1)) for month in range(1, 13)]
+    last_months = [(("9999", f"9999-{month:02d}"), date(9999, month, 1)) for month in range(1, 13)]
+    first_days = [((*FIRST_DAY[:2], f"1-01-{day:02d}"), date(1, 1, day)) for day in range(1, 32)]
+    last_days = [
+        ((*LAST_DAY[:2], f"9999-12-{day:02d}"), date(9999, 12, day)) for day in range(1, 32)
+    ]
+    earliest, latest = -(2**63), 2**63 - 1
+    for groups, end in (  # A level, and where its last group ends.
+        (years, latest),
+        (first_months, starts(date(2, 1, 1))),
+        (last_months, latest),
+        (first_days, starts(date(1, 2, 1))),
+        (last_days, latest),
+    ):
+        firsts = [earliest if first == date.min else starts(first) for _, first in groups]
+        expected = list(zip(firsts, [*firsts[1:], end], strict=True))
+        assert [bounds(path) for path, _ in groups] == expected, groups[0][0]
 
 
 def test_a_levels_span_comes_from_the_rows_it_lists(

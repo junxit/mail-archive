@@ -1818,8 +1818,12 @@ nothing on the server.
   ranges of the folder's index by date for dates. For dates, the years run from the first to the
   last INTERNALDATE of the rows the level lists, and the statement reads the groups' ranges from
   a JSON list, not a term of a compound SELECT each, of which SQLite takes 500: a wild date,
-  such as year 1, widens the level without breaking it (#162). The read that finds a group counts
-  all of it (#161): its emails, its unread, and how many of its server rows have a vault copy,
+  such as year 1, widens the level without breaking it (#162). The groups at the calendar's
+  edges, year 1 with its January and that month's 1st, and year 9999 with its December and that
+  month's 31st, reach the least and greatest moments SQLite's integers hold, so mail dated before
+  0001-01-01 or past 9999-12-31 in the zone, which no date there holds, is in them (#282). The
+  read that finds a group counts all of it (#161): its emails, its unread, and how many of its
+  server rows have a vault copy,
   by the List's own test (`SERVER_IN_VAULT`), so no group waits for a second read. A level of
   dates or senders tests its rows by that test's ways in the order that costs it the fewest
   lookups (#227). SQLite stops at the first way that finds a copy, so a sample of the level's

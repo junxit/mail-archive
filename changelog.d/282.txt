@@ -1,0 +1,4 @@
+- Fixed: Explorer's year 9999, December 9999 and 9999-12-31 groups hold mail dated that day, where the first two ended as it began (#282)
+- Fixed: mail before 0001-01-01 or past 9999-12-31 in the local zone, which no date there holds, is in Explorer's first or last date groups (#282)
+- Fixed: Explorer reads December 9999's days, and a place kept on 9999-12-31, which failed with "date value out of range" (#282)
+- Changed: docs/PLAN.md (§6.3) says Explorer's date groups at the calendar's edges reach the least and greatest moments SQLite holds (#282)

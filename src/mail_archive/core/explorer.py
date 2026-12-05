@@ -17,7 +17,9 @@ of the same subject apart.
 **Modes** (:class:`Mode`):
 
 - **Date**: years, then months, then, with ``days``, days, by INTERNALDATE in the local time zone
-  (D18), as the List sorts. Mail without one is in a group of its own, *(no date)*, last.
+  (D18), as the List sorts. Mail without one is in a group of its own, *(no date)*, last. Mail
+  at a moment the zone's calendar can't hold, before 0001-01-01 or past 9999-12-31 there, is in
+  the first day's groups or the last's, which reach the earliest and latest moments (#282).
 - **Sender**: domains, then addresses, by the sender's address as the List shows it, which sync
   and the search index write with :func:`~mail_archive.core.identity.normalize_address` (#3). A
   domain is what follows an address's last ``@``; an address without one is under *(no
@@ -139,6 +141,14 @@ _VAULT_UNREAD = "(v.file_name GLOB '*[:;]2,*.eml' AND v.file_name NOT GLOB '*[:;
 _YEAR = re.compile(r"[0-9]{1,4}\Z")
 _MONTH = re.compile(r"([0-9]{1,4})-([0-9]{2})\Z")
 _DAY = re.compile(r"([0-9]{1,4})-([0-9]{2})-([0-9]{2})\Z")
+
+#: Where the date groups at the calendar's edges reach (#282): the first moment of year 1's,
+#: January 0001's and 0001-01-01's, and the first after year 9999's, December 9999's and
+#: 9999-12-31's, the least and greatest integers SQLite holds. A moment the zone's calendar
+#: can't hold, before 0001-01-01 or past 9999-12-31 there, reads as that day (:func:`_local`),
+#: so those groups hold it. No INTERNALDATE, whose year has four digits, comes near either.
+_EARLIEST = -(2**63)
+_LATEST = 2**63 - 1
 
 #: A conversation's key: its thread, or a server row or vault copy on its own.
 _CONVERSATION = re.compile(r"([tsv])([0-9]{1,18})\Z")
@@ -278,8 +288,9 @@ def _date_range(path: Sequence[str], tz: tzinfo | None) -> tuple[int, int] | Non
 
     Returns:
         The first moment it holds and the first after it, in Unix seconds, for a year, a month
-        or a day; ``(0, 0)`` for the group of mail without a date; None for a path no date
-        group has.
+        or a day: from its first day's start to the start of the day after its last, and at the
+        calendar's edges from the earliest moment or to the latest (#282); ``(0, 0)`` for the
+        group of mail without a date; None for a path no date group has.
     """
     if tuple(path) == (UNDATED,):
         return 0, 0
@@ -293,43 +304,41 @@ def _date_range(path: Sequence[str], tz: tzinfo | None) -> tuple[int, int] | Non
     year = int(path[0])
     try:
         if len(path) == 1:
-            return _start(date(year, 1, 1), tz), _start(_next_year(year), tz)
+            return _start(date(year, 1, 1), tz), _end(date(year, 12, 31), tz)
         month = parts[1]
         if month is None or int(month[1]) != year:
             return None
         first = date(year, int(month[2]), 1)
         if len(path) == 2:
-            return _start(first, tz), _start(_next_month(first), tz)
+            last = first.replace(day=calendar.monthrange(year, first.month)[1])
+            return _start(first, tz), _end(last, tz)
         day = parts[2]
         if day is None or (int(day[1]), int(day[2])) != (year, first.month):
             return None
         when = date(year, first.month, int(day[3]))
     except ValueError:  # No such year, month or day.
         return None
-    return _start(when, tz), _start(when + timedelta(days=1), tz)
-
-
-def _next_year(year: int) -> date:
-    """The first day of the next year; past the last a date holds, the last day."""
-    return date(year + 1, 1, 1) if year < date.max.year else date.max
-
-
-def _next_month(first: date) -> date:
-    """The first day of the next month."""
-    if first.month == 12:
-        return _next_year(first.year)
-    return date(first.year, first.month + 1, 1)
+    return _start(when, tz), _end(when, tz)
 
 
 def _start(day: date, tz: tzinfo | None) -> int:
-    """When a day starts in a time zone, as search's ``after:`` takes a day (D18), so that a
-    date group holds what ``after:`` its first day and ``before:`` the next finds."""
-    return _day_start(day, tz)
+    """When a date group whose first day is ``day`` starts: when the day starts in a time zone,
+    as search's ``after:`` takes a day (D18), so that a date group holds what ``after:`` its
+    first day and ``before:`` the day after its last finds; for the calendar's first day, the
+    earliest moment (:data:`_EARLIEST`)."""
+    return _EARLIEST if day == date.min else _day_start(day, tz)
+
+
+def _end(day: date, tz: tzinfo | None) -> int:
+    """The first moment after a date group whose last day is ``day``: when the next day starts,
+    as search's ``before:`` takes it; after the calendar's last day, which has no next, the
+    latest moment (:data:`_LATEST`)."""
+    return _LATEST if day == date.max else _day_start(day + timedelta(days=1), tz)
 
 
 def _local(moment: int, tz: tzinfo | None) -> datetime:
-    """A moment in a time zone; None for the local one. One a date can't hold reads as the
-    first or last day it can."""
+    """A moment in a time zone; None for the local one. One a date can't hold there reads as
+    the first or last moment one can, which the date groups at the calendar's edges reach."""
     try:
         return (
             datetime.fromtimestamp(moment, tz) if tz is not None else datetime.fromtimestamp(moment)
