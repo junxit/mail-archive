@@ -55,7 +55,7 @@ import signal
 import sqlite3
 import sys
 import unicodedata
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import closing
 from datetime import date, datetime, time, timedelta
 from functools import partial
@@ -87,11 +87,13 @@ from mail_archive.config import (
 )
 from mail_archive.core import bin as vault_bin
 from mail_archive.core.bin import REASON_WORDS, BinCheck, BinError, Entry
+from mail_archive.core.conversations import update_indexed
 from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError, is_corrupt, read_transaction
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.imap import ImapError, ImapSession, WritableSession
 from mail_archive.core.jobs import ArchiveProgress, ArchiveResult, run_archive, start_archive
 from mail_archive.core.links import Linked, LinkProgress, link_by_bytes, mark_renumbered
+from mail_archive.core.listing import Gathered, gathered
 from mail_archive.core.logs import configure_logging
 from mail_archive.core.mime import read_document
 from mail_archive.core.search import (
@@ -348,9 +350,13 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Search the mail the last sync found and the mail in the vault, without the "
             "network, newest first. Each message shows the day the server received it, its "
-            "account and folder, where it lives, its sender and its subject. Every term must "
-            "match, and a term matches inside words, ignoring case and accents. Archived mail "
-            "not yet indexed is indexed first.\n\n"
+            "account and folder, where it lives, its sender and its subject. The matches of "
+            "one conversation show together, indented below a line for it, as the TUI's list "
+            "shows its row: when its newest match was received, its account, who wrote it, "
+            "how many messages it holds, and its subject; --flat shows one message a line "
+            "instead. Every term must match, and a term matches inside words, ignoring case "
+            "and accents. Archived mail not yet indexed is indexed first, and threaded into "
+            "its conversations.\n\n"
             '  word, "a phrase"      anywhere: subject, names, addresses, body\n'
             "  from:, to:, subject:  in that field; to: covers Cc too\n"
             "  has:attachment        is:unread, is:read, is:starred\n"
@@ -374,6 +380,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=50,
         help="show at most N messages, the newest (default: 50)",
+    )
+    finder.add_argument(
+        "--flat",
+        action="store_true",
+        help=(
+            "show one message a line, newest first, never gathered into conversations, for "
+            "scripts (default: a conversation's matches together, below a line for it)"
+        ),
     )
     finder.set_defaults(handler=_search)
 
@@ -510,7 +524,13 @@ def _demo_size(text: str) -> int:
 
 
 #: search's own options, and whether each takes a value.
-_SEARCH_OPTIONS = {"-h": False, "--help": False, "--account": True, "--limit": True}
+_SEARCH_OPTIONS = {
+    "-h": False,
+    "--help": False,
+    "--account": True,
+    "--limit": True,
+    "--flat": False,
+}
 
 #: The most messages a search shows, whatever --limit says: more than any mailbox holds, so the
 #: same as every match, and far below SQLite's largest integer, which a search's page and the
@@ -1484,10 +1504,14 @@ def _search(args: argparse.Namespace, backends: Backends) -> int:
     # A retired id the config file lists again searches as any other account does (D7, #116).
     retired = retired_accounts(config.vault).keys() - {account.id for account in config.accounts}
     with contextlib.closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
-        with attach_vault(cache, vault):
-            if vault is not None:
+        if vault is not None:
+            with attach_vault(cache, vault):
                 _index_before_searching(cache, vault)
-            with read_transaction(cache):  # The sweeps the hits' states were worked out from.
+            _thread_indexed(cache, retired)  # With vault.db detached, so its lock isn't taken.
+        with attach_vault(cache, vault):
+            # One snapshot: the sweeps the hits' states were worked out from, and the
+            # conversations they are gathered into (#158).
+            with read_transaction(cache):
                 results = search(
                     cache,
                     query,
@@ -1497,7 +1521,8 @@ def _search(args: argparse.Namespace, backends: Backends) -> int:
                     me=config.addresses,
                 )
                 known = sweeps(cache)
-    _print_hits(results, known, limit)
+                together = None if args.flat else gathered(cache, results.hits, retired=retired)
+    _print_hits(results, known, limit, together)
     return 0
 
 
@@ -1521,8 +1546,37 @@ def _index_before_searching(cache: sqlite3.Connection, vault: Vault) -> None:
     _report_unindexed(indexed.failed)
 
 
+def _thread_indexed(cache: sqlite3.Connection, retired: Iterable[str]) -> None:
+    """Thread the archived mail just indexed into its conversations (#103), as the TUI does once
+    it has indexed, so that a copy the header cache has no row for is gathered into its
+    conversation by this search, without waiting for a sync (#158). On the cache alone: with
+    ``vault.db`` attached, the write transaction would take its lock too.
+
+    Best-effort: whatever goes wrong, the search runs, and the next sync threads them. A failure
+    is logged by its kind alone, since what it says could quote a message.
+
+    Args:
+        cache: The header cache, in autocommit mode with no transaction open.
+        retired: The retired accounts, whose copies wait for no sweep (D7, #116).
+    """
+    try:
+        update_indexed(cache, retired=retired)
+    except Exception as error:  # A search shows what it can.
+        logger.warning(
+            "couldn't thread the archived mail into conversations (%s); the next sync tries again",
+            type(error).__name__,
+        )
+
+
 #: The widest the folder and sender columns of search's output get, in terminal cells.
 _COLUMN = 24
+
+#: The widest a conversation's senders get on its line in search's output, in terminal cells.
+_SENDERS = 2 * _COLUMN
+
+#: How far a conversation's matches are indented below its line in search's output, as the
+#: TUI's list indents an expanded conversation's messages (#158).
+_INDENT = "  "
 
 
 def _width(text: str) -> int:
@@ -1575,16 +1629,45 @@ _WHY_UNKNOWN = {
 }
 
 
-def _print_hits(results: SearchResults, known: dict[str, Sweep], limit: int) -> None:
-    """Print a search's hits, one a line, and what the states mean to a terminal."""
+def _print_hits(
+    results: SearchResults,
+    known: dict[str, Sweep],
+    limit: int,
+    together: Sequence[Gathered] | None = None,
+) -> None:
+    """Print a search's hits, a line each, and what the states mean to a terminal.
+
+    Args:
+        results: What the search found.
+        known: Each account's last sweep, which the hits' states were worked out from.
+        limit: The most hits the search was asked for.
+        together: The hits gathered into their conversations (#158): a conversation of more
+            than one message prints its hits indented below a line for it, and one of a
+            single message its hit's line alone. None prints them flat, one a line in the
+            search's order, for scripts.
+    """
     if not results.hits:
         print("No messages match.")
         return
-    rows = [_hit_row(hit) for hit in results.hits]
-    widths = [max(_width(row[column]) for row in rows) for column in range(5)]
-    for row in rows:
+    rows = {(hit.kind, hit.id): _hit_row(hit) for hit in results.hits}
+    widths = [max(_width(row[column]) for row in rows.values()) for column in range(5)]
+
+    def line(hit: Hit) -> str:
+        row = rows[hit.kind, hit.id]
         cells = [_pad(cell, width) for cell, width in zip(row[:5], widths, strict=True)]
-        print("  ".join([*cells, row[5]]).rstrip())
+        return "  ".join([*cells, row[5]]).rstrip()
+
+    if together is None:
+        for hit in results.hits:
+            print(line(hit))
+    else:
+        for conversation in together:
+            indent = ""
+            if conversation.messages > 1:
+                print(_conversation_line(conversation, widths[1]))
+                indent = _INDENT
+            for hit in conversation.hits:
+                print(indent + line(hit))
     if results.more:
         print(
             f"Showing the newest {limit:,}; more match. Narrow the search, or raise --limit.",
@@ -1629,7 +1712,6 @@ def _moment(seconds: int) -> str:
 def _hit_row(hit: Hit) -> tuple[str, str, str, str, str, str]:
     """Lay out one hit: date, account, folder, state, sender, then subject and detail."""
     when = _NO_DATE if hit.internal_date is None else _moment(hit.internal_date)
-    sender = hit.from_name or hit.from_address
     subject = "(no subject)" if hit.subject is None else safe_line(hit.subject)
     if hit.state.detail:
         subject += f"  [{hit.state.detail}]"
@@ -1638,9 +1720,45 @@ def _hit_row(hit: Hit) -> tuple[str, str, str, str, str, str]:
         safe_line(hit.account),
         _clip(safe_line(hit.folder)),
         hit.state.glyph,
-        _clip("(no sender)" if sender is None else safe_line(sender)),
+        _clip(_sender(hit.from_name, hit.from_address)),
         subject,
     )
+
+
+def _sender(name: str | None, address: str | None) -> str:
+    """Name a sender as search prints one: the name, else the address, as one safe line."""
+    shown = name or address
+    return "(no sender)" if shown is None else safe_line(shown)
+
+
+def _conversation_line(conversation: Gathered, account_width: int) -> str:
+    """Lay out the line above a conversation's hits, as the TUI's list shows its row (#10,
+    #158): when its newest hit was received, its account, who wrote it, how many messages it
+    holds, and its newest hit's subject, each one line of safe text (D20).
+
+    Args:
+        conversation: The conversation, of more than one message.
+        account_width: The account column's width in cells, so that the account lines up
+            with those of the messages alone.
+
+    Returns:
+        The line.
+    """
+    newest = conversation.hits[0]
+    when = _NO_DATE if newest.internal_date is None else _moment(newest.internal_date)
+    if conversation.senders:
+        who = ", ".join(_sender(name, address) for name, address in conversation.senders)
+    else:
+        who = _sender(newest.from_name, newest.from_address)
+    subject = "(no subject)" if newest.subject is None else safe_line(newest.subject)
+    return "  ".join(
+        [
+            when,
+            _pad(safe_line(newest.account), account_width),
+            f"{_clip(who, _SENDERS)} ({conversation.messages:,} messages)",
+            subject,
+        ]
+    ).rstrip()
 
 
 def _nothing_to_archive(account: str, matched: int, *, selected: bool, removed: int = 0) -> str:

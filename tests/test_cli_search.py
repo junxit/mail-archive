@@ -1,10 +1,12 @@
-"""The search command, and what sync and archive do for state and search (#6).
+"""The search command, and what sync and archive do for state and search (#6); and how it
+gathers a conversation's matches, as the TUI's list gathers its rows (#158).
 
 Every string from mail goes through safe_line() before it reaches the terminal (D20).
 """
 
 import argparse
 import hashlib
+import logging
 import sqlite3
 import tempfile
 from contextlib import closing
@@ -25,9 +27,11 @@ from mail_archive.config import (
     load_config,
     remove_account,
 )
+from mail_archive.core import listing
 from mail_archive.core import vault as vault_module
 from mail_archive.core.db import CACHE, CACHE_FILE, connect, transaction
 from mail_archive.core.imap import ImapSession
+from mail_archive.core.listing import SERVER, VAULT, Scope, account_folders, gathered
 from mail_archive.core.models import HeaderRow
 from mail_archive.core.search import index_vault, search
 from mail_archive.core.state import attach_vault
@@ -51,6 +55,9 @@ WHEN = datetime(2026, 9, 24, 7, 30, tzinfo=UTC)
 ESC = chr(0x1B)
 BEL = chr(0x07)
 RLO = chr(0x202E)
+
+#: The repository's root, whose README.md documents the command.
+ROOT = Path(__file__).resolve().parents[1]
 
 WORK = """\
 [[accounts]]
@@ -820,3 +827,288 @@ def test_a_message_too_deep_to_parse_never_stops_the_commands(
     assert main(["sync"]) == 0
     assert main(["archive", "--account", "work"]) == 0
     assert "Archived work: 1 message" in capsys.readouterr().out
+
+
+# --- A conversation's matches together (#158) ----------------------------------------------------
+
+
+def plans(
+    name: str, *references: str, subject: str = "Plans for Friday", sender: str | None = None
+) -> bytes:
+    """A message of a conversation, from a made-up sender.
+
+    Args:
+        name: The sender's first name, lowercase: the message's Message-ID is
+            ``<name@example.com>``, from that address.
+        *references: The names of the messages it replies to, oldest first.
+        subject: Its subject, as its header field writes it.
+        sender: The sender's name, as its header field writes it; None for the name, titled.
+
+    Returns:
+        The message's bytes.
+    """
+    lines = [
+        "Date: Mon, 21 Sep 2026 08:00:00 +0000",
+        f"From: {sender or name.title()} <{name}@example.com>",
+        "To: jade@work.example",
+        f"Subject: {subject}",
+        f"Message-ID: <{name}@example.com>",
+    ]
+    if references:
+        lines.append("References: " + " ".join(f"<{each}@example.com>" for each in references))
+    return crlf("\n".join([*lines, "", f"From {name.title()}.", ""]))
+
+
+#: Where each message of the conversation is, and when the server received it: Dana's in INBOX,
+#: Tobias's reply in Sent, and Priya's reply to both in INBOX, around Ines's Lunch on Friday?.
+PLANS = {
+    "dana": ("INBOX", (), WHEN - timedelta(days=2)),
+    "tobias": ("Sent", ("dana",), WHEN - timedelta(days=1)),
+    "priya": ("INBOX", ("dana", "tobias"), WHEN + timedelta(days=1)),
+}
+
+
+@pytest.fixture
+def conversation(server: FakeImapServer) -> dict[str, int]:
+    """The work account's server, with a conversation of three messages besides, synced.
+
+    Returns:
+        Each message's UID, by its sender's name (:data:`PLANS`).
+    """
+    server.add_folder("Sent", special_use="\\Sent")
+    uids = {
+        name: server.add_message(folder, plans(name, *references), internal_date=when)
+        for name, (folder, references, when) in PLANS.items()
+    }
+    assert main(["sync"]) == 0
+    return uids
+
+
+def gathered_lines(states: dict[str, str], width: int) -> list[str]:
+    """The conversation as search prints it: a line for it, then its matches set in below it,
+    newest first.
+
+    Args:
+        states: Each message's state glyph, by its sender's name.
+        width: The sender column's width.
+
+    Returns:
+        The lines.
+    """
+    newest = PLANS["priya"][2]
+    return [
+        f"{local(newest)}  work  Dana, Tobias, Priya (3 messages)  Plans for Friday",
+        *(
+            f"  {local(PLANS[name][2])}  work  {PLANS[name][0]:<5}  {states[name]}  "
+            f"{name.title():<{width}}  Plans for Friday"
+            for name in ("priya", "tobias", "dana")
+        ),
+    ]
+
+
+def test_a_conversations_matches_print_together_below_a_line_for_it(
+    conversation: dict[str, int], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A query whose matches are in one conversation prints them together, set in below a line
+    for it, where its newest match is: that match's day, the account, who wrote the
+    conversation, how many messages it holds and the subject, as the TUI's list shows its row.
+    A message alone prints on its line, as before. For the same query, the TUI's search finds
+    the same messages, a row each, and the TUI's list shows the same conversation: one row of
+    the same three messages, which its thread view shows (#158)."""
+    capsys.readouterr()
+
+    assert main(["search", "friday"]) == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    together = gathered_lines(dict.fromkeys(PLANS, "☁"), len("Ines Moreau"))
+    assert lines == [*together, f"{local(WHEN)}  work  INBOX  ☁  Ines Moreau  Lunch on Friday?"]
+    with closing(connect(data_dir() / CACHE_FILE, CACHE)) as cache, attach_vault(cache, None):
+        hits = search(cache, "friday").hits
+        tui = listing.found(cache, "friday")  # What the TUI's search lists.
+        assert [(row.kind, row.id) for row in tui.rows] == [(SERVER, hit.id) for hit in hits]
+        first, alone = gathered(cache, hits)
+        assert [hit.subject for hit in alone.hits] == ["Lunch on Friday?"]
+        (inbox,) = [
+            folder.source
+            for folder in account_folders(cache, "work")
+            if folder.name == "INBOX" and folder.source is not None
+        ]
+        (row,) = [
+            row
+            for row in listing.page(cache, inbox, Scope.ALL, conversations=True)
+            if row.thread == first.thread
+        ]
+        assert first.thread is not None and (row.messages, first.messages) == (3, 3)
+        assert row.senders == first.senders
+        thread_view = listing.conversation_rows(cache, row.members)
+        assert {(each.kind, each.id) for each in thread_view} == {
+            (SERVER, hit.id) for hit in first.hits
+        }
+
+
+def test_flat_prints_one_message_a_line_as_before(
+    conversation: dict[str, int], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--flat prints each match on a line of its own, newest first, never gathered: what search
+    printed before #158, for scripts that read it line by line. It can come anywhere among the
+    query's words."""
+    capsys.readouterr()
+
+    assert main(["search", "--flat", "friday"]) == 0
+
+    flat = capsys.readouterr().out.splitlines()
+    sent = WHEN - timedelta(days=1)
+    assert flat == [
+        f"{local(WHEN + timedelta(days=1))}  work  INBOX  ☁  Priya        Plans for Friday",
+        f"{local(WHEN)}  work  INBOX  ☁  Ines Moreau  Lunch on Friday?",
+        f"{local(sent)}  work  Sent   ☁  Tobias       Plans for Friday",
+        f"{local(WHEN - timedelta(days=2))}  work  INBOX  ☁  Dana         Plans for Friday",
+    ]
+    assert main(["search", "friday", "-is:starred", "--flat"]) == 0
+    assert capsys.readouterr().out.splitlines() == flat
+
+
+def test_a_vault_only_copys_match_is_gathered_into_its_conversation(
+    server: FakeImapServer,
+    conversation: dict[str, int],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dana's message and Tobias's reply are archived, then leave the server: their matches are
+    vault copies, gathered into the conversation of Priya's reply, still on the server, as the
+    list gathers them. With a new cache.db, which has no row of either, search indexes their
+    files, then threads them by their own headers (#103) before it gathers, without waiting for
+    a sync; until they are threaded, each prints alone."""
+    assert main(["archive", "--account", "work"]) == 0
+    server.expunge("INBOX", [conversation["dana"]])
+    server.expunge("Sent", [conversation["tobias"]])
+    assert main(["sync"]) == 0
+    capsys.readouterr()
+    together = gathered_lines({"priya": "▣", "tobias": "⊘", "dana": "⊘"}, len("Tobias"))
+
+    assert main(["search", "plans"]) == 0
+    assert capsys.readouterr().out.splitlines() == together
+
+    for path in data_dir().glob(f"{CACHE_FILE}*"):
+        path.unlink()  # Disposable (D8).
+    assert main(["sync"]) == 0
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, "update_indexed", lambda cache, *, retired: None)
+        capsys.readouterr()
+        assert main(["search", "plans"]) == 0  # Indexes them, but doesn't thread them.
+    assert capsys.readouterr().out.splitlines() == [line[2:] for line in together[1:]]
+
+    assert main(["search", "plans"]) == 0
+    assert capsys.readouterr().out.splitlines() == together
+    with closing(connect(data_dir() / CACHE_FILE, CACHE)) as cache:
+        with attach_vault(cache, open_vault(configured_vault())):
+            (inbox,) = [
+                folder.source
+                for folder in account_folders(cache, "work")
+                if folder.name == "INBOX" and folder.source is not None
+            ]
+            rows = listing.page(cache, inbox, Scope.ALL, conversations=True)
+            (row,) = [row for row in rows if row.subject == "Plans for Friday"]
+            (first,) = gathered(cache, search(cache, "plans").hits)
+            assert row.thread is not None and row.thread == first.thread
+            assert row.messages == first.messages == 3
+            assert [hit.kind for hit in first.hits] == ["server", "vault", "vault"]
+            members = listing.conversation_rows(cache, row.members)
+            assert [(each.kind, each.from_address) for each in members] == [
+                (VAULT, "dana@example.com"),
+                (VAULT, "tobias@example.com"),
+                (SERVER, "priya@example.com"),
+            ]
+
+
+def test_a_retired_accounts_matches_are_gathered_from_its_vault_copies(
+    conversation: dict[str, int], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Once the id is retired (D7), its matches are its vault copies, gathered into the
+    conversations its folders list from those copies alone (#116): Tobias's reply in Sent,
+    never archived, is neither a match nor counted, though the header cache still has its
+    row."""
+    assert main(["archive", "--account", "work", "--folder", "INBOX"]) == 0
+    remove_account(
+        "work", config_path(), lock_dir=data_dir() / LOCK_DIR, default_vault=default_vault()
+    )
+    capsys.readouterr()
+
+    assert main(["search", "plans"]) == 0
+
+    priya, dana = (local(PLANS[name][2]) for name in ("priya", "dana"))
+    assert capsys.readouterr().out.splitlines() == [
+        f"{priya}  work  Dana, Priya (2 messages)  Plans for Friday",
+        f"  {priya}  work  INBOX  ▣  Priya  Plans for Friday",
+        f"  {dana}  work  INBOX  ▣  Dana   Plans for Friday",
+    ]
+
+
+def test_a_conversations_line_reaches_the_terminal_inert(
+    server: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Escape sequences, bidirectional controls and line breaks in the senders and the subject
+    print as plain text on the conversation's own line (D20)."""
+    hostile = f"=?UTF-8?B?{_b64(f'Pay {ESC}]0;owned{BEL} now{RLO}fdp.exe\nForged')}?="
+    evil = f"=?UTF-8?B?{_b64(f'Evil{ESC}[31m Corp')}?="
+    server.add_message(
+        "INBOX", plans("evil", subject=hostile, sender=evil), internal_date=WHEN + timedelta(1)
+    )
+    server.add_message(
+        "INBOX", plans("ines", "evil", subject=hostile), internal_date=WHEN + timedelta(2)
+    )
+    assert main(["sync"]) == 0
+    capsys.readouterr()
+
+    assert main(["search", "forged"]) == 0
+
+    out = capsys.readouterr().out
+    assert ESC not in out and BEL not in out and RLO not in out
+    header, *matches = out.splitlines()
+    assert header.endswith("  Evil[31m Corp, Ines (2 messages)  Pay ]0;owned nowfdp.exe Forged")
+    assert len(matches) == 2 and all(line.startswith("  ") for line in matches)
+
+
+def test_search_threads_on_the_cache_alone_and_a_failure_never_stops_it(
+    server: FakeImapServer,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """search threads what it indexed with vault.db detached, so that the write transaction
+    takes no lock of vault.db's. Whatever stops the threading is logged by its kind alone,
+    since what it says could quote a message, and the search runs all the same."""
+    assert main(["archive", "--account", "work"]) == 0
+    attached: list[list[str]] = []
+
+    def broken(cache: sqlite3.Connection, *, retired: object) -> None:
+        attached.append([name for _, name, _ in cache.execute("PRAGMA database_list")])
+        raise RuntimeError("a threading bug that quotes Lunch on Friday?")
+
+    monkeypatch.setattr(cli, "update_indexed", broken)
+    capsys.readouterr()
+
+    with caplog.at_level(logging.WARNING, logger="mail_archive"):
+        assert main(["search", "lunch"]) == 0
+
+    (line,) = capsys.readouterr().out.splitlines()
+    assert line.endswith("Lunch on Friday?")
+    (names,) = attached
+    assert "main" in names and "vault" not in names
+    assert "couldn't thread the archived mail into conversations (RuntimeError)" in caplog.text
+    assert "quotes" not in caplog.text
+
+
+def test_help_and_readme_name_the_flat_option_and_what_the_default_prints(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """search --help and README.md both name --flat, and say what search prints without it."""
+    with pytest.raises(SystemExit) as helped:
+        main(["search", "--help"])
+    assert helped.value.code == 0
+    words = " ".join(capsys.readouterr().out.split())  # As argparse wraps them.
+    assert "--flat show one message a line" in words
+    assert "(default: a conversation's matches together, below a line for it)" in words
+    readme = " ".join((ROOT / "README.md").read_text().split())
+    assert "uv run mail-archive search --flat" in readme
+    assert "By default, the matches of one conversation print together" in readme

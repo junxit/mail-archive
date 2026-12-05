@@ -6,8 +6,9 @@ CI's bench job runs it (``uv run pytest -m bench``), over two corpora that
 :mod:`tests.bench.search_corpus` builds from the demo generator (#27): the usual one, and a
 vault-heavy one whose archived mail is mostly gone from the server, as after Phase 3 clears it.
 Each times its queries warm, and cold: the first search after another connection commits to
-both databases, as a sync and an archive do, which drops the pages a search had read. And each
-query of the mix finds, over both, what reading every row in date order finds.
+both databases, as a sync and an archive do, which drops the pages a search had read; and so
+again with each page gathered into its conversations, as ``mail-archive search`` prints it
+(#158). And each query of the mix finds, over both, what reading every row in date order finds.
 """
 
 import sqlite3
@@ -18,7 +19,8 @@ from collections.abc import Iterator
 import pytest
 
 from mail_archive.core import search as search_module
-from mail_archive.core.db import CACHE, connect, transaction
+from mail_archive.core.db import CACHE, connect, read_transaction, transaction
+from mail_archive.core.listing import gathered
 from mail_archive.core.search import search
 from mail_archive.core.state import Place, attach_vault
 from mail_archive.core.vault import Vault
@@ -128,19 +130,32 @@ def p95(runs: list[float]) -> float:
     return ordered[round(len(ordered) * 0.95) - 1]
 
 
-def warm(cache: sqlite3.Connection, queries: tuple[str, ...]) -> dict[str, list[float]]:
-    """Time each query :data:`RUNS` times, after a warm-up.
+def run(cache: sqlite3.Connection, query: str, *, gather: bool = False) -> None:
+    """Run a query, as the TUI's search does; or, with gather, as ``mail-archive search`` does,
+    its page gathered into conversations on the search's snapshot (#158)."""
+    if not gather:
+        search(cache, query, me=ME, now=NOW)
+        return
+    with read_transaction(cache):
+        gathered(cache, search(cache, query, me=ME, now=NOW).hits)
+
+
+def warm(
+    cache: sqlite3.Connection, queries: tuple[str, ...], *, gather: bool = False
+) -> dict[str, list[float]]:
+    """Time each query :data:`RUNS` times, after a warm-up; with gather, each page gathered
+    into conversations too.
 
     Returns:
         Each query's timings, in seconds.
     """
     timings: dict[str, list[float]] = {}
     for query in queries:
-        search(cache, query, me=ME, now=NOW)  # The first run reads its pages from the disk.
+        run(cache, query, gather=gather)  # The first run reads its pages from the disk.
         runs = timings[query] = []
         for _ in range(RUNS):
             start = time.perf_counter()
-            search(cache, query, me=ME, now=NOW)
+            run(cache, query, gather=gather)
             runs.append(time.perf_counter() - start)
     return timings
 
@@ -150,9 +165,12 @@ def cold(
     other: sqlite3.Connection,
     vault: Vault,
     queries: tuple[str, ...],
+    *,
+    gather: bool = False,
 ) -> dict[str, list[float]]:
     """Time each query :data:`COLD_RUNS` times, each run the first search after another
-    connection commits to the cache and to vault.db, as a sync and an archive do.
+    connection commits to the cache and to vault.db, as a sync and an archive do; with gather,
+    each page gathered into conversations too.
 
     Returns:
         Each query's timings, in seconds.
@@ -168,7 +186,7 @@ def cold(
                 with transaction(vault_db):
                     vault_db.execute("UPDATE messages SET archived_at = archived_at WHERE id = 1")
                 start = time.perf_counter()
-                search(cache, query, me=ME, now=NOW)
+                run(cache, query, gather=gather)
                 runs.append(time.perf_counter() - start)
     finally:
         vault_db.close()
@@ -218,6 +236,23 @@ def test_the_first_search_after_a_commit_is_under_50_ms_at_p95(
     timings = cold(cache, other, vault, QUERIES)
     with capsys.disabled():
         check(name, "cold", timings)
+
+
+def test_a_search_gathered_into_conversations_is_under_50_ms_at_p95(
+    corpus: tuple[sqlite3.Connection, sqlite3.Connection, Vault, str],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``mail-archive search`` gathers its page into conversations (#158): each query of the
+    mix, its page gathered, still runs under 50 ms at p95, and at each query's median, warm
+    and cold."""
+    cache, other, vault, name = corpus
+    timings = {
+        "warm": warm(cache, QUERIES, gather=True),
+        "cold": cold(cache, other, vault, QUERIES, gather=True),
+    }
+    with capsys.disabled():
+        for how, runs in timings.items():
+            check(name, f"{how}, gathered into conversations", runs)
 
 
 def test_queries_that_match_little_stay_under_their_own_bound(

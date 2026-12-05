@@ -1,0 +1,6 @@
+- Changed: `mail-archive search` prints a conversation's matches together, below a line that says who wrote it and how many messages it holds (#158)
+- Added: `mail-archive search --flat` prints one match a line, newest first, never gathered into conversations, for scripts (#158)
+- Fixed: `mail-archive search` threads the archived mail it indexes, so mail only in the vault joins its conversation without waiting for a sync (#158)
+- Added: `gathered()` in `core/listing.py` gathers a search's hits into conversations, reading their threads as the list reads its rows' (#158)
+- Added: the search benchmark times each query's page gathered into conversations, held to the same 50 ms as the search alone (#158)
+- Changed: README.md and docs/PLAN.md say how search gathers conversations, and that the TUI's search lists a row for each match (#158)
