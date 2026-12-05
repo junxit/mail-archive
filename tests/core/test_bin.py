@@ -1074,44 +1074,50 @@ def test_a_cut_short_purge_another_bin_operation_held_back_is_named_by_the_next_
     assert not (vault.root / BIN / str(cut.id)).exists()
 
 
-@pytest.mark.parametrize("crashes", [False, True], ids=["commits", "crashes-before-it-commits"])
+@pytest.mark.parametrize(
+    "crash",
+    [None, "before", "after"],
+    ids=["no-crash", "crash-before-its-commit", "crash-after-it"],
+)
 def test_the_mark_is_set_in_the_transaction_that_holds_the_entry_back(
-    crashes: bool,
+    crash: str | None,
     monkeypatch: pytest.MonkeyPatch,
     archived: FakeImapServer,
     vault: Vault,
     vault_db: sqlite3.Connection,
 ) -> None:
     """The recovery that holds a cut-short purge back marks its row in the same transaction:
-    after the one transaction it commits, the entry is held and marked, never held unmarked;
-    and a crash just before that commit leaves it purging and unmarked, as the crash that cut
-    its purge short left it (acceptance criterion 2)."""
+    after the one transaction it commits, the entry is held and marked, never held unmarked. A
+    crash just before that commit leaves it purging and unmarked, as the crash that cut its
+    purge short left it, and one just after leaves it held and marked (acceptance criterion
+    2)."""
     cut = cut_short_purge(monkeypatch, vault, vault_db, message_rows(vault_db)[0])
     begin, seen = vault_bin.transaction, []
 
     @contextlib.contextmanager
     def watched(connection: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         """Run a transaction as ever, then read the entry as its commit left it; or die just
-        before the commit, which rolls the transaction back."""
+        before the commit, which rolls the transaction back, or just after it."""
         with begin(connection):
             yield connection
-            if crashes:
+            if crash == "before":
                 raise Crash
         found = vault_bin.entry(vault_db, cut.id)
         seen.append(None if found is None else (found.state, found.purge_cut_short))
+        if crash == "after":
+            raise Crash
 
     with monkeypatch.context() as patch:
         patch.setattr(vault_bin, "transaction", watched)
-        if crashes:
+        if crash is None:
+            assert vault_bin.recover(vault, vault_db) == [cut]
+        else:
             with pytest.raises(Crash):
                 vault_bin.recover(vault, vault_db)
-        else:
-            assert vault_bin.recover(vault, vault_db) == [cut]
 
-    assert seen == ([] if crashes else [(HELD, True)])
-    assert vault_bin.entries(vault_db) == [
-        cut if crashes else dataclasses.replace(cut, state=HELD, purge_cut_short=True)
-    ]
+    held = dataclasses.replace(cut, state=HELD, purge_cut_short=True)
+    assert seen == ([] if crash == "before" else [(HELD, True)])
+    assert vault_bin.entries(vault_db) == [cut if crash == "before" else held]
     assert (vault.root / cut.location).is_file()
 
 
