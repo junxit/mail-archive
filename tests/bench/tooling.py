@@ -40,8 +40,12 @@ REFERENCE_LINES = tuple(
 REFERENCE_WIDTH = 70
 
 #: How long :func:`reference_work` takes on CI's typical runner, in seconds of the thread's own
-#: CPU time, by its median beside the j/k steps (#202). PROVISIONAL (#273): set again from the
-#: bench jobs since #214.
+#: CPU time, by its median beside the j/k steps: its median over the 84 bench jobs from #214's
+#: merge to 2026-12-05 on the commonest kind of runner, whose tuned start collection takes about
+#: 2.7 ms in the GC bench (1.07 to 1.29 ms; #202 set 1.14 from three of them). The mid-speed
+#: runners, about 2 ms there, ran it in 1.17 ms by the median; the slow ones, about 2.4 ms, in
+#: 1.73; the fastest, about 1.7 ms, in 0.93 (#273). A bench scales a bound set for the typical
+#: runner to the one it runs on by how long the reference takes there (:meth:`Reference.scaled`).
 TYPICAL_REFERENCE = 0.00110
 
 #: The releases :data:`TYPICAL_REFERENCE` was timed with. The reference is their code, so a
@@ -79,10 +83,12 @@ class Reference:
     the app's code, so a bound relative to it moves with the runner's load but not with the
     app's code. A regression in the app moves it far less than the app's own times, through
     what the app's work leaves the thread to run on: #214's probes, which laid out every card
-    on each step or doubled every callback's time, raised it by up to 13% on a slow runner,
-    while both still failed a bound. It is Textual's and Rich's code, though, so a release of
-    either can move it, and the bounds with it: a bench says so when it runs on releases other
-    than those it was timed with (:meth:`said`, #273).
+    on each step or doubled every callback's time, raised it by up to 13% on a slow runner, and
+    #273's by up to 5%, while each still failed a bound. A plain-Python reference moved more,
+    by up to 27%, as it shares none of the code the app's work leaves warm (#273). It is
+    Textual's and Rich's code, though, so a release of either can move it, and the bounds with
+    it: a bench says so when it runs on releases other than those it was timed with
+    (:meth:`said`, #273).
 
     Attributes:
         runs: How long each run took, in seconds of the thread's own CPU time.
