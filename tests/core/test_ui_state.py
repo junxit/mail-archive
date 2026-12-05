@@ -201,6 +201,11 @@ def test_a_table_that_cant_be_read_raises_for_the_caller(cache: sqlite3.Connecti
         ui_state.explorer_positions(cache)
     with pytest.raises(sqlite3.OperationalError):
         ui_state.keep_explorer(cache, "work", "INBOX", Position())
+    with pytest.raises(sqlite3.OperationalError):
+        ui_state.explorer_places(cache)
+    for place in (ui_state.ALL_INBOXES, 3):
+        with pytest.raises(sqlite3.OperationalError):
+            ui_state.keep_explorer_in(cache, place, Position())
     assert not cache.in_transaction
 
 
@@ -222,3 +227,31 @@ def test_explorers_place_in_each_folder_is_read_back(cache: sqlite3.Connection) 
         ("work", "Receipts"): Position(),
     }
     assert ui_state.last_folders(cache) == ("work", {"work": "INBOX"})
+
+
+def test_explorers_place_in_all_inboxes_and_each_view_is_read_back(
+    cache: sqlite3.Connection,
+) -> None:
+    """Explorer's place is kept in All Inboxes and in each view, by its id alone (#163), apart
+    from each folder's: one that can't be read reads as the List's; a key this app doesn't
+    write, such as a view's name or an id with a sign, is passed over; and a folder's place,
+    and where the TUI is left, stay as they were."""
+    inboxes = Position(True, Mode.CONVERSATION, False, ("t12",))
+    view = Position(True, Mode.DATE, True, ("2026", "2026-10", "2026-10-18"), rows=True)
+    ui_state.keep_explorer(cache, "work", "INBOX", Position(shown=True))
+    ui_state.keep_left_in(cache, (3, ui_state.ALL_INBOXES))
+    ui_state.keep_explorer_in(cache, ui_state.ALL_INBOXES, Position(shown=True))
+    ui_state.keep_explorer_in(cache, ui_state.ALL_INBOXES, inboxes)
+    ui_state.keep_explorer_in(cache, 3, view)
+    ui_state.put(cache, "explorer_in:view:4", "not json")
+    for odd in ("view:Starred", "view:+5", "view:05", "all inboxes", "view:"):
+        ui_state.put(cache, f"explorer_in:{odd}", Position(shown=True).dumps())
+    assert ui_state.explorer_places(cache) == {
+        ui_state.ALL_INBOXES: inboxes,
+        3: view,
+        4: Position(),
+    }
+    assert ui_state.explorer_positions(cache) == {("work", "INBOX"): Position(shown=True)}
+    assert ui_state.left_in(cache) == (3, ui_state.ALL_INBOXES)
+    keys = [key for (key,) in cache.execute("SELECT key FROM ui_state WHERE key LIKE 'explorer%'")]
+    assert {"explorer_in:all_inboxes", "explorer_in:view:3"} <= set(keys)

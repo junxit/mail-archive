@@ -177,11 +177,12 @@ The TUI:
   retired account). Its counts add the inboxes' up. Search results and saved views mark their
   messages the same way.
 - **Where you left it.** The TUI opens where you left it: All Inboxes, a saved view, which runs
-  again to show what it finds now, or else the last folder you opened. `Esc` from a view gives
-  back what you opened it over, All Inboxes or a folder, after a restart too. A view deleted
-  since opens the last folder instead. Moving the sidebar's cursor onto an account's own row
-  opens the folder you last used in that account, the cursor staying on the row. All of this is
-  kept in `cache.db` on this machine; with none kept, the TUI opens the first INBOX.
+  again to show what it finds now, or else the last folder you opened; each in the List or in
+  Explorer, as you left it there. `Esc` from a view gives back what you opened it over, All
+  Inboxes or a folder, after a restart too. A view deleted since opens the last folder instead.
+  Moving the sidebar's cursor onto an account's own row opens the folder you last used in that
+  account, the cursor staying on the row. All of this is kept in `cache.db` on this machine;
+  with none kept, the TUI opens the first INBOX.
 - **Saved views** are named searches, listed under Views in the sidebar: the cursor on one
   shows what its query finds now, as a search does, and it runs again as mail comes in. You
   start with Needs reply (`is:needs-reply after:30d`), Starred (`is:starred`) and Attachments
@@ -269,6 +270,14 @@ The TUI:
   anything. For each folder, the TUI keeps whether it shows Explorer, how it groups the mail
   and the group the cursor is on, in `cache.db` on this machine, and opens the folder as you
   left it; with none kept, a folder opens in the List.
+  - **All Inboxes and saved views** show in Explorer too, with the same levels, counts and keys:
+    `v` on All Inboxes groups every account's INBOX, and on a view, the mail its query finds now
+    (in the Server scope, what of it is on the server; in the Vault scope, every copy in your
+    vault it matches). A date or a sender is one group across your accounts; a conversation is
+    one account's, so each says which, in the account's color. The bar and the title name what
+    Explorer shows, and moving the sidebar's cursor to another folder, All Inboxes or a view
+    shows that one as you left it, its tree read again. `esc` from a view's tree gives back what
+    you opened the view over, as from its list. Each keeps its own place in Explorer.
 - **Archive** (`e`) saves mail to your vault, as `mail-archive archive` does: in the list, the
   selected messages, or the one under the cursor, every message of a conversation's row
   included; in Explorer, the groups selected with `x`, or the one under the cursor, each every
@@ -281,8 +290,9 @@ The TUI:
   `mail-archive search` (below), over every account, and the newest 400 messages that match
   fill the list, a row each, as `mail-archive search --flat` prints them. `esc` gives the
   folder back. In Explorer, `/` searches inside the group under the cursor, or the group whose
-  messages show; `S` searches the whole folder shown, in the List too. `esc` gives Explorer back
-  where it was.
+  messages show; `S` searches the whole folder shown, All Inboxes, or the view shown, in the List
+  too: inside a view, what both its query and yours match. `esc` gives Explorer, or the view,
+  back where it was.
 - **Indexing as it opens.** Once the first folder shows, the TUI indexes the archived mail that
   isn't indexed yet, as `mail-archive search` does, while you read: so that its bodies can be
   found, and every copy in your vault shows its sender and subject, even one the header cache
@@ -460,7 +470,7 @@ The TUI:
 | `R` | Remove the message from your vault, to the vault bin, once confirmed; twice for the last copy. In the reader or the list | `remove_from_vault` |
 | `g b` | Show the vault bin: `enter` puts the entry under the cursor back, `p` purges what is due, `P` the whole bin, each once confirmed | `vault_bin` |
 | `/` | Search all your mail; in Explorer, the group under the cursor, or whose messages show | `search` |
-| `S` | Search the whole folder shown | `search_folder` |
+| `S` | Search the whole folder shown, All Inboxes, or the view shown | `search_folder` |
 | `N` | Save a view: the search shown, or a new query | `new_view` |
 | `E` | Edit or delete the view shown or under the sidebar's cursor | `edit_view` |
 | `ctrl+r` | Sync every account now | `sync` |
@@ -468,7 +478,7 @@ The TUI:
 | `g i`, `g s`, `g d` | Go to the account's Inbox, Sent or Drafts: `g`, then the second key within a second; the status bar shows the `g` meanwhile. In All Inboxes, the account of the message under the cursor | `go_to_inbox`, `go_to_sent`, `go_to_drafts` |
 | `g a` | Go to All Inboxes | `all_inboxes` |
 | `z` | Scope: All, Server, Vault | `scope` |
-| `v` | Explorer: the folder as a tree of groups, or back to the List | `explorer` |
+| `v` | Explorer: the folder, All Inboxes or the view shown as a tree of groups, or back to the List | `explorer` |
 | `backspace` | Up a level, in Explorer: from a group's messages back to the tree | `explorer_up` |
 | `b` | Browse by date, sender or conversation, in Explorer | `browse_by` |
 | `d` | Date groups down to days, or back to months, in Explorer | `date_detail` |
@@ -1081,7 +1091,7 @@ Logs go to the `logs/` folder of the app data directory:
 
 | Path | What it holds |
 |---|---|
-| `cache.db` | Each account's folders and the headers of their messages: senders, subjects, dates, flags and Gmail labels; only the size and Message-ID of a message whose headers can't be read. The sha256 of each message sync fetched to match archived mail by its bytes, so it never fetches one twice. The search index over them and over the text of archived mail, with the headers of each archived file. The index takes about four times the text it holds: for generated mail, about 70 MiB for the bodies of 30,000 archived messages and 20 MiB for the headers of 50,000; long real mail takes more. The TUI's state on this machine: the scope switch, the folder you last used in each account, All Inboxes or the saved view you left it in, and Explorer's mode and place in each folder, as you left them. SQLite, in WAL mode |
+| `cache.db` | Each account's folders and the headers of their messages: senders, subjects, dates, flags and Gmail labels; only the size and Message-ID of a message whose headers can't be read. The sha256 of each message sync fetched to match archived mail by its bytes, so it never fetches one twice. The search index over them and over the text of archived mail, with the headers of each archived file. The index takes about four times the text it holds: for generated mail, about 70 MiB for the bodies of 30,000 archived messages and 20 MiB for the headers of 50,000; long real mail takes more. The TUI's state on this machine: the scope switch, the folder you last used in each account, All Inboxes or the saved view you left it in, and Explorer's mode and place in each folder, in All Inboxes and in each saved view, as you left them. SQLite, in WAL mode |
 | `bodies/` | The On Demand cache: each message the reader fetched from a server, one file each, named by a hash, readable by you alone. The least recently read go first once it holds `body_cache_mb` (500 MB by default). It is never a vault copy: mail only here is server only |
 | `locks/<account>.lock` | One empty file per account, which a running sync locks so that no second sync of that account starts |
 | `locks/vault-<id>.lock` | One empty file per vault, which `archive`, `doctor` and `rebuild-index` lock while they run |

@@ -5,6 +5,15 @@ its own (:func:`mail_archive.core.listing.page`): the server's rows the scope sh
 the vault copies the server has no present copy of. It groups them and changes nothing: a group
 is a view over ``cache.db`` and ``vault.db``, which makes no mailbox and moves no file.
 
+**All Inboxes and a view (#163).** What it browses is what the List reads
+(:data:`~mail_archive.core.listing.Listed`): a folder; folders listed as one, as All Inboxes,
+whose sides are each folder's; or a view's mail (:class:`~mail_archive.core.listing.Matching`),
+whose sides are its search's own conditions. A level reads them through the same statements,
+side by side, and adds each group's counts up across them, so no reader is a view's alone. A
+date or a sender is one group across the accounts; a conversation is its account's (#10), so in
+either of the two each says its account (:attr:`Group.account`), which is all that can tell two
+of the same subject apart.
+
 **Modes** (:class:`Mode`):
 
 - **Date**: years, then months, then, with ``days``, days, by INTERNALDATE in the local time zone
@@ -68,22 +77,28 @@ from mail_archive.core.listing import (
     SERVER_ADDRESS_ALONE,
     SERVER_NAME_ALONE,
     SERVER_SUBJECT_ALONE,
+    VAULT,
     VAULT_ADDRESS_ALONE,
     VAULT_FROM_ADDRESS,
     VAULT_FROM_NAME,
     VAULT_SHOWN_JOINS,
     VAULT_SUBJECT,
+    Listed,
+    Matching,
     Scope,
     Source,
+    Unified,
     Within,
+    _listed_sides,
     _server_side,
     _server_view,
     _Side,
     _sides,
     _vault_side,
     _vault_view,
+    kept_to,
 )
-from mail_archive.core.listing import server_ids as _folder_server_ids
+from mail_archive.core.listing import server_rows as _listed_server_rows
 from mail_archive.core.search import _day_start
 from mail_archive.core.state import (
     SERVER_IN_VAULT,
@@ -164,6 +179,11 @@ class Group:
         leaf: Whether it holds messages rather than groups.
         name: For an address, the sender's name its newest message gives, or None. Untrusted.
         newest: Its newest message's INTERNALDATE, in Unix seconds, or None.
+        account: In what spans accounts, as All Inboxes and a view's mail do (#163), the
+            account of a conversation, whose messages are all its, since a thread is its
+            account's: two conversations with the same subject can differ by it alone. None
+            for a group of a folder's, and for one of dates or senders, which counts every
+            account's mail.
     """
 
     path: tuple[str, ...]
@@ -172,6 +192,7 @@ class Group:
     leaf: bool
     name: str | None = None
     newest: int | None = None
+    account: str | None = None
 
     @property
     def key(self) -> str:
@@ -379,20 +400,9 @@ def within(mode: Mode, path: Sequence[str], *, tz: tzinfo | None = None) -> With
             return Within("0", "v.id = :within_row", row)
 
 
-def _both(first: Within | None, second: Within | None) -> Within | None:
-    """Rows that meet both of two conditions."""
-    if first is None or second is None:
-        return first or second
-    return Within(
-        f"({first.server}) AND ({second.server})",
-        f"({first.vault}) AND ({second.vault})",
-        first.params + second.params,
-    )
-
-
-def _within_source(source: Source, mode: Mode, path: Sequence[str], tz: tzinfo | None) -> Source:
-    """The folder kept to a group's rows; the folder itself for the top."""
-    return replace(source, within=_both(source.within, within(mode, path, tz=tz)))
+def _within_source(source: Listed, mode: Mode, path: Sequence[str], tz: tzinfo | None) -> Listed:
+    """What a level reads kept to a group's rows; all of it for the top."""
+    return kept_to(source, within(mode, path, tz=tz))
 
 
 # --- Counting ---------------------------------------------------------------------------------
@@ -450,9 +460,13 @@ def _span(cache: sqlite3.Connection, side: _Side) -> tuple[int, int] | None:
         The two, or None when the side lists no row with a date.
     """
     found = []
+    column = _date_column(side)
     for which in ("min", "max"):
+        # IS NOT NULL changes nothing in what min() and max() give, and lets a view's side read
+        # its end of the vault's index by date, which holds dated copies alone (#163).
         (moment,) = cache.execute(
-            f"SELECT {which}({_date_column(side)}) FROM {side.rows} WHERE {side.where}",  # noqa: S608
+            f"SELECT {which}({column}) FROM {side.rows} "  # noqa: S608 - constants
+            f"WHERE {side.where} AND {column} IS NOT NULL",
             side.params,
         ).fetchone()
         if moment is None:  # None from one end, so none from the other: it isn't read.
@@ -574,7 +588,8 @@ def _by_address(
     if side.kind == SERVER:
         address, name, rows = SERVER_ADDRESS_ALONE, SERVER_NAME_ALONE, side.rows
     else:
-        address, name, rows = VAULT_FROM_ADDRESS, VAULT_FROM_NAME, _VAULT_SHOWN_ROWS
+        address, name = VAULT_FROM_ADDRESS, VAULT_FROM_NAME
+        rows = _VAULT_SHOWN_ROWS if side.shown is None else side.shown
     statement = f"""
         SELECT coalesce({address}, '') AS explorer_key, count(*), {_sums(side)},
             max({_date_column(side)}), {name}
@@ -586,22 +601,24 @@ def _by_address(
 
 
 def _level_sides(
-    source: Source, scope: Scope, mode: Mode, parent: Sequence[str], tz: tzinfo | None
+    source: Listed, scope: Scope, mode: Mode, parent: Sequence[str], tz: tzinfo | None
 ) -> list[_Side]:
-    """The sides a level reads: the folder's in the scope, kept to the parent group's rows."""
-    return _sides(_within_source(source, mode, parent, tz), scope)
+    """The sides a level reads: the folder's in the scope, each folder's of a unified list, or
+    a view's mail's, kept to the parent group's rows."""
+    return _listed_sides(_within_source(source, mode, parent, tz), scope, conversations=False)
 
 
 def _whole(
     cache: sqlite3.Connection,
-    source: Source,
+    source: Listed,
     scope: Scope,
     mode: Mode,
     parent: tuple[str, ...],
     days: bool,
     tz: tzinfo | None,
 ) -> tuple[list[Group], dict[str, int]]:
-    """Count every group of a level of dates or senders, each with all its counts.
+    """Count every group of a level of dates or senders, each with all its counts: of a
+    folder, of folders listed as one, whose sides add up, or of a view's mail (#163).
 
     A sender's domain is counted from the addresses under it, which a statement per side counts
     once each: what follows an address's last ``@`` costs less worked out once per address than
@@ -621,11 +638,14 @@ def _whole(
         if mode is Mode.DATE:
             # The years run between the first and last dates of the rows the sides list, and
             # each side counts only those its own rows' dates reach (#162).
-            spans = {side.kind: _span(cache, side) for side in sides} if not parent else {}
-            buckets = _buckets(spans.values(), parent, days, tz)
-            for side in sides:
-                own = buckets if parent else [b for b in buckets if _reaches(spans[side.kind], b)]
-                (server if side.kind == SERVER else vault).update(_by_date(cache, side, own))
+            spans = [_span(cache, side) for side in sides] if not parent else []
+            buckets = _buckets(spans, parent, days, tz)
+            for number, side in enumerate(sides):
+                own = buckets if parent else [b for b in buckets if _reaches(spans[number], b)]
+                counted = server if side.kind == SERVER else vault
+                for key, (rows, unread, copies) in _by_date(cache, side, own).items():
+                    held = counted.get(key, (0, 0, 0))
+                    counted[key] = (held[0] + rows, held[1] + unread, held[2] + copies)
             order = {bucket.key: number for number, bucket in enumerate(buckets)}
         else:
             for side in sides:
@@ -1020,6 +1040,170 @@ def _conversation_counts(
 
 
 def _conversations(
+    cache: sqlite3.Connection, source: Listed, scope: Scope, after: Group | None, limit: int | None
+) -> Page:
+    """Read a page of conversations, after a group: a folder's, those of folders listed as
+    one, or those in a view's mail (#163)."""
+    if isinstance(source, Unified):
+        return _unified_conversations(cache, source, scope, after, limit)
+    if isinstance(source, Matching):
+        return _matching_conversations(cache, source, scope, after, limit)
+    return _folder_conversations(cache, source, scope, after, limit)
+
+
+def _unified_conversations(
+    cache: sqlite3.Connection,
+    unified: Unified,
+    scope: Scope,
+    after: Group | None,
+    limit: int | None,
+) -> Page:
+    """Read a page of the conversations of folders listed as one, such as All Inboxes (#163):
+    each folder's after the group, as on its own, merged in the level's order. A conversation
+    stays in its account (#10), and each account has one folder here at most, so no two
+    folders share one, and each says its account."""
+    found: list[Group] = []
+    more = False
+    with read_transaction(cache):
+        for source in unified.sources:
+            page = _folder_conversations(cache, source, scope, after, limit)
+            found += [replace(group, account=source.account) for group in page.groups]
+            more = more or page.more
+    found.sort(key=lambda group: _order(Mode.CONVERSATION, group, {}))
+    if limit is None or len(found) <= limit:
+        return Page(tuple(found), more)
+    return Page(tuple(found[:limit]), True)
+
+
+def _matching_conversations(
+    cache: sqlite3.Connection,
+    matching: Matching,
+    scope: Scope,
+    after: Group | None,
+    limit: int | None,
+) -> Page:
+    """Read a page of the conversations in a view's mail (#163), after a group: each at its
+    newest row there, on either side, as a folder's is (:func:`_first_of_each`), its key and
+    order a folder's, labeled by that row's subject, and with the account its thread is in.
+
+    A view's mail spans every folder, which no index by thread covers, so each read finds every
+    row's conversation, which costs about as much as a row each, then counts and labels only
+    the page's, from their rows alone. A retired account's copies are each a conversation of
+    their own, as in its folders (D7).
+    """
+    edge = None if after is None else (after.newest, after.key)
+    retired = json.dumps(list(matching.retired))
+    first: dict[str, tuple[tuple[bool, int, int, int], int, int | None, int, str]] = {}
+    members: dict[str, list[tuple[int, int]]] = {}
+    with read_transaction(cache):
+        sides = _sides(matching, scope)
+        for side in sides:
+            statement, params = _every_row(side), {**side.params, "explorer_retired": retired}
+            for date, key, row_id, account in cache.execute(statement, params):
+                rank = (date is None, -(date or 0), side.kind, -row_id)
+                held = first.get(key)
+                if held is None or rank < held[0]:
+                    first[key] = (rank, side.kind, date, row_id, account)
+                members.setdefault(key, []).append((side.kind, row_id))
+        found = sorted(first.items(), key=lambda each: _place((each[1][2], each[0])))
+        if edge is not None:
+            found = [each for each in found if _place((each[1][2], each[0])) > _place(edge)]
+        shown = found if limit is None else found[:limit]
+        labels = _subjects(cache, [(kind, row_id) for _, (_, kind, _, row_id, _) in shown])
+        counts = _counted(cache, sides, {key: members[key] for key, _ in shown}, retired)
+    groups = tuple(
+        Group(
+            (key,),
+            _label(Mode.CONVERSATION, (key,), labels.get((kind, row_id))),
+            counts.get(key, Counts()),
+            True,
+            newest=date,
+            account=account,
+        )
+        for key, (_, kind, date, row_id, account) in shown
+    )
+    return Page(groups, len(found) > len(shown))
+
+
+def _matching_key(side: _Side) -> str:
+    """Build a view's row's conversation key: its thread's, or its own without one; a retired
+    account's copy's own, always (D7). Over a vault row, with its thread ``vt``."""
+    if side.kind == SERVER:
+        return "coalesce('t' || s.thread, 's' || s.id)"
+    alone = "v.account IN (SELECT value FROM json_each(:explorer_retired))"
+    return f"(CASE WHEN {alone} THEN 'v' || v.id ELSE coalesce('t' || vt.value, 'v' || v.id) END)"
+
+
+def _threaded(side: _Side) -> str:
+    """A side's FROM clause, a vault row's thread joined last, once for each row (#160)."""
+    return side.rows if side.kind == SERVER else f"{side.rows} CROSS JOIN {VAULT_THREAD_TABLE} vt"
+
+
+def _every_row(side: _Side) -> str:
+    """Build the statement that reads each of a view's side's rows: its INTERNALDATE, its
+    conversation's key, its id and its account."""
+    a = side.alias
+    return (
+        f"SELECT {a}.internal_date, {_matching_key(side)}, {a}.id, {a}.account "  # noqa: S608
+        f"FROM {_threaded(side)} WHERE {side.where}"
+    )
+
+
+def _subjects(
+    cache: sqlite3.Connection, rows: Sequence[tuple[int, int]]
+) -> dict[tuple[int, int], str | None]:
+    """Read some rows' subjects, as the List shows them, by each row's kind and id."""
+    found: dict[tuple[int, int], str | None] = {}
+    for kind, column, rows_from in (
+        (SERVER, SERVER_SUBJECT_ALONE, "server_messages s"),
+        (VAULT, VAULT_SUBJECT, _VAULT_SHOWN_ROWS),
+    ):
+        ids = [row_id for each, row_id in rows if each == kind]
+        if not ids:
+            continue
+        alias = "s" if kind == SERVER else "v"
+        statement = (
+            f"SELECT {alias}.id, {column} FROM {rows_from} "  # noqa: S608 - constants
+            f"WHERE {alias}.id IN (SELECT value FROM json_each(?))"
+        )
+        for row_id, subject in cache.execute(statement, (json.dumps(ids),)):
+            found[kind, row_id] = subject
+    return found
+
+
+def _counted(
+    cache: sqlite3.Connection,
+    sides: Sequence[_Side],
+    members: dict[str, list[tuple[int, int]]],
+    retired: str,
+) -> dict[str, Counts]:
+    """Count some conversations of a view's mail from their rows alone, each side's by their
+    ids, as a folder's are counted (:func:`_sums`)."""
+    found: dict[str, list[int]] = {}
+    for side in sides:
+        ids = [row_id for rows in members.values() for kind, row_id in rows if kind == side.kind]
+        if not ids:
+            continue
+        a = side.alias
+        statement = (
+            f"SELECT {_matching_key(side)}, count(*), {_sums(side)} "  # noqa: S608 - constants
+            f"FROM {_threaded(side)} WHERE {side.where} AND {a}.id IN {_IDS} GROUP BY 1"
+        )
+        params = {
+            **side.params,
+            "explorer_seen": _SEEN,
+            "explorer_ids": json.dumps(ids),
+            "explorer_retired": retired,
+        }
+        for key, rows, unread, copies in cache.execute(statement, params):
+            counts = found.setdefault(key, [0, 0, 0, 0])
+            counts[0 if side.kind == SERVER else 1] += rows
+            counts[2] += unread
+            counts[3] += copies
+    return {key: Counts(*counts) for key, counts in found.items()}
+
+
+def _folder_conversations(
     cache: sqlite3.Connection, source: Source, scope: Scope, after: Group | None, limit: int | None
 ) -> Page:
     """Read a page of a folder's conversations, after a group: each side's walk, merged in the
@@ -1070,7 +1254,7 @@ def _conversations(
 
 def page(
     cache: sqlite3.Connection,
-    source: Source,
+    source: Listed,
     scope: Scope,
     mode: Mode,
     parent: Sequence[str] = (),
@@ -1084,7 +1268,8 @@ def page(
 
     Args:
         cache: The header cache, with ``vault.db`` attached.
-        source: The folder.
+        source: The folder; or folders listed as one, as All Inboxes, or a view's mail
+            (#163), whose groups are counted across their folders and accounts.
         scope: Which of its rows, as the List shows them.
         mode: How to group them.
         parent: The group whose groups to read; empty for the top level.
@@ -1114,7 +1299,7 @@ def page(
 
 def groups(
     cache: sqlite3.Connection,
-    source: Source,
+    source: Listed,
     scope: Scope,
     mode: Mode,
     parent: Sequence[str] = (),
@@ -1127,7 +1312,7 @@ def groups(
 
     Args:
         cache: The header cache, with ``vault.db`` attached.
-        source: The folder.
+        source: The folder, folders listed as one, or a view's mail.
         scope: Which of its rows, as the List shows them.
         mode: How to group them.
         parent: The group whose groups to read; empty for the top level.
@@ -1155,15 +1340,33 @@ def server_ids(
     Returns:
         The ``server_messages`` ids, each once, oldest row first.
     """
-    if scope is Scope.VAULT:
-        return []
-    found: set[int] = set()
+    found = server_rows(cache, source, scope, chosen)
+    return sorted({row for rows in found.values() for row in rows})
+
+
+def server_rows(
+    cache: sqlite3.Connection, source: Listed, scope: Scope, chosen: Iterable[Within]
+) -> dict[str, list[int]]:
+    """Read the server rows of some groups by account, for archiving them (``e``): the
+    server's rows the List lists in each, in the scope; of a folder, of each folder of a
+    unified list, or of a view's mail (#163), whose groups span accounts. The Vault scope lists
+    none.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached.
+        source: The folder, folders listed as one, or a view's mail.
+        scope: Which of its rows.
+        chosen: The groups' rows (:func:`within`).
+
+    Returns:
+        Each account's ``server_messages`` ids, each once, oldest row first.
+    """
+    found: dict[str, set[int]] = {}
     with read_transaction(cache):
         for each in chosen:
-            found.update(
-                _folder_server_ids(cache, replace(source, within=_both(source.within, each)))
-            )
-    return sorted(found)
+            for account, rows in _listed_server_rows(cache, kept_to(source, each), scope).items():
+                found.setdefault(account, set()).update(rows)
+    return {account: sorted(rows) for account, rows in found.items()}
 
 
 def _label(mode: Mode, path: tuple[str, ...], label: str | None) -> str:

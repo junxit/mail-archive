@@ -511,8 +511,9 @@ async def test_esc_or_explorer_from_a_view_leaves_the_tui_where_it_goes_back_to(
     demo_mailbox: DemoMailbox,
 ) -> None:
     """Esc from a view gives back the folder or All Inboxes under it, which is then where the
-    TUI is left; so does v, which shows the folder in Explorer. Started in a view opened over a
-    folder, kept as #132's release kept it, Esc gives back that folder, the last."""
+    TUI is left. Started in a view opened over a folder, kept as #132's release kept it, Esc
+    gives back that folder, the last. v browses the view itself in Explorer (#163), which is
+    still where the TUI is left, and Esc there gives back the folder too."""
     app = app_on(demo_mailbox)
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot)
@@ -558,13 +559,18 @@ async def test_esc_or_explorer_from_a_view_leaves_the_tui_where_it_goes_back_to(
         assert dict(kept(demo_mailbox))["left_in"] == f"view:{starred}"
         await pilot.press("v")
         await settle(pilot)
-        assert again._view_shown() is None and again._exploring()
+        view = again._view_shown()
+        assert view is not None and view.id == starred and again._exploring()
+        assert dict(kept(demo_mailbox))["left_in"] == f"view:{starred}"
+        await pilot.press("escape")
+        await settle(pilot)
+        assert again._view_shown() is None and folder_open(again) == ("work", "Sent")
     assert "left_in" not in dict(kept(demo_mailbox))
 
     third = app_on(demo_mailbox)
     async with third.run_test(size=SIZE) as pilot:
         await settle(pilot)
-        assert folder_open(third) == ("work", "Sent") and third._exploring()
+        assert folder_open(third) == ("work", "Sent") and not third._exploring()
 
 
 async def test_a_view_changed_since_opens_as_it_is_now_and_one_deleted_the_last_folder(

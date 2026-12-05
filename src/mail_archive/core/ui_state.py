@@ -5,8 +5,9 @@ folder of each account (#12), ``last_folder:<account id>``, and the account last
 ``last_account``, whose folder the TUI opens in; All Inboxes or a saved view, when the TUI was
 left in either (#132), and All Inboxes under a view opened over them (#225), ``left_in``, which
 opening a folder takes away; Explorer's mode and position in each folder (#11),
-``explorer:<account id>:<folder>``, as JSON (:class:`~mail_archive.core.explorer.Position`);
-and, as later tickets add them, pane sizes.
+``explorer:<account id>:<folder>``, as JSON (:class:`~mail_archive.core.explorer.Position`),
+and in All Inboxes and each saved view (#163), ``explorer_in:all_inboxes`` and
+``explorer_in:view:<id>``; and, as later tickets add them, pane sizes.
 Each entry is a key and a text value, one row per key (cache migration 0006).
 
 Losing it is harmless, as ``cache.db`` is disposable (D8): an entry that is missing, or holds a
@@ -62,6 +63,15 @@ type Left = str | int | tuple[int, str]
 #: Before an account's id, a colon and a folder's name, the key of Explorer's position in that
 #: folder. Account ids hold no colon (D7), so the first after this names the folder.
 EXPLORER = "explorer:"
+
+#: Before All Inboxes or a saved view, named as :data:`LEFT_IN` names them, the key of
+#: Explorer's position there (#163): ``explorer_in:all_inboxes``, or ``explorer_in:view:3``, a
+#: view by its id alone. No key of a folder's begins so.
+EXPLORER_IN = "explorer_in:"
+
+#: Where Explorer is kept other than in a folder (#163): All Inboxes, as :data:`ALL_INBOXES`, or a
+#: saved view, by its id.
+type ExplorerPlace = str | int
 
 
 def get(cache: sqlite3.Connection, key: str) -> str | None:
@@ -200,15 +210,22 @@ def left_in(cache: sqlite3.Connection) -> Left | None:
     digits, over, under = value.removeprefix(VIEW).partition(OVER)
     if over and under != ALL_INBOXES:
         return None
+    view = _view_id(digits)
+    if view is None:
+        return None
+    return (view, ALL_INBOXES) if over else view
+
+
+def _view_id(digits: str) -> int | None:
+    """Read a view's id as this app writes it: plain digits, from 1; None for anything else."""
     try:
         view = int(digits)
     except ValueError:
         return None
-    # int() also takes signs, spaces, underscores and other scripts' digits; a view's id is
-    # written as plain digits, from 1.
+    # int() also takes signs, spaces, underscores and other scripts' digits.
     if view <= 0 or str(view) != digits:
         return None
-    return (view, ALL_INBOXES) if over else view
+    return view
 
 
 def keep_left_in(cache: sqlite3.Connection, left: Left | None) -> None:
@@ -275,3 +292,45 @@ def keep_explorer(cache: sqlite3.Connection, account: str, folder: str, position
         sqlite3.Error: If it can't be written.
     """
     put(cache, f"{EXPLORER}{account}:{folder}", position.dumps())
+
+
+def explorer_places(cache: sqlite3.Connection) -> dict[ExplorerPlace, Position]:
+    """Read where Explorer was left in All Inboxes and in each saved view (#163).
+
+    Args:
+        cache: A connection to ``cache.db``.
+
+    Returns:
+        Each one's position: All Inboxes' by :data:`ALL_INBOXES`, and a view's by its id. One
+        that can't be read reads as the default, the List; a key this app doesn't write is
+        passed over, and a view gone since is the caller's to pass over.
+
+    Raises:
+        sqlite3.Error: If the table can't be read.
+    """
+    found: dict[ExplorerPlace, Position] = {}
+    for key, value in cache.execute(
+        "SELECT key, value FROM ui_state WHERE substr(key, 1, ?) = ?",
+        (len(EXPLORER_IN), EXPLORER_IN),
+    ):
+        place = key.removeprefix(EXPLORER_IN)
+        if place == ALL_INBOXES:
+            found[ALL_INBOXES] = Position.loads(value)
+        elif place.startswith(VIEW) and (view := _view_id(place.removeprefix(VIEW))) is not None:
+            found[view] = Position.loads(value)
+    return found
+
+
+def keep_explorer_in(cache: sqlite3.Connection, place: ExplorerPlace, position: Position) -> None:
+    """Keep where Explorer is in All Inboxes or a saved view, for the next launch (#163).
+
+    Args:
+        cache: A connection to ``cache.db``, in autocommit mode.
+        place: :data:`ALL_INBOXES`, or the view's id.
+        position: The position.
+
+    Raises:
+        sqlite3.Error: If it can't be written.
+    """
+    named = ALL_INBOXES if place == ALL_INBOXES else f"{VIEW}{place}"
+    put(cache, f"{EXPLORER_IN}{named}", position.dumps())
