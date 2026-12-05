@@ -2003,7 +2003,10 @@ class WritableImapSession(ReadOnlyImapSession):
             if uidvalidity is not None and found.uidvalidity != uidvalidity:
                 return None  # The destination was renumbered: the UIDs read so far are void.
             uidvalidity = found.uidvalidity
-            mapped.update({uid: new for uid, new in found.uids.items() if uid in set(batch)})
+            # Made once a batch: made for each UID the reply names, a run of consecutive UIDs,
+            # which is one batch however long it is, took time growing with its square (#231).
+            asked = set(batch)
+            mapped.update({uid: new for uid, new in found.uids.items() if uid in asked})
         if uidvalidity is None or not mapped:
             return None
         return CopiedUids(uidvalidity, mapped)
