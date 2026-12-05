@@ -211,7 +211,7 @@ from mail_archive.tui.widgets.sidebar import (
     all_inboxes,
 )
 from mail_archive.tui.widgets.status_bar import StatusBar
-from mail_archive.tui.work import Job, JobEnded, JobNote, JobProgress, Reporter, run_body
+from mail_archive.tui.work import Job, JobEnded, JobNote, JobProgress, Reporter, later, run_body
 
 logger = logging.getLogger(__name__)
 
@@ -536,7 +536,7 @@ class MailArchiveApp(App[None]):
         self.run_worker(
             self.data.serve, thread=True, name="mail-data", group="data", exit_on_error=False
         )
-        self.run_worker(self._start(), name="start", group="start", exit_on_error=False)
+        self.run_worker(self._start, name="start", group="start", exit_on_error=False)
 
     def on_unmount(self) -> None:
         """Stop the jobs, at their next step, and the data thread, so that nothing keeps the
@@ -827,7 +827,7 @@ class MailArchiveApp(App[None]):
         self.query_one(MessageList).show(folder.source, self.scope, cursor=cursor)
         self.query_one(ListHeader).show(None)
         self.run_worker(
-            self._read_header(folder), group="header", exclusive=True, exit_on_error=False
+            later(self._read_header, folder), group="header", exclusive=True, exit_on_error=False
         )
 
     def _keep_folder(self, folder: Folder) -> None:
@@ -847,7 +847,7 @@ class MailArchiveApp(App[None]):
             except Exception as error:
                 logger.warning("the folder couldn't be kept: %s", type(error).__name__)
 
-        self.run_worker(keep(), group="ui-state", exit_on_error=False)
+        self.run_worker(keep, group="ui-state", exit_on_error=False)
 
     def _keep_left(self, left: ui_state.Left | None) -> None:
         """Keep where the app is left, when that isn't a folder (#132), here at once and in
@@ -870,7 +870,7 @@ class MailArchiveApp(App[None]):
             except Exception as error:
                 logger.warning("where the app is left couldn't be kept: %s", type(error).__name__)
 
-        self.run_worker(keep(), group="ui-state", exit_on_error=False)
+        self.run_worker(keep, group="ui-state", exit_on_error=False)
 
     def _title(self, folder: Folder | AllInboxes) -> None:
         """Name a folder and its account above the list, and say so of a retired one (D7)."""
@@ -913,7 +913,7 @@ class MailArchiveApp(App[None]):
         self.query_one(ScopeSwitch).scope = scope
         if self.folder is not None and self._search is None and not self._explore():
             self.query_one(MessageList).show(self.folder.source, scope)
-        self.run_worker(self._keep_scope(scope), group="ui-state", exit_on_error=False)
+        self.run_worker(later(self._keep_scope, scope), group="ui-state", exit_on_error=False)
 
     async def _saved_scope(self) -> Scope:
         """Read the scope the app was left in, on the data thread (D6).
@@ -1025,7 +1025,7 @@ class MailArchiveApp(App[None]):
         if event.row is not None and event.row.messages > 1:
             reader.show_conversation(event.row, self._folder_label(event.row))
             self.run_worker(
-                self._open_conversation(event.row),
+                later(self._open_conversation, event.row),
                 group="opening",
                 exclusive=True,
                 exit_on_error=False,
@@ -1034,10 +1034,16 @@ class MailArchiveApp(App[None]):
         reader.show(event.row, None, self._folder_label(event.row))
         if event.row is not None:
             self.run_worker(
-                self._read_details(event.row), group="reader", exclusive=True, exit_on_error=False
+                later(self._read_details, event.row),
+                group="reader",
+                exclusive=True,
+                exit_on_error=False,
             )
             self.run_worker(
-                self._open_message(event.row), group="opening", exclusive=True, exit_on_error=False
+                later(self._open_message, event.row),
+                group="opening",
+                exclusive=True,
+                exit_on_error=False,
             )
 
     async def _open_message(self, row: Row) -> None:
@@ -1513,7 +1519,7 @@ class MailArchiveApp(App[None]):
             self.notify(why or "", markup=False)
             return
         self.run_worker(
-            self._ask_removal(row), group="removal", exclusive=True, exit_on_error=False
+            later(self._ask_removal, row), group="removal", exclusive=True, exit_on_error=False
         )
 
     async def _ask_removal(self, row: Row) -> None:
@@ -1562,7 +1568,7 @@ class MailArchiveApp(App[None]):
         (:mod:`~mail_archive.tui.screens.bin`, #128)."""
         if self._open_screen(BinScreen) is not None:
             return
-        self.run_worker(self._open_bin(), group="bin-read", exclusive=True, exit_on_error=False)
+        self.run_worker(self._open_bin, group="bin-read", exclusive=True, exit_on_error=False)
 
     async def _open_bin(self) -> None:
         """Read what the vault bin holds, then show it."""
@@ -2114,13 +2120,13 @@ class MailArchiveApp(App[None]):
             bin_screen = self._open_screen(BinScreen)
             if bin_screen is not None:
                 self.run_worker(
-                    self._show_bin_again(bin_screen),
+                    later(self._show_bin_again, bin_screen),
                     group="bin-read",
                     exclusive=True,
                     exit_on_error=False,
                 )
         if job.kind == "index":
-            self.run_worker(self._refresh_if_changed(), group="indexed", exit_on_error=False)
+            self.run_worker(self._refresh_if_changed, group="indexed", exit_on_error=False)
         elif job.kind not in _NOT_MAIL:
             self.refresh_mail()
         if self.live is not None:
@@ -2153,10 +2159,8 @@ class MailArchiveApp(App[None]):
         row = reader.row
         if row is None or not reader.forget_refused(account):
             return
-        opening = (
-            self._open_conversation(row) if reader.in_conversation else self._open_message(row)
-        )
-        self.run_worker(opening, group="opening", exclusive=True, exit_on_error=False)
+        opening = self._open_conversation if reader.in_conversation else self._open_message
+        self.run_worker(later(opening, row), group="opening", exclusive=True, exit_on_error=False)
 
     def _open_again_if_over(self, result: Loaded | Problem | None) -> None:
         """Open again what the reader was just given, if it is a refusal of its account's login
@@ -2402,7 +2406,10 @@ class MailArchiveApp(App[None]):
     def _run_search(self, search: _Search, *, keep: bool) -> None:
         """Run a search on the data thread."""
         self.run_worker(
-            self._read_search(search, keep), group="search", exclusive=True, exit_on_error=False
+            later(self._read_search, search, keep),
+            group="search",
+            exclusive=True,
+            exit_on_error=False,
         )
 
     async def _read_search(self, search: _Search, keep: bool) -> None:
@@ -2846,7 +2853,7 @@ class MailArchiveApp(App[None]):
         """Look for writes by other connections, unless a look is under way."""
         if not self._polling:
             self._polling = True
-            self.run_worker(self._look(), group="poll", exit_on_error=False)
+            self.run_worker(self._look, group="poll", exit_on_error=False)
 
     async def _look(self) -> None:
         """Ask the data thread whether either database changed, and read again if so."""
@@ -2878,7 +2885,7 @@ class MailArchiveApp(App[None]):
         """Read again what the screen shows: the sidebar's folders and counts, the folder's
         header and the rows in view, or the search, keeping the cursor on its message; and the
         conversation the reader shows, whose messages the rows in view don't say."""
-        self.run_worker(self._refresh(), group="refresh", exclusive=True, exit_on_error=False)
+        self.run_worker(self._refresh, group="refresh", exclusive=True, exit_on_error=False)
 
     def _reread_conversation(self) -> None:
         """Read the conversation the reader shows again, if it shows one.
@@ -2893,7 +2900,10 @@ class MailArchiveApp(App[None]):
         row = self.query_one(ReaderPane).row
         if row is not None and row.messages > 1:
             self.run_worker(
-                self._open_conversation(row), group="opening", exclusive=True, exit_on_error=False
+                later(self._open_conversation, row),
+                group="opening",
+                exclusive=True,
+                exit_on_error=False,
             )
 
     async def _refresh(self) -> None:
@@ -2948,7 +2958,10 @@ class MailArchiveApp(App[None]):
         elif self.folder is not None and self.folder.source is not None:
             self.query_one(MessageList).reload(self.folder.source)
             self.run_worker(
-                self._read_header(self.folder), group="header", exclusive=True, exit_on_error=False
+                later(self._read_header, self.folder),
+                group="header",
+                exclusive=True,
+                exit_on_error=False,
             )
         else:
             first = self._first_folder()
