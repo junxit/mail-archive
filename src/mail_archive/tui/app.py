@@ -1628,15 +1628,20 @@ class MailArchiveApp(App[None]):
             self._remove(removal, True)
 
     def _remove(self, removal: removing.Removal | removing.Removals, yes: bool | None) -> None:
-        """Remove what was confirmed, as a job; once the list's selection is, it is cleared, as
-        ``e`` clears it (#129)."""
+        """Remove what was confirmed, as a job. Once the list's selection is, it is cleared, as
+        ``e`` clears it (#129); any other removal deselects what it takes, its messages and
+        their vault rows, whose ids may be given to other messages once they are gone (#300's
+        review)."""
         if not yes:
             return
         if "remove" in self.jobs:
             self._tell_running("A removal from your vault is running already")
             return
+        messages = self.query_one(MessageList)
         if isinstance(removal, removing.Removals) and removal.conversation is None:
-            self.query_one(MessageList).deselect_all()
+            messages.deselect_all()
+        else:
+            messages.deselect(removing.taken(removal))
         body = partial(removing.remove, backends=self.backends, config=self.config, removal=removal)
         self.start_job(Job("remove", "Removing from your vault"), body)
 

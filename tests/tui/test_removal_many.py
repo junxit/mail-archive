@@ -5,6 +5,7 @@ vault's lock; and a removal that stops partway names what it removed and what it
 
 import errno
 import os
+import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import closing
 from datetime import timedelta
@@ -17,7 +18,7 @@ from mail_archive.backends import Backends
 from mail_archive.core import bin as vault_bin
 from mail_archive.core.db import CACHE, CACHE_FILE, transaction
 from mail_archive.core.db import connect as connect_database
-from mail_archive.core.listing import SERVER, VAULT, Row
+from mail_archive.core.listing import SERVER, VAULT, Row, Scope
 from mail_archive.core.removal import Loss, RemovalPlan, VaultFile, plan_removals
 from mail_archive.core.state import Detail, MessageState, Place, attach_vault
 from mail_archive.core.vault import MARKER, open_vault
@@ -29,6 +30,8 @@ from mail_archive.tui.removing import Removals, last_copies
 from mail_archive.tui.screens.removal import ConfirmLastCopy, ConfirmRemoval, _many
 from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.widgets.reader import ReaderPane
+from mail_archive.tui.widgets.sidebar import Sidebar
+from mail_archive.tui.widgets.status_bar import StatusBar
 from mail_archive.tui.work import Job, Reporter
 from tests.tui.helpers import SIZE, app_on, config_of, settle
 from tests.tui.test_actions import Recorder, notes, until
@@ -40,7 +43,10 @@ from tests.tui.test_removal import (
     in_vault,
     input_output_error,
     moved_to_trash,
+    removed_elsewhere,
     text,
+    to_row,
+    to_scope,
     trashable_rows,
     vault_file_count,
     work_rows,
@@ -414,19 +420,19 @@ def test_a_removal_of_two_files_that_fails_at_the_second_names_both(
     assert severity == "warning"
     assert said == (
         "Removed from your vault only in part: Lunch on Friday. In the vault bin: "
-        f"{first.path}, as entry {entry.id}. Not removed: {second.path}: the vault can't be "
+        f"{first.path}, as entry {entry.id}. Stopped at {second.path}: the vault can't be "
         f"changed: {os.strerror(errno.EIO)}. What went waits in the vault bin for 30 days; g b "
         f"shows the vault bin, and mail-archive bin restore {entry.id} puts it back."
     )
     assert not in_vault(demo_mailbox, first.row) and in_vault(demo_mailbox, second.row)
 
 
-def test_a_file_whose_move_stopped_after_its_rename_is_said_to_be_half_moved(
+def test_a_file_whose_move_stopped_after_its_rename_is_said_to_have_left_the_vault(
     demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An I/O error after the second file's rename, as its directories are flushed, leaves its
-    move half done: the note says so, with its entry, which the next vault bin operation, here
-    ``R`` again, finishes."""
+    move half done, with the file in the vault bin: the note says it left the vault, as which
+    entry, and that the next vault bin operation, here ``R`` again, finishes its move."""
     row, plan = two_files(demo_mailbox)
     first, second = plan.files
     flushes: list[Path] = []
@@ -447,9 +453,9 @@ def test_a_file_whose_move_stopped_after_its_rename_is_said_to_be_half_moved(
     assert severity == "warning"
     assert f"In the vault bin: {first.path}, as entry {done.id}." in said
     assert said.endswith(
-        f"Not removed: {second.path}: the vault can't be changed: {os.strerror(errno.EIO)}; it "
-        f"is half-moved, as vault bin entry {cut.id}, which the next vault bin operation "
-        "finishes or undoes. What went waits in the vault bin for 30 days; g b shows the vault "
+        f"Stopped at {second.path}: the vault can't be changed: {os.strerror(errno.EIO)}; it "
+        f"left the vault for the vault bin, as entry {cut.id}, whose move the next vault bin "
+        "operation finishes. What went waits in the vault bin for 30 days; g b shows the vault "
         f"bin, and mail-archive bin restore {done.id} puts it back."
     )
     # Asked again, R finishes the half-moved file, and says the message is removed (#147).
@@ -520,10 +526,10 @@ def test_a_selection_whose_removal_fails_partway_names_what_it_removed_and_what_
     assert entry.message_row == one.row and severity == "warning"
     assert said == (
         f"Removed from your vault only in part: 1 of 3 files. In the vault bin: {one.path}, as "
-        f"entry {entry.id}. Not removed: {two.path}: the vault can't be changed: "
-        f"{os.strerror(errno.EIO)}; {three.path}, not tried once it stopped. What went waits in "
-        f"the vault bin for 30 days; g b shows the vault bin, and mail-archive bin restore "
-        f"{entry.id} puts it back."
+        f"entry {entry.id}. Stopped at {two.path}: the vault can't be changed: "
+        f"{os.strerror(errno.EIO)}. Not tried: {three.path}. What went waits in the vault bin "
+        f"for 30 days; g b shows the vault bin, and mail-archive bin restore {entry.id} puts it "
+        "back."
     )
     assert in_vault(demo_mailbox, two.row) and in_vault(demo_mailbox, three.row)
 
@@ -546,6 +552,52 @@ def test_a_selection_whose_first_file_fails_removes_nothing_and_says_which(
         )
     ]
     assert entries(demo_mailbox) == []
+
+
+@pytest.mark.parametrize("after", ["its rename", "its record"])
+def test_a_first_file_that_left_the_vault_before_its_move_failed_is_said_to_have(
+    after: str, demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A removal of two messages whose first file's move fails after its rename, as its
+    directories are flushed, or after its entry is recorded, as the entry is read back: the
+    file has left the vault, so the note doesn't say nothing was removed. It says where the file
+    is, and that the other file wasn't tried (review of #300, Low)."""
+    rows = work_rows(demo_mailbox, Place.IN_VAULT)[:2]
+    plans = plans_of(demo_mailbox, [(VAULT, row) for row in rows])
+    first = next(iter(plans.values())).files[0]
+    if after == "its rename":
+        monkeypatch.setattr(vault_bin, "fsync_directory", input_output_error)
+        why = f"the vault can't be changed: {os.strerror(errno.EIO)}"
+    else:
+        reads = []
+        real_read = vault_bin._read
+
+        def read(vault_db: object, entry_id: int) -> object:
+            reads.append(entry_id)
+            if len(reads) == 2:  # The entry read back, once its move has ended.
+                raise sqlite3.OperationalError("disk I/O error")
+            return real_read(vault_db, entry_id)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(vault_bin, "_read", read)
+        why = "a database can't be used: disk I/O error"
+
+    ((said, severity),) = run(demo_mailbox, removals(plans))
+
+    (entry,) = entries(demo_mailbox)
+    assert not in_vault(demo_mailbox, first.row)
+    assert not (demo_mailbox.vault_root / first.path).exists()
+    assert (demo_mailbox.vault_root / entry.location).is_file()
+    went = (
+        f"it left the vault for the vault bin, as entry {entry.id}, whose move the next vault "
+        "bin operation finishes"
+        if after == "its rename"
+        else f"it went to the vault bin all the same, as entry {entry.id}"
+    )
+    assert (said, severity) == (
+        f"Can't remove them from your vault: {first.path}: {why}; {went}. The other file "
+        "wasn't tried.",
+        "error",
+    )
 
 
 def test_a_removal_asked_to_stop_starts_no_other_message(
@@ -572,7 +624,7 @@ def test_a_removal_asked_to_stop_starts_no_other_message(
     assert entry.message_row == one.row and severity == "warning"
     assert said == (
         "Removed from your vault only in part: 1 of 3 files, as the removal was stopped. In the "
-        f"vault bin: {one.path}, as entry {entry.id}. Not removed: {two.path} and {three.path}. "
+        f"vault bin: {one.path}, as entry {entry.id}. Not tried: {two.path} and {three.path}. "
         f"What went waits in the vault bin for 30 days; mail-archive bin restore {entry.id} "
         "puts it back."
     )
@@ -608,6 +660,111 @@ def test_a_selection_whose_plan_changed_for_the_worse_removes_nothing(
     ]
     assert entries(demo_mailbox) == []
     assert all(in_vault(demo_mailbox, row) for row in rows)
+
+
+def gone_from_server(demo: DemoMailbox, row: int) -> None:
+    """Record in the header cache what a sync finds once another client has expunged a vault
+    row's message: every server copy of it gone."""
+    with closing(open_vault(demo.vault_root).open_db()) as vault_db:
+        (message_id,) = vault_db.execute(
+            "SELECT message_id FROM messages WHERE id = ?", (row,)
+        ).fetchone()
+    with closing(connect_database(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        with transaction(cache):
+            cache.execute(
+                "UPDATE server_messages SET present = 0 WHERE account = 'work' AND message_id = ?",
+                (message_id,),
+            )
+
+
+def after_the_first_move(monkeypatch: pytest.MonkeyPatch, change: Callable[[], None]) -> list[int]:
+    """Make something happen once the job's first file has moved, as a sync's write to the
+    header cache, which takes no vault lock, can land while a removal runs.
+
+    Returns:
+        The ``messages`` rows the job moved, a list that grows as it moves them.
+    """
+    moved: list[int] = []
+    real = vault_bin.remove
+
+    def remove(vault: object, vault_db: object, row: int, **options: object) -> object:
+        made = real(vault, vault_db, row, **options)  # type: ignore[arg-type]
+        moved.append(row)
+        if len(moved) == 1:
+            change()
+        return made
+
+    monkeypatch.setattr(vault_bin, "remove", remove)
+    return moved
+
+
+@pytest.mark.parametrize("elsewhere", ["expunged", "moved to Trash"])
+def test_a_message_whose_plan_changes_while_the_job_runs_stops_it_there(
+    elsewhere: str, demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Three messages asked about once. After the first file moves, a sync finds the third's
+    server copy expunged, or moved to the server's Trash, by another client. Its plan, read
+    again under the vault's lock just before its file moves, now takes what no question said, so
+    the job stops there. The two before it stay in the vault bin, and its note says where it
+    stopped and why (review of #300, High A)."""
+    rows = trashable_rows(demo_mailbox)[:3]
+    plans = plans_of(demo_mailbox, [(VAULT, row) for row in rows])
+    one, two, three = (plan.files[0] for plan in plans.values())
+    change = gone_from_server if elsewhere == "expunged" else moved_to_trash
+    moved = after_the_first_move(monkeypatch, lambda: change(demo_mailbox, rows[2]))
+
+    ((said, severity),) = run(demo_mailbox, removals(plans))
+
+    assert moved == [one.row, two.row]
+    first, second = entries(demo_mailbox)
+    assert in_vault(demo_mailbox, three.row) and severity == "warning"
+    assert said == (
+        f"Removed from your vault only in part: 2 of 3 files. In the vault bin: {one.path}, as "
+        f"entry {first.id}; {two.path}, as entry {second.id}. Stopped at {three.path}: what "
+        "removing its message takes changed since you were asked, as after a sync; ask again for "
+        "what wasn't removed. What went waits in the vault bin for 30 days; g b shows the vault "
+        "bin, and mail-archive bin restore with an entry's id puts that file back."
+    )
+
+
+def test_twins_still_to_go_keep_nothing_when_the_job_reads_a_plan_again(
+    demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A message the server has, then a file and its twin, chosen together while their
+    account's last sweep wasn't complete: each may be the last copy, which the second question
+    said. Once the first message's file has moved, a complete sweep makes them the last copy.
+    Read again before its file moves, with the twin still to go counted as leaving, the file is
+    the last copy: a worse loss than was said yes to, so the job stops there. Counted as
+    keeping it, the twin would let it go, and the job would stop only at the twin (review of
+    #300, High A)."""
+    first = work_rows(demo_mailbox, Place.IN_VAULT)[0]
+    only = work_rows(demo_mailbox, Place.ONLY_COPY)[0]
+    twin = add_twin(demo_mailbox, only)
+    account_swept(demo_mailbox, swept=False)
+    keys = [(VAULT, first), (VAULT, only), (VAULT, twin)]
+    plans = plans_of(demo_mailbox, keys)
+    assert [(plan.loss, plan.kept, plan.asks_twice) for plan in plans.values()] == [
+        (Loss.NONE, False, False),
+        (Loss.UNKNOWN, False, True),
+        (Loss.UNKNOWN, False, True),
+    ]
+    moved = after_the_first_move(monkeypatch, lambda: account_swept(demo_mailbox, swept=True))
+
+    ((said, severity),) = run(demo_mailbox, removals(plans))
+
+    assert moved == [first]
+    assert in_vault(demo_mailbox, only) and in_vault(demo_mailbox, twin)
+    assert severity == "warning"
+    assert said.startswith("Removed from your vault only in part: 1 of 3 files.")
+    assert "what removing its message takes changed since you were asked" in said
+
+
+def account_swept(demo: DemoMailbox, *, swept: bool) -> None:
+    """Mark the work account's last sweep complete, or not, as a sync does: until one is,
+    mail no sweep found reads as server copy unknown, never as only copy (D9)."""
+    with closing(connect_database(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        with transaction(cache):
+            cache.execute("UPDATE accounts SET dirty = ? WHERE id = 'work'", (int(not swept),))
 
 
 def test_a_selection_one_of_whose_server_copies_went_to_trash_asks_again_with_it_counted(
@@ -860,7 +1017,7 @@ def test_many_files_removed_are_named_up_to_five_then_counted(
     made = entries(demo_mailbox)
     assert len(made) == 6
     assert said.startswith("Removed from your vault only in part: 6 of 7 files. In the vault bin:")
-    assert f"; and 1 more, as entries {made[-1].id}. Not removed: " in said
+    assert f"; and 1 more, as entries {made[-1].id}. Stopped at " in said
     assert said.count(", as entry ") == 5
 
 
@@ -915,3 +1072,130 @@ async def test_r_in_the_thread_view_of_one_message_in_the_vault_counts_the_rest(
             "the removal of the one",
         )
     assert vault_rows(talk) == 0
+
+
+# --- What stays selected ----------------------------------------------------------------------
+
+
+def newest_row(demo: DemoMailbox) -> int:
+    """The id of vault.db's newest ``messages`` row, which the next archive's first row takes
+    again once that row is gone: vault.db's ids aren't AUTOINCREMENT."""
+    with closing(open_vault(demo.vault_root).open_db()) as vault_db:
+        return vault_db.execute("SELECT max(id) FROM messages").fetchone()[0]
+
+
+def message_id_of(demo: DemoMailbox, row: int) -> str | None:
+    """A vault row's Message-ID."""
+    with closing(open_vault(demo.vault_root).open_db()) as vault_db:
+        found = vault_db.execute("SELECT message_id FROM messages WHERE id = ?", (row,)).fetchone()
+    return found[0] if found is not None else None
+
+
+async def test_a_message_removed_on_its_own_is_no_longer_selected(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """The newest archived copy and another, selected in the Vault scope; then the newest
+    removed on its own, with R in the reader. Once its removal starts it is no longer selected.
+    An archive of the folder then gives its vault row's id to another message, and R on the
+    selection takes the other copy alone, never that message (review of #300, High B)."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await open_in_sidebar(pilot, app, "work", "INBOX")
+        await pilot.press("l")
+        messages = app.query_one(MessageList)
+        top = newest_row(demo_mailbox)
+        await to_row(pilot, app, lambda row: row.state.place is Place.SERVER_ONLY)
+        await pilot.press("e")  # Its copy becomes vault.db's newest row.
+        await until(pilot, lambda: "archive" not in app.jobs, "the archive of one message")
+        await settle(pilot)
+        newest = newest_row(demo_mailbox)
+        assert newest == top + 1
+        await to_scope(pilot, app, Scope.VAULT)
+        other = await to_row(
+            pilot, app, lambda row: row.id != newest and row.state.place is Place.IN_VAULT
+        )
+        await pilot.press("x")
+        await to_row(pilot, app, lambda row: (row.kind, row.id) == (VAULT, newest))
+        await pilot.press("x")
+        assert messages.selected == {(VAULT, newest), (VAULT, other.id)}
+
+        app.query_one(ReaderPane).focus()
+        await settle(pilot)
+        await pilot.press("R")
+        await asked(pilot, app, ConfirmRemoval)
+        assert "Remove this message from your vault?" in text(app)
+        await pilot.press("enter")
+        await until(
+            pilot,
+            lambda: "remove" not in app.jobs and len(entries(demo_mailbox)) == 1,
+            "the removal of the newest on its own",
+        )
+        await settle(pilot)
+        assert messages.selected == {(VAULT, other.id)}
+
+        app.query_one(Sidebar).focus()
+        await settle(pilot)
+        await pilot.press("e")  # The folder: the first message it saves takes the newest's id.
+        await until(pilot, lambda: "archive" not in app.jobs, "the archive of the folder")
+        await settle(pilot)
+        assert message_id_of(demo_mailbox, newest) is not None  # Given again.
+        assert messages.selected == {(VAULT, other.id)}
+
+        messages.focus()
+        await settle(pilot)
+        await pilot.press("R")
+        await asked(pilot, app, ConfirmRemoval)
+        assert "Remove 1 message from your vault?" in text(app)
+        await pilot.press("enter")
+        await until(
+            pilot,
+            lambda: "remove" not in app.jobs and len(entries(demo_mailbox)) == 2,
+            "the removal of the selection",
+        )
+    assert newest in {entry.message_row for entry in entries(demo_mailbox)}
+    assert message_id_of(demo_mailbox, newest) is not None  # The message given its id stays.
+    assert not in_vault(demo_mailbox, other.id)
+
+
+async def test_the_list_read_again_drops_selected_rows_that_are_gone(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """Two copies selected in the Vault scope, one of which another command then removes from
+    the vault: once the list reads the folder again, as after a job or another process's write,
+    that one is no longer selected, and the other still is (review of #300, High B)."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await open_in_sidebar(pilot, app, "work", "INBOX")
+        await pilot.press("l")
+        await to_scope(pilot, app, Scope.VAULT)
+        gone, kept = await choose(pilot, app, {Place.IN_VAULT: 2})
+        messages = app.query_one(MessageList)
+        assert messages.selected == {(VAULT, gone.id), (VAULT, kept.id)}
+        removed_elsewhere(demo_mailbox, gone.id)
+
+        app.refresh_mail()
+        await settle(pilot)
+
+        assert messages.selected == {(VAULT, kept.id)}
+        assert app.query_one(StatusBar).selected == 1
+
+
+async def test_a_search_read_again_drops_selected_rows_it_no_longer_lists(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """Rows given whole, as a search's, read again with the selection kept: a selected message
+    the rows no longer hold is no longer selected (review of #300, High B)."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await open_in_sidebar(pilot, app, "work", "INBOX")
+        await pilot.press("l")
+        gone, kept = await choose(pilot, app, {Place.IN_VAULT: 2})
+        messages = app.query_one(MessageList)
+
+        messages.show_rows([kept], keep=True)
+        await settle(pilot)
+
+        assert messages.selected == {(kept.kind, kept.id)}

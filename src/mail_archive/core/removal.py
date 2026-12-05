@@ -38,7 +38,9 @@ no other file of the same bytes reads none.
 step. A file that another of them takes leaves with it, so it keeps nothing: two files of the
 same bytes removed together are the last of those bytes in the vault, so neither keeps the
 other's message, and each one's plan asks twice when its state says it is, or may be, the last
-copy.
+copy. A removal that reads one message's plan again, as its job does before each message's
+files move, names the files of the messages still to go (``leaving``), which keep nothing
+either.
 
 Nothing here imports Textual or writes: it reads the header cache with ``vault.db`` attached
 (:func:`~mail_archive.core.state.attach_vault`), and looks on the disk for those other files,
@@ -57,7 +59,7 @@ import json
 import os
 import sqlite3
 import stat
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
@@ -191,7 +193,11 @@ def plan_removal(
 
 
 def plan_removals(
-    cache: sqlite3.Connection, keys: Sequence[tuple[int, int]], vault_root: Path
+    cache: sqlite3.Connection,
+    keys: Sequence[tuple[int, int]],
+    vault_root: Path,
+    *,
+    leaving: Collection[int] = (),
 ) -> dict[tuple[int, int], RemovalPlan | None]:
     """Work out what removing several rows' messages from the vault at once would take (#129).
 
@@ -205,6 +211,9 @@ def plan_removals(
             :data:`~mail_archive.core.listing.VAULT`, and the row.
         vault_root: The directory of the vault whose ``vault.db`` is attached, where another
             file with the same bytes is looked for.
+        leaving: The ``messages`` rows of other files the removal takes too, besides these
+            rows' messages' own, which keep nothing either: as when a removal reads its plans
+            again one message at a time, with the files of the messages after it still to go.
 
     Returns:
         Each row's plan, by its key, each key once, in the order given; None for a row that is
@@ -216,16 +225,15 @@ def plan_removals(
     with read_transaction(cache):
         found = {key: _read(cache, *key) for key in dict.fromkeys(keys)}
         # Every file the removal takes: none of them keeps another's message (#129).
-        leaving = json.dumps(
-            sorted({file.row for each in found.values() if each is not None for file in each.files})
-        )
+        taken = {file.row for each in found.values() if each is not None for file in each.files}
+        going = json.dumps(sorted(taken | set(leaving)))
         twins = {
             key: cache.execute(
                 _TWINS,
                 {
                     "account": each.account,
                     "sha256": json.dumps([file.sha256 for file in each.files]),
-                    "rows": leaving,
+                    "rows": going,
                 },
             ).fetchall()
             for key, each in found.items()
