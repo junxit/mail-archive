@@ -1,0 +1,1 @@
+- Fixed: `R` removes nothing and says to ask again when the message's server copies moved to Trash after its question; the next question says so (#220)

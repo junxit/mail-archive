@@ -11,7 +11,10 @@ or undoes the moves to or from the vault bin that a crash or an error cut short
 (:func:`mail_archive.core.bin.recover`), then reads the plan again, and moves the files to the
 vault bin (:func:`mail_archive.core.bin.remove`) only while it is as confirmed: a sync that took
 the server's copy away meanwhile, or the end of another file's removal, can't make a removal
-confirmed once take what has become the last copy. Nothing changes on a server.
+confirmed once take what has become the last copy. Nor does a removal go ahead once its only
+server copies have gone to the server's Trash since its question, which didn't say so: it
+removes nothing and says to ask again, and the next question says the server empties its Trash
+in time (#220). Nothing changes on a server.
 
 A plan that changed because that recovery finished this message's own removal, which a crash had
 cut short, is the one case where nothing is left to do and the message is removed all the same:
@@ -283,7 +286,17 @@ def _finished(
 
 
 def _worse(now: RemovalPlan, asked: RemovalPlan) -> bool:
-    """Whether a plan read again would lose more than the one the user confirmed."""
+    """Whether a plan read again keeps the job from going ahead on the questions said yes to.
+
+    It does when it takes a second question where the confirmed plan took one, or a second
+    question for a worse :class:`~mail_archive.core.removal.Loss`; and when its only server
+    copies are in the server's Trash where the confirmed plan's weren't, however many questions
+    that one took (#220). A copy in Trash still counts as on the server (D9, invariant 3), so it
+    takes one question, but that question says the server empties its Trash in time, and no
+    question the user said yes to did: the job removes nothing, and the next question says it.
+    """
+    if now.in_trash and not asked.in_trash:
+        return True
     return now.asks_twice and (not asked.asks_twice or now.loss > asked.loss)
 
 
