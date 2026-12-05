@@ -377,6 +377,52 @@ def test_a_login_that_cant_be_made_says_why(server: FakeImapServer) -> None:
     assert not caught.value.offline
 
 
+class Locked(Exception):
+    """A password that can't be had, of a kind the caller names, as the TUI names its
+    ``CredentialError``, which core doesn't import."""
+
+
+def test_a_password_that_cant_be_had_is_said_apart_from_other_failed_logins(
+    server: FakeImapServer,
+) -> None:
+    """An opener that raises one of the errors the foreground connection was told say a
+    password can't be had leaves the fetch Unavailable with no_password set, in the same words
+    as any other error it raises, neither offline nor refused, and keeps no session: the next
+    fetch asks the opener again. Another error isn't one, nor is that one where none is named
+    (#266)."""
+    failures: list[Exception] = [Locked("the keychain is locked"), LookupError("no such account")]
+    asked: list[str] = []
+
+    def open_session(account: str) -> ImapSession:
+        asked.append(account)
+        if failures:
+            raise failures.pop(0)
+        return server.connect()
+
+    foreground = Foreground(open_session, no_password=(Locked,))
+    valid = uidvalidity(server)
+    said = []
+    for _ in range(2):
+        with pytest.raises(Unavailable) as caught:
+            foreground.fetch("work", "INBOX", valid, 1)
+        assert not caught.value.offline and not caught.value.refused
+        said.append((caught.value.no_password, str(caught.value)))
+    assert said == [
+        (True, "can't log in: the keychain is locked"),
+        (False, "can't log in: no such account"),
+    ]
+    assert foreground.fetch("work", "INBOX", valid, 1) == PLAIN
+    assert asked == ["work"] * 3
+    foreground.close()
+
+    def locked(account: str) -> ImapSession:
+        raise Locked("the keychain is locked")
+
+    with pytest.raises(Unavailable, match="can't log in: the keychain is locked") as caught:
+        Foreground(locked).fetch("work", "INBOX", valid, 1)
+    assert not caught.value.no_password
+
+
 def test_a_refused_login_is_unavailable_and_the_next_fetch_asks_again(
     server: FakeImapServer,
 ) -> None:

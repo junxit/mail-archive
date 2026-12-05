@@ -74,7 +74,10 @@ the wait over. The same three things read sooner: a login that tries ``again``,
 :meth:`RefusedLogins.forget_reads`, and the wait running out. The last read is the one that
 answers: one that works ends the wait, and so does one that finds the refused password, which
 starts its own (#152), as a read that fails ends that one's. A read that raises anything else
-is kept nowhere, as before.
+is kept nowhere, as before. Whether the last read raised so, :meth:`RefusedLogins.last_read_failed`
+says from what is kept, reading nothing: the TUI asks before its reader opens again what such
+a read kept from opening, which it opens only once a read has worked since, or the reads were
+forgotten (#266).
 
 **What is kept (D16).** For each account whose login was refused, a digest of the password
 refused, and nothing else of it: HMAC-SHA256, keyed with random bytes that each
@@ -504,6 +507,26 @@ class RefusedLogins:
         with self._lock:
             self._read.clear()
             self._unread.clear()
+
+    def last_read_failed(self, account: str) -> bool:
+        """Whether the last read of an account's password raised one of ``no_password``, as kept
+        for the logins after it (#236): until a read works, whatever its login then meets, or
+        :meth:`forget_reads`. One whose :attr:`reread_after` seconds are over counts until a
+        login, or a question, looks at it, as each does before it reads again: so this says
+        whether the password could be had at the last read (#266).
+
+        It reads nothing, keeps nothing more of the read, and waits for no login, as the TUI
+        asks on its UI thread before its reader opens again what such a read kept from opening:
+        so that, while the password can't be had, nothing reads it more often than before.
+
+        Args:
+            account: The account id.
+
+        Returns:
+            True while such a read is kept.
+        """
+        with self._lock:
+            return account in self._unread
 
     def _read_password(self, account: str, read_password: Callable[[], str]) -> str:
         """Read an account's password, keeping a read that raises one of ``no_password`` as its

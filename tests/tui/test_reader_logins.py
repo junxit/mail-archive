@@ -29,6 +29,12 @@ connection and reads nothing.
 
 Once a password that couldn't be had is back, the reader's login that works ends the wait of the
 account's watcher, which logs in on its own and watches again, with no sync (#221).
+
+What the reader couldn't open as the password couldn't be had opens again with no key (#266):
+once a login of the account works, a sync's or the reader's own, or as ctrl+r's sync ends, whose
+sweep may borrow the watcher's connection and read nothing; but not while the last read of the
+password failed, so that nothing reads it more often than before. A conversation's messages open
+again once each, and nothing opens for a row the reader has left.
 """
 
 import dataclasses
@@ -44,6 +50,7 @@ from pathlib import Path
 from typing import NoReturn
 
 import pytest
+from textual.pilot import Pilot
 
 from mail_archive import cli
 from mail_archive.backends import Backends
@@ -57,7 +64,7 @@ from mail_archive.core.logins import REREAD_AFTER
 from mail_archive.core.opening import Origin, Unavailable, Where, locate
 from mail_archive.core.state import Place, attach_vault
 from mail_archive.core.vault import open_vault
-from mail_archive.credentials import get_password
+from mail_archive.credentials import CredentialError, get_password
 from mail_archive.demo import MIN_SIZE
 from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.demo.mailbox import DemoMailbox
@@ -997,8 +1004,10 @@ async def test_ctrl_r_has_the_readers_next_login_read_while_the_watcher_is_conne
     no longer be read, as when a password manager locks: the reader's first login for a message
     only on the server fails to read it, and says why. Once it can be read again, ctrl+r's sync
     borrows the watcher's connection, logging in to nothing, so it reads nothing; but ctrl+r has
-    the next login read the password, so the reader's next message opens, through a login of its
-    own, rather than answer from the failed read for the rest of its half-minute (#236)."""
+    the next login read the password, rather than answer from the failed read for the rest of
+    its half-minute (#236): the reader's own, which opens the message it shows again as the
+    sync ends (#266). The reader's next message opens through that login's session, reading
+    nothing."""
     logins = Logins(demo)
     app = live_app(demo, backends=logins.backends())
     app.logins.refused.clock = Clock()  # Within the failed read's wait all through.
@@ -1013,8 +1022,12 @@ async def test_ctrl_r_has_the_readers_next_login_read_while_the_watcher_is_conne
         logins.missing.clear()  # Unlocked again.
         reads = logins.reads("work")
         await pilot.press("ctrl+r")
+        await until(lambda: reader.loaded is not None, "the first, opened again")
         await until(lambda: "sync" not in app.jobs, "ctrl+r's sync")
-        assert logins.reads("work") == reads  # On the watcher's connection: nothing read.
+        assert shows(reader, first) and reader.loaded is not None
+        assert reader.loaded.opened.origin is Origin.SERVER
+        # One read, the reader's login's, opening the first again: the sync's read nothing.
+        assert logins.reads("work") == reads + 1 and logins.tried("work") == [TAKEN, TAKEN]
         reader = await open_row(app, second)
         assert reader.loaded is not None and reader.loaded.opened.origin is Origin.SERVER
         assert logins.reads("work") == reads + 1 and logins.tried("work") == [TAKEN, TAKEN]
@@ -1061,3 +1074,323 @@ async def test_once_a_password_is_back_the_readers_login_ends_the_watchers_wait(
         assert logins.tried("work") == [TAKEN, TAKEN]  # The reader's, then the watcher's own.
         assert logins.reads("work") == reads + 2
         assert no_live_updates(app) == [WORK_NO_PASSWORD]
+
+
+# --- Opened again once the password can be had (#266) --------------------------------------------
+
+#: What the reader says of a message of work's that is only on the server while work's keychain
+#: has no password for it, in the words of the tests' logins (#236).
+WORK_CANT_LOG_IN = f"can't log in: {WORK_MISSING}"
+
+
+def kept_for_password(reader: ReaderPane, account: str = "work") -> bool:
+    """Whether the reader says that an account's password couldn't be had, work's by default,
+    of a message it opens again once it can be (#266)."""
+    problem = reader.problem
+    return (
+        problem is not None
+        and problem == Problem(WORK_CANT_LOG_IN)
+        and problem.no_password == account
+    )
+
+
+def stood_in(demo: DemoMailbox, logins: Logins, *, live: bool) -> MailArchiveApp:
+    """The app on a demo with the test's logins, with live updates or without, on a clock that
+    stands still, so that a read that failed stands all through (#236).
+
+    Returns:
+        The app, not yet running.
+    """
+    backends = logins.backends()
+    app = live_app(demo, backends=backends) if live else app_on(demo, backends=backends)
+    app.logins.refused.clock = Clock()
+    return app
+
+
+async def unread_open(
+    pilot: Pilot[None], app: MailArchiveApp, logins: Logins, *, live: bool
+) -> Key:
+    """Have work's keychain lose work's password, with work's watcher connected if the app has
+    live updates; open work's INBOX, then a message of it that is only on the server, which says
+    why it isn't open.
+
+    Returns:
+        The message.
+    """
+    if live:
+        await started(pilot, app)  # Work's watcher connected, as the app started.
+        logins.missing.add("work")  # The keychain locks; the watcher's connection stays.
+    else:
+        logins.missing.add("work")
+        await settle(pilot)
+    await to_folder(pilot, app, "work", "INBOX")
+    key = listed(app, Place.SERVER_ONLY)[0]
+    reader = await open_row(app, key)
+    assert kept_for_password(reader)
+    assert f"Can't open this message: {WORK_CANT_LOG_IN}." in says(app)
+    return key
+
+
+@pytest.mark.parametrize("live", [True, False], ids=["live", "without-live-updates"])
+async def test_ctrl_r_opens_a_message_whose_password_couldnt_be_had(
+    demo: DemoMailbox, live: bool
+) -> None:
+    """A message of work's that is only on the server says why it isn't open while work's
+    keychain has no password for it. Once the keychain has it again, ctrl+r opens it with no
+    other key, fetched once, through the reader's own login (#266). With live updates, ctrl+r's
+    sync borrows the connection work's watcher made as the app started, reading nothing, so the
+    reader's login, as the sync ends, is the one that reads the password; without, the sync's
+    own login reads it, and works, which opens the message."""
+    logins = Logins(demo)
+    app, server = stood_in(demo, logins, live=live), demo.servers["work"]
+    async with app.run_test(size=SIZE) as pilot:
+        key = await unread_open(pilot, app, logins, live=live)
+        reader = app.query_one(ReaderPane)
+        where, tried, reads = where_of(demo, key), logins.tried("work"), logins.reads("work")
+        server.calls.clear()
+        logins.missing.clear()  # The keychain has it again.
+        await pilot.press("ctrl+r")
+        await until(lambda: shows(reader, key) and reader.loaded is not None, "the message")
+        await until(lambda: "sync" not in app.jobs, "ctrl+r's sync")
+        await settle(pilot)
+        assert shows(reader, key) and reader.loaded is not None
+        assert reader.loaded.opened.origin is Origin.SERVER and WORK_MISSING not in says(app)
+        assert fetched(server) == [(where.folder, (where.uid,))]
+        # With live updates, the reader's login alone; without, the sync's, then the reader's.
+        logged_in = [TAKEN] if live else [TAKEN, TAKEN]
+        assert logins.tried("work") == tried + logged_in
+        assert logins.reads("work") == reads + len(logged_in)
+
+
+@pytest.mark.parametrize("live", [True, False], ids=["live", "without-live-updates"])
+async def test_while_the_password_cant_be_had_ctrl_r_has_it_read_once(
+    demo: DemoMailbox, live: bool
+) -> None:
+    """While work's keychain still has no password for it, ctrl+r has it read once, as before
+    (#236): with live updates, ctrl+r's sync borrows the watcher's connection, reading nothing,
+    so the reader's own login reads it as the sync ends, opening the message again, which says
+    why once more; without, the sync's own login reads it, and the message, which that read
+    answers, isn't opened again. Nothing logs in, and nothing reads it after that (#266)."""
+    logins = Logins(demo)
+    app = stood_in(demo, logins, live=live)
+    async with app.run_test(size=SIZE) as pilot:
+        await unread_open(pilot, app, logins, live=live)
+        reader = app.query_one(ReaderPane)
+        problem, tried, reads = reader.problem, logins.tried("work"), logins.reads("work")
+        await pilot.press("ctrl+r")
+        await until(lambda: "sync" not in app.jobs, "ctrl+r's sync")
+        if live:
+            await until(
+                lambda: reader.problem is not problem and kept_for_password(reader),
+                "the message, opened again",
+            )
+        await settle(pilot)
+        assert kept_for_password(reader) and (reader.problem is problem) is not live
+        assert logins.reads("work") == reads + 1 and logins.tried("work") == tried
+
+
+async def test_an_automatic_syncs_login_opens_it_once_the_password_can_be_had(
+    demo: DemoMailbox,
+) -> None:
+    """While work's keychain has no password for it, its watcher waits for one, and a message of
+    work's that is only on the server says why it isn't open. Once the keychain has it again, an
+    automatic sync within the half-minute of the read that failed answers from that read,
+    reading nothing, and opens nothing (#236); the first once that half-minute is over reads it,
+    and its login works, which opens the message with no key, fetched once, through the
+    reader's own login (#266)."""
+    logins, clock = Logins(demo), Clock()
+    logins.missing.add("work")
+    app = live_app(demo, backends=logins.backends())
+    app.logins.refused.clock = clock
+    server = demo.servers["work"]
+    async with app.run_test(size=SIZE) as pilot:
+        status = app.query_one(StatusBar)
+        await until(lambda: status.live == WORK_WAITING, "work named in the status bar")
+        await until(lambda: "sync" not in app.jobs, "the first sync")
+        await to_folder(pilot, app, "work", "INBOX")
+        key = listed(app, Place.SERVER_ONLY)[0]
+        reads = logins.reads("work")
+        reader = await open_row(app, key)
+        assert kept_for_password(reader) and logins.reads("work") == reads  # Answered.
+        problem, where = reader.problem, where_of(demo, key)
+        server.calls.clear()
+        logins.missing.clear()  # The keychain has it again,
+        assert app.start_sync(app.config.accounts, automatic=True)  # within the half-minute.
+        await until(lambda: "sync" not in app.jobs, "the automatic sync")
+        await settle(pilot)
+        assert reader.problem is problem and logins.reads("work") == reads
+        clock.advance(REREAD_AFTER)  # The read's half-minute is over.
+        assert app.start_sync(app.config.accounts, automatic=True)  # As every sync_minutes.
+        await until(lambda: shows(reader, key) and reader.loaded is not None, "the message")
+        await until(lambda: "sync" not in app.jobs, "the automatic sync")
+        await until(lambda: status.live == "live", "work watched again")
+        await settle(pilot)
+        assert shows(reader, key) and reader.loaded is not None
+        assert reader.loaded.opened.origin is Origin.SERVER
+        assert fetched(server) == [(where.folder, (where.uid,))]
+        assert logins.tried("work") == [TAKEN, TAKEN]  # The sync's, then the reader's own.
+        assert logins.reads("work") == reads + 2
+
+
+async def test_a_conversation_opens_each_message_its_password_kept_again_and_no_more(
+    tmp_path: Path,
+) -> None:
+    """The thread view shows a conversation of 50 messages while the account's keychain has no
+    password for it: the ten in the vault open from there, and the other 40, only on the
+    server, say why, from one read. Once the keychain has it again, ctrl+r's login works, and
+    each of the 40 opens again with no key, once, through one login, the reader's own, and none
+    of the ten is opened again: 40 fetches, fewer than the conversation's 50 messages (#266).
+
+    ctrl+r's sync waits at the server meanwhile, and the poll is off, as in #155's test: the end
+    of either reads the conversation again (#165), which would cut the opening short."""
+    server = garden_server()
+    garden = made_backends(tmp_path / "garden", server)
+    archive_garden(garden, server, range(0, LENGTH - 1, 5))  # Ten, but not the row's own.
+    missing, reads, tried = True, [], []
+
+    def read(account: Account) -> str:
+        reads.append(account.id)
+        if missing:
+            raise CredentialError(f"the keychain has no password for account {account.id!r}")
+        return TAKEN
+
+    def log_in(account: Account, *, password: str | None = None) -> ImapSession:
+        del password
+        tried.append(account.id)
+        return server.connect()
+
+    app = app_of(dataclasses.replace(garden, open_session=log_in, read_password=read))
+    app.poll_seconds = 3600.0
+    app.logins.refused.clock = Clock()  # Within the failed read's wait all through.
+    reached, released = threading.Event(), threading.Event()
+
+    def hold() -> None:  # Longer than the test waits for the opens, so its own wait says so.
+        reached.set()
+        assert released.wait(60), "the test never let ctrl+r's sync go"
+
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        reader = app.query_one(ReaderPane)
+        assert reader.in_conversation and len(reader.members) == LENGTH
+
+        def results() -> list[Loaded | Problem | None]:
+            return [reader._opened.get((one.kind, one.id)) for one in reader.members]
+
+        def origins() -> list[Origin]:
+            return [one.opened.origin for one in results() if isinstance(one, Loaded)]
+
+        kept = [one for one in results() if isinstance(one, Problem)]
+        assert len(kept) == LENGTH - 10 and {one.no_password for one in kept} == {"work"}
+        assert {one.message for one in kept} == {WORK_CANT_LOG_IN}
+        assert origins() == [Origin.VAULT] * 10 and reads == ["work"] and tried == []
+        missing = False  # The keychain has it again.
+        server.calls.clear()
+        server.before("list_folders", hold)  # ctrl+r's sync, once its login has worked.
+        try:
+            await pilot.press("ctrl+r")
+            await until(reached.is_set, "ctrl+r's sync at the server")
+            await until(lambda: len(origins()) == LENGTH, "every message opened", seconds=30)
+            assert len(fetched(server)) == LENGTH - 10
+        finally:
+            released.set()
+        await until(lambda: "sync" not in app.jobs, "ctrl+r's sync")
+        await settle(pilot, seconds=30)
+        assert sorted(origins()) == sorted([Origin.SERVER] * (LENGTH - 10) + [Origin.VAULT] * 10)
+        assert len(fetched(server)) == len(set(fetched(server))) == LENGTH - 10  # Each once.
+        assert tried == ["work"] * 2  # ctrl+r's, then the reader's own.
+        assert reads == ["work"] * 3  # The first message's, which failed; then those two.
+        assert all(card.filled for card in cards(app)) and WORK_MISSING not in says(app)
+
+
+@pytest.mark.parametrize("to", [Place.SERVER_ONLY, Place.IN_VAULT])
+async def test_a_row_left_before_the_password_can_be_had_isnt_opened_again(
+    demo: DemoMailbox, to: Place
+) -> None:
+    """The reader shows a message of work's that is only on the server as not open, work's
+    keychain having no password for it, then moves on to another before ctrl+r has the password
+    read: nothing is opened for the row left behind, which isn't fetched. The message the reader
+    shows then opens again if the password kept it too, and one in the vault, open already,
+    isn't opened again, and logs nothing in (#266)."""
+    logins = Logins(demo)
+    app, server = stood_in(demo, logins, live=True), demo.servers["work"]
+    async with app.run_test(size=SIZE) as pilot:
+        await unread_open(pilot, app, logins, live=True)
+        shown = listed(app, to)[0]
+        reader = await open_row(app, shown)
+        reopened = to is Place.SERVER_ONLY
+        assert kept_for_password(reader) is reopened
+        tried = logins.tried("work")
+        server.calls.clear()
+        logins.missing.clear()  # The keychain has it again.
+        await pilot.press("ctrl+r")
+        await until(lambda: "sync" not in app.jobs, "ctrl+r's sync")
+        await until(lambda: reader.loaded is not None, "the message shown, open")
+        await settle(pilot)
+        assert shows(reader, shown) and reader.loaded is not None
+        where = where_of(demo, shown)
+        assert fetched(server) == ([(where.folder, (where.uid,))] if reopened else [])
+        assert logins.tried("work") == tried + ([TAKEN] if reopened else [])
+
+
+@pytest.mark.parametrize("how", ["a login", "no news"])
+async def test_an_open_given_its_password_problem_after_a_login_worked_opens_again(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """ctrl+r's sync logs in to work, and works, while the reader's open of a message of work's,
+    which work's missing password kept from the server, is still on its thread worker: the news
+    of the login comes first, and finds nothing to open again. Once the reader is given the
+    message's problem, it opens the message again, as a login worked since its open began. With
+    no such news meanwhile, it doesn't, though the reads were forgotten, as reading the config
+    again has them be, and the next login would read the password: nothing reads it more often
+    than before (#266)."""
+    logins = Logins(demo)
+    logins.missing.add("work")
+    app = stood_in(demo, logins, live=False)
+    read, reached, released = app._read_message, threading.Event(), threading.Event()
+    armed = False
+
+    def held(where: Where, wanted: Callable[[], bool]) -> Loaded | Problem | None:
+        result = read(where, wanted)
+        if armed and isinstance(result, Problem) and not released.is_set():
+            reached.set()
+            assert released.wait(30), "the test never let the open go"
+        return result
+
+    monkeypatch.setattr(app, "_read_message", held)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await to_folder(pilot, app, "work", "INBOX")
+        await settle(pilot)
+        key = listed(app, Place.SERVER_ONLY)[0]
+        reader = app.query_one(ReaderPane)
+        armed = True
+        index, row = next(
+            (n, row)
+            for n, row in enumerate(rows_shown(app))
+            if row is not None and (row.kind, row.id) == key
+        )
+        app.query_one(MessageList).move_to(index)
+        try:
+            await until(reached.is_set, "the open, without its password, on its thread worker")
+            reads = logins.reads("work")
+            if how == "a login":
+                logins.missing.clear()  # The keychain has it again.
+                await pilot.press("ctrl+r")
+                await until(lambda: "sync" not in app.jobs, "ctrl+r's sync, and its login's news")
+                assert logins.tried("work") == [TAKEN]  # ctrl+r's sync's.
+            else:
+                app.logins.refused.forget_reads()  # As reading the config again does.
+            assert reader.row is row and reader.problem is None and reader.loaded is None
+        finally:
+            released.set()
+        if how == "a login":
+            await until(lambda: reader.loaded is not None, "the message, opened again")
+            # The same row, not one the list announced again: the login opened it again.
+            assert reader.row is row and reader.loaded is not None
+            assert reader.loaded.opened.origin is Origin.SERVER
+            assert logins.tried("work") == [TAKEN, TAKEN]
+        else:
+            await until(lambda: reader.problem is not None, "the message's problem")
+            await settle(pilot)
+            assert reader.row is row and kept_for_password(reader)
+            assert logins.reads("work") == reads and logins.tried("work") == []

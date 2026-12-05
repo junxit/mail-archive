@@ -670,21 +670,27 @@ def test_a_login_waits_for_another_as_long_as_for_its_server() -> None:
 
 
 def test_a_login_under_way_holds_up_no_question_and_no_other_account() -> None:
-    """While a login is held at the server, whether its account is refused, refuses() and the
-    repr answer at once, as the TUI's status bar asks on its UI thread, and another account's
-    login goes to its server: the wait for a turn holds the refused logins' lock no longer than
-    a look (#156)."""
+    """While a login is held at the server, whether its account is refused, refuses(), whether
+    its last read failed and the repr answer at once, as the TUI's status bar and its reader ask
+    on its UI thread, and another account's login goes to its server: the wait for a turn holds
+    the refused logins' lock no longer than a look (#156, #266)."""
     refused, server, other = RefusedLogins(), Server(), Server()
     server.gate = threading.Event()
 
-    def ask() -> tuple[bool, str, bool]:
-        return "work" in refused, repr(refused), refused.refuses("work", reading(REFUSED))
+    def ask() -> tuple[bool, str, bool, bool]:
+        return (
+            "work" in refused,
+            repr(refused),
+            refused.refuses("work", reading(REFUSED)),
+            refused.last_read_failed("work"),
+        )
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         try:
             held = pool.submit(refused.log_in, "work", reading(REFUSED), server.open_session)
             assert server.reached.wait(10)
-            assert pool.submit(ask).result(5) == (False, "<RefusedLogins: 0 refused>", False)
+            said = pool.submit(ask).result(5)
+            assert said == (False, "<RefusedLogins: 0 refused>", False, False)
             with refused.log_in("personal", reading(TAKEN), other.open_session):
                 pass
         finally:
@@ -1283,3 +1289,44 @@ def test_a_watcher_answered_from_a_read_that_raised_waits_for_a_sweeps_login(
         assert events.wait_for(NoPassword) == [NoPassword("work", CMD_FAILED)]
         assert events.of(Ended) == []
     assert reads == [UNREADABLE] and server.logins == []
+
+
+# --- Whether the last read failed (#266) ---------------------------------------------------------
+
+
+def test_whether_the_last_read_failed_is_said_from_what_is_kept_reading_nothing() -> None:
+    """last_read_failed() says whether the last read of an account's password raised one of the
+    errors that say it can't be had, from what #236 keeps of that read, reading nothing and
+    keeping nothing more: from a read that raised until a read works, whatever its login meets,
+    or the reads are forgotten. A read whose wait is over still counts until a login looks at
+    it, as each does before it reads again, so that the TUI's reader, which asks before it opens
+    a message again, has the password read no more often than before (#266)."""
+    clock, reads = Clock(), []
+    refused, server = keeping(clock), Server()
+    assert not refused.last_read_failed("work")
+    with pytest.raises(CredentialError):
+        refused.log_in("work", unreadable(reads), server.open_session)
+    assert refused.last_read_failed("work") and not refused.last_read_failed("personal")
+    clock.advance(REREAD_AFTER)  # Its wait is over, but no login has looked.
+    assert refused.last_read_failed("work") and len(refused._unread) == 1
+    with refused.log_in("work", counted(TAKEN, reads), server.open_session):  # Looks, reads.
+        pass
+    assert not refused.last_read_failed("work")
+    with pytest.raises(CredentialError):
+        refused.log_in("work", unreadable(reads), server.open_session)
+    refused.forget_reads()  # As ctrl+r does.
+    assert not refused.last_read_failed("work")
+    with pytest.raises(CredentialError):
+        refused.log_in("work", unreadable(reads), server.open_session)
+    with pytest.raises(LoginRefused):  # A read that works, whose login the server refuses.
+        refused.log_in("work", counted(REFUSED, reads), server.open_session, again=True)
+    assert not refused.last_read_failed("work")
+    clock.advance(1)
+    with pytest.raises(CredentialError):  # Raised while the refusal stands.
+        refused.log_in("work", unreadable(reads), server.open_session, again=True)
+    assert refused.last_read_failed("work")
+    clock.advance(REREAD_AFTER)
+    assert not refused.refuses("work", counted(TAKEN, reads))  # Looks, reads another.
+    assert not refused.last_read_failed("work")
+    assert reads == [UNREADABLE, TAKEN, UNREADABLE, UNREADABLE, REFUSED, UNREADABLE, TAKEN]
+    assert server.logins == [TAKEN, REFUSED] and "work" in refused

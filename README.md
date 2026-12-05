@@ -412,7 +412,10 @@ The TUI:
   error, stands for the same 30 seconds, refused or not: what you open or sync in that time
   says why without reading the password again, so a conversation runs a failing `password_cmd`
   once, not once per message; `ctrl+r` and adding an account have the next login read it, such
-  as the next message you open. Once a login works, the account is watched again.
+  as the next message you open. Once a login works, the account is watched again, and the
+  message you're reading opens by itself, as do the messages of a conversation that the
+  password held back; so they do as `ctrl+r`'s sync ends, unless the password still can't be
+  read.
   Opening mail doesn't log in with the refused password either: a message that is only on the
   server says the login was refused and that `ctrl+r` tries again, while archived mail, and
   mail the TUI keeps from an earlier fetch, open as ever. Once a login works, `ctrl+r`'s or a
