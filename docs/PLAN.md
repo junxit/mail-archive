@@ -740,12 +740,13 @@ each folder in an account:
    waits as after a refused login (below), reading the password no more on its own, since each
    sweep reads it anyway, unless a read failed in the 30 seconds before it (#236, below), and
    watches again on the connection of the first sweep whose login works, the periodic one's or
-   `ctrl+r`'s, with no login of its own. Any other login of the account that works, the
-   reader's or an archive's, which keep their own sessions (D6), ends the wait too (#221): the
-   app's `Logins` tells the watcher from that login's thread, and the watcher then logs in on
-   its own, rather than wait up to `sync_minutes` for the next sweep, whose login it makes in
-   its stead; a login that worked before the watcher's own last began doesn't count, so no
-   failure of its own is followed by another at once. Meanwhile the status bar names the
+   `ctrl+r`'s, with no login of its own. The reader's login or an archive's that works ends the
+   wait too (#221), though they keep their own sessions (D6): the app's `Logins.log_in()`
+   tells the watcher from that login's thread, and the watcher then logs in on its own, rather
+   than wait up to `sync_minutes` for the next sweep, whose login it makes in its stead. A
+   write's login doesn't, as it doesn't go through `Logins.log_in()`; nor does a login that
+   worked before the watcher's own last began, so no failure of its own is followed by another
+   at once. Meanwhile the status bar names the
    account, after any whose login was refused, since only the user can mend either, and before
    any whose server can't check logins or that is offline. Every
    `sync_minutes` (5 by default), and once as it starts, the TUI sweeps every account, as

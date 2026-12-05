@@ -39,13 +39,13 @@ decides.
 the same way, reading the password no more on its own, since the sweeps read it anyway (one
 begun within half a minute of a read that failed answers from that read instead, as
 :class:`~mail_archive.core.logins.RefusedLogins` keeps it, #236): the first sweep whose login
-works lends it the connection. So does any other login of the account that works, such as the
-reader's or an archive's, which keep their own sessions (D6): the caller tells the watcher with
-:meth:`AccountWatcher.login_worked`, from that login's thread, and the watcher then logs in on
-its own, as it would after a dropped connection, rather than wait for the next sweep (#221).
-Only a login that works after the watcher's own last began ends the wait. Where passwords come
-from isn't core's to know, so the errors that say one can't be had are the caller's to name, as
-``no_password``.
+works lends it the connection. So does another login of the account that the caller tells the
+watcher has worked, with :meth:`AccountWatcher.login_worked`, from that login's thread, as the
+TUI does of the reader's and an archive's, which keep their own sessions (D6): the watcher then
+logs in on its own, as it would after a dropped connection, rather than wait for the next sweep
+(#221). Only a login that works after the watcher's own last began ends the wait. Where
+passwords come from isn't core's to know, so the errors that say one can't be had are the
+caller's to name, as ``no_password``.
 
 **Locking.** The watcher's folder sync holds the account's sync lock
 (:func:`~mail_archive.core.sync.account_lock`), and yields to any other sync that holds it, in

@@ -42,11 +42,12 @@
   its ``password_cmd`` fails, has the watcher say once that the account has no live updates,
   and why; it then waits as for a refused login, reading the password no more on its own,
   until a sync's login works, the periodic one's or ``ctrl+r``'s: it takes that connection.
-  Any other login of the account that works ends the wait too, the reader's or an archive's,
-  which keep their sessions (D6): :class:`Logins` tells the watcher, on that login's thread,
-  and it logs in on its own, without waiting for the next sync (#221). Meanwhile the status bar
-  names the account, and says ``live`` again once every account is watched. A read that fails
-  stands for the logins after it for half a minute too, refused or not (#236): they raise its
+  The reader's login or an archive's that works ends the wait too, though they keep their
+  sessions (D6): :class:`Logins` tells the watcher, on that login's thread, and it logs in on
+  its own, without waiting for the next sync (#221); a write's login, which doesn't go through
+  :meth:`Logins.log_in`, doesn't. Meanwhile the status bar names the account, and says ``live``
+  again once every account is watched. A read that fails stands for the logins after it for
+  half a minute too, refused or not (#236): they raise its
   ``CredentialError`` again, with its words, reading nothing, so that opening a conversation
   runs a failing ``password_cmd`` once. The app forgets the reads as ``ctrl+r`` starts its sync,
   and as it reads its config again, so the next login reads it: the reader's too, since a sweep
@@ -201,8 +202,10 @@ class Logins:
     too. Logging in, :meth:`refuses` and :meth:`sessions` run on the thread that needs the
     session, never the UI's (D6), which is where a login waits for another of its account's on
     its way to the server (#156); :meth:`changed` runs on the UI thread, and :meth:`problem` on
-    any. Each login that works tells the live updates, if the run has them, on its own thread,
-    so that a watcher waiting for the account's password logs in then (#221).
+    any. Each login :meth:`log_in` makes that works, the reader's, an archive's, a sweep's or a
+    watcher's, tells the live updates, if the run has them, on its own thread, so that a watcher
+    waiting for the account's password logs in then (#221). A write's login doesn't, as it
+    doesn't go through :meth:`log_in`.
 
     Attributes:
         refused: The accounts whose login a server refused, each with a keyed digest of the

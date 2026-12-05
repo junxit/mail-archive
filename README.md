@@ -366,9 +366,9 @@ The TUI:
   mail comes with each sync. An account whose password can't be had, as when the keychain is
   locked or has none for it, or its `password_cmd` fails, gets one too, and the status bar says
   `no password` beside its name, after any account whose login was refused. It is watched
-  again as soon as a login to it works, whoever makes it: a sync's, on its own or with
-  `ctrl+r`, or the one made as you open a message that is only on the server, or as you
-  archive.
+  again as soon as a login that reads its mail works: a sync's, on its own or with `ctrl+r`,
+  or the one made as you open a message that is only on the server, or as you archive. The
+  login of a change to mail on the server, as `U`, `s`, `m` and `#` make, doesn't end the wait.
 - **A refused login isn't tried again on its own.** When a server refuses an account's login, a
   notification says so once, and the status bar names the account. Syncs on their own then pass
   the account over without logging in, so that a provider that locks accounts after failed

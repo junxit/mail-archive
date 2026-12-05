@@ -1,4 +1,4 @@
 - Added: while an account's watcher waits for its password, the status bar says "no password" beside its name, after any account whose login was refused (#221)
-- Fixed: once its password is back, any login to the account that works, as opening mail or archiving, has its watcher log in at once, not at the next sync (#221)
+- Fixed: once its password is back, a login that reads the account's mail and works, as opening mail or archiving, has its watcher log in at once, not at the next sync (#221)
 - Changed: `AccountWatcher.login_worked()` ends a wait for the password; the TUI's `Logins.log_in()` calls it, on the login's thread, for each login that works (#221)
 - Changed: README.md and docs/PLAN.md (§5.5 step 9) say which logins end a watcher's wait for its password, and where the status bar names the account (#221)
