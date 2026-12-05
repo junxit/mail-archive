@@ -63,15 +63,23 @@
   refusal of the same password for its own: so the reader's login and a watcher's, begun at once
   as the app starts, send a wrong password once. Meanwhile the reader says it is fetching the
   message from the server, and keys answer.
+- **A server that can't check logins just now (#154)**, as it fails a login with RFC 5530's
+  ``[UNAVAILABLE]``, hasn't refused it: nothing is recorded (D16), and the syncs on their own go
+  on trying. Each login a watcher or a sweep makes tells the app how it ended, as an
+  :class:`Unavailable`: the first that fails so has a notification say once, until a login ends
+  otherwise or is refused, that the account's server can't check logins just now, and what it
+  said; the status bar names the account meanwhile. An automatic sync leaves that failure to the
+  notification, and ``ctrl+r``'s sync says its own, as it does any error.
 - **The status bar** says ``live`` while every account is watched, names an account whose login
-  was refused, or can't be sent (#153), and else one that is offline while its watcher
-  reconnects.
+  was refused, or can't be sent (#153), else one whose server can't check logins just now
+  (#154), and else one that is offline while its watcher reconnects.
 """
 
 import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -82,7 +90,7 @@ from textual.timer import Timer
 
 from mail_archive.backends import SessionOpener
 from mail_archive.config import Account
-from mail_archive.core.imap import ImapSession
+from mail_archive.core.imap import ImapLoginError, ImapSession
 from mail_archive.core.live import (
     FIRST_BACKOFF,
     IDLE_SECONDS,
@@ -96,7 +104,7 @@ from mail_archive.core.live import (
     Offline,
     Watching,
 )
-from mail_archive.core.logins import Refusal, RefusedLogins
+from mail_archive.core.logins import UNAVAILABLE, Refusal, RefusedLogins
 from mail_archive.credentials import CredentialError
 from mail_archive.tui import syncing
 from mail_archive.tui.keys import display
@@ -110,13 +118,14 @@ if TYPE_CHECKING:
 #: How long after a folder sync finds mail gone the sweep that follows it starts, in seconds.
 SWEEP_DELAY = 10.0
 
-#: How long the notification of a refused login stays, in seconds.
+#: How long the notification of a refused login stays, in seconds, and that of a server that
+#: can't check logins just now (#154).
 REFUSED_TIMEOUT = 15.0
 
-#: The most cells the status bar's note of a refused login takes, its account's name shortened
-#: to fit, so that the default key hints still fit beside it at 120 columns: of the bar's 118
-#: inside its padding, the legend takes 62, the gap before the note 3 and the hints 25, which
-#: need one more to show (#112).
+#: The most cells the status bar's note of a refused login takes, or of a server that can't
+#: check logins (#154), its account's name shortened to fit, so that the default key hints still
+#: fit beside it at 120 columns: of the bar's 118 inside its padding, the legend takes 62, the gap
+#: before the note 3 and the hints 25, which need one more to show (#112).
 LIVE_CELLS = 27
 
 #: How long, at most, the app's run waits for the watchers' threads once a signal, or the
@@ -131,6 +140,25 @@ SIGNAL_WAIT = 5.0
 NO_PASSWORD: tuple[type[Exception], ...] = (CredentialError,)
 
 
+@dataclass(frozen=True, slots=True)
+class Unavailable:
+    """How a login that live updates made for an account ended, a watcher's or a sweep's (#154):
+    whether its server failed it only for now, with RFC 5530's ``[UNAVAILABLE]``, as when its
+    check of logins is down. That isn't a refusal, so nothing is recorded of it (D16).
+
+    Attributes:
+        account: The account id.
+        reason: What the server said, from its ``[UNAVAILABLE]`` on, untrusted text (D20); None
+            if the login ended otherwise: it worked, or failed another way.
+        automatic: Whether the app made the login on its own, as a watcher and an automatic sync
+            do; ``ctrl+r``'s sync says its own failure.
+    """
+
+    account: str
+    reason: str | None
+    automatic: bool = True
+
+
 class LiveChanged(Message):
     """A watcher, or a login, has something to report.
 
@@ -138,7 +166,7 @@ class LiveChanged(Message):
         event: What it reports.
     """
 
-    def __init__(self, event: LiveEvent | Refusal) -> None:
+    def __init__(self, event: LiveEvent | Refusal | Unavailable) -> None:
         """Make the message.
 
         Args:
@@ -300,7 +328,8 @@ class LiveUpdates:
     follow mail leaving.
 
     Every method runs on the UI thread, except :meth:`sessions`, which a sync calls on its job's
-    thread, and the logins and reports that watchers and syncs make on theirs.
+    thread, and the logins and reports that watchers and syncs make on theirs: each login tells
+    the app how it ended, as an :class:`Unavailable` (#154).
 
     Attributes:
         idle_seconds: How long each ``IDLE`` lasts before it is re-issued.
@@ -329,6 +358,8 @@ class LiveUpdates:
         self._threads: dict[str, threading.Thread] = {}  # Each watcher's own.
         self._stopped = False
         self._states: dict[str, LiveEvent] = {}
+        # The accounts whose server can't check logins just now, each said once a spell (#154).
+        self._unavailable: set[str] = set()
         self._logins = app.logins  # The app's, which the reader logs in through too (#125).
         self._sweeps: set[str] = set()  # Accounts to sweep soon, as mail left them.
         self._timer: Timer | None = None
@@ -357,7 +388,7 @@ class LiveUpdates:
         app = self._app
         watcher = AccountWatcher(
             account.id,
-            partial(self._logins.log_in, account),
+            partial(self._log_in, account),
             app.backends.data_dir,
             partial(_post, app),
             no_password=NO_PASSWORD,  # Then it waits for a sync's login (#126).
@@ -419,7 +450,7 @@ class LiveUpdates:
         Either logs in only if the account's server hasn't refused the same password before,
         unless the sync is ``ctrl+r``'s, which tries again (#112): for an account whose login
         was refused, it logs in even while the watcher still has a connection, as after the
-        reader's login was refused (#125).
+        reader's login was refused (#125). Either login tells the app how it ended (#154).
 
         Args:
             account: The account.
@@ -430,22 +461,28 @@ class LiveUpdates:
             raises :class:`~mail_archive.core.logins.LoginRefused` if the login is refused, now
             or before: that has been said.
         """
+        log_in = partial(self._log_in, account, again=not automatic)
         watcher = self._watchers.get(account.id)
         if watcher is None:
-            return self._logins.sessions(account, automatic=automatic)
-        log_in = partial(self._logins.log_in, account, again=not automatic)
+            return syncing.locked_session(self._app.backends, account, log_in=log_in)
         if not automatic and account.id in self._logins.refused:
             return _trying(watcher, log_in)
         return watcher.lend(log_in)
 
-    def changed(self, event: LiveEvent | Refusal) -> None:
+    def changed(self, event: LiveEvent | Refusal | Unavailable) -> None:
         """Take in what a watcher reports, or what a login changed, which the app's
-        :class:`Logins` has said.
+        :class:`Logins` has said, or how a login for live updates ended (#154).
 
         Args:
             event: What it reports.
         """
+        if isinstance(event, Unavailable):
+            self._login_ended(event)
+            return
         if isinstance(event, Refusal):
+            # Refused now, or a login worked: either ends a spell of a server that couldn't
+            # check logins (#154).
+            self._unavailable.discard(event.account)
             self._show()
             return
         if isinstance(event, FolderSynced):
@@ -456,6 +493,8 @@ class LiveUpdates:
                 self.sweep_soon(event.account)
             return
         self._states[event.account] = event
+        if isinstance(event, Watching):  # Its login worked, whichever thread said what first.
+            self._unavailable.discard(event.account)
         if isinstance(event, Ended | NoPassword) and event.reason is not None:
             self._app.notify(
                 one_line(f"{_name(self._app, event.account)}: no live updates: {event.reason}"),
@@ -509,12 +548,72 @@ class LiveUpdates:
         if self._app.start_sync(accounts, automatic=True):
             self._sweeps.clear()
 
+    def _log_in(self, account: Account, *, again: bool = False) -> ImapSession:
+        """Log in to an account's server for its watcher or a sweep, through the app's
+        :class:`Logins`, on their thread, never the UI's (D6); and tell the app how the login
+        ended, as an :class:`Unavailable`, from that thread (#154).
+
+        Args:
+            account: The account.
+            again: Try even the password the server refused, as ``ctrl+r``'s sweep does, the
+                one login the app doesn't make on its own.
+
+        Returns:
+            The session.
+
+        Raises:
+            Exception: Whatever :meth:`Logins.log_in` raises.
+        """
+        said: str | None = None
+        try:
+            return self._logins.log_in(account, again=again)
+        except ImapLoginError as error:  # Refusals too, whose words never hold the code.
+            said = _for_now(str(error))
+            raise
+        finally:
+            _post(self._app, Unavailable(account.id, said, automatic=not again))
+
+    def _login_ended(self, event: Unavailable) -> None:
+        """Take in how a login for live updates ended (#154): the first of a spell that its
+        server failed only for now is said once, unless ``ctrl+r``'s sync says it, and the
+        status bar names the account until a login ends otherwise, or is refused.
+
+        Args:
+            event: How it ended.
+        """
+        account, spell = event.account, event.account in self._unavailable
+        if event.reason is None:  # Worked, or failed another way: the spell is over.
+            if spell:
+                self._unavailable.discard(account)
+                self._show()
+            return
+        if spell:  # Said once a spell, not once a try.
+            return
+        self._unavailable.add(account)
+        if event.automatic:
+            said = f"{_name(self._app, account)}: the server can't check logins just now"
+            self._app.notify(
+                one_line(
+                    f"{said}: {event.reason.rstrip('. ')}. Syncs on their own go on trying"
+                    f"{_again(self._app)}."
+                ),
+                severity="warning",
+                markup=False,
+                timeout=REFUSED_TIMEOUT,
+            )
+        self._show()
+
     def _show(self) -> None:
         """Say in the status bar whether mail is live, or which account's login was refused, or
         can't be logged in to as its server offers no way to send the login (#153), or else
-        which is offline."""
+        whose server can't check logins just now (#154), or else which is offline."""
         app, refused_logins = self._app, self._logins.refused
         refused = [a.id for a in app.config.accounts if a.id in refused_logins]
+        unavailable = [
+            a.id
+            for a in app.config.accounts
+            if a.id in self._unavailable and a.id not in refused_logins
+        ]
         offline = [
             _name(app, a)
             for a, state in self._states.items()
@@ -533,6 +632,10 @@ class LiveUpdates:
             by_servers = all(refused_logins.needs(one) is None for one in refused)
             rest = ": login refused" if by_servers else ": can't log in"
             status.set_live(_fitted(said, rest), warning=True)
+        elif unavailable:  # After a refusal, and apart from being offline: the server answers.
+            one = len(unavailable) == 1
+            said = _name(app, unavailable[0]) if one else f"{len(unavailable)} accounts"
+            status.set_live(_fitted(said, ": logins down"), warning=True)
         elif offline:
             said = offline[0] if len(offline) == 1 else f"{len(offline)} accounts"
             status.set_live(f"{said} offline", warning=True)
@@ -592,8 +695,9 @@ def _trying(watcher: AccountWatcher, log_in: Callable[[], ImapSession]) -> Itera
         yield session
 
 
-def _post(app: MailArchiveApp, event: LiveEvent | Refusal) -> None:
-    """Hand a watcher's event, or a login's change, to the app, on the thread that made it.
+def _post(app: MailArchiveApp, event: LiveEvent | Refusal | Unavailable) -> None:
+    """Hand a watcher's event, or a login's change or end, to the app, on the thread that made
+    it.
 
     Args:
         app: The app.
@@ -622,6 +726,21 @@ def _again(app: MailArchiveApp) -> str:
     """
     keys = app.keys.keys_for("sync")
     return f"; {display(keys[0])} tries again" if keys else ""
+
+
+def _for_now(reason: str) -> str | None:
+    """What a server said as it failed a login only for now, with RFC 5530's ``[UNAVAILABLE]``
+    (#154): from that code on, so that the words before it, which say the server refused the
+    login, as the IMAP adapter words every failed one, don't make it read as a refusal.
+
+    Args:
+        reason: Why the login failed, untrusted text (D20).
+
+    Returns:
+        The server's words, from the code on; None if they hold no ``[UNAVAILABLE]``.
+    """
+    found = UNAVAILABLE.search(reason)
+    return None if found is None else reason[found.start() :]
 
 
 def _open_with(open_session: SessionOpener, account: Account, password: str) -> ImapSession:

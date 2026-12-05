@@ -385,7 +385,10 @@ The TUI:
   other accounts of the same `e` are archived as ever. A login refused as you open a message or
   archive counts too: from then on, the syncs on their own don't log in to the account either.
   A server that says the failure is only for now (`[UNAVAILABLE]`), as when its check of
-  logins is down, hasn't refused the login: syncs on their own go on trying it.
+  logins is down, hasn't refused the login: syncs on their own go on trying it. A notification
+  says once, however many tries fail, that the server can't check logins just now, and what it
+  said; the status bar says `logins down` beside the account's name, after any account whose
+  login was refused, until a login works, fails another way, or is refused.
   A login mail-archive can't send, as to a server that doesn't offer `AUTH=PLAIN`, which a
   password outside ASCII needs, or that disables `LOGIN` without it, sends nothing. Its
   notification says the server's configuration is in the way, not a wrong password, and what

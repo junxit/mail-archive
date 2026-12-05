@@ -754,10 +754,15 @@ each folder in an account:
    `ctrl+r`, whose sweep tries it anyway; once a sweep's login works, the watcher takes its
    connection and watches again. A failure that the server says is only for now, RFC 5530's
    `[UNAVAILABLE]`, as when its check of logins is down, isn't a refusal: nothing is recorded,
-   the sweep says so as it does any error, and the next sweep logs in again, which the watcher
-   waits for. Of the refused password, only a digest is kept, HMAC-SHA256 with a key each run
-   draws at random, in memory (D16). The refusal is said once, saying that `ctrl+r` tries again,
-   and the status bar names the account while it is passed over.
+   and the next sweep logs in again, which the watcher waits for. The TUI's live updates keep
+   that state themselves (#154): each login the watcher or a sweep makes tells them how it
+   ended, and the first that fails so has a notification say once, quoting the server, that it
+   can't check logins just now; the status bar names the account, after any whose login was
+   refused and before any offline, until a login ends otherwise or is refused. An automatic
+   sweep leaves that failure to the notification, and `ctrl+r`'s says it as it does any error.
+   Of the refused password, only a digest is kept, HMAC-SHA256 with a key each run draws at
+   random, in memory (D16). The refusal is said once, saying that `ctrl+r` tries again, and the
+   status bar names the account while it is passed over.
 
    **A login mail-archive can't send (#153)**, as the server offers no way to, such as no
    `AUTH=PLAIN` for a password outside ASCII, or `LOGINDISABLED` without it, sends nothing: the

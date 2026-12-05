@@ -10,7 +10,9 @@ background connection from its watcher, which holds the lock as it lends it; wit
 connection of its own (:func:`locked_session`). An automatic sync, the periodic one, is quiet:
 it says nothing when all goes well, nor that another sync holds an account. The TUI's logins,
 with live updates or without, also pass over an account whose login its server refused (#112,
-#125), and say so themselves, so the sync says nothing of it either.
+#125), and say so themselves, so the sync says nothing of it either. Nor does an automatic sync,
+which only live updates start, say a login its server failed only for now, with
+``[UNAVAILABLE]``: they say that once a spell, not once a try (#154).
 
 After a complete sweep, still holding the lock and the session, it does what the sync command
 does (:func:`mail_archive.cli._after_sweep`), in the same order: it marks the rows of folders
@@ -39,9 +41,9 @@ from mail_archive.backends import Backends
 from mail_archive.config import Account
 from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError
 from mail_archive.core.db import connect as connect_database
-from mail_archive.core.imap import ImapError, ImapSession
+from mail_archive.core.imap import ImapError, ImapLoginError, ImapSession
 from mail_archive.core.links import Linked, LinkProgress, link_by_bytes, mark_renumbered
-from mail_archive.core.logins import LoginRefused
+from mail_archive.core.logins import UNAVAILABLE, LoginRefused
 from mail_archive.core.state import ServerGone, attach_vault, record_server_gone
 from mail_archive.core.sync import (
     LOCK_DIR,
@@ -121,8 +123,8 @@ def sync(
         accounts: The accounts, in the config file's order.
         sessions: Where each account's session comes from; by default
             :func:`locked_session`.
-        quiet: Say only what went wrong, and not that another sync holds an account: for an
-            automatic sync.
+        quiet: Say only what went wrong, and not that another sync holds an account, nor a
+            login failed only for now, which live updates say (#154): for an automatic sync.
     """
     if sessions is None:
         sessions = partial(locked_session, backends)
@@ -161,6 +163,8 @@ def sync(
             except LoginRefused:  # Said where it was refused (#112), once.
                 continue
             except (ImapError, CredentialError) as error:
+                if quiet and isinstance(error, ImapLoginError) and UNAVAILABLE.search(str(error)):
+                    continue  # Said by the live updates, once a spell (#154).
                 reporter.note(f"Couldn't sync {name}: {error}", "error")
                 continue
             _report(reporter, name, result, found, quiet=quiet)
