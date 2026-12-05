@@ -1952,6 +1952,14 @@ def _doctor(args: argparse.Namespace, backends: Backends) -> int:
                 progress.clear()
         binned = vault_bin.check(vault, vault_db)
     print(f"Checked {_count(report.files, 'file')} in {vault.root}, {_size(report.bytes)}.")
+    for found, why, hidden in report.unreadable:  # It checked the rest of the vault (#218).
+        unchecked = (
+            f"; vault.db records {_count(hidden, 'file')} under it, not checked and not "
+            "counted as missing"
+            if hidden
+            else ""
+        )
+        print(f"  can't be read: {safe_line(found)}: {safe_line(why)}{unchecked}")
     for what, paths in (
         ("missing", report.missing),
         ("changed", report.changed),
@@ -1977,19 +1985,27 @@ def _doctor(args: argparse.Namespace, backends: Backends) -> int:
     if report.problems:
         noun = "problem" if report.problems == 1 else "problems"
         renamed = f", {len(report.renamed):,} renamed" if report.renamed else ""
+        unreadable = f", {len(report.unreadable):,} can't be read" if report.unreadable else ""
         print(
             f"Found {report.problems:,} {noun}: {len(report.missing):,} missing, "
-            f"{len(report.changed):,} changed, {len(report.orphans):,} not in vault.db{renamed}."
+            f"{len(report.changed):,} changed, {len(report.orphans):,} not in "
+            f"vault.db{renamed}{unreadable}."
         )
     if binned.problems:
         noun = "problem" if binned.problems == 1 else "problems"
-        unreachable = (
-            f", {len(binned.unreachable):,} can't be looked at" if binned.unreachable else ""
+        more = "".join(
+            f", {len(found):,} {what}"
+            for what, found in (
+                ("can't be looked at", binned.unreachable),
+                ("can't be read", binned.unreadable),
+                ("left unsettled", binned.left),
+            )
+            if found
         )
         print(
             f"Found {binned.problems:,} {noun} in the vault bin: {len(binned.missing):,} "
             f"missing, {len(binned.changed):,} changed, {len(binned.strays):,} not in "
-            f"vault.db{unreachable}."
+            f"vault.db{more}."
         )
     return 2
 
@@ -1997,11 +2013,26 @@ def _doctor(args: argparse.Namespace, backends: Backends) -> int:
 #: How many of the vault bin's entries doctor lists, the oldest first.
 _MAX_BIN_LISTED = 20
 
+#: What the next bin command does with an entry a crash left unsettled, by what its recovery
+#: does (#218): a cut-short purge is held back, with its file whole, rather than finished
+#: (#147), or ended once its file has gone; a move, a restore or a copy is finished or undone.
+_SETTLES = {
+    vault_bin.Step.HOLD_BACK: "holds it back, its file whole",
+    vault_bin.Step.END_PURGE: "ends the purge, its file gone",
+}
+
+#: Why the recovery each bin command runs first leaves an entry as it is (#218).
+_LEAVES = {
+    vault_bin.Step.LEAVE_BOTH: "its file is in the bin and at its path both",
+    vault_bin.Step.LEAVE_OTHER_BYTES: "the file at its path has other bytes",
+    vault_bin.Step.LEAVE_RECORDED: "vault.db records the message again",
+}
+
 
 def _report_bin(binned: BinCheck) -> None:
     """Say what the vault bin holds, apart from the vault's own files, and what is wrong in it;
     nothing for an empty bin."""
-    if not binned.entries and not binned.strays:
+    if not binned.entries and not binned.strays and not binned.unreadable:
         return
     held = _entries(len(binned.entries))
     print(f"The vault bin holds {held}, {_size(binned.bytes)}, left out of the check above:")
@@ -2015,28 +2046,42 @@ def _report_bin(binned: BinCheck) -> None:
             print(f"  {what}: entry {entry.id}, {safe_line(entry.location)}")
     for entry, why in binned.unreachable:
         # The recovery each bin command runs first leaves such an entry as it is (#149).
-        said = vault_bin.STATE_WORDS.get(entry.state)
+        said = _stopped(entry)
         left = f"; it was {said}, and no bin command settles it until it can be" if said else ""
         print(f"  can't be looked at: entry {entry.id}, {safe_line(why)}{left}")
-    for entry in binned.unsettled:
-        # A cut-short purge is held back, with its file whole, rather than finished (#147).
-        settles = (
-            "holds it back, its file whole"
-            if entry.state == vault_bin.PURGING
-            else "finishes or undoes the move"
-        )
-        said = vault_bin.STATE_WORDS.get(entry.state, "left unsettled by mail-archive")
+    for found in binned.unreadable:  # So what is in it can't be told from strays (#218).
+        print(f"  can't be read: {safe_line(found)}")
+    for entry, step in binned.unsettled:
+        said = _stopped(entry) or "left unsettled by mail-archive"
+        settles = _SETTLES.get(step, "finishes or undoes the move")
         print(
             f"  {said}: entry {entry.id}, {safe_line(entry.location)}; the next bin command "
             f"{settles}"
         )
+    for entry, step in binned.left:
+        said = _stopped(entry) or "left unsettled by mail-archive"
+        print(
+            f"  {said}: entry {entry.id}, {safe_line(entry.location)}; the next bin command "
+            f"leaves it as it is: {_LEAVES[step]}, so no bin command settles it"
+        )
     for entry in binned.cut_short:  # Whichever bin command held it back, its row says so (#180).
+        if entry.state != vault_bin.HELD:
+            continue  # A crash left it unsettled again: the line above that says so says this.
         print(
             f"  {vault_bin.CUT_SHORT_WORDS}: entry {entry.id}, {safe_line(entry.location)}; a "
             "purge takes it once it is due"
         )
     for found in binned.strays:
         print(f"  not in vault.db: {safe_line(found)}")
+
+
+def _stopped(entry: Entry) -> str | None:
+    """Say what an entry was in the middle of when mail-archive stopped, and that a purge of it
+    was cut short before, if its row says so (#180); None for an entry that simply waits."""
+    said = vault_bin.STATE_WORDS.get(entry.state)
+    if said is not None and entry.purge_cut_short:
+        return f"{said}, {vault_bin.CUT_SHORT_WORDS}"
+    return said
 
 
 def _entries(count: int) -> str:

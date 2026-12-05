@@ -14,7 +14,7 @@ from mail_archive.core import bin as vault_bin
 from mail_archive.core.imap import ImapSession
 from mail_archive.core.vault import BIN, MAILDIR, open_vault
 from mail_archive.demo.fake_server import FakeImapServer
-from tests.core.test_bin import Crash, crash, cut_short, out_of_sight
+from tests.core.test_bin import Crash, crash, cut_short, left_as_it_is, on_disk, out_of_sight
 from tests.messages import crlf, note
 from tests.test_config import write_config
 
@@ -416,21 +416,165 @@ def test_doctor_lists_the_bin_apart_from_the_vault(
     )
 
 
+@pytest.mark.parametrize("file", ["whole", "gone"])
 def test_doctor_says_an_entry_was_being_purged_and_what_settles_it(
-    monkeypatch: pytest.MonkeyPatch, work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+    file: str,
+    monkeypatch: pytest.MonkeyPatch,
+    work: FakeImapServer,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """doctor names what a crash left mid-purge as that, and says the next bin command holds it
-    back rather than finishing the move; the entry is no problem of the bin's (#147)."""
+    """doctor names what a crash left mid-purge as that, and says what the next bin command
+    does with it: holds it back while its file is whole, rather than finishing the move (#147),
+    and ends the purge once its file has gone, as when the purge was cut short after its delete
+    (#218). Neither is a problem of the bin's (acceptance criterion 5)."""
     (entry,) = remove(timedelta(days=1))
     cut_short_purge(monkeypatch, entry)
+    if file == "gone":  # Cut short just after the delete, before its flush.
+        (vault_root() / entry.location).unlink()
     capsys.readouterr()
 
     assert main(["doctor"]) == 0
 
+    does = "holds it back, its file whole" if file == "whole" else "ends the purge, its file gone"
+    lines = capsys.readouterr().out.splitlines()
     assert (
         f"  being purged when mail-archive stopped: entry {entry.id}, {entry.location}; the "
-        "next bin command holds it back, its file whole"
-    ) in capsys.readouterr().out.splitlines()
+        f"next bin command {does}"
+    ) in lines
+    assert lines[-1] == "No problems found."
+    assert [each.state for each in held()] == [vault_bin.PURGING]
+
+
+def test_doctor_says_on_one_line_that_an_entrys_purge_was_cut_short_twice(
+    monkeypatch: pytest.MonkeyPatch, work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An entry held back when its purge was cut short, whose next purge was cut short too:
+    doctor says both on its one line, as bin list says them on one, rather than on two lines
+    (#180's follow-up, #218). It is still no problem."""
+    (old,) = remove(timedelta(days=40))
+    cut_short_purge(monkeypatch, old)
+    (fresh,) = remove(timedelta(days=1))  # Its removal holds the first back, marked, as it starts.
+    cut_short_purge(monkeypatch, old)  # The oldest is purged first: cut short on it again.
+    capsys.readouterr()
+
+    assert main(["doctor"]) == 0
+
+    out = capsys.readouterr().out.splitlines()
+    assert (
+        f"  being purged when mail-archive stopped, held back when its purge was cut short: "
+        f"entry {old.id}, {old.location}; the next bin command holds it back, its file whole"
+    ) in out
+    assert sum("cut short" in line for line in out) == 1
+    assert out[-1] == "No problems found."
+
+
+def test_doctor_names_a_directory_in_the_bin_it_cant_read(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A stray in a directory under .bin/ this user may not read, as #193's review probed:
+    doctor names that directory, and why, counts one problem of the bin's, and exits 2
+    (acceptance criterion 3)."""
+    remove(timedelta(days=1))
+    directory = vault_root() / BIN / "99"
+    directory.mkdir()
+    (directory / "stray.eml").write_bytes(note(8))
+    capsys.readouterr()
+
+    with out_of_sight(directory):
+        assert main(["doctor"]) == 2
+
+    lines = capsys.readouterr().out.splitlines()
+    assert "  can't be read: .bin/99: Permission denied" in lines
+    assert [line for line in lines if line.startswith("Found")] == [
+        "Found 1 problem in the vault bin: 0 missing, 0 changed, 0 not in vault.db, 1 can't be "
+        "read."
+    ]
+
+
+def left_cut_short(monkeypatch: pytest.MonkeyPatch, why: str) -> vault_bin.Entry:
+    """Leave a move of the vault's first file as a crash would, so that recovery leaves it as
+    it is (``tests.core.test_bin.left_as_it_is``).
+
+    Returns:
+        Its entry, as the crash left it.
+    """
+    vault = open_vault(vault_root())
+    with closing(vault.open_db()) as vault_db:
+        (row,) = vault_db.execute("SELECT id FROM messages ORDER BY id").fetchone()
+        return left_as_it_is(monkeypatch, vault, vault_db, row, why)
+
+
+#: What doctor says of an entry the recovery of the next bin command leaves, for each reason.
+LEFT_WORDS = {
+    "both": "its file is in the bin and at its path both",
+    "other-bytes": "the file at its path has other bytes",
+    "recorded-again": "vault.db records the message again",
+}
+
+
+@pytest.mark.parametrize("why", list(LEFT_WORDS))
+def test_doctor_counts_an_entry_no_bin_command_settles_and_says_why(
+    why: str,
+    monkeypatch: pytest.MonkeyPatch,
+    work: FakeImapServer,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An entry the recovery of the next bin command leaves as it is, with its file in both
+    places, a restore's file back at its path with other bytes, or a restore's message that
+    vault.db records again, is named with what it was doing and why, and that no bin command
+    settles it, and counted as a problem of the bin's: doctor exits 2, and changes nothing
+    (acceptance criterion 4)."""
+    entry = left_cut_short(monkeypatch, why)
+    before = messages()
+    capsys.readouterr()
+
+    assert main(["doctor"]) == 2
+
+    moved = "moved" if why == "both" else "restored"
+    lines = capsys.readouterr().out.splitlines()
+    assert [line for line in lines if f"entry {entry.id}," in line] == [
+        f"  being {moved} when mail-archive stopped: entry {entry.id}, {entry.location}; the next "
+        f"bin command leaves it as it is: {LEFT_WORDS[why]}, so no bin command settles it"
+    ]
+    assert (
+        "Found 1 problem in the vault bin: 0 missing, 0 changed, 0 not in vault.db, 1 left "
+        "unsettled."
+    ) in lines
+    assert held() == [entry] and messages() == before
+
+
+def test_doctor_only_reads_whatever_it_finds(
+    monkeypatch: pytest.MonkeyPatch, work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """doctor only reads (D9, invariant 5): with a folder it can list no file of, a directory
+    of the bin's it can't read, and an entry no bin command settles, every file and directory
+    in the vault keeps its inode, size, modification time and bytes, and vault.db is as it was
+    (acceptance criterion 6)."""
+    entry = left_cut_short(monkeypatch, "both")
+    directory = vault_root() / BIN / "99"
+    directory.mkdir()
+    (directory / "stray.eml").write_bytes(note(8))
+    vault = open_vault(vault_root())
+
+    def vault_db_dump() -> list[str]:
+        with closing(vault.open_db()) as vault_db:
+            return list(vault_db.iterdump())
+
+    before, dumped = on_disk(vault), vault_db_dump()
+    capsys.readouterr()
+
+    # The folder's cur/ can be searched, so the entry's two places can be looked at, but not
+    # listed.
+    with out_of_sight(vault_root() / entry.path.rpartition("/")[0], 0o300), out_of_sight(directory):
+        assert main(["doctor"]) == 2
+
+    lines = capsys.readouterr().out.splitlines()
+    assert [line for line in lines if line.startswith("Found")] == [
+        "Found 1 problem: 0 missing, 0 changed, 0 not in vault.db, 1 can't be read.",
+        "Found 2 problems in the vault bin: 0 missing, 0 changed, 0 not in vault.db, 1 can't be "
+        "read, 1 left unsettled.",
+    ]
+    assert on_disk(vault) == before and vault_db_dump() == dumped
 
 
 def cut_short_move(monkeypatch: pytest.MonkeyPatch, move: str) -> vault_bin.Entry:

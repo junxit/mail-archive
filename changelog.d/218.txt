@@ -1,0 +1,5 @@
+- Fixed: `doctor` carries on past a directory or file under Maildir/ it can't read, naming it with why, and never counts the files under it as missing (#218)
+- Fixed: `doctor` names a directory under the vault bin it can't read, counting it as a problem once, rather than passing over the strays it may hold (#218)
+- Fixed: `doctor` says what the next bin command does with each entry a crash left, and counts each one no bin command settles as a problem, saying why (#218)
+- Changed: `doctor` says on one line that an entry's purge was cut short again, as `bin list` does, rather than on two (#218)
+- Changed: `rebuild-index` stops at any directory under Maildir/ it can't list, as it did at a folder's, rather than pass over one that isn't the vault's (#218)

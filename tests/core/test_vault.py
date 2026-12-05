@@ -15,7 +15,7 @@ import stat
 import time
 import unicodedata
 from collections.abc import Callable, Iterator
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -68,6 +68,7 @@ from mail_archive.core.vault import (
 from mail_archive.demo.fake_server import FakeImapServer
 from tests.archiving import ACCOUNT, archive, bases, sync, vault_files
 from tests.conftest import Binds, at_once, write_bind, write_fstab
+from tests.core.test_bin import on_disk, out_of_sight
 from tests.messages import INVOICE, NEWSLETTER, PLAIN, note
 
 SHA = "0123456789abcdef" * 4
@@ -2810,14 +2811,123 @@ def test_doctor_finds_a_modified_a_missing_and_an_orphan_file(
 def test_doctor_only_reads(
     archived: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
 ) -> None:
-    """Nothing in the vault changes when doctor runs, whatever it finds."""
+    """Nothing in the vault changes when doctor runs, whatever it finds, a folder it can't read
+    included (#218): each file's and directory's inode, size, modification time and bytes, and
+    vault.db's rows."""
     inbox = vault.maildir / ACCOUNT / "INBOX" / "cur"
     sorted(inbox.iterdir())[0].write_bytes(b"changed")
-    before = vault_files(vault)
+    before = on_disk(vault)
     rows = vault_db.execute("SELECT * FROM messages ORDER BY id").fetchall()
-    doctor(vault, vault_db)
-    assert vault_files(vault) == before
+    with out_of_sight(vault.maildir / ACCOUNT / "Archive" / "cur"):
+        doctor(vault, vault_db)
+    assert on_disk(vault) == before
     assert vault_db.execute("SELECT * FROM messages ORDER BY id").fetchall() == rows
+
+
+@contextmanager
+def unreadable_file(path: Path) -> Iterator[None]:
+    """Take away this user's permission to read a file, for real, then give it back; skip where
+    this user can read it anyway, as root can."""
+    before = stat.S_IMODE(path.stat().st_mode)
+    path.chmod(0o000)
+    try:
+        try:
+            os.close(os.open(path, os.O_RDONLY))
+        except PermissionError:
+            pass
+        else:
+            pytest.skip("this user can read a file it has no permission for")
+        yield
+    finally:
+        path.chmod(before)
+
+
+#: Where each case of the tests below can't read, under Maildir/work/, with how many of the
+#: files vault.db records it hides: those can't be told missing.
+UNREAD = {
+    "maildir": ("", 4),
+    "account": ("work", 4),
+    "folder": ("work/INBOX", 2),
+    "cur": ("work/INBOX/cur", 2),
+    "listing": ("work/INBOX/cur", 2),  # Searched, but not listed: mode 0300.
+    "parent": ("work/Archive", 2),  # Its subfolder's directory with it.
+    "other": ("work/INBOX/cur/notes", 0),  # A directory the vault doesn't make.
+}
+
+
+@pytest.fixture
+def nested(
+    archived: FakeImapServer, cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> FakeImapServer:
+    """The archived vault, with a fourth message in a subfolder of Archive, Archive/2025.
+
+    Returns:
+        The server.
+    """
+    archived.add_folder("Archive/2025")
+    archived.add_message("Archive/2025", note(5))
+    sync(archived, cache)
+    result = archive(archived, cache, vault, vault_db)
+    assert result is not None and result.archived == 1
+    return archived
+
+
+@pytest.mark.parametrize("where", [*UNREAD, "file"])
+def test_doctor_carries_on_past_what_it_cant_read(
+    where: str, nested: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A directory under Maildir/ this user may not list, or a file it may not read, is named
+    with the system's reason and counted as a problem, and doctor checks the rest (#218). The
+    files vault.db records under such a directory are counted with it, and none is missing: a
+    folder's cur/, a folder with its subfolders, an account, or Maildir/ itself. One the vault
+    doesn't make hides none of them."""
+    if where == "file":
+        file = sorted((vault.maildir / ACCOUNT / "INBOX" / "cur").iterdir())[0]
+        with unreadable_file(file):
+            report = doctor(vault, vault_db)
+        named, hidden, checked = file.relative_to(vault.root).as_posix(), 0, 3
+    else:
+        below, hidden = UNREAD[where]
+        directory = vault.maildir / below
+        if where == "other":
+            directory.mkdir()
+            (directory / "mine.txt").write_text("not mail")
+        with out_of_sight(directory, 0o300 if where == "listing" else 0o000):
+            report = doctor(vault, vault_db)
+        named, checked = directory.relative_to(vault.root).as_posix(), 4 - hidden
+
+    assert report.unreadable == [(named, "Permission denied", hidden)]
+    assert (report.missing, report.changed, report.orphans) == ([], [], [])
+    assert (report.files, report.problems) == (checked, 1)
+
+
+@pytest.mark.parametrize("where", list(UNREAD))
+def test_rebuild_index_stops_at_a_directory_it_cant_list_and_changes_nothing(
+    where: str, nested: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """rebuild-index marks a row missing when it finds no file for it, and a missing row is no
+    copy, so the next archive would fetch its message again: a directory under Maildir/ it can't
+    list stops it, as it always has, with the system's error, before it changes anything (#218).
+    No row is marked missing."""
+    below, _ = UNREAD[where]
+    directory = vault.maildir / below
+    if where == "other":
+        directory.mkdir()
+    before = vault_db.execute("SELECT * FROM messages ORDER BY id").fetchall()
+    folders = vault_db.execute("SELECT * FROM folders ORDER BY id").fetchall()
+    changes = vault_db.total_changes
+
+    with (
+        out_of_sight(directory, 0o300 if where == "listing" else 0o000),
+        pytest.raises(PermissionError) as stopped,
+    ):
+        rebuild_index(vault, vault_db)
+
+    assert stopped.value.filename == str(directory)
+    assert vault_db.total_changes == changes
+    assert vault_db.execute("SELECT * FROM messages ORDER BY id").fetchall() == before
+    assert vault_db.execute("SELECT * FROM folders ORDER BY id").fetchall() == folders
+    assert doctor(vault, vault_db).problems == 0
 
 
 # --- rebuild-index ----------------------------------------------------------------------------
