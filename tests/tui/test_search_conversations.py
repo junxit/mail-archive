@@ -26,6 +26,7 @@ from mail_archive.core.db import CACHE, CACHE_FILE, connect, read_transaction
 from mail_archive.core.listing import SERVER, VAULT, Edge, Gathered, Row, gathered
 from mail_archive.core.search import search
 from mail_archive.core.state import MessageState, Place, attach_vault
+from mail_archive.core.sync import sync_account
 from mail_archive.core.vault import MARKER, open_vault
 from mail_archive.core.views import View, add_view
 from mail_archive.demo.fake_server import FakeImapServer
@@ -41,7 +42,15 @@ from tests.archiving import archive
 from tests.messages import crlf
 from tests.tui.helpers import SIZE, config_of, screen_text, settle
 from tests.tui.test_actions import notes, until
-from tests.tui.test_conversations import LENGTH, ME, START, app_of, garden_server, made_backends
+from tests.tui.test_conversations import (
+    LENGTH,
+    ME,
+    START,
+    app_of,
+    garden_server,
+    made_backends,
+    message,
+)
 from tests.tui.test_removal import asked, text
 from tests.tui.test_removal_many import bin_entries, vault_rows
 
@@ -363,6 +372,62 @@ async def test_right_shows_every_message_and_x_and_e_never_take_one_that_doesnt_
         assert messages.rows == 1 + TOTAL and messages.opened is not None
         assert messages.cursor == 3 and messages.current == match
         assert messages.selected == {(match.kind, match.id)}
+
+
+@pytest.mark.parametrize("listed", ["search", "view"])
+async def test_a_refresh_keeps_the_cursor_on_the_expanded_conversations_row(
+    tmp_path: Path, listed: str
+) -> None:
+    """With a search's conversation expanded, or a saved view's, and the cursor on its row, the
+    search run again, as after a sync, leaves the cursor on the row, though the run makes it a
+    new one, and the reader in its thread view (#359); and so it does once a new hit has made
+    another one the row's newest, the row then standing for every hit."""
+    server = search_server()
+    backends = made_backends(tmp_path / "garden", server)
+    view = saved_view(backends, "Replies", "from:tobias")
+    app = app_of(backends)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        if listed == "search":
+            await search_for(pilot, app, "from:tobias")
+        else:
+            await pilot.press("h")
+            sidebar = app.query_one(Sidebar)
+            sidebar.move_cursor(sidebar._view_nodes[view.id])
+            await settle(pilot, seconds=30)
+            assert app._view_shown() == view
+            await pilot.press("l")
+        messages = app.query_one(MessageList)
+        reader = app.query_one(ReaderPane)
+        await pilot.press("right")
+        await settle(pilot, seconds=30)
+        row = messages.current
+        assert messages.cursor == 0 and row is not None and messages.opened is row
+        assert messages.rows == 1 + TOTAL and reader.in_conversation
+
+        app.refresh_mail()  # As a sync's end does: the search runs again.
+        await settle(pilot, seconds=30)
+        assert messages.rows == 1 + TOTAL and messages.opened is not None
+        assert messages.opened is not row  # Run again: its row is a new one.
+        assert messages.cursor == 0 and messages.current == messages.opened
+        assert f"({len(TOBIAS)} of {TOTAL}) ▾" in screen(app)
+        assert reader.in_conversation and reader.row is not None and reader.row.hits == row.hits
+
+        # Another reply of Tobias's, an hour after Priya's: the conversation's newest message
+        # and hit, synced by another connection, as another process would.
+        arrived = START + timedelta(hours=LENGTH + 1)
+        server.add_message("Sent", message(LENGTH), internal_date=arrived)
+        with closing(connect(backends.data_dir / CACHE_FILE, CACHE)) as cache:
+            with server.connect() as session:
+                assert sync_account(session, cache, "work").swept
+        app.refresh_mail()
+        await settle(pilot, seconds=30)
+        newest = messages.current
+        assert messages.cursor == 0 and newest is not None and newest == messages.opened
+        assert newest.thread == row.thread and len(newest.hits) == len(TOBIAS) + 1
+        assert (newest.kind, newest.id) != (row.kind, row.id)  # Its new newest hit.
+        assert messages.rows == 1 + TOTAL + 1
+        assert reader.in_conversation and reader.row == newest
 
 
 async def test_r_on_a_searchs_conversation_removes_its_matches_alone(tmp_path: Path) -> None:

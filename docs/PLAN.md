@@ -1486,8 +1486,11 @@ message from a label folder only removes the label, so the mail stays in All Mai
     folder's own copy of it where it has one: its row there, or of its vault copies, the one
     archived from there, as for a message a vault from before #90 holds from two folders
     (#224); else its first. `→` and a click on `▸` show those messages below the row, one
-    conversation at a time, the rows above not moving; `←` hides them. Selecting the row, or
-    `e` on it, takes every message of it; a search's row, its hits alone (below, #289).
+    conversation at a time, the rows above not moving; `←` hides them. A refresh reads them
+    again with the rows, the cursor staying on the message it was on, or on the conversation's
+    row, told by its thread: where the row now is, though a new message has made another one
+    its newest, and the reader on its thread view (#359). Selecting the row, or `e` on it,
+    takes every message of it; a search's row, its hits alone (below, #289).
 - **The scope switch** (`z`, under the folders) picks a folder's rows: **All**, every message once,
   the server's rows and the vault copies the server has no present copy of; **Server**, what the
   server has, server only or in your vault; **Vault**, the folder's own vault copies, in your vault
@@ -1612,7 +1615,8 @@ message from a label folder only removes the label, so the mail stays in All Mai
   hit, each hit's card saying `matches`, and the reader's header how many do. A message of it
   that isn't a hit has its account from its own row (`_row_account()`), so the keys that act
   on the reader's message work on it as in a folder; its banner has no `e` hint. Run again, as
-  after a sync, the search reads the expanded conversation's messages with its rows.
+  after a sync, the search reads the expanded conversation's messages with its rows, and the
+  cursor stays on its row or message as in a folder (#359).
   Its "me", in `from:me`, `to:me` and `is:needs-reply`, is the config's account addresses
   (`Config.addresses`, where #18 adds identities'), with each retired account's own address
   that `vault.db` recorded as `account remove` retired it (vault migration 0013, #223): the

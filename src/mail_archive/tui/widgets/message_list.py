@@ -30,7 +30,9 @@ message shows who wrote it and how many messages it holds, ``(5) ▸``.
 account, each with the folder it is in when that is another, oldest first or newest first as
 the config says (``thread_order``), and :meth:`~MessageList.collapse_conversation` hides them;
 one conversation is expanded at a time, and the rows above it don't move, so the list keeps its
-place. Selecting a conversation's row selects every message of it.
+place. Read again, the list keeps the cursor on the expanded conversation's row, which it tells
+by its thread, wherever that row now is (#359). Selecting a conversation's row selects every
+message of it.
 
 **A search's conversations (#289).** A search's rows are gathered into conversations too, each
 at its newest hit (:func:`mail_archive.core.listing.found` with ``conversations``), and such a
@@ -428,8 +430,9 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
 
     def reload(self, source: Listed | None = None) -> None:
         """Read the folder's rows again, as after another process wrote: the cursor stays on
-        its message, and the selection stays, but for messages whose rows are gone (#300's
-        review); the rows shown stay until the new ones are in.
+        its message, or on the expanded conversation's row (#359), and the selection stays, but
+        for messages whose rows are gone (#300's review); the rows shown stay until the new ones
+        are in.
 
         Args:
             source: The folder as it is now, such as with a vault folder of its own since its
@@ -501,12 +504,20 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
 
     def _place_cursor(self, row: Row | None, index: int) -> None:
         """Put the cursor back on a row the pages hold now, or a message of the expanded
-        conversation, else at its index, in sight."""
+        conversation, else at its index, in sight.
+
+        The expanded conversation's own row is told by its thread, not by its message: read
+        again, it is a new row, and a new message may have made another one its newest, which
+        is then one of the messages below it. So the cursor stays on the conversation's row, as
+        read again, wherever the read found it (#359).
+        """
         found = None
-        if row is not None:
+        opened = self._opened
+        if row is not None and opened is not None and _same_conversation(row, opened.row):
+            found = opened.top  # Where it shows too, as its messages are below it.
+        elif row is not None:
             key = (row.kind, row.id)
-            opened = self._opened
-            if opened is not None and row is not opened.row:
+            if opened is not None:
                 found = next(
                     (
                         opened.top + 1 + offset
@@ -1025,6 +1036,14 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
 def _place(row: Row) -> str:
     """The component class, after ``message-list--``, of a row's state glyph."""
     return _PLACE_CLASSES[row.state.place].removeprefix("message-list--")
+
+
+def _same_conversation(row: Row, conversation: Row) -> bool:
+    """Whether a row is a conversation's own row, as read before or after a re-read: one of
+    more than one message, of its thread (#359). A list that shows conversations shows each at
+    one row, and no thread id is given twice, in any account; a message of the conversation,
+    shown below its row, is a row of one message."""
+    return row.messages > 1 and row.thread is not None and row.thread == conversation.thread
 
 
 def _empty(source: Listed, scope: Scope) -> str:

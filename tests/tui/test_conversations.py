@@ -255,6 +255,84 @@ async def test_right_and_left_expand_and_collapse_a_conversation_in_place(
         assert f"({LENGTH}) ▸" in "\n".join(screen_text(app))
 
 
+async def test_a_refresh_keeps_the_cursor_on_an_expanded_conversations_row_or_message(
+    garden: Backends,
+) -> None:
+    """Read again, as at a sync's or a write's end, the folder keeps the cursor on an expanded
+    conversation's own row, though the read makes that row a new one, and the reader in its
+    thread view (#359); and with the cursor on one of its messages, on that message, which the
+    reader shows alone, as before."""
+    app = app_of(garden)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        messages = app.query_one(MessageList)
+        reader = app.query_one(ReaderPane)
+        await pilot.press("right")
+        await settle(pilot)
+        row = messages.current
+        assert messages.cursor == 0 and row is not None and messages.opened is row
+        assert reader.in_conversation
+        app.refresh_mail()
+        await settle(pilot, seconds=30)
+        assert messages.rows == 3 + LENGTH and messages.opened is not None
+        assert messages.opened is not row  # Read again: its row is a new one.
+        assert messages.cursor == 0 and messages.current == messages.opened
+        assert reader.in_conversation and reader.row is not None
+        assert reader.row.thread == row.thread and len(reader.members) == LENGTH
+
+        await pilot.press("j")  # The conversation's first message, oldest first.
+        await settle(pilot, seconds=30)
+        member = messages.current
+        assert messages.cursor == 1 and member is not None and member.messages == 1
+        assert not reader.in_conversation
+        app.refresh_mail()
+        await settle(pilot, seconds=30)
+        assert messages.rows == 3 + LENGTH and messages.cursor == 1
+        current = messages.current
+        assert current is not None and (current.kind, current.id) == (member.kind, member.id)
+        assert not reader.in_conversation and reader.row is not None
+        assert (reader.row.kind, reader.row.id) == (member.kind, member.id)
+
+
+async def test_a_new_newest_message_keeps_the_cursor_on_its_expanded_conversations_row(
+    tmp_path: Path,
+) -> None:
+    """A new message that makes another one an expanded conversation's newest, and so takes
+    the conversation above a newer note, leaves the cursor on the conversation's row as read
+    again, where it now is, and the reader in its thread view, the new message among the others
+    (#359)."""
+    server = garden_server()
+    note_date = START + timedelta(hours=LENGTH)  # Newer than the conversation, at first.
+    server.add_message("INBOX", single(2), internal_date=note_date)
+    backends = made_backends(tmp_path / "moved", server)
+    app = app_of(backends)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        messages = app.query_one(MessageList)
+        reader = app.query_one(ReaderPane)
+        await pilot.press("j", "right")  # The conversation, below the note.
+        await settle(pilot, seconds=30)
+        row = messages.current
+        assert messages.cursor == 1 and row is not None and row.messages == LENGTH
+        assert messages.opened is row and reader.in_conversation
+        # Its next message arrives in INBOX, newer than the note, and another connection syncs
+        # it, as another process would.
+        arrived = START + timedelta(hours=LENGTH + 1)
+        server.add_message("INBOX", message(LENGTH), internal_date=arrived)
+        with closing(connect(backends.data_dir / CACHE_FILE, CACHE)) as cache:
+            with server.connect() as session:
+                assert sync_account(session, cache, "work").swept
+        app.refresh_mail()
+        await settle(pilot, seconds=30)
+        newest = messages.current
+        assert messages.cursor == 0 and newest is not None and newest == messages.opened
+        assert newest.thread == row.thread and newest.messages == LENGTH + 1
+        assert (newest.kind, newest.id) != (row.kind, row.id)  # Its new newest message.
+        assert messages.rows == 4 + LENGTH + 1
+        assert reader.in_conversation and reader.row == newest
+        assert len(reader.members) == LENGTH + 1
+
+
 async def test_a_50_message_thread_renders_with_folds_and_keeps_its_place(
     garden: Backends,
 ) -> None:
