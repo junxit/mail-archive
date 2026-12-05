@@ -1,0 +1,4 @@
+- Added: while an account's server fails its logins with `[UNAVAILABLE]`, the status bar says "logins down" beside its name, until a login works or is refused (#154)
+- Added: one notification a spell, however many tries fail, says the account's server can't check logins just now, quoting what it said (#154)
+- Changed: an automatic sync no longer says a login failed with `[UNAVAILABLE]`, which that notification says; `ctrl+r`'s sync still says its own (#154)
+- Changed: README.md and docs/PLAN.md (§5.5 step 9) describe the note of a server that can't check logins just now (#154)
