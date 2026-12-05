@@ -25,6 +25,7 @@ from mail_archive.tui.screens.settings import SettingsScreen
 from mail_archive.tui.widgets.explorer import ExplorerTree
 from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.widgets.reader import Loaded, Problem, ReaderPane
+from mail_archive.tui.widgets.sidebar import Sidebar
 from tests.conftest import copy_demo
 from tests.test_autodetect import ISPDB, FakeLookups, document
 from tests.tui.helpers import NARROW_SIZE, SIZE, app_on, settle
@@ -290,6 +291,28 @@ def test_explorer_by_conversation(
             lambda: tree.mode is Mode.CONVERSATION and tree.lines > 0,
             "the conversations",
         )
+
+    assert snap_compare(app_on(demo_mailbox), terminal_size=SIZE, run_before=explore)
+
+
+def test_explorer_on_a_view(demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool]) -> None:
+    """The sidebar's cursor moved from the first INBOX, in Explorer, to the Starred view, then
+    ``v`` and ``b`` twice (#163): the view's conversations, newest first, each with its counts
+    and, as a view spans the accounts, its account's name in the account's color; the title and
+    the breadcrumbs name the view."""
+
+    async def explore(pilot: Pilot[None]) -> None:
+        await settle(pilot)
+        await pilot.press("v")
+        await settle(pilot)
+        await pilot.press("h")
+        sidebar = pilot.app.query_one(Sidebar)
+        views = {node.data.name: node for node in sidebar._view_nodes.values() if node.data}
+        sidebar.move_cursor(views["Starred"])
+        await settle(pilot)
+        for keys in (["v"], ["b"], ["b"]):  # Each once its level is read (#245).
+            await pilot.press(*keys)
+            await settle(pilot)
 
     assert snap_compare(app_on(demo_mailbox), terminal_size=SIZE, run_before=explore)
 

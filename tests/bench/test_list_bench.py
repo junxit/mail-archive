@@ -2,8 +2,9 @@
 16 ms (D15), memory doesn't grow with the folder however far the list scrolls, and with a warm
 cache the main screen is painted in under a second (D15), whether the app was left in the
 folder, in All Inboxes or in a saved view (#132). And for Explorer (#11), which browses the
-same folder: its year level shows with every count at once (#161), and the first page of its
-60,000 conversations shows well inside the time the whole level took before (#161).
+same folder: its year level shows with every count at once (#161), a view's as big as the
+folder's within the same bound (#163), and the first page of its 60,000 conversations shows
+well inside the time the whole level took before (#161).
 
 CI's bench job runs them (``uv run pytest -m bench``), over the corpus that
 :mod:`tests.bench.list_corpus` builds: one folder of 100,000 generated messages.
@@ -22,6 +23,7 @@ conversations are tens of thousands, read a page at a time, and the whole level,
 """
 
 import asyncio
+import dataclasses
 import gc
 import sqlite3
 import statistics
@@ -40,7 +42,8 @@ from mail_archive.core import explorer, listing, ui_state, views
 from mail_archive.core import search as search_module
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
 from mail_archive.core.explorer import Mode
-from mail_archive.core.listing import Scope
+from mail_archive.core.listing import Matching, Scope
+from mail_archive.core.search import parse_query
 from mail_archive.core.state import Place, attach_vault
 from mail_archive.core.vault import open_vault
 from mail_archive.tui.app import MailArchiveApp
@@ -383,6 +386,76 @@ async def test_a_100000_message_folder_shows_its_explorer_year_level_with_every_
         for name, runs in {**timings, **reported}.items():
             print(
                 f"    {name:<40} median {statistics.median(runs) * 1000:6.1f} ms, "
+                f"p95 {p95(runs) * 1000:6.1f} ms, slowest {max(runs) * 1000:6.1f} ms"
+            )
+    for name, runs in timings.items():
+        assert statistics.median(runs) < YEAR_LEVEL_TARGET, name
+        assert p95(runs) < YEAR_LEVEL_TARGET, name
+
+
+#: A view as big as the folder: its query finds each of the folder's messages, in each scope.
+WHOLE_FOLDER_VIEW = "in:inbox"
+
+
+def test_a_views_year_level_reads_inside_the_bound_of_a_folders_of_its_size(
+    corpus: Corpus, cache: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """In each scope, Explorer's year level of a view that finds each of the 100,000-message
+    folder's messages, as many as the folder's level holds, is counted and drawn under the
+    folder's bound (:data:`YEAR_LEVEL_TARGET`) at the median and at p95, warm, with every count
+    of each year, through the same statements as the folder's (#163). The default views' year
+    levels, which find fewer, are reported beside it."""
+    (source,) = [
+        folder.source for folder in listing.account_folders(cache, "work") if folder.source
+    ]
+    backends = corpus.backends
+    config = load_config(backends.config_path, default_vault=backends.default_vault, required=True)
+    me = tuple(config.addresses)
+
+    def view_of(query: str) -> Matching:
+        return Matching(parse_query(query), me=me, now=NOW, tz=UTC)
+
+    whole = view_of(WHOLE_FOLDER_VIEW)
+    timings: dict[str, list[float]] = {}
+    for scope in Scope:
+        size = listing.size(cache, source, scope).rows
+        assert listing.size(cache, whole, scope).rows == size, scope  # The folder's size.
+        explorer.groups(cache, whole, scope, Mode.DATE, tz=UTC)  # Warm.
+        runs = timings[f"{scope} scope, {WHOLE_FOLDER_VIEW}"] = []
+        for _ in range(YEAR_RUNS):
+            start = time.perf_counter()
+            years = explorer.groups(cache, whole, scope, Mode.DATE, tz=UTC)
+            drawn = [f"{label_of(group)} {counts_text(group)}" for group in years]
+            runs.append(time.perf_counter() - start)
+        assert len(drawn) >= 4, scope  # The corpus spans four years.
+        assert sum(group.counts.emails for group in years) == size, scope
+        assert years == explorer.groups(cache, source, scope, Mode.DATE, tz=UTC), scope
+    reported: dict[str, list[float]] = {}
+    for view in views.views(cache):
+        mail = view_of(view.query)
+        explorer.groups(cache, mail, Scope.ALL, Mode.DATE, tz=UTC)  # Warm.
+        runs = reported[f"all scope, {view.name} ({view.query})"] = []
+        for _ in range(5):
+            start = time.perf_counter()
+            explorer.groups(cache, mail, Scope.ALL, Mode.DATE, tz=UTC)
+            runs.append(time.perf_counter() - start)
+    # A view's conversations are found from every row's, which no index by thread covers: its
+    # first page is reported, and is the folder's, each conversation saying its account.
+    runs = reported[f"all scope, {WHOLE_FOLDER_VIEW}, first page of conversations"] = []
+    for _ in range(3):
+        start = time.perf_counter()
+        page = explorer.page(cache, whole, Scope.ALL, Mode.CONVERSATION)
+        runs.append(time.perf_counter() - start)
+    folder_page = explorer.page(cache, source, Scope.ALL, Mode.CONVERSATION)
+    assert [dataclasses.replace(group, account=None) for group in page.groups] == list(
+        folder_page.groups
+    )
+    assert {group.account for group in page.groups} == {"work"} and page.more
+    with capsys.disabled():
+        print(f"\n  a view's year level, as big as the {SIZE:,}-message folder, every count:")
+        for name, runs in {**timings, **reported}.items():
+            print(
+                f"    {name:<52} median {statistics.median(runs) * 1000:6.1f} ms, "
                 f"p95 {p95(runs) * 1000:6.1f} ms, slowest {max(runs) * 1000:6.1f} ms"
             )
     for name, runs in timings.items():

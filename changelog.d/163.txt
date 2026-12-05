@@ -1,0 +1,8 @@
+- Added: Explorer browses All Inboxes and the saved view shown as it browses a folder, with the same levels, counts and keys, each in its own place (#163)
+- Added: `listing.Matching` lists the mail a view finds by its search's own conditions, `search.query_filter()`, so Explorer reads it as a folder's (#163)
+- Added: in All Inboxes and a view, each Explorer conversation names its account, in its color; the title and the bar name what Explorer shows (#163)
+- Changed: `v` on a saved view browses the view itself in Explorer, rather than giving back the folder under it; `Esc` gives that back, as before (#163)
+- Changed: `S` searches All Inboxes, or inside the view shown, as it searches a folder; a search inside a view gives the view back on `Esc` (#163)
+- Added: ui_state keeps Explorer's place in All Inboxes and in each view, as `explorer_in:all_inboxes` and `explorer_in:view:<id>` (#163)
+- Added: a benchmark holds a view's year level, as big as the 100,000-message folder, to the folder's bound, in each scope (#163)
+- Changed: README.md and docs/PLAN.md (§6.1, §6.3) describe Explorer on All Inboxes and views, and what `v` does on a view (#163)

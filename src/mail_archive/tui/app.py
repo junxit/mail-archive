@@ -99,7 +99,9 @@ group of messages lists them in the tree's place, the folder kept to the group, 
 rows, with the reader beside them; ``backspace`` goes back up. ``x`` selects groups and ``e``
 archives them through the List's archive, ``/`` searches inside a group, and ``S`` the whole
 folder. Whether a folder shows Explorer, its mode and its place are kept in ``ui_state``
-(D19), so each folder opens as it was left.
+(D19), so each folder opens as it was left. All Inboxes and the saved view shown are browsed
+the same way (#163), through the same reads, each with a place of its own: a view stays
+shown in Explorer, so ``Esc`` gives back what it was opened over, as from its list.
 
 **Narrow terminals (#30).** Below :data:`NARROW` columns, the reader takes the list's place:
 ``Enter`` opens the cursor's message, and ``Esc`` goes back to the list; the sidebar hides,
@@ -162,7 +164,7 @@ from mail_archive.core.body_cache import BODIES_DIR, BodyCache
 from mail_archive.core.explorer import Group, Mode, Position
 from mail_archive.core.imap import ImapSession
 from mail_archive.core.jobs import BATCH_SIZE
-from mail_archive.core.listing import SERVER, Folder, Found, Row, Scope, Source
+from mail_archive.core.listing import SERVER, Folder, Found, Listed, Matching, Row, Scope, Source
 from mail_archive.core.logins import Refusal
 from mail_archive.core.mime import render
 from mail_archive.core.opening import (
@@ -262,8 +264,10 @@ class _Search:
         cursor: Where the folder's cursor was, to put it back after.
         found: What it found, once read.
         view: The saved view it runs (#12), or None for a search typed.
-        inside: The folder it searches, or the Explorer group (#11), with what to call it, safe
-            to draw; None for all the mail.
+        inside: The folder it searches, All Inboxes, or a view's mail, or an Explorer group of
+            any of them (#11, #163), with what to call it, safe to draw; None for all the mail.
+        back: The view a search typed inside it was made from (#163), which ``Esc`` gives back,
+            as it was left, in Explorer or the List; None for any other search.
     """
 
     text: str
@@ -271,7 +275,8 @@ class _Search:
     cursor: int
     found: Found | None = None
     view: View | None = None
-    inside: tuple[Source, str] | None = None
+    inside: tuple[Listed, str] | None = None
+    back: View | None = None
 
 
 class MainScreen(Screen[None], inherit_bindings=False):
@@ -436,11 +441,14 @@ class MailArchiveApp(App[None]):
         # ui_state.ALL_INBOXES, or a view's id, with ui_state.ALL_INBOXES when it was opened
         # over them (#225); None for the last folder.
         self._left: ui_state.Left | None = None
-        # Explorer (#11): where it was left in each folder (D19), the group whose messages the
-        # list shows in the tree's place, and what the search box searches inside.
+        # Explorer (#11): where it was left in each folder (D19), and in All Inboxes and each
+        # view (#163); the group whose messages the list shows in the tree's place; and what
+        # the search box searches inside, with the view it is inside of, if any.
         self._positions: dict[tuple[str, str], Position] = {}
+        self._place_positions: dict[ui_state.ExplorerPlace, Position] = {}
         self._group: Group | None = None
-        self._search_in: tuple[Source, str] | None = None
+        self._search_in: tuple[Listed, str] | None = None
+        self._search_back: View | None = None
         self._archiving_groups = False
         self._chord: str | None = None
         self._chord_timer: Timer | None = None
@@ -683,15 +691,17 @@ class MailArchiveApp(App[None]):
         return account
 
     async def _read_positions(self) -> None:
-        """Read where Explorer was left in each folder (#11), on the data thread (D6). Losing
-        it is harmless (D19): with none, or one that can't be read, folders open in the List,
-        and that isn't said."""
+        """Read where Explorer was left in each folder (#11), and in All Inboxes and each view
+        (#163), on the data thread (D6). Losing it is harmless (D19): with none, or one that
+        can't be read, they open in the List, and that isn't said."""
         try:
             positions = await self.data.call(ui_state.explorer_positions)
+            places = await self.data.call(ui_state.explorer_places)
         except Exception as error:
             logger.warning("Explorer's places couldn't be read: %s", type(error).__name__)
             return
         self._positions = {**positions, **self._positions}  # One kept meanwhile stands.
+        self._place_positions = {**places, **self._place_positions}
 
     def _folder_of(self, account_id: str) -> Folder | None:
         """An account's last folder, if it still holds mail; else its INBOX, or its first
@@ -872,17 +882,21 @@ class MailArchiveApp(App[None]):
 
         self.run_worker(keep, group="ui-state", exit_on_error=False)
 
-    def _title(self, folder: Folder | AllInboxes) -> None:
-        """Name a folder and its account above the list, and say so of a retired one (D7)."""
+    def _title(self, folder: Folder | AllInboxes | View) -> None:
+        """Name a folder and its account above the list, and say so of a retired one (D7); or
+        All Inboxes, or a view (#163); and say when Explorer shows it."""
+        shown = " · Explorer" if self._exploring() else ""
+        if isinstance(folder, View):
+            self.query_one("#list-pane").border_title = Text(f"{one_line(folder.name)}{shown}")
+            return
         if isinstance(folder, AllInboxes):
-            self.query_one("#list-pane").border_title = Text(ALL_INBOXES)
+            self.query_one("#list-pane").border_title = Text(f"{ALL_INBOXES}{shown}")
             return
         account = self._account(folder.account)
         name = one_line(folder.path[-1] if folder.path else folder.name)
         owner = one_line(account.name) if account is not None else one_line(folder.account)
         if folder.source is not None and folder.source.retired:
             owner += " (retired)"
-        shown = " · Explorer" if self._exploring() else ""
         self.query_one("#list-pane").border_title = Text(f"{name} · {owner}{shown}")
 
     async def _read_header(self, folder: Folder | AllInboxes) -> None:
@@ -911,7 +925,9 @@ class MailArchiveApp(App[None]):
         self._scope_picked = True
         self.scope = scope
         self.query_one(ScopeSwitch).scope = scope
-        if self.folder is not None and self._search is None and not self._explore():
+        if self._explore():  # Explorer's tree, a view's too (#163), read in the scope.
+            pass
+        elif self.folder is not None and self._search is None:
             self.query_one(MessageList).show(self.folder.source, scope)
         self.run_worker(later(self._keep_scope, scope), group="ui-state", exit_on_error=False)
 
@@ -937,13 +953,16 @@ class MailArchiveApp(App[None]):
             logger.warning("the scope switch couldn't be kept: %s", type(error).__name__)
 
     def _row_folder(self, row: Row | None = None) -> tuple[str, str] | None:
-        """Which account and folder a message is in: a search's hit's own folder, else the open
-        folder; None when nothing says, as for All Inboxes with no row."""
+        """Which account and folder a message is in: a search's hit's own folder, or the one a
+        row says it is in, as a conversation's message and a view's row in Explorer do (#163);
+        else the open folder; None when nothing says, as for All Inboxes with no row."""
         found = self._search.found if self._search is not None else None
         place = found.places.get((row.kind, row.id)) if found and row else None
         opened = self.folder
         if place is not None:
             return place
+        if row is not None and row.place is not None and row.account is not None:
+            return row.account, row.place  # A conversation's message, or a view's (#163).
         if isinstance(opened, AllInboxes):  # Each row is of its account's INBOX.
             inbox = opened.inbox_of(row.account) if row is not None else None
             if row is None or row.account is None or inbox is None:
@@ -1357,8 +1376,11 @@ class MailArchiveApp(App[None]):
 
     def _go(self, role: str) -> None:
         """Open the current account's INBOX, Sent or Drafts: in All Inboxes, the cursor's
-        row's account's."""
-        if isinstance(self.folder, AllInboxes):
+        row's account's; in Explorer's tree, its conversation's (#163)."""
+        if isinstance(self.folder, AllInboxes) and self._tree_shown():
+            group = self.query_one(ExplorerTree).current
+            account_id = group.account if group is not None else None
+        elif isinstance(self.folder, AllInboxes):
             row = self.query_one(MessageList).current
             account_id = row.account if row is not None else None
         else:
@@ -2300,22 +2322,27 @@ class MailArchiveApp(App[None]):
     def action_search(self) -> None:
         """Open the search box, with the search shown, if any, to change; above the list, which
         comes back when narrow. In Explorer it searches the group under the cursor, or the
-        group whose messages show (#11); else all the mail."""
-        if self._search is not None:
-            self._search_in = self._search.inside  # The search shown, to change.
-        elif self._exploring():
+        group whose messages show (#11), of a folder, All Inboxes or a view (#163); else all
+        the mail."""
+        search = self._search
+        if self._exploring():
             self._search_in = self._explored_group() or self._whole_folder()
+            self._search_back = self._view_shown()
+        elif search is not None:  # The search shown, to change.
+            self._search_in, self._search_back = search.inside, search.back
         else:
-            self._search_in = None
+            self._search_in, self._search_back = None, None
         self._open_search_box()
 
     def action_search_folder(self) -> None:
-        """Open the search box to search the whole folder shown, in the List or Explorer."""
+        """Open the search box to search the whole folder shown, All Inboxes or the view shown
+        (#163), in the List or Explorer."""
         inside = self._whole_folder()
         if inside is None:
             self.notify("Open a folder to search it.", markup=False)
             return
         self._search_in = inside
+        self._search_back = self._searched_view()
         self._open_search_box()
 
     def _open_search_box(self) -> None:
@@ -2345,7 +2372,8 @@ class MailArchiveApp(App[None]):
             return
         messages = self.query_one(MessageList)
         cursor = self._search.cursor if self._search is not None else messages.cursor
-        self._search = search = _Search(text, query, cursor, inside=self._search_in)
+        inside, back = self._search_in, self._search_back
+        self._search = search = _Search(text, query, cursor, inside=inside, back=back)
         self._arrange_list()  # The list shows what it finds, in Explorer's place too.
         messages.show_rows([], note="Searching…")
         self._show_search(search)
@@ -2371,7 +2399,9 @@ class MailArchiveApp(App[None]):
 
     def open_view(self, view: View, *, keep: bool = True) -> bool:
         """Show what a saved view finds (#12), as a search shows what it finds, until ``Esc``
-        gives back the folder; it runs again as the mail changes, after a sync too.
+        gives back the folder; it runs again as the mail changes, after a sync too. A view left
+        in Explorer shows there, as a folder does (#163), its tree read again as the mail
+        changes.
 
         Args:
             view: The view.
@@ -2392,15 +2422,17 @@ class MailArchiveApp(App[None]):
         cursor = self._search.cursor if self._search is not None else messages.cursor
         self._end_search()
         self._search = search = _Search(view.query, query, cursor, view=view)
-        self._arrange_list()  # The list shows what it finds, in Explorer's place too.
-        messages.show_rows([], note="Searching…")
-        self._show_search(search)
         self.query_one(Sidebar).show_view(view)
         if keep:
             over = isinstance(self.folder, AllInboxes)
             self._keep_left((view.id, ui_state.ALL_INBOXES) if over else view.id)
-        self._run_search(search, keep=False)
         self._start_index()
+        if self._explore():  # Its tree, as it was left (#163): its search isn't run.
+            return True
+        self._arrange_list()  # The list shows what it finds, in Explorer's place too.
+        messages.show_rows([], note="Searching…")
+        self._show_search(search)
+        self._run_search(search, keep=False)
         return True
 
     def _run_search(self, search: _Search, *, keep: bool) -> None:
@@ -2467,10 +2499,19 @@ class MailArchiveApp(App[None]):
         """Close the search box, or the view, and bring back the folder the search was made
         from, or All Inboxes, which is then where the app is left (#132). With neither under
         it, the first folder opens if a sync has listed one since, as after the first sync;
-        else the list shows as the start shows it with no folder (#225)."""
+        else the list shows as the start shows it with no folder (#225). A search typed inside
+        a view gives the view back, as it was left (#163), which is still where the app is
+        left."""
         search = self._search
         self._end_search()
         messages = self.query_one(MessageList)
+        back = search.back if search is not None else None
+        if back is not None:
+            view = next((each for each in self._views if each.id == back.id), None)
+            if view is not None and self.open_view(view, keep=False):
+                tree = self.query_one(ExplorerTree)
+                (tree if self._tree_shown() else messages).focus()
+                return
         if search is not None:
             under = self.folder if self.folder is not None else self._first_folder()
             if under is not None:
@@ -2486,6 +2527,7 @@ class MailArchiveApp(App[None]):
         box.display = False
         self._search = None
         self._search_in = None
+        self._search_back = None
         self.workers.cancel_group(self, "search")
 
     # --- Saved views (#12) ----------------------------------------------------------------
@@ -2538,40 +2580,81 @@ class MailArchiveApp(App[None]):
 
     # --- Explorer (#11) -----------------------------------------------------------------------
 
-    def _position_of(self, folder: Folder | AllInboxes | None) -> Position:
-        """Where Explorer was left in a folder: the List's, for anything else."""
-        if not isinstance(folder, Folder):
-            return Position()
-        return self._positions.get((folder.account, folder.name), Position())
+    def _position_of(self, place: Folder | AllInboxes | View | None) -> Position:
+        """Where Explorer was left in a folder, in All Inboxes or in a view (#163): the List's,
+        for anything else."""
+        if isinstance(place, Folder):
+            return self._positions.get((place.account, place.name), Position())
+        if isinstance(place, AllInboxes):
+            return self._place_positions.get(ui_state.ALL_INBOXES, Position())
+        if isinstance(place, View):
+            return self._place_positions.get(place.id, Position())
+        return Position()
 
-    def _keep_position(self, folder: Folder, position: Position) -> None:
-        """Keep where Explorer is in a folder, here at once and in ``ui_state`` on the data
-        thread (D6, D19), unless it moves again first. Losing it is harmless, so a failure is
-        logged, never said."""
-        key = (folder.account, folder.name)
-        self._positions[key] = position
+    def _keep_position(self, place: Folder | AllInboxes | View, position: Position) -> None:
+        """Keep where Explorer is in a folder, All Inboxes or a view (#163), here at once and in
+        ``ui_state`` on the data thread (D6, D19), unless it moves again first. Losing it is
+        harmless, so a failure is logged, never said."""
+        write: Callable[..., None]
+        if isinstance(place, Folder):
+            key = (place.account, place.name)
+            self._positions[key] = position
+            write, args = ui_state.keep_explorer, (place.account, place.name, position)
+
+            def current() -> bool:
+                return self._positions.get(key) == position
+
+        else:
+            kept: ui_state.ExplorerPlace = (
+                place.id if isinstance(place, View) else ui_state.ALL_INBOXES
+            )
+            self._place_positions[kept] = position
+            write, args = ui_state.keep_explorer_in, (kept, position)
+
+            def current() -> bool:
+                return self._place_positions.get(kept) == position
 
         async def keep() -> None:
             try:
-                await self.data.call(
-                    ui_state.keep_explorer,
-                    folder.account,
-                    folder.name,
-                    position,
-                    wanted=lambda: self._positions.get(key) == position,
-                )
+                await self.data.call(write, *args, wanted=current)
             except Exception as error:
                 logger.warning("Explorer's place couldn't be kept: %s", type(error).__name__)
 
         # The function, not a coroutine of it: one the app ends before starting isn't left.
         self.run_worker(keep, group="ui-state", exit_on_error=False)
 
+    def _shown_place(self) -> Folder | AllInboxes | View | None:
+        """What the list's pane shows, which Explorer can browse (#163): the view shown, else
+        the folder or All Inboxes; None while a search typed shows, or nothing."""
+        if self._search is not None:
+            return self._search.view
+        return self.folder
+
+    def _explored(self, place: Folder | AllInboxes | View) -> Listed | None:
+        """What Explorer reads for a folder, All Inboxes or a view (#163): the folder's rows,
+        the INBOXes', or the view's mail as of now, as its search would find it; None for a
+        folder with no mail, or a view whose query this release can't read."""
+        if not isinstance(place, View):
+            return place.source
+        try:
+            query = parse_query(place.query)
+        except QueryError:  # Its search says so, as it opens.
+            return None
+        return Matching(
+            query,
+            retired=tuple(sorted(self._retired())),
+            me=tuple(sorted(self.config.addresses)),
+            now=self._now(),
+            tz=self._tz,
+        )
+
     def _exploring(self) -> bool:
-        """Whether the list's pane shows Explorer: the open folder's, while no search shows."""
-        folder = self.folder
-        if self._search is not None or not isinstance(folder, Folder) or folder.source is None:
+        """Whether the list's pane shows Explorer: the open folder's, All Inboxes' or the view's
+        shown (#163), while no search typed shows."""
+        place = self._shown_place()
+        if place is None or (isinstance(place, Folder) and place.source is None):
             return False
-        return self._position_of(folder).shown
+        return self._position_of(place).shown
 
     def _tree_shown(self) -> bool:
         """Whether Explorer's tree shows, in the list's place, rather than a group's messages."""
@@ -2602,22 +2685,27 @@ class MailArchiveApp(App[None]):
         self._lay_out()
 
     def _explore(self) -> bool:
-        """Show the open folder in Explorer, where it was left, if it was left in Explorer: its
-        tree, read down to the group the cursor was on, and that group's messages if they
-        showed.
+        """Show what the list's pane shows in Explorer, where it was left, if it was left in
+        Explorer: a folder, All Inboxes or a view (#163); its tree, read down to the group the
+        cursor was on, and that group's messages if they showed.
 
         Returns:
             Whether it shows in Explorer.
         """
-        folder = self.folder
-        if not self._exploring() or not isinstance(folder, Folder):
+        place = self._shown_place()
+        if place is None or not self._exploring():
             return False
-        position = self._position_of(folder)
+        source = self._explored(place)
+        if source is None:
+            return False
+        position = self._position_of(place)
         self._group = None
-        self._title(folder)
+        self._title(place)
         self._arrange_list()
-        self.query_one(ExplorerTree).show(
-            folder.source,
+        tree = self.query_one(ExplorerTree)
+        tree.accounts = self._account_marks()
+        tree.show(
+            source,
             self.scope,
             position.mode,
             position.days,
@@ -2627,69 +2715,114 @@ class MailArchiveApp(App[None]):
         self._show_bar()
         return True
 
-    def _crumbs(self, folder: Folder) -> list[str]:
-        """The breadcrumbs' first two: the account and the folder, safe to draw."""
-        account = self._account(folder.account)
-        owner = self._account_name(account) if account is not None else one_line(folder.account)
-        return [owner, one_line(folder.path[-1] if folder.path else folder.name)]
+    def _account_marks(self) -> dict[str, tuple[str, str | None]]:
+        """Each sidebar account's name, safe to draw, and color, by its id, for the lines of
+        conversations in what spans accounts (#163): a retired one's color is None, as the List
+        marks its rows muted."""
+        colors = self._colors()
+        return {entry.id: (entry.name, colors.get(entry.id)) for entry in self._accounts}
+
+    def _crumbs(self, place: Folder | AllInboxes | View) -> list[str]:
+        """The breadcrumbs' first: the account and the folder; All Inboxes; or the view's name
+        (#163); safe to draw."""
+        if isinstance(place, View):
+            return [one_line(place.name)]
+        if isinstance(place, AllInboxes):
+            return [ALL_INBOXES]
+        account = self._account(place.account)
+        owner = self._account_name(account) if account is not None else one_line(place.account)
+        return [owner, one_line(place.path[-1] if place.path else place.name)]
 
     def _show_bar(self) -> None:
-        """Show in Explorer's bar how the folder is grouped, and where the cursor is: on a
+        """Show in Explorer's bar how what it browses is grouped, and where the cursor is: on a
         group, or in a group's messages."""
-        folder = self.folder
-        if not isinstance(folder, Folder):
+        place = self._shown_place()
+        if place is None:
             return
-        position = self._position_of(folder)
+        position = self._position_of(place)
         tree = self.query_one(ExplorerTree)
         group = self._group if self._group is not None else tree.current
         if group is not None:
             group = tree.group_at(group.path) or group  # As last counted.
-        crumbs = self._crumbs(folder) + (tree.crumbs(group.path) if group is not None else [])
+        crumbs = self._crumbs(place) + (tree.crumbs(group.path) if group is not None else [])
+        whole = "view" if isinstance(place, View) else "folder"
+        if isinstance(place, AllInboxes):
+            whole = "inboxes"
         self.query_one(ExplorerBar).show(
-            position.mode, position.days, crumbs, group, rows=self._group is not None
+            position.mode,
+            position.days,
+            crumbs,
+            group,
+            rows=self._group is not None,
+            whole=whole,
         )
 
-    def _explored_group(self) -> tuple[Source, str] | None:
+    def _explored_group(self) -> tuple[Listed, str] | None:
         """The group ``/`` searches in Explorer: the one whose messages show, else the one under
-        the tree's cursor; with what to call it, safe to draw."""
-        folder = self.folder
-        if not isinstance(folder, Folder) or folder.source is None:
+        the tree's cursor; of a folder, All Inboxes or a view (#163); with what to call it, safe
+        to draw."""
+        place = self._shown_place()
+        source = self._explored(place) if place is not None else None
+        if place is None or source is None:
             return None
         tree = self.query_one(ExplorerTree)
         group = self._group if self._group is not None else tree.current
         if group is None:
             return None
-        mode = self._position_of(folder).mode
+        mode = self._position_of(place).mode
         within = explorer.within(mode, group.path, tz=self._tz)
-        place = " › ".join(self._crumbs(folder) + tree.crumbs(group.path))
-        return dataclasses.replace(folder.source, within=within), place
+        named = " › ".join(self._crumbs(place) + tree.crumbs(group.path))
+        return listing.kept_to(source, within), named
 
-    def _whole_folder(self) -> tuple[Source, str] | None:
-        """The folder ``S`` searches: the one shown, with what to call it, safe to draw."""
-        folder = self.folder
-        if not isinstance(folder, Folder) or folder.source is None:
+    def _searched_view(self) -> View | None:
+        """The view a search typed now would be inside: the view shown, or the one a search
+        shown was typed inside (#163)."""
+        search = self._search
+        if search is None:
             return None
-        return folder.source, " › ".join(self._crumbs(folder))
+        return search.view if search.view is not None else search.back
+
+    def _whole_folder(self) -> tuple[Listed, str] | None:
+        """What ``S`` searches: the folder shown, All Inboxes, or the view shown or searched
+        inside (#163), with what to call it, safe to draw."""
+        view = self._searched_view()
+        place = view if view is not None else self.folder
+        source = self._explored(place) if place is not None else None
+        if place is None or source is None:
+            return None
+        return source, " › ".join(self._crumbs(place))
 
     def action_explorer(self) -> None:
-        """Show the open folder in Explorer, where it was left, or back in the List; from a
-        search, in Explorer."""
+        """Show what the list shows in Explorer, where it was left, or back in the List: the
+        open folder, All Inboxes, or the view shown (#163), which stays shown, Explorer's
+        place kept as a folder's is; from a search typed, what it gives back, in Explorer: the
+        folder, All Inboxes, or the view it was typed inside."""
+        search = self._search
+        view = self._searched_view()
+        if view is not None:
+            view = next((each for each in self._views if each.id == view.id), view)
+            position = self._position_of(view)
+            shown = True if search is not None and search.view is None else not position.shown
+            self._keep_position(view, dataclasses.replace(position, shown=shown))
+            self.open_view(view, keep=False)
+            return
         folder = self.folder
-        if not isinstance(folder, Folder) or folder.source is None:
-            self.notify("Explorer browses one folder at a time: open a folder first.", markup=False)
+        if folder is None or folder.source is None:
+            self.notify("Open a folder, All Inboxes or a view to see it in Explorer.", markup=False)
             return
         position = self._position_of(folder)
-        shown = True if self._search is not None else not position.shown
+        shown = True if search is not None else not position.shown
         self._keep_position(folder, dataclasses.replace(position, shown=shown))
         self.open_folder(folder, keep=False)
-        self._keep_left(None)  # From a view, the folder is where the app is left (#132).
+        # From a search, what it gives back is where the app is left (#132).
+        self._keep_left(ui_state.ALL_INBOXES if isinstance(folder, AllInboxes) else None)
 
     def action_explorer_up(self) -> None:
         """Go up a level in Explorer: from a group's messages back to the tree, else to the
         cursor's group's parent."""
-        folder = self.folder
+        place = self._shown_place()
         tree = self.query_one(ExplorerTree)
-        if not self._exploring() or not isinstance(folder, Folder):
+        if not self._exploring() or place is None:
             self.bell()
             return
         group = self._group
@@ -2698,34 +2831,33 @@ class MailArchiveApp(App[None]):
                 self.bell()
             return
         self._group = None
-        position = self._position_of(folder)
-        self._keep_position(folder, dataclasses.replace(position, path=group.path, rows=False))
-        self._title(folder)
+        position = self._position_of(place)
+        self._keep_position(place, dataclasses.replace(position, path=group.path, rows=False))
+        self._title(place)
         self._arrange_list()
         tree.go_to(group.path)
         tree.focus()
         self._show_bar()
 
     def action_browse_by(self) -> None:
-        """Browse the folder by the next mode: Date, Sender, Conversation, then Date again,
-        from the top."""
-        folder = self.folder
-        if not self._exploring() or not isinstance(folder, Folder):
+        """Browse by the next mode: Date, Sender, Conversation, then Date again, from the top."""
+        place = self._shown_place()
+        if not self._exploring() or place is None:
             self.bell()
             return
-        position = self._position_of(folder)
+        position = self._position_of(place)
         modes = list(Mode)
         mode = modes[(modes.index(position.mode) + 1) % len(modes)]
-        self._keep_position(folder, dataclasses.replace(position, mode=mode, path=(), rows=False))
+        self._keep_position(place, dataclasses.replace(position, mode=mode, path=(), rows=False))
         self._explore()
 
     def action_date_detail(self) -> None:
         """Take date groups down to days, or back to months, keeping the cursor's place."""
-        folder = self.folder
-        if not self._exploring() or not isinstance(folder, Folder):
+        place = self._shown_place()
+        if not self._exploring() or place is None:
             self.bell()
             return
-        position = self._position_of(folder)
+        position = self._position_of(place)
         if position.mode is not Mode.DATE:
             keys = self.keys.keys_for("browse_by")
             how = f": press {display(keys[0])} to browse by date" if keys else ""
@@ -2734,39 +2866,41 @@ class MailArchiveApp(App[None]):
         days = not position.days
         path = position.path[: explorer.depth(Mode.DATE, days=days)]
         rows = position.rows and explorer.is_leaf(Mode.DATE, path, days=days)
-        self._keep_position(folder, dataclasses.replace(position, days=days, path=path, rows=rows))
+        self._keep_position(place, dataclasses.replace(position, days=days, path=path, rows=rows))
         self._explore()
 
     @_needs_panes
     def on_explorer_tree_moved(self, event: ExplorerTree.Moved) -> None:
         """Keep the group the tree's cursor is on as Explorer's place, and show it in the bar."""
-        folder = self.folder
-        if not self._exploring() or not isinstance(folder, Folder):
+        place = self._shown_place()
+        if not self._exploring() or place is None:
             return
         if self._group is None:
-            position = self._position_of(folder)
+            position = self._position_of(place)
             path = event.group.path if event.group is not None else ()
             if position.path != path or position.rows:
                 kept = dataclasses.replace(position, path=path, rows=False)
-                self._keep_position(folder, kept)
+                self._keep_position(place, kept)
         self._show_bar()
 
     @_needs_panes
     def on_explorer_tree_opened(self, event: ExplorerTree.Opened) -> None:
-        """List a group's messages, in the tree's place: the List's rows, kept to the group."""
-        folder = self.folder
-        if not self._exploring() or not isinstance(folder, Folder) or folder.source is None:
+        """List a group's messages, in the tree's place: the List's rows, kept to the group; of
+        a folder, All Inboxes or a view (#163)."""
+        place = self._shown_place()
+        source = self._explored(place) if place is not None else None
+        if not self._exploring() or place is None or source is None:
             return
         group = event.group
-        position = self._position_of(folder)
+        position = self._position_of(place)
         within = explorer.within(position.mode, group.path, tz=self._tz)
         if within is None:
             return
         self._group = group
-        self._keep_position(folder, dataclasses.replace(position, path=group.path, rows=True))
+        self._keep_position(place, dataclasses.replace(position, path=group.path, rows=True))
         self._arrange_list()
         messages = self.query_one(MessageList)
-        messages.show(dataclasses.replace(folder.source, within=within), self.scope)
+        messages.show(listing.kept_to(source, within), self.scope)
         if self.focused is not self.query_one(Sidebar):
             messages.focus()
         self._show_bar()
@@ -2780,67 +2914,78 @@ class MailArchiveApp(App[None]):
     def _archive_groups(self) -> None:
         """Archive what ``e`` takes in Explorer's tree: the selected groups, else the cursor's;
         each the server rows the List lists in it, read on the data thread, through the same
-        archive as the List's selection (#29). Nothing on the server or in the vault moves."""
+        archive as the List's selection (#29), one request for each account whose mail it
+        holds, as in All Inboxes or a view (#163). Nothing on the server or in the vault
+        moves."""
         tree = self.query_one(ExplorerTree)
-        folder = self.folder
+        place = self._shown_place()
+        source = self._explored(place) if place is not None else None
         chosen = tree.chosen or ([tree.current] if tree.current is not None else [])
-        if not isinstance(folder, Folder) or folder.source is None or not chosen:
+        if place is None or source is None or not chosen:
             self.notify("Nothing to archive: no group is chosen.", markup=False)
             return
-        account = self._account(folder.account)
-        place = " › ".join(self._crumbs(folder))
-        if folder.source.retired:
-            self.notify(f"Nothing to archive from {place}: its account is retired.", markup=False)
-            return
-        if account is None:
-            self.notify(
-                f"Nothing to archive from {place}: its account isn't in the config file.",
-                markup=False,
-            )
-            return
+        named = " › ".join(self._crumbs(place))
+        if isinstance(place, Folder):
+            if isinstance(source, Source) and source.retired:
+                self.notify(
+                    f"Nothing to archive from {named}: its account is retired.", markup=False
+                )
+                return
+            if self._account(place.account) is None:
+                self.notify(
+                    f"Nothing to archive from {named}: its account isn't in the config file.",
+                    markup=False,
+                )
+                return
         if self._archiving_groups:
             self._tell_running("An archive is starting already")
             return
-        mode = self._position_of(folder).mode
+        mode = self._position_of(place).mode
         withins = [explorer.within(mode, group.path, tz=self._tz) for group in chosen]
         names = (
             " › ".join(tree.crumbs(chosen[0].path))
             if len(chosen) == 1
             else count(len(chosen), "group")
         )
+        where = one_line(place.name) if isinstance(place, Folder | View) else ALL_INBOXES
         self._archiving_groups = True
         chosen_withins = [each for each in withins if each is not None]
         self.run_worker(
-            partial(self._archive_chosen, folder.source, account, chosen_withins, names),
+            partial(self._archive_chosen, source, chosen_withins, names, where),
             group="archive-groups",
             exit_on_error=False,
         )
 
     async def _archive_chosen(
-        self, source: Source, account: Account, withins: list[listing.Within], names: str
+        self, source: Listed, withins: list[listing.Within], names: str, where: str
     ) -> None:
-        """Read the chosen groups' server rows on the data thread, then archive them as a job."""
+        """Read the chosen groups' server rows on the data thread, by account, then archive
+        them as a job: each account's that the config file lists, as a retired one's server
+        is never read (D7)."""
         try:
-            ids = await self.data.call(explorer.server_ids, source, self.scope, withins)
+            found = await self.data.call(explorer.server_rows, source, self.scope, withins)
         except Exception as error:  # Shown as a notification, never as a traceback.
             self.notify(one_line(f"Can't archive: {error}"), severity="error", markup=False)
             return
         finally:
             self._archiving_groups = False
-        if not ids:
+        requests = []
+        for account_id, ids in found.items():
+            account = self._account(account_id)
+            if account is not None and ids:
+                label = f"{names} · {where} · {self._account_name(account)}"
+                requests.append(ArchiveRequest(account, label, names, ids=tuple(ids)))
+        if not requests:
             self.notify("Nothing to archive: your vault holds it already.", markup=False)
             return
         if "archive" in self.jobs:
             self._tell_running("An archive is running already")
             return
-        owner = self._account_name(account)
-        label = f"{names} · {one_line(source.name)} · {owner}"
-        request = ArchiveRequest(account, label, names, ids=tuple(ids))
         body = partial(
             archiving.archive,
             backends=self.backends,
             config=self.config,
-            requests=[request],
+            requests=requests,
             logins=self.logins,  # So a refused login is no login at all (#151).
             batch_size=self.archive_batch_size,
         )
@@ -2945,16 +3090,17 @@ class MailArchiveApp(App[None]):
                 self.folder = fresh
                 if shown is None and not sidebar.on_account(fresh.account):
                     sidebar.show_folder(fresh)
-        if self._search is not None:
-            self._run_search(self._search, keep=True)
-        elif self._exploring() and isinstance(self.folder, Folder):
-            source = self.folder.source
-            self.query_one(ExplorerTree).reload(source)
+        place = self._shown_place()
+        explored = self._explored(place) if place is not None and self._exploring() else None
+        if place is not None and explored is not None:  # A folder's, All Inboxes' or a view's.
+            self.query_one(ExplorerTree).reload(explored)
             group = self._group
-            if group is not None and source is not None:
-                mode = self._position_of(self.folder).mode
+            if group is not None:
+                mode = self._position_of(place).mode
                 within = explorer.within(mode, group.path, tz=self._tz)
-                self.query_one(MessageList).reload(dataclasses.replace(source, within=within))
+                self.query_one(MessageList).reload(listing.kept_to(explored, within))
+        elif self._search is not None:
+            self._run_search(self._search, keep=True)
         elif self.folder is not None and self.folder.source is not None:
             self.query_one(MessageList).reload(self.folder.source)
             self.run_worker(
@@ -3146,10 +3292,11 @@ def _found(
     me: frozenset[str],
     now: datetime,
     retired: frozenset[str],
-    inside: Source | None = None,
+    inside: Listed | None = None,
 ) -> Found:
     """Run a search on the data thread, for the list: :func:`mail_archive.core.listing.found`,
-    inside a folder or an Explorer group (#11) when one is given."""
+    inside a folder, All Inboxes or a view, or an Explorer group of one (#11, #163), when one
+    is given."""
     return listing.found(
         cache, query, retired=retired, limit=SEARCH_LIMIT, tz=tz, me=me, now=now, source=inside
     )

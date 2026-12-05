@@ -62,11 +62,17 @@ in place of a folder's (#29), each on its own; :func:`rows` reads any rows by th
 saved view (#12) is a search. :func:`gathered` gathers a search's hits into their
 conversations, as a folder's rows are gathered, for ``mail-archive search`` (#158).
 
+**A view's mail** (:class:`Matching`, #163) is what a saved view's search finds, listed as a
+folder's rows are, a page at a time by keyset and in a scope, for Explorer to group: its sides
+are the search's own conditions (:func:`~mail_archive.core.search.query_filter`) over every
+account's rows, so that a folder's tree and a view's are read by the same statements.
+
 **Some of a folder's rows** (:class:`Within`, #11). A folder's :attr:`Source.within` keeps its
 sides to the rows that also meet it, such as an Explorer group's
 (:mod:`mail_archive.core.explorer`), each listed on its own, since a conversation reaches past
-them. :func:`restriction` gives a search the same rows, so ``/`` can search inside a group, and
-:func:`server_ids` the server's, so ``e`` can archive it.
+them; :func:`kept_to` keeps each folder of a unified list, or a view's mail, to them too
+(#163). :func:`restriction` gives a search the same rows, so ``/`` can search inside a group,
+and :func:`server_ids` and :func:`server_rows` the server's, so ``e`` can archive it.
 
 **Conversations (#10).** With ``conversations``, a folder lists each conversation once, at its
 newest row there in the scope, which carries the conversation's messages
@@ -104,7 +110,7 @@ from typing import NamedTuple
 
 from mail_archive.core.conversations import VAULT_THREAD_TABLE, own_copies
 from mail_archive.core.db import read_transaction
-from mail_archive.core.search import Hit, Query, Restriction, search
+from mail_archive.core.search import Hit, Query, Restriction, parse_query, query_filter, search
 from mail_archive.core.state import (
     SERVER_BACKED_UP,
     SERVER_IN_VAULT,
@@ -217,6 +223,41 @@ class Unified:
     sources: tuple[Source, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class Matching:
+    """The mail a saved view finds (#12), listed as a folder's is (#163): every account's,
+    kept to what the view's query matches, as its search reads it.
+
+    Its rows are a search's (:func:`~mail_archive.core.search.query_filter`): each present
+    server row that matches, and in the All scope each matching vault copy the server has no
+    present copy of, but every copy of a retired account's (D7). The Server scope keeps the
+    server rows, and the Vault scope every matching vault copy, as a folder's Vault scope lists
+    its copies whether or not the server has them too. Explorer groups them, and the list
+    pages a group's, as it does a folder's; each row stands for one message, as a search's hits
+    do, and says its account and folder.
+
+    Attributes:
+        query: The view's query.
+        retired: The accounts the config file no longer lists (D7), as a search takes them.
+        me: My addresses, for ``from:me``, ``to:me`` and ``is:needs-reply``.
+        now: The time a time ago, such as ``after:30d``, counts back from; None for the time
+            each read starts.
+        tz: The time zone of ``before:`` and ``after:`` days; None for the local one.
+        within: Only these of its rows, such as an Explorer group's; None for all of them.
+    """
+
+    query: Query
+    retired: tuple[str, ...] = ()
+    me: tuple[str, ...] = ()
+    now: datetime | None = None
+    tz: tzinfo | None = None
+    within: Within | None = None
+
+
+#: What a list reads: a folder, folders listed as one, or a view's mail.
+type Listed = Source | Unified | Matching
+
+
 @dataclass(frozen=True, slots=True, order=True)
 class Edge:
     """A row's place in the list's order.
@@ -261,7 +302,8 @@ class Row:
         senders: Who wrote them, each once, oldest first: a name (or None) and an address (or
             None). Untrusted text (D20).
         place: The folder a conversation's message is in, which may be another than the
-            list's, as :func:`conversation_rows` reads it; else None. Untrusted text.
+            list's, as :func:`conversation_rows` reads it; or the folder a row of a view's mail
+            is in (:class:`Matching`); else None. Untrusted text.
         account: Its account's id, which a unified list's rows each show (#12); None for a
             row made by hand.
     """
@@ -408,6 +450,9 @@ class _Side:
             conversation's newest on the side (#10); else always true.
         key: With conversations, its conversation's key, the same for every row of it on the
             side and another for each row without a thread; else None.
+        shown: For a view's vault side, its rows' FROM clause with what they show joined
+            (:data:`VAULT_SHOWN_JOINS`), as its own conditions need; None for a folder's, whose
+            rows a reader joins it to when asked.
     """
 
     kind: int
@@ -416,6 +461,7 @@ class _Side:
     params: dict[str, object]
     leader: str = "1"
     key: str | None = None
+    shown: str | None = None
 
     @property
     def alias(self) -> str:
@@ -627,12 +673,47 @@ def _vault_side(
     )
 
 
-def _sides(source: Source, scope: Scope, *, conversations: bool = False) -> list[_Side]:
-    """The sides a scope reads.
+def _matching_sides(matching: Matching, scope: Scope) -> list[_Side]:
+    """The sides a view's mail reads in a scope (#163): the rows its search would find, by the
+    conditions search writes for them, and in the Vault scope every matching vault copy.
+
+    Returns:
+        The sides, server first; none that the query rules out whole.
+    """
+    found = query_filter(
+        matching.query, retired=matching.retired, tz=matching.tz, me=matching.me, now=matching.now
+    )
+    params = dict(found.params)
+    within = matching.within
+    if within is not None:
+        params.update(within.params)
+    sides = []
+    if scope is not Scope.VAULT and found.server != "0":
+        where = [found.server, *([f"({within.server})"] if within is not None else [])]
+        rows = "server_messages s JOIN folders f ON f.id = s.folder_id"
+        sides.append(_Side(SERVER, rows, " AND ".join(where), params))
+    if scope is not Scope.SERVER and found.vault != "0":
+        where = [found.vault]
+        if scope is Scope.ALL:  # Each message once: the cheaper term first, as a search's.
+            where = [found.off_server[0], found.vault, found.off_server[1]]
+        if within is not None:
+            where.append(f"({within.vault})")
+        # A copy's body is joined only for a query that reads it: three probes a copy.
+        joins = _VAULT_JOINS if found.bodies else f"{_VAULT_FOLDER_JOIN}\n{_VAULT_CACHE_JOINS}"
+        rows = f"{VAULT_SCHEMA}.messages v {joins}"
+        shown = f"{VAULT_SCHEMA}.messages v {VAULT_SHOWN_JOINS}"
+        sides.append(_Side(VAULT, rows, " AND ".join(where), params, shown=shown))
+    return sides
+
+
+def _sides(source: Source | Matching, scope: Scope, *, conversations: bool = False) -> list[_Side]:
+    """The sides a scope reads: a folder's, or a view's mail's.
 
     Returns:
         The sides, server first.
     """
+    if isinstance(source, Matching):
+        return _matching_sides(source, scope)
     sides: list[_Side | None] = []
     if scope is not Scope.VAULT:
         sides.append(_server_side(source, conversations=conversations))
@@ -643,21 +724,22 @@ def _sides(source: Source, scope: Scope, *, conversations: bool = False) -> list
     return [side for side in sides if side is not None]
 
 
-def _grouped(source: Source, conversations: bool) -> bool:
+def _grouped(source: Source | Matching, conversations: bool) -> bool:
     """Whether to list a folder's conversations: never only some of a folder's rows
-    (:attr:`Source.within`, #11), since a conversation reaches past them."""
-    return conversations and source.within is None
+    (:attr:`Source.within`, #11), since a conversation reaches past them, nor a view's mail,
+    whose rows stand for one message each, as a search's hits do (#163)."""
+    return conversations and isinstance(source, Source) and source.within is None
 
 
-def _sources(listed: Source | Unified) -> tuple[Source, ...]:
-    """The folders a list reads: a folder, or each of a unified list's."""
+def _sources(listed: Listed) -> tuple[Source | Matching, ...]:
+    """What a list reads: a folder, each of a unified list's, or a view's mail."""
     return listed.sources if isinstance(listed, Unified) else (listed,)
 
 
-def _listed_sides(listed: Source | Unified, scope: Scope, conversations: bool) -> list[_Side]:
-    """The sides a folder, or a unified list, reads in a scope: each folder's, server first,
-    with its conversations once each. A retired account's conversations are its vault copies
-    alone (D7), which its only side gives."""
+def _listed_sides(listed: Listed, scope: Scope, conversations: bool) -> list[_Side]:
+    """The sides a folder, a unified list or a view's mail reads in a scope: each folder's,
+    server first, with its conversations once each. A retired account's conversations are its
+    vault copies alone (D7), which its only side gives."""
     return [
         side
         for source in _sources(listed)
@@ -857,6 +939,7 @@ def _numbered(side: _Side, number: int) -> _Side:
         {f"{name}_{number}": value for name, value in side.params.items()},
         rename(side.leader),
         None if side.key is None else rename(side.key),
+        None if side.shown is None else rename(side.shown),
     )
 
 
@@ -904,7 +987,7 @@ def _at(
 
 def page(
     cache: sqlite3.Connection,
-    source: Source | Unified,
+    source: Listed,
     scope: Scope,
     *,
     after: Edge | None = None,
@@ -922,7 +1005,8 @@ def page(
     Args:
         cache: The header cache, with ``vault.db`` attached
             (:func:`~mail_archive.core.state.attach_vault`).
-        source: The folder, or a unified list of folders (#12).
+        source: The folder, a unified list of folders (#12), or a view's mail (#163), whose
+            rows each say the folder they are in (:attr:`Row.place`).
         scope: Which of its rows.
         after: Read the rows after this edge.
         before: Read the rows before this edge: the page that ends just before it.
@@ -954,13 +1038,12 @@ def page(
             edges = _at(cache, sides, known, offset, limit)
         else:
             edges = _merge_after(cache, sides, after, limit)
-        found = _rows(cache, edges)
-        return _with_conversations(cache, found, source) if conversations else found
+        return _shown(cache, _rows(cache, edges), source, conversations)
 
 
 def last_page(
     cache: sqlite3.Connection,
-    source: Source | Unified,
+    source: Listed,
     scope: Scope,
     *,
     limit: int = PAGE,
@@ -970,7 +1053,7 @@ def last_page(
 
     Args:
         cache: The header cache, with ``vault.db`` attached.
-        source: The folder, or a unified list of folders.
+        source: The folder, a unified list of folders, or a view's mail.
         scope: Which of its rows.
         limit: The most rows.
         conversations: List each conversation once, as :func:`page` does.
@@ -981,12 +1064,22 @@ def last_page(
     sides = _listed_sides(source, scope, conversations)
     with read_transaction(cache):
         found = _rows(cache, _merge_before(cache, sides, None, limit))
-        return _with_conversations(cache, found, source) if conversations else found
+        return _shown(cache, found, source, conversations)
+
+
+def _shown(
+    cache: sqlite3.Connection, found: list[Row], source: Listed, conversations: bool
+) -> list[Row]:
+    """Give a page's rows what the list shows of them besides: a folder's, their
+    conversations; a view's mail's, the folder each is in, as a search's hits say theirs."""
+    if isinstance(source, Matching):
+        return _placed(cache, found)
+    return _with_conversations(cache, found, source) if conversations else found
 
 
 def size(
     cache: sqlite3.Connection,
-    source: Source | Unified,
+    source: Listed,
     scope: Scope,
     *,
     conversations: bool = False,
@@ -995,7 +1088,7 @@ def size(
 
     Args:
         cache: The header cache, with ``vault.db`` attached.
-        source: The folder, or a unified list of folders.
+        source: The folder, a unified list of folders, or a view's mail.
         scope: Which of its rows.
         conversations: Count each conversation once, as :func:`page` lists them.
 
@@ -1045,13 +1138,21 @@ _VAULT_BODY_KEY = """b.account = v.account AND (
     OR (v.identity IS NULL AND (vf.name IS NULL OR v.uid IS NULL) AND b.sha256 = v.sha256)
 )"""
 
-#: A vault row's indexed body "b", if any, by its key; and its cache row "o" where it was
-#: archived from, if the cache still has one, in that row's folder "g".
-_VAULT_JOINS = f"""JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id
-LEFT JOIN bodies b ON {_VAULT_BODY_KEY}
-LEFT JOIN folders g ON g.account = vf.account AND g.name = vf.name
+#: A vault row's folder "vf".
+_VAULT_FOLDER_JOIN = f"JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id"
+
+#: A vault row's indexed body "b", if any, by its key.
+_VAULT_BODY_JOIN = f"LEFT JOIN bodies b ON {_VAULT_BODY_KEY}"
+
+#: A vault row's cache row "o" where it was archived from, if the cache still has one, in that
+#: row's folder "g".
+_VAULT_CACHE_JOINS = """LEFT JOIN folders g ON g.account = vf.account AND g.name = vf.name
 LEFT JOIN server_messages o
     ON o.folder_id = g.id AND o.uidvalidity = v.uidvalidity AND o.uid = v.uid"""
+
+#: A vault row's folder "vf", its indexed body "b", if any, by its key; and its cache row "o"
+#: where it was archived from, if the cache still has one, in that row's folder "g".
+_VAULT_JOINS = f"{_VAULT_FOLDER_JOIN}\n{_VAULT_BODY_JOIN}\n{_VAULT_CACHE_JOINS}"
 
 #: What a server row "s" joins for what it shows: its indexed body "b" when sync couldn't read
 #: its headers, which is all they can come from then.
@@ -1455,25 +1556,30 @@ def conversation_rows(cache: sqlite3.Connection, members: Sequence[Edge]) -> lis
         The rows; one that is gone is left out.
     """
     with read_transaction(cache):
-        found = _rows(cache, members)
-        server_ids = [row.id for row in found if row.kind == SERVER]
-        vault_ids = [row.id for row in found if row.kind == VAULT]
-        places: dict[tuple[int, int], str] = {}
-        if server_ids:
-            for row_id, name in cache.execute(
-                "SELECT s.id, f.name FROM server_messages s JOIN folders f ON f.id = s.folder_id "
-                "WHERE s.id IN (SELECT value FROM json_each(?))",
-                (json.dumps(server_ids),),
-            ):
-                places[SERVER, row_id] = name
-        if vault_ids:
-            statement = f"""
-                SELECT v.id, {VAULT_FOLDER_NAME} FROM {VAULT_SCHEMA}.messages v
-                    JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id
-                WHERE v.id IN (SELECT value FROM json_each(?))
-                """  # noqa: S608 - built from constants
-            for row_id, name in cache.execute(statement, (json.dumps(vault_ids),)):
-                places[VAULT, row_id] = name
+        return _placed(cache, _rows(cache, members))
+
+
+def _placed(cache: sqlite3.Connection, found: list[Row]) -> list[Row]:
+    """Give some rows the folder each is in (:attr:`Row.place`): a server row's, and the one a
+    vault copy was archived from, as a search's hit names it."""
+    server_ids = [row.id for row in found if row.kind == SERVER]
+    vault_ids = [row.id for row in found if row.kind == VAULT]
+    places: dict[tuple[int, int], str] = {}
+    if server_ids:
+        for row_id, name in cache.execute(
+            "SELECT s.id, f.name FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+            "WHERE s.id IN (SELECT value FROM json_each(?))",
+            (json.dumps(server_ids),),
+        ):
+            places[SERVER, row_id] = name
+    if vault_ids:
+        statement = f"""
+            SELECT v.id, {VAULT_FOLDER_NAME} FROM {VAULT_SCHEMA}.messages v
+                JOIN {VAULT_SCHEMA}.folders vf ON vf.id = v.folder_id
+            WHERE v.id IN (SELECT value FROM json_each(?))
+            """  # noqa: S608 - built from constants
+        for row_id, name in cache.execute(statement, (json.dumps(vault_ids),)):
+            places[VAULT, row_id] = name
     return [replace(row, place=places.get((row.kind, row.id))) for row in found]
 
 
@@ -1528,9 +1634,64 @@ def server_ids(cache: sqlite3.Connection, source: Source) -> list[int]:
         return [row_id for (row_id,) in cache.execute(statement, side.params)]
 
 
-def restriction(source: Source) -> Restriction:
+def server_rows(cache: sqlite3.Connection, source: Listed, scope: Scope) -> dict[str, list[int]]:
+    """Read the server rows a list lists in a scope, by account: a folder's, those of each
+    folder of a unified list, or a view's (#163), for archiving them. The Vault scope lists
+    none.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached.
+        source: The folder, the unified list or the view's mail, such as kept to an Explorer
+            group's rows (:func:`kept_to`).
+        scope: Which of its rows.
+
+    Returns:
+        The ``server_messages`` ids of each account, oldest row first.
+    """
+    found: dict[str, list[int]] = {}
+    with read_transaction(cache):
+        for side in _listed_sides(source, scope, conversations=False):
+            if side.kind != SERVER:
+                continue
+            statement = f"SELECT s.account, s.id FROM {side.rows} WHERE {side.where}"  # noqa: S608
+            for account, row_id in cache.execute(statement, side.params):
+                found.setdefault(account, []).append(row_id)
+    return {account: sorted(ids) for account, ids in found.items()}
+
+
+def _both(first: Within | None, second: Within | None) -> Within | None:
+    """Rows that meet both of two conditions; either, when the other is None."""
+    if first is None or second is None:
+        return first or second
+    return Within(
+        f"({first.server}) AND ({second.server})",
+        f"({first.vault}) AND ({second.vault})",
+        first.params + second.params,
+    )
+
+
+def kept_to(source: Listed, within: Within | None) -> Listed:
+    """Keep what a list reads to the rows that also meet a condition, such as an Explorer
+    group's (#11): a folder's rows, each folder's of a unified list, or a view's mail (#163).
+
+    Args:
+        source: The folder, the unified list or the view's mail.
+        within: The condition; None for all of its rows.
+
+    Returns:
+        The same, kept to those rows, each listed on its own.
+    """
+    if within is None:
+        return source
+    if isinstance(source, Unified):
+        return Unified(tuple(replace(s, within=_both(s.within, within)) for s in source.sources))
+    return replace(source, within=_both(source.within, within))
+
+
+def restriction(source: Source | Unified) -> Restriction:
     """Say what a search must also meet to find only a folder's mail, or only the rows of it
-    that its :attr:`Source.within` gives, such as an Explorer group's (#11).
+    that its :attr:`Source.within` gives, such as an Explorer group's (#11); or those of any
+    folder of a unified list, such as All Inboxes (#163).
 
     A search finds each message once, as the All scope lists it: the server's rows, and the
     vault copies the server has no present copy of. So this keeps its server side to the
@@ -1538,22 +1699,37 @@ def restriction(source: Source) -> Restriction:
     copies archived from the folder; the search leaves out those the server has.
 
     Args:
-        source: The folder.
+        source: The folder, or the unified list.
 
     Returns:
         The conditions, with parameters of their own names.
     """
-    conditions: list[str] = []
+    sources = source.sources if isinstance(source, Unified) else (source,)
+    servers: list[str] = []
+    vaults: list[str] = []
     params: dict[str, object] = {}
-    sides = (_server_side(source), _vault_side(source, only_off_server=False))
-    for number, side in enumerate(sides, 1):
-        if side is None:
-            conditions.append("0")
-            continue
-        renamed = _numbered(side, number)
-        conditions.append(renamed.where)
-        params.update(renamed.params)
-    return Restriction(conditions[0], conditions[1], params)
+    for index, each in enumerate(sources):
+        sides = (_server_side(each), _vault_side(each, only_off_server=False))
+        for number, side in enumerate(sides, 1):
+            if side is None:
+                continue
+            renamed = _numbered(side, 2 * index + number)  # A folder's alone: 1, then 2.
+            (servers if number == 1 else vaults).append(renamed.where)
+            params.update(renamed.params)
+    return Restriction(_any(servers), _any(vaults), params)
+
+
+def _any(conditions: Sequence[str]) -> str:
+    """Rows that meet any of some conditions: ``0`` for none."""
+    if len(conditions) < 2:
+        return conditions[0] if conditions else "0"
+    return " OR ".join(f"({condition})" for condition in conditions)
+
+
+def _also(first: Query, then: Query | str) -> Query:
+    """A query whose terms are both queries', all of which must match."""
+    second = parse_query(then) if isinstance(then, str) else then
+    return Query((*first.terms, *second.terms))
 
 
 @dataclass(frozen=True, slots=True)
@@ -1582,7 +1758,7 @@ def found(
     tz: tzinfo | None = None,
     me: Iterable[str] = (),
     now: datetime | None = None,
-    source: Source | None = None,
+    source: Listed | None = None,
 ) -> Found:
     """Run a search (:func:`~mail_archive.core.search.search`), and read its hits as the list's
     rows, on one snapshot. A saved view (#12) runs this way too.
@@ -1598,7 +1774,9 @@ def found(
         me: My addresses, for ``from:me``, ``to:me`` and ``is:needs-reply``.
         now: The time a time ago, such as ``after:30d``, counts back from; None for now.
         source: Only this folder's mail, or the rows of it its ``within`` gives, as an
-            Explorer group's (#11), by :func:`restriction`; None for every folder's.
+            Explorer group's (#11), by :func:`restriction`; or a unified list's folders'; or
+            what a view finds (#163), whose query's terms must match too, kept to its
+            ``within``. None for every folder's.
 
     Returns:
         The rows, newest first, with where each is.
@@ -1606,7 +1784,14 @@ def found(
     Raises:
         QueryError: If the query can't be read.
     """
-    within = restriction(source) if source is not None else None
+    within = None
+    if isinstance(source, Matching):
+        query = _also(source.query, query)
+        if source.within is not None:
+            kept = source.within
+            within = Restriction(kept.server, kept.vault, dict(kept.params))
+    elif source is not None:
+        within = restriction(source)
     with read_transaction(cache):
         results = search(
             cache,

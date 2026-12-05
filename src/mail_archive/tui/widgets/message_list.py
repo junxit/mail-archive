@@ -50,16 +50,13 @@ from textual.strip import Strip
 
 from mail_archive.core import listing
 from mail_archive.core.db import read_transaction
-from mail_archive.core.listing import Row, Scope, Source, Unified
+from mail_archive.core.listing import Listed, Matching, Row, Scope, Unified
 from mail_archive.core.state import Place
 from mail_archive.tui.data import MailData
 from mail_archive.tui.text import DATE_WIDTH, fit, list_date, one_line, sender, subject
 from mail_archive.tui.theme import UNICODE, Glyphs
 from mail_archive.tui.widgets.body import CLOSED, OPEN
 from mail_archive.tui.work import later
-
-#: What the list reads: a folder, or a unified list of folders, such as All Inboxes (#12).
-type Listed = Source | Unified
 
 #: Lines each row takes.
 ROW_HEIGHT = 2
@@ -90,6 +87,13 @@ _EMPTY_UNIFIED = {
     Scope.ALL: "No mail in any inbox.",
     Scope.SERVER: "Nothing on the server in any inbox.",
     Scope.VAULT: "Nothing from any inbox in your vault.",
+}
+
+#: What a view's mail says with no rows in a scope, as a group of it shows in Explorer (#163).
+_EMPTY_MATCHING = {
+    Scope.ALL: "No mail matches this view.",
+    Scope.SERVER: "Nothing on the server matches this view.",
+    Scope.VAULT: "Nothing in your vault matches this view.",
 }
 
 #: What a retired account's folder says in the Server scope: its server is never read (D7).
@@ -290,7 +294,8 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         """List a folder in a scope, from its first row, or show a note in place of rows.
 
         Args:
-            source: The folder, or a unified list of folders; or None for no folder.
+            source: The folder, a unified list of folders, or a view's mail, as an Explorer
+                group's messages (#163); or None for no folder.
             scope: Which of its rows.
             note: What to say while there are no rows, as when the mail can't be read.
             cursor: The row to put the cursor on once the folder is counted, as when a search
@@ -300,7 +305,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         self.workers.cancel_group(self, "list")
         self.workers.cancel_group(self, "conversation")
         self.source, self.scope = source, scope
-        self._marked = isinstance(source, Unified)
+        self._marked = isinstance(source, Unified | Matching)  # Each account's rows, marked.
         self._count = listing.Size()
         self._known = source is None
         self._pages.clear()
@@ -969,6 +974,8 @@ def _empty(source: Listed, scope: Scope) -> str:
     """What a folder with no rows in a scope says: for a retired account's, in Server, why."""
     if isinstance(source, Unified):
         return _EMPTY_UNIFIED[scope]
+    if isinstance(source, Matching):
+        return _EMPTY_MATCHING[scope]
     if source.retired and scope is Scope.SERVER:
         return RETIRED_SERVER
     return _EMPTY[scope]

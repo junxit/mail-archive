@@ -1598,6 +1598,93 @@ class Restriction:
     params: Mapping[str, object] = field(default_factory=dict)
 
 
+@dataclass(frozen=True, slots=True)
+class Filter:
+    """What a query lets through on each side of a search, as conditions for a statement of the
+    caller's own (#163): a saved view's mail, which Explorer groups and the list pages as it
+    does a folder's (:class:`mail_archive.core.listing.Matching`).
+
+    A server row is the header cache's ``s``, in its folder ``f``. A vault copy is
+    ``vault.db``'s ``v``, with its folder ``vf``, its body ``b`` by its key, and its row ``o``
+    of the header cache where it was archived from, in that row's folder ``g``, as
+    :data:`mail_archive.core.listing.VAULT_SHOWN_JOINS` joins them. The words a query needs
+    are looked up by each statement that tests them, so nothing has to be set up first, as a
+    search's temp tables are.
+
+    Attributes:
+        server: What a server row must meet: present, of an account that isn't retired (D7),
+            and every term's; ``0`` when a term rules every one out.
+        vault: What a vault copy must meet: its file there, and every term's; ``0`` when a term
+            rules every one out.
+        off_server: The two terms a vault copy must meet besides to be a search's, which finds
+            each message once: that the server has no present copy of it, unless its account
+            is retired. Tested around :attr:`vault`, the first before it and the second after,
+            as a search tests them.
+        params: The conditions' named parameters.
+        bodies: Whether :attr:`vault` reads a copy's body ``b``, which a statement need join
+            only then; ``vf``, ``g`` and ``o`` are read in any case.
+    """
+
+    server: str
+    vault: str
+    off_server: tuple[str, str]
+    params: Mapping[str, object]
+    bodies: bool = True
+
+
+def query_filter(
+    query: Query | str,
+    *,
+    retired: Iterable[str] = (),
+    tz: tzinfo | None = None,
+    me: Iterable[str] = (),
+    now: datetime | None = None,
+) -> Filter:
+    """Write what a query lets through on each side, as :func:`search` tests it, for a
+    statement that reads the rows itself: a server row matches the conditions of the server
+    side of a search with the same arguments, and a vault copy those of its vault side, so the
+    rows are the ones it finds.
+
+    One difference costs nothing in what matches: ``state:backup`` is tested on every row,
+    where a search reads none while no copy is on the backup drive, which it looks up first.
+
+    Args:
+        query: The query, parsed or as typed.
+        retired: The accounts the config file no longer lists (D7), as :func:`search` takes
+            them.
+        tz: The time zone of ``before:`` and ``after:`` days; None for the local one.
+        me: My addresses, as :func:`search` takes them.
+        now: The time a time ago counts back from; None for now.
+
+    Returns:
+        The conditions.
+
+    Raises:
+        QueryError: If the query can't be read.
+    """
+    if isinstance(query, str):
+        query = parse_query(query)
+    moment = now if now is not None else _now()
+    today = (moment.astimezone(tz) if tz is not None else moment.astimezone()).date()
+    plan = _Plan(query, None, tz, backups=True, me=me, today=today, retired=retired, inline=True)
+    server, vault = ["s.present = 1"], ["v.missing_since IS NULL"]
+    if plan.member is not None:
+        server.append(plan.member[0])
+        vault.append(plan.member[1])
+    server += plan.server
+    vault += plan.vault
+    retired_copy = None if plan._retired_param is None else plan._is_retired("v")
+    # A date term reads a copy's date as a search sorts it, its body's Date header the last.
+    bodies = plan.bodies or any(_VAULT_DATE in term for term in plan.vault)
+    return Filter(
+        _NEVER if _NEVER in plan.server else " AND ".join(server),
+        _NEVER if _NEVER in plan.vault else " AND ".join(vault),
+        _vault_not_on_server(retired_copy),
+        {name: value for name, value in plan.params.items() if name != "account"},
+        bodies,
+    )
+
+
 def search(
     cache: sqlite3.Connection,
     query: Query | str,
@@ -1825,6 +1912,7 @@ class _Plan:
         today: date | None = None,
         retired: Iterable[str] = (),
         within: Restriction | None = None,
+        inline: bool = False,
     ) -> None:
         """Plan a query.
 
@@ -1840,7 +1928,11 @@ class _Plan:
                 changes.
             within: Only the mail that also meets this, or None. A side it rules out whole
                 (``0``) is not read at all.
+            inline: Look the words up in each condition that tests them, rather than in the
+                temp tables :meth:`look_up` fills, for a statement of another module's
+                (:func:`query_filter`).
         """
+        self.inline = inline
         self.params: dict[str, object] = {"account": account}
         self.lookups: list[str] = []  # Each lookup's FTS5 expression, by number.
         self.server: list[str] = []
@@ -2316,17 +2408,23 @@ class _Plan:
             fts: An FTS5 expression of quoted strings (:func:`_fts`), ANDed when several.
 
         Returns:
-            The two conditions, over the lookup's temp tables.
+            The two conditions, over the lookup's temp tables; for an inline plan, over the
+            indexes' matches, which SQLite looks up once a statement.
         """
         n = len(self.lookups)
         self.lookups.append(fts)
         self.bodies = True
+        headers, bodies = f"temp.search_h{n}", f"temp.search_b{n}"
+        if self.inline:
+            matched = self._param(fts)
+            headers = f"(SELECT rowid FROM header_index WHERE header_index MATCH {matched})"  # noqa: S608
+            bodies = f"(SELECT rowid FROM body_index WHERE body_index MATCH {matched})"  # noqa: S608
         # Whether its own body matches, or NULL when it has none.
-        own = f"(SELECT b.id IN temp.search_b{n} FROM bodies b WHERE {_SERVER_BODY})"  # noqa: S608
-        linked = f"EXISTS (SELECT 1 {_LINKED_BODY} AND b.id IN temp.search_b{n})"
+        own = f"(SELECT b.id IN {bodies} FROM bodies b WHERE {_SERVER_BODY})"  # noqa: S608
+        linked = f"EXISTS (SELECT 1 {_LINKED_BODY} AND b.id IN {bodies})"
         return (
-            f"(s.id IN temp.search_h{n} OR coalesce({own}, {linked}))",
-            f"(ifnull(b.id IN temp.search_b{n}, 0) OR ifnull(o.id IN temp.search_h{n}, 0))",
+            f"(s.id IN {headers} OR coalesce({own}, {linked}))",
+            f"(ifnull(b.id IN {bodies}, 0) OR ifnull(o.id IN {headers}, 0))",
         )
 
     def _like(self, term_field: Field, text: str) -> tuple[str, str]:

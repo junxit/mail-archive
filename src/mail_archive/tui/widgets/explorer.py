@@ -14,6 +14,10 @@ A group's messages show in the message list itself, which the app gives the fold
 group (:attr:`~mail_archive.core.listing.Source.within`), so they are the List's rows, with its
 state glyphs, selection and reader.
 
+**All Inboxes and a view (#163)** are browsed the same way, through the same reads: the bar's
+breadcrumbs begin with what is browsed, and in either a conversation's line names its account,
+in the account's color, since two conversations of two accounts can have the same subject.
+
 **Reading.** Every level is read on the data thread (:class:`~mail_archive.tui.data.MailData`),
 a page at a time (:func:`mail_archive.core.explorer.page`, #161), each group with all its counts:
 its emails, how many are in the vault and how many are unread. The next page of a level is read
@@ -49,7 +53,7 @@ from textual.widget import Widget
 
 from mail_archive.core import explorer
 from mail_archive.core.explorer import Group, Mode
-from mail_archive.core.listing import Scope, Source
+from mail_archive.core.listing import Listed, Matching, Scope, Unified
 from mail_archive.tui.data import MailData
 from mail_archive.tui.keys import KeyTable, display
 from mail_archive.tui.text import fit, one_line
@@ -68,6 +72,35 @@ _EMPTY = {
     Scope.SERVER: "Nothing on the server in this folder.",
     Scope.VAULT: "Nothing from this folder in your vault.",
 }
+
+#: What All Inboxes say with no mail in a scope (#163), as their List does.
+_EMPTY_UNIFIED = {
+    Scope.ALL: "No mail in any inbox.",
+    Scope.SERVER: "Nothing on the server in any inbox.",
+    Scope.VAULT: "Nothing from any inbox in your vault.",
+}
+
+#: What a view says when nothing it finds is in a scope (#163).
+_EMPTY_MATCHING = {
+    Scope.ALL: "No mail matches this view.",
+    Scope.SERVER: "Nothing on the server matches this view.",
+    Scope.VAULT: "Nothing in your vault matches this view.",
+}
+
+
+def empty_note(source: Listed, scope: Scope) -> str:
+    """Say that a folder, All Inboxes or a view has no mail in a scope."""
+    if isinstance(source, Unified):
+        return _EMPTY_UNIFIED[scope]
+    if isinstance(source, Matching):
+        return _EMPTY_MATCHING[scope]
+    return _EMPTY[scope]
+
+
+def _unreadable(source: Listed | None, error: Exception) -> str:
+    """Say why a level can't be read, safe to draw."""
+    what = "the" if isinstance(source, Unified | Matching) else "this folder's"
+    return one_line(f"Can't read {what} groups: {error}")
 
 
 def counts_text(group: Group) -> str:
@@ -109,6 +142,7 @@ class ExplorerBar(Widget):
         self.crumbs: list[str] = []
         self.group: Group | None = None
         self.rows = False
+        self.whole = "folder"
 
     def show(
         self,
@@ -118,19 +152,23 @@ class ExplorerBar(Widget):
         group: Group | None,
         *,
         rows: bool = False,
+        whole: str = "folder",
     ) -> None:
         """Show how the folder is grouped, and where the cursor is.
 
         Args:
             mode: How it is grouped.
             days: Whether date groups go down to days.
-            crumbs: The account, the folder and each group down to the cursor's, safe to draw.
+            crumbs: What it browses, as the account and the folder, All Inboxes or a view's
+                name (#163), then each group down to the cursor's, safe to draw.
             group: The cursor's group, or the one whose messages show, for its counts; None for
                 none.
             rows: Whether that group's messages show, in the tree's place.
+            whole: What ``S`` searches, for its hint: ``folder``, ``inboxes`` or ``view``.
         """
         self.mode, self.days, self.group, self.rows = mode, days, group, rows
         self.crumbs = list(crumbs)
+        self.whole = whole
         self.refresh()
 
     def _key(self, name: str) -> str | None:
@@ -172,7 +210,7 @@ class ExplorerBar(Widget):
             hints += [("open_message", "open"), ("explorer_up", "up"), ("select", "select")]
         hints += [
             ("search", "search group"),
-            ("search_folder", "search folder"),
+            ("search_folder", f"search {self.whole}"),
             ("browse_by", "browse by"),
         ]
         if self.mode is Mode.DATE:
@@ -199,7 +237,7 @@ _MOST = 10_000
 
 def _level(
     cache: Any,
-    source: Source,
+    source: Listed,
     scope: Scope,
     mode: Mode,
     parent: tuple[str, ...],
@@ -216,16 +254,20 @@ def _level(
 
 
 class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
-    """The groups of a folder, as a tree.
+    """The groups of a folder, as a tree; or of All Inboxes, or of a view's mail (#163).
 
     Attributes:
-        source: The folder, or None.
+        source: What it browses: the folder, All Inboxes or the view's mail; or None.
         scope: Which of its rows, as the List shows them.
         mode: How they are grouped.
         days: Whether date groups go down to days.
         cursor: The line the cursor is on, counting from 0.
         selected: The selected groups, by their paths.
         note: What the tree says while it has no lines, such as while it reads.
+        accounts: Each account's name, safe to draw, and color, by its id, for a conversation
+            that says its account (:attr:`~mail_archive.core.explorer.Group.account`); a
+            retired account's color is None, drawn muted. With one account or none, no line
+            says one.
     """
 
     DEFAULT_CSS = """
@@ -311,7 +353,8 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
         self._data = data
         self._tz = tz
         self.glyphs = glyphs
-        self.source: Source | None = None
+        self.accounts: dict[str, tuple[str, str | None]] = {}
+        self.source: Listed | None = None
         self.scope = Scope.ALL
         self.mode = Mode.DATE
         self.days = False
@@ -380,7 +423,7 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
 
     def show(
         self,
-        source: Source | None,
+        source: Listed | None,
         scope: Scope,
         mode: Mode,
         days: bool,
@@ -392,7 +435,7 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
         cursor then goes to, or to the nearest of its parents still there.
 
         Args:
-            source: The folder; None for none.
+            source: The folder, All Inboxes or a view's mail (#163); None for none.
             scope: Which of its rows.
             mode: How to group them.
             days: Whether date groups go down to days.
@@ -432,7 +475,7 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
             exit_on_error=False,
         )
 
-    def reload(self, source: Source | None = None) -> None:
+    def reload(self, source: Listed | None = None) -> None:
         """Read every level the tree shows again, as after another process wrote, as many
         groups of each as it has, and on to the cursor's group if that has moved further down:
         the cursor stays on its group, or goes to the nearest of its parents still there, and
@@ -444,7 +487,8 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
 
         Args:
             source: The folder as it is now, such as with a vault folder of its own since its
-                first archive; None for the one shown.
+                first archive, All Inboxes as they are now, or a view's mail as of now; None for
+                the one shown.
         """
         if source is not None:
             self.source = source
@@ -556,7 +600,7 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
         self._expanded = {parent for parent in levels if parent}
         self._relines()
         self._place(path)
-        self.note = None if self._lines else _EMPTY[self.scope]
+        self.note = None if self._lines else self._empty()
         self._resize()
         self.refresh()
         self._announce(force=True)
@@ -595,7 +639,7 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
         except Exception as error:  # Shown as a notification, never as a traceback.
             if generation == self._generation:
                 self._reloading = False
-                why = one_line(f"Can't read this folder's groups: {error}")
+                why = _unreadable(self.source, error)
                 self.app.notify(why, severity="error", markup=False)
                 if self._ending:  # End goes on from the levels shown.
                     self._end()
@@ -612,7 +656,7 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
             self.post_message(self.SelectionChanged(len(self.selected)))
         self._relines()
         self._place(path)
-        self.note = None if self._lines else _EMPTY[self.scope]
+        self.note = None if self._lines else self._empty()
         self._resize()
         self.refresh()
         self._announce(force=True)
@@ -681,7 +725,7 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
                 self._paging.discard(parent)
                 self._more.discard(parent)  # Not tried again on each key; a reload tries.
                 self._ending = False
-                why = one_line(f"Can't read this folder's groups: {error}")
+                why = _unreadable(self.source, error)
                 self.app.notify(why, severity="error", markup=False)
             return
         if generation != self._generation:
@@ -708,7 +752,7 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
 
     def _fail(self, error: Exception) -> None:
         """Say in the tree why it can't show groups."""
-        self.note = one_line(f"Can't read this folder's groups: {error}")
+        self.note = _unreadable(self.source, error)
         self._lines = []
         self._resize()
         self.refresh()
@@ -996,13 +1040,33 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
         counts = counts_text(group)
         lead = f"{' ' * (depth * INDENT)}{fold} "
         room = width - 1 - cell_len(lead) - 2 - cell_len(counts)
-        label = fit(label_of(group), max(0, room))
-        gap = max(1, width - 1 - cell_len(lead) - cell_len(label) - cell_len(counts))
+        owner = self._owner(group)
+        tag, tag_style = "", base
+        if owner is not None:  # In a column of its own, before the counts.
+            name, shade = owner
+            longest = max(cell_len(each) for each, _ in self.accounts.values())
+            tag = fit(f"  {name}", min(longest + 2, max(0, room // 3)))
+            tag_style = base + (Style(color=shade) if shade else self._style("muted"))
+        label = fit(label_of(group), max(0, room - cell_len(tag)))
+        used = cell_len(lead) + cell_len(label) + cell_len(tag) + cell_len(counts)
+        gap = max(1, width - 1 - used)
         segments = [
             Segment(mark, base + self._style("mark")),
             Segment(lead, base + self._style("muted")),
             Segment(label, base),
+            Segment(tag, tag_style),
             Segment(" " * gap, base),
             Segment(counts, base + self._style("muted")),
         ]
         return Strip(segments).crop_extend(0, width, base)
+
+    def _owner(self, group: Group) -> tuple[str, str | None] | None:
+        """The name, safe to draw, and color of the account a group's line says: a
+        conversation's, in what spans accounts (#163), when more than one is listed."""
+        if group.account is None or len(self.accounts) < 2:
+            return None
+        return self.accounts.get(group.account, (one_line(group.account), None))
+
+    def _empty(self) -> str:
+        """What the tree says with no groups in its scope."""
+        return empty_note(self.source, self.scope) if self.source is not None else ""

@@ -1448,8 +1448,9 @@ message from a label folder only removes the label, so the mail stays in All Mai
   `left_in` the same way: a view by its id alone, so that a rename leaves nothing stale, with
   All Inboxes after it when it was opened over them (`view:<id> over all_inboxes`), as a
   folder the user opens is kept already. A folder opened after either takes it away. `Esc`
-  from a view, and `v`, give back what is under it, which is then where the TUI is left: the
-  folder, or All Inboxes. With nothing under a view or a search, as before a sync lists a
+  from a view gives back what is under it, which is then where the TUI is left: the folder, or
+  All Inboxes; `v` shows the view itself in Explorer (#163, §6.3), where it is still left, and
+  `Esc` there gives back the same. With nothing under a view or a search, as before a sync lists a
   folder, `Esc` shows the list as it is when the TUI opens with no folder, or the first folder
   once a sync has listed one. The TUI opens in All Inboxes, or runs the view as the sidebar's
   cursor does, its search on the data thread while the screen paints (D15), with what it was
@@ -1679,8 +1680,9 @@ README.md lists the names.
 **Explorer (#11)** (`v`, `core/explorer.py`, `widgets/explorer.py`) takes the list's place in its
 pane, with the reader hidden beside it, and browses the open folder in the scope as the List lists
 it, each message on its own: the server's rows the scope shows and, in All, the vault copies the
-server has no present copy of. A group is a view over the header cache and `vault.db`: Explorer
-makes no mailbox, moves no file, and changes nothing on the server.
+server has no present copy of; or All Inboxes, or a saved view (#163, below). A group is a view
+over the header cache and `vault.db`: Explorer makes no mailbox, moves no file, and changes
+nothing on the server.
 
 - **Groupings** (`b`): by Date, years, then months, and with `d` days, by INTERNALDATE in the local
   time zone (D18), newest first, mail without one in a group of its own last; by Sender, domains,
@@ -1721,11 +1723,33 @@ makes no mailbox, moves no file, and changes nothing on the server.
   folder's (`listing.restriction()`). `x` selects groups, and `e` archives the selected ones, or
   the cursor's: the server rows the List lists in each, read on the data thread, through the
   List's archive by row ids (#29). In the Vault scope every row is a copy already.
+- **All Inboxes and a view (#163).** `v` browses All Inboxes, and the saved view shown, as it
+  does a folder: what it reads is what the List reads (`listing.Listed`), All Inboxes'
+  `Unified`, each account's INBOX, or a view's `Matching`, the mail its query finds as of now,
+  whose sides are its search's own conditions (`search.query_filter()`, the words looked up in
+  each statement rather than in temp tables) over every account's rows: in All, a search's rows,
+  each message once; in Server, its server rows; in Vault, every copy it matches, as a folder's
+  Vault lists its copies. The same statements read every level, side by side, the counts of each
+  group added up across them, so a folder's tree and a view's can't drift apart; a view's vault
+  side joins a copy's body only for a query that reads it. A date or a sender is one group
+  across the accounts. A conversation is its account's (#10), so in either it says its account
+  (`Group.account`), in the account's color, the one thing that can tell two of the same subject
+  apart; All Inboxes' are each INBOX's walked as above and merged, and a view's, which no index
+  by thread covers, are found from every row's conversation, then only the page's counted. A
+  group's rows are what it reads kept to the group (`listing.kept_to()`); a view's say their
+  folders, as its hits do. `/` and `S` search inside it, a view's query and the search's both;
+  `e` archives each account's server rows of the groups, a request each. The title and the bar's
+  breadcrumbs name what Explorer shows, and each keeps its own place: the sidebar's cursor on
+  another opens it as it was left, its tree read again; the scope switch reads it again. `Esc`
+  from a view's tree gives back what the view was opened over (§6.1), and from a search typed
+  inside a view, the view.
 - **Where it was left** (D19): for each account and folder, whether it shows Explorer, the mode,
   the date detail, the cursor's group, and whether that group's messages show, kept in
   `ui_state` as `explorer:<account id>:<folder>`, in JSON, on the data thread as the cursor
-  moves, unless it moves again first. A folder opens as it was left there: at the nearest group
-  still there, else the top; a place that can't be read opens the List, and nothing is said.
+  moves, unless it moves again first; for All Inboxes as `explorer_in:all_inboxes`, and for a
+  view by its id alone as `explorer_in:view:<id>` (#163). A folder opens as it was left there: at
+  the nearest group still there, else the top; a place that can't be read opens the List, and
+  nothing is said.
 
 Bulk operations is two steps: pick the range, then review it. Delete actions need a typed confirmation.
 
