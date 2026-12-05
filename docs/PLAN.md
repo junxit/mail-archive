@@ -1155,16 +1155,24 @@ the source folder's `STATUS` just before the move completes after it and clears 
 For a flag change under CONDSTORE (`writes._changed_since`), a UID the store's reply named with
 a MODSEQ took, and its row takes the flags the list worked out. Of the rest, a UID the fetch
 shows with the change made and a MODSEQ above the HIGHESTMODSEQ the write's own `SELECT`
-reported changed since that `SELECT`, as the reply would have said, and its row takes the flags
-the fetch shows, which may hold another client's changes too. Any other UID is refused, and
-neither the cache's flags nor the vault file's name is written for it: one the fetch doesn't
-show is gone; one it shows unchanged since the `SELECT` had the flags already, a store with
-nothing to change leaving the MODSEQ alone (RFC 7162 §3.1.11; the contract suite checks it
-against Dovecot), and taken as the write's change its undo would take away a flag it had
-before; one it shows without the change didn't keep it. In each of those the list is out of date, and the refusal
-says to sync. A fetch that fails refuses the change too, saying it may be on the server. A
-folder whose `SELECT` reports no HIGHESTMODSEQ (NOMODSEQ) leaves nothing to compare with, so
-nothing is fetched there and a store whose reply names nothing is refused, as before #203.
+reported changed since that `SELECT`, and is taken as this write's change; its row takes the
+flags the fetch shows, which may hold another client's changes too. The MODSEQ says only that
+something changed the message since the `SELECT`, not what: another client's change to any of
+its flags, or on Gmail to its labels, raises it as well. So a store with nothing to change, as
+when the list is out of date about that flag, counts as the write's own whenever anything
+touched the message between the `SELECT` and the fetch: the same change made by another client
+before the store, or any change before the fetch. The row and the vault file's name still take
+the server's real flags, and nothing reads as only copy, but undo then takes away a flag the
+message already had. Any other UID is refused, and neither the cache's flags nor the vault
+file's name is written for it: one the fetch doesn't show is gone; one it shows unchanged since
+the `SELECT` had the flags already and nothing has touched it since, a store with nothing to
+change leaving the MODSEQ alone (RFC 7162 §3.1.11; the contract suite checks it against
+Dovecot), and taken as the write's change its undo would take away a flag it had before; one it
+shows without the change didn't keep it. In each of those the list is out of date, and the
+refusal says to sync. A fetch that fails refuses the change too, saying it may be on the
+server. A folder whose `SELECT` reports no HIGHESTMODSEQ (NOMODSEQ) leaves nothing to compare
+with, so nothing is fetched there and a store whose reply names nothing is refused, as before
+#203.
 The fetched MODSEQs never go into the folder's cached HIGHESTMODSEQ: only the store's own do,
 under the rule above, so a server that sends no reply costs the next sync a re-read of its own
 change, never a skipped one. Without CONDSTORE nothing is owed and nothing is fetched, so the

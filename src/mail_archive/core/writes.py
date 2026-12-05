@@ -12,11 +12,12 @@ message the user didn't name (D9, invariant 2).
   and renames the vault file of each copy that has one
   (:func:`~mail_archive.core.vault.rename_for_flags`, D2) -- for the messages the server said
   it stored, which under CONDSTORE are the ones its untagged ``FETCH`` reported a MODSEQ for,
-  and the ones a ``UID FETCH`` after it shows changed since the write's ``SELECT``
-  (:func:`_changed_since`, :func:`_confirmed`). The ``STORE``'s MODSEQ goes into the folder's
-  cached HIGHESTMODSEQ, but only when the cache was in step with the server before the write,
-  as the write's own ``SELECT`` reports it, so the next sync asks ``CHANGEDSINCE`` for other
-  clients' changes and not for its own, and never skips one the cache hasn't read.
+  and the ones a ``UID FETCH`` after it shows with the change made and changed since the
+  write's ``SELECT``, by the store or by anything else (:func:`_changed_since`,
+  :func:`_confirmed`). The ``STORE``'s MODSEQ goes into the folder's cached HIGHESTMODSEQ, but
+  only when the cache was in step with the server before the write, as the write's own
+  ``SELECT`` reports it, so the next sync asks ``CHANGEDSINCE`` for other clients' changes and
+  not for its own, and never skips one the cache hasn't read.
 - :func:`move_messages` moves mail to another folder. On Gmail a folder other than All Mail,
   Trash or Spam is a view over a label, so a move between two of those is a label change
   (``±X-GM-LABELS``) rather than a move (D2), written down for the messages its stores named,
@@ -552,9 +553,10 @@ _NOTHING_STORED = (
 #: Why a flag change didn't happen: under CONDSTORE neither the store's reply nor the fetch
 #: after it shows the message changed since the write opened the folder (#203). The fetch shows
 #: nothing for a UID that no longer names a message, and shows a message whose flags were so
-#: already as unchanged, since the store had nothing to change on it; either way what the list
-#: says about it is out of date, and writing down what the list worked out would record a
-#: change the server never took.
+#: already as unchanged, the store having had nothing to change on it, unless something else
+#: touched it in the meantime (:func:`_changed_since`); either way what the list says about it
+#: is out of date, and writing down what the list worked out would record a change the server
+#: never took.
 _NOT_CHANGED = (
     "the server shows no change to it: it is gone, or its flags weren't as the list says; "
     "sync, then try again."
@@ -592,14 +594,24 @@ def change_flags(
     and Dovecot's does in CI, but no RFC owes it: section 3.1.3's MUST is a store with
     ``UNCHANGEDSINCE``'s, and RFC 3501 section 6.4.6 says ``.SILENT`` prevents the ``FETCH``.
     So the messages the store's reply didn't name are fetched (:func:`_changed_since`), which
-    every server answers, and one the fetch shows changed as asked since the write's own
-    ``SELECT`` is written down with the flags it shows. One it doesn't show is gone, and one it
-    shows unchanged since the ``SELECT`` had its flags already, so in both the list is out of
-    date and the flags it worked out are wrong: such a message is refused. A new MODSEQ is read
-    as this write's change, from the reply or the fetch alike, though section 3.1.11 lets a
-    server draw one for a store that changed nothing; on such a server, undo could take away a
-    flag a message had before (Dovecot draws none, as the contract suite checks). Without
-    CONDSTORE nothing is owed and nothing can be told apart, so nothing is fetched, the
+    every server answers, and one the fetch shows with the change made and a MODSEQ above the
+    write's own ``SELECT``'s HIGHESTMODSEQ is written down with the flags it shows. One it
+    doesn't show is gone, and one it shows unchanged since the ``SELECT`` had its flags
+    already, so in both the list is out of date and the flags it worked out are wrong: such a
+    message is refused.
+
+    A new MODSEQ is read as this write's change, from the reply or the fetch alike, and it may
+    not be. The fetch's says only that something changed the message since the ``SELECT``:
+    another client's change to any of its flags, or on Gmail to its labels, raises it too. So
+    a store with nothing to change on a message, as when the list is out of date about that
+    flag, counts as this write's change whenever anything touched the message between the
+    ``SELECT`` and the fetch. Section 3.1.11 also lets a server draw a MODSEQ for a store that
+    changed nothing, from its reply or in the fetch (Dovecot draws none, as the contract suite
+    checks). Then undo takes away a flag the message already had, though nothing reads as only
+    copy, and from the fetch the row and the vault file's name still take the server's real
+    flags.
+
+    Without CONDSTORE nothing is owed and nothing can be told apart, so nothing is fetched, the
     server's word stands, and a stale row's flags can still be written, and its vault file
     renamed, for a message that is no longer there. Nothing else is at stake there: a flag
     change never clears ``present``, so unlike a move it can't make a vault copy read as only
@@ -640,8 +652,9 @@ def change_flags(
         raise WriteRefused(f"the server refused the change: {error}") from None
     # A STORE has no COPYUID; under CONDSTORE a MODSEQ names a UID instead, from the store's
     # own reply where the server sends one (RFC 7162, section 3.1.4, Example 14), else from a
-    # fetch, and the same rule reads both. Either store naming a UID is enough: the message is
-    # there, and the other store had nothing to change on it.
+    # fetch, whose newer MODSEQ may be another change's (_changed_since), and the same rule
+    # reads both. Either store naming a UID is enough: the message is there, and the other
+    # store had nothing to change on it.
     unnamed = [uid for uid in uids if uid not in stored]
     before = opened.highest_modseq
     try:
@@ -692,17 +705,27 @@ def _changed_since(
     *,
     before: int | None,
 ) -> dict[int, frozenset[str]]:
-    """Fetch the messages a flag store's reply didn't name, and keep those it changed (#203).
+    """Fetch the messages a flag store's reply didn't name, and keep those that changed (#203).
 
     A ``.SILENT`` store owes no untagged ``FETCH`` (:func:`change_flags`), so a server may send
     none, and then its reply names nothing it changed. ``UID FETCH (FLAGS MODSEQ)`` is answered
-    for every message the folder holds, so it stands in for that reply: a message it shows with
-    the change made, and with a MODSEQ above the HIGHESTMODSEQ the write's own ``SELECT``
-    reported, changed after that ``SELECT``, as the reply would have said. Any other is left
-    out, as the reply would have left it out:
+    for every message the folder holds, so it is read instead: a message it shows with the
+    change made, and with a MODSEQ above the HIGHESTMODSEQ the write's own ``SELECT`` reported,
+    changed after that ``SELECT``, and is taken as changed by this write.
+
+    That takes in more than the store changed. The MODSEQ says that something changed the
+    message after the ``SELECT``, not what: another client's change to any of its flags, or on
+    Gmail to its labels, raises it as well. So a store with nothing to change on a message, its
+    flags being so already, as when the list is out of date about them, counts as this write's
+    change whenever anything touched the message between the ``SELECT`` and the fetch: the
+    same change made by another client before the store, or any change to it before the fetch.
+    The row and the vault file's name still take the server's real flags, and nothing reads as
+    only copy, but undo then takes away a flag the message already had.
+
+    Any other message is left out:
 
     - one the fetch doesn't show: the folder holds no message under that UID any more;
-    - one it shows with a MODSEQ no higher: nothing has changed it since the ``SELECT``, so the
+    - one it shows with a MODSEQ no higher: nothing has touched it since the ``SELECT``, so the
       store had nothing to change on it, its flags being so already, and left its MODSEQ alone,
       as RFC 7162 section 3.1.11 says a server should and Dovecot does (the contract suite
       checks it). Read as changed, undo would take away a flag it had before;
