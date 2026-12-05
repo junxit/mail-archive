@@ -205,11 +205,12 @@ class ViewScreen(ModalScreen[ViewSaved | None]):
             await self._delete()
 
     async def _save(self) -> None:
-        """Save what the form says, once it reads."""
+        """Save what the form says, once it reads; a view keeps the name it has, though it
+        holds a format character (#217)."""
         name = self._typed("#view-name", self._name)
         query = self._typed("#view-query", self._query)
         try:
-            check_view(name, query)
+            check_view(name, query, saved=self.view.name if self.view is not None else None)
         except ViewError as error:
             self._say(str(error), "danger")
             return

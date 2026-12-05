@@ -1,6 +1,7 @@
 """Saved views (#12): named queries kept in vault.db, so they survive a restart and travel with
 the vault, with the defaults a new vault.db starts with; their names unique ignoring letter case
-in any script (#135)."""
+in any script (#135), and holding no format character but the zero-width joiner and non-joiner,
+which names compare without (#217)."""
 
 import re
 import shutil
@@ -11,7 +12,15 @@ from pathlib import Path
 
 import pytest
 
-from mail_archive.core.db import CACHE, VAULT, connect, load_migrations, migrate, schema_version
+from mail_archive.core.db import (
+    CACHE,
+    VAULT,
+    connect,
+    load_migrations,
+    migrate,
+    schema_version,
+    transaction,
+)
 from mail_archive.core.state import attach_vault
 from mail_archive.core.vault import Vault, open_vault
 from mail_archive.core.views import (
@@ -99,6 +108,12 @@ def views_of(cache: sqlite3.Connection, vault: Vault) -> list[View]:
         ("x" * (MAX_NAME + 1), "is:starred", f"{MAX_NAME} characters at most"),
         ("Two\nlines", "is:starred", "one line of plain text"),
         ("Bell" + chr(7), "is:starred", "one line of plain text"),
+        # The bidirectional controls are format characters too, refused as before (#217).
+        ("Work" + chr(0x202E), "is:starred", "one line of plain text"),
+        ("Work" + chr(0x2066), "is:starred", "one line of plain text"),
+        # Nothing but the joiners, which a name can hold, is no name (#217).
+        (chr(0x200D), "is:starred", "Give the view a name"),
+        (chr(0x200C) + " " + chr(0x200D), "is:starred", "Give the view a name"),
         ("Odd", "is:nonsense", "Can't read the query: is: can't be"),
         ("Empty", "  ", "Can't read the query: there's nothing to search for"),
         ("starred", "is:unread", 'There is a view called "starred" already'),
@@ -107,7 +122,8 @@ def views_of(cache: sqlite3.Connection, vault: Vault) -> list[View]:
 def test_a_view_that_cant_be_saved_says_why(
     vault: Vault, name: str, query: str, message: str
 ) -> None:
-    """A name must be one short line, unique in any case, and the query must read."""
+    """A name must be one short line, unique in any case, and something besides the joiners;
+    and the query must read."""
     with closing(vault.open_db()) as vault_db:
         with pytest.raises(ViewError, match=message):
             add_view(vault_db, name, query)
@@ -344,3 +360,121 @@ def test_the_view_names_migration_round_trips(tmp_path: Path) -> None:
             vault_db.execute("INSERT INTO views (name, query) VALUES ('STARRED', 'is:starred')")
         migrate(vault_db, migrations, number)
         assert rows() == kept
+
+
+# --- No format character but the joiners (#217) ------------------------------------------------
+
+#: The zero-width non-joiner and joiner: the only format characters a new name can hold.
+NON_JOINER, JOINER = chr(0x200C), chr(0x200D)
+#: "Letters" in Persian: nameh, then the plural's ha, which is spelled after a non-joiner.
+LETTERS_IN_PERSIAN = spelled(0x0646, 0x0627, 0x0645, 0x0647, 0x200C, 0x0647, 0x0627)
+#: A family, a man, a woman and a girl, whom the joiner makes one emoji.
+FAMILY = spelled(0x1F468, 0x200D, 0x1F469, 0x200D, 0x1F467)
+
+
+def refused_for(code: int, called: str) -> str:
+    """The message that refuses a name holding a format character, by its code point."""
+    return f"A view's name can't hold U+{code:04X} ({called}), which may not show."
+
+
+@pytest.mark.parametrize(
+    ("code", "called"),
+    [
+        (0x200E, "LEFT-TO-RIGHT MARK"),
+        (0x200B, "ZERO WIDTH SPACE"),
+        (0x2060, "WORD JOINER"),
+        (0xFEFF, "ZERO WIDTH NO-BREAK SPACE"),
+        (0x200F, "RIGHT-TO-LEFT MARK"),
+        (0x00AD, "SOFT HYPHEN"),
+        (0x061C, "ARABIC LETTER MARK"),
+        (0xE0001, "LANGUAGE TAG"),
+    ],
+    ids=["U+200E", "U+200B", "U+2060", "U+FEFF", "U+200F", "U+00AD", "U+061C", "U+E0001"],
+)
+def test_a_name_with_a_format_character_is_refused_by_its_code_point(
+    vault: Vault, code: int, called: str
+) -> None:
+    """A name holding a format character, at its end, at its start or inside it, is refused, as
+    a new view's and as another view's new name. The message names the character by its code
+    point, and never holds it: most don't show."""
+    character = chr(code)
+    with closing(vault.open_db()) as vault_db:
+        for name in (f"Work{character}", f"{character}Work", f"Wo{character}rk"):
+            with pytest.raises(ViewError) as added:
+                add_view(vault_db, name, "from:me")
+            with pytest.raises(ViewError) as renamed:
+                change_view(vault_db, starred_in(vault_db), name, "is:starred")
+            for refused in (added, renamed):
+                assert str(refused.value) == refused_for(code, called)
+                assert character not in str(refused.value)
+        assert names_in(vault_db) == DEFAULT_NAMES
+
+
+@pytest.mark.parametrize(
+    ("saved", "again"),
+    [
+        (LETTERS_IN_PERSIAN, LETTERS_IN_PERSIAN.replace(NON_JOINER, "")),
+        (LETTERS_IN_PERSIAN.replace(NON_JOINER, ""), LETTERS_IN_PERSIAN),
+        (FAMILY, FAMILY.replace(JOINER, "")),
+        ("Work", f"{JOINER}Wo{NON_JOINER}rk{JOINER}"),
+        # A joiner between two combining marks keeps normalizing from putting them in their
+        # canonical order; left out first, it doesn't, so the marks compare in either order.
+        ("x" + chr(0x0323) + chr(0x0301), "x" + chr(0x0301) + JOINER + chr(0x0323)),
+    ],
+    ids=["persian", "persian-without-first", "family", "latin", "combining-marks"],
+)
+def test_names_that_differ_only_by_a_joiner_are_one_name(
+    vault: Vault, saved: str, again: str
+) -> None:
+    """A name can hold a zero-width non-joiner or joiner, as a Persian word or an emoji family
+    does, and is saved as typed. Names compare without them, so with one saved, the other is
+    refused as taken, as a new view's and as another view's new name, even where the two draw
+    differently. The view saved can take it."""
+    with closing(vault.open_db()) as vault_db:
+        view = add_view(vault_db, saved, "from:me")
+        assert view.name == saved
+        with pytest.raises(ViewError) as added:
+            add_view(vault_db, again, "is:unread")
+        with pytest.raises(ViewError) as renamed:
+            change_view(vault_db, starred_in(vault_db), again, "is:starred")
+        clash = f'There is a view called "{again}" already.'
+        assert str(added.value) == str(renamed.value) == clash
+        assert names_in(vault_db) == [*DEFAULT_NAMES, saved]
+        assert change_view(vault_db, view.id, again, "from:me") == View(view.id, again, "from:me")
+        assert names_in(vault_db) == [*DEFAULT_NAMES, again]
+
+
+@pytest.mark.parametrize(
+    "kept",
+    [
+        f"Work{chr(0x200E)}",
+        f"{chr(0xFEFF)}Work",
+        f"Wo{chr(0x200B)}rk",
+        f"Work{chr(0x2060)}",
+        JOINER,
+    ],
+    ids=["U+200E", "U+FEFF", "U+200B", "U+2060", "a-joiner-alone"],
+)
+def test_a_view_saved_with_a_format_character_keeps_it_and_its_query_can_change(
+    cache: sqlite3.Connection, vault: Vault, kept: str
+) -> None:
+    """A vault.db an earlier release wrote, or one made elsewhere, can hold a view whose name
+    holds a format character, or is nothing but a joiner. The view keeps that name as it is
+    while its query changes, as a view keeps a clash (#135); any other name it is given is
+    checked as any. Once it has another, it can't have that one back."""
+    with closing(vault.open_db()) as vault_db:
+        with transaction(vault_db):
+            vault_db.execute("INSERT INTO views (name, query) VALUES (?, ?)", (kept, "from:me"))
+        view = views_of(cache, vault)[-1]
+        assert view.name == kept
+        assert change_view(vault_db, view.id, kept, "from:me after:1y") == View(
+            view.id, kept, "from:me after:1y"
+        )
+        assert shown(cache, vault) == [*DEFAULTS, (kept, "from:me after:1y")]
+        with pytest.raises(ViewError) as renamed:
+            change_view(vault_db, view.id, f"Home{chr(0x200E)}", "from:me")
+        assert str(renamed.value) == refused_for(0x200E, "LEFT-TO-RIGHT MARK")
+        assert change_view(vault_db, view.id, "Home", "from:me").name == "Home"
+        with pytest.raises(ViewError):
+            change_view(vault_db, view.id, kept, "from:me")
+        assert shown(cache, vault) == [*DEFAULTS, ("Home", "from:me")]

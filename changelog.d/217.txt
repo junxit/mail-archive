@@ -1,0 +1,4 @@
+- Fixed: a view's name holding a format character that may not show, such as U+200E, is refused, with a message that names it by its code point (#217)
+- Changed: a view's name can still hold a zero-width joiner or non-joiner (U+200D, U+200C), but two names that differ only by them are one name (#217)
+- Fixed: a view's name of nothing but zero-width joiners or non-joiners is refused, as an empty one is (#217)
+- Changed: docs/PLAN.md (§6.1) says which format characters a view's name can hold, and that names compare without the joiners (#217)
