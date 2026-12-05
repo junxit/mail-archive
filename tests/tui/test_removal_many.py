@@ -435,12 +435,14 @@ def test_a_file_whose_move_stopped_after_its_rename_is_said_to_have_left_the_vau
     entry, and that the next vault bin operation, here ``R`` again, finishes its move."""
     row, plan = two_files(demo_mailbox)
     first, second = plan.files
-    flushes: list[Path] = []
     real = vault_bin.fsync_directory
 
     def flush(path: Path) -> None:
-        flushes.append(path)
-        if len(flushes) > 2:  # The first file's two went; the second's rename has happened.
+        # Fails from the first flush after the second file's rename, told by its leaving the
+        # vault rather than by counting flushes: a move to the vault bin also flushes, before
+        # its rename, the parent of each level of its directory found there already, as .bin/
+        # once the first move made it (_make_flushed(), #215), so counts move.
+        if not (demo_mailbox.vault_root / second.path).exists():
             input_output_error()
         real(path)
 
