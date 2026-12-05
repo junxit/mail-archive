@@ -17,16 +17,20 @@ from textual.pilot import Pilot
 from textual.widgets import Input, Select
 
 from mail_archive.core.explorer import Mode
+from mail_archive.core.listing import Row
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui.screens.add_account import AddAccountScreen
 from mail_archive.tui.screens.help import HelpScreen
 from mail_archive.tui.screens.settings import SettingsScreen
 from mail_archive.tui.widgets.explorer import ExplorerTree
 from mail_archive.tui.widgets.message_list import MessageList
+from mail_archive.tui.widgets.reader import Loaded, Problem, ReaderPane
 from tests.conftest import copy_demo
 from tests.test_autodetect import ISPDB, FakeLookups, document
 from tests.tui.helpers import NARROW_SIZE, SIZE, app_on, settle
 from tests.tui.test_actions import until
+from tests.tui.test_conversations import app_of, made_backends
+from tests.tui.test_thread_cards import cards_server
 
 #: The sizes and themes the main screen, the settings and the add-account screen are pinned at.
 LOOKS = pytest.mark.parametrize(
@@ -203,6 +207,25 @@ def test_a_conversation_expanded_and_in_the_thread_view(
         await settle(pilot)
 
     assert snap_compare(app_on(demo_mailbox), terminal_size=SIZE, run_before=expand)
+
+
+def test_a_conversations_cards_with_a_note_links_attachments_and_one_opening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, snap_compare: Callable[..., bool]
+) -> None:
+    """The thread view on a conversation whose messages have a link, an attachment and an HTML
+    part alone (#164): each card's links or attachments under its body, the note the HTML part
+    has above its body, and the newest message's card still opening, its body held back."""
+    show_message = ReaderPane.show_message
+
+    def hold_the_newest(
+        reader: ReaderPane, row: Row, member: Row, result: Loaded | Problem | None
+    ) -> None:
+        if member.date != max(each.date or 0 for each in reader.members):
+            show_message(reader, row, member, result)
+
+    monkeypatch.setattr(ReaderPane, "show_message", hold_the_newest)
+    backends = made_backends(tmp_path / "cards", cards_server())
+    assert snap_compare(app_of(backends), terminal_size=SIZE, run_before=settle)
 
 
 def test_the_keys_screen(demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool]) -> None:
