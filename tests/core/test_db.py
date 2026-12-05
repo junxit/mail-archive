@@ -945,6 +945,129 @@ def test_the_minimal_row_gmail_threads_migration_keeps_them_to_minimal_rows(
     assert_consistent(blank)
 
 
+def numbered(kind: Schema, name: str) -> int:
+    """A migration's number, by the description in its file name."""
+    (number,) = [each.number for each in load_migrations(kind) if each.name == name]
+    return number
+
+
+def test_the_vault_gmail_thread_ids_migration_keeps_every_row_up_and_down(
+    blank: sqlite3.Connection, tmp_path: Path
+) -> None:
+    """The vault migration that keeps Gmail's X-GM-THRID (#157) applies to a vault.db with
+    Gmail mail and another account's, a journal and a bin entry: it adds messages.gm_thrid and
+    job_items.gm_thrid, NULL on every row, each of which takes an id only beside an X-GM-MSGID,
+    and keeps every row as it was. Its Down section drops them, keeping every row too, and Up
+    again leaves the schema as a new vault.db has it."""
+    migrations = load_migrations(VAULT)
+    number = numbered(VAULT, "gmail_thread_ids")
+    migrate(blank, migrations, number - 1)
+    blank.execute(
+        "INSERT INTO folders (id, account, segments, name, path, path_key) VALUES "
+        """(1, 'gmail', '["[Gmail]","All Mail"]', '[Gmail]/All Mail', '[Gmail]/All Mail', 'a'), """
+        """(2, 'work', '["INBOX"]', 'INBOX', 'INBOX', 'inbox')"""
+    )
+    blank.execute(
+        "INSERT INTO messages (id, account, folder_id, uidvalidity, uid, gm_msgid, identity, "
+        "size, sha256, file_name, labels, archived_at) VALUES "
+        "(1, 'gmail', 1, 7, 1, 101, 'gm:101', 10, ?, '7-1:2,S.eml', '[]', 1), "
+        "(2, 'work', 2, 9, 4, NULL, NULL, 10, ?, '9-4:2,.eml', NULL, 1)",
+        ("ab" * 32, "cd" * 32),
+    )
+    blank.execute(
+        "INSERT INTO jobs (id, kind, account, params, created_at, updated_at) VALUES "
+        "(1, 'archive', 'gmail', '{}', 1, 1), (2, 'archive', 'work', '{}', 1, 1)"
+    )
+    blank.execute(
+        "INSERT INTO job_items (id, job_id, folder, uidvalidity, uid, gm_msgid, size) VALUES "
+        "(1, 1, '[Gmail]/All Mail', 7, 1, 101, 10), (2, 1, '[Gmail]/All Mail', 7, 2, 102, 10), "
+        "(3, 2, 'INBOX', 9, 4, NULL, 10)"
+    )
+    blank.execute("UPDATE job_items SET state = 'done', message = 1 WHERE id = 1")
+    blank.execute(
+        "INSERT INTO bin (id, reason, state, account, path, size, sha256, removed_at, "
+        "message_row, message, links) VALUES (1, 'removed', 'held', 'gmail', ?, 10, ?, 1, 3, ?, ?)",
+        ("Maildir/gmail/[Gmail]/All Mail/cur/7-3:2,S.eml", "ef" * 32, '{"id":3}', "[]"),
+    )
+    tables = ("folders", "messages", "jobs", "job_items", "bin")
+    columns = {
+        table: [row[1] for row in blank.execute(f"PRAGMA table_info({table})")]  # noqa: S608
+        for table in tables
+    }
+
+    def contents() -> list[list[tuple]]:
+        return [
+            blank.execute(
+                f"SELECT {', '.join(columns[table])} FROM {table} ORDER BY rowid"  # noqa: S608
+            ).fetchall()
+            for table in tables
+        ]
+
+    before = contents()
+
+    migrate(blank, migrations, number)
+
+    assert contents() == before
+    for table in ("messages", "job_items"):
+        added = [row[1] for row in blank.execute(f"PRAGMA table_info({table})")]  # noqa: S608
+        assert added == [*columns[table], "gm_thrid"]
+        held = blank.execute(f"SELECT DISTINCT gm_thrid FROM {table}").fetchall()  # noqa: S608
+        assert held == [(None,)]
+        blank.execute(f"UPDATE {table} SET gm_thrid = 7 WHERE gm_msgid IS NOT NULL")  # noqa: S608
+        with pytest.raises(sqlite3.IntegrityError, match="gm_msgid IS NOT NULL"):
+            blank.execute(f"UPDATE {table} SET gm_thrid = 9 WHERE gm_msgid IS NULL")  # noqa: S608
+    assert_consistent(blank)
+
+    migrate(blank, migrations, number - 1)
+
+    assert contents() == before
+    assert {row[1] for row in blank.execute("PRAGMA table_info(messages)")} == set(
+        columns["messages"]
+    )
+    assert_consistent(blank)
+    migrate(blank, migrations)
+    with closing(connect(tmp_path / "new.db", VAULT)) as new:
+        assert schema(blank) == schema(new)
+
+
+def test_the_cache_vault_gmail_threads_migration_keeps_every_body_up_and_down(
+    blank: sqlite3.Connection,
+) -> None:
+    """The cache migration that keeps a vault copy's X-GM-THRID in bodies (#157) keeps every
+    body as it was, with none. Its Down section keeps every body too, and sends the ones that
+    held one, threaded by it, to be threaded again by their own files' headers, as before it;
+    the others stay as they were."""
+    migrations = load_migrations(CACHE)
+    number = numbered(CACHE, "vault_gmail_threads")
+    migrate(blank, migrations, number - 1)
+    blank.execute("INSERT INTO accounts (id, last_complete_sweep) VALUES ('work', 1)")
+    blank.execute(
+        "INSERT INTO threads (id, account, gm_thrid, started) VALUES "
+        "(1, 'work', 7, 1), (2, 'work', NULL, 1)"
+    )
+    blank.execute(BODY_ROW, (20, "gm:101", None, None, None, None))
+    blank.execute(BODY_ROW, (21, "gm:102", None, None, None, None))
+    blank.execute(BODY_ROW, (22, "mid:5:<a@example.com>", None, None, None, None))
+    blank.execute("UPDATE bodies SET thread = 2, to_thread = 0 WHERE id IN (20, 22)")
+    kept = blank.execute("SELECT * FROM bodies ORDER BY id").fetchall()
+
+    migrate(blank, migrations, number)
+
+    assert blank.execute("SELECT * FROM bodies ORDER BY id").fetchall() == [
+        (*row, None) for row in kept
+    ]
+    blank.execute("UPDATE bodies SET gm_thrid = 7, thread = 1 WHERE id = 20")  # By Gmail's id.
+    blank.execute("UPDATE bodies SET gm_thrid = 7 WHERE id = 21")  # Not threaded yet.
+    assert_consistent(blank)
+
+    migrate(blank, migrations, number - 1)
+
+    waiting = blank.execute("SELECT id, thread, to_thread FROM bodies ORDER BY id").fetchall()
+    assert waiting == [(20, None, 1), (21, None, 1), (22, 2, 0)]
+    assert blank.execute("SELECT * FROM bodies WHERE id > 20 ORDER BY id").fetchall() == kept[1:]
+    assert_consistent(blank)
+
+
 def test_opening_again_changes_nothing(tmp_path: Path) -> None:
     """A migrated database is left alone, with no write lock taken."""
     connect(tmp_path / "cache.db", CACHE).close()
