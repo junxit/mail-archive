@@ -4,7 +4,8 @@
 worker, newest first, with what ``mail-archive bin list`` shows of each entry: its id, when it
 was removed and why, its path in the vault, its sender and subject, its size and when it is
 purged; then what the bin holds in all. An entry a crash left mid-move says so, as ``bin list``
-says it.
+says it, and so does one held back when its purge was cut short, whichever bin operation held
+it back (#180).
 
 ``Enter`` puts the entry under the cursor back, after :class:`ConfirmRestore`; ``p`` purges what
 has waited ``bin_retention_days``, and ``P`` the whole bin, each after :class:`ConfirmPurge`,
@@ -43,7 +44,14 @@ from textual.screen import ModalScreen
 from textual.widgets import OptionList, Static
 from textual.widgets.option_list import Option
 
-from mail_archive.core.bin import HELD, MOVING, PURGING, REASON_WORDS, STATE_WORDS
+from mail_archive.core.bin import (
+    CUT_SHORT_WORDS,
+    HELD,
+    MOVING,
+    PURGING,
+    REASON_WORDS,
+    STATE_WORDS,
+)
 from mail_archive.tui.removing import BinContents, BinItem
 from mail_archive.tui.screens import Confirmation
 from mail_archive.tui.text import (
@@ -232,10 +240,13 @@ class BinScreen(ModalScreen[None]):
         entry = item.entry
         said = STATE_WORDS.get(entry.state)  # Nothing for an entry that simply waits.
         moving = f", {said}" if said is not None else ""
+        # One whose purge was cut short says so, whichever bin operation held it back (#180).
+        cut_short = f", {CUT_SHORT_WORDS}" if entry.purge_cut_short else ""
         text = Text(str(entry.id), style="bold")
         text.append(f"  {full_date(entry.removed_at, self.tz)}  {REASON_WORDS[entry.reason]}")
         text.append(
-            f"\n    {size(entry.size)}, purged after {day(item.purge_after, self.tz)}{moving}",
+            f"\n    {size(entry.size)}, purged after {day(item.purge_after, self.tz)}{moving}"
+            f"{cut_short}",
             style="dim",
         )
         text.append("\n    ")

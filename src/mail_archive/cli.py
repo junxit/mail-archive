@@ -2014,6 +2014,11 @@ def _report_bin(binned: BinCheck) -> None:
             f"  {said}: entry {entry.id}, {safe_line(entry.location)}; the next bin command "
             f"{settles}"
         )
+    for entry in binned.cut_short:  # Whichever bin command held it back, its row says so (#180).
+        print(
+            f"  {vault_bin.CUT_SHORT_WORDS}: entry {entry.id}, {safe_line(entry.location)}; a "
+            "purge takes it once it is due"
+        )
     for found in binned.strays:
         print(f"  not in vault.db: {safe_line(found)}")
 
@@ -2043,8 +2048,10 @@ def _bin_list(args: argparse.Namespace, backends: Backends) -> int:
         after = entry.purge_after(retention).astimezone().strftime("%Y-%m-%d")
         said = vault_bin.STATE_WORDS.get(entry.state)  # Nothing for an entry that simply waits.
         moving = f", {said}" if said is not None else ""
+        # One whose purge was cut short says so, whichever bin command held it back (#180).
+        cut_short = f", {vault_bin.CUT_SHORT_WORDS}" if entry.purge_cut_short else ""
         print(f"{_bin_line(entry)}")
-        print(f"    {_size(entry.size)}, purged after {after}{moving}")
+        print(f"    {_size(entry.size)}, purged after {after}{moving}{cut_short}")
         if sender is not None or subject is not None:
             who = safe_line(sender) if sender is not None else "(no sender)"
             what = safe_line(subject) if subject is not None else "(no subject)"
@@ -2063,7 +2070,7 @@ def _bin_restore(args: argparse.Namespace, backends: Backends) -> int:
     with vault_lock(backends.data_dir / LOCK_DIR, vault), _vault_db(vault) as vault_db:
         restored = vault_bin.restore(vault, vault_db, args.id)
     print(f"Restored entry {args.id} to {safe_line(restored.entry.path)}.")
-    if restored.held_back:  # Settling its cut-short purge held its file back, whole (#147).
+    if restored.held_back:  # Its purge was cut short, and its file held back, whole (#147).
         print(
             f"  entry {args.id} was being purged when mail-archive stopped; its file was held "
             "back, not deleted"
@@ -2079,9 +2086,10 @@ def _bin_purge(args: argparse.Namespace, backends: Backends) -> int:
         report = vault_bin.purge(vault, vault_db, older_than=timedelta(days=days))
     for entry, why in report.failed:
         print(f"  couldn't purge entry {entry.id}, {safe_line(entry.location)}: {safe_line(why)}")
-    # A purge an earlier run was cut short in left its entry whole in the bin, and this one's
-    # recovery held it back rather than taking it for unstarted (#147). One that was due, this
-    # purge then took: it is one of those purged, not also one held back (#149).
+    # A purge an earlier run was cut short in left its entry whole in the bin, and a recovery,
+    # this one's or an earlier bin command's, held it back rather than taking it for unstarted,
+    # as its row says (#147, #180). One that was due, this purge then took: it is one of those
+    # purged, not also one held back (#149).
     purged = {entry.id for entry in report.purged}
     for entry in report.held_back:
         became = (

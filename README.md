@@ -858,11 +858,14 @@ uv run mail-archive bin purge --older-than 7
 - An entry a crash or an error left half-moved, half-restored or half-purged says which, in
   `bin list` and on the bin screen; the next `bin restore` or `bin purge`, and the bin screen's
   `p` and `P`, settles it first. A half-moved entry's move is finished or undone. A half-purged
-  entry is held back instead, while its file is whole: nothing but a purge deletes it, the next
-  purge says a purge that was cut short had left it, and `bin restore ID`, or `Enter` on the bin
-  screen, puts it back and says its file was held back rather than deleted. The bin screen still
-  won't put a half-moved entry back, since settling that can take it out of the bin;
-  `mail-archive doctor` lists both kinds.
+  entry is held back instead, while its file is whole: nothing but a purge deletes it, and
+  `vault.db` records that it was held back so, whichever command settled it, such as `R` or a
+  `bin restore` of another entry. Until it is purged or put back, `bin list`, the bin screen and
+  `doctor` say it was "held back when its purge was cut short", each purge says a purge that
+  was cut short had left it, and `bin restore ID`, or `Enter` on the bin screen, puts it back
+  and says its file was held back rather than deleted. The bin screen still won't put a
+  half-moved entry back, since settling that can take it out of the bin; `mail-archive doctor`
+  lists both kinds.
 - An entry whose place can't be looked at, as in a directory you may not read, or on a failing
   disk, can't be settled: it stays as it is until it can be. `doctor` counts it as a problem and
   names what can't be looked at, and `bin restore` refuses it.

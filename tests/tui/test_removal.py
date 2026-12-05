@@ -978,6 +978,43 @@ def test_the_purge_at_start_says_what_it_held_back(
     assert (demo_mailbox.vault_root / entry.location).is_file()
 
 
+async def test_the_next_purge_names_a_cut_short_purge_that_r_held_back(
+    no_purge_at_start: None, demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``R`` on another message holds back a purge the last session was cut short in, as its
+    removal starts, and the entry's row says so: the next purge names that file as one a purge
+    that was cut short had left, rather than taking it for an unstarted one (#180, acceptance
+    criterion 1)."""
+    entry = removed_elsewhere(demo_mailbox, work_rows(demo_mailbox, Place.IN_VAULT)[0])
+    vault = open_vault(demo_mailbox.vault_root)
+    with closing(vault.open_db()) as vault_db, monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "_delete", crash)
+        with pytest.raises(Crash):
+            vault_bin.purge(vault, vault_db, older_than=timedelta(0))
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await to_vault_row(pilot, app)
+        said = await removal_said(pilot, app, "the removal")
+    assert said.startswith("Removed from your vault: ")
+    waiting = {each.id: each for each in entries(demo_mailbox)}
+    assert (waiting[entry.id].state, waiting[entry.id].purge_cut_short) == (vault_bin.HELD, True)
+    assert sum(each.purge_cut_short for each in waiting.values()) == 1  # R's own aren't.
+    recorder = Recorder()
+    reporter = Reporter(recorder, Job("bin", "Purging the vault bin"))  # type: ignore[arg-type]
+    config = config_of(demo_mailbox.backends)
+
+    removing.purge(reporter, demo_mailbox.backends, config, everything=True)
+
+    ((purged, severity),) = recorder.notes
+    assert severity == "information"
+    assert purged.startswith(f"Purged {len(waiting)} files from the vault bin")
+    assert purged.endswith(
+        "1 of the files purged had been left in the bin by a purge that was cut short."
+    )
+    assert entries(demo_mailbox) == []
+
+
 def removed_elsewhere(demo: DemoMailbox, message_row: int) -> vault_bin.Entry:
     """Remove a row's vault file to the bin under the vault's lock, as another command would.
 

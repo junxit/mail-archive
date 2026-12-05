@@ -601,6 +601,76 @@ def test_the_removed_mail_migration_round_trips_on_a_vault_db_with_bin_entries(
         assert schema(blank) == schema(new)
 
 
+def test_the_purge_cut_short_migration_round_trips_keeping_every_bin_row(
+    blank: sqlite3.Connection, tmp_path: Path
+) -> None:
+    """The migration that marks a vault bin entry whose purge was cut short (#180) applies to a
+    vault.db at the one before it, with an entry in each state in its bin and a deleted-mail row
+    that links one: it keeps every row as it was, each entry unmarked, and the column takes 0
+    or 1 alone, which purge's lookup finds by its index. Down drops the column and its index,
+    marks and all, and keeps every row; Up again leaves the schema as a new vault.db has it."""
+    migrations = load_migrations(VAULT)
+    number = next(each.number for each in migrations if each.name == "bin_purge_cut_short")
+    migrate(blank, migrations, number - 1)
+    path = "Maildir/work/INBOX/cur/7-{}:2,S.eml"
+    blank.executemany(
+        "INSERT INTO bin (id, reason, state, account, path, size, sha256, removed_at, written, "
+        "message_row, message, links, note) VALUES (?, ?, ?, 'work', ?, 10, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (1, "removed", "held", path.format(1), "ab" * 32, 1, 0, 9, '{"id":9}', "[1]", None),
+            (2, "removed", "purging", path.format(2), "cd" * 32, 2, 0, None, None, None, None),
+            (3, "draft", "moving", path.format(3), "ef" * 32, 3, 0, None, None, None, '{"r":2}'),
+            (4, "deleted", "restoring", path.format(4), "01" * 32, 4, 1, None, None, None, None),
+        ],
+    )
+    blank.execute(
+        "INSERT INTO deleted_mail (account, folder, uidvalidity, uid, flags, deleted_at, "
+        "bin_entry, in_vault) VALUES ('work', 'INBOX', 7, 4, '[]', 4, 4, 0)"
+    )
+
+    def bins() -> list[tuple]:
+        return blank.execute("SELECT * FROM bin ORDER BY id").fetchall()
+
+    def deleted() -> list[tuple]:
+        return blank.execute("SELECT * FROM deleted_mail ORDER BY id").fetchall()
+
+    def indexes() -> set[str]:
+        return {name for kind, name, _ in schema(blank) if kind == "index"}
+
+    kept, linked = bins(), deleted()
+    assert "bin_purge_cut_short" not in indexes()
+
+    migrate(blank, migrations, number)
+
+    assert bins() == [(*row, 0) for row in kept]
+    assert deleted() == linked
+    assert "bin_purge_cut_short" in indexes()
+    for wrong in (2, None, "yes"):  # CHECK, NOT NULL and STRICT: 0 or 1 alone.
+        with pytest.raises(sqlite3.IntegrityError):
+            blank.execute("UPDATE bin SET purge_cut_short = ? WHERE id = 1", (wrong,))
+    blank.execute("UPDATE bin SET purge_cut_short = 1 WHERE id = 1")
+    looked_up = blank.execute(
+        "SELECT id FROM bin INDEXED BY bin_purge_cut_short "
+        "WHERE purge_cut_short = 1 AND state = 'held' ORDER BY removed_at, id"
+    )
+    assert looked_up.fetchall() == [(1,)]
+    assert_consistent(blank)
+
+    migrate(blank, migrations, number - 1)
+
+    assert bins() == kept
+    assert deleted() == linked
+    assert "bin_purge_cut_short" not in indexes()
+    assert_consistent(blank)
+
+    migrate(blank, migrations, number)
+
+    assert bins() == [(*row, 0) for row in kept]
+    migrate(blank, migrations)
+    with closing(connect(tmp_path / "new.db", VAULT)) as new:
+        assert schema(blank) == schema(new)
+
+
 def test_the_vault_uses_a_rollback_journal_and_full_syncs(tmp_path: Path) -> None:
     """vault.db is safe on an external drive, and a commit reaches the disk itself (D8)."""
     vault = connect(tmp_path / "vault.db", VAULT)

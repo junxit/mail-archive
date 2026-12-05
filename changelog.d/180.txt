@@ -1,0 +1,3 @@
+- Added: vault migration 0011 adds `bin.purge_cut_short`, set in the transaction that holds back an entry whose purge a crash cut short (#180)
+- Fixed: a purge names an entry held back from a cut-short purge by a restore of another entry, `R` or `#`, rather than taking it for unstarted (#180)
+- Added: `bin list`, the bin screen and `doctor` say which entries were held back when their purge was cut short, until purged or restored (#180)

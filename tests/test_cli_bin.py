@@ -242,6 +242,63 @@ def test_bin_purge_says_a_held_back_entry_it_didnt_take_is_still_whole(
     assert (vault_root() / young.location).is_file()
 
 
+def test_bin_purge_names_an_entry_a_restore_of_another_held_back(
+    monkeypatch: pytest.MonkeyPatch, work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A purge a crash cut short, then ``bin restore`` of another entry, which holds the first
+    back as it starts and says nothing of it: the next ``bin purge`` names it, and finishes its
+    purge, rather than taking it for an unstarted one (#180, acceptance criterion 1)."""
+    old, other = remove(timedelta(days=40), timedelta(days=1))
+    cut_short_purge(monkeypatch, old)
+    capsys.readouterr()
+
+    assert main(["bin", "restore", str(other.id)]) == 0
+    assert capsys.readouterr().out == f"Restored entry {other.id} to {other.path}.\n"
+    assert main(["bin", "purge"]) == 0
+
+    assert capsys.readouterr().out.splitlines() == [
+        f"  entry {old.id} was being purged when mail-archive stopped, and this purge finished it",
+        f"Purged 1 entry from the vault bin, {old.size} bytes: those removed 30 days ago or more.",
+    ]
+    assert held() == []
+
+
+def test_bin_list_and_doctor_say_which_entry_was_held_back_when_its_purge_was_cut_short(
+    monkeypatch: pytest.MonkeyPatch, work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Once a removal holds back a purge a crash cut short, ``bin list`` says so of that entry
+    and of no other, and so does ``doctor``, which counts it as no problem; restoring it says
+    its file was held back, and takes the mark with it (#180, acceptance criterion 3)."""
+    (old,) = remove(timedelta(days=40))
+    cut_short_purge(monkeypatch, old)
+    (fresh,) = remove(timedelta(days=1))  # Its removal holds the first back as it starts.
+    capsys.readouterr()
+
+    assert main(["bin", "list"]) == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith(f"{old.id}  ") and lines[3].startswith(f"{fresh.id}  ")
+    assert lines[1].endswith(", held back when its purge was cut short")
+    assert "cut short" not in lines[4]
+    assert main(["doctor"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert (
+        f"  held back when its purge was cut short: entry {old.id}, {old.location}; a purge "
+        "takes it once it is due"
+    ) in out
+    assert sum("cut short" in line for line in out) == 1
+    assert out[-1] == "No problems found."
+
+    assert main(["bin", "restore", str(old.id)]) == 0
+    assert capsys.readouterr().out == (
+        f"Restored entry {old.id} to {old.path}.\n"
+        f"  entry {old.id} was being purged when mail-archive stopped; its file was held "
+        "back, not deleted\n"
+    )
+    assert main(["bin", "list"]) == 0
+    assert "cut short" not in capsys.readouterr().out
+
+
 def test_bin_restore_names_an_id_the_bin_lacks_and_exits_1(
     work: FakeImapServer, capsys: pytest.CaptureFixture[str]
 ) -> None:
