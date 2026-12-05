@@ -25,6 +25,9 @@ the kind, the words and the moment are kept, never the error or a frame of the r
 A login given a stop sends nothing once it is set (#239): its wait for its turn ends at once, as
 a watcher's does as it is stopped, and the other logins wait on as before. refuses() waits for a
 login of the account on its way, so that the refusal it brings answers the question too.
+
+A watcher whose logins the server fails only for now logs in again on its own, each try reading
+the password once, and nothing is recorded (#326).
 """
 
 import base64
@@ -1641,6 +1644,9 @@ def test_a_watcher_answered_from_a_read_that_raised_waits_for_a_sweeps_login(
         assert events.wait_for(NoPassword) == [NoPassword("work", CMD_FAILED)]
         assert events.of(Ended) == []
     assert reads == [UNREADABLE] and server.logins == []
+
+
+# --- A watcher's logins failed only for now (#326) -----------------------------------------------
 
 
 def test_a_watcher_whose_logins_are_failed_only_for_now_tries_again_recording_nothing(
