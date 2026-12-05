@@ -395,6 +395,81 @@ async def test_a_view_from_elsewhere_is_edited_safely_and_kept_as_stored(
     assert saved == ("Odd one", query)
 
 
+async def test_the_form_refuses_a_name_with_a_format_character_and_saves_nothing(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """A name holding a format character, such as a left-to-right mark (U+200E), is refused
+    when the form saves it, as a new view's and as a view's new name: the form says so, naming
+    the character by its code point, and stays open; Esc closes it, saving nothing (#217)."""
+    mark = chr(0x200E)
+    said = "A view's name can't hold U+200E (LEFT-TO-RIGHT MARK), which may not show."
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await pilot.press("N")
+        await settle(pilot)
+        screen = app.screen
+        assert isinstance(screen, ViewScreen)
+        screen.query_one("#view-name", Input).value = f"Work{mark}"
+        screen.query_one("#view-query", Input).value = "from:me"
+        await pilot.press("enter", "enter")
+        await until(pilot, lambda: said in "\n".join(screen_text(app)), "the refusal to be said")
+        assert app.screen is screen
+        await pilot.press("escape")
+        await settle(pilot)
+
+        sidebar = app.query_one(Sidebar)
+        await pilot.press("h")
+        sidebar.move_cursor(sidebar._view_nodes[view_named(app, "Starred")])
+        await settle(pilot)
+        await pilot.press("E")
+        await settle(pilot)
+        screen = app.screen
+        assert isinstance(screen, ViewScreen) and screen.view is not None
+        screen.query_one("#view-name", Input).value = f"Starred{mark}"
+        await pilot.press("enter", "enter")
+        await until(pilot, lambda: said in "\n".join(screen_text(app)), "the refusal to be said")
+        assert app.screen is screen
+        await pilot.press("escape")
+        await settle(pilot)
+        assert not isinstance(app.screen, ViewScreen)
+        assert [view.name for view in app._views] == ["Needs reply", "Starred", "Attachments"]
+    with closing(open_vault(demo_mailbox.vault_root).open_db()) as vault_db:
+        names = [row[0] for row in vault_db.execute("SELECT name FROM views ORDER BY id")]
+    assert names == ["Needs reply", "Starred", "Attachments"]
+
+
+async def test_the_form_changes_the_query_of_a_view_whose_name_holds_a_format_character(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """A view saved with a format character in its name (U+200E), as by an earlier release or
+    in a vault.db made elsewhere, has its query changed in the form under that name, which is
+    kept as stored (#217)."""
+    name = f"Work{chr(0x200E)}"
+    with closing(open_vault(demo_mailbox.vault_root).open_db()) as vault_db:
+        with transaction(vault_db):
+            vault_db.execute("INSERT INTO views (name, query) VALUES (?, ?)", (name, "from:me"))
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        sidebar = app.query_one(Sidebar)
+        await pilot.press("h")
+        sidebar.move_cursor(sidebar._view_nodes[view_named(app, name)])
+        await settle(pilot)
+        await pilot.press("E")
+        await settle(pilot)
+        screen = app.screen
+        assert isinstance(screen, ViewScreen)
+        fields = screen.query_one("#view-name", Input), screen.query_one("#view-query", Input)
+        assert fields[0].value == name
+        fields[1].value = "from:me after:1y"
+        await pilot.press("enter", "enter")
+        await until(pilot, lambda: not isinstance(app.screen, ViewScreen), "the form to close")
+    with closing(open_vault(demo_mailbox.vault_root).open_db()) as vault_db:
+        saved = vault_db.execute("SELECT name, query FROM views ORDER BY id DESC").fetchone()
+    assert saved == (name, "from:me after:1y")
+
+
 # --- Where the TUI was left: All Inboxes and views (#132) -------------------------------------
 
 

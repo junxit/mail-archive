@@ -1509,12 +1509,17 @@ message from a label folder only removes the label, so the mail stays in All Mai
   gives the folder back; each refresh runs it again, as after a sync. `N` saves a new one,
   from the search shown; `E` edits or deletes the one shown or under the sidebar's cursor. The
   form writes on a thread worker through `vault.db`'s own connection, making the vault if
-  there is none, as the first archive would; the data thread only reads them. A name is unique
-  ignoring letter case in any script, and whether an accent is composed or decomposed (#135):
-  SQLite's `NOCASE` folds ASCII alone, so vault migration 0010 drops 0006's index on names,
-  and `core/views.py` compares the name with every other view's, casefolded and normalized, in
-  the transaction that saves it. Views that already clash are kept as they are; only a new
-  clash is refused.
+  there is none, as the first archive would; the data thread only reads them. A name can't
+  hold a format character (Unicode's Cf), as most don't show, such as a left-to-right mark
+  (U+200E) or a zero-width space (U+200B); the form names one it refuses by its code point.
+  The zero-width non-joiner and joiner (U+200C, U+200D) are the exception, as Persian spells
+  with the one and the other makes several emoji one, such as a family (#217). A name is
+  unique ignoring letter case in any script, whether an accent is composed or decomposed
+  (#135), and those two joiners (#217): SQLite's `NOCASE` folds ASCII alone, so vault
+  migration 0010 drops 0006's index on names, and `core/views.py` compares the name with every
+  other view's, without the joiners, casefolded and normalized, in the transaction that saves
+  it. A view keeps the name it has, though it clashes with another's or holds a format
+  character, as an earlier release could save it; only a new name is refused for either.
 - **The list's header** says "as of" when states may be stale: the folder's last sync failed, is
   running or never finished, or its account doesn't read as completely swept.
 - **Actions run as jobs** (`tui/work.py`): `e` archives and `ctrl+r` sweeps every account, each
