@@ -1,0 +1,5 @@
+- Changed: the drag benchmark bounds its median move, and every move but the slowest at 50 ms, scaled to the runner, so one slow move can't fail it (#273)
+- Changed: the j/k step benchmark bounds every step but the slowest at 50 ms, as the drag benchmark does, and its median step at 8 ms, scaled to the runner (#273)
+- Changed: the benchmarks' reference is plain Python, which no release of Textual or Rich can change, set again from CI's bench jobs (#273)
+- Changed: the benchmarks print Textual's and Rich's versions beside Python's and SQLite's (#273)
+- Changed: docs/PLAN.md §6.1 says what the drag benchmark bounds, and how much a regression in the app moved the reference (#273)

@@ -1,6 +1,7 @@
 """The benchmarks' own tooling, in the fast suite (#166): a bench's process of its own is never
-left running, the benches name SQLite's version, their corpora journal what they archive, and
-the reference a bench scales its bounds by runs none of the app's code (#202).
+left running, the benches name SQLite's, Textual's and Rich's versions, their corpora journal
+what they archive, and the reference a bench scales its bounds by runs none of the app's code
+(#202), nor Textual's or Rich's (#273).
 
 None of these is a benchmark, so they carry no ``bench`` marker.
 """
@@ -11,6 +12,7 @@ import platform
 import re
 import sqlite3
 from contextlib import closing
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -50,18 +52,21 @@ async def test_a_process_of_its_own_that_fails_fails_the_bench_with_what_it_said
         await run_apart("-c", "import sys; sys.exit('it broke')")
 
 
-async def test_the_reference_runs_none_of_the_apps_code() -> None:
-    """The reference a bench times beside its own work is Textual's alone: run in a process of
-    its own, it imports no module of the app's, so no change to the app can change it."""
+async def test_the_reference_runs_none_of_the_apps_code_nor_textuals_or_richs() -> None:
+    """The reference a bench times beside its own work is plain Python: run in a process of its
+    own where Textual and Rich can't be imported, it runs, and imports no module of the app's,
+    Textual's or Rich's. So neither a change to the app nor a release of Textual or Rich can
+    change how long it takes, nor the bounds scaled by it (#273)."""
     found = await run_apart(
         "-c",
-        "import json, sys; from tests.bench.tooling import Reference; reference = Reference();"
-        " reference.run(); print(json.dumps({'runs': len(reference.runs),"
-        " 'took': reference.runs[0], 'app': sorted(name for name in sys.modules"
-        " if name.partition('.')[0] == 'mail_archive')}))",
+        "import json, sys; sys.modules.update(textual=None, rich=None);"
+        " from tests.bench.tooling import Reference; reference = Reference(); reference.run();"
+        " print(json.dumps({'runs': len(reference.runs), 'took': reference.runs[0],"
+        " 'loaded': sorted(name for name, module in sys.modules.items() if module is not None"
+        " and name.partition('.')[0] in ('mail_archive', 'textual', 'rich'))}))",
     )
     assert found["runs"] == 1 and found["took"] > 0
-    assert found["app"] == []
+    assert found["loaded"] == []
 
 
 def test_a_bound_is_scaled_by_how_long_the_reference_took_against_ci_s_typical_runner() -> None:
@@ -72,10 +77,14 @@ def test_a_bound_is_scaled_by_how_long_the_reference_took_against_ci_s_typical_r
     assert reference.scaled(0.050) == pytest.approx(0.075)
 
 
-def test_the_benches_name_sqlites_version_beside_pythons() -> None:
+def test_the_benches_name_sqlites_textuals_and_richs_versions_beside_pythons() -> None:
     """What the benches print beside their numbers names SQLite's version, which changes how a
-    query is planned and how locks are taken, as well as Python's."""
-    assert versions() == f"Python {platform.python_version()}, SQLite {sqlite3.sqlite_version}"
+    query is planned and how locks are taken, and Textual's and Rich's, which lay out and draw
+    what the app shows (#273), as well as Python's."""
+    assert versions() == (
+        f"Python {platform.python_version()}, SQLite {sqlite3.sqlite_version},"
+        f" Textual {version('textual')}, Rich {version('rich')}"
+    )
 
 
 def journaled(vault_db: sqlite3.Connection) -> tuple[int, int]:
