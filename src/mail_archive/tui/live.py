@@ -76,8 +76,9 @@
   and takes a refusal of the same password for its own: so the reader's login and a watcher's,
   begun at once as the app starts, send a wrong password once. Meanwhile the reader says it is
   fetching the message from the server, and keys answer. A watcher's own login stops as the
-  watcher does, as the app ends: a wait for its turn ends at once, and one not yet sent isn't,
-  so ``q`` waits for no other login's answer (#239).
+  watcher does, as the app ends: a wait for its turn ends at once, and one not yet sent isn't
+  (#239). A login already sent, or one that the reader or a job waits to send, is still waited
+  for as the app ends, up to 30 seconds.
 - **A server that can't check logins just now (#154)**, as it fails a login with RFC 5530's
   ``[UNAVAILABLE]``, hasn't refused it: nothing is recorded (D16), and the syncs on their own go
   on trying. Each login a watcher or a sweep makes tells the app how it ended, as an

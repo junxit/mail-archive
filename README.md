@@ -447,8 +447,9 @@ The TUI:
   make, while the account's live updates log in, waits for that one's answer; a refusal
   answers both. Keys answer meanwhile, and the message says it is fetching from the server. An
   `e` begun meanwhile waits for that answer before it saves anything, so a refusal leaves the
-  account out with nothing saved; `q` doesn't wait for it, as the live updates' own login,
-  still waiting its turn, is dropped.
+  account out with nothing saved. As you quit, the live updates' own login, still waiting its
+  turn, is dropped; a login already sent, or one the reader or a job is waiting to send, is
+  still waited for, up to 30 seconds.
   Of the refused password, the TUI keeps only a keyed digest, in memory, while it runs.
 - **Up to date.** Every two seconds the TUI looks for changes another process made, such as a
   `mail-archive sync` in another terminal, and shows them, the cursor staying on its message.

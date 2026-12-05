@@ -45,8 +45,8 @@ tells the condition it waits on, and one whose turn has come, or that hasn't beg
 either; one that hasn't begun doesn't read the password. It raises
 :class:`~mail_archive.core.imap.ImapConnectionError`, and nothing is recorded: no server
 answered it. An account's watcher has its own logins given one, which it sets as it is asked
-to stop, so that the app's end waits for no other login's answer. The other logins wait as
-before, and a login already sent goes on until its answer.
+to stop, so that its thread, which the app's end waits for, waits for no other login's answer.
+The other logins wait as before, and a login already sent goes on until its answer.
 
 **Asking first.** :meth:`RefusedLogins.refuses` says whether :meth:`RefusedLogins.log_in` would
 raise without logging in, for work that writes before it connects, such as the TUI's archive

@@ -859,7 +859,8 @@ each folder in an account:
    waits at most 30 seconds, as long as a login waits for its server, then fails as one the
    server didn't answer, without being sent. A watcher's own login stops as the watcher does, as
    the app ends (#239): a wait for its turn ends at once, and one whose turn has come isn't
-   sent, so `q` waits for no other login's answer; the other logins wait as before.
+   sent, so the watcher's thread waits for no other login's answer. The other logins, and a
+   login already sent, are still waited for as the app ends, up to 30 seconds, as before.
 
    **One read while refused (#152).** A read can cost the user something, a keychain prompt or
    a `password_cmd`'s, so while an account's refusal stands, a read that finds the refused
@@ -1332,10 +1333,10 @@ message from a label folder only removes the label, so the mail stays in All Mai
   `IDLE` within a second to hand it over, so sync and IDLE never need a second one. The app's
   run waits for the watchers' threads as it ends: after `q`, as long as they take, so nothing
   they log comes after it, though a watcher whose login waits for another of its account's to
-  be answered stops waiting at once, and sends none, so `q` waits for no other login's answer
-  (#239); after a signal, or the terminal going away, 5 seconds at most, so a watcher held up
-  by a keychain prompt doesn't keep the process (they are daemon threads, which its exit doesn't
-  wait for). Every network call has a timeout (30 seconds), and an `IDLE` only
+  be answered stops waiting at once, and sends none (#239); after a signal, or the terminal
+  going away, 5 seconds at most, so a watcher held up by a keychain prompt doesn't keep the
+  process (they are daemon threads, which its exit doesn't wait for). Every network call has a
+  timeout (30 seconds), and an `IDLE` only
   waits a second at a time for a reply to begin, so a server that stops answering ends the
   session rather than hang it, and the app's exit closes a watcher's connection within the
   second. The connections' logins, a write's too, don't go to the server at once: one login per
