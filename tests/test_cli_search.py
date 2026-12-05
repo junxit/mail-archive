@@ -1044,6 +1044,53 @@ def test_a_retired_accounts_matches_are_gathered_from_its_vault_copies(
     ]
 
 
+def test_with_a_new_cache_db_a_retired_accounts_matches_are_gathered_as_its_folders_list_them(
+    conversation: dict[str, int], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """With a new cache.db, which holds no row of a retired account's mail, search threads the
+    copies it indexes by their own files before it gathers, waiting for no sweep, since none of
+    a retired account will ever come (D7, #116). So its matches are gathered into the
+    conversations its folders list in the TUI, of the same messages (#224)."""
+    assert main(["archive", "--account", "work"]) == 0
+    remove_account(
+        "work", config_path(), lock_dir=data_dir() / LOCK_DIR, default_vault=default_vault()
+    )
+    for path in data_dir().glob(f"{CACHE_FILE}*"):
+        path.unlink()  # Disposable (D8); nothing syncs a retired account to fill it again.
+    capsys.readouterr()
+
+    assert main(["search", "plans"]) == 0
+
+    # The cache knows nothing of its server: every copy's server copy is unknown (D9).
+    priya, tobias, dana = (local(PLANS[name][2]) for name in ("priya", "tobias", "dana"))
+    unknown = "Plans for Friday  [server copy unknown]"
+    assert capsys.readouterr().out.splitlines() == [
+        f"{priya}  work  Dana, Tobias, Priya (3 messages)  Plans for Friday",
+        f"  {priya}  work  INBOX  ▣  Priya   {unknown}",
+        f"  {tobias}  work  Sent   ▣  Tobias  {unknown}",
+        f"  {dana}  work  INBOX  ▣  Dana    {unknown}",
+    ]
+    with closing(connect(data_dir() / CACHE_FILE, CACHE)) as cache:
+        with attach_vault(cache, open_vault(configured_vault())):
+            hits = search(cache, "plans", retired=["work"]).hits
+            (first,) = gathered(cache, hits, retired=["work"])
+            sources = {
+                folder.name: folder.source
+                for _, folders in listing.retired_folders(cache)
+                for folder in folders
+                if folder.source is not None
+            }
+            for name in ("INBOX", "Sent"):
+                rows = listing.page(cache, sources[name], Scope.ALL, conversations=True)
+                (row,) = [row for row in rows if row.thread == first.thread]
+                assert first.thread is not None and row.messages == first.messages == 3
+                assert row.senders == first.senders
+                members = listing.conversation_rows(cache, row.members)
+                assert {(each.kind, each.id) for each in members} == {
+                    (VAULT, hit.id) for hit in first.hits
+                }
+
+
 def test_a_conversations_line_reaches_the_terminal_inert(
     server: FakeImapServer, capsys: pytest.CaptureFixture[str]
 ) -> None:

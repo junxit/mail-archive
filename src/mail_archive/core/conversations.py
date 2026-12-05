@@ -80,10 +80,10 @@ thread with one another, and with the rows Gmail gives no X-GM-THRID.
 
 **A retired account** (D7, #116) waits for no sweep: nothing syncs it, so none will ever come,
 and with a new ``cache.db``, which has no row of its mail at all, its copies would never thread.
-:func:`update` and :func:`update_indexed` take which ids are retired, since this module never
-reads the config file, and thread such an account's copies by their own files right away. An id
-the file lists again is threaded as any other account's, and once a sync writes rows of its
-mail, those rows take the copies' place, as they do for any copy.
+:func:`update`, :func:`update_indexed` and :func:`rethread` (#224) take which ids are retired,
+since this module never reads the config file, and thread such an account's copies by their own
+files right away. An id the file lists again is threaded as any other account's, and once a sync
+writes rows of its mail, those rows take the copies' place, as they do for any copy.
 
 Nothing here imports Textual (D6). Subjects and headers are untrusted text (D20); nothing here
 shows them.
@@ -889,11 +889,7 @@ def _update(cache: sqlite3.Connection, account: str, *, retired: bool = False) -
     if not unthreaded and not indexed:
         return Threaded()
     if retired:
-        # A thread belongs to an account, and a retired one has no row of its own while the
-        # cache has none of its mail either, as with a new cache.db: nothing syncs it to write
-        # one, as sync does for every other account. It records no sweep, so its copies read
-        # as they did (state.VAULT_SWEPT).
-        cache.execute("INSERT INTO accounts (id) VALUES (?) ON CONFLICT DO NOTHING", (account,))
+        _retired_account_row(cache, account)
     gmail = [row for row in unthreaded if row.gm_thrid is not None]
     changed = _by_gmail(cache, account, gmail)
     # A row that joins a Gmail conversation may leave a JWZ thread, as a minimal row does once
@@ -941,14 +937,18 @@ def _update(cache: sqlite3.Connection, account: str, *, retired: bool = False) -
     return Threaded(changed + result.rows, result.threads, result.copies + len(leaving))
 
 
-def rethread(cache: sqlite3.Connection, account: str) -> Threaded:
+def rethread(cache: sqlite3.Connection, account: str, *, retired: bool = False) -> Threaded:
     """Thread every row of an account again, and every vault copy that its own file threads
-    once the account has had a complete sweep, in one transaction, keeping thread ids where
-    JWZ finds the same threads: what :func:`update` saves a sync from doing.
+    once the account has had a complete sweep, or at once for a retired account, in one
+    transaction, keeping thread ids where JWZ finds the same threads: what :func:`update` saves
+    a sync from doing.
 
     Args:
         cache: The header cache, in autocommit mode with no transaction open.
         account: The account id.
+        retired: The account is retired (D7), as :func:`update` says: its copies are threaded
+            by their own files without waiting for a sweep, which never comes, so they keep
+            their conversations (#224). A listed account's wait for its first complete sweep.
 
     Returns:
         What it did.
@@ -957,8 +957,10 @@ def rethread(cache: sqlite3.Connection, account: str) -> Threaded:
         rows = _read_rows(cache, "account = ?", account)
         changed = _by_gmail(cache, account, [row for row in rows if row.gm_thrid is not None])
         others = [row for row in rows if row.gm_thrid is None]
-        # Before the account's first complete sweep, its copies wait, as they do for update().
-        bodies = _read_bodies(cache, f"b.account = ? AND {_SWEPT}", account)
+        # Before the account's first complete sweep, its copies wait, as they do for update(),
+        # unless it is retired, when none will ever come.
+        swept = "1" if retired else _SWEPT
+        bodies = _read_bodies(cache, f"b.account = ? AND {swept}", account)
         # The copies whose messages the header cache has rows for are in the rows' threads.
         covered = [row for row, covered in bodies if covered]
         if covered:
@@ -975,6 +977,8 @@ def rethread(cache: sqlite3.Connection, account: str) -> Threaded:
             )
         }
         copies = [row for row, covered in bodies if not covered]
+        if retired and copies:
+            _retired_account_row(cache, account)
         result = _rethread(cache, account, [*others, *copies], known)
         cache.execute(
             "DELETE FROM threads WHERE account = ? "
@@ -984,6 +988,15 @@ def rethread(cache: sqlite3.Connection, account: str) -> Threaded:
         )
         left = sum(row.thread is not None for row in covered)
         return Threaded(changed + result.rows, result.threads, result.copies + left)
+
+
+def _retired_account_row(cache: sqlite3.Connection, account: str) -> None:
+    """Give a retired account its row of ``accounts``, if it has none, before its copies'
+    threads are written: a thread belongs to an account, and a retired one has no row while the
+    cache has none of its mail either, as with a new cache.db, since nothing syncs it to write
+    one, as sync does for every other account (D7). It records no sweep, so its copies read as
+    they did (state.VAULT_SWEPT)."""
+    cache.execute("INSERT INTO accounts (id) VALUES (?) ON CONFLICT DO NOTHING", (account,))
 
 
 def _leave(cache: sqlite3.Connection, rows: Sequence[_Row]) -> dict[int, int]:

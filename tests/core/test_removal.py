@@ -159,30 +159,44 @@ def test_a_server_copy_unknown_may_be_the_last_copy(demo: DemoMailbox) -> None:
     assert plan is not None and (plan.loss, plan.asks_twice) == (Loss.UNKNOWN, True)
 
 
-def twin_of(vault: Vault, row: int) -> tuple[int, Path]:
+def twin_of(vault: Vault, row: int, folder: str | None = None) -> tuple[int, Path]:
     """Give a vault row's file a twin, as a vault from before #90 may hold one: a second file of
-    the same bytes in its folder, under the numbers of a UIDVALIDITY since, with a row of its own.
+    the same bytes, with a row of its own. In its folder, it is under the numbers of a
+    UIDVALIDITY since; in another, as a copy archived from there too (#224), under the row's own
+    numbers, which no server row there has, its folder's UIDVALIDITY being another.
+
+    Args:
+        vault: The vault.
+        row: The vault row.
+        folder: Another folder of the row's account that the vault holds mail from, by name;
+            None for the row's own folder.
 
     Returns:
         The twin's row, and its file.
     """
     with closing(vault.open_db()) as vault_db:
-        account, path, name, uidvalidity, uid = vault_db.execute(
-            "SELECT m.account, f.path, m.file_name, m.uidvalidity, m.uid FROM messages m "
-            "JOIN folders f ON f.id = m.folder_id WHERE m.id = ?",
+        account, folder_id, path, name, uidvalidity, uid = vault_db.execute(
+            "SELECT m.account, m.folder_id, f.path, m.file_name, m.uidvalidity, m.uid "
+            "FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.id = ?",
             (row,),
         ).fetchone()
-        folder = vault.root / MAILDIR / account / path / "cur"
-        twin = folder / f"{uidvalidity + 1}-{uid}:2,S.eml"
-        shutil.copyfile(folder / name, twin)
+        target, target_path, numbered = folder_id, path, uidvalidity + 1
+        if folder is not None:
+            target, target_path = vault_db.execute(
+                "SELECT id, path FROM folders WHERE account = ? AND name = ?", (account, folder)
+            ).fetchone()
+            numbered = uidvalidity
+        mail = vault.root / MAILDIR / account
+        twin = mail / target_path / "cur" / f"{numbered}-{uid}:2,S.eml"
+        shutil.copyfile(mail / path / "cur" / name, twin)
         with transaction(vault_db):
             made = vault_db.execute(
                 "INSERT INTO messages (account, folder_id, uidvalidity, uid, message_id, "
                 "identity, rfc822_size, size, sha256, file_name, internal_date, archived_at) "
-                "SELECT account, folder_id, uidvalidity + 1, uid, message_id, identity, "
+                "SELECT account, ?, ?, uid, message_id, identity, "
                 "rfc822_size, size, sha256, ?, internal_date, archived_at FROM messages "
                 "WHERE id = ?",
-                (twin.name, row),
+                (target, numbered, twin.name, row),
             ).lastrowid
     assert made is not None
     return made, twin

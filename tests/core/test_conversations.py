@@ -1261,3 +1261,70 @@ def test_threading_vault_copies_as_they_come_gives_what_threading_it_all_at_once
 
     assert (again.rows, again.copies) == (0, 0)  # Every row and copy keeps its thread id.
     assert everything(cache) == before
+
+
+# --- A retired account threaded again (#224) ---------------------------------------------------
+
+
+def test_threading_a_retired_account_again_keeps_its_copies_in_their_conversations(
+    cache: sqlite3.Connection,
+) -> None:
+    """With a new cache.db, which holds no row of a retired account's mail, its copies are
+    threaded by their own files without waiting for a sweep, since none will ever come (D7,
+    #116). Threading the account again keeps them in their conversations, with the same ids,
+    rather than dropping every thread it had, and threads a copy indexed since (#224)."""
+    archived(cache, note("question"))
+    archived(cache, note("answer", references=["question"]))
+    archived(cache, note("aside", subject="Other plans"))
+    assert update_indexed(cache, retired=[ACCOUNT]).copies == 3
+    before = copy_threads(cache)
+    assert before["question"] == before["answer"] != before["aside"]
+    archived(cache, note("thanks", references=["question", "answer"]))
+
+    again = rethread(cache, ACCOUNT, retired=True)
+
+    assert (again.rows, again.copies) == (0, 1)  # Only the copy indexed since gets one.
+    assert copy_threads(cache) == {**before, "thanks": before["question"]}
+    assert rethread(cache, ACCOUNT, retired=True) == Threaded(threads=2)
+
+
+def test_threading_a_retired_account_again_threads_copies_no_update_has(
+    cache: sqlite3.Connection,
+) -> None:
+    """With a new cache.db that no update has threaded yet, threading a retired account again
+    threads its copies by their own files, as the update would, writing the account's row that
+    its threads belong to (#224)."""
+    archived(cache, note("question"))
+    archived(cache, note("answer", references=["question"]))
+
+    assert rethread(cache, ACCOUNT, retired=True).copies == 2
+
+    copies = copy_threads(cache)
+    assert copies["question"] == copies["answer"] is not None
+    assert update_indexed(cache, retired=[ACCOUNT]) == Threaded()
+
+
+def test_threading_a_listed_account_again_leaves_its_copies_waiting_for_a_sweep(
+    cache: sqlite3.Connection,
+) -> None:
+    """A listed account's copies still wait for its first complete sweep when it is threaded
+    again, as they do for an update: before it, the header cache can't tell them from copies of
+    mail in a folder not synced yet (#103). The sweep threads them, and threading the account
+    again then keeps them (#224)."""
+    archived(cache, note("question"))
+    archived(cache, note("answer", references=["question"]))
+    server = plain_server()
+    with server.connect() as session:
+        assert not sync_account(session, cache, ACCOUNT, folder="INBOX").swept
+
+    assert rethread(cache, ACCOUNT) == Threaded()
+
+    waiting = cache.execute(
+        "SELECT count(*) FROM bodies WHERE thread IS NULL AND to_thread = 1"
+    ).fetchone()
+    assert waiting == (2,)
+    sync(server, cache)
+    copies = copy_threads(cache)
+    assert copies["question"] == copies["answer"] is not None
+    assert rethread(cache, ACCOUNT) == Threaded(threads=1)
+    assert copy_threads(cache) == copies
