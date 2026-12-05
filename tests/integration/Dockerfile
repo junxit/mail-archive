@@ -7,4 +7,4 @@
 #
 # Pinned by tag and digest, so a moved tag can't change what runs. dovecot.sh refuses to start
 # unless this file holds exactly one instruction: this FROM line, with both.
-FROM dovecot/dovecot:2.4.5@sha256:a2e908c9a93698f3923104ea5be7f4beacde9586242aff5d8059599d0042c62a
+FROM dovecot/dovecot:2.4.5@sha256:6b9904b24238f93539a54e409a0b93afe19fe03775844102a17b45a79e2d4ff5
