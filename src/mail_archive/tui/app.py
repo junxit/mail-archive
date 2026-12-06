@@ -489,11 +489,15 @@ class MailArchiveApp(App[None]):
         self._unmarked_in_thread: tuple[tuple[int, int], Loaded] | None = None
         # The read mark that found the vault's lock held, as a sync's step after its sweep holds
         # it, and waits to be made once the vault is free, while it is still wanted (#386); the
-        # read mark's job that runs now; and the timer of the next look at the vault for the one
-        # that waits. At most one waits: the newest.
+        # read mark's job that runs now; the timer of the next look at the vault for the one
+        # that waits; whether a look is under way, one at a time, as a slow drive can hold up
+        # its thread; and whether something asked for another meanwhile. At most one waits: the
+        # newest.
         self._waiting: _Mark | None = None
         self._marking: _Marking | None = None
         self._mark_timer: Timer | None = None
+        self._looking = False
+        self._look_again = False
         self.mark_seconds = writing.MARK_TRY_SECONDS
         self.mark_wait = writing.MARK_WAIT_SECONDS
         self.bodies = BodyCache(backends.data_dir / BODIES_DIR, limit=config.body_cache_bytes)
@@ -2193,35 +2197,45 @@ class MailArchiveApp(App[None]):
     def _try_read_mark(self) -> None:
         """Make the read mark that waits for the vault again, once no write runs: if it is
         still wanted, and a thread worker finds the vault's lock free (:func:`writing.vault_free`),
-        so that neither a write's job nor the write slot waits on the lock (#386)."""
+        so that neither a write's job nor the write slot waits on the lock (#386).
+
+        One look is under way at a time, as a drive that is slow to answer, such as an
+        automount whose drive went away, can hold up its thread; asked for meanwhile, another
+        follows it, unless that one made the read mark."""
         waiting = self._waiting
         if waiting is None or writing.KIND in self.jobs or not self._panes_mounted:
             return
         if not self._mark_wanted(waiting):
             self._drop_read_mark()
             return
+        if self._looking:
+            self._look_again = True
+            return
+        self._looking = True
         self.run_worker(
-            later(self._make_read_mark_if_free, waiting),
-            group="read-mark",
-            exclusive=True,
-            exit_on_error=False,
+            later(self._make_read_mark_if_free, waiting), group="read-mark", exit_on_error=False
         )
 
     async def _make_read_mark_if_free(self, waiting: _Mark) -> None:
         """Look at the vault for the read mark that waits, on a thread worker, then make it if
-        the vault is free, the read mark still waits and is wanted, and no write runs (#386)."""
-        worker = self.run_worker(
-            partial(writing.vault_free, self.backends, self.config),
-            thread=True,
-            group="read-mark-vault",
-            exit_on_error=False,
-        )
+        the vault is free, the read mark still waits and is wanted, and no write runs; or look
+        again, if asked to meanwhile (#386)."""
         try:
-            free = await worker.wait()
-        except WorkerCancelled:  # The run is ending.
-            return
-        except WorkerFailed:  # A bug: the read mark's job says what's wrong, as ever.
-            free = True
+            worker = self.run_worker(
+                partial(writing.vault_free, self.backends, self.config),
+                thread=True,
+                group="read-mark-vault",
+                exit_on_error=False,
+            )
+            try:
+                free = await worker.wait()
+            except WorkerCancelled:  # The run is ending.
+                return
+            except WorkerFailed:  # A bug: the read mark's job says what's wrong, as ever.
+                free = True
+        finally:
+            self._looking = False
+        again, self._look_again = self._look_again, False
         if (
             free
             and self._waiting is waiting
@@ -2230,6 +2244,8 @@ class MailArchiveApp(App[None]):
             and self._mark_wanted(waiting)
         ):
             self._make_read_mark(waiting, again=True)
+        elif again:
+            self._try_read_mark()
 
     def _mark_wanted(self, mark: _Mark) -> bool:
         """Whether a read mark that waits is still wanted, as far as the UI thread can tell
