@@ -7,12 +7,17 @@ another process's commands. ``vault_lock()`` never waits, and a write that finds
 turned away: ``U``, ``s``, ``#`` and ``u`` still say so. The read mark doesn't. It says nothing,
 holds up no other write, and is made once the vault is free, while it is still wanted: as the
 app's own job that held the lock ends, or as the app's look at the vault, every
-``mark_seconds``, finds it free. With no job of the app's own running, it waits ``mark_wait``
-seconds at most, for a lock another command keeps, then leaves the message unread. ``U`` on the
-message, which the list shows read, or ``u``, which takes back the newest change, takes the
-read mark back, sending nothing; ``s``, ``m`` and ``#`` on the message drop it, so that a read
-mark made late never undoes what the user did meanwhile. At most one read mark waits: the
-newest.
+``mark_seconds``, finds it free; one at a time, the oldest first. One waits for each message, by
+where it is on the server, whichever of its rows it was opened from, its vault row in the Vault
+scope or its server row in the others; ``mark_most`` at most, past which the oldest is left. With
+no job of the app's own running, each waits ``mark_wait`` seconds at most, for a lock another
+command keeps, then leaves its message unread. ``U`` on the message, which the list shows read,
+takes its read mark back: nothing is sent while the header cache has the message unread, else
+``U`` takes ``\\Seen`` away, as on any read message; shown unread, ``U`` marks it read, and the
+read mark, made later, sends nothing. ``u`` takes back the newest read mark that waits, naming its
+message, before any change on the undo stack. ``s``, ``m`` and ``#`` on the message drop its read
+mark, as do ``U`` taking ``\\Seen`` away and ``s`` on its other row, whose job tells the app where
+the message is: so a read mark made late never undoes what the user did meanwhile.
 
 The tests hold the lock as another command holds it, or hold a sync at the step after its sweep
 that runs under the lock, ``link_by_bytes()``: in CI the read mark found the vault so held, and
