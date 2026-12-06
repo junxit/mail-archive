@@ -1,0 +1,3 @@
+- Changed: a `j` step past a card taller than the view finds its card, out of view below it, without Textual laying out the whole screen (#287)
+- Added: a Pilot test counts the full layouts of `j` steps past cards taller than the view against `j` steps between cards that fit (#287)
+- Changed: docs/PLAN.md §6.1 and the reader's docstrings say how a `j` step past a tall card finds its card (#287)

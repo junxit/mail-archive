@@ -6,7 +6,8 @@ with no more cards shown than #114 allows. ``Home`` and ``End`` in the reader go
 conversation's ends in one move too (#222), and make the message there current (#281).
 
 The mailbox is #114's (:mod:`tests.tui.test_long_conversations`): a note on its own, newest, and
-conversations of 300 and 100 messages, whose cards are all as tall.
+conversations of 300 and 100 messages, whose cards are all as tall. #287's test of ``j`` steps
+past a card taller than the view has a mailbox of its own (:func:`tall_server`).
 """
 
 import asyncio
@@ -14,6 +15,7 @@ import dataclasses
 import math
 import random
 from collections.abc import Iterator
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +26,7 @@ from textual.screen import Screen
 
 from mail_archive.backends import Backends
 from mail_archive.core.listing import Row
+from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.widgets.reader import Loaded, Problem, ReaderPane
@@ -34,16 +37,19 @@ from mail_archive.tui.widgets.thread import (
     MessageCard,
     ThreadView,
 )
+from tests.messages import crlf
 from tests.tui.helpers import SIZE, screen_text, settle
-from tests.tui.test_conversations import app_of, made_backends
+from tests.tui.test_conversations import app_of, made_backends, single
 from tests.tui.test_long_conversations import (
     LONG,
     SLOWEST,
+    START,
     below_top,
     conversation_at,
     current_card,
     long_server,
     opened,
+    reply,
     scrolled_to,
     stepped,
     thread_view,
@@ -56,6 +62,14 @@ MIDDLE = 149
 #: A terminal tall enough that the thumb is several rows: about 9 messages in view.
 TALL = (120, 100)
 
+#: How many messages the conversation of :func:`tall_server` holds: the cards of the first half
+#: fit in the view, and those of the second half are each taller than it.
+MIXED = 80
+
+#: How many lines of text each message of that second half has above its own: enough that its
+#: card takes more rows than the view at :data:`SIZE` (#287).
+DETAILS = 50
+
 
 @pytest.fixture
 def long_mailbox(tmp_path: Path) -> Iterator[Backends]:
@@ -65,6 +79,33 @@ def long_mailbox(tmp_path: Path) -> Iterator[Backends]:
         Its backends.
     """
     yield made_backends(tmp_path / "long", long_server())
+
+
+def tall_server() -> FakeImapServer:
+    """The fake server with #287's mailbox: a note on its own, newest, and a conversation of
+    :data:`MIXED` messages made as #114's are (:func:`~tests.tui.test_long_conversations.reply`),
+    each message of its second half with :data:`DETAILS` more lines of text above its own, so
+    that its card is taller than the view."""
+    server = FakeImapServer()
+    details = crlf("".join(f"Detail {each} of the ferry plans.\n" for each in range(DETAILS)))
+    for number in range(MIXED):
+        message = reply("ferry", number)
+        if number >= MIXED // 2:
+            head, body = message.split(b"\r\n\r\n", 1)
+            message = head + b"\r\n\r\n" + details + body
+        server.add_message("INBOX", message, internal_date=START + timedelta(hours=number))
+    server.add_message("INBOX", single(0), internal_date=START + timedelta(days=30))
+    return server
+
+
+@pytest.fixture
+def tall_mailbox(tmp_path: Path) -> Iterator[Backends]:
+    """#287's mailbox (:func:`tall_server`).
+
+    Yields:
+        Its backends.
+    """
+    yield made_backends(tmp_path / "tall", tall_server())
 
 
 def bar_of(app: MailArchiveApp) -> ConversationBar:
@@ -676,6 +717,59 @@ async def test_k_steps_find_their_cards_without_laying_out_the_whole_screen(
                     break
         assert len(layouts["k"]) == len(layouts["j"]) == 20, layouts
         assert sum(layouts["k"]) <= sum(layouts["j"]), layouts
+
+
+async def test_j_steps_past_a_tall_card_find_their_cards_without_laying_out_the_whole_screen(
+    tall_mailbox: Backends, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stepped down with j through #287's conversation from its 11th message, the reader finds
+    the card each step goes to, and draws its mark, with Textual laying the whole screen out
+    again no more often in 20 steps from a card taller than the view than in 20 between cards
+    that fit in it, of the steps that show and hide no cards: the current card's top is held at
+    the top of the view, so the card a step from a tall one goes to is out of view below it, as
+    a k step's is above the current card (#222). Each such card ends with its top at the top of
+    the view, as when the step looked for it, and in every frame drawn since the key, as no
+    card's rows changed with the step. Keys go, and the count is read, as in the k test."""
+    app = app_of(tall_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        await opened(pilot, conversation_at(app, MIXED))
+        reader, view = app.query_one(ReaderPane), thread_view(app)
+        await pilot.press("l")
+        assert reader.step(10 - (MIXED - 1))  # Room for 20 steps of each kind after it.
+        await settle(pilot)
+        screen = reader.scrollable_content_region.height
+        count, drawn = full_layouts(monkeypatch), frames(monkeypatch, app)
+        layouts: dict[str, list[int]] = {"fit": [], "tall": []}  # Of the steps that change none.
+        for place in range(11, MIXED):
+            before = view.current_card
+            index = place - view.first
+            ahead = view.cards[index] if index < len(view.cards) else None
+            assert before is not None
+            kind = None
+            if before.outer_size.height > screen:
+                kind = "tall"
+                assert ahead is None or not reader.can_view_partial(ahead), place
+            elif ahead is not None and ahead.outer_size.height <= screen:
+                kind = "fit"
+            shown, count[0] = (view.first, len(view.cards)), 0
+            drawn.clear()
+            app.simulate_key("j")
+            await settle(pilot)
+            laid = count[0]
+            card = current_card(app, place)
+            assert scrolled_to(app, card), place
+            if kind is None or (view.first, len(view.cards)) != shown:
+                continue
+            if kind == "tall":
+                here = (round(reader.scroll_y), view.first, len(view.cards))
+                assert below_top(app, card) == 0 and set(drawn) <= {here}, (place, drawn, here)
+            if len(layouts[kind]) < 20:
+                layouts[kind].append(laid)
+            if all(len(each) == 20 for each in layouts.values()):
+                break
+        assert len(layouts["fit"]) == len(layouts["tall"]) == 20, layouts
+        assert sum(layouts["tall"]) <= sum(layouts["fit"]), layouts
 
 
 async def test_a_read_of_the_mail_as_a_body_arrives_keeps_its_card_where_it_was(
