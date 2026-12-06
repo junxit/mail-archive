@@ -3,8 +3,9 @@
 cache the main screen is painted in under a second (D15), whether the app was left in the
 folder, in All Inboxes or in a saved view (#132). And for Explorer (#11), which browses the
 same folder: its year level shows with every count at once (#161), a view's as big as the
-folder's within the same bound (#163), and the first page of its 60,000 conversations shows
-well inside the time the whole level took before (#161).
+folder's within the same bound (#163), a month and a day level read faster by each group's own
+dates than by their parent's (#347), and the first page of its 60,000 conversations shows well
+inside the time the whole level took before (#161).
 
 CI's bench job runs them (``uv run pytest -m bench``), over the corpus that
 :mod:`tests.bench.list_corpus` builds: one folder of 100,000 generated messages.
@@ -19,9 +20,11 @@ Explorer's levels show as the tree shows them: a page of groups is read, each wi
 how many are in the vault and how many are unread, in the one read
 (:func:`mail_archive.core.explorer.page`), and drawn. The year level is one page, read beside
 the per-row form it was counted by before #227, on the same runner, with the domains reported
-beside it; the conversations are tens of thousands, read a page at a time, and the whole
-level, read unpaged (:func:`mail_archive.core.explorer.groups`), is reported beside the first
-page.
+beside it; the busiest year's months, and that year's busiest month's days, are each read
+beside the read by their parent's range of dates that #347 replaced, in which each group read
+all of its parent's rows, on the same runner; the conversations are tens of thousands, read a
+page at a time, and the whole level, read unpaged (:func:`mail_archive.core.explorer.groups`),
+is reported beside the first page.
 """
 
 import asyncio
@@ -31,9 +34,9 @@ import sqlite3
 import statistics
 import time
 import tracemalloc
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing
-from datetime import UTC
+from datetime import UTC, tzinfo
 from pathlib import Path
 
 import pytest
@@ -86,6 +89,10 @@ YEAR_LEVEL_TARGET = 0.330
 
 #: How many times the year level is timed in each scope, warm.
 YEAR_RUNS = 20
+
+#: How many times a month and a day level are timed in each scope, each way, warm: few, as CI's
+#: bench job is near its limit, and the two ways are several times apart.
+LEVEL_RUNS = 5
 
 #: How long the whole level of the folder's 60,000 conversations took before #161, read at once
 #: without how many of each were in the vault (#141's Known limits), and the share of it that
@@ -348,6 +355,15 @@ def per_row(cache: sqlite3.Connection, side: object) -> str:
     return SERVER_IN_VAULT
 
 
+def by_parents_range(
+    source: listing.Listed, mode: Mode, path: Sequence[str], tz: tzinfo | None
+) -> listing.Listed:
+    """Keep a level to its parent group's rows as before #347: by the parent's range of dates as
+    SQLite can seek it, which it seeks in place of each group's own, reading all of the parent's
+    rows for each group."""
+    return listing.kept_to(source, explorer.within(mode, path, tz=tz))
+
+
 def read_and_draw(
     cache: sqlite3.Connection,
     source: listing.Source,
@@ -355,16 +371,22 @@ def read_and_draw(
     mode: Mode,
     monkeypatch: pytest.MonkeyPatch,
     level_in_vault: Callable[[sqlite3.Connection, object], str],
+    parent: tuple[str, ...] = (),
+    within_source: Callable[..., listing.Listed] = explorer._within_source,
+    *,
+    days: bool = False,
 ) -> tuple[float, list[explorer.Group]]:
-    """Read a top level of Explorer and draw its lines, as the tree shows a level, testing its
-    server rows for a vault copy by the form a level's choice gives.
+    """Read a level of Explorer and draw its lines, as the tree shows a level, testing its
+    server rows for a vault copy by the form a level's choice gives, and keeping a level below
+    the top to its parent group's rows by the form given: Explorer's own by default.
 
     Returns:
         How long it took, in seconds, and the groups.
     """
     monkeypatch.setattr(explorer, "_level_in_vault", level_in_vault)
+    monkeypatch.setattr(explorer, "_within_source", within_source)
     start = time.perf_counter()
-    found = explorer.groups(cache, source, scope, mode, tz=UTC)
+    found = explorer.groups(cache, source, scope, mode, parent, days=days, tz=UTC)
     drawn = [f"{label_of(group)} {counts_text(group)}" for group in found]
     elapsed = time.perf_counter() - start
     assert len(drawn) == len(found)
@@ -458,6 +480,86 @@ async def test_a_100000_message_folder_shows_its_explorer_year_level_with_every_
         assert p95(runs) < YEAR_LEVEL_TARGET, name
         if scope is not Scope.VAULT:  # Which lists no server rows to test.
             assert statistics.median(runs) < statistics.median(by_rows[name]), name
+
+
+def test_a_100000_message_folders_month_and_day_levels_read_each_group_by_its_own_dates(
+    cache: sqlite3.Connection,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In each scope, Explorer's month level of the 100,000-message folder's busiest year, and
+    the day level of that year's busiest month, are counted and drawn, warm, as the tree shows a
+    level: every count of each group, each group read by its own range of dates (#347).
+
+    Each read is followed by one that keeps the level to its parent group's range of dates as
+    SQLite can seek it, as before #347 (:func:`by_parents_range`), so that both are timed on the
+    same runner, a run of each in turn: SQLite seeks the parent's range then, and reads all of
+    its rows for each group. Both give the same groups, which hold the parent's emails, and each
+    level reads faster by its groups' own ranges, in every scope. Neither level has a bound of
+    its own: each reads its parent's rows once, which the year level reads with all the others,
+    within its bound (:data:`YEAR_LEVEL_TARGET`)."""
+    started = time.perf_counter()
+    (source,) = [
+        folder.source for folder in listing.account_folders(cache, "work") if folder.source
+    ]
+    chosen = explorer._level_in_vault
+
+    def busiest(parent: tuple[str, ...]) -> tuple[str, ...]:
+        """The path of a level's group with the most mail, in the All scope."""
+        level = explorer.groups(cache, source, Scope.ALL, Mode.DATE, parent, days=True, tz=UTC)
+        dated = [group for group in level if group.key != explorer.UNDATED]
+        return max(dated, key=lambda group: group.counts.emails).path
+
+    year = busiest(())
+    month = busiest(year)
+    timings: dict[str, list[float]] = {}
+    by_parent: dict[str, list[float]] = {}
+    for level, parent in ((f"months of {year[-1]}", year), (f"days of {month[-1]}", month)):
+        for scope in Scope:
+            name = f"{scope} scope, {level}"
+            new = timings[name] = []
+            old = by_parent[name] = []
+            read_and_draw(cache, source, scope, Mode.DATE, monkeypatch, chosen, parent, days=True)
+            for _ in range(LEVEL_RUNS):
+                elapsed, found = read_and_draw(
+                    cache, source, scope, Mode.DATE, monkeypatch, chosen, parent, days=True
+                )
+                new.append(elapsed)
+                elapsed, before = read_and_draw(
+                    cache,
+                    source,
+                    scope,
+                    Mode.DATE,
+                    monkeypatch,
+                    chosen,
+                    parent,
+                    by_parents_range,
+                    days=True,
+                )
+                old.append(elapsed)
+            assert found == before, name
+            assert len(found) > 1, name
+            kept = listing.kept_to(source, explorer.within(Mode.DATE, parent, tz=UTC))
+            emails = sum(group.counts.emails for group in found)
+            assert emails == listing.size(cache, kept, scope).rows, name
+    spent = time.perf_counter() - started
+
+    def line(name: str, runs: list[float]) -> str:
+        return (
+            f"    {name:<40} median {statistics.median(runs) * 1000:6.1f} ms, "
+            f"p95 {p95(runs) * 1000:6.1f} ms, slowest {max(runs) * 1000:6.1f} ms"
+        )
+
+    with capsys.disabled():
+        print(f"\n  Explorer's month and day levels of the {SIZE:,}-message folder, every count:")
+        for name, runs in timings.items():
+            old = by_parent[name]
+            change = statistics.median(runs) / statistics.median(old) - 1
+            print(line(name, runs))
+            print(f"{line("  by the parent's range", old)} ({change:+.0%})")
+        print(f"    {spent:.1f} s in all, both ways")
+    for name, runs in timings.items():
+        assert statistics.median(runs) < statistics.median(by_parent[name]), name
 
 
 #: A view as big as the folder: its query finds each of the folder's messages, in each scope.

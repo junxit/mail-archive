@@ -40,7 +40,8 @@ which tests each server row as the List's states do
 (:data:`~mail_archive.core.state.SERVER_IN_VAULT`); a level of dates or senders, by the same
 test's ways in the order that costs its rows the fewest lookups, provenance or identity first
 by which finds more of a sample of them (:func:`_level_in_vault`, #227). A vault copy is in
-the vault.
+the vault. A level of dates reads each group by its own range of each side's index by date;
+below the top, its parent's range is only checked (#347).
 
 **Pages** (#161): a level is read a page at a time, by keyset, after the last group of the page
 before (:func:`page`); :func:`groups` reads it whole. A level of conversations, which can hold
@@ -362,13 +363,20 @@ def _domain_sql(address: str) -> str:
     )
 
 
-def within(mode: Mode, path: Sequence[str], *, tz: tzinfo | None = None) -> Within | None:
+def within(
+    mode: Mode, path: Sequence[str], *, tz: tzinfo | None = None, indexed: bool = True
+) -> Within | None:
     """Give a group's rows: what the List's rows in it meet, by the rules its counts use.
 
     Args:
         mode: The mode.
         path: The group's path; empty for the whole folder.
         tz: The time zone of date groups; None for the local one.
+        indexed: Let SQLite seek a date group's rows by its range of dates, through each side's
+            index by date, as the List reads them. Off, the range is only checked (SQLite's
+            unary ``+``), as the level of its groups reads it: SQLite seeks by one range, and
+            given this one too would read all of the group's rows for each of its groups,
+            rather than each one's own (#347).
 
     Returns:
         The rows' conditions; None for a path no group can have, or the whole folder.
@@ -384,9 +392,13 @@ def within(mode: Mode, path: Sequence[str], *, tz: tzinfo | None = None) -> With
                 return Within("s.internal_date IS NULL", "v.internal_date IS NULL")
             after, before = span
             params = (("within_after", after), ("within_before", before))
-            server = "s.internal_date >= :within_after AND s.internal_date < :within_before"
-            vault = "v.internal_date >= :within_after AND v.internal_date < :within_before"
-            return Within(server, vault, params)
+            check = "" if indexed else "+"  # SQLite's unary +: the column is checked, not sought.
+            server, vault = f"{check}s.internal_date", f"{check}v.internal_date"
+            return Within(
+                f"{server} >= :within_after AND {server} < :within_before",
+                f"{vault} >= :within_after AND {vault} < :within_before",
+                params,
+            )
         case Mode.SENDER:
             if len(path) == 2:
                 test = "coalesce({}, '') = :within_address"
@@ -418,8 +430,9 @@ def within(mode: Mode, path: Sequence[str], *, tz: tzinfo | None = None) -> With
 
 
 def _within_source(source: Listed, mode: Mode, path: Sequence[str], tz: tzinfo | None) -> Listed:
-    """What a level reads kept to a group's rows; all of it for the top."""
-    return kept_to(source, within(mode, path, tz=tz))
+    """What a level reads kept to a group's rows; all of it for the top. A date group's range is
+    only checked, so that each group of the level is sought by its own range alone (#347)."""
+    return kept_to(source, within(mode, path, tz=tz, indexed=False))
 
 
 # --- Counting ---------------------------------------------------------------------------------
@@ -587,7 +600,8 @@ def _by_date(
     most 500 terms in a compound SELECT, fewer than the years a wild date can span. Each group
     is counted by a subquery of its range alone, which gives its counts as one JSON array:
     three subqueries would read the range three times, and a GROUP BY over the groups would
-    sort every row it counts.
+    sort every row it counts. A month's or a day's subquery seeks its own range, as the side
+    only checks its parent's (:func:`_within_source`, #347).
 
     Args:
         cache: The header cache, with ``vault.db`` attached.

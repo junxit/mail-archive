@@ -1,0 +1,3 @@
+- Changed: Explorer counts each group of a month or day level by reading its own dates alone, not all of its year's or month's mail once per group (#347)
+- Changed: the list benchmark times Explorer's month and day levels beside the read by their parent's dates that they replace (#347)
+- Changed: docs/PLAN.md (§6.3) says each date group is read by its own range of dates alone (#347)
