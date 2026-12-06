@@ -674,6 +674,16 @@ def server_for(messages: Sequence[GeneratedMessage]) -> FakeImapServer:
     return server
 
 
+@pytest.fixture(params=[None, 7], ids=["update-in-one-transaction", "update-7-rows-a-transaction"])
+def thread_batch(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Thread each sync's mail as it comes in one transaction, as these tests' syncs bring fewer
+    rows than THREAD_BATCH, or in transactions of 7 rows and 7 copies each, as a sync of a big
+    folder does (#241)."""
+    if request.param is not None:
+        monkeypatch.setattr(conversations, "THREAD_BATCH", request.param)
+
+
+@pytest.mark.usefixtures("thread_batch")
 @pytest.mark.parametrize("unreadable_share", [0, 0.25], ids=["header-rows", "minimal-rows-too"])
 def test_threading_as_mail_arrives_gives_what_threading_it_all_at_once_does(
     cache: sqlite3.Connection, unreadable_share: float
@@ -715,6 +725,51 @@ def test_threading_as_mail_arrives_gives_what_threading_it_all_at_once_does(
 
     assert again.rows == 0  # Every row keeps its thread id.
     assert partition(cache) == before
+
+
+def test_an_update_threads_a_batch_of_rows_a_transaction(
+    tmp_path: Path, cache: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An update threads THREAD_BATCH rows a transaction, so that it holds cache.db's write lock
+    no longer at a time than a sync's batch of new header rows does. A read between two of its
+    transactions finds the rows of those before in threads that are there, and the rest in none
+    yet, each a conversation of its own; and the threads it ends with are those that threading
+    it all at once finds, with the same ids (#241)."""
+    messages = list(generate(AccountShape.IMAP, seed=3, size=150))
+    server = server_for(messages)
+    for message in messages:
+        server.add_message(
+            message.folder, message.raw, flags=message.flags, internal_date=message.internal_date
+        )
+    with monkeypatch.context() as patched:
+        patched.setattr(conversations, "update", lambda *args, **kwargs: Threaded())
+        sync(server, cache)  # Every row written, and none threaded yet.
+    (rows,) = cache.execute("SELECT count(*) FROM server_messages").fetchone()
+    assert rows > 100
+    monkeypatch.setattr(conversations, "THREAD_BATCH", 20)
+    seen: list[tuple[int, int]] = []
+
+    def look(statement: str) -> None:
+        """As each transaction begins, read what the ones before it committed."""
+        if statement == "BEGIN IMMEDIATE":
+            seen.append(
+                other.execute(
+                    "SELECT count(thread), coalesce(sum(thread IS NOT NULL "
+                    "AND thread NOT IN (SELECT id FROM threads)), 0) FROM server_messages"
+                ).fetchone()
+            )
+
+    with closing(sqlite3.connect(tmp_path / "cache.db")) as other:
+        cache.set_trace_callback(look)
+        try:
+            done = update(cache, ACCOUNT)
+        finally:
+            cache.set_trace_callback(None)
+
+    assert done.rows == rows
+    assert [threaded for threaded, _ in seen] == list(range(0, rows + 1, 20))
+    assert [dangling for _, dangling in seen] == [0] * len(seen)  # No row's thread is gone.
+    assert recomputed_alike(cache)
 
 
 # --- Minimal rows, threaded by their own header (#136) -----------------------------------------
@@ -1217,6 +1272,7 @@ def test_on_gmail_copies_only_in_the_vault_thread_by_their_files(
     assert copies["question"] == copies["answer"] is not None
 
 
+@pytest.mark.usefixtures("thread_batch")
 def test_threading_vault_copies_as_they_come_gives_what_threading_it_all_at_once_does(
     cache: sqlite3.Connection,
 ) -> None:
@@ -1492,6 +1548,7 @@ def test_on_gmail_a_copy_whose_message_gets_a_row_leaves_gmails_conversation_as_
     assert copies_threaded_alike(cache)
 
 
+@pytest.mark.usefixtures("thread_batch")
 def test_threading_gmail_copies_as_they_come_gives_what_threading_it_all_at_once_does(
     cache: sqlite3.Connection,
 ) -> None:

@@ -1004,7 +1004,13 @@ each thread's messages carry or refer to. A sync threads only what it wrote: a c
 already threaded, as after a move, takes its thread; the rest are threaded with the messages of
 every thread that names an ID they name, and of every thread that names an ID those name, until
 no other thread does, which gives what threading the whole account would, at a cost of the
-threads touched. A thread keeps its id across syncs: a message that joins it takes its id; when
+threads touched. It threads them 500 rows, and 500 vault copies, a transaction, oldest first
+(`THREAD_BATCH`, #241), each batch as if it were all that had arrived, which gives the threads
+one transaction would, so that a big folder's threading holds `cache.db`'s write lock no longer
+at a time than a batch of its header rows does (§5.7). A read between two of them finds the rows
+of the batches before in their threads, and the rest in none yet, each a conversation of its
+own, as between a batch of header rows and its folder's threading. A thread keeps its id across
+syncs: a message that joins it takes its id; when
 JWZ joins two threads, the joined one keeps the id of the one whose root is older; and a thread
 JWZ splits keeps it for the part with its oldest message. No id is given twice: the id of a
 thread that a join removes, the newest's too, names no later one. A row whose headers are written
@@ -1147,7 +1153,15 @@ sequenceDiagram
 ```
 
 **The job runner, as built for archiving (#4).** `core/jobs.py` journals a job's items in
-`vault.db` before any is fetched. An item's state moves only forward, `pending → fetched → written
+`vault.db` before any is fetched: the selection, the job and its first 5,000 new items in one
+transaction, then the rest 5,000 a transaction (`JOURNAL_BATCH`, #241), so that none outgrows
+`vault.db`'s page cache, which a transaction that does spills to the file under the EXCLUSIVE
+lock, keeping readers out until its commit (§5.7). A crash between two of them leaves the job
+active with the items journaled so far, pending and none fetched: the same selection, asked for
+again, resumes it and journals the rest before its run, as it does mail that matches since;
+another selection's archive journals that mail in a job of its own and archives each message
+once, and the next start of any archive ends the cut-short job's items, their messages found in
+the vault. An item's state moves only forward, `pending → fetched → written
 → verified → deleted → done`, or to `failed` or `skipped`, and `vault.db`'s triggers refuse any
 other move, and any move once the job has finished; `run_archive` reads the job again from
 `vault.db` rather than trust the caller's copy. Archiving takes an item from `pending` to `done`
@@ -1510,10 +1524,24 @@ message from a label folder only removes the label, so the mail stays in All Mai
   `cache.db` alone too, and write each time 64K characters of body text add up, so an opened
   message's indexing waits on one for milliseconds, not seconds. A read of `vault.db` still
   waits while a writer holds its EXCLUSIVE lock: to commit, and from when what the writer has
-  written outgrows its page cache, as an archive plan of tens of thousands of messages does.
+  written outgrows its page cache, which an archive plan's batches of rows of a usual length
+  don't (§5.6, #241).
   `tests/bench/test_locks_bench.py` times both in CI's bench job (#166): an opened message's
   lookup and indexing while an archive plan holds `vault.db`'s write lock, and how long each of
   a sync's write transactions holds `cache.db`'s.
+- **How long each write holds its lock (#241).** An archive plan holds `vault.db`'s write lock a
+  transaction at a time: its first, which selects the mail and journals the first 5,000 items,
+  0.32 to 0.40 s of a 50,000-message plan's 0.52 to 0.72 s on CI's runners, then each further
+  5,000 items for 40 ms at most. That lock keeps other writers out, which the vault's lock does
+  already, but not readers: they wait only while a batch commits, 1 to 6 ms on CI and tens of ms
+  with a Mac's F_FULLFSYNC, so a lookup waited 8.4 ms at the longest on CI, where the plan in one
+  transaction, outgrowing its page cache, kept one waiting 179 to 229 ms. A sync holds
+  `cache.db`'s write lock for each batch of 500 new header rows, about 45 to 58 ms at the median
+  and 110 to 145 at the longest on CI, and for each transaction of its threading, which threads
+  500 rows at most (§5.5), 18 to 22 ms at the median and 96 at the longest, where a folder's
+  threading in one transaction held it 1.4 to 1.7 s; so an opened message's indexing (#113)
+  waits for one batch at the most. The lock bench bounds the lookup at the reader's bound on an
+  open, 100 ms, and every batch of either at 500 ms.
 
 ## 6. TUI design
 

@@ -1,0 +1,6 @@
+- Changed: an archive plan journals its messages 5,000 a transaction, so a big plan keeps vault.db from opened mail only while each batch commits (#241)
+- Changed: a sync threads its new mail 500 rows a transaction, so its threading holds cache.db's write lock no longer than a batch of header rows (#241)
+- Changed: the lock benchmark bounds an open's lookup during a plan at 100 ms, not 1 s, and each transaction of a sync's threading at 500 ms (#241)
+- Changed: the lock benchmark syncs its mailbox with garbage collection off, then freezes what its process holds, as the app does (#115), so it times locks alone (#241)
+- Added: tests of a plan journaled in batches, of one cut short and taken up by the next archive, and of threading a batch of rows at a time (#241)
+- Changed: docs/PLAN.md says how long an archive plan and a sync's threading hold each lock, and what a read between their transactions finds (#241)

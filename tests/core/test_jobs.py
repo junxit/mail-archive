@@ -26,11 +26,12 @@ import pytest
 from mail_archive.core import bin as vault_bin
 from mail_archive.core import jobs as jobs_module
 from mail_archive.core import vault as vault_module
-from mail_archive.core.db import CACHE, connect
+from mail_archive.core.db import CACHE, connect, transaction
 from mail_archive.core.identity import message_identity
 from mail_archive.core.imap import ImapCommandError
 from mail_archive.core.jobs import (
     BATCH_SIZE,
+    JOURNAL_BATCH,
     ArchiveProgress,
     JobState,
     load_job,
@@ -1402,6 +1403,95 @@ def test_items_are_journaled_before_any_message_is_fetched(
     assert rows(vault_db, "SELECT state, finished_at IS NOT NULL FROM jobs") == [("done", 1)]
 
 
+def test_a_plan_journals_its_items_a_batch_at_a_time(
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A plan journals at most JOURNAL_BATCH new items a transaction, the first with the job, so
+    that none outgrows vault.db's page cache, whose spill would keep readers out until its
+    commit. A read between two of them finds the job active, with the items journaled so far
+    pending, none fetched (#241)."""
+    monkeypatch.setattr(jobs_module, "JOURNAL_BATCH", 2)
+    server = plain_server(5)
+    sync(server, cache)
+    seen: list[list[tuple]] = []
+
+    def look(statement: str) -> None:
+        """As each transaction begins, read what the ones before it committed."""
+        if statement == "BEGIN IMMEDIATE":
+            seen.append(
+                other.execute(
+                    "SELECT j.state, i.state, count(*) FROM job_items i "
+                    "JOIN jobs j ON j.id = i.job_id GROUP BY j.state, i.state"
+                ).fetchall()
+            )
+
+    with closing(sqlite3.connect(vault.db_path, timeout=0)) as other:
+        vault_db.set_trace_callback(look)
+        try:
+            plan = start_archive(vault, vault_db, cache, ACCOUNT)
+        finally:
+            vault_db.set_trace_callback(None)
+
+    assert plan.job is not None and (plan.added, plan.pending) == (5, 5)
+    assert seen == [
+        [],
+        [("active", "pending", 2)],
+        [("active", "pending", 4)],
+        [("active", "pending", 5)],
+    ]
+
+
+@pytest.mark.parametrize(
+    ("folder", "labels", "gmail"),
+    [
+        pytest.param(
+            "Archive/Projects/2024/Clients/Acme Corporation", None, False, id="long-folder-name"
+        ),
+        pytest.param(
+            "[Gmail]/All Mail",
+            json.dumps(["\\Inbox", "\\Important", "Work/Projects"]),
+            True,
+            id="gmail-with-labels",
+        ),
+    ],
+)
+def test_a_batch_of_the_journal_fits_vault_dbs_page_cache(
+    vault: Vault, vault_db: sqlite3.Connection, folder: str, labels: str | None, gmail: bool
+) -> None:
+    """JOURNAL_BATCH items, of a folder with a long name or of Gmail's with labels, fit in
+    vault.db's page cache, SQLite's default: journaled in one transaction, none is spilled to the
+    file, which would take the EXCLUSIVE lock and keep readers out until the commit, so a read
+    gets in right up to it. Probed with SQLite 3.53.1, about twice as many would (#241)."""
+    job_id = vault_db.execute(
+        "INSERT INTO jobs (kind, account, params, created_at, updated_at) "
+        "VALUES ('archive', ?, '{}', 1, 1)",
+        (ACCOUNT,),
+    ).lastrowid
+    assert job_id is not None
+    gm_msgid = 1_600_000_000_000_000_000
+    batch = [
+        jobs_module._Candidate(
+            folder=folder,
+            delimiter="/",
+            uidvalidity=1_700_000_001,
+            uid=uid,
+            gm_msgid=gm_msgid + uid if gmail else None,
+            size=12_345,
+            internal_date=int(WHEN.timestamp()) + uid,
+            labels=labels,
+            gm_thrid=gm_msgid + uid // 7 if gmail else None,
+        )
+        for uid in range(1, JOURNAL_BATCH + 1)
+    ]
+    with closing(sqlite3.connect(vault.db_path, timeout=0)) as other, transaction(vault_db):
+        jobs_module._journal(vault_db, job_id, batch)
+        # Spilled, the transaction would hold the EXCLUSIVE lock, and this read would raise.
+        assert other.execute("SELECT count(*) FROM job_items").fetchone() == (0,)
+
+
 def test_items_move_only_forward(vault_db: sqlite3.Connection) -> None:
     """vault.db's triggers refuse a step back, a finished item moving, and a finished job."""
     vault_db.execute(
@@ -1698,8 +1788,11 @@ def _crash_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, at: int | None) 
         return tripwire.count, root
 
 
+@pytest.mark.parametrize(
+    "journal_batch", [None, 1], ids=["plan-in-one-transaction", "plan-an-item-a-transaction"]
+)
 def test_a_crash_at_any_step_leaves_no_partial_file_and_a_rerun_completes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal_batch: int | None
 ) -> None:
     """At every step of an archive, cur/ holds only whole messages; reruns archive each once.
 
@@ -1707,8 +1800,12 @@ def test_a_crash_at_any_step_leaves_no_partial_file_and_a_rerun_completes(
     depends on the order of the steps, not on whether a flush reaches the disk itself, so the
     flushes here are plain fsync() calls, each still a step to crash at; that keeps a hundred
     runs fast on macOS, where F_FULLFSYNC takes milliseconds. The tests in test_vault.py check
-    that the real writer uses F_FULLFSYNC.
+    that the real writer uses F_FULLFSYNC. A plan that journals an item a transaction, as a big
+    plan journals a batch, is cut short before each of its commits too, and the rerun takes up
+    its job (#241).
     """
+    if journal_batch is not None:
+        monkeypatch.setattr(jobs_module, "JOURNAL_BATCH", journal_batch)
     monkeypatch.setattr(vault_module, "full_fsync", os.fsync)
     real_connect = vault_module.connect
 
@@ -1740,6 +1837,96 @@ def test_a_crash_at_any_step_leaves_no_partial_file_and_a_rerun_completes(
             assert report.problems == 0, f"step {at}: {report}"
             assert temporary_files(vault) == []
             assert rows(vault_db, "SELECT count(*) FROM jobs WHERE state = 'active'") == [(0,)]
+
+
+def _cut_short(
+    monkeypatch: pytest.MonkeyPatch,
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    **select: object,
+) -> None:
+    """Plan an archive that a crash cuts short between its first transaction and its second.
+
+    Args:
+        monkeypatch: To patch the journal with.
+        cache: The cache, synced.
+        vault: The vault.
+        vault_db: vault.db.
+        **select: Passed to start_archive, such as ``folder="INBOX"``.
+    """
+    journal = jobs_module._journal
+    batches = 0
+
+    def crashing(*args: object) -> None:
+        nonlocal batches
+        batches += 1
+        if batches == 2:
+            raise Crash
+        journal(*args)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as patched:
+        patched.setattr(jobs_module, "_journal", crashing)
+        with pytest.raises(Crash):
+            start_archive(vault, vault_db, cache, ACCOUNT, **select)  # type: ignore[arg-type]
+
+
+def test_a_plan_cut_short_is_taken_up_by_the_same_selection_with_nothing_archived_twice(
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A crash between two of a plan's transactions leaves its job active, with the items it
+    journaled pending and nothing archived. The same selection, asked for again, resumes the
+    job, journals the rest before any is fetched, and archives each message once (#241; D9,
+    invariant 6)."""
+    monkeypatch.setattr(jobs_module, "JOURNAL_BATCH", 2)
+    server = plain_server(5)
+    sync(server, cache)
+    _cut_short(monkeypatch, cache, vault, vault_db, folder="INBOX")
+    assert rows(vault_db, "SELECT id, state FROM jobs") == [(1, "active")]
+    assert rows(vault_db, "SELECT uid, state FROM job_items ORDER BY uid") == [
+        (1, "pending"),
+        (2, "pending"),
+    ]
+
+    plan = start_archive(vault, vault_db, cache, ACCOUNT, folder="INBOX")
+
+    assert plan.job is not None
+    assert (plan.job.id, plan.resumed, plan.added, plan.pending) == (1, True, 3, 5)
+    with server.connect() as session:
+        result = run_archive(session, vault, vault_db, plan)
+    assert (result.archived, result.state) == (5, JobState.DONE)
+    assert bases(vault) == [f"{ACCOUNT}/INBOX/1700000001-{uid}" for uid in range(1, 6)]
+
+
+def test_a_plan_cut_short_ends_once_another_archive_has_its_mail(
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Another selection's archive, after a plan was cut short, journals that plan's mail in a
+    job of its own and archives each message once; the next start of any archive finds the
+    cut-short job's messages in the vault, and ends it (#241)."""
+    monkeypatch.setattr(jobs_module, "JOURNAL_BATCH", 2)
+    server = plain_server(5)
+    server.add_message("Archive", INVOICE, internal_date=WHEN)
+    sync(server, cache)
+    _cut_short(monkeypatch, cache, vault, vault_db, folder="INBOX")
+
+    result = archive(server, cache, vault, vault_db)  # The whole account.
+
+    assert result is not None and (result.job, result.archived) == (2, 6)
+    assert load_job(vault_db, 1).state is JobState.ACTIVE
+    assert start_archive(vault, vault_db, cache, ACCOUNT, folder="Archive").job is None
+    assert load_job(vault_db, 1).state is JobState.DONE
+    assert rows(
+        vault_db, "SELECT state, count(*) FROM job_items WHERE job_id = 1 GROUP BY state"
+    ) == [("done", 2)]
+    assert len(bases(vault)) == 6  # Each message once.
+    assert rows(vault_db, "SELECT count(*) FROM messages") == [(6,)]
 
 
 def _crash_before_the_first_rows(
