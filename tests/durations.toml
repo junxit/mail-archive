@@ -1,0 +1,93 @@
+# How long a test of each test file takes on CI's runner, in milliseconds, on average: its
+# setup, call and teardown together. --shard (tests/conftest.py) deals whole files out to CI's
+# test jobs by these times, so that the jobs take about as long as each other (#409). A file not
+# listed counts as the median of its directory's files here.
+#
+# Times that are out of date only make the jobs take longer or shorter than each other: every
+# test still runs in exactly one job. Estimated from the progress lines of main's test job at
+# 84f266a.
+"tests/bench/test_tooling.py" = 134
+"tests/contract/test_session.py" = 101
+"tests/contract/test_writes.py" = 102
+"tests/core/test_bin.py" = 46
+"tests/core/test_conversations.py" = 60
+"tests/core/test_db.py" = 128
+"tests/core/test_explorer.py" = 158
+"tests/core/test_explorer_scopes.py" = 161
+"tests/core/test_identity.py" = 1
+"tests/core/test_imap.py" = 1
+"tests/core/test_imap_adapter.py" = 9
+"tests/core/test_imap_adapter_writes.py" = 1
+"tests/core/test_imap_guard.py" = 3
+"tests/core/test_imap_tls.py" = 70
+"tests/core/test_jobs.py" = 95
+"tests/core/test_listing.py" = 94
+"tests/core/test_listing_conversations.py" = 94
+"tests/core/test_listing_unified.py" = 97
+"tests/core/test_live.py" = 98
+"tests/core/test_logins.py" = 54
+"tests/core/test_mime.py" = 38
+"tests/core/test_models.py" = 68
+"tests/core/test_no_textual.py" = 68
+"tests/core/test_no_unguarded_io.py" = 60
+"tests/core/test_opening.py" = 48
+"tests/core/test_read_only_sessions.py" = 43
+"tests/core/test_removal.py" = 13
+"tests/core/test_search.py" = 45
+"tests/core/test_search_me.py" = 94
+"tests/core/test_state.py" = 20
+"tests/core/test_sync.py" = 29
+"tests/core/test_text.py" = 8
+"tests/core/test_ui_state.py" = 8
+"tests/core/test_vault.py" = 4
+"tests/core/test_views.py" = 19
+"tests/core/test_writes.py" = 23
+"tests/core/test_writes_gmail.py" = 43
+"tests/core/test_writes_linear.py" = 58
+"tests/demo/test_fake_server.py" = 42
+"tests/demo/test_fake_writes.py" = 31
+"tests/demo/test_mailbox.py" = 140
+"tests/test_autodetect.py" = 60
+"tests/test_cli.py" = 17
+"tests/test_cli_archive.py" = 37
+"tests/test_cli_bin.py" = 280
+"tests/test_cli_demo.py" = 472
+"tests/test_cli_search.py" = 68
+"tests/test_cli_sync.py" = 35
+"tests/test_config.py" = 15
+"tests/test_conftest.py" = 25
+"tests/test_credentials.py" = 68
+"tests/test_generator.py" = 51
+"tests/test_logs.py" = 31
+"tests/test_no_bidi_controls.py" = 2260
+"tests/tui/test_actions.py" = 2260
+"tests/tui/test_app.py" = 2260
+"tests/tui/test_archive_logins.py" = 2260
+"tests/tui/test_autodetect.py" = 976
+"tests/tui/test_bin_screen.py" = 976
+"tests/tui/test_conversation_rereads.py" = 976
+"tests/tui/test_conversations.py" = 880
+"tests/tui/test_explorer.py" = 808
+"tests/tui/test_explorer_scopes.py" = 808
+"tests/tui/test_handlers.py" = 808
+"tests/tui/test_hangup.py" = 808
+"tests/tui/test_index_at_start.py" = 733
+"tests/tui/test_keys.py" = 673
+"tests/tui/test_live.py" = 1010
+"tests/tui/test_long_conversations.py" = 1644
+"tests/tui/test_reader.py" = 1644
+"tests/tui/test_reader_logins.py" = 1497
+"tests/tui/test_removal.py" = 1342
+"tests/tui/test_removal_many.py" = 1840
+"tests/tui/test_retired.py" = 2040
+"tests/tui/test_search_conversations.py" = 2040
+"tests/tui/test_settings.py" = 2040
+"tests/tui/test_snapshots.py" = 1137
+"tests/tui/test_text.py" = 1101
+"tests/tui/test_thread_cards.py" = 1101
+"tests/tui/test_thread_scroll_bar.py" = 1416
+"tests/tui/test_ui_state.py" = 1956
+"tests/tui/test_views.py" = 1956
+"tests/tui/test_workers.py" = 1956
+"tests/tui/test_write_logins.py" = 1956
+"tests/tui/test_writes.py" = 3689

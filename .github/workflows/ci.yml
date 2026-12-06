@@ -14,8 +14,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The fast suite, in four jobs of whole test files that take about as long as each other on
+  # this runner (--shard, tests/conftest.py). Together they run every test once.
   test:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      # Each shard runs to the end, as the single job did, so a run shows every failure.
+      fail-fast: false
+      matrix:
+        shard: ["1/4", "2/4", "3/4", "4/4"]
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,7 +48,7 @@ jobs:
         run: uv run ruff format --check .
 
       - name: Test
-        run: uv run pytest
+        run: uv run pytest --shard ${{ matrix.shard }} --durations=0
 
   # Benchmarks run apart from the fast suite (docs/decisions.md, D14), and fail when a timing
   # misses its threshold.

@@ -1,0 +1,5 @@
+- Changed: CI runs the fast suite in four jobs at once, `test (1/4)` to `test (4/4)`, each a shard of whole test files with a 20-minute limit (#409)
+- Added: `uv run pytest --shard K/N` runs the Kth of N shards of the fast suite: whole files, dealt out by their CI times in `tests/durations.toml` (#409)
+- Added: each of CI's test jobs lists its 30 slowest tests in its log (#409)
+- Added: tests that `--shard` puts each file in one shard, keeps the shards' times close, times a new file by its directory, and takes only K/N (#409)
+- Changed: README.md and docs/PLAN.md (§9) say how CI splits the fast suite between its four test jobs (#409)

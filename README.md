@@ -1411,6 +1411,9 @@ uv run pytest -m bench
 # Integration tests against Dovecot, which need Docker; see "Integration tests" below
 uv run pytest -m integration
 
+# One shard of the fast suite, as CI's test (1/4) job runs it (below)
+uv run pytest --shard 1/4
+
 # Lint and formatting, as CI runs them
 uv run ruff check .
 uv run ruff format --check .
@@ -1439,9 +1442,12 @@ tracked text file in `src/`, `tests/`, `docs/` and `.github/`, plus the top-leve
 `.toml`, `.yml` and `.yaml` files, and names the file and line of each one it finds.
 
 CI runs the lint, format and test commands on every push to `main` and on every pull request.
-Its `bench` job runs the benchmarks alongside them, and its `integration` job runs the
-integration tests (below). Benchmark timings on a shared machine mean little, so judge them by
-CI's run.
+It splits the fast suite between four jobs at once, `test (1/4)` to `test (4/4)`: each runs
+`uv run pytest --shard K/4`, a shard of whole test files dealt out by how long each file's tests
+took on CI (`tests/durations.toml`), so that the four take about as long as each other, and
+lists its 30 slowest tests. Together they run every test once. Its `bench` job runs the
+benchmarks alongside them, and its `integration` job runs the integration tests (below).
+Benchmark timings on a shared machine mean little, so judge them by CI's run.
 
 The IMAP contract suite, in `tests/contract/`, runs the same tests against every
 implementation of the IMAP session: the in-memory fake server, in plain and Gmail mode, and the
