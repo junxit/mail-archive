@@ -274,12 +274,14 @@ def _request(
     another login of the account set off since it asked, its own isn't sent, and it lets the
     lock go and asks again, which waits for that login's answer, then journals again, which
     resumes the job it made, and logs in (#320). So no wait for another login's answer is ever
-    under the lock.
+    under the lock. Each try waits for the answer of a login that set off since the last one
+    asked, so tries don't spin; a job asked to stop meanwhile goes on to its run, which cancels
+    it and says so, as ever.
 
     Returns:
         Whether it archived the account's mail, which is then indexed.
     """
-    while not reporter.stopping:
+    while True:
         # Asked before anything is journaled, so that a refusal that stands leaves the vault as
         # it was, and tells the account's server nothing (#151); and before the lock (#320).
         if logins is not None and logins.refuses(request.account):
@@ -312,7 +314,6 @@ def _request(
                 return False
             reporter.note(*_said(request, plan, result))
             return True
-    return False
 
 
 def _listed(backends: Backends, account: Account) -> bool:

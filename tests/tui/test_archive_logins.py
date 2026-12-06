@@ -23,6 +23,7 @@ with :class:`StandIn` where the archive runs without an app.
 import asyncio
 import logging
 import threading
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 
@@ -33,9 +34,10 @@ from mail_archive.config import Account, Config
 from mail_archive.core.db import CACHE_FILE
 from mail_archive.core.imap import ImapSession
 from mail_archive.core.listing import Folder
-from mail_archive.core.logins import REREAD_AFTER, LoginRefused
+from mail_archive.core.logins import REREAD_AFTER, LoginInFlight, LoginRefused
 from mail_archive.core.state import Place
-from mail_archive.core.vault import open_vault
+from mail_archive.core.sync import LOCK_DIR
+from mail_archive.core.vault import VaultBusy, open_vault, vault_lock
 from mail_archive.credentials import CredentialError
 from mail_archive.demo import MIN_SIZE
 from mail_archive.demo.mailbox import DemoMailbox
@@ -503,6 +505,80 @@ def test_the_account_a_refusal_stops_leaves_the_requests_after_it_alone(
         assert jobs == was  # Journaled nothing: the refusal came before any write.
     else:  # Journaled before the login the server refused: the next archive takes that up.
         assert [state for _, state, _ in jobs] == [*(s for _, s, _ in was), "active"], jobs
+
+
+class InFlight(StandIn):
+    """The run's logins for an archive run without an app, whose first login finds another of
+    the account on its way, as one that set off since the archive asked would (#320).
+
+    Attributes:
+        free: Whether the vault's lock was free at each question, as a command started then
+            would find it.
+        turned: Called as the first login finds the other on its way.
+    """
+
+    def __init__(self, demo: DemoMailbox, turned: Callable[[], object]) -> None:
+        """Stand in for a run's logins whose first login doesn't go.
+
+        Args:
+            demo: The demo, whose servers the logins reach.
+            turned: Called as the first login finds the other on its way.
+        """
+        super().__init__(demo)
+        self._lock_dir = demo.backends.data_dir / LOCK_DIR
+        self._vault = open_vault(demo.vault_root)
+        self.free: list[bool] = []
+        self.turned = turned
+        self._found = False
+
+    def refuses(self, account: Account) -> bool:
+        """Answer as ever, noting whether the vault's lock is free as it is asked."""
+        try:
+            with vault_lock(self._lock_dir, self._vault):
+                self.free.append(True)
+        except VaultBusy:
+            self.free.append(False)
+        return super().refuses(account)
+
+    def log_in(self, account: Account, *, waits: bool = True) -> ImapSession:
+        """Raise as a login that doesn't wait does while another is on its way, the first time;
+        then log in as ever."""
+        assert not waits, "the archive's login, under the vault's lock, waited for its turn"
+        if not self._found:
+            self._found = True
+            self.turned()
+            raise LoginInFlight("another login of the account is on its way to the server")
+        return super().log_in(account, waits=waits)
+
+
+@pytest.mark.parametrize("stopped", [False, True], ids=["as ever", "asked to stop meanwhile"])
+def test_an_archives_login_that_finds_another_on_its_way_lets_the_lock_go_and_tries_again(
+    demo: DemoMailbox, stopped: bool
+) -> None:
+    """An archive's login, made under the vault's lock once work's INBOX is journaled, that finds
+    another login of work's on its way isn't sent: the archive lets the lock go, asks again with
+    the lock free, which is where it waits for that login's answer, then journals again, which
+    resumes the job it made, and logs in, once, and archives. Asked to stop meanwhile, it goes on
+    to its run, which cancels the job and says so, as ever (#320)."""
+    recorder, reporter = body()
+    stop = reporter.job.event.set if stopped else (lambda: None)
+    logins = InFlight(demo, stop)
+    config = config_of(demo.backends)
+    rows, was = saved(demo, "work")
+    archiving.archive(
+        reporter, demo.backends, config, [request_for(config, "work", "Work")], logins=logins
+    )
+    said = [text for text, _ in recorder.notes]
+    assert logins.asked == ["work", "work"] and logins.free == [True, True]
+    assert logins.logins == ["work"]  # Its one login that went, the second.
+    after_rows, jobs = saved(demo, "work")
+    assert len(jobs) == len(was) + 1, jobs  # One job, resumed by the second try.
+    if stopped:
+        assert said and said[0].startswith("Archive cancelled: archived 0 "), said
+        assert jobs[-1][1] == "cancelled" and after_rows == rows
+    else:
+        assert said and said[0].startswith("Archived ") and " from Work" in said[0], said
+        assert jobs[-1][1] == "done" and after_rows > rows
 
 
 def test_an_archive_without_the_runs_logins_logs_in_as_ever(demo: DemoMailbox) -> None:
