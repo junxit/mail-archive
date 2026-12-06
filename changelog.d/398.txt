@@ -1,0 +1,3 @@
+- Fixed: the List's and Explorer's muted text, such as dates, counts and read subjects, and the List's placeholder dots take the theme's colors, not white (#398)
+- Added: Pilot tests check those colors in both themes and after a change of theme, and that the cursor's and the selection's rows draw as before (#398)
+- Changed: 42 snapshots made again, each differing from main's only in the muted text's color, dimmed behind a dialog in 21 of them (#398)

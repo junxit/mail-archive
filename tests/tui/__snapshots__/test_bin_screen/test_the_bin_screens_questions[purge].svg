@@ -50,7 +50,7 @@
 .terminal-r16 { fill: #e5e2ee;font-weight: bold }
 .terminal-r17 { fill: #a09ea9 }
 .terminal-r18 { fill: #4c4b53 }
-.terminal-r19 { fill: #3a393f }
+.terminal-r19 { fill: #2b2a30 }
 .terminal-r20 { fill: #2a243d;font-weight: bold }
 .terminal-r21 { fill: #202a3d }
 .terminal-r22 { fill: #35343b }

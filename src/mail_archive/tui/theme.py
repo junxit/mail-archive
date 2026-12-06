@@ -113,6 +113,27 @@ def color(widget: Widget, variable: str) -> Style:
     return Style(color=value) if value else Style()
 
 
+def text_style(widget: Widget, component: str) -> Style:
+    """A component class's style, its text color worked out against the widget's background as
+    Textual works out a widget's own (#398).
+
+    The class's partial style (``get_component_rich_style()`` with ``partial``) gives its color
+    as it stands: an ``auto`` color isn't worked out and the alpha is dropped, so
+    ``$text-muted``, ``auto 60%``, comes out plain white. ``get_visual_style()`` works it out,
+    as a conversation card's note takes it (#296): a share of the color that reads on the
+    background beneath the widget, blended into that background.
+
+    Args:
+        widget: The widget, mounted.
+        component: One of its component classes, such as ``message-list--muted``.
+
+    Returns:
+        The class's partial style, in the color worked out.
+    """
+    worked_out = widget.get_visual_style(component).rich_style.color
+    return widget.get_component_rich_style(component, partial=True) + Style(color=worked_out)
+
+
 @dataclass(frozen=True, slots=True)
 class Glyphs:
     """One glyph set. Each glyph takes one terminal cell.

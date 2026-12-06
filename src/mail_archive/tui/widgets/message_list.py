@@ -64,7 +64,7 @@ from mail_archive.core.listing import Listed, Matching, Row, Scope, Unified
 from mail_archive.core.state import VAULT_SCHEMA, Place
 from mail_archive.tui.data import MailData
 from mail_archive.tui.text import DATE_WIDTH, fit, list_date, one_line, sender, subject
-from mail_archive.tui.theme import UNICODE, Glyphs
+from mail_archive.tui.theme import UNICODE, Glyphs, text_style
 from mail_archive.tui.widgets.body import CLOSED, OPEN
 from mail_archive.tui.work import later
 
@@ -256,6 +256,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         self.account_colors: dict[str, str] = {}
         self._marked = False  # Whether rows show their account's mark.
         self._owners: dict[tuple[int, int], str | None] = {}  # Each selected message's account.
+        self._texts: dict[str, Style] = {}  # The text classes' styles worked out, by name.
 
     # --- What it lists ----------------------------------------------------------------------
 
@@ -729,19 +730,36 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         if self._count.rows == 0 or index >= self.rows:
             if line == 0 and self.note:
                 text = fit(f" {self.note}", width)
-                return Strip([Segment(text, base + self._style("muted"))], width)
+                return Strip([Segment(text, base + self._text("muted"))], width)
             return Strip.blank(width, base)
         row = self.row_at(index)
         if row is None:
             self._want(self._split(index)[0] // PAGE_ROWS)
             dots = "·" * min(24, max(0, width - 5)) if part == 0 else ""
             text = fit(f"    {dots}", width)
-            return Strip([Segment(text, base + self._style("placeholder"))], width)
+            return Strip([Segment(text, base + self._text("placeholder"))], width)
         return self._draw(row, index, part, width, base)
 
     def _style(self, name: str) -> Style:
         """A component class's style, by its name after ``message-list--``."""
         return self.get_component_rich_style(f"message-list--{name}", partial=True)
+
+    def _text(self, name: str) -> Style:
+        """A text class's style, ``muted`` or ``placeholder``, in its color worked out against
+        the list's background (#398): once for each change of the styles, such as the theme's,
+        rather than for each segment. Textual restyles the component classes for a change of
+        focus without calling :meth:`notify_style_update`, so neither class may have a
+        ``:focus`` rule."""
+        style = self._texts.get(name)
+        if style is None:
+            style = self._texts[name] = text_style(self, f"message-list--{name}")
+        return style
+
+    def notify_style_update(self) -> None:
+        """Forget the text classes' styles worked out, as when the theme changes, so that the
+        next line drawn works them out again."""
+        super().notify_style_update()
+        self._texts.clear()
 
     def _tag(self, row: Row) -> str:
         """What a conversation's row says after who wrote it, such as `` (5) ▸``; for a
@@ -761,11 +779,15 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
             base = base + self._style("cursor")
         elif chosen:
             base = base + self._style("selected")
+        # The cursor's and the selection's backgrounds are drawn in their classes' full colors,
+        # on which the muted color worked out against the list's background barely reads: there
+        # it keeps the plain partial style's, which does (#398).
+        faint = self._style("muted") if index == self.cursor or chosen else self._text("muted")
         if row.matches is False:  # Told apart from the matches, which x and e take alone.
-            base = base + self._style("muted")
+            base = base + faint
         glyphs = self.glyphs
         unread = self._style("unread") if row.unread else Style()
-        muted = base + self._style("muted")
+        muted = base + faint
         indent = " " * INDENT if self._split(index)[1] is not None else ""
         if part == 0:
             if index == self.cursor:
