@@ -1,0 +1,2 @@
+- Fixed: an `e` or a change to mail begun while a login is on its way reads the password again once that login is refused, so a changed password goes ahead (#346)
+- Changed: README.md and docs/PLAN.md (§5.5 step 9) say that asking whether a login would be refused reads the password once the login it waited for is refused (#346)

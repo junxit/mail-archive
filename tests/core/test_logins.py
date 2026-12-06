@@ -24,7 +24,10 @@ the kind, the words and the moment are kept, never the error or a frame of the r
 
 A login given a stop sends nothing once it is set (#239): its wait for its turn ends at once, as
 a watcher's does as it is stopped, and the other logins wait on as before. refuses() waits for a
-login of the account on its way, so that the refusal it brings answers the question too.
+login of the account on its way, so that the refusal it brings answers the question too. That
+login read the password before the question, so once it is refused, refuses() reads the password
+itself, once, and answers from that read: a password changed meanwhile is the one it answers
+for (#346).
 
 A watcher whose logins the server fails only for now logs in again on its own, each try reading
 the password once, and nothing is recorded (#326).
@@ -1056,9 +1059,10 @@ def test_asking_waits_for_a_login_on_its_way_and_answers_from_it(answer: str) ->
     the watcher logs in as the app starts, refuses() waits for that login's answer, on its
     caller's thread, and answers from it, as a login begun then would: refused, though nothing
     was recorded as it asked, as a wrong password's first login is; or no longer refused, though
-    a refusal was recorded, once ctrl+r's login with a changed password has ended it. Either
-    way it reads nothing itself, logs in to nothing, and tells the server nothing (#151, #152,
-    #239)."""
+    a refusal was recorded, once ctrl+r's login with a changed password has ended it. Refused,
+    it reads the password itself, once, as that login read it before the question was asked,
+    and finds the one refused (#346); no longer refused, it reads nothing. Either way it logs in
+    to nothing, and tells the server nothing (#151, #152, #239)."""
     clock, reads = Clock(), []
     refused, server = RefusedLogins(clock=clock), Server()
     password = REFUSED if answer == "refused" else TAKEN
@@ -1085,7 +1089,8 @@ def test_asking_waits_for_a_login_on_its_way_and_answers_from_it(answer: str) ->
             with first.result(10):
                 pass
         assert asked.result(10) is (answer == "refused")
-    assert reads == [] and server.logins == [*before, password]
+    assert reads == ([password] if answer == "refused" else [])  # Its own read, once (#346).
+    assert server.logins == [*before, password]
 
 
 def test_asking_waits_for_a_login_that_hangs_no_longer_than_a_login_would() -> None:
@@ -1110,6 +1115,187 @@ def test_asking_waits_for_a_login_that_hangs_no_longer_than_a_login_would() -> N
         with hung.result(10):
             pass
     assert server.logins == [TAKEN]
+
+
+# --- Asking once the login it waited for is refused (#346) ---------------------------------------
+
+
+@pytest.mark.parametrize("keychain", ["changed", "unchanged", "unreadable"])
+def test_asking_reads_the_password_itself_once_the_login_it_waited_for_is_refused(
+    keychain: str,
+) -> None:
+    """A login on its way to the server read the password before refuses() was asked, as a
+    watcher's does as the app starts. Once the server refuses it, refuses() reads the password
+    itself, once, rather than answer from that login's read, which stands for the logins after
+    it (#152), and answers from its own read, which is recorded as any read is: a password
+    changed in the keychain meanwhile isn't the one refused, so the next login reads it and
+    tries it; the same password is, and its read starts the half-minute over; one that can't be
+    had raises, and stands for the logins after it (#236). The server sees the refused login
+    alone (#346)."""
+    clock, reads = Clock(), []
+    refused, server = keeping(clock), Server()
+    turns = watched(refused)
+    server.gate = threading.Event()
+    read = {
+        "changed": counted(TAKEN, reads),
+        "unchanged": counted(REFUSED, reads),
+        "unreadable": unreadable(reads),
+    }[keychain]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            held = pool.submit(refused.log_in, "work", reading(REFUSED), server.open_session)
+            assert server.reached.wait(10)
+            clock.advance(REREAD_AFTER / 2)  # Asked a while after that login read the password.
+            asked = pool.submit(refused.refuses, "work", read)
+            assert turns.waiting.wait(10), "refuses() didn't wait for the login on its way"
+            assert not asked.done() and reads == []  # Nothing read while it waits.
+        finally:
+            server.gate.set()
+        assert refusal_of(held).tried
+        if keychain == "unreadable":
+            with pytest.raises(CredentialError, match="exited with status 3"):
+                asked.result(10)
+        else:
+            assert asked.result(10) is (keychain == "unchanged")
+    assert reads == [{"changed": TAKEN, "unchanged": REFUSED, "unreadable": UNREADABLE}[keychain]]
+    clock.advance(REREAD_AFTER * 3 / 4)  # Past the refused login's read's half-minute; not this.
+    if keychain == "changed":  # Its read ended the wait: the next login reads, and logs in.
+        with refused.log_in("work", counted(TAKEN, reads), server.open_session):
+            pass
+        assert reads == [TAKEN, TAKEN] and "work" not in refused
+    elif keychain == "unchanged":  # Its read stands: the next login is passed over unread.
+        with pytest.raises(LoginRefused) as passed:
+            refused.log_in("work", counted(REFUSED, reads), server.open_session)
+        assert not passed.value.tried and reads == [REFUSED] and "work" in refused
+    else:  # Its read that raised stands: the next login raises it again, reading nothing.
+        with pytest.raises(CredentialError, match="exited with status 3"):
+            refused.log_in("work", unreadable(reads), server.open_session)
+        assert reads == [UNREADABLE] and "work" in refused
+    assert server.logins == ([REFUSED, TAKEN] if keychain == "changed" else [REFUSED])
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ImapLoginError("imap.example.test refused the login: [UNAVAILABLE] Try again later."),
+        ImapConnectionError("couldn't connect to imap.example.test:993: timed out"),
+    ],
+    ids=["for now", "unreachable"],
+)
+def test_asking_answers_from_a_read_that_stands_once_the_login_it_waited_for_isnt_refused(
+    error: Exception,
+) -> None:
+    """While work's refusal stands, and the read that found its password stands, refuses() asked
+    while ctrl+r's login of that password is on its way waits for that login's answer: failed
+    only for now, or not reaching the server, that answer is no refusal, so refuses() answers
+    from the read that stands, reading nothing, as before (#152, #346)."""
+    clock, reads = Clock(), []
+    refused, server = RefusedLogins(clock=clock), Server()
+    with pytest.raises(LoginRefused):
+        refused.log_in("work", reading(REFUSED), server.open_session)
+    turns = watched(refused)
+    gate, reached = threading.Event(), threading.Event()
+
+    def failing(password: str) -> ImapSession:
+        del password
+        reached.set()
+        assert gate.wait(10), "the test never let the login go"
+        raise error
+
+    again = partial(refused.log_in, "work", reading(REFUSED), failing, again=True)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            trying = pool.submit(again)
+            assert reached.wait(10)
+            asked = pool.submit(refused.refuses, "work", counted(REFUSED, reads))
+            assert turns.waiting.wait(10), "refuses() didn't wait for the login on its way"
+        finally:
+            gate.set()
+        assert trying.exception(10) is error
+        assert asked.result(10) is True
+    assert reads == [] and server.logins == [REFUSED] and "work" in refused
+
+
+def test_asking_reads_nothing_more_once_the_login_it_waited_for_is_stopped_unsent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """While work's refusal stands, and the read that found its password stands, refuses() asked
+    while ctrl+r's login of that password has its turn waits for it; stopped before it is sent,
+    as a watcher's is as the app ends, that login gives the turn back unanswered, so refuses()
+    answers from the read that stands, reading nothing, as before (#239, #346)."""
+    clock, reads = Clock(), []
+    refused, server, stop = RefusedLogins(clock=clock), Server(), LoginStop()
+    with pytest.raises(LoginRefused):
+        refused.log_in("work", reading(REFUSED), server.open_session)
+    turns = watched(refused)
+    look, turned, stopped = RefusedLogins._last_answered, threading.Event(), threading.Event()
+
+    def looking(self: RefusedLogins, account: str) -> object:
+        if account in self._turns and threading.current_thread().name.startswith("stopping"):
+            turned.set()  # Its turn has come: it is held here, before it is sent.
+            assert stopped.wait(10), "the test never stopped the login"
+        return look(self, account)
+
+    monkeypatch.setattr(RefusedLogins, "_last_answered", looking)
+    again = partial(refused.log_in, "work", reading(REFUSED), server.open_session, again=True)
+    with (
+        ThreadPoolExecutor(max_workers=1, thread_name_prefix="stopping") as logging_in,
+        ThreadPoolExecutor(max_workers=1) as asking,
+    ):
+        try:
+            login = logging_in.submit(again, stop=stop)
+            assert turned.wait(10), "the login's turn never came"
+            asked = asking.submit(refused.refuses, "work", counted(REFUSED, reads))
+            assert turns.waiting.wait(10), "refuses() didn't wait for the login with the turn"
+            stop.set()
+        finally:
+            stopped.set()
+        error = login.exception(10)
+        assert isinstance(error, ImapConnectionError) and str(error) == STOPPED, repr(error)
+        assert asked.result(10) is True
+    assert reads == [] and server.logins == [REFUSED] and "work" in refused
+
+
+def test_no_frame_of_asking_holds_the_password_it_read_once_the_login_was_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """refuses()'s own read once the login it waited for is refused leaves the password, and its
+    digest, in no frame that a traceback keeps, as its read always has: a crash report that
+    shows local variables can't show them (#346, D16)."""
+    refused, server = RefusedLogins(), Server()
+    turns = watched(refused)
+    server.gate = threading.Event()
+    compare = RefusedLogins._refused_before
+    asking: set[int] = set()
+
+    def broken(
+        self: RefusedLogins, account: str, digest: bytes, read: float | None = None
+    ) -> bool:  # A bug, as refuses() compares; the held login's own compare as ever.
+        if threading.get_ident() in asking:
+            raise RuntimeError("a bug")
+        return compare(self, account, digest, read)
+
+    def ask() -> bool:
+        asking.add(threading.get_ident())
+        return refused.refuses("work", reading(REFUSED))
+
+    monkeypatch.setattr(RefusedLogins, "_refused_before", broken)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            held = pool.submit(refused.log_in, "work", reading(REFUSED), server.open_session)
+            assert server.reached.wait(10)
+            asked = pool.submit(ask)
+            assert turns.waiting.wait(10), "refuses() didn't wait for the login on its way"
+        finally:
+            server.gate.set()
+        assert refusal_of(held).tried
+        error = asked.exception(10)
+    assert isinstance(error, RuntimeError), repr(error)  # It read, and compared.
+    kept = [one for one in frames(error) if one.f_code.co_name in ("refuses", "_digest")]
+    assert [one.f_code.co_name for one in kept] == ["refuses"]  # _digest() left no frame.
+    shown = candidates(refused, REFUSED)
+    for value in kept[0].f_locals.values():
+        assert not any(text in repr(value) for text in shown), repr(value)
 
 
 # --- A login that doesn't wait (#320) ------------------------------------------------------------
