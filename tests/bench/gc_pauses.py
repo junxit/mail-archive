@@ -21,8 +21,10 @@ is drawn:
 
 At each, a first full collection frees what garbage there is, timed on its own; then
 :data:`RUNS` more are timed, each walking what is alive then and nothing else, which is the
-measure. Times are the UI thread's own CPU time. The collections that came on their own between
-the moments are timed too.
+measure, and before each the reference the thread benches scale their bounds by
+(:class:`tests.bench.tooling.Reference`), so that a load that comes and goes meets both (#274).
+Times are the UI thread's own CPU time. The collections that came on their own between the
+moments are timed too.
 
 Usage: ``python -m tests.bench.gc_pauses ROOT [--untuned] [--summary]``. It makes the mailbox
 in ROOT, an empty directory, and prints what it timed as one line of JSON, or with
@@ -57,6 +59,7 @@ from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.widgets.reader import ReaderPane
 from mail_archive.tui.widgets.thread import ThreadView
+from tests.bench.tooling import Reference
 from tests.messages import crlf
 from tests.tui.helpers import NOW, SIZE, settle
 
@@ -192,14 +195,27 @@ def untune() -> None:
     MailArchiveApp._freeze = lambda self: None  # type: ignore[method-assign]
 
 
+def referenced(reference: Reference) -> None:
+    """Run the reference once, with collection held off, as the thread benches time it: an
+    automatic collection is no part of its work (#274). Its work leaves no garbage for the
+    collection after it to free."""
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        reference.run()
+    finally:
+        if enabled:
+            gc.enable()
+
+
 async def timed(backends: Backends) -> dict[str, Any]:
     """Run the app through its moments, timing the UI thread's full collections at each.
 
     Returns:
         For each moment, how many objects a collection walked and how many were frozen, how
-        many the first collection found to be garbage, and the time of that collection and of
-        each after it, in seconds; and the time of each collection that came on its own, with
-        its generation.
+        many the first collection found to be garbage, and the time of that collection, of
+        each after it and of the reference run before each of those, in seconds; and the time
+        of each collection that came on its own, with its generation.
     """
     found: dict[str, Any] = {"moments": {}, "own": []}
     began: list[float] = []
@@ -221,7 +237,9 @@ async def timed(backends: Backends) -> dict[str, Any]:
             garbage = gc.collect()
             first = time.thread_time() - started
             runs = []
+            reference = Reference()
             for _ in range(RUNS):
+                referenced(reference)  # Between the collections: a load meets both.
                 started = time.thread_time()
                 gc.collect()
                 runs.append(time.thread_time() - started)
@@ -231,6 +249,7 @@ async def timed(backends: Backends) -> dict[str, Any]:
                 "garbage": garbage,
                 "first": first,
                 "runs": runs,
+                "reference": reference.runs,
             }
         finally:
             timing = False
@@ -304,16 +323,23 @@ def main(argv: list[str]) -> int:
     return 0
 
 
+def reference_of(found: dict[str, Any]) -> Reference:
+    """The reference as a run timed it, at all its moments together."""
+    runs = [run for moment in found["moments"].values() for run in moment["reference"]]
+    return Reference(runs=runs)
+
+
 def summary(found: dict[str, Any]) -> list[str]:
-    """Say what a run timed, a line for each moment, then the collections that came on their
-    own."""
+    """Say what a run timed, a line for each moment, with the reference's median there, then the
+    collections that came on their own, and the reference at all the moments together."""
     lines = []
     for name, moment in found["moments"].items():
         runs = moment["runs"]
         lines.append(
             f"{name:<10} {moment['objects']:>8,} objects walked, {moment['frozen']:>7,} frozen:"
             f" median {statistics.median(runs) * 1000:5.1f} ms, longest {max(runs) * 1000:5.1f} ms"
-            f" (the first {moment['first'] * 1000:5.1f} ms, freeing {moment['garbage']:,})"
+            f" (the first {moment['first'] * 1000:5.1f} ms, freeing {moment['garbage']:,});"
+            f" the reference {statistics.median(moment['reference']) * 1000:.2f} ms"
         )
     by_generation: dict[int, list[float]] = {}
     for generation, spent in found["own"]:
@@ -323,6 +349,7 @@ def summary(found: dict[str, Any]) -> list[str]:
             f"on their own, generation {generation}: {len(runs):4} collections, longest"
             f" {max(runs) * 1000:5.1f} ms, {sum(runs) * 1000:5.0f} ms in all"
         )
+    lines.append(reference_of(found).said())
     return lines
 
 

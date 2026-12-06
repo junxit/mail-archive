@@ -17,7 +17,6 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
-import pytest
 from textual.content import Content
 
 #: The repository's root, where ``python -m tests...`` finds the tests' modules.
@@ -173,6 +172,10 @@ async def run_apart(*argv: str, timeout: float = TIMEOUT) -> dict[str, Any]:
     Returns:
         The last line it printed, read as JSON.
     """
+    # Imported here: the GC bench's process of its own times the reference, and pytest's
+    # 12,000 objects there would be walked by the collections of the app as before #115 (#274).
+    import pytest
+
     process = await asyncio.create_subprocess_exec(
         sys.executable,
         *argv,

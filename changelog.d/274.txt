@@ -1,0 +1,4 @@
+- Added: the GC benchmark bounds the objects its collections walk: at most 145,000 at #115's moments, and 0.80 of the untuned app's at every moment (#274)
+- Added: each of the GC benchmark's processes times the reference beside its collections, and the bench prints what the longest reads scaled by it (#274)
+- Changed: the GC benchmark's two processes get a timeout of their own, 30 s rather than 600, and the bench prints how long each ran (#274)
+- Changed: docs/PLAN.md §5.7 says what the GC benchmark bounds, and what moves the counts it bounds (#274)
