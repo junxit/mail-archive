@@ -29,12 +29,14 @@ synced into a header cache; :data:`ARCHIVED` of them are archived through core, 
   each folder's new mail once the folder is synced, a batch of rows a transaction (#241); the
   sync's other transactions are reported by what began them.
 
-The benches time locks, not the process they run in, so the mailbox is made as the app runs
-(#115): what the process holds before its sync, the bench session's and the fake server's, is
-frozen out of the garbage collector's way until the module ends. On CI a full collection of the
-session took 0.54 to 0.66 s, and inside one of the sync's transactions it took that transaction
-past :data:`BATCH_LIMIT`. Then the mailbox's writes are flushed to the disk, so that the plan's
-commits don't wait for them.
+The benches time locks, not the process they run in. The mailbox's sync runs with the garbage
+collector off: a full collection walked the bench session and the fake server's mail, which no
+real sync's process holds, for 0.54 to 0.66 s on CI, and inside one of the sync's transactions it
+took that transaction past :data:`BATCH_LIMIT`; with only the session frozen, the server's mail,
+parsed as the sync fetches it, still made one of them 0.3 s. Then what the process holds is
+frozen out of the collector's way until the module ends, as the app's is (#115), so that no
+collection of it pauses an open, and the mailbox's writes are flushed to the disk, so that the
+plan's commits don't wait for them.
 
 CI's bench job runs them (``uv run pytest -m bench``).
 """
@@ -263,27 +265,27 @@ class Mailbox:
 
 @pytest.fixture(scope="module")
 def mailbox(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Mailbox]:
-    """Make the mailbox once for the module, timing its sync's write transactions: with what
-    the process holds frozen out of the garbage collector's way, as the app freezes what it
-    holds once it has started (#115), until the module ends; and its writes flushed to the
-    disk at the end, so that the plan's commits don't wait for them (the module docstring
-    says why).
+    """Make the mailbox once for the module, timing its sync's write transactions; then freeze
+    what the process holds out of the garbage collector's way until the module ends, as the app
+    freezes what it holds once it has started (#115). The module docstring says why.
 
     Yields:
         The mailbox.
     """
     root = tmp_path_factory.mktemp("locks-bench")
     server, _ = generated_server(AccountShape.IMAP, seed=166, size=SIZE)
+    made = _make_mailbox(root, server)
     gc.collect()
     gc.freeze()
     try:
-        yield _make_mailbox(root, server)
+        yield made
     finally:
         gc.unfreeze()
 
 
 def _make_mailbox(root: Path, server: FakeImapServer) -> Mailbox:
-    """Make the mailbox in a directory, from the fake server that holds its mail.
+    """Make the mailbox in a directory, from the fake server that holds its mail: its sync with
+    the garbage collector off, and its writes flushed to the disk at the end.
 
     Args:
         root: The directory.
@@ -295,8 +297,12 @@ def _make_mailbox(root: Path, server: FakeImapServer) -> Mailbox:
     vault = open_vault(root / "vault", create=True)
     bodies = BodyCache(root / "bodies")
     with closing(connect(root / CACHE_FILE, CACHE)) as cache, closing(vault.open_db()) as db:
-        with closing(Holds(cache, root / CACHE_FILE)) as holds, server.connect() as session:
-            synced = sync_account(session, holds, ACCOUNT)  # type: ignore[arg-type]
+        gc.disable()
+        try:
+            with closing(Holds(cache, root / CACHE_FILE)) as holds, server.connect() as session:
+                synced = sync_account(session, holds, ACCOUNT)  # type: ignore[arg-type]
+        finally:
+            gc.enable()
         assert synced.swept
         ids = [
             row_id
