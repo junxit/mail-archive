@@ -2172,7 +2172,6 @@ class MailArchiveApp(App[None]):
             job = self._write_flags(mark.change, quiet=True)
         self._marking = _Marking(job, mark)
 
-    @_needs_panes
     def on_read_mark_waits(self, message: writing.ReadMarkWaits) -> None:
         """Keep the read mark that found the vault's lock held, to make again once the vault is
         free, while it is still wanted (#386). It says nothing; its job ends, so that no other
@@ -2180,9 +2179,9 @@ class MailArchiveApp(App[None]):
 
         At most one waits, the newest: one it replaces is left to the next time the reader comes
         to its message, or ``U``, and the list shows that message unread again, as the cache
-        has it."""
+        has it. As the run ends, with the panes gone, none waits."""
         marking = self._marking
-        if marking is None or marking.job is not message.job:
+        if marking is None or marking.job is not message.job or not self._panes_mounted:
             return
         marking.waits = True
         mark = marking.mark
