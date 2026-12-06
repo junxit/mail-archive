@@ -48,12 +48,27 @@ tries again. So no wait for another login's answer holds the lock, which a comma
 meanwhile would find busy. With no vault yet, a delete logs in first, and makes the vault only
 once its login is answered, so a refusal met as it logs in makes nothing (#320).
 
+**The read mark and a vault held (#386).** The read mark that opening a message sets asks the
+header cache first, before the lock or a login, and sends nothing for a message the cache has
+read, or no longer has. It says nothing when it finds the vault's lock held, as a sync's step
+after its sweep or an archive holds it: its job changes nothing, tells the app
+(:class:`ReadMarkWaits`), with where the message was, and ends, so that no other write waits for
+it; the app makes it again once the vault is free, as :func:`vault_free` finds it, while it is
+still wanted, and made late it changes only the message it first found
+(:attr:`Change.at`). It waits for the lock even for a message with no vault file: an archive
+under the lock may be writing that message's file, named for the flags its own fetch read, and
+a store made without the lock could land after that fetch, leaving the name without ``S`` (D2).
+``U`` taking such a mark back sends nothing while the cache has the message unread, else takes
+``\\Seen`` away, as on any read message (:data:`TAKEN_BACK`).
+
 **The password.** The writable opener logs in with the password it is handed, which the run's
 refused logins read for the job, and has no way to read the account's own (#320).
 
 **Opening a message** sets ``\\Seen`` through :func:`flags` too, unless
 ``mark_read_on_open = false`` (D21): :func:`read_on_open` says whether to, so the app asks once
-and the job never runs for nothing.
+and the job never runs for nothing. The job sends nothing for a message that the header cache
+has read, or no longer has, by the time it runs: a read mark is wanted only while the message
+is unread, which matters most for one made late, once the vault was free (#386).
 
 Every error a job can expect becomes a notification with the reason, never a traceback. Server
 messages and folder names are untrusted text (D20), which the reporter draws on one line.
@@ -66,6 +81,8 @@ from contextlib import closing
 from dataclasses import dataclass
 from functools import partial
 from typing import Protocol
+
+from textual.message import Message
 
 from mail_archive.backends import Backends, WritableSessionOpener
 from mail_archive.config import Account, Config
@@ -97,7 +114,7 @@ from mail_archive.core.writes import (
 )
 from mail_archive.credentials import CredentialError
 from mail_archive.tui.text import one_line, subject
-from mail_archive.tui.work import Reporter
+from mail_archive.tui.work import Job, Reporter
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +123,29 @@ KIND = "write"
 
 #: What the status bar calls it.
 WORDS = "Changing mail on the server"
+
+#: How often the app looks at the vault, in seconds, for a read mark that waits for its lock
+#: while no job of the app's own runs, whose end looks itself (#386).
+MARK_TRY_SECONDS = 2.0
+
+#: How long a read mark waits for the vault's lock while no job of the app's own runs, in
+#: seconds: another command may keep it far longer, as an archive in another terminal does, and
+#: the app can't tell when that ends. The next opening of the message, or ``U``, marks it then.
+MARK_WAIT_SECONDS = 60.0
+
+#: Where a message is on the server: its account, its folder, as sync lists it, the folder's
+#: UIDVALIDITY and its UID there.
+type CopyAt = tuple[str, str, int, int]
+
+#: What ``U`` says as it takes back a read mark that waits for the vault, while the header cache
+#: has its message unread: the mark never reached the server, so nothing is sent (#386).
+TAKEN_BACK = "Left it unread: its read mark hadn't reached the server yet."
+
+#: How many read marks may wait for the vault at once, one for each message, as while an
+#: archive holds the lock and the user reads on (#386). Each is made by a job of its own, with a
+#: login of its own, once the vault is free, so the bound keeps that run of logins short; past
+#: it, the oldest is left to the next opening of its message, or ``U``.
+MARK_MOST = 20
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,6 +161,10 @@ class Change:
         listed: The folder the list showed it in, which on Gmail is the label view it was
             under rather than the folder its rows are synced from (D2), or for a search's hit
             All Mail itself (#233); None to take the folder the message's row names.
+        at: For a read mark made late, once the vault was free, where its message was on the
+            server as the mark was first tried: so that it changes that message alone, and not
+            another that the row's id names by then, as a vault row's id may name another
+            message once its file went to the vault bin (#386). None to take what the id names.
     """
 
     account: Account
@@ -129,6 +173,7 @@ class Change:
     remove: frozenset[str] = frozenset()
     target: MoveFolder | None = None
     listed: MoveFolder | None = None
+    at: CopyAt | None = None
 
 
 class Logins(Protocol):
@@ -229,6 +274,79 @@ def read_on_open(config: Config, row: Row | None) -> bool:
     )
 
 
+class ReadMarkWaits(Message):
+    """The read mark that opening a message sets found the vault's lock held, as a sync's step
+    after its sweep, an archive or another command holds it, and changed nothing: the app makes
+    it again once the vault is free, while it is still wanted, rather than say so (#386).
+
+    Attributes:
+        job: The read mark's job, which ends next.
+        at: Where its message was on the server, as the job found it in the header cache, for
+            the mark made late to check it still names it; None when the cache couldn't be read.
+    """
+
+    def __init__(self, job: Job, at: CopyAt | None = None) -> None:
+        """Make the message.
+
+        Args:
+            job: The read mark's job.
+            at: Where its message was on the server.
+        """
+        super().__init__()
+        self.job = job
+        self.at = at
+
+
+class ReadMarkUnwanted(Message):
+    """A flag change of the user's other than marking read, ``U`` taking ``\\Seen`` away or
+    ``s``, is about to be stored on a message: no read mark that waits for the vault for it is
+    wanted any more, whichever of the message's rows it was opened from, as its vault row in the
+    Vault scope and its server row in the others name it by different ids. The app drops it, so
+    that none made late undoes the change (#386). It comes before the job's end, whose look at the
+    vault would make it, and no read mark's job runs meanwhile, as the job holds the write slot.
+
+    Attributes:
+        at: Where the message is on the server.
+    """
+
+    def __init__(self, at: CopyAt) -> None:
+        """Make the message.
+
+        Args:
+            at: Where the message is on the server.
+        """
+        super().__init__()
+        self.at = at
+
+
+def vault_free(backends: Backends, config: Config) -> bool:
+    """Say whether the vault's lock is free now, for a read mark that waits for it (#386).
+
+    The lock is a lock file, so this runs on a thread worker, never the UI thread (D6). It takes
+    the lock and lets it go at once, as nothing else can tell, so that neither a write's job nor
+    the write slot waits on the lock while another job or command holds it.
+
+    Args:
+        backends: What the run works on.
+        config: The run's config.
+
+    Returns:
+        False while another job or command holds the lock. True otherwise: with no vault too,
+        which a flag change doesn't wait for, or one that can't be opened, which the read
+        mark's job then says, as ever.
+    """
+    if not _vault(config):
+        return True
+    try:
+        opened = open_vault(config.vault, check_mounts=backends.check_mounts)
+        with vault_lock(backends.data_dir / LOCK_DIR, opened):
+            return True
+    except VaultBusy:
+        return False
+    except VaultError, OSError:
+        return True
+
+
 # --- The jobs -----------------------------------------------------------------------------------
 
 
@@ -241,8 +359,13 @@ def flags(
     *,
     logins: Logins,
     quiet: bool = False,
+    taking_back: bool = False,
 ) -> None:
     """Add or take away flags on one message: a job's body.
+
+    A change of the user's other than marking read tells the app where its message is on the
+    server before it is stored (:class:`ReadMarkUnwanted`), so that no read mark that waits for
+    the vault for the message is made after it (#386).
 
     Args:
         reporter: The job's reporter.
@@ -252,12 +375,47 @@ def flags(
         change: What to change.
         logins: How the run logs in: the app's, so that a password a server refused isn't
             sent again (#238).
-        quiet: Whether to say nothing when it worked, as opening a message does; nor when a
-            refused login stops it, which has been said.
+        quiet: Whether it is the read mark that opening a message sets (D21), which says
+            nothing when it worked; nor when a refused login stops it, which has been said; nor
+            when the vault's lock is held, which it tells the app instead
+            (:class:`ReadMarkWaits`), to be made again once the vault is free; and which sends
+            nothing for a message the header cache has read, or no longer has, asking the cache
+            before it takes the lock or logs in, so that it makes no login for nothing (#386).
+        taking_back: Whether it is ``U`` taking ``\\Seen`` away from a message whose read mark
+            waits for the vault, shown read: while the header cache has the message unread, as
+            it does unless another client read it meanwhile, that mark never reached the server,
+            so it sends nothing, takes neither the lock nor a login, and says
+            :data:`TAKEN_BACK`; otherwise it takes ``\\Seen`` away, as ``U`` does on any read
+            message (#386).
     """
+    at: CopyAt | None = None
+    if quiet or taking_back:
+        try:
+            found = _cached(backends, config, change)
+        except VaultError, OSError, DatabaseError, sqlite3.Error:
+            pass  # The job meets it again, and says so, as ever.
+        else:
+            if quiet and not _wanted(change, found):
+                return  # Gone, read, or another message by now: no login for nothing (#386).
+            if taking_back and found is not None and _has(change, found):
+                reporter.note(TAKEN_BACK)  # Unread still: the read mark is simply not made.
+                return
+            at = None if found is None else _at(found)
 
     def body(session: WritableSession, cache: sqlite3.Connection, held: _Held) -> None:
-        copy = _copy(cache, change)
+        try:
+            copy = _copy(cache, change)
+        except WriteRefused:
+            if quiet:  # The read mark, of a message the cache no longer has: not wanted (#386).
+                return
+            raise
+        if quiet and not _wanted(change, copy):
+            return  # The read mark, of a message read, or another, since it asked (#386).
+        if taking_back and _has(change, copy):
+            reporter.note(TAKEN_BACK)  # Unread again since it asked: nothing to take away.
+            return
+        if not quiet and "\\Seen" not in change.add:  # U taking \Seen away, or s (#386).
+            reporter.post(ReadMarkUnwanted(_at(copy)))
         done = writes.change_flags(
             session,
             cache,
@@ -281,6 +439,7 @@ def flags(
         vault=True,
         what="change it",
         quiet=quiet,
+        waits=ReadMarkWaits(reporter.job, at) if quiet else None,
     )
 
 
@@ -445,6 +604,79 @@ def _copy(cache: sqlite3.Connection, change: Change) -> ServerCopy:
     return copy
 
 
+def _cached(backends: Backends, config: Config, change: Change) -> ServerCopy | None:
+    """Find the message a change names on the server, as the header cache has it now, before
+    the job takes the vault's lock or logs in: on the job's thread, never the UI thread (D6).
+    ``vault.db`` is attached for reading, without the lock, when there is a vault.
+
+    Args:
+        backends: What the run works on.
+        config: The run's config.
+        change: What to change.
+
+    Returns:
+        The message, or None when the cache has no present copy of it any more.
+
+    Raises:
+        VaultError: If the vault can't be opened.
+        OSError: If its directory can't be read.
+        DatabaseError: If a database can't be used.
+        sqlite3.Error: The same.
+    """
+    opened = (
+        open_vault(config.vault, check_mounts=backends.check_mounts) if _vault(config) else None
+    )
+    with closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        with attach_vault(cache, opened):
+            return server_copy(cache, change.row.kind, change.row.id)
+
+
+def _has(change: Change, copy: ServerCopy) -> bool:
+    """Whether a message has a change already: each flag it adds, and none it takes away.
+
+    Args:
+        change: The change.
+        copy: The message, as the cache has it.
+
+    Returns:
+        True when storing the change would change nothing.
+    """
+    return change.add <= copy.flags and not change.remove & copy.flags
+
+
+def _wanted(change: Change, copy: ServerCopy | None) -> bool:
+    """Whether a read mark is still wanted, as the header cache has its message (#386): the
+    cache has it, of the mark's account, without the change made; and, for a mark made late,
+    where the mark first found it, so that a row's id that names another message by then
+    changes nothing.
+
+    Args:
+        change: The read mark.
+        copy: The message, as the cache has it now, or None when it has none.
+
+    Returns:
+        True when the read mark is to be made.
+    """
+    return (
+        copy is not None
+        and copy.account == change.account.id
+        and not _has(change, copy)
+        and (change.at is None or _at(copy) == change.at)
+    )
+
+
+def _at(copy: ServerCopy) -> CopyAt:
+    """Say where a message is on the server.
+
+    Args:
+        copy: The message.
+
+    Returns:
+        Its account, folder, the folder's UIDVALIDITY, and its UID.
+    """
+    return (copy.account, copy.folder, copy.uidvalidity, copy.uid)
+
+
 def _run(
     reporter: Reporter,
     backends: Backends,
@@ -457,6 +689,7 @@ def _run(
     what: str,
     create: bool = False,
     quiet: bool = False,
+    waits: ReadMarkWaits | None = None,
 ) -> None:
     """Open what a write needs, run it, and turn every error it can expect into a note.
 
@@ -474,6 +707,9 @@ def _run(
         quiet: Whether to say nothing of a refused login, as the read mark that opening a
             message sets doesn't: the refusal's own notification said it, and the status bar
             names the account.
+        waits: For a job that a vault whose lock another job or command holds has wait rather
+            than say so, as the read mark does, what it tells the app then: it changes nothing,
+            and the app makes it again once the vault is free (#386). None for any other job.
     """
     try:
         _attempt(backends, config, logins, account, body, vault=vault, create=create)
@@ -483,11 +719,16 @@ def _run(
         if not quiet:
             reporter.note(f"Can't {what}: {logins.problem(account.id)}", "error")
     except VaultBusy:
-        reporter.note(
-            f"Can't {what} yet: another mail-archive command is using the vault; try again "
-            "once it has finished",
-            "warning",
-        )
+        # Turned away with nothing changed: as a rule before its login, though after it in
+        # _try()'s branch with no vault yet, when one is made just then. The app makes it again.
+        if waits is not None:
+            reporter.post(waits)
+        else:
+            reporter.note(
+                f"Can't {what} yet: another mail-archive command is using the vault; try "
+                "again once it has finished",
+                "warning",
+            )
     except (BinError, VaultError) as error:  # VaultGone too: a drive pulled meanwhile.
         reporter.note(f"Can't {what}: {error}", "error")
     except (ImapError, CredentialError) as error:

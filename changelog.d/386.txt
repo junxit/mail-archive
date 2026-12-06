@@ -1,0 +1,6 @@
+- Fixed: a read mark that finds the vault in use, as by a sync after its sweep, waits and is sent once the vault is free, rather than being lost with a warning (#386)
+- Changed: read marks wait one for each message, 20 at most, as while an archive runs, and are sent one at a time, the oldest first, once the vault is free (#386)
+- Changed: `U` takes back its message's waiting mark while shown read and unread in the cache; `u` takes back the newest; `s`, `m` or `#` drop their message's (#386)
+- Changed: a read mark waits at most a minute for a vault another command keeps while no job of the TUI's own runs, then leaves the message unread (#386)
+- Changed: a read mark asks the header cache before it logs in, and sends nothing for a message read, gone, or no longer where it first found it (#386)
+- Changed: README.md and docs/PLAN.md (§5.5 step 9, §5.7 and §6.1) say what a read mark does while another job or command is using the vault (#386)

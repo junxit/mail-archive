@@ -582,7 +582,9 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         offset = top % PAGE_ROWS
         return rows[offset] if offset < len(rows) else None
 
-    def show_flags(self, key: tuple[int, int], *, unread: bool, starred: bool) -> bool:
+    def show_flags(
+        self, key: tuple[int, int], *, unread: bool, starred: bool | None = None
+    ) -> bool:
         """Show a message as read or unread, starred or not, before the server has answered.
 
         The rows in the page cache, and an expanded conversation's, are replaced with rows
@@ -593,7 +595,9 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         Args:
             key: The message, as ``(kind, id)``.
             unread: Whether to show it as unread.
-            starred: Whether to show it as starred.
+            starred: Whether to show it as starred; None to leave each row's star as it is, as
+                a read mark made once the vault was free does, whose row is as old as its
+                opening (#386).
 
         Returns:
             Whether any row changed, so the caller can tell a message the list has dropped
@@ -603,16 +607,36 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         for rows in self._pages.values():
             for index, row in enumerate(rows):
                 if (row.kind, row.id) == key:
-                    rows[index] = replace(row, unread=unread, starred=starred)
+                    star = row.starred if starred is None else starred
+                    rows[index] = replace(row, unread=unread, starred=star)
                     found = True
         if self._opened is not None:
-            for index, row in enumerate(self._opened.members):
+            members = self._opened.members
+            for index, row in enumerate(members):
                 if (row.kind, row.id) == key:
-                    self._opened.members[index] = replace(row, unread=unread, starred=starred)
+                    star = row.starred if starred is None else starred
+                    members[index] = replace(row, unread=unread, starred=star)
                     found = True
         if found:
             self.refresh()
         return found
+
+    def unread_shown(self, key: tuple[int, int]) -> bool | None:
+        """Say whether the list shows a message as unread, with what :meth:`show_flags` shows
+        before the server has answered, as of a read mark that waits for the vault (#386).
+
+        Args:
+            key: The message, as ``(kind, id)``.
+
+        Returns:
+            Whether its row reads as unread; None when no row the list holds is the message's.
+        """
+        members = self._opened.members if self._opened is not None else []
+        for rows in (*self._pages.values(), members):
+            for row in rows:
+                if (row.kind, row.id) == key:
+                    return row.unread
+        return None
 
     def _visible_pages(self) -> range:
         """The pages the view shows, with one more each way."""

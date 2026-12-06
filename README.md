@@ -401,10 +401,20 @@ The TUI:
 - **Opening a message marks it read** on the server, as other mail clients do: once each time
   you come to it unread, so `U` on the message you're reading, even before it has opened, leaves
   it as `U` says until you move away and back, and `u` right after opening one takes that mark
-  back for good. While its account's login is refused, opening a message marks nothing; once a
-  login works again, `ctrl+r`'s or the next sync's after the password has changed, the next time
-  you come to it marks it. Set `mark_read_on_open = false` (under Configuration) to leave the
-  server alone; a message you read here then stays unread there until you press `U`.
+  back for good. While another job or command is using the vault, as a sync does for a moment
+  after it has looked through an account, or an archive does while it runs, the mark waits,
+  saying nothing: one for each message you come to, 20 at most, each sent once the vault is
+  free, the oldest first. Meanwhile `U` on a message whose mark waits, while the list shows it
+  read, takes the mark back, sending nothing, unless another client has read the message since,
+  when `U` marks it unread, as on any read message; shown unread, as after the list is read
+  again, `U` marks it read. `u` takes back the newest mark that waits, naming its message, before
+  any change it would otherwise undo. `s`, `m` or `#` on a message drop its mark. A mark that has
+  waited a minute for another command, while the TUI runs no job of its own, or the oldest when a
+  21st would wait, leaves its message unread until you next come to it.
+  While its account's login is refused, opening a message marks nothing; once a login works
+  again, `ctrl+r`'s or the next sync's after the password has changed, the next time you come
+  to it marks it. Set `mark_read_on_open = false` (under Configuration) to leave the server
+  alone; a message you read here then stays unread there until you press `U`.
 - **New mail comes in on its own.** While the TUI is open, it waits on each account's INBOX,
   All Mail on Gmail, with IMAP IDLE, and new mail shows in the list within seconds, no key
   needed. As it starts, and then every `sync_minutes` (5 by default, see The config file,

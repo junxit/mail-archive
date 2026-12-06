@@ -933,7 +933,8 @@ each folder in an account:
    app, is marked the next time the reader comes to it once a login has read the new password:
    `ctrl+r`'s at once, else the next automatic sync's, within `sync_minutes`, or sooner another
    login of the account that reads it, as opening mail only on the server, an archive or a write
-   does once the last read's half-minute is over.
+   does once the last read's half-minute is over. A read mark that finds the vault's lock held,
+   as a sync's step after its sweep holds it, waits for it, saying nothing (§5.7, #386).
 
    **One login in flight (#156).** Of an account's logins, one at a time goes to its server,
    whoever makes it: the watcher, a sweep, the reader, an archive or a write. Which waits is
@@ -1532,6 +1533,34 @@ message from a label folder only removes the label, so the mail stays in All Mai
   none is for a write or an archive waiting for another login's answer. Each asks before it
   takes the lock, an archive for each account in turn, and logs in under it without waiting,
   letting it go to wait for a login that set off since it asked (§5.5, step 9, #320).
+  The read mark that opening a message sets (D21) isn't turned away so (#386). Its job asks the
+  header cache first, before the lock or a login, and sends nothing, and logs in to nothing, for
+  a message the cache has read, or no longer has. Turned away by the lock, it says nothing and
+  ends, so that no write waits for it: `U`, `s`, `m`, `#` and `u` aren't turned away as one
+  running. The app keeps it, its message shown read meanwhile: one for each message, by where
+  its job found the message on the server, so that one opened from the message's other row, its
+  vault row in the Vault scope or its server row in the others, takes the first one's place; 20
+  at most, past which the oldest is dropped, as is one whose job couldn't read the header cache.
+  It makes them again one at a time, the oldest first, once the vault is free: as a job of its
+  own ends, such as a sync, whose step after its sweep holds the lock, or an archive, which
+  holds it while it runs; or, while none runs, as it looks at the vault every 2 seconds, on a
+  thread worker that takes the lock and lets it go at once, one look at a time, as a slow drive
+  can hold one up. With none of its own jobs running, each waits a minute at most, for a lock
+  another command holds, after which its message shows unread again, and the next opening, or
+  `U`, marks it read. A mark is made only while it is wanted: while the header cache has its
+  message unread, where the mark first found it (its account, folder, UIDVALIDITY and UID, so
+  that a row's id that names another message by then changes nothing), and no write of the
+  user's has touched the message since. `U` on a message whose mark waits, shown read, takes the
+  mark back: its job sends nothing while the cache has the message unread, else takes `\Seen`
+  away, as on any read message, another client having read it meanwhile. Shown unread, as after
+  the list is read again, `U` marks it read, and its mark, made later, sends nothing. `u` takes
+  back the newest mark that waits, before any change on the undo stack; `s`, `m` and `#` on a
+  message drop its mark, as do `U` taking `\Seen` away and `s` on its other row, whose job tells
+  the app where the message is before it stores the change, ahead of its end, which would make
+  the mark. It waits for the lock for a message with no vault file too: an archive under the
+  lock may be writing that message's file, named for the flags its own fetch read, and a store
+  without the lock could land after that fetch, leaving the name without `S`, which the next
+  sync, reading the write's own change back (#306), wouldn't put right (D2).
 - **The UI thread never touches the network or the disk.** Network and disk writes run in Textual
   thread workers, and the watchers' on their threads (above). The TUI's reads of SQLite run on a
   data thread of its own (`tui/data.py`, one thread worker with one connection), since an
@@ -1827,15 +1856,17 @@ message from a label folder only removes the label, so the mail stays in All Mai
   or a message the reader couldn't open opens again by itself (#155, #266). The list's own read
   of the row again, after `U`, `s`, `u`, a sync or another client's change, shows the message
   again but doesn't mark it again, so `U` on the message shown sticks, even before it has
-  opened, and `u` after a read mark leaves the message unread (#318). An opening such a read
-  cuts short before its read mark leaves the mark to the next; so does a conversation's, cut
-  short after its current message shows, as while that is indexed. While the account's login
-  is refused, no read mark starts (§5.5, step 9), its foreground session logs in to nothing,
-  and the reader says so, and which key tries again; once a login of the account works, what
-  it showed as refused opens again by itself (§5.5, step 9, #125, #155). So does what it
-  couldn't open as the password couldn't be had, once a login of the account works or
-  `ctrl+r`'s sync ends, unless the last read of the password failed (#266). Of such a message,
-  it says why, in the read's words, then which key reads the password again (#272).
+  opened, and `u` after a read mark leaves the message unread (#318). A read mark that finds
+  the vault's lock held waits, one for each message, and is sent once the vault is free, while
+  it is still wanted (§5.7, #386). An opening such a read cuts short before its read mark leaves
+  the mark to the next; so does a conversation's, cut short after its current message shows, as
+  while that is indexed. While the account's login is refused, no read mark starts
+  (§5.5, step 9), its foreground session logs in to nothing, and the reader says so, and which
+  key tries again; once a login of the account works, what it showed as refused opens again by
+  itself (§5.5, step 9, #125, #155). So does what it couldn't open as the password couldn't be
+  had, once a login of the account works or `ctrl+r`'s sync ends, unless the last read of the
+  password failed (#266). Of such a message, it says why, in the read's words, then which key
+  reads the password again (#272).
 - **The thread view** (`widgets/thread.py`, #10) is the reader on a conversation's row: every
   message the row counts, oldest first or newest first (`thread_order`), each a card with its
   state, sender, date and folder, then its body, folded as one message's is, filled in as the
