@@ -16,10 +16,12 @@ its years run between the first and last dates of the rows it lists, and it read
 without a term of a compound SELECT each, so a folder dated from year 1 to today browses. At
 the calendar's edges (#282), mail dated 9999-12-31, or at a moment the zone's calendar can't
 hold, before 0001-01-01 or past 9999-12-31 there, is in the first or last day's groups, which
-reach the earliest and latest moments; and December 9999's days read.
+reach the earliest and latest moments; and December 9999's days read. Each group of a month or
+day level is sought by its own range of dates alone, on each side, not by its parent's (#347).
 """
 
 import dataclasses
+import re
 import sqlite3
 from collections import Counter
 from collections.abc import Iterator
@@ -34,7 +36,7 @@ from mail_archive.core.conversations import VAULT_THREAD
 from mail_archive.core.db import CACHE, CACHE_FILE, transaction
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.explorer import UNDATED, Group, Mode, Position
-from mail_archive.core.listing import SERVER, Matching, Row, Scope, Source
+from mail_archive.core.listing import SERVER, Matching, Row, Scope, Source, Unified
 from mail_archive.core.search import parse_query
 from mail_archive.core.state import (
     SERVER_IN_VAULT_IDENTITY_FIRST,
@@ -699,6 +701,60 @@ def test_a_level_of_1000_years_reads_without_a_compound_select(
             assert explorer.groups(cache, source, Scope.ALL, Mode.DATE, tz=UTC) == years
             with pytest.raises(sqlite3.OperationalError, match="too many terms in compound"):
                 cache.execute("SELECT 1 UNION ALL SELECT 2")
+
+
+def plan(cache: sqlite3.Connection, statement: str, params: object = ()) -> list[str]:
+    """Each step of SQLite's plan for a statement, as EXPLAIN QUERY PLAN words it."""
+    return [step for *_, step in cache.execute(f"EXPLAIN QUERY PLAN {statement}", params)]
+
+
+def busiest(level: list[Group]) -> Group:
+    """A level's date group with the most mail."""
+    return max((g for g in level if g.key != UNDATED), key=lambda group: group.counts.emails)
+
+
+@pytest.mark.parametrize("scope", list(Scope))
+def test_each_group_of_a_month_or_day_level_reads_its_own_dates_alone(
+    cache: sqlite3.Connection, scope: Scope
+) -> None:
+    """Each group of a month or day level is read by its own range of dates alone, on each side
+    (#347). SQLite seeks an index by one range: given its parent group's as well, it took that
+    one, and read all of the parent's rows for each group. So a level only checks its parent's
+    range: what each side reads, planned without the groups' ranges, gives SQLite no range of
+    dates to seek, and the statement each side runs seeks one, its group's, through the side's
+    index by date. EXPLAIN QUERY PLAN words a seek the same whichever range it takes, so the
+    sides are planned without the groups' ranges, where only the parent's could be sought. A
+    folder, All Inboxes and a view (#163) read so."""
+    inboxes = Unified(
+        tuple(
+            folder.source
+            for account in ("personal", "work")
+            for folder in listing.account_folders(cache, account)
+            if folder.is_inbox and folder.source is not None
+        )
+    )
+    for source in (work_inbox(cache), inboxes, Matching(parse_query("in:inbox"), tz=UTC)):
+        year = busiest(explorer.groups(cache, source, scope, Mode.DATE, tz=UTC))
+        months = explorer.groups(cache, source, scope, Mode.DATE, year.path, days=True, tz=UTC)
+        for parent in (year.path, busiest(months).path):
+            where = (type(source).__name__, parent)
+            sides = explorer._level_sides(source, scope, Mode.DATE, parent, UTC)
+            assert sides, where
+            for side in sides:
+                read = f"SELECT count(*) FROM {side.rows} WHERE {side.where}"  # noqa: S608
+                steps = plan(cache, read, side.params)
+                assert not [s for s in steps if re.search("internal_date[<>]", s)], (where, steps)
+            run: list[str] = []
+            cache.set_trace_callback(run.append)  # Each statement, its parameters written in.
+            try:
+                explorer.groups(cache, source, scope, Mode.DATE, parent, days=True, tz=UTC)
+            finally:
+                cache.set_trace_callback(None)
+            counting = [statement for statement in run if "bucket.value" in statement]
+            assert len(counting) == len(sides), where
+            for side, statement in zip(sides, counting, strict=True):
+                seek = rf"SEARCH {side.alias} USING .*\binternal_date>\? AND internal_date<\?\)"
+                assert any(re.match(seek, step) for step in plan(cache, statement)), where
 
 
 def check_senders(cache: sqlite3.Connection, source: Source, scope: Scope) -> int:

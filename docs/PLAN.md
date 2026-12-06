@@ -1891,7 +1891,10 @@ nothing on the server.
   own, as the List shows it, and each of a retired account's (D7) on its own too, by a choice
   kept on 2026-11-27, though the List gathers them into their conversations (#116).
 - **Counts** come from set-based SQL, never from loading a level's rows: a statement per side, by
-  ranges of the folder's index by date for dates. For dates, the years run from the first to the
+  ranges of the folder's index by date for dates, each group read by its own range alone. A level
+  of months or days only checks its parent's range (SQLite's unary `+`): SQLite seeks an index by
+  one range, and by the parent's would read all of the parent's rows for each group (#347). For
+  dates, the years run from the first to the
   last INTERNALDATE of the rows the level lists, and the statement reads the groups' ranges from
   a JSON list, not a term of a compound SELECT each, of which SQLite takes 500: a wild date,
   such as year 1, widens the level without breaking it (#162). The groups at the calendar's
