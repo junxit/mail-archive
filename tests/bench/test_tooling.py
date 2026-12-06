@@ -2,12 +2,14 @@
 left running, the benches name SQLite's, Textual's and Rich's versions, their corpora journal
 what they archive, and the reference a bench scales its bounds by runs none of the app's code
 (#202), and says so when a run has releases of Textual or Rich other than those it was timed
-with (#273).
+with (#273). The GC bench times it in its process of its own with collection held off, and
+without pytest (#274).
 
 None of these is a benchmark, so they carry no ``bench`` marker.
 """
 
 import asyncio
+import gc
 import os
 import platform
 import re
@@ -19,7 +21,7 @@ from pathlib import Path
 import pytest
 
 from mail_archive.core.vault import open_vault
-from tests.bench import list_corpus, search_corpus, tooling
+from tests.bench import gc_pauses, list_corpus, search_corpus, tooling
 from tests.bench.tooling import (
     TIMED_WITH,
     TYPICAL_REFERENCE,
@@ -72,6 +74,35 @@ async def test_the_reference_runs_none_of_the_apps_code() -> None:
     )
     assert found["runs"] == 1 and found["took"] > 0
     assert found["app"] == []
+
+
+async def test_the_gc_benchs_process_of_its_own_times_the_reference_without_pytest() -> None:
+    """The GC bench's process of its own times the reference beside the collections, but
+    imports no pytest: pytest's 12,000 objects would be walked by every collection of the app as
+    before #115, which the bench compares the app with (#274)."""
+    found = await run_apart(
+        "-c",
+        "import json, sys; from tests.bench import gc_pauses;"
+        " print(json.dumps({'pytest': 'pytest' in sys.modules,"
+        " 'reference': gc_pauses.Reference.__module__}))",
+    )
+    assert found == {"pytest": False, "reference": "tests.bench.tooling"}
+
+
+def test_the_gc_bench_times_the_reference_with_collection_held_off() -> None:
+    """In the GC bench's process, each run of the reference holds off automatic collection, as
+    the thread benches' runs do, so that no collection's pause counts as its work; and turns it
+    back on after (#274)."""
+    seen: list[bool] = []
+
+    class Seen(Reference):
+        def run(self) -> None:
+            seen.append(gc.isenabled())
+
+    assert gc.isenabled()
+    gc_pauses.referenced(Seen())
+    assert seen == [False]
+    assert gc.isenabled()
 
 
 def test_a_bound_is_scaled_by_how_long_the_reference_took_against_ci_s_typical_runner() -> None:

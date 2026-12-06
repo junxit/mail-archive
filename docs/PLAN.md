@@ -1511,7 +1511,16 @@ message from a label folder only removes the label, so the mail stays in All Mai
   thread view's cards, Textual's own state for their widgets: about 2,400 objects each before
   #164, which made each card only the widgets its messages need (§6.1), so that with a long
   conversation open a collection walks about 9% fewer objects than it did.
-  `tests/bench/test_gc_bench.py` times the full collections in CI's bench job.
+  `tests/bench/test_gc_bench.py` times the full collections in CI's bench job, in a process of
+  the app's own, and again with the app as before #115, in another, on the same runner. It
+  bounds how long they take by a share of what the app as before #115 took, since a runner's
+  speed and load move both alike, and what they walk, which no runner moves (#274): at most a
+  stated count of objects at the start, with a long conversation open and once it is left, and
+  at most a share of what the app as before #115 walks at every moment. A lost freeze fails
+  both. The counts move with the app, Python's releases and Textual's, so a change that walks
+  more on purpose sets the count again. Neither share sees a slowdown both runs share, such as
+  a collector slower for each object; the reference the thread benches scale their bounds by
+  (§6.1) is timed beside the collections, and what they read scaled by it is printed.
 - **One sync per account at a time, across processes.** A `filelock` stops the TUI and the
   background service from colliding. The TUI notices writes from other processes by polling
   `PRAGMA data_version`.
