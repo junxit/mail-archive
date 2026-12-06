@@ -13,6 +13,7 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -805,6 +806,24 @@ def test_a_date_no_calendar_holds_prints_as_dashes() -> None:
     """A Date header can claim a moment past year 9999 in the local zone; it prints as dashes."""
     assert cli._moment(253402343999 + 86400) == "-" * 16
     assert cli._moment(-(10**15)) == "-" * 16
+
+
+def test_a_moment_the_local_zone_dates_9999_12_31_prints_that_day(
+    server: FakeImapServer, local_zone: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """search prints the local date of mail the local zone dates 9999-12-31, west of UTC and
+    east, up to the day's last minute, which west of UTC is in year 10000 at UTC (#374). It
+    used to print dashes, as a moment past that day there still does."""
+    last = int(datetime(9999, 12, 31, 23, 59, tzinfo=ZoneInfo(local_zone)).timestamp())
+    with closing(connect(data_dir() / CACHE_FILE, CACHE)) as cache, transaction(cache):
+        cache.execute(
+            "UPDATE server_messages SET internal_date = ? WHERE subject = 'Note 1'", (last,)
+        )
+    capsys.readouterr()
+    assert main(["search", "subject:note"]) == 0
+    (line,) = capsys.readouterr().out.splitlines()
+    assert line.startswith("9999-12-31 23:59  work  INBOX"), line
+    assert cli._moment(last + 60) == "-" * 16
 
 
 def test_options_before_search_keep_their_values() -> None:

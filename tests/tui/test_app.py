@@ -8,7 +8,9 @@ import re
 import signal
 import sqlite3
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 from textual.command import CommandPalette
@@ -33,7 +35,7 @@ from mail_archive.tui.widgets.reader import ReaderPane
 from mail_archive.tui.widgets.sidebar import ScopeSwitch, Sidebar
 from mail_archive.tui.widgets.status_bar import StatusBar
 from tests.conftest import copy_demo, write_fstab
-from tests.tui.helpers import NOW, SIZE, add_keys, app_on, screen_text, settle
+from tests.tui.helpers import NOW, SIZE, add_keys, app_on, config_of, screen_text, settle
 
 #: Control characters a subject or name could carry, none of which may reach the terminal:
 #: C0 but tab and newline, DEL, C1, and the bidirectional controls U+202A to U+202E and U+2066
@@ -487,6 +489,37 @@ async def test_a_date_python_cant_show_is_drawn_as_dashes(
         await settle(pilot)
         assert app.query_one(ReaderPane).row == messages.current
     assert app.return_code in (None, 0)
+
+
+@pytest.mark.parametrize("local_zone", ["America/Chicago"], indirect=True)
+async def test_a_row_the_local_zone_dates_9999_12_31_is_drawn_with_that_day(
+    demo_mailbox: DemoMailbox, tmp_path: Path, local_zone: str
+) -> None:
+    """In the local zone, as the app runs, a row the zone dates 9999-12-31 is drawn with that
+    day, at the day's last minute too, which six hours west of UTC is in year 10000 at UTC; and
+    its card in the reader's thread view says when it was received (#374). Both used to be
+    drawn with dashes."""
+    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    app = app_on(demo)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        first = app.query_one(MessageList).current
+    assert first is not None and first.kind == SERVER
+    last = int(datetime(9999, 12, 31, 23, 59, tzinfo=ZoneInfo(local_zone)).timestamp())
+    with closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        with transaction(cache):
+            cache.execute(
+                "UPDATE server_messages SET internal_date = ? WHERE id = ?", (last, first.id)
+            )
+    app = MailArchiveApp(demo.backends, config_of(demo.backends), now=lambda: NOW, tz=None)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        messages = app.query_one(MessageList)
+        assert messages.current is not None and messages.current.id == first.id
+        lines = screen_text(app)
+        top = lines[messages.region.y]
+        assert re.search(r"▶. .* Dec 31, 9999 *│", top), top
+        assert any(" · Fri, Dec 31, 9999," in line for line in lines), "\n".join(lines)
 
 
 async def test_memory_holds_a_few_pages_however_far_the_list_scrolls(

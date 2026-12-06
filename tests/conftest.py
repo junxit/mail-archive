@@ -14,6 +14,7 @@ import os
 import shutil
 import sqlite3
 import threading
+import time
 import warnings
 from collections.abc import Callable, Generator, Iterable, Iterator, MutableMapping
 from contextlib import closing, suppress
@@ -172,6 +173,27 @@ def terminal_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
     too, whose standard input isn't one (#137). The check itself is tested by real runs, in
     processes of their own, each with a real standard input."""
     monkeypatch.setattr(cli, "_reads_a_terminal", lambda: True)
+
+
+#: The time zones a test of the local zone's dates runs in, set as the process's own: one west
+#: of UTC, then one east.
+LOCAL_ZONES = ("America/Chicago", "Asia/Tokyo")
+
+
+@pytest.fixture(params=LOCAL_ZONES)
+def local_zone(request: pytest.FixtureRequest) -> Iterator[str]:
+    """Run in a time zone set as the local one, as the app runs in the machine's (D18): ``TZ``,
+    then ``time.tzset()``, for each zone of :data:`LOCAL_ZONES`, or those a test gives it
+    (``indirect``), so that no test depends on the machine's own. Both are restored afterwards.
+
+    Yields:
+        The zone's name, by which ``zoneinfo`` reads the zone the test checks against.
+    """
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TZ", request.param)
+        time.tzset()
+        yield request.param
+    time.tzset()
 
 
 # Tells which of two fake mounts, a drive's or a bind's, was mounted first.
