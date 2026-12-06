@@ -479,11 +479,10 @@ def test_the_flag_left_to_sync_arrives_after_a_flag_change_made_first(
     letters: str,
 ) -> None:
     """A move into or out of Starred leaves the flag to the next sync, and another message is
-    marked read before that sync, as opening it does (D21). The server changed since the cache
-    last read it, so the mark-read's SELECT finds the cache behind, and its MODSEQ doesn't
-    become the cache's: if it did, the next sync would take the quick return, every later
-    CHANGEDSINCE would start after the move, and the flag, the Starred list and the vault
-    file's F would never follow the server's (D2)."""
+    marked read before that sync, as opening it does (D21). The mark-read's MODSEQ doesn't
+    become the cache's, as no write's does (#306): if it did, the next sync would take the quick
+    return, every later CHANGEDSINCE would start after the move, and the flag, the Starred list
+    and the vault file's F would never follow the server's (D2)."""
     if starred:
         gmail.server.set_flags(ALL_MAIL, 1, ["\\Flagged"])  # Starred in webmail, and synced.
         gmail.sync()
@@ -495,6 +494,22 @@ def test_the_flag_left_to_sync_arrives_after_a_flag_change_made_first(
     assert gmail.letters(1) == letters
     gmail.sync()  # And it stays so.
     assert (gmail.row(1)[2], gmail.letters(1)) == (flags, letters)
+
+
+def test_a_label_webmail_adds_before_a_stars_store_reaches_the_next_sync(gmail: Gmail) -> None:
+    """Webmail labels message 1 Receipts after s's SELECT and before its store, whose reply
+    names the message with one MODSEQ, above the label's. A flag change writes the message's
+    flags, not its labels, so its row lacks the label. Had s moved All Mail's cached
+    HIGHESTMODSEQ to its store's, the next sync would have stopped at STATUS, and the message
+    would never have joined Receipts' list. The write leaves it alone, so the next sync reads
+    the label, and the star back as no change (#306)."""
+    gmail.server.before("store_flags", lambda: gmail.relabel(1, ["\\Inbox", "Receipts"]))
+    done = change_flags(gmail.writer, gmail.cache, gmail.copies(1), add={"\\Flagged"})
+    assert set(done.modseqs) == {1}
+    assert gmail.row(1) == (True, {"\\Inbox"}, {"\\Flagged"})
+    gmail.sync()
+    assert gmail.row(1) == (True, {"\\Inbox", "Receipts"}, {"\\Flagged"})
+    assert RECEIPTS.name in gmail.lists(1)
 
 
 # --- Undo it refuses ----------------------------------------------------------------------------

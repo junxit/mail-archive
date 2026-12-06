@@ -14,10 +14,10 @@ message the user didn't name (D9, invariant 2).
   it stored, which under CONDSTORE are the ones its untagged ``FETCH`` reported a MODSEQ for,
   and the ones a ``UID FETCH`` after it shows with the change made and changed since the
   write's ``SELECT``, by the store or by anything else (:func:`_changed_since`,
-  :func:`_confirmed`). The ``STORE``'s MODSEQ goes into the folder's cached HIGHESTMODSEQ, but
-  only when the cache was in step with the server before the write, as the write's own
-  ``SELECT`` reports it, so the next sync asks ``CHANGEDSINCE`` for other clients' changes and
-  not for its own, and never skips one the cache hasn't read.
+  :func:`_confirmed`). No write moves the folder's cached HIGHESTMODSEQ; only a sync does. So
+  the next sync's ``CHANGEDSINCE`` reads the write's own change back, which changes nothing,
+  and with it any other client's, one made between the write's ``SELECT`` and its ``STORE``
+  included, even to a message the write changed (:func:`_write_flags`, #306).
 - :func:`move_messages` moves mail to another folder. On Gmail a folder other than All Mail,
   Trash or Spam is a view over a label, so a move between two of those is a label change
   (``±X-GM-LABELS``) rather than a move (D2), written down for the messages its stores named,
@@ -676,7 +676,7 @@ def change_flags(
     kept = tuple(copy.uid for copy in changed)
     # A fetch shows the server's own flags, so those are written; else the list's, changed.
     now = {copy.uid: shown.get(copy.uid, (copy.flags | added) - removed) for copy in changed}
-    _write_flags(cache, changed, now, stored, before=before)
+    _write_flags(cache, changed, now)
     renamed = _rename(vault, vault_db, changed, now)
     return FlagsChanged(
         uids=kept,
@@ -806,42 +806,49 @@ def _write_flags(
     cache: sqlite3.Connection,
     copies: Sequence[ServerCopy],
     now: Mapping[int, frozenset[str]],
-    modseqs: Mapping[int, int],
-    *,
-    before: int | None,
 ) -> None:
     """Write new flags to the header cache, so the list shows them without waiting for a sync.
 
-    The folder's cached HIGHESTMODSEQ takes the ``STORE``'s greatest MODSEQ, but only while the
-    cache was in step with the server before the write: when the HIGHESTMODSEQ the write's own
-    ``SELECT`` reported is the one the cache holds, and no sync is part way through the folder.
-    Otherwise the server has a change the cache hasn't read, such as another client's, or the
-    flag of a Gmail label move, which is left to sync (:func:`_move_by_label`). Its
-    mod-sequence is smaller, so the next sync would take the quick return, and every later
-    ``CHANGEDSINCE`` would start after it: it would never be read.
+    The folder's cached HIGHESTMODSEQ is left as the last sync left it, whatever the ``STORE``'s
+    MODSEQ (#306). It says that the cache has read every change up to it, which only a sync can
+    know. Between the write's ``SELECT`` and its last ``STORE`` another client may change the
+    folder, under a smaller mod-sequence: another message's flags, or the flags or Gmail labels
+    of a message the write changes, which its one MODSEQ covers too, so no reply tells the two
+    changes apart. Moved to the ``STORE``'s, the next sync's ``STATUS`` would match it, and every
+    later ``CHANGEDSINCE`` would start after that change: it would never be read. Left alone, the
+    next sync's ``CHANGEDSINCE`` reads the write's own change back with any other.
+
+    The flags are written as sync writes them (:func:`_flags_json`), so reading the write's own
+    change back changes no row, counts no change and renames no vault file: nothing the list
+    shows moves. What it costs that sync is an ``EXAMINE`` and a ``CHANGEDSINCE`` for the folder,
+    with a row for each message written since, beside its ``STATUS`` (D15).
 
     Args:
         cache: The header cache.
         copies: The messages.
         now: Each UID's flags afterwards.
-        modseqs: The MODSEQs the ``STORE`` reported.
-        before: The folder's HIGHESTMODSEQ as the ``SELECT`` before the write reported it, or
-            None when it reported none.
     """
     rows = [
-        {"id": copy.row, "flags": json.dumps(sorted(now[copy.uid]))}
-        for copy in copies
-        if copy.uid in now
+        {"id": copy.row, "flags": _flags_json(now[copy.uid])} for copy in copies if copy.uid in now
     ]
-    highest = max(modseqs.values()) if modseqs else None
     with transaction(cache):
         cache.executemany("UPDATE server_messages SET flags = :flags WHERE id = :id", rows)
-        if highest is not None and before is not None:
-            cache.execute(
-                "UPDATE folders SET highest_modseq = ? WHERE account = ? AND name = ? "
-                "AND highest_modseq = ? AND highest_modseq < ? AND stale = 0",
-                (highest, copies[0].account, copies[0].folder, before, highest),
-            )
+
+
+def _flags_json(flags: Iterable[str]) -> str:
+    """Spell a header cache row's flags as sync writes them: sorted, in compact JSON.
+
+    The next sync's ``CHANGEDSINCE`` reads a write's own change back (:func:`_write_flags`),
+    and sync rewrites, counts and renames for only a row whose JSON differs from what it reads,
+    character for character.
+
+    Args:
+        flags: The flags.
+
+    Returns:
+        The JSON array.
+    """
+    return json.dumps(sorted(flags), ensure_ascii=False, separators=(",", ":"))
 
 
 def _rename(
@@ -1213,8 +1220,9 @@ def _move_by_label(
 
     A flag, as Starred's, isn't written: the next sync finds it as a change and renames the
     vault file to match (D2), where a flag written now would read to it as no change at all.
-    It finds it because no write moves the cache's HIGHESTMODSEQ past a change the cache hasn't
-    read, a flag change made in between included (:func:`_write_flags`).
+    It finds it because no write moves the folder's cached HIGHESTMODSEQ, which only a sync
+    does, so its ``CHANGEDSINCE`` starts below every change it hasn't read, a flag change made
+    in between included (:func:`_write_flags`, #306).
 
     Args:
         session: The session, with the folder the rows are synced from open for writing.
@@ -2212,7 +2220,7 @@ def _undo_records(
             if flags is not None:
                 cache.execute(
                     "UPDATE server_messages SET flags = ? WHERE id = ?",
-                    (json.dumps(sorted(flags)), reversal.cache_row),
+                    (_flags_json(flags), reversal.cache_row),
                 )
             if reversal.relabeled:
                 _change_labels(

@@ -4,12 +4,13 @@ The fake server's suites cover every path (``tests/core/test_writes.py``), and t
 suite (``tests/contract/test_writes.py``) runs the session's own writes against Dovecot too.
 This is #9's first acceptance criterion end to end on a real server: a flag change, a move and
 a plain delete each round-trip through :mod:`mail_archive.core.writes`, with the header cache
-and a real vault, ``u`` puts each one back, and ``APPEND`` reports the new UID.
+and a real vault, ``u`` puts each one back, and ``APPEND`` reports the new UID. Another
+client's changes made during a flag change reach the next sync too (#306).
 """
 
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,8 +18,10 @@ from pathlib import Path
 import pytest
 
 from mail_archive.core.db import CACHE, connect
+from mail_archive.core.imap import WritableSession
 from mail_archive.core.jobs import run_archive, start_archive
 from mail_archive.core.listing import SERVER
+from mail_archive.core.models import StoreResult
 from mail_archive.core.state import attach_vault
 from mail_archive.core.sync import sync_account
 from mail_archive.core.vault import MAILDIR, Vault, doctor, open_vault, parse_file_name, sha256_file
@@ -27,6 +30,7 @@ from mail_archive.core.writes import (
     ServerCopy,
     append_message,
     change_flags,
+    flags_for_vault,
     move_messages,
     plain_delete,
     server_copy,
@@ -115,6 +119,103 @@ def names(vault: Vault) -> dict[str, str]:
         for path in sorted((vault.root / MAILDIR).rglob("*"))
         if path.is_file() and path.parent.name == "cur"
     }
+
+
+class Overlapped:
+    """A writable session whose first store waits for another client's change, as when webmail
+    changes mail while a write's store is on its way (#306). Everything else passes through.
+
+    Attributes:
+        session: The session it stands in front of.
+        change: What the other client does, or None once it has.
+    """
+
+    def __init__(self, session: WritableSession, change: Callable[[], None]) -> None:
+        self.session = session
+        self.change: Callable[[], None] | None = change
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self.session, name)
+
+    def store_flags(self, uids: Iterable[int], flags: Iterable[str], *, add: bool) -> StoreResult:
+        """Let the other client change the mail, the first time, then store as asked."""
+        if self.change is not None:
+            change, self.change = self.change, None
+            change()
+        return self.session.store_flags(uids, flags, add=add)
+
+
+def inbox_state(
+    cache: sqlite3.Connection, vault_db: sqlite3.Connection
+) -> dict[int, tuple[frozenset[str], str]]:
+    """Each INBOX message's flags in the header cache, and the flag letters of its vault file's
+    name, by UID (D2)."""
+    rows = cache.execute(
+        "SELECT s.uid, s.flags FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+        "WHERE f.name = 'INBOX' AND s.present = 1"
+    ).fetchall()
+    files = dict(
+        vault_db.execute(
+            "SELECT m.uid, m.file_name FROM messages m JOIN folders f ON f.id = m.folder_id "
+            "WHERE f.name = 'INBOX'"
+        ).fetchall()
+    )
+    return {
+        uid: (frozenset(json.loads(flags)), parse_file_name(files[uid]).letters)  # type: ignore[union-attr]
+        for uid, flags in rows
+    }
+
+
+def test_another_clients_changes_during_a_flag_change_reach_the_next_sync(
+    dovecot: DovecotContractServer,
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """The race #306 closes, on a server whose store's reply names what it changed with a
+    MODSEQ: after U's SELECT and before its store, another client stars the message U marks
+    read, and answers the one after it. U leaves the folder's cached HIGHESTMODSEQ as the last
+    sync left it, so the next sync reads both changes, and U's own back: the rows and the vault
+    files' names hold every flag Dovecot does (D2), and the sync after that stops at STATUS."""
+    plan = start_archive(vault, vault_db, cache, ACCOUNT, folder="INBOX")
+    assert plan.job is not None
+    with dovecot.connect() as session:
+        run_archive(session, vault, vault_db, plan)
+    copy = first(cache)
+    other = sorted(inbox_state(cache, vault_db))[1]
+    (before,) = cache.execute("SELECT highest_modseq FROM folders WHERE name = 'INBOX'").fetchone()
+
+    def another_client() -> None:
+        dovecot.set_flags("INBOX", copy.uid, {"\\Flagged"})
+        dovecot.set_flags("INBOX", other, {"\\Answered"})
+
+    with open_writable_session(dovecot.user) as writer:
+        overlapped = Overlapped(writer, another_client)
+        done = change_flags(
+            overlapped, cache, [copy], add={"\\Seen"}, vault=vault, vault_db=vault_db
+        )
+    assert set(done.modseqs) == {copy.uid}  # Dovecot's reply named it, so nothing was fetched.
+    assert inbox_state(cache, vault_db)[copy.uid] == ({"\\Seen"}, "S")
+    (after,) = cache.execute("SELECT highest_modseq FROM folders WHERE name = 'INBOX'").fetchone()
+    assert after == before
+    changes: list[tuple[str, int, int, frozenset[str]]] = []
+    with dovecot.connect() as session:
+        synced = sync_account(
+            session,
+            cache,
+            ACCOUNT,
+            flags_changed=lambda *change: changes.append(change),
+        )
+    flags_for_vault(vault, vault_db, cache, ACCOUNT, changes)
+    state = inbox_state(cache, vault_db)
+    assert state[copy.uid] == ({"\\Flagged", "\\Seen"}, "FS")
+    assert state[other] == ({"\\Answered"}, "R")
+    (inbox,) = [folder for folder in synced.folders if folder.folder == "INBOX"]
+    assert inbox.changed == 2
+    with dovecot.connect() as session:
+        quiet = sync_account(session, cache, ACCOUNT)
+    (inbox,) = [folder for folder in quiet.folders if folder.folder == "INBOX"]
+    assert inbox.unchanged
 
 
 def test_a_flag_change_round_trips_and_renames_the_vault_file(

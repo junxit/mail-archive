@@ -31,7 +31,7 @@ from mail_archive.core.state import (
     record_server_gone,
     vault_row_states,
 )
-from mail_archive.core.sync import MINIMAL_FETCH, AccountResult, sync_account
+from mail_archive.core.sync import MINIMAL_FETCH, AccountResult, FolderResult, sync_account
 from mail_archive.core.vault import (
     MAILDIR,
     Vault,
@@ -188,6 +188,37 @@ def deleted_rows(vault_db: sqlite3.Connection) -> list[tuple]:
     ).fetchall()
 
 
+def cached_modseq(cache: sqlite3.Connection) -> int | None:
+    """The HIGHESTMODSEQ the cache holds for INBOX, which the next sync's STATUS is held to."""
+    (found,) = cache.execute("SELECT highest_modseq FROM folders WHERE name = 'INBOX'").fetchone()
+    return found
+
+
+def sync_as_the_job_does(
+    server: FakeImapServer, cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> tuple[FolderResult, list[tuple[str, int, int, frozenset[str]]]]:
+    """Sync as the sync job does, renaming afterwards the vault files of the messages whose
+    flags it found changed (D2); then say what it did to INBOX, and which changes it reported."""
+    changes: list[tuple[str, int, int, frozenset[str]]] = []
+    with server.connect() as reader:
+        result = sync_account(
+            reader, cache, ACCOUNT, flags_changed=lambda *change: changes.append(change)
+        )
+    flags_for_vault(vault, vault_db, cache, ACCOUNT, changes)
+    (inbox,) = [folder for folder in result.folders if folder.folder == "INBOX"]
+    return inbox, changes
+
+
+def letters(vault_db: sqlite3.Connection, uid: int) -> str:
+    """The flag letters in the name of the vault file one INBOX message was archived to (D2)."""
+    (name,) = vault_db.execute(
+        "SELECT m.file_name FROM messages m JOIN folders f ON f.id = m.folder_id "
+        "WHERE f.name = 'INBOX' AND m.uid = ?",
+        (uid,),
+    ).fetchone()
+    return parse_file_name(name).letters  # type: ignore[union-attr]
+
+
 # --- Finding a row's message --------------------------------------------------------------------
 
 
@@ -272,23 +303,12 @@ def test_taking_a_flag_away_renames_the_file_back(
     assert doctor(vault, vault_db).problems == 0
 
 
-def test_a_flag_change_takes_the_stores_modseq_when_the_cache_was_in_step(
-    cache: sqlite3.Connection, writer: FakeWritableImapSession
-) -> None:
-    """The folder's cached HIGHESTMODSEQ rises to the STORE's, so the next CHANGEDSINCE doesn't
-    report the write back to us (no flicker)."""
-    (before,) = cache.execute("SELECT highest_modseq FROM folders WHERE name = 'INBOX'").fetchone()
-    done = change_flags(writer, cache, copies(cache), add={"\\Seen"})
-    (after,) = cache.execute("SELECT highest_modseq FROM folders WHERE name = 'INBOX'").fetchone()
-    assert done.modseqs[1] > before
-    assert after == done.modseqs[1]
-
-
 def test_a_stale_cache_keeps_its_modseq(
     cache: sqlite3.Connection, server: FakeImapServer, writer: FakeWritableImapSession
 ) -> None:
-    """While the cache is behind the server, the STORE's MODSEQ isn't written: another client's
-    change with a smaller one would be skipped by the next CHANGEDSINCE."""
+    """While a sync is part way through the folder, and the cache behind the server, the STORE's
+    MODSEQ isn't written, as no write's is: another client's change with a smaller one would be
+    skipped by the next CHANGEDSINCE (#176, #306)."""
     chosen = copies(cache)
     server.set_flags("INBOX", 2, ["\\Flagged"])  # Another client, which this cache hasn't seen.
     (before,) = cache.execute("SELECT highest_modseq FROM folders WHERE name = 'INBOX'").fetchone()
@@ -304,8 +324,9 @@ def test_a_cache_behind_the_server_keeps_its_modseq_and_the_next_sync_catches_up
 ) -> None:
     """Another client flagged message 2 since the sync, so the HIGHESTMODSEQ the write's SELECT
     reports isn't the cache's: the cache is behind, though no sync has marked it stale. The
-    STORE's MODSEQ isn't written, so the next sync asks CHANGEDSINCE what the cache last read,
-    and the other client's flag arrives; written, it would have been skipped for good (#176)."""
+    STORE's MODSEQ isn't written, as no write's is, so the next sync asks CHANGEDSINCE what the
+    cache last read, and the other client's flag arrives; written, it would have been skipped
+    for good (#176, #306)."""
     server.set_flags("INBOX", 2, ["\\Flagged"])
     (before,) = cache.execute("SELECT highest_modseq FROM folders WHERE name = 'INBOX'").fetchone()
     change_flags(writer, cache, copies(cache), add={"\\Seen"})
@@ -314,6 +335,114 @@ def test_a_cache_behind_the_server_keeps_its_modseq_and_the_next_sync_catches_up
     sync(server, cache)
     assert flags_in_cache(cache, 2) == {"\\Flagged"}
     assert flags_in_cache(cache, 1) == {"\\Seen"}
+
+
+@pytest.mark.parametrize(
+    ("remove", "nth"),
+    [(frozenset(), 1), (frozenset({"\\Flagged"}), 2)],
+    ids=["before the store", "between its two stores"],
+)
+def test_another_clients_change_to_another_message_during_a_flag_change_reaches_the_next_sync(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+    remove: frozenset[str],
+    nth: int,
+) -> None:
+    """Another client answers message 2 after U's SELECT: before U's store, or between the two
+    stores of a change that takes a star away too. Each store's reply names message 1 with its
+    MODSEQ, as Dovecot's does, so nothing is fetched. The answer's mod-sequence is below the
+    last store's, so had the write moved the folder's cached HIGHESTMODSEQ there, as it did
+    while the cache was in step at its SELECT, the next sync's STATUS would have matched it and
+    every later CHANGEDSINCE would have started after the answer: never read, and missing from
+    the vault file's name, until message 2 changed again. The write leaves it alone, so the next
+    sync reads the answer, and message 1's own change back as no change (#306, D2)."""
+    archive(server, cache, vault, vault_db)
+    server.set_flags("INBOX", 1, ["\\Flagged"])
+    sync_as_the_job_does(server, cache, vault, vault_db)
+    server.before("store_flags", lambda: server.set_flags("INBOX", 2, ["\\Answered"]), nth=nth)
+    done = change_flags(
+        writer, cache, copies(cache), add={"\\Seen"}, remove=remove, vault=vault, vault_db=vault_db
+    )
+    assert set(done.modseqs) == {1}
+    assert sent_by(server, writer).count("UID FETCH") == 0
+    inbox, changes = sync_as_the_job_does(server, cache, vault, vault_db)
+    assert [(uid, flags) for _, _, uid, flags in changes] == [(2, {"\\Answered"})]
+    assert inbox.changed == 1
+    assert (flags_in_cache(cache, 2), letters(vault_db, 2)) == ({"\\Answered"}, "R")
+    mine = ({"\\Flagged", "\\Seen"} - remove, "S" if remove else "FS")
+    assert (flags_in_cache(cache, 1), letters(vault_db, 1)) == mine
+
+
+def test_a_star_set_on_the_same_message_before_the_store_reaches_the_next_sync(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+) -> None:
+    """Another client stars message 1 after U's SELECT and before its store. The store's reply
+    names the message with one MODSEQ, above the star's, so nothing in it tells the two changes
+    apart: U writes down the flags the list worked out, \\Seen without the star, and the vault
+    file's name takes S alone. A search for what changed since the SELECT would name message 1
+    alone too. Had U moved the folder's cached HIGHESTMODSEQ to its store's, the star would never
+    have been read. The write leaves it alone, so the next sync reads the message's flags back,
+    star and all: the row and the file's name hold both (#306, D2)."""
+    archive(server, cache, vault, vault_db)
+    server.before("store_flags", lambda: server.set_flags("INBOX", 1, ["\\Flagged"]))
+    done = change_flags(
+        writer, cache, copies(cache), add={"\\Seen"}, vault=vault, vault_db=vault_db
+    )
+    assert (set(done.modseqs), done.flags) == ({1}, {1: {"\\Seen"}})
+    assert (flags_in_cache(cache, 1), letters(vault_db, 1)) == ({"\\Seen"}, "S")
+    inbox, changes = sync_as_the_job_does(server, cache, vault, vault_db)
+    assert [(uid, flags) for _, _, uid, flags in changes] == [(1, {"\\Flagged", "\\Seen"})]
+    assert inbox.changed == 1
+    assert (flags_in_cache(cache, 1), letters(vault_db, 1)) == ({"\\Flagged", "\\Seen"}, "FS")
+
+
+@pytest.mark.parametrize("undone", [False, True], ids=["s", "s, then u"])
+def test_a_flag_change_leaves_the_cached_highestmodseq_and_the_next_sync_reads_no_change(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+    undone: bool,
+) -> None:
+    """Nothing overlaps s, and the store's reply names the message with its MODSEQ, as Dovecot's
+    does. The folder's cached HIGHESTMODSEQ stays as the last sync left it all the same: only a
+    sync, which has read every change up to what it writes there, moves it (#306). So the next
+    sync's STATUS finds INBOX changed, and its CHANGEDSINCE reads the write's own change back, or
+    its undo's. The cache holds those flags already, written as sync writes them, so that sync
+    changes no row, reports no change and renames no vault file: nothing the list shows moves.
+    It leaves the cache in step, and the sync after it is one STATUS for INBOX (D15)."""
+    archive(server, cache, vault, vault_db)
+    server.set_flags("INBOX", 1, ["\\Answered", "\\Seen"])  # Two flags, so the JSON has a comma.
+    sync_as_the_job_does(server, cache, vault, vault_db)
+    before = cached_modseq(cache)
+    assert before is not None
+    done = change_flags(
+        writer, cache, copies(cache), add={"\\Flagged"}, vault=vault, vault_db=vault_db
+    )
+    assert done.modseqs[1] > before
+    flags, named = {"\\Answered", "\\Flagged", "\\Seen"}, "FRS"
+    if undone:
+        undo(writer, cache, done.undo, vault=vault, vault_db=vault_db)
+        flags, named = {"\\Answered", "\\Seen"}, "RS"
+    assert cached_modseq(cache) == before
+    server.calls.clear()
+    inbox, changes = sync_as_the_job_does(server, cache, vault, vault_db)
+    assert (inbox.unchanged, inbox.changed, changes) == (False, 0, [])
+    commands = [call.command for call in server.calls.matching(folder="INBOX")]
+    assert commands == ["STATUS", "EXAMINE", "UID FETCH"]
+    assert (flags_in_cache(cache, 1), letters(vault_db, 1)) == (flags, named)
+    server.calls.clear()
+    inbox, changes = sync_as_the_job_does(server, cache, vault, vault_db)
+    assert (inbox.unchanged, changes) == (True, [])
+    assert [call.command for call in server.calls.matching(folder="INBOX")] == ["STATUS"]
 
 
 def test_a_flag_change_on_a_shared_file_renames_nothing(
@@ -478,11 +607,11 @@ def test_a_flag_change_the_stores_reply_names_nothing_for_is_confirmed_by_a_fetc
 def test_a_fetched_modseq_never_moves_the_cached_highestmodseq(
     cache: sqlite3.Connection, server: FakeImapServer, writer: FakeWritableImapSession
 ) -> None:
-    """Only a MODSEQ the store's own reply names goes into the folder's cached HIGHESTMODSEQ. A
-    fetch comes later, so the MODSEQ it shows may be another client's newer change to the same
-    message, made after a change to another message the cache hasn't read: taking it would
-    have the next CHANGEDSINCE skip that one. Left alone, the next sync reads this write's own
-    change again, which changes nothing, and still finds the other client's."""
+    """No MODSEQ goes into the folder's cached HIGHESTMODSEQ, a fetched one no more than the
+    store's own (#306). A fetch comes later, so the MODSEQ it shows may be another client's newer
+    change to the same message, made after a change to another message the cache hasn't read:
+    taking it would have the next CHANGEDSINCE skip that one. Left alone, the next sync reads
+    this write's own change again, which changes nothing, and still finds the other client's."""
     (before,) = cache.execute("SELECT highest_modseq FROM folders WHERE name = 'INBOX'").fetchone()
     server.silent_fetch = False
 

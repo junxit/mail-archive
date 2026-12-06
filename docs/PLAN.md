@@ -703,7 +703,9 @@ each folder in an account:
    run.
 4. **Flag changes.** `UID FETCH 1:* (FLAGS) (CHANGEDSINCE <modseq>)` when the server has CONDSTORE,
    from the HIGHESTMODSEQ the cache holds. Without it, `STATUS` can't see flag changes, so every
-   message's flags are fetched once an hour, even when `STATUS` shows nothing changed.
+   message's flags are fetched once an hour, even when `STATUS` shows nothing changed. Only a
+   sync writes the cached HIGHESTMODSEQ, never a write of the app's own (§5.6, #306), so the
+   sync after a write reads the write's own change back, which changes no row.
 5. **Expunges.** The UIDs the cache has that the search didn't return. Their rows stay, marked no
    longer present. (QRESYNC `VANISHED` can come later if it's worth it.)
 6. **The daily retry.** At most once a day per folder, a sync that examines the folder anyway,
@@ -1255,11 +1257,19 @@ at once, and renames the message's vault file through the one rename in `vault.p
 (`rename_for_flags`), which renames atomically and records the new name in `vault.db` in the
 same step, never replacing a file and never touching the bytes (D2); a file that stands for
 several copies keeps the flags of the folder it was first archived from, so a change on another
-copy renames nothing. A `STORE`'s MODSEQ goes into the folder's cached HIGHESTMODSEQ, but only
-while the cache was in step with the server before the write: when the HIGHESTMODSEQ the
-write's own `SELECT` reports is the cache's, and no sync is part way through the folder. So the
-next `CHANGEDSINCE` asks for other clients' changes and not for its own, and never skips one
-made earlier with a smaller mod-sequence (#176; a `stale` check alone let one through). A plain delete (`#`) moves the mail to the Trash folder SPECIAL-USE names, writes
+copy renames nothing. No write moves the folder's cached HIGHESTMODSEQ (#306): only a sync
+does, from the `STATUS` that began its sweep of the folder, once it has read every change up to
+it (§5.5). A write's `SELECT` can find the cache in step with the server, and another client
+still change the folder before the write's `STORE`, under a smaller mod-sequence, even on a
+message the write changes, whose one MODSEQ then covers both changes. Moved to the `STORE`'s,
+as it was while the `SELECT` showed the cache in step (#176), the cached HIGHESTMODSEQ passed
+that change: the next sync's `STATUS` matched it, and every later `CHANGEDSINCE` started after
+it. Left alone, it has the next sync's `CHANGEDSINCE` read the write's own change back with any
+other. A write's flags go into the cache as sync writes them, so that read changes no row,
+counts no change and renames no vault file, and nothing the list shows moves. It costs that
+sync an `EXAMINE` and a `CHANGEDSINCE` beside the folder's `STATUS`, with a row for each message
+written since; a folder nothing has changed still costs one `STATUS` (D15).
+A plain delete (`#`) moves the mail to the Trash folder SPECIAL-USE names, writes
 it down in the deleted-mail bin (`vault.db`'s `deleted_mail`, vault migration 0009) with the
 Trash UID from `COPYUID`, and puts a copy of the bytes in the vault bin
 (`bin.put_bytes`, #33) when they were cached but never archived; it touches no vault file, and
@@ -1318,10 +1328,10 @@ refusal says to sync. A fetch that fails refuses the change too, saying it may b
 server. A folder whose `SELECT` reports no HIGHESTMODSEQ (NOMODSEQ) leaves nothing to compare
 with, so nothing is fetched there and a store whose reply names nothing is refused, as before
 #203.
-The fetched MODSEQs never go into the folder's cached HIGHESTMODSEQ: only the store's own do,
-under the rule above, so a server that sends no reply costs the next sync a re-read of its own
-change, never a skipped one. Without CONDSTORE nothing is owed and nothing is fetched, so the
-server's word stands and a stale row's flags can still be written and its file renamed.
+The fetched MODSEQs never go into the folder's cached HIGHESTMODSEQ, nor do the store's own
+(above), so the next sync re-reads the write's own change, and never skips another client's.
+Without CONDSTORE nothing is owed and nothing is fetched, so the server's word stands and a
+stale row's flags can still be written and its file renamed.
 Nothing else is at stake there: a flag change never clears `present`, so unlike a move it
 cannot make a vault copy read as only copy, and no `dirty` mark is needed for it; the next
 sync's flag sweep puts the row and the name right. The undo of a flag change is read the same
@@ -1349,9 +1359,9 @@ keeps reading as the server's. Taking it out of the list instead, as #9 did, kep
 the next sweep too, which searches All Mail again only when mail arrives or leaves, and its
 vault copy then read as only copy, which invariant 3 forbids. A flag, as Starred's, is left to
 the next sync, which finds it as a change and renames the vault file to match (D2); a flag
-change made first can't hide it, since a write moves the folder's cached HIGHESTMODSEQ only
-while its own `SELECT` shows the cache in step. The undo's own stores are read the same way:
-one none of whose stores names the message is refused, and the row stays as the move left it.
+change made first can't hide it, since no write moves the folder's cached HIGHESTMODSEQ. The
+undo's own stores are read the same way: one none of whose stores names the message is
+refused, and the row stays as the move left it.
 
 **How a label goes to Gmail (#232).** Google's IMAP extensions page has `X-GM-LABELS` as a
 list of IMAP astrings, "encoded in UTF-7 as appropriate", and shows a label with a space
