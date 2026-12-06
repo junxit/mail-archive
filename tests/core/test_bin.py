@@ -2740,6 +2740,7 @@ class Drive:
     def _mkdir(
         self, path: str | os.PathLike[str], mode: int = 0o777, *, dir_fd: int | None = None
     ) -> None:
+        """Make a directory, as ``os.mkdir()`` does; its name waits in its parent."""
         mkdir = self._real[0]
         self._event()
         mkdir(path, mode, dir_fd=dir_fd)
@@ -2755,6 +2756,7 @@ class Drive:
         *,
         dir_fd: int | None = None,
     ) -> int:
+        """Open a file, as ``os.open()`` does; one it makes has its name and its bytes wait."""
         opening = self._real[1]
         if not flags & os.O_CREAT:
             return opening(path, flags, mode, dir_fd=dir_fd)
@@ -2775,6 +2777,7 @@ class Drive:
         src_dir_fd: int | None = None,
         dst_dir_fd: int | None = None,
     ) -> None:
+        """Rename over a name, as ``os.replace()`` does; both names wait in their directory."""
         replacing = self._real[2]
         self._event()
         parent = self._parent(target, dst_dir_fd)
@@ -2785,6 +2788,7 @@ class Drive:
             self._note(parent, names, lambda: self._unreplace(parent, *names, before))
 
     def _unlink(self, path: str | os.PathLike[str], *, dir_fd: int | None = None) -> None:
+        """Delete a file, as ``os.unlink()`` does; its name's removal waits, with its bytes."""
         unlinking = self._real[3]
         self._event()
         try:
@@ -2800,6 +2804,7 @@ class Drive:
             self._note(parent, (name,), lambda: self._restore(parent, name, data))
 
     def _rmdir(self, path: str | os.PathLike[str], *, dir_fd: int | None = None) -> None:
+        """Remove a directory, as ``os.rmdir()`` does; its name's removal waits."""
         removing = self._real[4]
         self._event()
         found = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
