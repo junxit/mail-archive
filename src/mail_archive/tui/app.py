@@ -2210,6 +2210,8 @@ class MailArchiveApp(App[None]):
             return
         marking.waits = True
         mark = marking.mark
+        if message.at is not None:  # Made late, it changes this message alone.
+            mark.change = dataclasses.replace(mark.change, at=message.at)
         if mark.idle is None:
             mark.idle = time.monotonic()
         self._waiting[mark.key] = mark

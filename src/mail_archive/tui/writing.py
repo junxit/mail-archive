@@ -129,6 +129,10 @@ MARK_TRY_SECONDS = 2.0
 #: the app can't tell when that ends. The next opening of the message, or ``U``, marks it then.
 MARK_WAIT_SECONDS = 60.0
 
+#: Where a message is on the server: its account, its folder, as sync lists it, the folder's
+#: UIDVALIDITY and its UID there.
+type CopyAt = tuple[str, str, int, int]
+
 #: What ``U`` says as it takes back a read mark that waits for the vault, while the header cache
 #: has its message unread: the mark never reached the server, so nothing is sent (#386).
 TAKEN_BACK = "Left it unread: its read mark hadn't reached the server yet."
@@ -153,6 +157,10 @@ class Change:
         listed: The folder the list showed it in, which on Gmail is the label view it was
             under rather than the folder its rows are synced from (D2), or for a search's hit
             All Mail itself (#233); None to take the folder the message's row names.
+        at: For a read mark made late, once the vault was free, where its message was on the
+            server as the mark was first tried: so that it changes that message alone, and not
+            another that the row's id names by then, as a vault row's id may name another
+            message once its file went to the vault bin (#386). None to take what the id names.
     """
 
     account: Account
@@ -161,6 +169,7 @@ class Change:
     remove: frozenset[str] = frozenset()
     target: MoveFolder | None = None
     listed: MoveFolder | None = None
+    at: CopyAt | None = None
 
 
 class Logins(Protocol):
@@ -268,16 +277,20 @@ class ReadMarkWaits(Message):
 
     Attributes:
         job: The read mark's job, which ends next.
+        at: Where its message was on the server, as the job found it in the header cache, for
+            the mark made late to check it still names it; None when the cache couldn't be read.
     """
 
-    def __init__(self, job: Job) -> None:
+    def __init__(self, job: Job, at: CopyAt | None = None) -> None:
         """Make the message.
 
         Args:
             job: The read mark's job.
+            at: Where its message was on the server.
         """
         super().__init__()
         self.job = job
+        self.at = at
 
 
 def vault_free(backends: Backends, config: Config) -> bool:
@@ -345,19 +358,19 @@ def flags(
             :data:`TAKEN_BACK`; otherwise it takes ``\\Seen`` away, as ``U`` does on any read
             message (#386).
     """
+    at: CopyAt | None = None
     if quiet or taking_back:
         try:
             found = _cached(backends, config, change)
         except VaultError, OSError, DatabaseError, sqlite3.Error:
             pass  # The job meets it again, and says so, as ever.
         else:
-            if quiet and (
-                found is None or found.account != change.account.id or _has(change, found)
-            ):
-                return  # Gone, or read already: not wanted, so no login for nothing (#386).
+            if quiet and not _wanted(change, found):
+                return  # Gone, read, or another message by now: no login for nothing (#386).
             if taking_back and found is not None and _has(change, found):
                 reporter.note(TAKEN_BACK)  # Unread still: the read mark is simply not made.
                 return
+            at = None if found is None else _at(found)
 
     def body(session: WritableSession, cache: sqlite3.Connection, held: _Held) -> None:
         try:
@@ -366,8 +379,8 @@ def flags(
             if quiet:  # The read mark, of a message the cache no longer has: not wanted (#386).
                 return
             raise
-        if quiet and _has(change, copy):
-            return  # The read mark, of a message the cache has read already (#386).
+        if quiet and not _wanted(change, copy):
+            return  # The read mark, of a message read, or another, since it asked (#386).
         if taking_back and _has(change, copy):
             reporter.note(TAKEN_BACK)  # Unread again since it asked: nothing to take away.
             return
@@ -394,7 +407,7 @@ def flags(
         vault=True,
         what="change it",
         quiet=quiet,
-        waits=quiet,
+        waits=ReadMarkWaits(reporter.job, at) if quiet else None,
     )
 
 
@@ -599,6 +612,39 @@ def _has(change: Change, copy: ServerCopy) -> bool:
     return change.add <= copy.flags and not change.remove & copy.flags
 
 
+def _wanted(change: Change, copy: ServerCopy | None) -> bool:
+    """Whether a read mark is still wanted, as the header cache has its message (#386): the
+    cache has it, of the mark's account, without the change made; and, for a mark made late,
+    where the mark first found it, so that a row's id that names another message by then
+    changes nothing.
+
+    Args:
+        change: The read mark.
+        copy: The message, as the cache has it now, or None when it has none.
+
+    Returns:
+        True when the read mark is to be made.
+    """
+    return (
+        copy is not None
+        and copy.account == change.account.id
+        and not _has(change, copy)
+        and (change.at is None or _at(copy) == change.at)
+    )
+
+
+def _at(copy: ServerCopy) -> CopyAt:
+    """Say where a message is on the server.
+
+    Args:
+        copy: The message.
+
+    Returns:
+        Its account, folder, the folder's UIDVALIDITY, and its UID.
+    """
+    return (copy.account, copy.folder, copy.uidvalidity, copy.uid)
+
+
 def _run(
     reporter: Reporter,
     backends: Backends,
@@ -611,7 +657,7 @@ def _run(
     what: str,
     create: bool = False,
     quiet: bool = False,
-    waits: bool = False,
+    waits: ReadMarkWaits | None = None,
 ) -> None:
     """Open what a write needs, run it, and turn every error it can expect into a note.
 
@@ -629,9 +675,9 @@ def _run(
         quiet: Whether to say nothing of a refused login, as the read mark that opening a
             message sets doesn't: the refusal's own notification said it, and the status bar
             names the account.
-        waits: Whether a vault whose lock another job or command holds has it wait rather than
-            say so, as the read mark does: it changes nothing, and tells the app
-            (:class:`ReadMarkWaits`), which makes it again once the vault is free (#386).
+        waits: For a job that a vault whose lock another job or command holds has wait rather
+            than say so, as the read mark does, what it tells the app then: it changes nothing,
+            and the app makes it again once the vault is free (#386). None for any other job.
     """
     try:
         _attempt(backends, config, logins, account, body, vault=vault, create=create)
@@ -641,8 +687,8 @@ def _run(
         if not quiet:
             reporter.note(f"Can't {what}: {logins.problem(account.id)}", "error")
     except VaultBusy:
-        if waits:  # Turned away before its login: the app makes it again (#386).
-            reporter.post(ReadMarkWaits(reporter.job))
+        if waits is not None:  # Turned away before its login: the app makes it again (#386).
+            reporter.post(waits)
         else:
             reporter.note(
                 f"Can't {what} yet: another mail-archive command is using the vault; try "

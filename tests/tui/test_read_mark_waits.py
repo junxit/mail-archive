@@ -771,6 +771,39 @@ async def test_a_read_mark_gives_up_on_a_vault_another_command_keeps(
         assert "\\Seen" not in server_flags(demo, folder, uid) and shown_unread(app, key)
 
 
+async def test_a_late_read_mark_whose_row_names_another_message_by_then_sends_nothing(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While the read mark of an unread message waits for the vault, the row it was opened from
+    comes to name another message, as a vault row's id can once its file has gone to the vault
+    bin and another message is archived: here the cache row's UID changes under it. Made once
+    the vault is let go, the mark finds the row no longer where its message was, and sends
+    nothing, says nothing and logs in to nothing (#386)."""
+    app = marking(demo)
+    said, started = Said(app), writes_started(app, monkeypatch)
+    server = demo.servers[WORK]
+    async with app.run_test(size=SIZE) as pilot:
+        await on_work_inbox(pilot, app)
+        key = unread(app, Place.SERVER_ONLY)[0]
+        server.calls.clear()
+        started.clear()
+        with held(demo):
+            await open_row(app, key)
+            await turned_away(started, app)
+            with closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache, cache:
+                cache.execute(
+                    "UPDATE server_messages SET uid = uid + 100000 WHERE id = ?", (key[1],)
+                )
+        await until(
+            lambda: started.count(writing.KIND) == 2 and writing.KIND not in app.jobs,
+            "the read mark, made again",
+        )
+        await pilot.pause(0.3)
+        await settle(pilot)
+        assert stores(demo) == [] and server.calls.count("LOGOUT") == 0
+        assert said.texts == [], said.texts
+
+
 # --- The read mark's job on its own --------------------------------------------------------------
 
 
@@ -789,14 +822,29 @@ def inbox_rows(demo: DemoMailbox) -> list[tuple[int, frozenset[str]]]:
     return [(row, frozenset(json.loads(flags))) for row, flags in found]
 
 
+def copy_at(demo: DemoMailbox, row_id: int) -> tuple[str, str, int, int]:
+    """Where a header cache row's message is on the server.
+
+    Returns:
+        Its account, folder, the folder's UIDVALIDITY, and its UID.
+    """
+    with closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        ((account, folder, uidvalidity, uid),) = cache.execute(
+            "SELECT f.account, f.name, s.uidvalidity, s.uid FROM server_messages s "
+            "JOIN folders f ON f.id = s.folder_id WHERE s.id = ?",
+            (row_id,),
+        ).fetchall()
+    return account, folder, uidvalidity, uid
+
+
 def test_the_read_marks_job_tells_the_app_the_vault_is_held_and_says_nothing(
     demo: DemoMailbox,
 ) -> None:
     """Run without an app, while another command holds the vault: the read mark's job makes no
     login, says nothing and pushes nothing, but tells the app, which makes it again once the
-    vault is free; U's job, the same change not quiet, says the vault is busy, as ever. The app's
-    look at the vault, taken and let go at once on a thread worker, finds it held, then free
-    (#386)."""
+    vault is free, with where the message was, as the header cache has it; U's job, the same
+    change not quiet, says the vault is busy, as ever. The app's look at the vault, taken and
+    let go at once on a thread worker, finds it held, then free (#386)."""
     backends = dataclasses.replace(demo.backends, open_writable_session=no_login)
     config = config_of(demo.backends)
     (work,) = [one for one in config.accounts if one.id == WORK]
@@ -810,6 +858,7 @@ def test_the_read_marks_job_tells_the_app_the_vault_is_held_and_says_nothing(
         assert recorder.notes == [] and len(stack) == 0
         (waits,) = recorder.messages
         assert isinstance(waits, writing.ReadMarkWaits) and waits.job is reporter.job
+        assert waits.at == copy_at(demo, unread_id)
         recorder, reporter = body()
         writing.flags(reporter, backends, config, stack, seen, logins=Words())
         assert recorder.notes == [(f"Can't change it yet: {BUSY}", "warning")]
@@ -840,3 +889,28 @@ def test_a_read_mark_sends_nothing_for_a_message_the_cache_has_read_or_lost(
     writing.flags(reporter, backends, config, stack, seen, logins=Words(), quiet=True)
     assert recorder.notes == [] and recorder.messages == [] and len(stack) == 0
     assert stores(demo) == []
+
+
+def test_a_late_read_mark_changes_only_the_message_it_was_opened_on(demo: DemoMailbox) -> None:
+    """A read mark made late carries where its message was as it was first tried: if its row now
+    names a message somewhere else, it sends nothing, says nothing, pushes nothing and makes no
+    login; where it was, it is made, as ever (#386)."""
+    config = config_of(demo.backends)
+    (work,) = [one for one in config.accounts if one.id == WORK]
+    unread_id = next(row for row, flags in inbox_rows(demo) if "\\Seen" not in flags)
+    row = dataclasses.replace(server_only(), kind=SERVER, id=unread_id)
+    account, folder, uidvalidity, uid = copy_at(demo, unread_id)
+    elsewhere = writing.Change(
+        work, row, add=frozenset({"\\Seen"}), at=(account, folder, uidvalidity, uid + 1)
+    )
+    backends = dataclasses.replace(demo.backends, open_writable_session=no_login)
+    stack = UndoStack()
+    recorder, reporter = body()
+    writing.flags(reporter, backends, config, stack, elsewhere, logins=Words(), quiet=True)
+    assert recorder.notes == [] and recorder.messages == [] and len(stack) == 0
+    assert stores(demo) == []
+    there = dataclasses.replace(elsewhere, at=(account, folder, uidvalidity, uid))
+    recorder, reporter = body()
+    writing.flags(reporter, demo.backends, config, stack, there, logins=Words(), quiet=True)
+    assert recorder.notes == [] and len(stack) == 1
+    assert stores(demo) == [(folder, (uid,))]
