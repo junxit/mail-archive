@@ -44,7 +44,11 @@ may, so it stands in the way until it can be (#215).
 **Reading.** A file in the vault or the bin is read, hashed or flushed through one descriptor,
 opened without following a symbolic link or waiting on a FIFO, and found a regular file by
 that descriptor before anything is read (:func:`~mail_archive.core.vault.open_regular`): so a
-FIFO put where a file was, even just after a look at it, holds up nothing (#215).
+FIFO put where a file was, even just after a look at it, holds up nothing (#215). A file moved
+into the bin has its length and its sha256 both taken from that one descriptor, which hashes
+exactly the length it gives, so its entry records both of the same bytes; one whose length
+changes while it is read is refused, and nothing moves
+(:func:`~mail_archive.core.vault.size_and_sha256`, #309).
 
 **What was removed** (#124). Removing a file from the vault also records each server copy it
 stood for, in ``vault.db``'s ``removed_mail`` (vault migration 0008), in the transaction that
@@ -131,6 +135,7 @@ from mail_archive.core.vault import (
     open_regular,
     read_file,
     sha256_file,
+    size_and_sha256,
 )
 
 logger = logging.getLogger(__name__)
@@ -1043,8 +1048,8 @@ def remove(
         Its entry.
 
     Raises:
-        BinError: If the row isn't there, its file is missing, or it can't be moved; the vault
-            is then as it was.
+        BinError: If the row isn't there, its file is missing, changed while it was read, or
+            can't be moved; the vault is then as it was.
         VaultGone: If the vault's directory or marker is gone.
         OSError: If the file can't be read or moved.
     """
@@ -1090,8 +1095,8 @@ def put(
         Its entry.
 
     Raises:
-        BinError: If it isn't a message file in the vault, or can't be moved; the vault is
-            then as it was.
+        BinError: If it isn't a message file in the vault, changed while it was read, or can't
+            be moved; the vault is then as it was.
         VaultGone: If the vault's directory or marker is gone.
         OSError: If the file can't be read or moved.
     """
@@ -1109,7 +1114,13 @@ def _move_in(
     note: Mapping[str, object] | None,
     now: datetime | None,
 ) -> Entry:
-    """Move a file into the bin, in two transactions around the rename (module docstring)."""
+    """Move a file into the bin, in two transactions around the rename (module docstring).
+
+    The length and sha256 its entry records are taken from the one descriptor that found it a
+    regular file, after a look by its name found one there, so the two describe the same bytes,
+    whatever happens at its name meanwhile; a file whose length changes while it is read is
+    refused, and nothing moves (#309).
+    """
     check_vault_present(vault.root)
     source = vault.root / Path(*parts)
     try:
@@ -1119,12 +1130,16 @@ def _move_in(
         found = None
     if found is None:
         raise BinError(f"{source} isn't there, so nothing was removed")
+    measured = size_and_sha256(source)
+    if measured is None:
+        raise BinError(f"{source} changed while it was read, so nothing was removed; try again")
+    size, sha256 = measured
     values = {
         "reason": str(reason),
         "account": _account(parts),
         "path": "/".join(parts),
-        "size": found.st_size,
-        "sha256": sha256_file(source),
+        "size": size,
+        "sha256": sha256,
         "removed_at": int((now or _now()).timestamp()),
         "message_row": message_row,
         "note": json.dumps(dict(note), sort_keys=True) if note is not None else None,

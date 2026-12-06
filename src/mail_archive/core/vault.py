@@ -331,10 +331,11 @@ def open_vault(
             that is because the drive ``/etc/fstab`` mounts it on isn't mounted
             (:func:`_no_vault`), as when the directory, an automount point, can't be listed
             while its drive is unplugged; the directory isn't empty and isn't a vault; its
-            marker can't be read or is from a newer version; the directory above it doesn't
-            exist; the drive ``/etc/fstab`` mounts it on isn't mounted, or ``/etc/fstab`` is
-            there but can't be read, when the vault would be made; or ``vault.db`` is missing
-            while the vault holds mail.
+            marker isn't a regular file, as a FIFO isn't (:func:`_read_marker`), can't be read,
+            or is from a newer version; the directory above it doesn't exist; the drive
+            ``/etc/fstab`` mounts it on isn't mounted, or ``/etc/fstab`` is there but can't be
+            read, when the vault would be made; or ``vault.db`` is missing while the vault
+            holds mail.
         OSError: If the directory can't be listed for another reason.
     """
     marker = root / MARKER
@@ -356,7 +357,9 @@ def open_vault(
             fsync_directory(root.parent)
     if not root.is_dir():
         raise VaultError(f"the vault's location, {root}, isn't a directory")
-    if marker.exists():
+    # A look that opens nothing, and doesn't follow a symbolic link, so that one to nothing is
+    # refused as the marker, as any symbolic link there is (#309).
+    if marker.exists(follow_symlinks=False):
         try:
             vault_id = _read_marker(root)
         except _EmptyMarker:
@@ -476,11 +479,18 @@ def _harmless(name: str) -> bool:
 
 
 def _read_marker(root: Path) -> str:
-    """Read the vault's marker.
+    """Read the vault's marker, only while it is a regular file.
+
+    It is read as every vault and bin file is (:func:`open_regular`): through one descriptor,
+    opened without following a symbolic link or waiting on a FIFO, which finds it a regular file
+    before anything is read. So a FIFO, a socket, a directory or a symbolic link at its name is
+    refused at once, rather than waited on, as a plain open would wait on a FIFO until something
+    opened it for writing (#309).
 
     A marker that is empty may be one that another process has just made, to hold the name
     while it writes the marker's text, so it is read again, for up to a second, before it is
-    called empty (:class:`_EmptyMarker`).
+    called empty (:class:`_EmptyMarker`). Each read opens a descriptor of its own, since the
+    whole marker is renamed over the empty one (:func:`_write_marker`).
 
     Args:
         root: The vault's directory.
@@ -489,13 +499,17 @@ def _read_marker(root: Path) -> str:
         The vault's id.
 
     Raises:
-        VaultError: If the marker can't be read, isn't a marker, or is from a newer version;
-            for a broken one, saying what to do.
+        VaultError: If the marker isn't a regular file, can't be read, isn't a marker, or is
+            from a newer version; for a broken one, saying what to do.
     """
     path = root / MARKER
     try:
         for attempt in range(1, _MARKER_TRIES + 1):
-            text = path.read_text(encoding="utf-8")
+            with (
+                open_regular(path) as (descriptor, _),
+                open(descriptor, encoding="utf-8", closefd=False) as file,
+            ):
+                text = file.read()  # As Path.read_text() reads it, line endings and all.
             if text or attempt == _MARKER_TRIES:
                 break
             _sleep(_MARKER_WAIT)
@@ -505,6 +519,11 @@ def _read_marker(root: Path) -> str:
                 f"making the vault, so try again; if it stays empty, {_marker_advice(root)}"
             )
         data = tomllib.loads(text)
+    except NotRegularFile:
+        raise VaultError(
+            f"the vault's marker, {path}, isn't a regular file, so it can't be read; "
+            f"{_marker_advice(root)}"
+        ) from None
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
         raise VaultError(
             f"the vault's marker, {path}, can't be read: {error}; {_marker_advice(root)}"
@@ -1424,7 +1443,8 @@ def hold_vault_lock(root: Path, lock_dir: Path) -> AbstractContextManager[None]:
         directory holds no vault.
 
     Raises:
-        VaultError: If the vault's marker can't be read.
+        VaultError: If the vault's marker can't be read, or isn't a regular file, as a symbolic
+            link to one isn't (:func:`_read_marker`).
         VaultBusy: If another command holds the lock, once the block is entered.
     """
     if not (root / MARKER).is_file():
@@ -2525,14 +2545,45 @@ def sha256_file(path: Path, *, size: int | None = None) -> str | None:
                 return hashlib.file_digest(file, "sha256").hexdigest()
         if found.st_size != size:
             return None
-        digest, left = hashlib.sha256(), size + 1  # One byte more tells a file that grew.
-        while left:
-            chunk = os.read(descriptor, min(left, _READ_CHUNK))
-            if not chunk:
-                break
-            digest.update(chunk)
-            left -= len(chunk)
-        return digest.hexdigest() if left == 1 else None
+        return _sha256_of(descriptor, size)
+
+
+def size_and_sha256(path: Path) -> tuple[int, str] | None:
+    """Take a vault file's length and sha256 from the one descriptor that found it a regular
+    file, never through a symbolic link, and never waiting on a FIFO (:func:`open_regular`).
+
+    Its length is what that descriptor's ``fstat`` says, and exactly that many bytes are read
+    through it and hashed: so the two describe the same bytes, whatever happens at its name
+    meanwhile (#309). A file that grows or shrinks while it is read, as one another program
+    writes to, has neither taken; no more than its length and one byte of it is read.
+
+    Args:
+        path: The file.
+
+    Returns:
+        Its length in bytes and its sha256, in lowercase hex; or None when its length changed
+        while it was read.
+
+    Raises:
+        NotRegularFile: If something other than a regular file is there.
+        OSError: If it can't be read, as when it isn't there.
+    """
+    with open_regular(path) as (descriptor, found):
+        digest = _sha256_of(descriptor, found.st_size)
+    return None if digest is None else (found.st_size, digest)
+
+
+def _sha256_of(descriptor: int, size: int) -> str | None:
+    """Hash a length's bytes from a descriptor just opened, and read one byte more, which tells
+    a file that grew: None when the file holds more bytes than that, or fewer."""
+    digest, left = hashlib.sha256(), size + 1
+    while left:
+        chunk = os.read(descriptor, min(left, _READ_CHUNK))
+        if not chunk:
+            break
+        digest.update(chunk)
+        left -= len(chunk)
+    return digest.hexdigest() if left == 1 else None
 
 
 def message_id_of(data: bytes) -> str | None:

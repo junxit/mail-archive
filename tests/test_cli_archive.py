@@ -4,6 +4,7 @@ import errno
 import io
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import textwrap
@@ -39,7 +40,7 @@ from mail_archive.core.sync import LOCK_DIR
 from mail_archive.core.vault import BIN, DB_FILE, MAILDIR, MARKER, open_vault, retired_accounts
 from mail_archive.credentials import store_password
 from mail_archive.demo.fake_server import FakeImapServer
-from tests.conftest import Binds, MemoryKeyring, write_bind, write_fstab
+from tests.conftest import Binds, MemoryKeyring, at_once, write_bind, write_fstab
 from tests.core.test_bin import out_of_sight
 from tests.messages import INVOICE, PLAIN, note
 from tests.test_cli import answer_prompts
@@ -475,6 +476,31 @@ def test_doctor_without_a_vault_says_so(capsys: pytest.CaptureFixture[str]) -> N
     assert main(["doctor"]) == 1
     assert "there's no vault at" in capsys.readouterr().err
     assert not vault_root().exists()
+
+
+def test_doctor_exits_at_once_with_a_fifo_at_the_marker(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A FIFO at the vault's marker, which a plain open would wait on until something opened
+    it for writing, holding up every command that opens the vault, is refused at once: doctor
+    exits with the error, naming the marker, and leaves it as it is (#309, acceptance
+    criterion 1)."""
+    assert main(["archive", "--account", "work"]) == 0
+    marker = vault_root() / MARKER
+    marker.unlink()
+    os.mkfifo(marker)
+    capsys.readouterr()
+
+    assert at_once(lambda: main(["doctor"]), marker) == 1
+
+    assert capsys.readouterr().err == (
+        f"mail-archive: error: the vault's marker, {marker}, isn't a regular file, so it can't "
+        "be read; if this is your vault, its marker was damaged: restore it from a backup of "
+        'the vault, or write it again, as a file of two lines, format = 1 and id = "...", with '
+        "any 32 lowercase hexadecimal digits for the id, which names nothing but the vault's "
+        "lock\n"
+    )
+    assert stat.S_ISFIFO(marker.lstat().st_mode)
 
 
 def test_rebuild_index_restores_a_deleted_vault_db(
