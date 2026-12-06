@@ -4,19 +4,26 @@ Nothing in the suite may touch the real keychain, ``~/.config``, the app data di
 or depend on the machine's own ``/etc/fstab``, or on whether pytest's standard input is a
 terminal; nor ask the real ISPDB, autoconfig servers or DNS for a domain's servers (#34, D14).
 
-It also lets through the one warning that isn't ours: see :func:`pytest_sessionfinish`.
+It also lets through the one warning that isn't ours: see :func:`pytest_sessionfinish`. And
+``--shard`` runs a part of the suite, as each of CI's test jobs does: see
+:func:`pytest_collection_modifyitems`.
 """
 
+import argparse
 import http.client
 import itertools
 import logging
 import os
+import re
 import shutil
 import sqlite3
+import statistics
 import threading
 import time
+import tomllib
 import warnings
-from collections.abc import Callable, Generator, Iterable, Iterator, MutableMapping
+from collections import Counter, defaultdict
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, MutableMapping
 from contextlib import closing, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -92,6 +99,109 @@ def pytest_sessionfinish() -> Generator[None, object, object]:
             module=r"pytest_textual_snapshot",
         )
         return (yield)
+
+
+#: How long a test of each test file takes on CI's runner, which ``--shard`` deals files out by.
+DURATIONS = Path(__file__).with_name("durations.toml")
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    """Add ``--shard K/N``, which runs the Kth of N parts of the tests (#409)."""
+    parser.addoption(
+        "--shard",
+        type=shard,
+        metavar="K/N",
+        help="run only the Kth of N parts of the tests, each a set of whole test files that "
+        "takes about as long on CI as the others (tests/durations.toml); CI's test jobs each "
+        "run one",
+    )
+
+
+def shard(value: str) -> tuple[int, int]:
+    """Read ``--shard``'s value.
+
+    Args:
+        value: ``K/N``, such as ``1/4``.
+
+    Returns:
+        K and N.
+
+    Raises:
+        argparse.ArgumentTypeError: Unless K and N are whole numbers with 1 <= K <= N.
+    """
+    match = re.fullmatch(r"([1-9][0-9]*)/([1-9][0-9]*)", value)
+    if match is None or int(match[1]) > int(match[2]):
+        raise argparse.ArgumentTypeError(f"{value!r} isn't K/N with 1 <= K <= N, such as 1/4")
+    return int(match[1]), int(match[2])
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """With ``--shard K/N``, run only the Kth part's tests, and report the others deselected.
+
+    It runs once ``-m`` and ``-k`` have chosen, so the N parts divide a run's tests between
+    them, and each runs in exactly one. A test file goes whole into one part, so its tests
+    share a process, in their order, as in a run of the whole suite (:func:`shard_files`).
+    """
+    chosen = config.getoption("shard")
+    if chosen is None:
+        return
+    number, count = chosen
+    mine = shard_files(Counter(file_of(item) for item in items), count)[number - 1]
+    config.hook.pytest_deselected(items=[item for item in items if file_of(item) not in mine])
+    items[:] = [item for item in items if file_of(item) in mine]
+
+
+def file_of(item: pytest.Item) -> str:
+    """Give the file a test is in, as its node id names it, such as ``tests/test_cli.py``."""
+    return item.nodeid.partition("::")[0]
+
+
+def shard_files(tests: Mapping[str, int], count: int) -> list[set[str]]:
+    """Deal test files out into parts that each take about as long on CI's runner.
+
+    The files go out slowest first, by :func:`file_durations`, each to the part with the least
+    time so far, the first such part on a tie, so every process deals the same parts from the
+    same tests.
+
+    Args:
+        tests: How many tests of each file were collected, by :func:`file_of`.
+        count: How many parts.
+
+    Returns:
+        Each part's files, in order.
+    """
+    durations = file_durations(tests)
+    parts: list[set[str]] = [set() for _ in range(count)]
+    loads = [0] * count
+    for name in sorted(durations, key=lambda name: (-durations[name], name)):
+        lightest = loads.index(min(loads))
+        parts[lightest].add(name)
+        loads[lightest] += durations[name]
+    return parts
+
+
+def file_durations(tests: Mapping[str, int]) -> dict[str, int]:
+    """Say how long each test file's tests take on CI's runner, from :data:`DURATIONS`.
+
+    Args:
+        tests: How many tests of each file were collected, by :func:`file_of`.
+
+    Returns:
+        Each file's milliseconds: its number of tests times what :data:`DURATIONS` gives a test
+        of it, or, for a file it doesn't list, the median of its directory's files there, or of
+        all its files for a directory it doesn't list.
+    """
+    each: dict[str, int] = tomllib.loads(DURATIONS.read_text())
+    by_directory: defaultdict[str, list[int]] = defaultdict(list)
+    for name, milliseconds in each.items():
+        by_directory[name.rpartition("/")[0]].append(milliseconds)
+    medians = {folder: statistics.median_low(times) for folder, times in by_directory.items()}
+    everywhere = statistics.median_low(each.values())
+    return {
+        name: number * each.get(name, medians.get(name.rpartition("/")[0], everywhere))
+        for name, number in tests.items()
+    }
 
 
 @pytest.fixture(autouse=True)
