@@ -1453,13 +1453,13 @@ def put_copies(
     cache, so "data that had been fsync'd on the same device before is guaranteed to be
     persisted when this call returns" (fcntl(2)). A file system that can't do it, as an exFAT
     drive may not, gets a plain ``fsync()`` there, as it does for every flush of
-    :func:`put_bytes`. On Linux no call hands data to the drive alone: ``fsync()`` itself has
-    ext4, XFS and Btrfs send the drive a cache flush, so there each copy, its record and each
-    directory a name went into keep a full flush of their own, and the batch saves the
-    commits, the recoveries and the shared directories' flushes. Since every level's name is
-    handed to the drive before anything is written below it, the recovery that keeps a copy a
-    crash left, flushing it and its directory with ``F_FULLFSYNC``, puts those names on the
-    disk too, as it would those of a copy :func:`put_bytes` was writing (#215).
+    :func:`put_bytes`. On Linux, Python offers no call that hands data to the drive alone:
+    ``fsync()`` itself has ext4, XFS and Btrfs send the drive a cache flush, so there each copy,
+    its record and each directory a name went into keep a full flush of their own, and the
+    batch saves the commits, the recoveries and the shared directories' flushes. Since every
+    level's name is handed to the drive before anything is written below it, the recovery that
+    keeps a copy a crash left, flushing it and its directory with ``F_FULLFSYNC``, puts those
+    names on the disk too, as it would those of a copy :func:`put_bytes` was writing (#215).
 
     A copy that can't be kept is left out alone: one whose path isn't a message file's, whose
     directory, file or record can't be made, written or handed to the drive, or that reads
