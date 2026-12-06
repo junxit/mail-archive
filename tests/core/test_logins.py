@@ -1221,9 +1221,10 @@ def test_asking_reads_nothing_more_once_the_login_it_waited_for_is_stopped_unsen
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """While work's refusal stands, and the read that found its password stands, refuses() asked
-    while ctrl+r's login of that password has its turn waits for it; stopped before it is sent,
-    as a watcher's is as the app ends, that login gives the turn back unanswered, so refuses()
-    answers from the read that stands, reading nothing, as before (#239, #346)."""
+    while a login of that password has the turn, one that tries it again so as to take the turn
+    while that read stands, waits for it. Stopped before it is sent, as a watcher's login is as
+    the app ends, that login gives the turn back unanswered: a login not sent is no answer, so
+    refuses() answers from the read that stands, reading nothing, as before (#239, #346)."""
     clock, reads = Clock(), []
     refused, server, stop = RefusedLogins(clock=clock), Server(), LoginStop()
     with pytest.raises(LoginRefused):
