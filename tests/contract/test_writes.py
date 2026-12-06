@@ -188,6 +188,41 @@ def test_a_store_with_nothing_to_change_leaves_the_modseq_as_it_was(
     assert row.modseq <= opened.highest_modseq
 
 
+def test_changed_since_the_select_reads_a_store_and_the_changes_made_before_it(
+    server: ContractServer, writer: WritableSession
+) -> None:
+    """What a flag change leaves the next sync to read, under CONDSTORE (#306). Another client
+    stars one message and answers another after the write's SELECT, and the write's store then
+    marks the first read. The write leaves the folder's cached HIGHESTMODSEQ at the SELECT's, so
+    the next sync's STATUS reports one above it and the sync doesn't stop there; its
+    CHANGEDSINCE from the SELECT's returns both messages, each with every flag the server holds
+    and a MODSEQ above the SELECT's: the store's own change read back, and the other client's
+    with it, even on the message the store changed. CHANGEDSINCE from what STATUS reported,
+    which that sync leaves the cache holding, then returns nothing."""
+    first, second = (server.append("INBOX", note(n), internal_date=WHEN) for n in (1, 2))
+    opened = writer.select("INBOX")
+    if "CONDSTORE" not in writer.capabilities():
+        pytest.skip("without CONDSTORE a sync fetches every message's flags instead")
+    assert opened.highest_modseq is not None
+    server.set_flags("INBOX", first, {"\\Flagged"})
+    server.set_flags("INBOX", second, {"\\Answered"})
+    writer.store_flags([first], ["\\Seen"], add=True)
+    with server.connect() as reader:
+        status = reader.status("INBOX")
+        assert status.highest_modseq is not None
+        assert status.highest_modseq > opened.highest_modseq
+        reader.examine("INBOX")
+        rows = reader.fetch_changed_since(opened.highest_modseq)
+        assert reader.fetch_changed_since(status.highest_modseq) == []
+    assert [(row.uid, row.flags) for row in rows] == [
+        (first, {"\\Flagged", "\\Seen"}),
+        (second, {"\\Answered"}),
+    ]
+    for row in rows:
+        assert row.modseq is not None
+        assert opened.highest_modseq < row.modseq <= status.highest_modseq
+
+
 def test_a_move_round_trips(server: ContractServer, writer: WritableSession) -> None:
     """A move takes the mail out of its folder and puts it in the other, bytes and all."""
     uid = server.append("INBOX", PLAIN, internal_date=WHEN)

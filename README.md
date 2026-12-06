@@ -612,9 +612,12 @@ everything synced, 2 when it finished but an account or a folder failed, 1 when 
 synced, and 130 when interrupted. Ctrl-C leaves the cache consistent, and the next sync carries on
 from there.
 
-- **Cheap when quiet.** A folder where nothing changed costs one `STATUS` command. New mail is
-  fetched as headers only, 500 messages at a time. On a server without CONDSTORE, flag changes
-  are picked up by fetching every message's flags once an hour.
+- **Cheap when quiet.** A folder where nothing changed costs one `STATUS` command. One whose
+  flags you changed from mail-archive since, as `U`, `s` and opening a message do, costs an
+  `EXAMINE` and a fetch of what changed too, once: the sync reads your change back, with any
+  other client's made meanwhile. New mail is fetched as headers only, 500 messages at a time.
+  On a server without CONDSTORE, flag changes are picked up by fetching every message's flags
+  once an hour.
 - **One at a time.** Only one sync of an account runs at once, across the TUI and the command
   line. A second one says a sync is already running and stops.
 - **Complete sweeps.** A message can only ever show as "only copy" after a complete sweep of its
