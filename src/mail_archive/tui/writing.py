@@ -687,7 +687,9 @@ def _run(
         if not quiet:
             reporter.note(f"Can't {what}: {logins.problem(account.id)}", "error")
     except VaultBusy:
-        if waits is not None:  # Turned away before its login: the app makes it again (#386).
+        # Turned away with nothing changed: as a rule before its login, though after it in
+        # _try()'s branch with no vault yet, when one is made just then. The app makes it again.
+        if waits is not None:
             reporter.post(waits)
         else:
             reporter.note(
