@@ -1521,8 +1521,8 @@ message from a label folder only removes the label, so the mail stays in All Mai
   Python's releases and Textual's, so a change that walks more on purpose sets the count
   again. No bound sees a slowdown both runs share, such as a collector slower for each object:
   the reference the thread benches scale their bounds by (§6.1) is timed beside the
-  collections, and what they read scaled by it is printed, but CI's kinds of runner read the
-  same walk too differently scaled by it for a bound.
+  collections, and what they read scaled by it is printed, but scaled by it the same walk
+  still reads too differently across CI's kinds of runner and their load for a bound.
 - **One sync per account at a time, across processes.** A `filelock` stops the TUI and the
   background service from colliding. The TUI notices writes from other processes by polling
   `PRAGMA data_version`.

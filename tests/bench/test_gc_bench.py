@@ -14,7 +14,8 @@ thread is running.
   app as before #115 walks at the same moment. Each process runs for :data:`PROCESS_TIMEOUT` at
   most, and times the reference the thread benches scale their bounds by beside the
   collections; what the longest collection reads scaled by it is printed, but bounds nothing,
-  since CI's kinds of runner read the same walk too differently scaled by it.
+  since scaled by it the same walk still reads too differently across CI's kinds of runner and
+  their load.
 - Opening and leaving 50 conversations, after the first, grows memory by under 2 MiB, the
   list's scrolling bound (``tests/bench/test_list_bench.py``): what the app freezes at its
   start takes nothing from the mail with it.
@@ -91,9 +92,9 @@ READ_SHARE = 0.80
 #: as before #115 walks: 203,547 to 212,856 there since #296, and 209,151 to 210,344 in #274's
 #: probe in CI's bench job, 1.4 times this. A walk that grows by 17,000 objects there, 1.13
 #: times the most seen, fails it, where :data:`SHARE` needs it 3.5 times as long on a typical
-#: runner. What moves the counts is the app, Python's releases and
-#: Textual's: a change to any of them that walks more on purpose sets this again, from the most
-#: its bench jobs print, at about 1.13 times it, with the jobs' figures beside it.
+#: runner. What moves the counts is the app, Python's releases and Textual's: a change to any
+#: of them that walks more on purpose sets this again, from the most its bench jobs print, at
+#: about 1.13 times it, with the jobs' figures beside it.
 MOST_OBJECTS = 145_000
 
 #: The most of the objects the app as before #115 walks at a moment that a full collection may
@@ -113,8 +114,8 @@ OBJECTS_SHARE = 0.80
 #: How long each of the bench's processes of its own may run, in seconds, before it is killed
 #: and the bench fails saying so (:func:`~tests.bench.tooling.run_apart`). The two took 5.3 to
 #: 12.9 s together in the same 276 bench jobs, the most on slow runners, whose bench jobs ran
-#: up to 1,135 s of their 20 minutes; in #274's, each ran 4.5 to 6.0 s, so 30 s is 5 times
-#: that. One that hangs fails the bench within half a minute, so that what run_apart() says
+#: up to 1,135 s of their 20 minutes; in #274's five, each ran 3.4 to 6.1 s, so 30 s is about 5
+#: times that. One that hangs fails the bench within half a minute, so that what run_apart() says
 #: still prints before the job's limit, rather than after run_apart()'s 600 s (#274).
 PROCESS_TIMEOUT = 30.0
 
