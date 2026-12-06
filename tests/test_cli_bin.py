@@ -1,6 +1,7 @@
 """The vault bin's commands (#33): ``bin list``, ``bin restore ID`` and ``bin purge``, and the
 bin's part of ``doctor``. Every message comes from ``tests.messages``; none is real mail."""
 
+import json
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -862,23 +863,35 @@ def test_bin_restore_and_purge_take_entries_rebuild_index_recorded_again(
     assert main(["doctor"]) == 0
 
 
+@pytest.mark.parametrize("damage", ["garbled", "surrogate"])
 def test_rebuild_index_names_an_entry_whose_record_cant_be_read_and_doctor_its_file(
-    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+    damage: str, work: FakeImapServer, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """An entry whose record beside its file can't be read isn't recorded again: rebuild-index
     names it, says its files are kept, and exits 2; doctor names its file as one vault.db
-    doesn't know, as before, and bin purge leaves it (acceptance criterion 4)."""
+    doesn't know, as before, and bin purge leaves it (acceptance criterion 4). So does one whose
+    record holds a lone surrogate in its path, which JSON can say but no file name can hold,
+    rather than stopping with a traceback (review of #393)."""
     kept, lost = remove(timedelta(days=1), timedelta(days=1))
-    (vault_root() / BIN / str(lost.id) / vault_bin.RECORD).write_bytes(b"{not a record")
+    record = vault_root() / BIN / str(lost.id) / vault_bin.RECORD
+    if damage == "garbled":
+        record.write_bytes(b"{not a record")
+    else:
+        said = json.loads(record.read_bytes())
+        said["path"] = said["path"].replace("INBOX", f"IN{chr(0xD800)}BOX")
+        record.write_text(json.dumps(said))
     lose_vault_db()
 
     assert main(["rebuild-index"]) == 2
 
     out = capsys.readouterr().out.splitlines()
-    assert (
-        "  not recorded in the vault bin, so its files are kept as they are: "
-        f"{BIN}/{lost.id}: its record isn't JSON"
-    ) in out
+    why = (
+        "its record isn't JSON"
+        if damage == "garbled"
+        else "its record holds text that isn't Unicode"
+    )
+    kept_so = "  not recorded in the vault bin, so its files are kept as they are"
+    assert f"{kept_so}: {BIN}/{lost.id}: {why}" in out
     assert out[-1].startswith("Recorded 1 entry of the vault bin again, ")
     assert [each.id for each in held()] == [kept.id]
     assert main(["doctor"]) == 2

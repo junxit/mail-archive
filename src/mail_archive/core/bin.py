@@ -2291,6 +2291,8 @@ def _from_record(
     """Read an entry's row and its removal records from its record, each value one its row
     can hold, as :func:`_record_of` writes them; and its message's, each one its column of
     ``messages`` can hold, so that a restore puts the row back or refuses, as for any entry.
+    Each text in it must be Unicode, as a file name and ``vault.db`` take it, and none of it
+    nested deeper than JSON writes back.
 
     Args:
         record: The record, as JSON gives it.
@@ -2305,6 +2307,14 @@ def _from_record(
     """
     if not isinstance(record, dict):
         raise _Unrecorded("its record isn't a JSON object")
+    # Every text of it, as a file name or vault.db takes it: a lone surrogate, which JSON can say,
+    # can't be either, nor can what is nested deeper than JSON writes back (review of #393).
+    try:
+        json.dumps(record, ensure_ascii=False).encode()
+    except UnicodeEncodeError:
+        raise _Unrecorded("its record holds text that isn't Unicode") from None
+    except RecursionError:
+        raise _Unrecorded("its record is nested deeper than it can be written back") from None
     if not _whole(record.get("format")) or record["format"] != _RECORD_FORMAT:
         raise _Unrecorded("its record is in a form this release doesn't read")
     wrong = next(

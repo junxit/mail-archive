@@ -3497,8 +3497,46 @@ def lose(
     vault_db.close()
     vault.db_path.unlink()
     rebuilt = open_vault(vault.root, rebuilding=True).open_db()
-    rebuild_index(vault, rebuilt)
-    return rebuilt, vault_bin.record_again(vault, rebuilt)
+    try:
+        rebuild_index(vault, rebuilt)
+        return rebuilt, vault_bin.record_again(vault, rebuilt)
+    except BaseException:
+        rebuilt.close()
+        raise
+
+
+def nesting_read_but_not_written() -> int | None:
+    """A depth of JSON arrays nested in one another that json.loads reads, but json.dumps can't
+    write back, on this platform: from the middle of the depths that differ so, if any do, as
+    each stops at its own stack overflow.
+
+    Returns:
+        The depth, or None.
+    """
+
+    def deepest(works: Callable[[int], bool]) -> int:
+        low, high = 0, vault_bin._RECORD_LIMIT // 2
+        while low < high:
+            middle = (low + high + 1) // 2
+            low, high = (middle, high) if works(middle) else (low, middle - 1)
+        return low
+
+    def reads(depth: int) -> bool:
+        try:
+            json.loads("[" * depth + "]" * depth)
+        except RecursionError:
+            return False
+        return True
+
+    def writes(depth: int) -> bool:
+        try:
+            json.dumps(json.loads("[" * depth + "]" * depth))
+        except RecursionError:
+            return False
+        return True
+
+    read, written = deepest(reads), deepest(writes)
+    return (read + written) // 2 if read > written + 2 else None
 
 
 def recorded_again(entry: vault_bin.Entry, rebuilt: sqlite3.Connection) -> vault_bin.Entry:
@@ -3695,29 +3733,58 @@ def test_a_purge_once_vault_db_is_lost_counts_from_when_a_file_first_came_in(
 
 
 @pytest.mark.parametrize(
-    "record", ["garbled", "nested", "overflowing", "another-entrys", "gone", "unreadable"]
+    "record",
+    [
+        "garbled",
+        "nested",
+        "overflowing",
+        "surrogate-in-its-path",
+        "surrogate-in-a-removal",
+        "surrogate-in-its-message",
+        "nested-past-writing",
+        "another-entrys",
+        "gone",
+        "unreadable",
+    ],
 )
 def test_doctor_names_no_entry_recorded_again_but_one_whose_record_cant_be_read(
     record: str, archived: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
 ) -> None:
     """Once vault.db is made again, check() reports no entry recorded again as a stray. One whose
     record isn't JSON, or is nested deeper than the JSON reader goes, whose message has a value
-    its row can't hold, which a restore would fail on, is another entry's, can't be read, or
-    isn't there, as an earlier release's, isn't recorded, and is named with why; check()
-    reports its file as a stray, as before. A purge of the whole bin leaves it, and the next
-    entry passes its id over (acceptance criterion 4)."""
+    its row can't hold, which a restore would fail on, that holds a lone surrogate, which JSON
+    can say but no file name or vault.db can hold, in its path, a removal record or its message,
+    or a note nested deeper than JSON writes back, though it reads it (review of #393), is
+    another entry's, can't be read, or isn't there, as an earlier release's, isn't recorded, and
+    is named with why; check() reports its file as a stray, as before. A purge of the whole bin
+    leaves it, and the next entry passes its id over (acceptance criterion 4)."""
     first, second, _ = message_rows(vault_db)
     kept = vault_bin.remove(vault, vault_db, first, now=NOW)
     lost = vault_bin.remove(vault, vault_db, second, now=NOW)
     path = vault.root / BIN / str(lost.id) / vault_bin.RECORD
+    said = json.loads(path.read_bytes())
+    lone = chr(0xD800)
     if record == "garbled":
         path.write_bytes(path.read_bytes()[:-1])
     elif record == "nested":
         path.write_bytes(b"[" * 200_000 + b"]" * 200_000)
     elif record == "overflowing":  # Past what SQLite holds, as no row of vault.db can say.
-        said = json.loads(path.read_bytes())
         said["message"]["backed_up_at"] = 2**63
         path.write_text(json.dumps(said))
+    elif record.startswith("surrogate"):
+        if record == "surrogate-in-its-path":
+            said["path"] = said["path"].replace("INBOX", f"IN{lone}BOX")
+        elif record == "surrogate-in-a-removal":
+            said["removals"][0]["segments"] = f'["IN{lone}BOX"]'
+        else:
+            said["message"]["identity"] = f"identity{lone}"
+        path.write_text(json.dumps(said))  # The surrogate escaped, as JSON can write it.
+    elif record == "nested-past-writing":
+        depth = nesting_read_but_not_written()
+        if depth is None:
+            pytest.skip("this platform's JSON writes back all it reads")
+        text = json.dumps({**said, "note": {"x": 0}})
+        path.write_text(text.replace('{"x": 0}', '{"x": ' + "[" * depth + "]" * depth + "}"))
     elif record == "another-entrys":
         path.write_bytes((vault.root / BIN / str(kept.id) / vault_bin.RECORD).read_bytes())
     elif record == "gone":
@@ -3735,6 +3802,10 @@ def test_doctor_names_no_entry_recorded_again_but_one_whose_record_cant_be_read(
             "garbled": "its record isn't JSON",
             "nested": "its record isn't JSON",
             "overflowing": "its record's message isn't its file's",
+            "surrogate-in-its-path": "its record holds text that isn't Unicode",
+            "surrogate-in-a-removal": "its record holds text that isn't Unicode",
+            "surrogate-in-its-message": "its record holds text that isn't Unicode",
+            "nested-past-writing": "its record is nested deeper than it can be written back",
             "another-entrys": f"its record is entry {kept.id}'s",
             "gone": "no record of its entry is beside its file",
             "unreadable": f"its record can't be read: {os.strerror(errno.EACCES)}",
