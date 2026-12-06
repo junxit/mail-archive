@@ -48,7 +48,7 @@ jobs:
         run: uv run ruff format --check .
 
       - name: Test
-        run: uv run pytest --shard ${{ matrix.shard }} --durations=0
+        run: uv run pytest --shard ${{ matrix.shard }} --durations=30
 
   # Benchmarks run apart from the fast suite (docs/decisions.md, D14), and fail when a timing
   # misses its threshold.
