@@ -47,9 +47,12 @@ Dovecot on purpose.
 - code the scan can't read: ``exec``, ``eval``, ``compile``, an import by a name it can't read,
   code loaded from a file or from bytes (``importlib.reload``, ``importlib.util``,
   ``zipimport``, ``marshal``), a function built from a code object (``types.FunctionType``),
-  the import machinery's private modules, ``ctypes``, ``code`` and ``runpy``; and a function
-  that looks up names, such as ``getattr``, handed to other code
-  (``functools.partial(getattr, sock, "sendall")``).
+  the import machinery's private modules, ``ctypes``, ``code`` and ``runpy``; a function that
+  looks up names, such as ``getattr``, handed to other code
+  (``functools.partial(getattr, sock, "sendall")``); and a built-in looked up by a name it
+  can't read, under any of the built-ins' names (``getattr(builtins, name)``,
+  ``__builtins__[name]``, ``vars(builtins)[name]``), since it can be ``__import__`` or
+  ``exec``, or an item of ``globals()`` by such a name, which can be ``__builtins__``.
 
 **Outside the allowlist**, and in a module on it for what its line doesn't name, it also fails
 on:
@@ -94,9 +97,14 @@ request, and the tests fail once it is no longer needed.
 **What it can't see.** This is a tripwire, not a proof. A name built from literals alone counts
 as the name it builds (#235), but it misses an attribute looked up by a name built any other
 way at run time (``getattr(sock, name)``, ``"send%s" % "all"``), unless the lookup reaches into
-the guard, the allowlist or a guarded class. It misses objects found by value other than
-through gc (walking ``vars(x).values()``, ``dir()`` or a container until a socket turns up),
-``pickle``, and native code. Its rule on writes to a descriptor is defense in depth:
+the guard, the allowlist, a guarded class or, since #321, the built-ins or ``globals()``. Even
+by a name it reads, it misses the built-ins, and a module's namespace, reached by a route it
+doesn't read: bound to another name (``b = builtins``), through a method of ``__builtins__`` or
+``globals()`` (``__builtins__.get(name)``), through an ``operator`` lookup applied to them, or
+through ``vars()`` or ``locals()`` at a module's top level, or a function's or a frame's
+globals or built-ins. It misses objects found by value other than through gc (walking
+``vars(x).values()``, ``inspect.getmembers(x)``, ``dir()`` or a container until a socket turns
+up), ``pickle``, and native code. Its rule on writes to a descriptor is defense in depth:
 ``open(fd, "wb")``, ``os.fdopen`` and ``os.dup2`` pass, and bytes written straight into a TLS
 connection's descriptor break its encryption rather than form an IMAP command. What keeps
 sessions read-only is the guard, and the tests that drive every IMAPClient write at it; this
@@ -1138,6 +1146,68 @@ BYPASSES = [
         ],
         id="code-from-bytes",
     ),
+    pytest.param(
+        OUTSIDE,
+        """
+        import builtins, inspect
+        def load(name):
+            getattr(builtins, name)("socket")
+            __builtins__[name]("socket")
+            vars(builtins)[name]("socket")
+            builtins.__dict__[name]("socket")
+            setattr(builtins, name, print)
+            delattr(builtins, name)
+            inspect.getattr_static(builtins, name)("socket")
+        """,
+        [
+            (4, "unreadable", "builtins"),
+            (5, "unreadable", "builtins"),
+            (6, "unreadable", "builtins"),
+            (7, "unreadable", "builtins"),
+            (8, "unreadable", "builtins"),
+            (9, "unreadable", "builtins"),
+            (10, "unreadable", "builtins"),
+        ],
+        id="a-built-in-looked-up-by-a-name-passed-in",
+    ),
+    pytest.param(
+        OUTSIDE,
+        """
+        import builtins as b
+        import os
+        def load(name, names):
+            os.__builtins__[name]("socket")
+            globals()["__builtins__"][name]("socket")
+            b.__getattribute__(name)("socket")
+            object.__getattribute__(b, name)("socket")
+            vars(b).get(name)("socket")
+            b.__dict__.update(names)
+            globals()[name]["__import__"]("socket")
+            globals()[name] = print
+        """,
+        [
+            (5, "unreadable", "builtins"),
+            (6, "unreadable", "builtins"),
+            (7, "unreadable", "builtins"),
+            (8, "unreadable", "builtins"),
+            (9, "unreadable", "builtins"),
+            (10, "unreadable", "builtins"),
+            (11, "unreadable", "globals"),
+            (12, "unreadable", "globals"),
+        ],
+        id="the-built-ins-by-other-names-and-globals-by-a-name-passed-in",
+    ),
+    pytest.param(
+        OUTSIDE,
+        """
+        import builtins
+        getattr(builtins, "__im" + "port__")("socket")
+        vars(builtins)["ex" + "ec"](source)
+        builtins.__dict__.get(f"{'ev'}al")(source)
+        """,
+        [(3, "unreadable", "__import__"), (4, "unreadable", "exec"), (5, "unreadable", "eval")],
+        id="a-built-in-named-by-literals-fails-as-what-it-names",
+    ),
 ]
 
 # Code that must pass: the module it is in, and its source.
@@ -1175,6 +1245,22 @@ ALLOWED = [
         vars(imap_guard)["ALLOWED_" + "COMMANDS"]
         """,
         id="names-built-from-literals-as-their-literals",
+    ),
+    pytest.param(
+        OUTSIDE,
+        """
+        import builtins, inspect, os
+        import builtins as b
+        getattr(builtins, "len")(items)
+        getattr(b, "le" + "n")(items)
+        __builtins__["len"](items)
+        os.__builtins__[f"{'len'}"](items)
+        vars(builtins)["".join(["l", "en"])](items)
+        builtins.__dict__.get("len")(items)
+        inspect.getattr_static(b, "len")
+        globals()["__name__"]
+        """,
+        id="built-ins-by-names-the-scan-reads-as-what-they-name",
     ),
     pytest.param(
         OUTSIDE,

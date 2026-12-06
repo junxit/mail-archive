@@ -1,0 +1,2 @@
+- Added: the I/O tripwire fails a built-in, or an item of `globals()`, looked up by a name it can't read, as in `getattr(builtins, name)` or `__builtins__[name]` (#321)
+- Added: the read-only tripwire fails `inspect.getmembers()` and `getmembers_static()` put to any use, as in `dict(inspect.getmembers(x))[name]` (#321)

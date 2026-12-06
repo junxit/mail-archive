@@ -1088,8 +1088,8 @@ class _Check:
                 self._check_class(node)
             elif isinstance(node, ast.Name | ast.Attribute):
                 self._check_reference(node)
-            elif isinstance(node, ast.Subscript) and self.module.qualified(node) is not None:
-                self._check_reference(node)  # __builtins__["__import__"], globals()["x"]
+            elif isinstance(node, ast.Subscript):
+                self._check_item(node)
         if self.networked:
             self._check_sockets(nodes)
         return self.found
@@ -1252,6 +1252,25 @@ class _Check:
             self._add(node, *found)
         elif isinstance(node, ast.Attribute):
             self._check_attribute(node, canonical)
+
+    def _check_item(self, node: ast.Subscript) -> None:
+        """Check an item, such as one of ``__builtins__`` or ``globals()``.
+
+        An item the scan names, by a key :func:`folded` reads, is checked as that name:
+        ``__builtins__["__import__"]`` as ``__import__``. An item of ``__builtins__`` or
+        ``globals()`` by any other key fails as unreadable, since it can be any built-in,
+        ``__import__`` and ``exec`` among them: ``globals()`` holds ``__builtins__``.
+
+        Args:
+            node: The item.
+        """
+        if self.module.qualified(node) is not None:
+            self._check_reference(node)  # __builtins__["__import__"], globals()["x"]
+        elif folded(node.slice) is None:
+            if self.module._globals(node.value):
+                self._add(node, "unreadable", "globals")
+            elif self._canonical(node.value) == "builtins":
+                self._add(node, "unreadable", "builtins")
 
     def _rule(
         self,
@@ -1482,13 +1501,16 @@ class _Check:
             owner: What the attribute is read from, or None when the lookup doesn't say, as in
                 ``operator.methodcaller("sendall")``.
             key: The attribute's name. One built from literals alone counts as the name it
-                builds; one built from anything else can't be checked, and fails on the guard's
-                module, the allowlist's, and their classes.
+                builds. One built from anything else can't be checked: it fails as guard state
+                on the guard's module, the allowlist's, and their classes, and as unreadable on
+                the built-ins, which hold ``__import__`` and ``exec``.
             context: Whether the attribute is read, assigned or deleted.
         """
         if (attribute := folded(key)) is None:
             if owner is not None and self._protected(owner) and not self._in_the_guard():
                 self._add(where, "guard state", self._owner_name(owner))
+            elif owner is not None and self._canonical(owner) == "builtins":
+                self._add(where, "unreadable", "builtins")
             return
         for part in attribute.split("."):
             # An owner the lookup doesn't name gets a name no import or built-in can have.
