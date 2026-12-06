@@ -146,7 +146,7 @@ from mail_archive.core.vault import (
     retired_accounts,
     vault_lock,
 )
-from mail_archive.core.writes import flags_for_vault
+from mail_archive.core.writes import flags_for_vault, owe_renames, renames_owed
 from mail_archive.credentials import CredentialError, Keychain, get_password
 from mail_archive.demo import (
     DEFAULT_SEED,
@@ -1063,7 +1063,8 @@ def _sync_account(
     """Sync one account and print what happened.
 
     A flag change it finds, such as one made in webmail, renames the vault file of the copy
-    whose flags it is, so the name follows the server's flags (D2, #9).
+    whose flags it is, so the name follows the server's flags (D2, #9); while another command
+    holds the vault, the rename is owed, and a later sync makes it, with any owed before (#420).
 
     After a complete sweep, still holding the account's lock and its session, it links the
     archived mail that only its bytes could place to the server's rows that hold them (#78),
@@ -1155,10 +1156,14 @@ def _rename_for_flags(
     account: str,
     changes: Sequence[tuple[str, int, int, frozenset[str]]],
 ) -> None:
-    """Rename the vault files of the copies whose flags this sync found changed (D2, #9).
+    """Rename the vault files of the copies whose flags this sync found changed, and make the
+    renames owed since the vault was busy, of every account, each to the flags the header cache
+    holds for its message now (D2, #9, #420).
 
-    The bytes never change. While another command holds the vault, or the vault can't be
-    written, the renames wait for a later flag change, and a warning says so.
+    The bytes never change. With no change to rename and none owed, it takes no lock. While
+    another command holds the vault, the changes are noted in the cache as owed, and a warning
+    says the next sync renames them, as does any sync or TUI job that finds the vault free
+    first; nothing waits for its lock. While the vault can't be written, a warning says so.
 
     Args:
         backends: What the run works on.
@@ -1167,9 +1172,11 @@ def _rename_for_flags(
         account: The account id.
         changes: ``(folder, uidvalidity, uid, flags)`` for each message whose flags changed.
     """
-    if not changes or not (vault_root / MARKER).is_file():
+    if not (vault_root / MARKER).is_file():
         return
     try:
+        if not changes and not renames_owed(cache):
+            return
         vault = open_vault(vault_root, check_mounts=backends.check_mounts)
         with (
             vault_lock(backends.data_dir / LOCK_DIR, vault),
@@ -1178,17 +1185,43 @@ def _rename_for_flags(
         ):
             flags_for_vault(vault, vault_db, cache, account, changes)
     except VaultBusy:
-        print(
-            f"mail-archive: warning: {account}: the vault is in use, so its file names wait for "
-            "a later flag change",
-            file=sys.stderr,
-        )
+        if changes:
+            _owe_renames(cache, account, changes)
     except (VaultError, DatabaseError, OSError, sqlite3.Error) as error:
         print(
             f"mail-archive: warning: {account}: couldn't write the flags into its vault file "
             f"names: {safe_line(str(error))}",
             file=sys.stderr,
         )
+
+
+def _owe_renames(
+    cache: sqlite3.Connection,
+    account: str,
+    changes: Sequence[tuple[str, int, int, frozenset[str]]],
+) -> None:
+    """Note the renames that changes this sync read owe while another command holds the vault,
+    and say so: the next sync makes them (#420).
+
+    Args:
+        cache: The header cache.
+        account: The account id.
+        changes: ``(folder, uidvalidity, uid, flags)`` for each message whose flags changed.
+    """
+    try:
+        owe_renames(cache, account, changes)
+    except sqlite3.Error as error:
+        print(
+            f"mail-archive: warning: {account}: couldn't write the flags into its vault file "
+            f"names: {safe_line(str(error))}",
+            file=sys.stderr,
+        )
+        return
+    print(
+        f"mail-archive: warning: {account}: the vault is in use, so the next sync renames its "
+        "vault files for their flags",
+        file=sys.stderr,
+    )
 
 
 def _after_sweep(

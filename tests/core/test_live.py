@@ -330,7 +330,8 @@ def test_a_folder_syncs_flag_changes_go_to_its_hook_before_it_lets_the_lock_go(
     """The flag changes a folder sync reads go to the caller's hook, all at once, on the
     watcher's thread, while it still holds the account's sync lock, and before it reports the
     sync: so that no later sync, which can read a newer change, renames vault files for it first
-    (#400). A sync that changes no flags, as one of new mail, tells it nothing."""
+    (#400). A sync that changes no flags, as one of new mail, tells it so, with none, so that
+    the renames a busy vault left owed are made at the next sync that finds it free (#420)."""
     told: list[tuple[str, list[tuple[str, int, frozenset[str]]], bool, int]] = []
 
     def hook(changes: Sequence[tuple[str, int, int, frozenset[str]]]) -> None:
@@ -342,18 +343,19 @@ def test_a_folder_syncs_flag_changes_go_to_its_hook_before_it_lets_the_lock_go(
         read = [(folder, uid, flags) for folder, _, uid, flags in changes]
         told.append((threading.current_thread().name, read, held, len(events.of(FolderSynced))))
 
+    thread = f"live:{ACCOUNT}"
     with watching(server.connect, tmp_path, flags_changed=hook) as (_, events):
         events.wait_for(Watching)
         server.add_message("INBOX", note(2))
         events.wait_for(FolderSynced, 2)  # As it started, then the new mail.
-        assert told == []
+        assert told == [(thread, [], True, 0), (thread, [], True, 1)]
         with account_lock(tmp_path / LOCK_DIR, ACCOUNT):  # So that one sync reads both.
             server.set_flags("INBOX", 1, {"\\Flagged"})
             server.set_flags("INBOX", 2, {"\\Seen", "\\Answered"})
         events.wait_for(FolderSynced, 3)
-    assert told == [
+    assert told[2:] == [
         (
-            f"live:{ACCOUNT}",
+            thread,
             [("INBOX", 1, {"\\Flagged"}), ("INBOX", 2, {"\\Answered", "\\Seen"})],
             True,
             2,

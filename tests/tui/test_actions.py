@@ -35,6 +35,7 @@ from mail_archive.core.state import Place
 from mail_archive.core.sync import LOCK_DIR, account_lock
 from mail_archive.core.vault import VaultGone, open_vault, vault_lock
 from mail_archive.credentials import CredentialError
+from mail_archive.demo import MIN_SIZE
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui import app as tui_app
 from mail_archive.tui import archiving, syncing
@@ -678,6 +679,33 @@ def test_a_job_that_raises_what_it_didnt_expect_says_why_and_ends() -> None:
     assert isinstance(recorder.messages[-1], JobEnded)
 
 
+def test_what_follows_a_jobs_body_runs_on_its_thread_before_it_ends() -> None:
+    """What follows a job's body, as the renames a busy vault left owed (#420), runs on the
+    job's own thread once the body has ended, however it ended, and before the app is told that
+    the job has ended; what it raises is logged, and the job ends all the same."""
+    recorder = Recorder()
+    ran: list[tuple[str, list[str]]] = []
+
+    def body(reporter: Reporter) -> None:
+        raise ValueError("odd")
+
+    def after(reporter: Reporter) -> None:
+        told = [type(message).__name__ for message in recorder.messages]
+        ran.append((threading.current_thread().name, told))
+        raise OSError("the disk")
+
+    job = Job("write", "Changing mail")
+    thread = threading.Thread(
+        target=partial(run_body, recorder, job, body, after=after),  # type: ignore[arg-type]
+        name="a job's thread",
+    )
+    thread.start()
+    thread.join(10)
+    assert ran == [("a job's thread", ["JobNote"])]  # After the body's note, before the end.
+    assert recorder.notes == [("Changing mail stopped: odd", "error")]
+    assert isinstance(recorder.messages[-1], JobEnded)
+
+
 def test_a_sync_without_a_password_says_why(demo_mailbox: DemoMailbox, tmp_path: Path) -> None:
     """An account whose password can't be had is said, and the next account syncs on."""
     demo = copy_demo(demo_mailbox, tmp_path / "demo")
@@ -700,6 +728,56 @@ def test_a_sync_without_a_password_says_why(demo_mailbox: DemoMailbox, tmp_path:
         "error",
     )
     assert notes_said[1][0].startswith("Synced Work: ") and notes_said[1][1] == "information"
+
+
+def test_a_sync_stopped_as_the_app_quits_owes_the_renames_it_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sync asked to stop, as the app quits, once it has read a flag change of an archived
+    message, owes that rename rather than drop it, since no later sync reads the change again;
+    the end of the next job makes it (#420)."""
+    demo = DemoMailbox(tmp_path / "demo", size=MIN_SIZE, seed=DEMO_SEED)
+    demo.build()
+    config = config_of(demo.backends)
+    (work,) = [account for account in config.accounts if account.id == "work"]
+    with demo.servers["work"].connect() as session:
+        session.examine("INBOX")
+        held = set(session.search_all_uids())
+    with closing(open_vault(demo.vault_root).open_db()) as vault_db:
+        archived = vault_db.execute(
+            "SELECT m.id, m.uid, m.file_name FROM messages m JOIN folders f ON f.id = m.folder_id "
+            "WHERE m.account = 'work' AND f.name = 'INBOX' AND m.uid IS NOT NULL ORDER BY m.uid"
+        ).fetchall()
+    row, uid, name = next(each for each in archived if each[1] in held)
+    demo.servers["work"].set_flags("INBOX", uid, ["\\Seen", "\\Answered"])
+    job = Job("sync", "Syncing")
+    collect = syncing._collect
+
+    def and_stop(changes: list[syncing.FlagChange], *change: object) -> None:
+        collect(changes, *change)  # type: ignore[arg-type]
+        job.stop()  # As the app does as it quits: the sync stops at its next step.
+
+    monkeypatch.setattr(syncing, "_collect", and_stop)
+    recorder = Recorder()
+    syncing.sync(Reporter(recorder, job), demo.backends, config.vault, [work])  # type: ignore[arg-type]
+    assert recorder.notes == [("Sync of Work stopped; what it found is kept.", "warning")]
+
+    def named() -> str:
+        with closing(open_vault(demo.vault_root).open_db()) as vault_db:
+            ((found,),) = vault_db.execute(
+                "SELECT file_name FROM messages WHERE id = ?", (row,)
+            ).fetchall()
+        return found
+
+    def owed() -> int:
+        with closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+            ((count,),) = cache.execute("SELECT count(*) FROM owed_renames").fetchall()
+        return count
+
+    assert (named(), owed()) == (name, 1)
+    later = Reporter(recorder, Job("write", "Changing mail on the server"))  # type: ignore[arg-type]
+    syncing.rename_owed(later, demo.backends, config.vault)
+    assert (named(), owed()) == (name.partition(":")[0] + ":2,RS.eml", 0)
 
 
 # --- The UI thread -------------------------------------------------------------------------------

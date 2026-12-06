@@ -207,8 +207,14 @@ class Reporter:
             logger.debug("a job's %s came after the app stopped", type(message).__name__)
 
 
-def run_body(app: MessagePump, job: Job, body: Callable[[Reporter], None]) -> None:
-    """Run a job's body on the current thread, then tell the app it has ended.
+def run_body(
+    app: MessagePump,
+    job: Job,
+    body: Callable[[Reporter], None],
+    *,
+    after: Callable[[Reporter], None] | None = None,
+) -> None:
+    """Run a job's body on the current thread, then ``after``, then tell the app it has ended.
 
     This is a thread worker's function. Whatever the body raises that it didn't turn into a
     note becomes one, with the reason, never a traceback.
@@ -217,6 +223,9 @@ def run_body(app: MessagePump, job: Job, body: Callable[[Reporter], None]) -> No
         app: The app.
         job: The job.
         body: What it does, given its reporter.
+        after: What to do on the same thread once the body has ended, however it ended, before
+            the app is told, as the app makes the renames a busy vault left owed (#420). It says
+            nothing; what it raises is logged, by its kind alone.
     """
     reporter = Reporter(app, job)
     try:
@@ -227,6 +236,11 @@ def run_body(app: MessagePump, job: Job, body: Callable[[Reporter], None]) -> No
         reason = str(error) or type(error).__name__
         reporter.note(f"{job.words} stopped: {reason}", "error")
     finally:
+        try:
+            if after is not None:
+                after(reporter)
+        except Exception as error:  # The job's own end comes all the same.
+            logger.warning("what follows %s failed: %s", job.kind, type(error).__name__)
         reporter.post(JobEnded(job))
 
 

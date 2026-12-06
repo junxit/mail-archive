@@ -2636,14 +2636,19 @@ class MailArchiveApp(App[None]):
     def start_job(self, job: Job, body: Callable[[Reporter], None]) -> None:
         """Run a job on a thread worker, with its progress in the status bar.
 
+        As its body ends, on the same thread, the job makes the renames of vault files that a
+        busy vault left owed, if the vault is free then (#420): it may be the job that held it,
+        as a write or an archive does. A job asked to stop leaves them to the next.
+
         Args:
             job: The job; none of its kind may be running.
             body: What it does, on the worker's thread, given its reporter.
         """
         self.jobs[job.kind] = job
         self._show_jobs()
+        owed = partial(syncing.rename_owed, backends=self.backends, vault_root=self.config.vault)
         self.run_worker(
-            partial(run_body, self, job, body),
+            partial(run_body, self, job, body, after=owed),
             thread=True,
             name=f"job:{job.kind}",
             group=f"job:{job.kind}",

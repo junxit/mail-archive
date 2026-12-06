@@ -26,9 +26,17 @@ A flag change the sync found, such as one made in webmail, renames the vault fil
 whose flags it is, under the vault's lock, so the name follows the server's flags (D2, #9). The
 bytes never change. So do the flag changes each account's watcher reads (#400): the live updates
 hand it :func:`rename_for_watcher`, which renames as the sync does, on the watcher's thread,
-before it lets the account's lock go. While another command holds the vault the renames are
-logged and dropped: the name waits for a later flag change of that message, since no later sync
-finds this one changed, and ``doctor`` compares no name with its flags.
+before it lets the account's lock go. Each file takes the flags the header cache holds for its
+message as it is renamed, not the flags the sync read (#420).
+
+**Renames owed (#420).** No later sync finds a change the cache holds already, so a rename that
+another command's hold on the vault turned away is noted in the cache as owed
+(:func:`~mail_archive.core.writes.owe_renames`), and logged, rather than dropped; so is one that
+a sync stopped as the app quits had read. Whoever finds the vault free next makes every rename
+owed, of every account, never waiting for its lock: the next sync of any account, its sync job's
+or its watcher's, each of which looks after every folder sync, or the end of any of the app's
+jobs (:func:`rename_owed`), which may be the one that held the vault. Owed renames are kept in
+``cache.db``, so they outlast a quit: the next run's first sync makes them.
 
 Sync reads the server only through the read-only session (D9, invariant 7).
 """
@@ -59,8 +67,8 @@ from mail_archive.core.sync import (
     account_lock,
     sync_account,
 )
-from mail_archive.core.vault import MARKER, VaultBusy, VaultError, open_vault, vault_lock
-from mail_archive.core.writes import flags_for_vault
+from mail_archive.core.vault import MARKER, Renamed, VaultBusy, VaultError, open_vault, vault_lock
+from mail_archive.core.writes import flags_for_vault, owe_renames, renames_owed
 from mail_archive.credentials import CredentialError
 from mail_archive.tui.text import count, one_line
 from mail_archive.tui.work import Reporter
@@ -147,12 +155,22 @@ def sync(
                         progress=_shower(reporter, name),
                         flags_changed=partial(_collect, changes),
                     )
-                    _rename_for_flags(backends, vault_root, cache, account.id, changes)
+                    _rename_for_flags(
+                        backends,
+                        vault_root,
+                        cache,
+                        account.id,
+                        changes,
+                        stopping=partial(_asked_to_stop, reporter),
+                    )
                     if result.swept:
                         found = _after_sweep(
                             reporter, backends, vault_root, cache, name, account.id, session
                         )
             except _Stopped:
+                # What it read is in the cache, so the next sync won't read it again: the
+                # renames it owes wait there, as a busy vault's do (#420).
+                _owe(vault_root, cache, account.id, changes, why="the sync stopped")
                 reporter.note(f"Sync of {name} stopped; what it found is kept.", "warning")
                 return
             except SyncAlreadyRunning:
@@ -247,72 +265,189 @@ def _rename_for_flags(
     cache: sqlite3.Connection,
     account: str,
     changes: Sequence[FlagChange],
+    *,
+    stopping: Callable[[], bool] | None = None,
 ) -> None:
-    """Rename the vault files of the copies whose flags this sync found changed (D2, #9).
+    """Rename the vault files of the copies whose flags this sync found changed, and make the
+    renames owed since the vault was busy, of every account, each to the flags the header cache
+    holds for its message now (D2, #9, #420).
 
     Nothing is said about it: the names follow the flags, which the sync's own summary counts.
-    While another command holds the vault, or the vault can't be written, the renames wait for
-    a later flag change; what is written down of each copy stays as it was either way.
+    With no change to rename and none owed, it takes no lock. While another command holds the
+    vault, the changes are noted as owed, and logged, for whoever finds it free next; nothing
+    waits for its lock. While the vault can't be written, they are logged and left. What is
+    written down of each copy stays as it was either way.
 
     Args:
         backends: What the run works on.
         vault_root: The vault's directory, from the config.
         cache: The header cache.
+        account: The account id of ``changes``.
+        changes: ``(folder, uidvalidity, uid, flags)`` for each message whose flags changed;
+            empty to make only the renames owed.
+        stopping: Says whether to stop between two renames, leaving the rest owed; None never
+            stops.
+    """
+    if not (vault_root / MARKER).is_file():
+        return
+    try:
+        renamed = _renamed(backends, vault_root, cache, account, changes, stopping)
+    except VaultBusy:
+        if changes:
+            _owe(vault_root, cache, account, changes)
+        return
+    except (VaultError, DatabaseError, OSError, sqlite3.Error) as error:
+        logger.warning("couldn't write flags into the vault's file names: %s", error)
+        return
+    if renamed:
+        logger.info("renamed %d vault files for their flags", len(renamed))
+
+
+def _renamed(
+    backends: Backends,
+    vault_root: Path,
+    cache: sqlite3.Connection,
+    account: str,
+    changes: Sequence[FlagChange],
+    stopping: Callable[[], bool] | None,
+) -> tuple[Renamed, ...]:
+    """Take the vault's lock, failing at once if another command holds it, and rename as
+    :func:`_rename_for_flags` says; take nothing when there is nothing to rename.
+
+    Returns:
+        What was renamed.
+
+    Raises:
+        VaultBusy: If another command holds the vault's lock.
+        VaultError: If the vault can't be opened, or is gone.
+        DatabaseError: If ``vault.db`` can't be used.
+        OSError: If a lock or a file can't be reached.
+        sqlite3.Error: If a database can't be read or written.
+    """
+    if not changes and not renames_owed(cache):
+        return ()
+    vault = open_vault(vault_root, check_mounts=backends.check_mounts)
+    with (
+        vault_lock(backends.data_dir / LOCK_DIR, vault),
+        closing(vault.open_db()) as vault_db,
+        attach_vault(cache, vault),
+    ):
+        return flags_for_vault(vault, vault_db, cache, account, changes, stopping=stopping)
+
+
+def _owe(
+    vault_root: Path,
+    cache: sqlite3.Connection,
+    account: str,
+    changes: Sequence[FlagChange],
+    *,
+    why: str = "the vault is in use",
+) -> None:
+    """Note the renames that changes a sync read owe, for whoever finds the vault free next
+    (#420), and log it; a cache that can't be written is logged too, and they are left.
+
+    Args:
+        vault_root: The vault's directory, from the config: with no vault, nothing is owed.
+        cache: The header cache.
         account: The account id.
         changes: ``(folder, uidvalidity, uid, flags)`` for each message whose flags changed.
+        why: Why they aren't made now, for the log.
     """
     if not changes or not (vault_root / MARKER).is_file():
         return
     try:
-        vault = open_vault(vault_root, check_mounts=backends.check_mounts)
-        with (
-            vault_lock(backends.data_dir / LOCK_DIR, vault),
-            closing(vault.open_db()) as vault_db,
-            attach_vault(cache, vault),
-        ):
-            renamed = flags_for_vault(vault, vault_db, cache, account, changes)
-    except VaultBusy:
-        logger.info(
-            "the vault is in use, so the names of %s's vault files wait for a later flag change",
-            account,
-        )
-        return
-    except (VaultError, DatabaseError, OSError, sqlite3.Error) as error:
+        owe_renames(cache, account, changes)
+    except sqlite3.Error as error:
         logger.warning("couldn't write %s's flags into its vault file names: %s", account, error)
         return
-    if renamed:
-        logger.info("renamed %d of %s's vault files for their flags", len(renamed), account)
+    logger.info(
+        "%s, so renaming %s's vault files for their flags waits for the next sync or job that "
+        "finds it free",
+        why,
+        account,
+    )
+
+
+def _asked_to_stop(reporter: Reporter) -> bool:
+    """Say whether a job was asked to stop, for renames to stop between two.
+
+    Args:
+        reporter: The job's reporter.
+
+    Returns:
+        Whether it was.
+    """
+    return reporter.stopping
 
 
 def rename_for_watcher(
     backends: Backends, vault_root: Path, account: str, changes: Sequence[FlagChange]
 ) -> None:
     """Rename the vault files of the copies whose flags a watcher's folder sync found changed,
-    as :func:`sync` renames those its sweep finds (D2, #400): what the live updates hand each
-    :class:`~mail_archive.core.live.AccountWatcher` as ``flags_changed``.
+    as :func:`sync` renames those its sweep finds (D2, #400), and make the renames owed since
+    the vault was busy (#420): what the live updates hand each
+    :class:`~mail_archive.core.live.AccountWatcher` as ``flags_changed``, which it calls after
+    each folder sync, with no changes too.
 
-    The watcher calls it on its own thread (D6), still holding the account's sync lock, so that
-    no later sync, which can read a newer change, renames first. It reads through a connection
-    to the cache of its own, closed after, rather than the watcher's, which lasts as long as
-    the app: attaching the vault leaves a connection's page cache large
-    (:func:`~mail_archive.core.state.attach_vault`). While another command holds the vault,
-    the renames are logged and dropped, as the sync's are, and nothing waits for its lock.
+    The watcher calls it on its own thread (D6), still holding the account's sync lock. It
+    reads through a connection to the cache of its own, closed after, rather than the
+    watcher's, which lasts as long as the app: attaching the vault leaves a connection's page
+    cache large (:func:`~mail_archive.core.state.attach_vault`). While another command holds
+    the vault, the changes are owed, as the sync's are, and nothing waits for its lock.
 
     Args:
         backends: What the run works on.
         vault_root: The vault's directory, from the config.
         account: The account id.
-        changes: ``(folder, uidvalidity, uid, flags)`` for each message whose flags changed.
+        changes: ``(folder, uidvalidity, uid, flags)`` for each message whose flags changed,
+            maybe none.
     """
-    if not changes or not (vault_root / MARKER).is_file():
+    _with_a_cache_of_its_own(backends, vault_root, account, changes)
+
+
+def rename_owed(reporter: Reporter, backends: Backends, vault_root: Path) -> None:
+    """Make the renames owed since the vault was busy, if it is free now (#420): what each of
+    the app's jobs does on its thread as it ends, since it may be the one that held the vault,
+    as a write or an archive does. One asked to stop, as the app quits, leaves them owed, for
+    the next run's first sync.
+
+    Args:
+        reporter: The job's reporter.
+        backends: What the run works on.
+        vault_root: The vault's directory, from the config.
+    """
+    if not reporter.stopping:
+        stopping = partial(_asked_to_stop, reporter)
+        _with_a_cache_of_its_own(backends, vault_root, "", (), stopping=stopping)
+
+
+def _with_a_cache_of_its_own(
+    backends: Backends,
+    vault_root: Path,
+    account: str,
+    changes: Sequence[FlagChange],
+    *,
+    stopping: Callable[[], bool] | None = None,
+) -> None:
+    """Rename as :func:`_rename_for_flags` does, through a connection to the header cache of
+    its own, closed after; with no vault, opening nothing.
+
+    Args:
+        backends: What the run works on.
+        vault_root: The vault's directory, from the config.
+        account: The account id of ``changes``.
+        changes: ``(folder, uidvalidity, uid, flags)`` for each message whose flags changed.
+        stopping: Says whether to stop between two renames; None never stops.
+    """
+    if not (vault_root / MARKER).is_file():
         return
     try:
         cache = connect_database(backends.data_dir / CACHE_FILE, CACHE)
     except (DatabaseError, sqlite3.Error) as error:
-        logger.warning("couldn't write %s's flags into its vault file names: %s", account, error)
+        logger.warning("couldn't write flags into the vault's file names: %s", error)
         return
     with closing(cache):
-        _rename_for_flags(backends, vault_root, cache, account, changes)
+        _rename_for_flags(backends, vault_root, cache, account, changes, stopping=stopping)
 
 
 def _after_sweep(

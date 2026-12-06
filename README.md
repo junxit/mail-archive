@@ -636,6 +636,11 @@ from there.
   once an hour.
 - **One at a time.** Only one sync of an account runs at once, across the TUI and the command
   line. A second one says a sync is already running and stops.
+- **Vault file names follow the flags.** While the server has an archived message, a flag
+  change a sync finds, such as one made in webmail, renames the message's vault file to match;
+  its bytes never change. If another command is using the vault just then, as an archive does
+  while it runs, sync says so and notes the rename in the header cache; the next sync makes it,
+  as does the TUI as any of its own jobs ends, after a restart too.
 - **Complete sweeps.** A message can only ever show as "only copy" after a complete sweep of its
   account: every folder synced without an error in one run, Trash and Junk included. A failed
   folder, Ctrl-C, or `--folder` never completes one. If such a sync finds mail gone from a folder,

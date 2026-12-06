@@ -33,10 +33,12 @@ from mail_archive.core.imap import (
 from mail_archive.core.logs import LOG_FILE
 from mail_archive.core.models import FolderInfo, IdentityRow
 from mail_archive.core.sync import LOCK_DIR, account_lock
+from mail_archive.core.vault import MAILDIR, open_vault, vault_lock
 from mail_archive.credentials import store_password
 from mail_archive.demo.fake_server import FakeImapServer, FakeImapSession
 from tests.core.test_sync import LONE_SURROGATE, Doctored, plain_server, unstorable_subject
 from tests.messages import INVOICE, PLAIN, note
+from tests.test_cli_archive import cur_files, vault_root
 from tests.test_config import write_config
 
 WHEN = datetime(2026, 9, 24, 7, 30, tzinfo=UTC)
@@ -376,6 +378,42 @@ def test_a_concurrent_sync_of_the_account_exits_at_once(
     assert "a sync of account 'work' is already running" in capsys.readouterr().err
     assert len(server.calls) == 0  # It never connected.
     assert main(["sync", "--account", "work"]) == 0  # Free again.
+
+
+def test_a_sync_owes_the_renames_a_held_vault_turns_away_and_the_next_sync_makes_them(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """While another command holds the vault, as an archive does for its whole run, sync writes
+    a flag change made in webmail into the cache, leaves the vault file's name, and says that
+    the next sync renames it, waiting for nothing; the next one does, though it reads no
+    change, and the bytes stay as they were (D2, #420)."""
+    write_config(WORK)
+    servers["work"] = server = plain_server()
+    server.add_message("INBOX", PLAIN, internal_date=WHEN)
+    assert main(["sync"]) == 0
+    assert main(["archive", "--account", "work"]) == 0
+    unread = "work/INBOX/cur/1700000001-1:2,.eml"
+    assert cur_files() == [unread]
+    server.set_flags("INBOX", 1, {"\\Seen", "\\Flagged"})
+    capsys.readouterr()
+    with vault_lock(data_dir() / LOCK_DIR, open_vault(vault_root())):
+        assert main(["sync"]) == 0
+    captured = capsys.readouterr()
+    assert "  INBOX: 1 changed" in captured.out.splitlines()
+    assert captured.err == (
+        "mail-archive: warning: work: the vault is in use, so the next sync renames its vault "
+        "files for their flags\n"
+    )
+    assert cur_files() == [unread]
+    assert cache_rows("SELECT count(*) FROM owed_renames") == [(1,)]
+
+    assert main(["sync"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out.splitlines()[-1] == "Synced work: 5 folders, nothing changed."
+    assert captured.err == ""
+    assert cur_files() == ["work/INBOX/cur/1700000001-1:2,FS.eml"]
+    assert (vault_root() / MAILDIR / cur_files()[0]).read_bytes() == PLAIN
+    assert cache_rows("SELECT count(*) FROM owed_renames") == [(0,)]
 
 
 def test_interrupting_a_sync_exits_130_and_keeps_the_cache_consistent(
