@@ -9,12 +9,11 @@ or a changed password ends it. A refusal that a write's own login meets is recor
 once, as a sync's is, so the automatic syncs don't log in with that password either. No frame
 that a write's failed login keeps holds the password (D16).
 
-A write logs in before it holds the vault's lock or makes the vault (#320): while it waits for
-another login's answer, a command that needs the vault, such as a restore from the vault bin,
-isn't turned away as busy; a refusal met as it logs in makes nothing, not even the vault a ``#``
-makes; a vault held as it starts stops it before its login, as before; and one taken once its
-turn has come stops it, with its session logged out. The writable opener takes the password it
-is handed, and reads none of its own.
+A write's login doesn't wait for another login's answer under the vault's lock (#320): the write
+lets the lock go to wait, so a command that needs the vault meanwhile, such as a restore from
+the vault bin, isn't turned away as busy; a vault found busy stops the write with no session
+left open; and with no vault yet, a ``#`` logs in first, so a refusal met as it logs in makes no
+vault. The writable opener takes the password it is handed, and reads none of its own.
 
 Each test builds a small demo of its own, and stands in for reading passwords and logging in,
 the writes' logins among them, with tests/tui/test_live.py's
@@ -50,7 +49,7 @@ from mail_archive.core.listing import Row
 from mail_archive.core.logins import REREAD_AFTER, LoginRefused, RefusedLogins
 from mail_archive.core.state import MessageState, Place
 from mail_archive.core.sync import LOCK_DIR
-from mail_archive.core.vault import open_vault, vault_lock
+from mail_archive.core.vault import VaultBusy, open_vault, vault_lock
 from mail_archive.core.writes import MoveFolder, Undoable, UndoStack
 from mail_archive.demo import MIN_SIZE
 from mail_archive.demo.fake_server import FakeWritableImapSession
@@ -659,10 +658,10 @@ async def test_a_vault_found_busy_stops_a_write_and_leaves_no_session_open(
     demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch, when: str
 ) -> None:
     """U on a message of work's, while another command holds the vault, changes nothing and
-    says the vault is busy, as ever, leaving no session open. Held as U starts, the vault stops
-    it before its login, which isn't made. Taken while U's login waits for its turn, behind a
-    login of work's that set off just after U asked, it stops U once its turn has come and its
-    login has gone, and U's session logs out (#320)."""
+    says the vault is busy, as ever, with no login made and no session left open: whether the
+    vault was held as U started, or taken while U waited for the answer of a login of work's
+    that set off just after U asked, which U's own, under the lock, didn't wait for: U let the
+    lock go to wait, and found it taken as its turn came (#320)."""
     logins, gate = Logins(demo), Gate()
     logins.hold = gate.hold
     opened: list[WritableSession] = []
@@ -679,7 +678,6 @@ async def test_a_vault_found_busy_stops_a_write_and_leaves_no_session_open(
     held: list[threading.Thread] = []
     if when == "as its turn comes":
         after_asking(monkeypatch, lambda: held.append(set_off(app, gate)))
-    server = demo.servers["work"]
     lock_dir, vault = demo.backends.data_dir / LOCK_DIR, open_vault(demo.vault_root)
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot)
@@ -702,21 +700,27 @@ async def test_a_vault_found_busy_stops_a_write_and_leaves_no_session_open(
             await until(lambda: not held[0].is_alive(), "the held login")
         assert f"Can't change it yet: {BUSY}" in said.texts, said.texts
         assert server_flags(demo, folder, uid) == before and len(app.undo_stack) == 0
-        if when == "as U starts":
-            assert logins.writes("work") == [] and opened == []  # No login made for nothing.
-        else:
-            assert logins.writes("work") == [TAKEN]  # Its turn came, and its login went.
-            (session,) = opened
-            assert isinstance(session, FakeWritableImapSession)
-            assert server.calls.count("logout", session=session.number) == 1  # None left open.
+        assert logins.writes("work") == [] and opened == []  # No login made, so none left open.
 
 
+#: Where a write's wait for another login's answer is, by whether the write holds the vault's
+#: lock: a move, which holds none, waits as it logs in; a flag change's login, under the lock,
+#: doesn't wait, but has the write let the lock go and wait as it asks again (#320).
+WAITS = {
+    False: {"_attempt", "_try", "_log_in", "log_in", "_take_turn"},
+    True: {"_attempt", "refuses", "_await_answer"},
+}
+
+
+@pytest.mark.parametrize("vault", [False, True], ids=["holding no lock", "under the lock"])
 def test_no_frame_of_a_writes_wait_for_its_turn_holds_the_password(
-    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch, vault: bool
 ) -> None:
-    """A write's login that gave up waiting for its turn, behind a login of work's that set off
-    just after the write asked and that its server holds, leaves the password, and its digest,
-    in no frame that its traceback keeps, from the write's job down to the wait (D16, #320)."""
+    """A write that gave up waiting for the answer of a login of work's, which set off just
+    after the write asked and which its server holds, leaves the password, and its digest, in no
+    frame that its traceback keeps, from the write's job down to the wait: the login's own wait
+    for its turn, for a write that holds no lock; or, for one whose login under the vault's lock
+    didn't wait, the wait as it asked again, with the lock let go (D16, #320)."""
     logins, gate = Logins(demo), Gate()
     logins.hold = gate.hold
     app = app_on(demo, backends=logins.backends())
@@ -730,14 +734,14 @@ def test_no_frame_of_a_writes_wait_for_its_turn_holds_the_password(
 
     try:
         with pytest.raises(ImapConnectionError, match="another login in 0.2 seconds") as error:
-            writing._attempt(app.backends, app.config, app.logins, work, write, vault=True)
+            writing._attempt(app.backends, app.config, app.logins, work, write, vault=vault)
     finally:
         gate.opened.set()
     held[0].join(10)
     here = inspect.currentframe()  # This test's own, whose locals hold the password to look for.
     frames = [frame for frame in frames_of(error.value) if frame is not here]
     names = {frame.f_code.co_name for frame in frames}
-    assert {"_attempt", "_log_in", "log_in", "_take_turn"} <= names
+    assert WAITS[vault] <= names, names
     shown = candidates(app.logins.refused, TAKEN)
     for frame in frames:
         for name, value in frame.f_locals.items():
@@ -776,6 +780,41 @@ def test_a_refusal_met_as_a_delete_logs_in_leaves_no_vault_made(
     ]
     assert sent == ([] if met == "passed over" else [REFUSED])
     assert not config.vault.exists()
+
+
+def test_a_delete_that_finds_the_vault_it_made_busy_logs_out(
+    demo: DemoMailbox, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no vault yet, # logs in first, as there is no lock to hold, then makes the vault and
+    takes its lock: found busy then, as by another command that made the vault meanwhile, it
+    moves nothing, says the vault is busy, as ever, and its session logs out, sending nothing
+    else, so that none is left open (#320)."""
+    server = demo.servers["work"]
+    opened: list[WritableSession] = []
+
+    def opener(account: Account, *, password: str) -> WritableSession:
+        session = server.connect_writable()
+        opened.append(session)
+        return session
+
+    def held(*args: object) -> NoReturn:  # As another command holds the vault it just made.
+        raise VaultBusy("another mail-archive command is using the vault")
+
+    monkeypatch.setattr(writing, "vault_lock", held)
+    backends = dataclasses.replace(
+        demo.backends, open_writable_session=opener, read_password=lambda account: TAKEN
+    )
+    config = dataclasses.replace(config_of(demo.backends), vault=tmp_path / "no vault yet")
+    (work,) = [one for one in config.accounts if one.id == "work"]
+    trash = MoveFolder("Trash", special_use="\\Trash")
+    recorder, reporter = body()
+    change = writing.Change(work, server_only(), target=trash)
+    writing.delete(reporter, backends, config, UndoStack(), change, logins=Words())
+    assert recorder.notes == [(f"Can't delete it yet: {BUSY}", "warning")]
+    (session,) = opened
+    assert isinstance(session, FakeWritableImapSession)
+    calls = [call.method for call in server.calls.matching(session=session.number)]
+    assert calls == ["logout"], calls  # Logged out, with nothing else sent.
 
 
 def test_the_writable_openers_take_only_the_password_they_are_handed(
