@@ -14,7 +14,15 @@ from mail_archive.core import bin as vault_bin
 from mail_archive.core.imap import ImapSession
 from mail_archive.core.vault import BIN, MAILDIR, open_vault
 from mail_archive.demo.fake_server import FakeImapServer
-from tests.core.test_bin import Crash, crash, cut_short, left_as_it_is, on_disk, out_of_sight
+from tests.core.test_bin import (
+    Crash,
+    crash,
+    cut_short,
+    fail,
+    left_as_it_is,
+    on_disk,
+    out_of_sight,
+)
 from tests.messages import crlf, note
 from tests.test_config import write_config
 
@@ -83,6 +91,29 @@ def cut_short_purge(monkeypatch: pytest.MonkeyPatch, entry: vault_bin.Entry) -> 
             vault_bin.purge(vault, vault_db, older_than=timedelta(0))
     assert {each.id: each.state for each in held()}[entry.id] == vault_bin.PURGING
     assert (vault_root() / entry.location).is_file()
+
+
+def purge_unflushed(monkeypatch: pytest.MonkeyPatch, *options: str) -> int:
+    """Run ``bin purge`` with the flush after each delete failing, as on a failing disk: each
+    entry it reaches has its file deleted, and is left mid-purge (#201).
+
+    Args:
+        monkeypatch: Where the flush is made to fail, for this run only.
+        *options: The command's options, such as ``--older-than 0``.
+
+    Returns:
+        Its exit code.
+    """
+    with monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "full_fsync", fail)  # _delete()'s, after its delete.
+        return main(["bin", "purge", *options])
+
+
+#: What ``bin purge`` says of an entry whose delete it couldn't flush, after its id and place.
+UNFLUSHED = (
+    "its file was deleted, but flushing its directory failed (the flush failed), so the delete "
+    "may not last until it is flushed; the next bin command finishes the purge"
+)
 
 
 def test_bin_list_says_when_the_bin_is_empty(
@@ -161,19 +192,29 @@ def test_bin_restore_puts_an_entry_back(
     assert main(["doctor"]) == 0
 
 
-def test_bin_list_says_an_entry_was_being_purged_when_mail_archive_stopped(
-    monkeypatch: pytest.MonkeyPatch, work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("left_by", ["a crash", "a failed flush"])
+def test_bin_list_says_an_entry_was_left_mid_purge(
+    left_by: str,
+    monkeypatch: pytest.MonkeyPatch,
+    work: FakeImapServer,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """An entry a crash left mid-purge says that, not that it was being moved, and the listing
-    settles nothing (#147)."""
+    settles nothing (#147). So does one a purge whose delete couldn't be flushed left so, and
+    neither says mail-archive stopped, which it didn't for a failed flush (#284, acceptance
+    criterion 1)."""
     (entry,) = remove(timedelta(days=40))
-    cut_short_purge(monkeypatch, entry)
+    if left_by == "a crash":
+        cut_short_purge(monkeypatch, entry)
+    else:
+        assert purge_unflushed(monkeypatch) == 2
     capsys.readouterr()
 
     assert main(["bin", "list"]) == 0
 
-    lines = capsys.readouterr().out.splitlines()
-    assert lines[1].endswith(", being purged when mail-archive stopped")
+    out = capsys.readouterr().out
+    assert out.splitlines()[1].endswith(", left mid-purge")
+    assert "stopped" not in out
     assert [each.state for each in held()] == [vault_bin.PURGING]
 
 
@@ -379,6 +420,82 @@ def test_bin_purge_exits_2_when_an_entry_cant_be_deleted(
     assert [each.id for each in held()] == [entry.id]
 
 
+def test_bin_purge_says_what_a_delete_it_couldnt_flush_did_and_the_next_one_finishes_it(
+    monkeypatch: pytest.MonkeyPatch, work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A purge whose delete can't be flushed, as on a failing disk, names the entry apart from
+    one it couldn't delete: its file was deleted, the delete may not last until its directory is
+    flushed, and the next bin command finishes the purge; it exits 2. The next bin purge says it
+    finished that purge, and that nothing else was due (#284, acceptance criteria 2 and 3)."""
+    (entry,) = remove(timedelta(days=40))
+    capsys.readouterr()
+
+    assert purge_unflushed(monkeypatch) == 2
+
+    assert capsys.readouterr().out.splitlines() == [
+        f"  couldn't finish purging entry {entry.id}, {entry.location}: {UNFLUSHED}"
+    ]
+    assert [each.state for each in held()] == [vault_bin.PURGING]
+    assert not (vault_root() / entry.location).exists()
+
+    assert main(["bin", "purge"]) == 0
+
+    assert capsys.readouterr().out.splitlines() == [
+        f"  entry {entry.id}'s purge had been cut short after its file was deleted, and this "
+        "purge finished it",
+        "Nothing else to purge: the vault bin holds nothing removed 30 days ago or more.",
+    ]
+    assert held() == []
+
+
+@pytest.mark.parametrize("which", ["another", "its own"])
+def test_bin_restore_says_which_purge_its_recovery_finished(
+    which: str,
+    monkeypatch: pytest.MonkeyPatch,
+    work: FakeImapServer,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """After a purge whose delete couldn't be flushed, ``bin restore`` of another entry puts it
+    back and says it finished that purge; ``bin restore`` of the entry itself says it finished
+    its purge, so there is nothing to put back (#284, acceptance criterion 3)."""
+    old, other = remove(timedelta(days=40), timedelta(days=1))
+    assert purge_unflushed(monkeypatch) == 2
+    capsys.readouterr()
+
+    if which == "another":
+        assert main(["bin", "restore", str(other.id)]) == 0
+        assert capsys.readouterr().out == (
+            f"Restored entry {other.id} to {other.path}.\n"
+            f"  entry {old.id}'s purge had been cut short after its file was deleted, and this "
+            "restore finished it\n"
+        )
+    else:
+        assert main(["bin", "restore", str(old.id)]) == 1
+        assert capsys.readouterr().err == (
+            f"mail-archive: error: entry {old.id}'s purge had been cut short after its file was "
+            "deleted, so this finished purging it, and there is nothing to put back\n"
+        )
+    assert old.id not in {each.id for each in held()}
+
+
+def test_bin_purge_never_says_a_file_it_deleted_was_held_back_whole(
+    monkeypatch: pytest.MonkeyPatch, work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An entry held back from a purge a crash cut short, due now, whose delete this purge can't
+    flush: it is named once, as a purge this couldn't finish, its file deleted, and not as held
+    back whole rather than deleted (#284)."""
+    (old,) = remove(timedelta(days=40))
+    cut_short_purge(monkeypatch, old)
+    capsys.readouterr()
+
+    assert purge_unflushed(monkeypatch) == 2
+
+    assert capsys.readouterr().out.splitlines() == [
+        f"  couldn't finish purging entry {old.id}, {old.location}: {UNFLUSHED}"
+    ]
+    assert [(each.state, each.purge_cut_short) for each in held()] == [(vault_bin.PURGING, True)]
+
+
 def test_bin_purge_takes_a_number_of_days(capsys: pytest.CaptureFixture[str]) -> None:
     """Anything but a whole number of days is a usage error."""
     for wrong in ("-1", "1.5", "a week", "36501"):
@@ -416,7 +533,7 @@ def test_doctor_lists_the_bin_apart_from_the_vault(
     )
 
 
-@pytest.mark.parametrize("file", ["whole", "gone"])
+@pytest.mark.parametrize("file", ["whole", "gone", "unflushed"])
 def test_doctor_says_an_entry_was_being_purged_and_what_settles_it(
     file: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -426,9 +543,13 @@ def test_doctor_says_an_entry_was_being_purged_and_what_settles_it(
     """doctor names what a crash left mid-purge as that, and says what the next bin command
     does with it: holds it back while its file is whole, rather than finishing the move (#147),
     and ends the purge once its file has gone, as when the purge was cut short after its delete
-    (#218). Neither is a problem of the bin's (acceptance criterion 5)."""
+    (#218), or its delete couldn't be flushed, in words that don't say mail-archive stopped
+    (#284). None is a problem of the bin's (acceptance criterion 5)."""
     (entry,) = remove(timedelta(days=1))
-    cut_short_purge(monkeypatch, entry)
+    if file == "unflushed":  # A purge of the whole bin whose delete couldn't be flushed.
+        assert purge_unflushed(monkeypatch, "--older-than", "0") == 2
+    else:
+        cut_short_purge(monkeypatch, entry)
     if file == "gone":  # Cut short just after the delete, before its flush.
         (vault_root() / entry.location).unlink()
     capsys.readouterr()
@@ -438,8 +559,7 @@ def test_doctor_says_an_entry_was_being_purged_and_what_settles_it(
     does = "holds it back, its file whole" if file == "whole" else "ends the purge, its file gone"
     lines = capsys.readouterr().out.splitlines()
     assert (
-        f"  being purged when mail-archive stopped: entry {entry.id}, {entry.location}; the "
-        f"next bin command {does}"
+        f"  left mid-purge: entry {entry.id}, {entry.location}; the next bin command {does}"
     ) in lines
     assert lines[-1] == "No problems found."
     assert [each.state for each in held()] == [vault_bin.PURGING]
@@ -461,8 +581,8 @@ def test_doctor_says_on_one_line_that_an_entrys_purge_was_cut_short_twice(
 
     out = capsys.readouterr().out.splitlines()
     assert (
-        f"  being purged when mail-archive stopped, held back when its purge was cut short: "
-        f"entry {old.id}, {old.location}; the next bin command holds it back, its file whole"
+        f"  left mid-purge, held back when its purge was cut short: entry {old.id}, "
+        f"{old.location}; the next bin command holds it back, its file whole"
     ) in out
     assert sum("cut short" in line for line in out) == 1
     assert out[-1] == "No problems found."

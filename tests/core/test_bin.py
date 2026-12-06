@@ -782,7 +782,7 @@ def test_the_next_purge_names_a_held_back_entry_and_not_an_unstarted_one(
 
     assert [each.id for each in report.held_back] == [cut.id]
     assert [each.id for each in report.purged] == [cut.id, unstarted.id]
-    assert report.failed == [] and report.left == 0
+    assert (report.failed, report.unflushed, report.finished, report.left) == ([], [], [], 0)
     assert vault_bin.entries(vault_db) == []
     assert not (vault.root / BIN / str(cut.id)).exists()
 
@@ -1789,17 +1789,19 @@ def test_a_purge_whose_delete_cant_be_flushed_is_left_for_the_next_bin_operation
     vault_db: sqlite3.Connection,
 ) -> None:
     """A purge whose flush fails after its delete doesn't hold the entry again as if its file
-    were whole. It names the entry as one it couldn't purge, with the flush's reason, and leaves
-    it purging, as a crash just after the delete would: check() lists it for the next bin
-    operation to settle, and counts no problem. That operation, whichever it is, ends the purge
-    once the directory flushes, and deletes nothing (acceptance criterion 3)."""
+    were whole. It names the entry as one whose delete it couldn't flush, with the flush's
+    reason, apart from those it couldn't delete (#284), and leaves it purging, as a crash just
+    after the delete would: check() lists it for the next bin operation to settle, and counts no
+    problem. That operation, whichever it is, ends the purge once the directory flushes, and
+    deletes nothing; a purge names it as one it finished (acceptance criterion 3)."""
     first, second = message_rows(vault_db)[:2]
     entry = vault_bin.remove(vault, vault_db, first, now=NOW - RETENTION)
     with monkeypatch.context() as patch:
         patch.setattr(vault_bin, "full_fsync", fail)  # _delete()'s, after its delete.
         report = vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW)
 
-    assert (report.purged, report.failed) == ([], [(entry, "the flush failed")])
+    assert (report.purged, report.failed) == ([], [])
+    assert report.unflushed == [(entry, "the flush failed")]
     (left,) = vault_bin.entries(vault_db)
     assert (left.state, place(vault, left.id, left.path)) == (PURGING, "neither")
     found = vault_bin.check(vault, vault_db)
@@ -1809,7 +1811,8 @@ def test_a_purge_whose_delete_cant_be_flushed_is_left_for_the_next_bin_operation
     with flushes(vault, vault_db) as made, monkeypatch.context() as patch:
         patch.setattr(vault_bin.os, "unlink", crash)  # The one delete call: a tripwire.
         if then == "purge":
-            assert vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW).purged == []
+            again = vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW)
+            assert (again.purged, again.finished) == ([], [left])
         elif then == "removal":
             vault_bin.remove(vault, vault_db, second, now=NOW)
         else:
@@ -1821,6 +1824,132 @@ def test_a_purge_whose_delete_cant_be_flushed_is_left_for_the_next_bin_operation
     assert vault_bin.entry(vault_db, left.id) is None
     assert not (vault.root / BIN / str(left.id)).exists()
     assert mail_files(vault) == census  # A removal moves its file; nothing was deleted.
+
+
+def unflushed_purge(
+    monkeypatch: pytest.MonkeyPatch,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    message_row: int,
+) -> vault_bin.Entry:
+    """Remove a row's file, due, and purge it with the flush after its delete failing, as on a
+    failing disk: its file is deleted, and its entry left purging (#201).
+
+    Returns:
+        Its entry, as the purge left it.
+    """
+    vault_bin.remove(vault, vault_db, message_row, now=NOW - RETENTION)
+    with monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "full_fsync", fail)  # _delete()'s, after its delete.
+        report = vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW)
+    (cut,) = [each for each in vault_bin.entries(vault_db) if each.message_row == message_row]
+    assert [each.id for each, _ in report.unflushed] == [cut.id]
+    assert (cut.state, place(vault, cut.id, cut.path)) == (PURGING, "neither")
+    return cut
+
+
+def cut_after_the_delete(
+    cut: str,
+    monkeypatch: pytest.MonkeyPatch,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    message_row: int,
+) -> vault_bin.Entry:
+    """Leave the purge of a row's file, due, cut short after its delete: by a crash just after
+    it ("crash"), or by the flush after it failing ("unflushed").
+
+    Returns:
+        Its entry, as the purge left it.
+    """
+    if cut == "crash":
+        return cut_short_after_the_delete(monkeypatch, vault, vault_db, message_row)
+    return unflushed_purge(monkeypatch, vault, vault_db, message_row)
+
+
+@pytest.mark.parametrize("then", ["purge", "restore"])
+@pytest.mark.parametrize("cut", ["crash", "unflushed"])
+def test_the_bin_operation_that_finishes_a_purge_cut_short_after_its_delete_names_it(
+    cut: str,
+    then: str,
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A purge cut short after its delete, by a crash or by a flush that failed: the purge, or
+    the restore of another entry, whose recovery finishes it names it as a purge it finished,
+    not as one it held back, and no bin operation after that names it again (#284, acceptance
+    criterion 3)."""
+    first, second = message_rows(vault_db)[:2]
+    kept = vault_bin.remove(vault, vault_db, second, now=NOW)  # Held, and not due.
+    left = cut_after_the_delete(cut, monkeypatch, vault, vault_db, first)
+
+    if then == "purge":
+        report = vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW)
+        assert not (report.purged or report.held_back or report.failed or report.unflushed)
+        finished = report.finished
+    else:
+        restored = vault_bin.restore(vault, vault_db, kept.id)
+        assert not restored.held_back
+        finished = list(restored.finished)
+
+    assert finished == [left]
+    assert vault_bin.entry(vault_db, left.id) is None
+    assert not (vault.root / BIN / str(left.id)).exists()
+    assert vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW).finished == []
+
+
+def test_a_purge_held_back_whole_is_never_said_to_be_finished(
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A purge a crash cut short before its delete is held back, its file whole, by the restore
+    of another entry, and named by the next purge as #180 names it, held back: neither says it
+    finished that purge (#284, acceptance criterion 4)."""
+    first, second = message_rows(vault_db)[:2]
+    other = vault_bin.remove(vault, vault_db, second, now=NOW)
+    cut = cut_short_purge(monkeypatch, vault, vault_db, first, age=timedelta(days=1))
+
+    restored = vault_bin.restore(vault, vault_db, other.id)
+    report = vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW)
+
+    assert (restored.held_back, restored.finished) == (False, ())
+    assert ([each.id for each in report.held_back], report.finished) == ([cut.id], [])
+    (held,) = vault_bin.entries(vault_db)
+    assert (held.state, held.purge_cut_short) == (HELD, True)
+    assert (vault.root / held.location).is_file()
+
+
+@pytest.mark.parametrize(
+    ("cut", "step"), [("crash", "end purge"), ("unflushed", "end purge"), ("whole", "hold back")]
+)
+def test_recovery_logs_that_a_purge_was_cut_short_not_that_a_crash_left_it(
+    cut: str,
+    step: str,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """The line recovery logs as it settles a purge says the purge was cut short, and what it
+    did, whether a crash or a flush that failed left the entry so, not that a crash did (#284,
+    acceptance criterion 3)."""
+    row = message_rows(vault_db)[0]
+    if cut == "whole":
+        left = cut_short_purge(monkeypatch, vault, vault_db, row)
+    else:
+        left = cut_after_the_delete(cut, monkeypatch, vault, vault_db, row)
+
+    with caplog.at_level("INFO", logger=vault_bin.__name__):
+        assert vault_bin.recover(vault, vault_db) == [left]
+
+    assert f"Settled vault bin entry {left.id}, whose purge was cut short: {step}" in (
+        caplog.messages
+    )
+    assert not any("crash" in message for message in caplog.messages)
 
 
 @pytest.mark.parametrize("folder", ["missing", "a-file"])
@@ -1887,7 +2016,7 @@ def test_ending_what_a_delete_left_deletes_nothing_in_the_vault(
         vault_bin.remove(vault, vault_db, first, now=NOW - RETENTION)
         with monkeypatch.context() as patch:
             patch.setattr(vault_bin, "full_fsync", fail)  # _delete()'s, after its delete.
-            assert vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW).failed
+            assert vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW).unflushed
         (settling,) = [each for each in vault_bin.entries(vault_db) if each.state == PURGING]
     before = mail_files(vault)
 
@@ -2957,7 +3086,8 @@ def test_restore_refuses_an_entry_that_cant_be_looked_at_and_says_why(
     """restore() refuses an entry its recovery left because its place can't be looked at, and
     changes nothing: the refusal says what the crash cut short, and that the entry can't be
     looked at. A purge's file was in the bin alone, so its refusal speaks of no other place,
-    and calls it being purged, not moved (#149, and #174's review)."""
+    and says it was left mid-purge, not moved (#149, and #174's review); and that its place
+    can't be looked at or flushed, as a purge whose flush keeps failing is left too (#284)."""
     row = message_rows(vault_db)[0]
     if state == PURGING:
         cut = cut_short_purge(monkeypatch, vault, vault_db, row)
@@ -2972,7 +3102,7 @@ def test_restore_refuses_an_entry_that_cant_be_looked_at_and_says_why(
 
     said = vault_bin.STATE_WORDS[state]
     where = (
-        "its file in the bin can't be looked at"
+        "its place in the bin can't be looked at or flushed"
         if state == PURGING
         else "its file is in neither place or both, or can't be looked at"
     )
@@ -2982,6 +3112,31 @@ def test_restore_refuses_an_entry_that_cant_be_looked_at_and_says_why(
     assert vault_bin.entries(vault_db) == [cut]
     assert mail_files(vault) == census
     assert rows(vault_db, "SELECT * FROM messages") == before
+
+
+def test_restore_refuses_an_entry_whose_purge_still_cant_be_flushed_and_says_why(
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A purge whose delete couldn't be flushed, whose directory still can't be: the recovery
+    restore() runs first leaves it purging, and restore() refuses it, changing nothing, in words
+    that say it was left mid-purge and its place can't be flushed, not that mail-archive stopped
+    (#284)."""
+    cut = unflushed_purge(monkeypatch, vault, vault_db, message_rows(vault_db)[0])
+    census = mail_files(vault)
+
+    with monkeypatch.context() as patch, pytest.raises(BinError) as refused_so:
+        patch.setattr(vault_bin, "fsync_directory", fail)  # Recovery's, before it ends the purge.
+        vault_bin.restore(vault, vault_db, cut.id)
+
+    assert str(refused_so.value) == (
+        f"entry {cut.id} was left mid-purge, and its place in the bin can't be looked at or "
+        "flushed: see mail-archive doctor"
+    )
+    assert vault_bin.entries(vault_db) == [cut]
+    assert mail_files(vault) == census
 
 
 # --- What the next bin operation does with each entry (#218) ---------------------------------

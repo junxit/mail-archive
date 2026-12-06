@@ -59,7 +59,12 @@ next start.
 that holds an entry back while its file is whole rather than deleting it
 (:func:`mail_archive.core.bin.recover`). Each note says how many files that was, so a purge the
 user's last session was cut short in isn't passed over in silence (#147): those a restore or a
-removal held back too, since the entry's row says so (#180).
+removal held back too, since the entry's row says so (#180). A purge whose delete can't be
+flushed leaves its entry mid-purge too, its file gone (#201): its note says the file was deleted,
+that the delete may not last until its directory is flushed, and that the next vault bin
+operation finishes the purge. Whichever job's recovery finishes a purge cut short after its
+delete, by a crash or by such a flush, says so in its note, naming the entry: a purge, a restore
+and a removal (:func:`mail_archive.core.bin.finished_purges`, #284).
 """
 
 import logging
@@ -210,12 +215,20 @@ class _Changed(Exception):
         changed: How many of its messages' plans changed.
         finished: The entries of its own files whose cut-short move the recovery the job ran
             first finished (#147): they wait in the vault bin all the same.
+        purges_finished: The entries whose purge, cut short after its delete, that recovery
+            finished (#284).
     """
 
-    def __init__(self, changed: int, finished: list[vault_bin.Entry]) -> None:
+    def __init__(
+        self,
+        changed: int,
+        finished: list[vault_bin.Entry],
+        purges_finished: Sequence[vault_bin.Entry] = (),
+    ) -> None:
         super().__init__(f"{changed} plans changed")
         self.changed = changed
         self.finished = finished
+        self.purges_finished = purges_finished
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,6 +265,8 @@ class _Done:
             before they would move, had changed since its question; empty when it didn't.
         left: The files it didn't try, once it stopped.
         stopped: Whether it stopped because its job was asked to, between messages.
+        purges_finished: The entries whose purge, cut short after its delete by a crash or by
+            a flush that failed, the recovery the job ran first finished (#284).
     """
 
     removed: list[tuple[VaultFile, vault_bin.Entry]] = field(default_factory=list)
@@ -260,6 +275,7 @@ class _Done:
     changed: list[VaultFile] = field(default_factory=list)
     left: list[VaultFile] = field(default_factory=list)
     stopped: bool = False
+    purges_finished: Sequence[vault_bin.Entry] = ()
 
     @property
     def partway(self) -> bool:
@@ -308,11 +324,14 @@ def remove(
             "warning",
         )
     except _Changed as changed:
-        reporter.note(_changed(changed, removal), "warning")
+        finished = _purges_finished(changed.purges_finished)
+        reporter.note(_and(_changed(changed, removal), finished), "warning")
     except (BinError, VaultError, OSError, DatabaseError, sqlite3.Error) as error:
         reporter.note(f"{_CANT_MANY if many else _CANT} {_why(error)}", "error")
     else:
-        reporter.note(*_said(done, removal))
+        # The recovery its job ran first may have finished purges cut short too (#284).
+        said, severity = _said(done, removal)
+        reporter.note(_and(said, _purges_finished(done.purges_finished)), severity)
 
 
 def _why(error: Exception) -> str:
@@ -333,6 +352,21 @@ def _why(error: Exception) -> str:
     # Only the kind in the log: what it says could quote mail (D16).
     logger.warning("A file's move to the vault bin stopped: %s", type(error).__name__)
     return str(error) or type(error).__name__
+
+
+def _and(said: str, more: str) -> str:
+    """Add sentences to a note, after a full stop, which a note that ends in why may lack.
+
+    Args:
+        said: The note.
+        more: The sentences, each beginning with a space, or nothing.
+
+    Returns:
+        The note, with them.
+    """
+    if not more:
+        return said
+    return f"{said}{more}" if said.endswith(".") else f"{said}.{more}"
 
 
 def _changed(changed: _Changed, removal: Removal | Removals) -> str:
@@ -619,13 +653,16 @@ def _remove(
         # Settle first what a crash or an error left mid-move, so that the plans are read again
         # with each file where it is: a twin whose removal that finishes keeps nothing.
         settled = vault_bin.recover(vault, vault_db)
+        purges = vault_bin.finished_purges(vault_db, settled)  # Said whatever the job does (#284).
         now = plan_removals(cache, [key for key, _ in asked], vault.root)
         finished = _finished(vault_db, settled, [file for _, plan in asked for file in plan.files])
         gone = {file.row for file, _ in finished}
         changed = sum(_differs(now[key], plan, gone) for key, plan in asked)
         if changed:
-            raise _Changed(changed, [entry for _, entry in finished])
-        return _move(_Mover(vault, vault_db, cache, stop), asked, now, finished)
+            raise _Changed(changed, [entry for _, entry in finished], purges)
+        done = _move(_Mover(vault, vault_db, cache, stop), asked, now, finished)
+        done.purges_finished = purges
+        return done
 
 
 def _differs(now: RemovalPlan | None, asked: RemovalPlan, gone: set[int]) -> bool:
@@ -1131,9 +1168,11 @@ def restore(reporter: Reporter, backends: Backends, config: Config, item: BinIte
             if restored.held_back
             else ""
         )
+        # And the purges cut short after their deletes that the recovery finished (#284).
         reporter.note(
             f"Back in your vault: {subject(item.subject)}. Entry {entry.id} left the vault bin, "
             f"and its file is at {restored.entry.path} again.{held_back}"
+            f"{_purges_finished(restored.finished)}"
         )
 
 
@@ -1153,7 +1192,9 @@ def _held_back(report: vault_bin.PurgeReport) -> str:
     whichever bin operation held its file back (#180).
 
     A file held back so that was due is purged by this purge too: it is said to be one of the
-    files purged, and not also to be held back, so no file is named twice (#149).
+    files purged, and not also to be held back, so no file is named twice (#149). One whose
+    delete this purge couldn't flush isn't whole any more, and the note of the deletes it
+    couldn't flush names it (:func:`_unflushed`, #284).
 
     Args:
         report: What the purge did.
@@ -1162,8 +1203,9 @@ def _held_back(report: vault_bin.PurgeReport) -> str:
         The sentences to add to its note, each beginning with a space, or nothing at all.
     """
     purged = {entry.id for entry in report.purged}
+    deleted = purged | {entry.id for entry, _ in report.unflushed}
     taken = sum(1 for entry in report.held_back if entry.id in purged)
-    kept = len(report.held_back) - taken
+    kept = sum(1 for entry in report.held_back if entry.id not in deleted)
     said = ""
     if taken:
         said += (
@@ -1178,6 +1220,57 @@ def _held_back(report: vault_bin.PurgeReport) -> str:
     return said
 
 
+def _purges_finished(entries: Sequence[vault_bin.Entry]) -> str:
+    """Say which purges cut short after their deletes, by a crash or by a flush that failed, the
+    recovery a vault bin job ran first finished, if it finished any (#284).
+
+    Args:
+        entries: Their entries, as :func:`mail_archive.core.bin.finished_purges` gives them.
+
+    Returns:
+        The sentence to add to the job's note, beginning with a space, or nothing at all.
+    """
+    if not entries:
+        return ""
+    if len(entries) == 1:
+        return (
+            f" The purge of vault bin entry {entries[0].id}, cut short after its file was "
+            "deleted, has been finished."
+        )
+    return (
+        f" The purges of vault bin entries {_ids([entry.id for entry in entries])}, cut short "
+        "after their files were deleted, have been finished."
+    )
+
+
+def _unflushed(report: vault_bin.PurgeReport) -> str | None:
+    """Say what a purge did of the deletes it couldn't flush, if it made any (#201, #284): the
+    files were deleted, but the deletes may not last until their directories are flushed, and
+    the next vault bin operation finishes the purge. They don't stay, to be tried again, as files
+    it couldn't delete do.
+
+    Args:
+        report: What the purge did.
+
+    Returns:
+        The note, or None.
+    """
+    if not report.unflushed:
+        return None
+    entry, why = report.unflushed[0]
+    if len(report.unflushed) == 1:
+        return (
+            f"Deleted 1 file from the vault bin, {entry.location}, but flushing its directory "
+            f"failed ({why}), so the delete may not last until it is flushed; the next vault bin "
+            "operation finishes the purge."
+        )
+    return (
+        f"Deleted {len(report.unflushed):,} files from the vault bin, such as {entry.location}, "
+        f"but flushing their directories failed ({why}), so the deletes may not last until they "
+        "are flushed; the next vault bin operation finishes the purge."
+    )
+
+
 def purge(reporter: Reporter, backends: Backends, config: Config, *, everything: bool) -> None:
     """Delete the vault bin's entries that are due, or every one of them, once confirmed: a
     job's body.
@@ -1186,7 +1279,8 @@ def purge(reporter: Reporter, backends: Backends, config: Config, *, everything:
     deletes only below ``.bin/`` (D9, invariant 5), through
     :func:`mail_archive.core.bin.purge`; what else can delete is in the module docstring. Every
     error it can expect becomes a notification that gives the reason, and a purge that an
-    earlier run was cut short in says so (#147).
+    earlier run was cut short in says so (#147), as do deletes it couldn't flush, and purges cut
+    short after their deletes that its recovery finished (#284).
 
     Args:
         reporter: The job's reporter; its job's event asks the purge to start no other entry,
@@ -1216,7 +1310,9 @@ def purge(reporter: Reporter, backends: Backends, config: Config, *, everything:
     stayed = (
         f" {count(report.left, 'file')} stay, to be purged another time." if report.left else ""
     )
-    back = _held_back(report)
+    # What the recovery it ran first found of purges cut short: those it held back, whole, and
+    # those it finished, their files gone (#147, #180, #284).
+    back, finished = _held_back(report), _purges_finished(report.finished)
     if report.purged:
         which = (
             "the whole bin"
@@ -1225,22 +1321,31 @@ def purge(reporter: Reporter, backends: Backends, config: Config, *, everything:
         )
         reporter.note(
             f"Purged {count(len(report.purged), 'file')} from the vault bin, "
-            f"{size(report.bytes)}: {which}. They are gone for good.{stayed}{back}"
+            f"{size(report.bytes)}: {which}. They are gone for good.{stayed}{back}{finished}"
         )
     elif report.left:
         reporter.note(
-            f"Nothing was purged: the purge was stopped before its first file.{stayed}{back}",
+            f"Nothing was purged: the purge was stopped before its first file.{stayed}{back}"
+            f"{finished}",
             "warning",
         )
-    elif not report.failed:
+    elif not report.failed and not report.unflushed:
         # Nothing was due: the screen asks only once something is, so the bin has changed since
-        # it read it.
+        # it read it, as when the recovery finished a purge the screen counted (#284).
         held = (
             "holds nothing a purge can take"
             if everything
             else f"holds nothing that has waited {count(days, 'day')}"
         )
-        reporter.note(f"Nothing was purged: the vault bin {held}.{back}")
+        nothing = (
+            f"{finished.lstrip()} Nothing else was purged" if finished else "Nothing was purged"
+        )
+        reporter.note(f"{nothing}: the vault bin {held}.{back}")
+    elif back or finished:  # Said on their own, beside the notes of what it couldn't do.
+        reporter.note(f"{back}{finished}".lstrip())
+    unflushed = _unflushed(report)
+    if unflushed is not None:
+        reporter.note(unflushed, "warning")
     if report.failed:
         entry, why = report.failed[0]
         reporter.note(
@@ -1298,14 +1403,20 @@ def purge_at_start(reporter: Reporter, backends: Backends, config: Config) -> No
     except (BinError, VaultError, OSError, DatabaseError, sqlite3.Error) as error:
         reporter.note(f"The vault bin wasn't purged: {error}", "warning")
         return
+    back, finished = _held_back(report), _purges_finished(report.finished)
     if report.purged:
         files = count(len(report.purged), "file")
         reporter.note(
             f"Purged {files} from the vault bin, {size(report.bytes)}: removed from your vault "
-            f"{count(config.bin_retention_days, 'day')} ago or more.{_held_back(report)}"
+            f"{count(config.bin_retention_days, 'day')} ago or more.{back}{finished}"
         )
-    elif report.held_back:  # Nothing was due: the held-back files wait until they are (#147).
-        reporter.note(_held_back(report).lstrip())
+    elif back or finished:
+        # Nothing was due: the held-back files wait until they are (#147), and the purges its
+        # recovery finished are said all the same (#284).
+        reporter.note(f"{back}{finished}".lstrip())
+    unflushed = _unflushed(report)
+    if unflushed is not None:
+        reporter.note(unflushed, "warning")
     if report.failed:
         entry, why = report.failed[0]
         reporter.note(

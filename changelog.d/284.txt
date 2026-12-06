@@ -1,0 +1,4 @@
+- Changed: `bin list`, the bin screen, `doctor` and a refused restore say an entry was "left mid-purge", not that mail-archive stopped (#284)
+- Fixed: a purge whose delete can't be flushed says the file was deleted and the next bin command finishes the purge, not that it stays to be tried (#284)
+- Added: `bin purge`, `bin restore`, and the TUI's purge, restore and `R` name each purge cut short after its delete that they finish (#284)
+- Changed: recovery logs that a move, restore or purge was cut short, and what it did, rather than that a crash left it (#284)

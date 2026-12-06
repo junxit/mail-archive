@@ -34,7 +34,7 @@ from mail_archive.tui.removing import Removal, last_copy
 from mail_archive.tui.screens.removal import ConfirmLastCopy, ConfirmRemoval
 from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.work import Job, Reporter
-from tests.core.test_bin import Crash, crash
+from tests.core.test_bin import Crash, crash, fail
 from tests.core.test_removal import rewrite, twin_of
 from tests.tui.helpers import SIZE, app_on, config_of, screen_text, settle
 from tests.tui.test_actions import Recorder, notes, until
@@ -1012,6 +1012,85 @@ async def test_the_next_purge_names_a_cut_short_purge_that_r_held_back(
     assert purged.endswith(
         "1 of the files purged had been left in the bin by a purge that was cut short."
     )
+    assert entries(demo_mailbox) == []
+
+
+def unflushed_purge(demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch) -> list[vault_bin.Entry]:
+    """Purge the whole bin with the flush after each delete failing, as on a failing disk: each
+    entry's file is deleted, and the entry left mid-purge (#201).
+
+    Returns:
+        The entries so left.
+    """
+    vault = open_vault(demo.vault_root)
+    with closing(vault.open_db()) as vault_db, monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "full_fsync", fail)  # _delete()'s, after its delete.
+        report = vault_bin.purge(vault, vault_db, older_than=timedelta(0))
+    return [entry for entry, _ in report.unflushed]
+
+
+async def test_r_says_which_purge_its_recovery_finished(
+    no_purge_at_start: None, demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A purge whose delete couldn't be flushed left an entry mid-purge, its file gone: ``R`` on
+    another message finishes that purge as its job starts, and its note says so after what it
+    removed (#284)."""
+    removed_elsewhere(demo_mailbox, work_rows(demo_mailbox, Place.IN_VAULT)[0])
+    (left,) = unflushed_purge(demo_mailbox, monkeypatch)
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await to_vault_row(pilot, app)
+        said = await removal_said(pilot, app, "the removal")
+    assert said.startswith("Removed from your vault: ")
+    assert said.endswith(
+        "puts it back. The purge of vault bin entry "
+        f"{left.id}, cut short after its file was deleted, has been finished."
+    )
+    assert left.id not in {each.id for each in entries(demo_mailbox)}
+
+
+def test_the_purge_at_start_says_a_delete_it_couldnt_flush_and_the_next_start_finishes_it(
+    demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The purge as the app starts, whose delete can't be flushed, says the file was deleted,
+    that the delete may not last until its directory is flushed, and that the next vault bin
+    operation finishes the purge; the purge at the next start says it finished it (#284)."""
+    vault = open_vault(demo_mailbox.vault_root)
+    with closing(vault.open_db()) as vault_db:
+        (row,) = vault_db.execute("SELECT id FROM messages ORDER BY id LIMIT 1").fetchone()
+        entry = vault_bin.remove(vault, vault_db, row, now=datetime.now(UTC) - timedelta(days=40))
+    config = config_of(demo_mailbox.backends)
+    starts = [Recorder(), Recorder()]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "full_fsync", fail)  # _delete()'s, after its delete.
+        removing.purge_at_start(
+            Reporter(starts[0], Job("bin-purge", "Purging the vault bin")),  # type: ignore[arg-type]
+            demo_mailbox.backends,
+            config,
+        )
+    removing.purge_at_start(
+        Reporter(starts[1], Job("bin-purge", "Purging the vault bin")),  # type: ignore[arg-type]
+        demo_mailbox.backends,
+        config,
+    )
+
+    assert starts[0].notes == [
+        (
+            f"Deleted 1 file from the vault bin, {entry.location}, but flushing its directory "
+            "failed (the flush failed), so the delete may not last until it is flushed; the next "
+            "vault bin operation finishes the purge.",
+            "warning",
+        )
+    ]
+    assert starts[1].notes == [
+        (
+            f"The purge of vault bin entry {entry.id}, cut short after its file was deleted, has "
+            "been finished.",
+            "information",
+        )
+    ]
     assert entries(demo_mailbox) == []
 
 
