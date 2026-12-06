@@ -35,7 +35,7 @@ from mail_archive.tui.widgets.reader import ReaderPane
 from mail_archive.tui.widgets.sidebar import ScopeSwitch, Sidebar
 from mail_archive.tui.widgets.status_bar import StatusBar
 from tests.conftest import copy_demo, write_fstab
-from tests.tui.helpers import NOW, SIZE, add_keys, app_on, config_of, screen_text, settle
+from tests.tui.helpers import NOW, SIZE, add_keys, app_on, screen_text, settle
 
 #: Control characters a subject or name could carry, none of which may reach the terminal:
 #: C0 but tab and newline, DEL, C1, and the bidirectional controls U+202A to U+202E and U+2066
@@ -511,7 +511,7 @@ async def test_a_row_the_local_zone_dates_9999_12_31_is_drawn_with_that_day(
             cache.execute(
                 "UPDATE server_messages SET internal_date = ? WHERE id = ?", (last, first.id)
             )
-    app = MailArchiveApp(demo.backends, config_of(demo.backends), now=lambda: NOW, tz=None)
+    app = app_on(demo, tz=None)
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot)
         messages = app.query_one(MessageList)
