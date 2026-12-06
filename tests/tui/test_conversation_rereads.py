@@ -10,7 +10,8 @@ takes what it gives: the message is fetched from the server once, and opened onc
 
 The tests run on tests/tui/test_conversations.py's made mailbox, a conversation of 50 messages
 only on the fake server, whose fetches they count; each holds a fetch at the server, so that
-the read again lands while it is under way.
+the read again lands while it is under way, and the read mark's test holds the write's STORE
+too, until it has seen the row unread.
 """
 
 import dataclasses
@@ -40,20 +41,23 @@ def opened(reader: ReaderPane) -> list[Loaded]:
     return [one for one in results if isinstance(one, Loaded)]
 
 
-def held_fetch(server: FakeImapServer, nth: int) -> tuple[threading.Event, threading.Event]:
-    """Hold the nth whole message the server sends from now on, as the reader fetches one, once
-    the server has taken the command, until the test lets it go.
+def held_call(
+    server: FakeImapServer, name: str, nth: int = 1
+) -> tuple[threading.Event, threading.Event]:
+    """Hold the nth call of a name the server is sent from now on, once it has taken the call,
+    until the test lets it go: ``fetch_messages``, a whole message the reader fetches, or
+    ``store_flags``, a write's ``STORE``.
 
     Returns:
-        An event set once the fetch is held, and the one that lets it go.
+        An event set once the call is held, and the one that lets it go.
     """
     reached, released = threading.Event(), threading.Event()
 
     def hold() -> None:  # Longer than the test waits, so that its own wait says so.
         reached.set()
-        assert released.wait(60), "the test never let the fetch go"
+        assert released.wait(60), f"the test never let {name} go"
 
-    server.before("fetch_messages", hold, nth=nth)
+    server.before(name, hold, nth=nth)
     return reached, released
 
 
@@ -94,7 +98,7 @@ async def test_a_read_again_while_a_fetch_is_held_takes_that_fetch(
     is fetched once all the same, and its card shows it; so is every other message (#270)."""
     server = garden_server()
     app = app_of(made_backends(tmp_path / "garden", server))
-    reached, released = held_fetch(server, 3)  # The current message's, then the next two.
+    reached, released = held_call(server, "fetch_messages", 3)  # The current one's, next two.
     async with app.run_test(size=SIZE) as pilot:
         reader = app.query_one(ReaderPane)
         try:
@@ -124,11 +128,16 @@ async def test_an_unread_conversation_fetches_each_message_once_though_its_read_
     marks it read (D21), and the end of the write reads the conversation again, and the list
     announces the row afresh, now read: each starts the opening again while the next message's
     fetch is held at the server. Each message is fetched once all the same, and the current one
-    is marked read once (#270)."""
+    is marked read once (#270).
+
+    The write's STORE is held at the server too, until the test has seen the row unread: the
+    write waits for nothing of the fetch held, and the row reads as read once it ends, so a
+    test that looked only after a slow wake-up would see the row read already."""
     server = garden_server()
     app = app_of(made_backends(tmp_path / "garden", server))
     app.config = dataclasses.replace(app.config, mark_read_on_open=True)
-    reached, released = held_fetch(server, 2)  # The next one's, after the current one's.
+    reached, released = held_call(server, "fetch_messages", 2)  # The next after the current.
+    marking, marked = held_call(server, "store_flags")  # The current one's read mark.
     reread, rereads = app._reread_conversation, []
 
     def counted() -> None:
@@ -144,8 +153,10 @@ async def test_an_unread_conversation_fetches_each_message_once_though_its_read_
         reader = app.query_one(ReaderPane)
         try:
             await until(reached.is_set, "the second fetch, held at the server")
+            await until(marking.is_set, "the read mark, held at the server")
             first, current = reader.row, reader.current
             assert first is not None and first.unread and current is not None
+            marked.set()  # The write ends, and the row reads as read.
             await until(lambda: writing.KIND not in app.jobs and bool(stored()), "the read mark")
             await until(lambda: any(rereads), "the conversation read again")
             await until(lambda: reader.row is not first, "the row announced afresh")
@@ -153,6 +164,7 @@ async def test_an_unread_conversation_fetches_each_message_once_though_its_read_
             assert not reader.row.unread and reader.current is not None
             assert (reader.current.kind, reader.current.id) == (current.kind, current.id)
         finally:
+            marked.set()
             released.set()
         await until(lambda: len(opened(reader)) == LENGTH, "every message opened", seconds=30)
         await until(lambda: not app.jobs, "the jobs")
