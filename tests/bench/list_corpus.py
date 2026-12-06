@@ -24,8 +24,8 @@ with a new ``cache.db`` (D8), made once two in three archived messages have left
 header cache has no row of those, so their copies are threaded through their own rows of
 ``bodies`` (#103), by the X-GM-THRID ``vault.db`` records (#157), once indexing has read them.
 Their bodies are the documents the first corpus's indexing read, as indexing the same files
-again would read them. Both are 50,000 messages, half the folder's, so that CI's bench job
-builds the two in less time than the folder alone (#230).
+again would read them. Both are 20,000 messages (:data:`GMAIL_SIZE`), a fifth of the folder's,
+which keeps CI's bench job within its limit (#230).
 
 Each is a run's whole world, like the demo's: a config file naming the vault and the account, an
 app data dir with the cache, and the vault, in one directory.
@@ -71,8 +71,11 @@ SIZE = 100_000
 GMAIL_ACCOUNT = "personal"
 ALL_MAIL = "[Gmail]/All Mail"
 
-#: How many messages All Mail holds in the Gmail corpora, in the All scope.
-GMAIL_SIZE = 50_000
+#: How many messages All Mail holds in the Gmail corpora, in the All scope: a fifth of the
+#: folder's, so that CI's bench job keeps about a minute in hand of its 20-minute limit on the
+#: slowest runners it has met (#230). A page walks an index by date, so it costs about the same
+#: at any size; a jump and a count read past every row before them, a fifth as many as there.
+GMAIL_SIZE = 20_000
 
 #: Of every six archived messages, how many have left Gmail: in the Gmail corpus, one, as in the
 #: folder; by the time ``cache.db`` is new, four.

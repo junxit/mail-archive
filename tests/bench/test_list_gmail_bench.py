@@ -6,7 +6,7 @@ of mail gone from Gmail are threaded through their own rows of ``bodies`` (#103)
 X-GM-THRID ``vault.db`` records for them (#157).
 
 CI's bench job runs them (``uv run pytest -m bench``), over the corpora that
-:func:`tests.bench.list_corpus.build_gmail_corpora` builds: a Gmail account's All Mail of 50,000
+:func:`tests.bench.list_corpus.build_gmail_corpora` builds: a Gmail account's All Mail of 20,000
 generated messages, synced, partly archived and partly gone from Gmail, with the header cache
 sync kept, and the same mail and vault with a new one.
 
@@ -243,7 +243,7 @@ def line(name: str, runs: list[float]) -> str:
 def test_the_gmail_corpora_list_every_state_and_thread_copies_with_a_new_cache_db(
     built: Built, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The timings cover what a Gmail view reads. All Mail lists 50,000 rows in the All scope:
+    """The timings cover what a Gmail view reads. All Mail lists 20,000 rows in the All scope:
     server only, in the vault, and only copy; and each view has copies. With the new cache.db,
     the header cache has no row of two in three copies, whose messages have left Gmail, and each
     is threaded through its own row of bodies into its X-GM-THRID's conversation (#157): each
