@@ -114,9 +114,10 @@ OBJECTS_SHARE = 0.80
 #: How long each of the bench's processes of its own may run, in seconds, before it is killed
 #: and the bench fails saying so (:func:`~tests.bench.tooling.run_apart`). The two took 5.3 to
 #: 12.9 s together in the same 276 bench jobs, the most on slow runners, whose bench jobs ran
-#: up to 1,135 s of their 20 minutes; in #274's five, each ran 3.4 to 6.1 s, so 30 s is about 5
-#: times that. One that hangs fails the bench within half a minute, so that what run_apart() says
-#: still prints before the job's limit, rather than after run_apart()'s 600 s (#274).
+#: up to 1,135 s of the 1,200 s they then had; in #274's five, each ran 3.4 to 6.1 s, so 30 s
+#: is about 5 times that. One that hangs fails the bench within half a minute, so that what
+#: run_apart() says still prints before the job's limit, rather than after run_apart()'s 600 s
+#: (#274).
 PROCESS_TIMEOUT = 30.0
 
 #: How much memory may grow while 50 conversations open and close: the list's bound.
