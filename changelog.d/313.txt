@@ -1,0 +1,1 @@
+- Fixed: the bin screen's empty-bin tests and the reader's `o` test read their words as one line, wherever a temporary path's length wraps it (#313)

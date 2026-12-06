@@ -29,7 +29,15 @@ from mail_archive.tui.text import size
 from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.work import Job, Reporter
 from tests.core.test_bin import Crash, crash, fail, out_of_sight
-from tests.tui.helpers import NARROW_SIZE, SIZE, app_on, config_of, screen_text, settle
+from tests.tui.helpers import (
+    NARROW_SIZE,
+    SIZE,
+    app_on,
+    config_of,
+    screen_text,
+    settle,
+    unwrapped,
+)
 from tests.tui.test_actions import Recorder, notes, until
 from tests.tui.test_removal import entries, to_row, to_scope
 
@@ -98,6 +106,12 @@ def tripwires(demo: DemoMailbox, entry: vault_bin.Entry) -> tuple[Path, Path]:
 def text(app: MailArchiveApp) -> str:
     """What the screen shows, as one string."""
     return "\n".join(screen_text(app))
+
+
+def total(app: MailArchiveApp) -> str:
+    """What the bin screen shows as its total, as one line: for an empty bin it names the bin's
+    directory, whose length moves where the line wraps (#313)."""
+    return unwrapped(app, app.screen.query_one("#bin-total"))
 
 
 async def open_bin(pilot: Pilot[None], app: MailArchiveApp) -> BinScreen:
@@ -211,7 +225,7 @@ async def test_the_bin_screen_says_when_the_bin_is_empty(demo_mailbox: DemoMailb
         await settle(pilot)
         screen = await open_bin(pilot, app)
         assert screen.contents.items == ()
-        assert "is empty" in text(app)
+        assert "is empty" in total(app)
         await pilot.press("escape")
         await settle(pilot)
         assert not isinstance(app.screen, BinScreen)
@@ -778,7 +792,7 @@ async def test_purging_the_whole_bin_deletes_every_entry(demo_mailbox: DemoMailb
         await worked(pilot, app)
         assert isinstance(app.screen, BinScreen)
         assert app.screen.contents.items == ()
-        assert "is empty" in text(app)
+        assert "is empty" in total(app)
         assert any(note.startswith("Purged 2 files from the vault bin") for note in notes(app))
     assert entries(demo_mailbox) == []
     for entry in (due, young):

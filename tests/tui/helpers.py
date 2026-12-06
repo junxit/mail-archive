@@ -8,6 +8,7 @@ from weakref import WeakKeyDictionary
 
 from textual.notifications import Notification, Notifications
 from textual.pilot import Pilot
+from textual.widget import Widget
 
 from mail_archive.backends import Backends
 from mail_archive.config import Config, load_config
@@ -157,3 +158,20 @@ def screen_text(app: MailArchiveApp) -> list[str]:
     """Read what the screen shows, line by line, without styles."""
     strips = app.screen._compositor.render_strips()
     return ["".join(segment.text for segment in strip) for strip in strips]
+
+
+def unwrapped(app: MailArchiveApp, widget: Widget) -> str:
+    """Read what the screen shows of a widget, without styles, as one line: its rows in view,
+    each cut to the widget's content, joined with a space, each run of blanks made one.
+
+    So words the widget wraps read as they were written, wherever the wrap falls, as when a
+    temporary path's length moves it (#313). A word too long for a row, such as a long path, is
+    cut where the row ends, and reads with a space there.
+    """
+    screen = app.screen
+    region = widget.content_region.intersection(screen.find_widget(widget).clip)
+    strips = screen._compositor.render_strips()[region.y : region.bottom]
+    rows = [
+        "".join(segment.text for segment in strip.crop(region.x, region.right)) for strip in strips
+    ]
+    return " ".join(" ".join(rows).split())

@@ -34,7 +34,7 @@ from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.widgets.reader import Loaded, ReaderPane
 from tests.conftest import copy_demo
 from tests.messages import crlf
-from tests.tui.helpers import SIZE, app_on, screen_text, settle
+from tests.tui.helpers import SIZE, app_on, screen_text, settle, unwrapped
 from tests.tui.test_actions import until
 from tests.tui.test_app import CONTROLS
 
@@ -354,7 +354,8 @@ async def test_o_saves_an_attachment_to_downloads_and_never_over_a_file(
         await pilot.press("enter")
         await settle(pilot)
         assert isinstance(app.screen, SaveAttachment)  # Refused, and still asking.
-        assert "is there already" in "\n".join(screen_text(app))
+        # Read as one line: the refusal names the file's full path first (#313).
+        assert "is there already" in unwrapped(app, dialog.query_one("#save-error"))
         await pilot.press("escape")
         await settle(pilot)
     assert first.read_bytes() == data
