@@ -20,6 +20,16 @@ the cache, as the sweep left it, and syncs the folder only when they differ. A q
 costs the watcher only the ``EXAMINE`` that ``IDLE`` needs: no ``LIST``, and no ``STATUS`` beyond
 the sweep's one per folder (D15).
 
+**Flags into the vault's names (#400).** The watcher is often the first to read a flag change in
+its folder: one made in webmail, or on Gmail the ``\\Flagged`` that a move into Starred leaves to
+the next sync. Once a sync has written a change into the cache, no later sync finds it changed,
+so the vault file of the copy is renamed for it then, or waits for a later change of the
+message's flags. A caller that hands the watcher ``flags_changed`` is told, after each folder
+sync, of the flag changes the sync read, while the watcher still holds the account's sync lock,
+as the TUI's sync job renames those a sweep reads before it lets the lock go (D2, docs/PLAN.md
+§5.5 step 8a): so no later sync, which can read a newer change of the same message, renames
+first. The TUI renames the files with it; this module doesn't know the vault.
+
 **Timing.** An ``IDLE`` is re-issued every :data:`IDLE_SECONDS`, 29 minutes, as RFC 2177 asks,
 since a server may log out a client that has been idle for 30. A connection that drops, or can't
 be made, is tried again after a wait that doubles from :data:`FIRST_BACKOFF` up to
@@ -59,10 +69,11 @@ passwords come from isn't core's to know, so the errors that say one can't be ha
 caller's to name, as ``no_password``.
 
 **Locking.** The watcher's folder sync holds the account's sync lock
-(:func:`~mail_archive.core.sync.account_lock`), and yields to any other sync that holds it, in
-this process or another: it tries again :data:`RETRY_SECONDS` later, in ``IDLE`` meanwhile. A
-sweep that borrows the connection takes the lock once it has the connection, so neither waits
-on the other while holding what the other needs.
+(:func:`~mail_archive.core.sync.account_lock`) until ``flags_changed`` has been told what it
+read, and yields to any other sync that holds it, in this process or another: it tries again
+:data:`RETRY_SECONDS` later, in ``IDLE`` meanwhile. A sweep that borrows the connection takes
+the lock once it has the connection, so neither waits on the other while holding what the
+other needs.
 
 **Only copy.** A folder sync that finds mail gone leaves the account dirty, so "only copy"
 isn't shown until the next complete sweep (D9, invariant 3). Its event says so
@@ -94,9 +105,10 @@ Typical usage example, on a thread of the caller's:
 import logging
 import sqlite3
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from mail_archive.core.db import CACHE, CACHE_FILE
@@ -139,6 +151,15 @@ MAX_BACKOFF = 300.0
 #: login against the account, and each try reads the password, which a ``password_cmd`` may
 #: prompt for.
 UNAVAILABLE_BACKOFF = 30.0
+
+#: One message whose flags a folder sync changed, as sync's ``flags_changed`` tells it
+#: (:data:`~mail_archive.core.sync.FlagsChanged`): the folder as the server lists it, its
+#: UIDVALIDITY, the message's UID, and its flags now.
+type FlagChange = tuple[str, int, int, frozenset[str]]
+
+#: Told by a watcher of the flag changes one of its folder syncs read, in the order sync told
+#: them, with the account's sync lock still held (#400).
+type FlagChanges = Callable[[Sequence[FlagChange]], object]
 
 logger = logging.getLogger(__name__)
 
@@ -265,8 +286,8 @@ class AccountWatcher:
     """One account's background connection: in ``IDLE`` while no sweep borrows it.
 
     :meth:`run` is the body of the watcher's own thread; :meth:`lend`, :meth:`login_worked` and
-    :meth:`stop` may be called from any other thread. Every event goes to ``report``, on the
-    watcher's thread.
+    :meth:`stop` may be called from any other thread. Every event goes to ``report``, and each
+    folder sync's flag changes to ``flags_changed`` (#400), on the watcher's thread.
 
     Attributes:
         account: The account id.
@@ -281,6 +302,7 @@ class AccountWatcher:
         *,
         no_password: tuple[type[Exception], ...] = (),
         login_stop: LoginStop | None = None,
+        flags_changed: FlagChanges | None = None,
         idle_seconds: float = IDLE_SECONDS,
         retry_seconds: float = RETRY_SECONDS,
         first_backoff: float = FIRST_BACKOFF,
@@ -307,6 +329,15 @@ class AccountWatcher:
                 :meth:`~mail_archive.core.logins.RefusedLogins.log_in` takes it, so that one
                 waiting for its account's turn stops waiting at once, and one not yet sent
                 isn't (#239). None for an ``open_session`` that heeds none.
+            flags_changed: Told, on the watcher's thread, of the flag changes each folder sync
+                read, once the sync has ended, while the watcher still holds the account's sync
+                lock and before it reports :class:`FolderSynced` (#400): each message whose
+                flags the sync changed, in the order sync told them. A sync that changed none
+                tells it nothing. The TUI renames their vault files with it, as its sync job
+                renames those a sweep reads (D2). Like every argument here, it must reach no
+                write to a server (D9, invariant 7). An error it raises is the folder sync's, so
+                one that isn't a server's ends the watching, saying why. None asks sync for
+                nothing, which costs nothing.
             idle_seconds: How long one ``IDLE`` lasts.
             retry_seconds: How soon a folder sync that a lock kept out tries again.
             first_backoff: The first wait before reconnecting.
@@ -318,6 +349,7 @@ class AccountWatcher:
         self._open_session = open_session
         self._no_password = no_password
         self._login_stop = login_stop
+        self._flags_changed = flags_changed
         self._cache_path = data_dir / CACHE_FILE
         self._lock_dir = data_dir / LOCK_DIR
         self._report = report
@@ -667,7 +699,8 @@ class AccountWatcher:
         return session
 
     def _sync(self, session: ImapSession, cache: sqlite3.Connection, folder: str) -> bool:
-        """Sync the watched folder, unless another sync holds the account's lock.
+        """Sync the watched folder, unless another sync holds the account's lock; and, still
+        holding it, tell ``flags_changed`` of the flag changes the sync read (#400).
 
         Args:
             session: The session.
@@ -677,15 +710,39 @@ class AccountWatcher:
         Returns:
             True if it synced; False if another sync held the lock, so it is still due.
         """
+        changes: list[FlagChange] = []
+        # Asked for only by a caller that wants them: sync then reads each batch's rows again.
+        noted = None if self._flags_changed is None else partial(_note, changes)
         try:
             with account_lock(self._lock_dir, self.account):
-                result = sync_account(session, cache, self.account, folder=folder)
+                result = sync_account(
+                    session, cache, self.account, folder=folder, flags_changed=noted
+                )
+                if changes and self._flags_changed is not None:
+                    # Before the lock goes, as the sync job renames: no later sync, which can
+                    # read a newer change of these messages, renames for it first (#400).
+                    self._flags_changed(changes)
         except SyncAlreadyRunning:
             logger.info("another sync of %s is running; watching yields to it", self.account)
             return False
         wanted = any(one.removed for one in result.folders)
         self._report(FolderSynced(self.account, result, wanted))
         return True
+
+
+def _note(
+    changes: list[FlagChange], folder: str, uidvalidity: int, uid: int, flags: frozenset[str]
+) -> None:
+    """Note a flag change a folder sync made, for ``flags_changed`` once the sync has ended.
+
+    Args:
+        changes: Where to note it.
+        folder: The folder, as the server lists it.
+        uidvalidity: Its UIDVALIDITY.
+        uid: The message's UID there.
+        flags: Its flags now.
+    """
+    changes.append((folder, uidvalidity, uid, flags))
 
 
 def _folder_to_watch(session: ImapSession) -> str:

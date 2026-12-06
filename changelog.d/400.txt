@@ -1,0 +1,3 @@
+- Fixed: a flag changed behind the TUI's back, or left to the next sync by a Gmail move into Starred, renames its vault file once the watcher reads it (#400)
+- Added: `AccountWatcher`'s `flags_changed`, told of each folder sync's flag changes before the watcher lets the account's lock go (#400)
+- Changed: docs/PLAN.md (§5.5 steps 8a and 9) and the docstrings say who renames, and that a missed rename waits for a later flag change, not `doctor` (#400)

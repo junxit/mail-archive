@@ -1090,6 +1090,18 @@ HOOKS = [
         ],
         id="the-tuis-flags-changed-hook-writes",
     ),
+    pytest.param(
+        "tui/live.py",
+        "flags_changed=partial(\n"
+        "                syncing.rename_for_watcher, app.backends, app.config.vault, account.id\n"
+        "            ),",
+        "flags_changed=lambda changes: app.backends.open_writable_session(account),",
+        [
+            ("flags_changed=lambda", "argument", "open_writable_session"),
+            ("app.backends.open_writable_session", "writable", "open_writable_session"),
+        ],
+        id="the-watchers-flags-changed-hook-writes",  # A watcher's renames (#400).
+    ),
 ]
 
 

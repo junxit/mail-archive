@@ -1,6 +1,8 @@
 """Live updates in the TUI (#13): new mail shows up in the open list without a key, after a
 dropped connection too, a stalled server never stalls the screen, and the periodic sync and the
 sweep after mail leaves run on their own, for an account added while the app runs too (#30).
+A flag changed behind the TUI's back, or left to the next sync by a move into Starred, renames
+the vault file once the watcher has read it, unless another command holds the vault (#400).
 An account whose login was refused is passed over until ctrl+r or a new password, and the
 watchers' threads are their own, so that jobs and opening mail always have one (#112). A login
 mail-archive can't send, as the server offers no way to, is said to be the server's
@@ -52,16 +54,25 @@ from mail_archive.core.imap import (
 )
 from mail_archive.core.imap_adapter import GuardedIMAPClient, PasswordLogin, _log_in
 from mail_archive.core.listing import SERVER
-from mail_archive.core.live import Ended, LoginsDown, NoPassword, Offline, Refused, Watching
+from mail_archive.core.live import (
+    Ended,
+    FolderSynced,
+    LoginsDown,
+    NoPassword,
+    Offline,
+    Refused,
+    Watching,
+)
 from mail_archive.core.logins import REREAD_AFTER
 from mail_archive.core.opening import Origin
 from mail_archive.core.state import Place
-from mail_archive.core.sync import LOCK_DIR
+from mail_archive.core.sync import LOCK_DIR, account_lock
+from mail_archive.core.vault import MAILDIR, open_vault, parse_file_name, sha256_file, vault_lock
 from mail_archive.credentials import CredentialError
 from mail_archive.demo import MIN_SIZE
 from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.demo.mailbox import DemoMailbox
-from mail_archive.tui import configuring
+from mail_archive.tui import configuring, syncing
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.configuring import NewAccount
 from mail_archive.tui.widgets.message_list import MessageList
@@ -73,6 +84,7 @@ from tests.core.test_logins import Clock, candidates, watched
 from tests.messages import note
 from tests.scripted_imap import CAPABILITIES, NON_ASCII_PASSWORD, PASSWORD, ScriptedServer
 from tests.tui.helpers import SIZE, app_on, screen_text, settle
+from tests.tui.test_writes import cursor_on, done, m_to, to_folder
 
 
 @pytest.fixture
@@ -315,6 +327,153 @@ async def test_the_first_account_added_starts_the_periodic_sync(demo: DemoMailbo
         cache_path = demo.backends.data_dir / CACHE_FILE
         await until(lambda: "Note 904" in subjects(cache_path, "work", "Archive"), "a sync")
         await until(lambda: app.query_one(StatusBar).live == "live", "the account watched")
+
+
+# --- Flags into the vault's names (#400) ---------------------------------------------------------
+
+#: The demo's Gmail account, and the folder its watcher waits in, of which INBOX is a view (D2).
+GMAIL = "personal"
+ALL_MAIL = "[Gmail]/All Mail"
+
+
+def archived(demo: DemoMailbox, account: str, folder: str) -> list[tuple[int, int, str, str]]:
+    """The mail of a folder that the demo archived and its server still has, by UID: each copy's
+    row in ``vault.db``, its UID, its file's name, and the sha256 recorded of its bytes."""
+    with demo.servers[account].connect() as session:
+        session.examine(folder)
+        held = set(session.search_all_uids())
+    with closing(open_vault(demo.vault_root).open_db()) as vault_db:
+        rows = vault_db.execute(
+            "SELECT m.id, m.uid, m.file_name, m.sha256 FROM messages m "
+            "JOIN folders f ON f.id = m.folder_id "
+            "WHERE m.account = ? AND f.name = ? AND m.uid IS NOT NULL ORDER BY m.uid",
+            (account, folder),
+        ).fetchall()
+    return [(row, uid, name, sha256) for row, uid, name, sha256 in rows if uid in held]
+
+
+def vault_file(demo: DemoMailbox, row: int) -> tuple[str, str]:
+    """The name ``vault.db`` records for a vault row's file, and the sha256 of its bytes."""
+    with closing(open_vault(demo.vault_root).open_db()) as vault_db:
+        (found,) = vault_db.execute(
+            "SELECT file_name, sha256 FROM messages WHERE id = ?", (row,)
+        ).fetchall()
+    return found
+
+
+def letters(demo: DemoMailbox, row: int) -> str:
+    """The flag letters in the name of a vault row's file (D2)."""
+    parsed = parse_file_name(vault_file(demo, row)[0])
+    assert parsed is not None
+    return parsed.letters
+
+
+async def test_a_flag_set_behind_the_tuis_back_renames_the_file_once_the_watcher_reads_it(
+    demo: DemoMailbox,
+) -> None:
+    """Flags set on the server behind the TUI's back, as in webmail, on an archived INBOX copy
+    the server still has, rename its vault file once the watcher's sync of INBOX has read them,
+    with no key pressed and no sweep: the name takes the server's flags, and the bytes, and the
+    sha256 vault.db records, stay as they were (D2, #400)."""
+    row, uid, name, sha256 = archived(demo, "work", "INBOX")[0]
+    server = demo.servers["work"]
+    app = live_app(demo)
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        sweeps = server.calls.count("status", folder="Archive")  # Only a sweep looks there.
+        server.set_flags("INBOX", uid, ["\\Seen", "\\Answered", "\\Flagged"])
+        await until(lambda: vault_file(demo, row)[0] != name, "the rename")
+        assert server.calls.count("status", folder="Archive") == sweeps
+    now, digest = vault_file(demo, row)
+    assert now == name.partition(":")[0] + ":2,FRS.eml"  # In Maildir's order.
+    assert digest == sha256
+    files = demo.vault_root / MAILDIR
+    assert [sha256_file(found) for found in files.rglob(now)] == [sha256]
+    assert list(files.rglob(name)) == []
+
+
+async def test_m_into_starred_on_gmail_puts_f_in_the_name_and_u_takes_it_out(
+    demo: DemoMailbox,
+) -> None:
+    """On Gmail, m of an archived message from INBOX into Starred stores its \\Flagged, which
+    the move leaves to the next sync (PLAN §5.6): the watcher's sync of All Mail reads it, and
+    the vault file's name takes an F, with no sweep; u takes the flag off, and the watcher's
+    next sync takes the F out (D2, #400). Another sync holds the account while u runs, so the
+    watcher reads the undo's flag once the undo has let the vault go: read while it holds it,
+    the name would wait for a later flag change, as the test below shows."""
+    copies = {uid: row for row, uid, _, _ in archived(demo, GMAIL, ALL_MAIL)}
+    with closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        listed = {
+            listed: copies[uid]
+            for listed, uid in cache.execute(
+                "SELECT s.id, s.uid FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+                "WHERE f.account = ? AND f.name = ? AND s.present = 1",
+                (GMAIL, ALL_MAIL),
+            )
+            if uid in copies
+        }
+    server = demo.servers[GMAIL]
+    app = live_app(demo)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await started(pilot, app)
+        await to_folder(pilot, app, GMAIL, "INBOX")
+        await pilot.press("l")
+        await settle(pilot)
+        chosen = await cursor_on(
+            pilot, app, lambda r: r.kind == SERVER and r.messages == 1 and r.id in listed
+        )
+        row = listed[chosen.id]
+        assert "F" not in letters(demo, row)
+        sweeps = server.calls.count("status", folder="[Gmail]/Trash")  # Only a sweep looks there.
+        await m_to(pilot, app, "Starred")
+        await until(lambda: "F" in letters(demo, row), "the F in the name")
+        with account_lock(demo.backends.data_dir / LOCK_DIR, GMAIL):
+            await pilot.press("u")
+            await done(pilot, app)
+        await until(lambda: "F" not in letters(demo, row), "the F out of the name")
+        assert server.calls.count("status", folder="[Gmail]/Trash") == sweeps
+
+
+async def test_while_another_command_holds_the_vault_the_watchers_sync_leaves_the_name(
+    demo: DemoMailbox, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While another command holds the vault's lock, as an archive does for its whole run, the
+    watcher's sync of a flag change still ends, and reports it, and the watcher waits in IDLE
+    again, with nothing waiting for the lock. The file keeps its name, as the log says, and
+    waits for a later flag change of the message, which renames it once the vault is free (D2,
+    #400)."""
+    row, uid, name, _ = archived(demo, "work", "INBOX")[0]
+    server = demo.servers["work"]
+    app = live_app(demo)
+    assert app.live is not None
+    synced: list[FolderSynced] = []
+    take = app.live.changed
+
+    def changed(event: object) -> None:  # As the app hands the live updates each event.
+        if isinstance(event, FolderSynced) and event.account == "work":
+            synced.append(event)
+        take(event)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(app.live, "changed", changed)
+    caplog.set_level(logging.INFO, logger="mail_archive.tui.syncing")
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        reported, idles = len(synced), server.calls.count("idle")
+        caplog.clear()
+        with vault_lock(demo.backends.data_dir / LOCK_DIR, open_vault(demo.vault_root)):
+            server.set_flags("INBOX", uid, ["\\Seen", "\\Flagged"])
+            await until(lambda: len(synced) > reported, "the watcher's report")
+            await until(lambda: server.calls.count("idle") > idles, "the IDLE after it")
+            assert [one.changed for one in synced[-1].result.folders] == [1]
+            assert vault_file(demo, row)[0] == name
+        logged = [one.getMessage() for one in caplog.records if one.name == syncing.__name__]
+        assert logged == [
+            "the vault is in use, so the names of work's vault files wait for a later flag change"
+        ]
+        await pilot.pause(0.5)  # Free now, but no sync finds that change again.
+        assert vault_file(demo, row)[0] == name
+        server.set_flags("INBOX", uid, ["\\Seen", "\\Flagged", "\\Answered"])
+        await until(lambda: vault_file(demo, row)[0].endswith(":2,FRS.eml"), "the rename")
 
 
 # --- A refused login (#112) ----------------------------------------------------------------------
