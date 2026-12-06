@@ -1331,9 +1331,18 @@ sync an `EXAMINE` and a `CHANGEDSINCE` beside the folder's `STATUS`, with a row 
 written since; a folder nothing has changed still costs one `STATUS` (D15).
 A plain delete (`#`) moves the mail to the Trash folder SPECIAL-USE names, writes
 it down in the deleted-mail bin (`vault.db`'s `deleted_mail`, vault migration 0009) with the
-Trash UID from `COPYUID`, and puts a copy of the bytes in the vault bin
-(`bin.put_bytes`, #33) when they were cached but never archived; it touches no vault file, and
-its confirmation says when the vault has no copy (invariant 1).
+Trash UID from `COPYUID`, and puts a copy of the bytes in the vault bin when they were cached
+but never archived; it touches no vault file, and its confirmation says when the vault has no
+copy (invariant 1). The copies go in batches of at most 200 messages and 32 MiB
+(`bin.put_copies`, #339), since one `bin.put_bytes` (#33) a message, every flush of it a full
+one, held the vault's lock for about 70 ms a message on a Mac: a batch runs the bin's
+recovery once, records its entries in one transaction and holds them in another, and makes two
+full flushes, each copy, its record and every directory name made for it handed to the drive
+before them by a plain `fsync()`. On macOS that is enough, as `F_FULLFSYNC` puts on the disk
+whatever was handed to the drive before it (fcntl(2)); on Linux `fsync()` is itself the full
+flush. Each copy still reads back whole, and is on the disk with its record, before its entry
+is held; one that can't be kept is logged and costs no other its entry, and a crash at any
+step leaves what the next bin operation's recovery settles.
 
 **What a write may write down.** A tagged `OK` is never the answer: a `UID MOVE`, or a `UID
 STORE`, naming a message that is no longer there is a tagged `OK` all the same, so the UIDs

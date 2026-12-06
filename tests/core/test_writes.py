@@ -6,8 +6,11 @@ they send.
 """
 
 import contextlib
+import errno
 import hashlib
+import itertools
 import json
+import os
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import closing
@@ -17,6 +20,8 @@ from pathlib import Path
 import pytest
 
 from mail_archive.core import bin as vault_bin
+from mail_archive.core import vault as vault_module
+from mail_archive.core import writes
 from mail_archive.core.body_cache import BodyCache
 from mail_archive.core.db import CACHE, connect, transaction
 from mail_archive.core.imap import ImapCommandError, ImapConnectionError
@@ -33,6 +38,7 @@ from mail_archive.core.state import (
 )
 from mail_archive.core.sync import MINIMAL_FETCH, AccountResult, FolderResult, sync_account
 from mail_archive.core.vault import (
+    BIN,
     MAILDIR,
     Vault,
     doctor,
@@ -1168,6 +1174,185 @@ def test_a_plain_delete_keeps_the_bytes_of_unarchived_mail(
     assert entry.path.startswith(f"{MAILDIR}/{ACCOUNT}/INBOX/cur/")
     assert (vault.root / entry.location).read_bytes() == note(1)
     assert deleted_rows(vault_db)[0][8] == entry.id
+
+
+def test_a_plain_delete_keeps_the_bytes_of_several_unarchived_messages(
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+    tmp_path: Path,
+) -> None:
+    """Several messages cached but never archived each get a copy in the vault bin, in one batch
+    (#339): an entry of its own, whose file holds its bytes under its own path, and which its
+    deleted-mail row names, as for one message."""
+    bodies = BodyCache(tmp_path / "bodies")
+    for uid in (1, 2, 3):
+        bodies.put(ACCOUNT, "INBOX", 1700000001, uid, note(uid))
+
+    done = plain_delete(
+        writer, cache, vault, vault_db, copies(cache, (1, 2, 3)), TRASH, bodies=bodies
+    )
+
+    assert len(done.kept) == 3
+    for uid, row in zip((1, 2, 3), deleted_rows(vault_db), strict=True):
+        assert row[2] == uid
+        entry = vault_bin.entry(vault_db, row[8])
+        assert entry is not None and entry.state == vault_bin.HELD
+        assert entry.reason is vault_bin.Reason.DELETED
+        assert entry.sha256 == hashlib.sha256(note(uid)).hexdigest()
+        assert entry.path == f"{MAILDIR}/{ACCOUNT}/INBOX/cur/1700000001-{uid}:2,.eml"
+        assert entry.note == {
+            "account": ACCOUNT,
+            "folder": "INBOX",
+            "uidvalidity": 1700000001,
+            "uid": uid,
+            "flags": [],
+        }
+        assert (vault.root / entry.location).read_bytes() == note(uid)
+    assert sorted(done.kept) == sorted(row[8] for row in deleted_rows(vault_db))
+    assert vault_bin.check(vault, vault_db).problems == 0
+
+
+#: How many messages the check of a large delete's commits and flushes deletes: #14's batch.
+DELETED = 200
+
+
+def test_a_plain_delete_of_200_messages_commits_and_flushes_far_fewer_times_than_messages(
+    tmp_path: Path, vault: Vault, vault_db: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A plain delete of :data:`DELETED` messages cached but never archived keeps a copy of each
+    with far fewer of vault.db's commits, and full flushes, than one set a message (#339): its
+    one batch's two commits, which record every entry and hold them, and the deleted-mail rows'
+    one; and the batch's two full flushes, which put every copy on the disk. Before #339 each
+    copy took two commits and ten full flushes, its record's two included (#130): 401 commits
+    and 2,000 full flushes for this delete."""
+    server = FakeImapServer()
+    server.add_folder("Trash", special_use="\\Trash")
+    bodies = BodyCache(tmp_path / "bodies")
+    for uid in range(1, DELETED + 1):
+        server.add_message("INBOX", note(uid), internal_date=WHEN)
+        bodies.put(ACCOUNT, "INBOX", 1700000001, uid, note(uid))
+    commits, full = itertools.count(), itertools.count()
+    flushing = vault_bin.full_fsync
+
+    def counted(descriptor: int) -> None:
+        next(full)
+        flushing(descriptor)
+
+    def traced(statement: str) -> None:
+        if statement.strip().upper() == "COMMIT":
+            next(commits)
+
+    with closing(connect(tmp_path / "c.db", CACHE)) as cache:
+        sync(server, cache)
+        with attach_vault(cache, vault), server.connect_writable() as writer:
+            chosen = copies(cache, tuple(range(1, DELETED + 1)))
+            with monkeypatch.context() as patch:
+                patch.setattr(vault_bin, "full_fsync", counted)
+                patch.setattr(vault_module, "full_fsync", counted)  # fsync_directory()'s.
+                vault_db.set_trace_callback(traced)
+                done = plain_delete(writer, cache, vault, vault_db, chosen, TRASH, bodies=bodies)
+                vault_db.set_trace_callback(None)
+
+    assert len(done.kept) == DELETED and len(deleted_rows(vault_db)) == DELETED
+    assert (next(commits), next(full)) == (3, 2)
+
+
+def test_a_copy_that_reads_back_other_bytes_or_cant_be_written_is_left_out_alone(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Of three messages cached but never archived, one whose copy reads back other bytes and one
+    whose copy the disk fills up under are left out alone (#339): each is logged, leaves nothing
+    in the bin, and costs the third its copy no more than the delete its rows. All three go to
+    Trash, and each has its deleted-mail row, as before; the third's alone names a bin entry
+    (D9, invariant 1: a plain delete needs no copy)."""
+    bodies = BodyCache(tmp_path / "bodies")
+    for uid in (1, 2, 3):
+        bodies.put(ACCOUNT, "INBOX", 1700000001, uid, note(uid))
+    hashed, written = vault_bin.sha256_file, vault_bin._write_copy
+
+    def hashing(path: Path, **options: int) -> str | None:
+        return "0" * 64 if path.name == "1700000001-1:2,.eml" else hashed(path, **options)
+
+    def filling(target: Path, data: bytes) -> None:
+        if data != note(2):
+            return written(target, data)
+        target.write_bytes(data[:10])  # Part of it, then the disk is full.
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "sha256_file", hashing)
+        patch.setattr(vault_bin, "_write_copy", filling)
+        done = plain_delete(
+            writer, cache, vault, vault_db, copies(cache, (1, 2, 3)), TRASH, bodies=bodies
+        )
+
+    (kept,) = vault_bin.entries(vault_db)
+    assert done.kept == (kept.id,) and (vault.root / kept.location).read_bytes() == note(3)
+    assert [(row[2], row[8]) for row in deleted_rows(vault_db)] == [
+        (1, None),
+        (2, None),
+        (3, kept.id),
+    ]
+    with server.connect() as reader:
+        reader.examine("Trash")
+        assert reader.search_all_uids() == [1, 2, 3]
+    assert [path.name for path in (vault.root / BIN).iterdir()] == [str(kept.id)]
+    assert vault_bin.check(vault, vault_db).problems == 0
+    left_out = [each for each in caplog.messages if "couldn't keep a copy of deleted mail" in each]
+    assert len(left_out) == 2
+
+
+@pytest.mark.parametrize(
+    ("limit", "value", "batches"),
+    [("KEEP_BATCH", 2, [2, 1]), ("KEEP_BATCH_BYTES", 1, [1, 1, 1])],
+    ids=["by-count", "by-bytes"],
+)
+def test_a_plain_delete_keeps_its_copies_in_batches_of_a_bounded_size(
+    limit: str,
+    value: int,
+    batches: list[int],
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A delete's copies go to the vault bin in batches of at most KEEP_BATCH messages and
+    KEEP_BATCH_BYTES (#339), so a crash leaves no more than one batch for the next recovery,
+    and no more than a batch of bytes is held in memory at once: a message larger than the
+    limit goes alone. Each batch is kept whole all the same."""
+    bodies = BodyCache(tmp_path / "bodies")
+    for uid in (1, 2, 3):
+        bodies.put(ACCOUNT, "INBOX", 1700000001, uid, note(uid))
+    sizes: list[int] = []
+    putting = vault_bin.put_copies
+
+    def put(
+        vault: Vault, vault_db: sqlite3.Connection, batch: list[vault_bin.Copy], **options: object
+    ) -> list[vault_bin.Entry | Exception]:
+        sizes.append(len(batch))
+        return putting(vault, vault_db, batch, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(writes, limit, value)
+        patch.setattr(vault_bin, "put_copies", put)
+        done = plain_delete(
+            writer, cache, vault, vault_db, copies(cache, (1, 2, 3)), TRASH, bodies=bodies
+        )
+
+    assert sizes == batches
+    assert [row[8] for row in deleted_rows(vault_db)] == list(done.kept)
+    assert len(vault_bin.entries(vault_db)) == 3
 
 
 def test_a_plain_delete_of_archived_mail_keeps_no_copy(

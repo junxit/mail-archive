@@ -28,10 +28,10 @@ message the user didn't name (D9, invariant 2).
 - :func:`plain_delete` is `#`: the user's explicit choice, which needs no vault copy (D9,
   invariant 1). It moves the mail to the Trash folder SPECIAL-USE names, records it in the
   deleted-mail bin (``vault.db``'s ``deleted_mail``, vault migration 0009) with the Trash UID
-  from ``COPYUID``, and puts a copy of the bytes in the vault bin
-  (:func:`mail_archive.core.bin.put_bytes`) when they were cached but never archived. It never
-  touches a vault file. :func:`delete_warning` is what its confirmation says when the message
-  isn't in the vault.
+  from ``COPYUID``, and puts a copy of the bytes in the vault bin when they were cached but
+  never archived, in batches whose flushes and commits are shared
+  (:func:`mail_archive.core.bin.put_copies`, #339). It never touches a vault file.
+  :func:`delete_warning` is what its confirmation says when the message isn't in the vault.
 - :func:`append_message` is ``APPEND``, which the outbox (#18), drafts (#20) and restore (#31)
   need. It sends the caller's bytes as they are and reports the new UID under UIDPLUS.
 
@@ -110,6 +110,16 @@ NOT_IN_VAULT = "This mail isn't in your vault, so deleting it keeps no copy of y
 
 #: What it says when the vault has one.
 IN_VAULT = "Your vault keeps its copy: deleting it takes it off the server only."
+
+#: The most copies of deleted mail one batch keeps in the vault bin (#339). A batch's entries
+#: wait, moving, until it holds them all, so a crash leaves at most this many for the next bin
+#: operation's recovery, which settles each with full flushes of its own. As many as an archive
+#: fetches at once (:data:`mail_archive.core.jobs.BATCH_SIZE`).
+KEEP_BATCH = 200
+
+#: The most bytes one batch of copies holds in memory, as an archive's fetch holds at most
+#: (:data:`mail_archive.core.jobs.BATCH_BYTES`). A message larger than this is kept alone.
+KEEP_BATCH_BYTES = 32 * 2**20
 
 
 class WriteRefused(Exception):
@@ -1778,7 +1788,11 @@ def _keep_bytes(
     """Copy into the vault bin the bytes of mail that was cached but never archived (#33).
 
     Mail already in the vault keeps its vault file, so nothing is copied for it. Bytes that
-    aren't cached can't be copied: the delete is the user's choice either way (D9).
+    aren't cached can't be copied: the delete is the user's choice either way (D9). The copies
+    go in batches of at most :data:`KEEP_BATCH` messages and :data:`KEEP_BATCH_BYTES`, each
+    with its flushes and ``vault.db``'s commits shared (:func:`mail_archive.core.bin.put_copies`,
+    #339). A copy that can't be kept is logged and costs no other its entry, and one batch
+    that fails as a whole is logged and costs the next nothing.
 
     Args:
         vault: The vault.
@@ -1793,33 +1807,62 @@ def _keep_bytes(
     if bodies is None:
         return {}
     kept: dict[int, int] = {}
+    batch: list[tuple[int, vault_bin.Copy]] = []
+    size = 0
     for copy in copies:
         if copy.in_vault:
             continue
         data = bodies.get(copy.account, copy.folder, copy.uidvalidity, copy.uid)
         if data is None:
             continue
+        if batch and (len(batch) == KEEP_BATCH or size + len(data) > KEEP_BATCH_BYTES):
+            kept.update(_keep_batch(vault, vault_db, batch, now))
+            batch, size = [], 0
+        note = {
+            "account": copy.account,
+            "folder": copy.folder,
+            "uidvalidity": copy.uidvalidity,
+            "uid": copy.uid,
+            "flags": sorted(copy.flags),
+        }
         path = _bin_path(vault, vault_db, copy)
-        try:
-            entry = vault_bin.put_bytes(
-                vault,
-                vault_db,
-                data,
-                path=path,
-                reason=vault_bin.Reason.DELETED,
-                note={
-                    "account": copy.account,
-                    "folder": copy.folder,
-                    "uidvalidity": copy.uidvalidity,
-                    "uid": copy.uid,
-                    "flags": sorted(copy.flags),
-                },
-                now=now,
-            )
-        except (vault_bin.BinError, VaultError, OSError, sqlite3.Error) as error:
-            logger.warning("couldn't keep a copy of deleted mail in the vault bin: %s", error)
-            continue
-        kept[copy.uid] = entry.id
+        batch.append((copy.uid, vault_bin.Copy(data, path, vault_bin.Reason.DELETED, note)))
+        size += len(data)
+    if batch:
+        kept.update(_keep_batch(vault, vault_db, batch, now))
+    return kept
+
+
+def _keep_batch(
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    batch: Sequence[tuple[int, vault_bin.Copy]],
+    now: datetime,
+) -> dict[int, int]:
+    """Keep one batch of copies in the vault bin (:func:`_keep_bytes`).
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``.
+        batch: Each copy, with the UID of the message it is a copy of.
+        now: When the entries are made.
+
+    Returns:
+        Each UID's vault bin entry, for those that got one.
+    """
+    try:
+        results = vault_bin.put_copies(vault, vault_db, [copy for _, copy in batch], now=now)
+    except (vault_bin.BinError, VaultError, OSError, sqlite3.Error) as error:
+        logger.warning(
+            "couldn't keep copies of %d deleted messages in the vault bin: %s", len(batch), error
+        )
+        return {}
+    kept: dict[int, int] = {}
+    for (uid, _), result in zip(batch, results, strict=True):
+        if isinstance(result, vault_bin.Entry):
+            kept[uid] = result.id
+        else:
+            logger.warning("couldn't keep a copy of deleted mail in the vault bin: %s", result)
     return kept
 
 

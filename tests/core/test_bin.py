@@ -2343,6 +2343,597 @@ def test_a_crash_or_a_power_cut_at_any_flush_leaves_what_recovery_settles(
     assert len(endings) >= 20
 
 
+# --- Copies in batches (#339) -----------------------------------------------------------------
+
+
+def copies_of(count: int) -> list[vault_bin.Copy]:
+    """Copies of deleted mail for a batch, notes 1 on, each under a UID of its own in INBOX."""
+    return [
+        vault_bin.Copy(
+            note(number),
+            f"Maildir/work/INBOX/cur/1-{number}:2,.eml",
+            note={"folder": "INBOX", "uid": number},
+        )
+        for number in range(1, count + 1)
+    ]
+
+
+def test_put_copies_keeps_each_copy_as_put_bytes_keeps_one(
+    vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A batch keeps an entry for each copy, as put_bytes() keeps one (#339): held, written, with
+    its reason, path and note, its bytes in the bin, and its record beside them saying what its
+    row does (#130). Restoring each puts it at its path."""
+    batch = copies_of(3)
+
+    kept = vault_bin.put_copies(vault, vault_db, batch, now=NOW)
+
+    assert vault_bin.entries(vault_db) == kept
+    for entry, copy in zip(kept, batch, strict=True):
+        assert isinstance(entry, vault_bin.Entry)
+        assert (entry.state, entry.written, entry.reason) == (HELD, True, Reason.DELETED)
+        assert (entry.path, entry.note, entry.message_row) == (copy.path, copy.note, None)
+        assert (entry.size, entry.sha256) == (len(copy.data), hashlib.sha256(copy.data).hexdigest())
+        assert entry.removed_at == int(NOW.timestamp())
+        assert (vault.root / entry.location).read_bytes() == copy.data
+        assert record_of(vault, entry) == vault_bin._record_of(vault_db, entry.id)
+        assert not (vault.root / BIN / str(entry.id) / vault_bin._RECORD_TEMPORARY).exists()
+    assert vault_bin.check(vault, vault_db).problems == 0
+
+    for entry in kept:
+        assert isinstance(entry, vault_bin.Entry)
+        vault_bin.restore(vault, vault_db, entry.id)
+    assert [(vault.root / copy.path).read_bytes() for copy in batch] == [note(1), note(2), note(3)]
+
+
+@pytest.mark.parametrize(
+    "why", ["path", "directory", "write", "other-bytes", "record", "record-name"]
+)
+def test_a_copy_left_out_of_a_batch_costs_no_other_copy_its_entry(
+    why: str, monkeypatch: pytest.MonkeyPatch, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A copy that can't be kept is left out alone (#339): one whose path isn't a message file's,
+    whose directory can't be made (this user may not), that can't be written (the disk filling
+    part-way), that reads back other bytes, or whose record can't be written, or take its name.
+    The batch says why in its place, keeps the copies before and after it, and leaves nothing of
+    it: no entry, file or directory (D9, invariant 1: a delete needs no copy)."""
+    batch = copies_of(3)
+    middle = batch[1]
+    if why == "path":
+        batch[1] = dataclasses.replace(middle, path="vault.db")
+    made, written, hashed = (
+        vault_bin._make_directories,
+        vault_bin._write_copy,
+        vault_bin.sha256_file,
+    )
+    recorded, named = vault_bin._write_temporary_record, vault_bin._name_record
+
+    def making(path: Path, root: Path, *, flush: bool = True) -> list[Path]:
+        if path.relative_to(root).parts[:2] == (BIN, "2"):  # The middle copy's, in a new vault.
+            raise OSError(errno.EACCES, os.strerror(errno.EACCES), os.fspath(path))
+        return made(path, root, flush=flush)
+
+    def filling(target: Path, data: bytes) -> None:
+        if data != middle.data:
+            return written(target, data)
+        target.write_bytes(data[:10])  # Part of it, then the disk is full.
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    def hashing(path: Path, **options: int) -> str | None:
+        return "0" * 64 if path.name == "1-2:2,.eml" else hashed(path, **options)
+
+    def recording(vault: Vault, record: dict[str, object], flush: Callable[[int], None]) -> None:
+        if record["path"] == middle.path:
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        recorded(vault, record, flush)
+
+    def naming(vault: Vault, name: str, flush: Callable[[int], None]) -> None:
+        if name == "2":  # The middle copy's entry, in a new vault.
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        named(vault, name, flush)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "_make_directories", making if why == "directory" else made)
+        patch.setattr(vault_bin, "_write_copy", filling if why == "write" else written)
+        patch.setattr(vault_bin, "sha256_file", hashing if why == "other-bytes" else hashed)
+        patch.setattr(
+            vault_bin, "_write_temporary_record", recording if why == "record" else recorded
+        )
+        patch.setattr(vault_bin, "_name_record", naming if why == "record-name" else named)
+        first, left_out, last = vault_bin.put_copies(vault, vault_db, batch, now=NOW)
+
+    if why in ("path", "other-bytes"):
+        assert isinstance(left_out, BinError)
+    else:
+        assert isinstance(left_out, OSError) and not isinstance(left_out, BinError)
+    assert isinstance(first, vault_bin.Entry) and isinstance(last, vault_bin.Entry)
+    assert vault_bin.entries(vault_db) == [first, last]
+    assert (vault.root / first.location).read_bytes() == note(1)
+    assert (vault.root / last.location).read_bytes() == note(3)
+    assert sorted(path.name for path in (vault.root / BIN).iterdir()) == sorted(
+        [str(first.id), str(last.id)]
+    )
+    assert vault_bin.check(vault, vault_db).problems == 0
+
+
+@pytest.mark.parametrize("failing", ["the vault's directory", "a full flush", "the second"])
+def test_an_error_no_copy_gets_past_keeps_none_of_the_batch_and_raises(
+    failing: str, monkeypatch: pytest.MonkeyPatch, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """An error no copy can get past, as a flush of the vault's directory, for .bin/'s name, or
+    either of the batch's full flushes failing on a failing disk, raises, and clears every copy
+    of the batch: no entry, file or directory is left (#339)."""
+    handing, flushing = vault_bin._hand_over_directory, vault_bin.fsync_directory
+    flushed = itertools.count()
+
+    def handing_over(directory: Path) -> None:
+        if directory == vault.root:
+            fail()
+        handing(directory)
+
+    def flushing_fully(directory: Path) -> None:
+        if next(flushed) == (0 if failing == "a full flush" else 1):
+            fail()
+        flushing(directory)
+
+    with monkeypatch.context() as patch:
+        if failing == "the vault's directory":
+            patch.setattr(vault_bin, "_hand_over_directory", handing_over)
+        else:
+            patch.setattr(vault_bin, "fsync_directory", flushing_fully)
+        with pytest.raises(OSError, match="the flush failed"):
+            vault_bin.put_copies(vault, vault_db, copies_of(3), now=NOW)
+
+    assert vault_bin.entries(vault_db) == []
+    assert list((vault.root / BIN).iterdir()) == []
+    assert vault_bin.check(vault, vault_db).problems == 0
+
+
+def test_a_batch_hands_each_name_and_byte_to_the_drive_then_makes_two_full_flushes(
+    monkeypatch: pytest.MonkeyPatch, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """What a batch of two copies flushes, in order (#339). One transaction records both
+    entries. A plain fsync() hands the drive the vault's directory, for .bin/'s name, and .bin/,
+    once for the batch, then each level of each entry's own directory; then each copy and its
+    directory; then each record, under its temporary name. A full flush puts all that on the disk,
+    each record's bytes before it takes its name; each entry's directory is handed over again for
+    its record's name; a second full flush, and one transaction holds both entries."""
+    made: list[tuple[str, str]] = []
+    real = vault_bin.transaction
+
+    def where(descriptor: int) -> str:
+        opened = os.fstat(descriptor)
+        (path,) = [
+            each
+            for each in (vault.root, *vault.root.rglob("*"))
+            if os.path.samestat(each.lstat(), opened)
+        ]
+        return path.relative_to(vault.root).as_posix()
+
+    def flushing(descriptor: int) -> None:
+        made.append(("full", where(descriptor)))
+
+    def flushing_directory(path: Path) -> None:
+        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            flushing(descriptor)
+        finally:
+            os.close(descriptor)
+
+    @contextlib.contextmanager
+    def committing(connection: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+        with real(connection) as opened:
+            yield opened
+        made.append(("commit", ""))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            vault_bin, "_hand_over", lambda descriptor: made.append(("hand", where(descriptor)))
+        )
+        patch.setattr(vault_bin, "full_fsync", flushing)
+        patch.setattr(vault_bin, "fsync_directory", flushing_directory)
+        patch.setattr(vault_bin, "transaction", committing)
+        first, second = vault_bin.put_copies(vault, vault_db, copies_of(2), now=NOW)
+
+    assert isinstance(first, vault_bin.Entry) and isinstance(second, vault_bin.Entry)
+
+    def levels(entry: vault_bin.Entry) -> list[tuple[str, str]]:
+        own = f"{BIN}/{entry.id}"
+        return [("hand", own), *(("hand", f"{own}/{level}") for level in above_cur)]
+
+    above_cur = ["Maildir", "Maildir/work", "Maildir/work/INBOX"]
+    assert made == [
+        ("commit", ""),
+        ("hand", "."),
+        ("hand", BIN),
+        *levels(first),
+        *levels(second),
+        ("hand", first.location),
+        ("hand", parent(first.location)),
+        ("hand", second.location),
+        ("hand", parent(second.location)),
+        ("hand", f"{BIN}/{first.id}/{vault_bin._RECORD_TEMPORARY}"),
+        ("hand", f"{BIN}/{second.id}/{vault_bin._RECORD_TEMPORARY}"),
+        ("full", BIN),
+        ("hand", f"{BIN}/{first.id}"),
+        ("hand", f"{BIN}/{second.id}"),
+        ("full", BIN),
+        ("commit", ""),
+    ]
+
+
+@dataclass
+class Change:
+    """A change the bin made in the vault, which a power cut undoes until it is on the disk
+    (:class:`Drive`).
+
+    Attributes:
+        identity: The device and inode of the directory a name changed in; for bytes written to
+            a file the bin made, the file's own.
+        names: The names it changed there; none for bytes.
+        undo: What undoes it.
+        handed: Whether a flush has handed it to the drive.
+        lasting: Whether it is on the disk.
+    """
+
+    identity: tuple[int, int]
+    names: tuple[str, ...]
+    undo: Callable[[], None]
+    handed: bool = False
+    lasting: bool = False
+
+
+class Drive:
+    """The disk under the bin, and the drive's cache in front of it, as macOS's flushes see
+    them, on which a test plays crashes and power cuts (#339).
+
+    Each change the bin makes in the vault waits in memory: a name made, renamed or removed in
+    a directory (``mkdir``, a file made with ``O_CREAT``, ``replace``, ``unlink``, ``rmdir``), and
+    the bytes of a file it made. A plain ``fsync()`` of the directory, or of the file
+    (``_hand_over()``), hands its changes to the drive; a full flush (``full_fsync()``,
+    ``fsync_directory()``) hands over its own, then puts everything handed over on the disk, as
+    ``F_FULLFSYNC`` does (fcntl(2)). A power cut (:meth:`cut`) undoes every change not on the
+    disk, the latest first: a name made goes, with all below it; one removed comes back, a
+    directory empty and a file with its bytes; a rename goes back; a file's bytes are lost. A
+    change in a directory that has gone is gone for good. Linux's ``fsync()``, which puts its
+    own changes on the disk at once, can only make more of them last.
+
+    The bin's writes, flushes and commits are counted from 0, and :meth:`arm` puts a crash just
+    before one of them: from then on each of them crashes too, as the process is dead, so no
+    handler of the bin's gets to clean up. After each commit, every held entry's file and record
+    must be on the disk: each name on its path, from ``.bin/`` down, and their bytes.
+
+    Attributes:
+        events: How many writes, flushes and commits the bin has made since :meth:`arm`.
+    """
+
+    def __init__(self, vault: Vault, patch: pytest.MonkeyPatch) -> None:
+        """Watch the bin's writes, flushes and commits on a vault, until the patch is undone."""
+        self.events = 0
+        self._vault = vault
+        self._crash_at: int | None = None
+        self._dead = False
+        self._changes: list[Change] = []
+        self._real = (os.mkdir, os.open, os.replace, os.unlink, os.rmdir)
+        committing = vault_bin.transaction
+
+        @contextlib.contextmanager
+        def transaction(connection: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+            self._event()  # Dead already: nothing begins.
+            with committing(connection) as opened:
+                yield opened
+                self._event()  # A crash just before the commit: rolled back.
+            self._check_held(connection)
+
+        def by_path(path: Path) -> None:
+            descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)  # As fsync_directory().
+            try:
+                self._flush(descriptor, full=True)
+            finally:
+                os.close(descriptor)
+
+        patch.setattr(vault_bin.os, "mkdir", self._mkdir)
+        patch.setattr(vault_bin.os, "open", self._open)
+        patch.setattr(vault_bin.os, "replace", self._replace)
+        patch.setattr(vault_bin.os, "unlink", self._unlink)
+        patch.setattr(vault_bin.os, "rmdir", self._rmdir)
+        patch.setattr(vault_bin, "_hand_over", lambda number: self._flush(number, full=False))
+        patch.setattr(vault_bin, "full_fsync", lambda number: self._flush(number, full=True))
+        patch.setattr(vault_module, "full_fsync", lambda number: self._flush(number, full=True))
+        patch.setattr(vault_bin, "fsync_directory", by_path)
+        patch.setattr(vault_bin, "transaction", transaction)
+
+    def arm(self, crash_at: int | None) -> None:
+        """Count from 0 again, and crash just before that write, flush or commit, or at none."""
+        self.events, self._crash_at, self._dead = 0, crash_at, False
+
+    def cut(self, *, reordered: bool = False) -> None:
+        """Cut the power: undo each change not on the disk, the latest first.
+
+        Args:
+            reordered: Whether the drive had written out every name handed to it, and none of
+                the bytes, as a drive may reorder what it was handed (fsync(2)).
+        """
+        for change in reversed(self._changes):
+            if reordered and change.handed and change.names:
+                change.lasting = True
+            if not change.lasting:
+                change.undo()
+        self._changes = [change for change in self._changes if change.lasting]
+
+    def _event(self) -> None:
+        """Count a write, flush or commit, or crash before it."""
+        if self._dead:
+            raise Crash
+        index, self.events = self.events, self.events + 1
+        if index == self._crash_at:
+            self._dead = True
+            raise Crash
+
+    def _flush(self, descriptor: int, *, full: bool) -> None:
+        """Hand a file's or a directory's changes to the drive, and if ``full``, put everything
+        handed over on the disk."""
+        self._event()
+        identity = self._identity(os.fstat(descriptor))
+        for change in self._changes:
+            change.handed = change.handed or change.identity == identity
+            change.lasting = change.lasting or (full and change.handed)
+
+    def _check_held(self, connection: sqlite3.Connection) -> None:
+        """Make sure each held entry's file and record, names and bytes, are on the disk."""
+        for entry_id, path in connection.execute("SELECT id, path FROM bin WHERE state = 'held'"):
+            own = self._vault.root / BIN / str(entry_id)
+            directory = self._vault.root
+            for name in (BIN, str(entry_id), *path.split("/")):
+                assert self._lasting(directory, name), f"entry {entry_id}: {name} in {directory}"
+                directory = directory / name
+            assert self._lasting(own, vault_bin.RECORD), f"entry {entry_id}'s record's name"
+            for each in (directory, own / vault_bin.RECORD):
+                identity = self._identity(each.lstat())
+                assert not any(
+                    not change.lasting and change.identity == identity and not change.names
+                    for change in self._changes
+                ), f"entry {entry_id}: the bytes of {each}"
+
+    def _lasting(self, directory: Path, name: str) -> bool:
+        """Say whether every change to a name in a directory is on the disk."""
+        identity = self._identity(directory.stat())
+        return not any(
+            not change.lasting and change.identity == identity and name in change.names
+            for change in self._changes
+        )
+
+    @staticmethod
+    def _identity(found: os.stat_result) -> tuple[int, int]:
+        """A file's or a directory's device and inode."""
+        return found.st_dev, found.st_ino
+
+    def _where(self, identity: tuple[int, int]) -> Path | None:
+        """Find a directory or a file in the vault by its device and inode, if it is there."""
+        for path in (self._vault.root, *self._vault.root.rglob("*")):
+            if self._identity(path.lstat()) == identity:
+                return path
+        return None
+
+    def _parent(
+        self, path: str | os.PathLike[str], directory: int | None
+    ) -> tuple[int, int] | None:
+        """The identity of the directory a name is in, when it is the vault's own; else None."""
+        if directory is not None:
+            found = os.fstat(directory)
+        else:
+            found = os.stat(os.path.dirname(os.fspath(path)))
+        identity = self._identity(found)
+        return identity if self._where(identity) is not None else None
+
+    def _note(
+        self, identity: tuple[int, int], names: tuple[str, ...], undo: Callable[[], None]
+    ) -> None:
+        """Keep a change, which waits in memory."""
+        self._changes.append(Change(identity, names, undo))
+
+    def _forget_in(self, identity: tuple[int, int]) -> None:
+        """Forget every change in a directory, or to a file, gone for good, whose identity a new
+        one may take."""
+        self._changes = [change for change in self._changes if change.identity != identity]
+
+    def _mkdir(
+        self, path: str | os.PathLike[str], mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> None:
+        """Make a directory, as ``os.mkdir()`` does; its name waits in its parent."""
+        mkdir = self._real[0]
+        self._event()
+        mkdir(path, mode, dir_fd=dir_fd)
+        parent, name = self._parent(path, dir_fd), os.path.basename(os.fspath(path))
+        if parent is not None:
+            self._note(parent, (name,), lambda: self._unmake(parent, name))
+
+    def _open(
+        self,
+        path: str | os.PathLike[str],
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        """Open a file, as ``os.open()`` does; one it makes has its name and its bytes wait."""
+        opening = self._real[1]
+        if not flags & os.O_CREAT:
+            return opening(path, flags, mode, dir_fd=dir_fd)
+        self._event()
+        descriptor = opening(path, flags, mode, dir_fd=dir_fd)
+        parent, name = self._parent(path, dir_fd), os.path.basename(os.fspath(path))
+        if parent is not None:
+            made = self._identity(os.fstat(descriptor))
+            self._note(parent, (name,), lambda: self._unmake(parent, name))
+            self._note(made, (), lambda: self._truncate(made))
+        return descriptor
+
+    def _replace(
+        self,
+        source: str | os.PathLike[str],
+        target: str | os.PathLike[str],
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        """Rename over a name, as ``os.replace()`` does; both names wait in their directory."""
+        replacing = self._real[2]
+        self._event()
+        parent = self._parent(target, dst_dir_fd)
+        before = self._read(target, dst_dir_fd)
+        replacing(source, target, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+        if parent is not None:
+            names = (os.path.basename(os.fspath(source)), os.path.basename(os.fspath(target)))
+            self._note(parent, names, lambda: self._unreplace(parent, *names, before))
+
+    def _unlink(self, path: str | os.PathLike[str], *, dir_fd: int | None = None) -> None:
+        """Delete a file, as ``os.unlink()`` does; its name's removal waits, with its bytes."""
+        unlinking = self._real[3]
+        self._event()
+        try:
+            found = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+        except OSError:
+            unlinking(path, dir_fd=dir_fd)  # Raises, as it would.
+            return
+        data = self._read(path, dir_fd)
+        unlinking(path, dir_fd=dir_fd)
+        parent, name = self._parent(path, dir_fd), os.path.basename(os.fspath(path))
+        self._forget_in(self._identity(found))
+        if parent is not None and data is not None:
+            self._note(parent, (name,), lambda: self._restore(parent, name, data))
+
+    def _rmdir(self, path: str | os.PathLike[str], *, dir_fd: int | None = None) -> None:
+        """Remove a directory, as ``os.rmdir()`` does; its name's removal waits."""
+        removing = self._real[4]
+        self._event()
+        found = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+        removing(path, dir_fd=dir_fd)
+        parent, name = self._parent(path, dir_fd), os.path.basename(os.fspath(path))
+        self._forget_in(self._identity(found))
+        if parent is not None:
+            self._note(parent, (name,), lambda: self._restore(parent, name, None))
+
+    def _read(self, path: str | os.PathLike[str], directory: int | None) -> bytes | None:
+        """Read a regular file's bytes by its name, if one is there."""
+        try:
+            descriptor = self._real[1](path, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+        except OSError:
+            return None
+        with os.fdopen(descriptor, "rb") as file:
+            return file.read() if stat.S_ISREG(os.fstat(file.fileno()).st_mode) else None
+
+    def _unmake(self, parent: tuple[int, int], name: str) -> None:
+        """Undo a name made: it goes, with whatever is below it."""
+        directory = self._where(parent)
+        if directory is not None and os.path.lexists(directory / name):
+            self._remove(directory / name)
+
+    def _remove(self, path: Path) -> None:
+        """Remove a file, or a directory and all below it, with the real calls."""
+        if path.is_dir() and not path.is_symlink():
+            for each in path.iterdir():
+                self._remove(each)
+            self._real[4](path)
+        else:
+            self._real[3](path)
+
+    def _truncate(self, identity: tuple[int, int]) -> None:
+        """Undo the bytes written to a file: they never reached the disk."""
+        found = self._where(identity)
+        if found is not None:
+            os.truncate(found, 0)
+
+    def _unreplace(
+        self, parent: tuple[int, int], source: str, target: str, before: bytes | None
+    ) -> None:
+        """Undo a rename over a name: it goes back, and what the name had comes back."""
+        directory = self._where(parent)
+        if directory is not None and os.path.lexists(directory / target):
+            self._real[2](directory / target, directory / source)
+            if before is not None:
+                (directory / target).write_bytes(before)
+
+    def _restore(self, parent: tuple[int, int], name: str, data: bytes | None) -> None:
+        """Undo a name removed: a file comes back with its bytes, a directory empty."""
+        directory = self._where(parent)
+        if directory is None or os.path.lexists(directory / name):
+            return
+        if data is None:
+            self._real[0](directory / name, 0o700)
+        else:
+            (directory / name).write_bytes(data)
+
+
+def test_a_crash_or_a_power_cut_at_any_step_of_a_batch_leaves_what_recovery_settles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An oracle (#339). A batch of two copies, into a vault with no .bin/ yet, meets a crash
+    just before each of its writes, flushes and commits in turn, and a power cut with it or not
+    (:class:`Drive`), one that loses whatever isn't on the disk, or one whose drive had written
+    out the names it was handed and none of the bytes. Every record is whole then, or absent.
+    Then the next bin operation's recovery runs, and a power cut follows it. Each held entry is
+    on the disk at the commit that holds it, names and bytes, the batch's and the recovery's
+    alike. In the end there is an entry for each copy whose file read back whole after the
+    crash, and none for any other: each held, its file whole and its record beside it, and
+    check() finds nothing out of place, no stray file included."""
+    template = open_vault(tmp_path / "template", create=True)
+    template.open_db().close()
+    batch = copies_of(2)
+    data = {copy.path: copy.data for copy in batch}
+    runs = itertools.count()
+
+    def run(crash_at: int | None, cut: str | None) -> tuple[int, int]:
+        """On a copy of the template, keep the batch meeting a crash, then recover; say how many
+        writes, flushes and commits the batch made, and how many copies were kept."""
+        root = tmp_path / str(next(runs))
+        shutil.copytree(template.root, root, symlinks=True)
+        vault = open_vault(root)
+        case = f"a crash before step {crash_at}, and {cut or 'no'} power cut"
+        with contextlib.closing(vault.open_db()) as vault_db:
+            vault_db.execute("PRAGMA synchronous = OFF")  # No power is cut for real here.
+            with monkeypatch.context() as patch:
+                drive = Drive(vault, patch)
+                drive.arm(crash_at)
+                with contextlib.suppress(Crash):
+                    vault_bin.put_copies(vault, vault_db, batch, now=NOW)
+                made = drive.events
+                if cut is not None:
+                    drive.cut(reordered=cut == "a reordered")
+                for record in (vault.root / BIN).glob(f"*/{vault_bin.RECORD}"):
+                    json.loads(record.read_bytes())  # Whole, or it wouldn't be there.
+                whole = {
+                    each.id
+                    for each in vault_bin.entries(vault_db)
+                    if each.state == HELD
+                    or (
+                        (vault.root / each.location).is_file()
+                        and hashlib.sha256((vault.root / each.location).read_bytes()).hexdigest()
+                        == each.sha256
+                    )
+                }
+                drive.arm(None)
+                vault_bin.recover(vault, vault_db)
+                drive.cut()
+            found = vault_bin.check(vault, vault_db)
+            assert (found.unsettled, found.problems) == ([], 0), f"{case}: {found}"
+            assert {each.id for each in found.entries} == whole, case
+            for each in found.entries:
+                assert each.state == HELD, case
+                assert (vault.root / each.location).read_bytes() == data[each.path], case
+                assert record_of(vault, each) == vault_bin._record_of(vault_db, each.id), case
+        return made, len(found.entries)
+
+    steps, kept = run(None, None)
+    assert kept == 2 and steps >= 40  # Every write, flush and commit of it counted.
+    endings = []
+    for crash_at in range(steps):
+        for cut in (None, "a", "a reordered"):
+            endings.append(run(crash_at, cut)[1])
+    # Every outcome is seen: none kept, one, and both, though a crash came before the end.
+    assert set(endings) == {0, 1, 2}
+
+
 # --- Restoring past a rewritten twin (#215) ---------------------------------------------------
 
 
