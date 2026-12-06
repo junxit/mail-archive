@@ -1,0 +1,3 @@
+- Fixed: a refresh keeps the cursor on an expanded conversation's row, and the reader on its thread view, in a folder, a search and a saved view (#359)
+- Added: Pilot tests cover a refresh with the cursor on an expanded conversation's row or message, and a new message that becomes its newest (#359)
+- Changed: docs/PLAN.md §6.1 says where a refresh leaves the cursor in an expanded conversation, in a folder and in a search (#359)
