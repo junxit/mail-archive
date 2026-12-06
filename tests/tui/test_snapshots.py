@@ -1,7 +1,8 @@
 """Snapshots of the TUI (#7 and #30, docs/PLAN.md §6.4): the main screen, the settings and the
 add-account screen at 80×24 and 120×40, in the dark and the light theme, and other screens at
 120×40, on the demo mailbox with a fixed seed, a fixed clock and UTC dates, so the same screen
-draws on every run.
+draws on every run. A conversation's cards are pinned in both themes too, on a mailbox made
+for them (#164, #315).
 
 pytest-textual-snapshot compares each with its SVG under ``__snapshots__/``; after a change to
 the screen that is meant, ``uv run pytest tests/tui/test_snapshots.py --snapshot-update`` writes
@@ -19,6 +20,7 @@ from textual.widgets import Input, Select
 from mail_archive.core.explorer import Mode
 from mail_archive.core.listing import Row
 from mail_archive.demo.mailbox import DemoMailbox
+from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.screens.add_account import AddAccountScreen
 from mail_archive.tui.screens.help import HelpScreen
 from mail_archive.tui.screens.settings import SettingsScreen
@@ -210,12 +212,21 @@ def test_a_conversation_expanded_and_in_the_thread_view(
     assert snap_compare(app_on(demo_mailbox), terminal_size=SIZE, run_before=expand)
 
 
-def test_a_conversations_cards_with_a_note_links_attachments_and_one_opening(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, snap_compare: Callable[..., bool]
-) -> None:
-    """The thread view on a conversation whose messages have a link, an attachment and an HTML
-    part alone (#164): each card's links or attachments under its body, the note the HTML part
-    has above its body, and the newest message's card still opening, its body held back."""
+def cards_app(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, theme: str | None = None
+) -> MailArchiveApp:
+    """The app on the cards' mailbox (:func:`~tests.tui.test_thread_cards.cards_server`), which
+    opens on the conversation whose messages have a link, an attachment and an HTML part alone,
+    with the newest message's body held back, so that its card still says it is opening.
+
+    Args:
+        tmp_path: Where to make the mailbox.
+        monkeypatch: What holds the newest message's body back.
+        theme: A theme to start in; None for the config file's, the dark one.
+
+    Returns:
+        The app, not yet running.
+    """
     show_message = ReaderPane.show_message
 
     def hold_the_newest(
@@ -226,7 +237,27 @@ def test_a_conversations_cards_with_a_note_links_attachments_and_one_opening(
 
     monkeypatch.setattr(ReaderPane, "show_message", hold_the_newest)
     backends = made_backends(tmp_path / "cards", cards_server())
-    assert snap_compare(app_of(backends), terminal_size=SIZE, run_before=settle)
+    return app_of(backends, theme=theme)
+
+
+def test_a_conversations_cards_with_a_note_links_attachments_and_one_opening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, snap_compare: Callable[..., bool]
+) -> None:
+    """The thread view on a conversation whose messages have a link, an attachment and an HTML
+    part alone (#164): each card's links or attachments under its body, the note the HTML part
+    has above its body, and the newest message's card still opening, its body held back."""
+    app = cards_app(tmp_path, monkeypatch)
+    assert snap_compare(app, terminal_size=SIZE, run_before=settle)
+
+
+def test_a_conversations_cards_in_the_light_theme(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, snap_compare: Callable[..., bool]
+) -> None:
+    """The same cards in the light theme (#315): the notes in the muted color of their line's
+    component class, found against the light background, and the marks, the folds and the
+    lists in the light theme's colors."""
+    app = cards_app(tmp_path, monkeypatch, theme="light")
+    assert snap_compare(app, terminal_size=SIZE, run_before=settle)
 
 
 def test_the_keys_screen(demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool]) -> None:

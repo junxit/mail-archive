@@ -150,13 +150,24 @@ def garden(tmp_path: Path) -> Iterator[Backends]:
     yield made_backends(tmp_path / "garden", garden_server())
 
 
-def app_of(backends: Backends) -> MailArchiveApp:
+def app_of(backends: Backends, *, theme: str | None = None) -> MailArchiveApp:
     """The app on some backends, with the tests' clock and UTC dates, and no live updates
     (#13), so that what a test shows doesn't change under it. ``mark_read_on_open`` is off, as
     in ``app_on()``: these tests only move the cursor, and leaving it on would send a UID STORE
-    for each message the cursor rests on (#9, D21)."""
+    for each message the cursor rests on (#9, D21).
+
+    Args:
+        backends: The backends.
+        theme: A theme to start in, as if the config file named it; None for the file's, as
+            ``app_on()`` takes one.
+
+    Returns:
+        The app, not yet running.
+    """
     config = load_config(backends.config_path, default_vault=backends.default_vault, required=True)
     config = dataclasses.replace(config, mark_read_on_open=False)
+    if theme is not None:
+        config = dataclasses.replace(config, theme=theme)
     return MailArchiveApp(backends, config, now=lambda: NOW, tz=UTC, live=False)
 
 
