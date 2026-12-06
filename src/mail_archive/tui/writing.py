@@ -36,7 +36,8 @@ delete makes when there is none yet. It says so in the reader's words, with the 
 again (:meth:`~mail_archive.tui.live.Logins.problem`), as a job whose login is refused as it is
 made does. The read mark that opening a message sets says nothing of a refusal, as it says
 nothing when it works: the refusal's own notification said it, and the status bar names the
-account.
+account. While a refusal stands, the app starts no read mark at all (#318), so its job meets
+only a refusal recorded after the app asked.
 
 **The vault's lock.** A flag change and a delete may touch the vault, so they hold it; a move
 doesn't touch the vault at all, and holds nothing. A job that can't get the lock says so and

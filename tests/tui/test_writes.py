@@ -3,10 +3,15 @@
 They run with Pilot against copies of the shared demo mailbox, whose in-memory servers the
 writes really change, so what reaches the server is checked as well as what the screen says.
 The work is on thread workers (D6).
+
+``\\Seen`` on open is sent once each time the reader comes to a message, not each time the list
+reads the message's row again and shows it afresh, so ``U`` and ``u`` stick (#318).
 """
 
+import asyncio
 import dataclasses
 import json
+import threading
 import time
 from collections.abc import Callable, Iterable
 from contextlib import closing
@@ -20,6 +25,7 @@ from mail_archive.core.imap import ImapCommandError
 from mail_archive.core.listing import SERVER as SERVER_ROW
 from mail_archive.core.listing import Folder, Row
 from mail_archive.core.models import MoveResult
+from mail_archive.core.opening import Where, index_opened
 from mail_archive.core.state import MessageState, Place
 from mail_archive.core.sync import sync_account
 from mail_archive.core.vault import MAILDIR, open_vault, sha256_file
@@ -30,10 +36,10 @@ from mail_archive.tui import writing
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.screens.writing import ChooseFolder, ConfirmDelete
 from mail_archive.tui.widgets.message_list import MessageList
-from mail_archive.tui.widgets.reader import ReaderPane
+from mail_archive.tui.widgets.reader import Loaded, Problem, ReaderPane
 from mail_archive.tui.widgets.sidebar import Sidebar
 from tests.conftest import DEMO_SEED, DEMO_SIZE
-from tests.tui.helpers import SIZE, app_on, config_of, screen_text, settle
+from tests.tui.helpers import SIZE, app_on, config_of, said, screen_text, settle
 
 #: The plain IMAP account of the demo, whose folders are real folders rather than Gmail views.
 WORK = "work"
@@ -311,6 +317,278 @@ def test_read_on_open_follows_the_setting_and_the_row(demo: DemoMailbox) -> None
     assert writing.read_on_open(dataclasses.replace(config, mark_read_on_open=False), unread) is (
         False
     )
+
+
+# --- The read mark: once each time the reader comes to a message (#318) -------------------------
+
+
+async def go_to(pilot: Pilot[None], app: MailArchiveApp, wanted: Callable[[Row], bool]) -> Row:
+    """Put the list's cursor on the first loaded row that is wanted, but the one it is on, and
+    wait for the reader to open it, and for the write that opening it may start (D21).
+
+    Returns:
+        The row, as the list had it before the reader came to it.
+    """
+    messages = app.query_one(MessageList)
+    for index in range(messages.rows):
+        row = messages.row_at(index)
+        if row is not None and index != messages.cursor and wanted(row):
+            messages.move_to(index)
+            await settle(pilot)
+            await done(pilot, app)
+            return row
+    raise AssertionError("no such row in the list")
+
+
+def marked_on_open(app: MailArchiveApp, row: Row) -> bool:
+    """Whether a list row is one message alone that the reader's opening marks read (D21)."""
+    return row.messages == 1 and writing.read_on_open(app.config, row)
+
+
+def the_same(app: MailArchiveApp, row: Row) -> Row:
+    """The list's cursor's row, which must be the same message as a row read before.
+
+    Returns:
+        The row, as the list has it now.
+    """
+    shown = app.query_one(MessageList).current
+    assert shown is not None and (shown.kind, shown.id) == (row.kind, row.id)
+    return shown
+
+
+@pytest.mark.parametrize("conversation", [False, True], ids=["a message", "a conversation"])
+@SILENT_FETCH
+async def test_u_on_the_open_message_sticks_with_the_read_mark_on(
+    demo: DemoMailbox, silent_fetch: bool, conversation: bool
+) -> None:
+    """With mark_read_on_open on, the reader comes to an unread message, which opening marks
+    read, and U then marks it unread: once U's job has ended and read the list again, which shows
+    the message again, it is unread on the server, in the cache and in the list. Nothing marks it
+    read again: no other UID STORE follows, and the top of the undo stack is U's (#318). So for a
+    message alone and for a conversation's current message, the row's own; on a server that
+    names a .SILENT store's messages, and on one that sends nothing (#203)."""
+    demo.servers[WORK].silent_fetch = silent_fetch
+    app = app_on(demo, mark_read=True)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await on_a_message(pilot, app)
+        row = await go_to(  # A conversation's row reads as its own message does: unread.
+            pilot,
+            app,
+            lambda row: (
+                (row.messages > 1) is conversation and writing.read_on_open(app.config, row)
+            ),
+        )
+        folder, uid = uid_of(demo, row)
+        assert "\\Seen" in server_flags(demo, folder, uid)  # Marked read as it opened (D21).
+        stores = demo.servers[WORK].calls.count("UID STORE")
+        await pilot.press("U")
+        await done(pilot, app)
+        assert "\\Seen" not in server_flags(demo, folder, uid)
+        assert "\\Seen" not in cached_flags(demo, row.id)
+        assert the_same(app, row).unread  # As U's job's end read it again from the cache.
+        assert demo.servers[WORK].calls.count("UID STORE") == stores + 1  # U's alone.
+        last = app.undo_stack.last
+        assert last is not None and last.words == "Marked it unread"
+        assert said(app) == ["Marked it unread."], said(app)  # The read mark says nothing.
+
+
+async def test_u_after_a_read_mark_leaves_it_unread_and_a_second_u_reaches_the_write_before(
+    demo: DemoMailbox,
+) -> None:
+    """With mark_read_on_open on: s stars one message, then the reader comes to an unread one,
+    which opening marks read. u takes that read mark back, and the message stays unread, though
+    the job's end reads the list again and the reader shows the message again; so a second u
+    reaches s, and takes the first message's star off (#318)."""
+    app = app_on(demo, mark_read=True)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await on_a_message(pilot, app)
+        first = await go_to(
+            pilot,
+            app,
+            lambda row: (
+                row.messages == 1 and row.state.place is not Place.ONLY_COPY and not row.starred
+            ),
+        )
+        starred = uid_of(demo, first)
+        await pilot.press("s")
+        await done(pilot, app)
+        assert "\\Flagged" in server_flags(demo, *starred)
+        second = await go_to(pilot, app, lambda row: marked_on_open(app, row))
+        opened = uid_of(demo, second)
+        assert "\\Seen" in server_flags(demo, *opened)  # Marked read as it opened (D21).
+        await pilot.press("u")
+        await done(pilot, app)
+        assert "\\Seen" not in server_flags(demo, *opened)
+        assert "\\Seen" not in cached_flags(demo, second.id)
+        assert the_same(app, second).unread
+        await pilot.press("u")
+        await done(pilot, app)
+        assert "\\Flagged" not in server_flags(demo, *starred)
+        assert "\\Seen" not in server_flags(demo, *opened)
+
+
+async def test_moving_off_a_message_and_back_marks_it_read_again(demo: DemoMailbox) -> None:
+    """With mark_read_on_open on, U leaves the open message unread; moving to the next message
+    and back is a new opening of it, which marks it read again, once (#318, D21)."""
+    app = app_on(demo, mark_read=True)
+    server = demo.servers[WORK]
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await on_a_message(pilot, app)
+        row = await go_to(pilot, app, lambda row: marked_on_open(app, row))
+        folder, uid = uid_of(demo, row)
+        await pilot.press("U")
+        await done(pilot, app)
+        assert "\\Seen" not in server_flags(demo, folder, uid)
+        server.calls.clear()
+        for step in ("j", "k"):
+            await pilot.press(step)
+            await settle(pilot)
+            await done(pilot, app)
+        assert not the_same(app, row).unread
+        assert "\\Seen" in server_flags(demo, folder, uid)
+        marks = [call.uids for call in server.calls.matching("store_flags") if uid in call.uids]
+        assert marks == [(uid,)]  # Its read mark, once.
+
+
+def star_in_cache(demo: DemoMailbox, row_id: int) -> None:
+    """Star a message in the header cache, as another process's sync does once another client
+    has starred it on the server."""
+    with closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        (value,) = cache.execute(
+            "SELECT flags FROM server_messages WHERE id = ?", (row_id,)
+        ).fetchone()
+        flags = json.dumps(sorted({*json.loads(value), "\\Flagged"}))
+        with cache:
+            cache.execute("UPDATE server_messages SET flags = ? WHERE id = ?", (flags, row_id))
+
+
+@pytest.mark.parametrize("held", ["read", "indexed"])
+async def test_an_opening_the_lists_own_read_cuts_short_still_marks_it_read_once(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch, held: str
+) -> None:
+    """The reader comes to an unread message, and its opening is held before its read mark: as
+    the message is read, on its thread worker, or as the opening waits for it to be indexed for
+    search. Meanwhile another client stars the message, and the list reads its row again and
+    shows it afresh, which starts the opening again and cuts the first one short. The message is
+    marked read all the same, once (#318, D21)."""
+    app = app_on(demo, mark_read=True)
+    armed = False
+    reading, read_on = threading.Event(), threading.Event()  # Held on its thread worker.
+    indexing, index_on = asyncio.Event(), asyncio.Event()  # Held in the opening's own wait.
+    read, ask = app._read_message, app.data.call
+
+    def held_read(where: Where, wanted: Callable[[], bool]) -> Loaded | Problem | None:
+        result = read(where, wanted)
+        if armed and held == "read" and not reading.is_set():
+            reading.set()
+            assert read_on.wait(30), "the test never let the read go"
+        return result
+
+    async def held_call(
+        function: Callable[..., object], *args: object, wanted: Callable[[], bool] | None = None
+    ) -> object:
+        if function is index_opened and armed and held == "indexed" and not indexing.is_set():
+            indexing.set()
+            await index_on.wait()  # Cut short here, as the opening waits for the data thread.
+        return await ask(function, *args, wanted=wanted)
+
+    monkeypatch.setattr(app, "_read_message", held_read)
+    monkeypatch.setattr(app.data, "call", held_call)
+    reached = reading.is_set if held == "read" else indexing.is_set
+    server = demo.servers[WORK]
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await on_a_message(pilot, app)
+        reader, messages = app.query_one(ReaderPane), app.query_one(MessageList)
+        index, row = next(
+            (n, one)
+            for n in range(messages.rows)
+            if (one := messages.row_at(n)) is not None
+            and one.state.place is Place.SERVER_ONLY  # Not indexed till it is opened.
+            and marked_on_open(app, one)
+        )
+        folder, uid = uid_of(demo, row)
+        server.calls.clear()
+        armed = True
+        messages.move_to(index)
+        try:
+            await until(pilot, reached, "the opening, held")
+            first = reader.row
+            star_in_cache(demo, row.id)  # Another client starred it; another process synced.
+            app.refresh_mail()  # As the poll does once it finds that another process wrote.
+            await until(
+                pilot,
+                lambda: reader.row is not first and reader.row is not None and reader.row.starred,
+                "the row shown afresh",
+            )
+        finally:
+            read_on.set()
+            index_on.set()
+        await settle(pilot)
+        await done(pilot, app)
+        assert "\\Seen" in server_flags(demo, folder, uid)
+        assert [call.uids for call in server.calls.matching("store_flags")] == [(uid,)]
+
+
+@pytest.mark.parametrize("unread", [False, True], ids=["read, then U", "unread, then U twice"])
+async def test_u_before_the_opening_has_read_the_message_sticks(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch, unread: bool
+) -> None:
+    """The reader comes to a message, and each opening of it is held as it reads it, as a fetch
+    from a slow server is; meanwhile U says how it reads: once, on a message that reads as read,
+    or twice, on one that reads as unread. Once the openings have read it, nothing marks it read:
+    it stays unread, as U left it, and the only UID STOREs are U's (#318)."""
+    app = app_on(demo, mark_read=True)
+    armed, target = False, ("", 0)
+    reached, gate = threading.Event(), threading.Event()
+    read = app._read_message
+
+    def held_read(where: Where, wanted: Callable[[], bool]) -> Loaded | Problem | None:
+        result = read(where, wanted)
+        if armed and (where.folder, where.uid) == target:
+            reached.set()
+            assert gate.wait(30), "the test never let the reads go"
+        return result
+
+    monkeypatch.setattr(app, "_read_message", held_read)
+    server = demo.servers[WORK]
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await on_a_message(pilot, app)
+        reader, messages = app.query_one(ReaderPane), app.query_one(MessageList)
+        index, row = next(
+            (n, one)
+            for n in range(messages.rows)
+            if (one := messages.row_at(n)) is not None
+            and n != messages.cursor
+            and one.messages == 1
+            and one.state.place is not Place.ONLY_COPY
+            and one.unread is unread
+        )
+        target = uid_of(demo, row)
+        server.calls.clear()
+        armed = True
+        messages.move_to(index)
+        presses = 2 if unread else 1
+        try:
+            await until(pilot, reached.is_set, "the opening, held")
+            for _ in range(presses):
+                before = reader.row
+                await pilot.press("U")
+                await until(
+                    pilot,
+                    lambda before=before: writing.KIND not in app.jobs and reader.row is not before,
+                    "U's job's end, and the row shown afresh",
+                )
+        finally:
+            gate.set()
+        await settle(pilot)
+        await done(pilot, app)
+        assert "\\Seen" not in server_flags(demo, *target)
+        assert len(server.calls.matching("store_flags")) == presses  # U's alone.
 
 
 # --- Moving --------------------------------------------------------------------------------------

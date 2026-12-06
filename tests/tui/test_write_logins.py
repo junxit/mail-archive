@@ -7,7 +7,8 @@ that a wrong password goes to the server once. While a refusal stands, a write s
 changes nothing, and says why in the reader's words (#125); ``ctrl+r``'s login, once it works,
 or a changed password ends it. A refusal that a write's own login meets is recorded and said
 once, as a sync's is, so the automatic syncs don't log in with that password either. No frame
-that a write's failed login keeps holds the password (D16).
+that a write's failed login keeps holds the password (D16). While a refusal stands, opening a
+message starts no read mark at all, so it reads no password and turns no write away (#318).
 
 A write's login doesn't wait for another login's answer under the vault's lock (#320): the write
 lets the lock go to wait, so a command that needs the vault meanwhile, such as a restore from
@@ -47,6 +48,7 @@ from mail_archive.core.imap import (
 )
 from mail_archive.core.listing import Row
 from mail_archive.core.logins import REREAD_AFTER, LoginRefused, RefusedLogins
+from mail_archive.core.opening import Origin
 from mail_archive.core.state import MessageState, Place
 from mail_archive.core.sync import LOCK_DIR
 from mail_archive.core.vault import VaultBusy, open_vault, vault_lock
@@ -57,6 +59,7 @@ from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui import removing, writing
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.screens.writing import ChooseFolder, ConfirmDelete
+from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.work import Job, Reporter
 from tests.conftest import DEMO_SEED
 from tests.core.test_logins import Clock, candidates, watched
@@ -73,7 +76,7 @@ from tests.tui.test_live import (
     until,
 )
 from tests.tui.test_live import refused as work_refused
-from tests.tui.test_reader_logins import WORK_PROBLEM, Gate, listed, open_row
+from tests.tui.test_reader_logins import WORK_PROBLEM, Gate, listed, open_row, rows_shown
 from tests.tui.test_writes import (
     cached_flags,
     deleted_mail,
@@ -286,6 +289,106 @@ async def test_while_a_refusal_stands_u_m_and_hash_send_no_login_and_change_noth
         assert uid not in server_uids(demo, folder)
         assert logins.writes("work") == [password, password]  # U's, then m's.
         assert said.refusals() == [WORK_REFUSED]
+
+
+def unread_in_vault(app: MailArchiveApp) -> tuple[int, int]:
+    """An unread message the open folder's list shows alone, in the vault, but the one the
+    reader shows: the reader opens it from its file, and opening it marks it read (D21).
+
+    Returns:
+        Its row's kind and id.
+    """
+    keys = set(listed(app, Place.IN_VAULT))
+    return next(
+        (row.kind, row.id)
+        for row in rows_shown(app)
+        if row is not None and row.unread and (row.kind, row.id) in keys
+    )
+
+
+async def test_while_a_refusal_stands_opening_a_message_starts_no_read_mark(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With mark_read_on_open on, the reader's login to work is refused, as it opens a message
+    only on the server. Then the reader comes to an unread message of work's that the vault
+    holds, and opens it from its file: no read mark's job starts, so nothing shows the row read,
+    no password is read, though the refused login's read no longer stands, and nothing goes to
+    work's server; and U right after isn't turned away as a change already running, but says why
+    the refusal stops it. Once ctrl+r's login works, the reader coming to the message again marks
+    it read, once (#318, D21).
+
+    The app runs without live updates, so that no sweep holds the vault as the read mark is made.
+    """
+    logins, clock = Logins(demo, refused="work"), Clock()
+    app = app_on(demo, backends=logins.backends(), mark_read=True)
+    app.logins.refused.clock = clock
+    said = Said(app)
+    server = demo.servers["work"]
+    started: list[str] = []
+    start_job = app.start_job
+
+    def counted(job: Job, body: Callable[[Reporter], None]) -> None:
+        started.append(job.kind)
+        start_job(job, body)
+
+    monkeypatch.setattr(app, "start_job", counted)
+
+    def opening() -> bool:
+        return any(one.group == "opening" and one.is_running for one in app.workers)
+
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await to_folder(pilot, app, "work", "INBOX")  # Its first message is only on the server,
+        await pilot.press("l")
+        await settle(pilot)
+        assert "work" in app.logins.refused  # so the reader's login to open it was refused.
+        messages, shown = app.query_one(MessageList), []
+        show_flags = messages.show_flags
+
+        def showing(key: tuple[int, int], *, unread: bool, starred: bool) -> bool:
+            shown.append(unread)
+            return show_flags(key, unread=unread, starred=starred)
+
+        monkeypatch.setattr(messages, "show_flags", showing)
+        key = unread_in_vault(app)
+        clock.advance(REREAD_AFTER)  # A write's ask reads the password again from now (#152).
+        reads, calls = logins.reads("work"), server.calls.count()
+        started.clear()
+        reader = await open_row(app, key)
+        assert reader.loaded is not None and reader.loaded.opened.origin is Origin.VAULT
+        await until(lambda: not opening(), "the opening's end")
+        assert started == [] and shown == []  # No read mark's job, so nothing shown read,
+        assert logins.reads("work") == reads and server.calls.count() == calls  # nor read.
+        row = messages.current
+        assert row is not None and (row.kind, row.id) == key and row.unread
+        await pilot.press("U")  # Right after: no read mark's job runs, to turn it away.
+        await done(pilot, app)
+        assert started == [writing.KIND]  # U's own.
+        assert not [text for text in said.texts if "running already" in text], said.texts
+        assert f"Can't change it: {WORK_PROBLEM}" in said.texts, said.texts
+        assert server.calls.count() == calls and logins.writes("work") == []
+        row = messages.current
+        assert row is not None and (row.kind, row.id) == key and row.unread
+        logins.refused.clear()  # The provider lets the account in again.
+        await pilot.press("ctrl+r")
+        await until(lambda: "sync" not in app.jobs, "ctrl+r's sync")
+        await settle(pilot)
+        assert "work" not in app.logins.refused
+        folder, uid = uid_of(demo, row)
+        server.calls.clear()
+        other = next(
+            (one.kind, one.id)
+            for one in rows_shown(app)
+            if one is not None
+            and not one.unread
+            and (one.kind, one.id) in listed(app, Place.IN_VAULT)
+        )
+        await open_row(app, other)  # Read already: opening it marks nothing.
+        await open_row(app, key)  # The reader comes to it again.
+        await settle(pilot)
+        await done(pilot, app)
+        assert [call.uids for call in server.calls.matching("store_flags")] == [(uid,)]
+        assert "\\Seen" in server_flags(demo, folder, uid)
 
 
 async def test_a_writes_login_the_server_refuses_is_recorded_and_said_once(
