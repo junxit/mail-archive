@@ -38,8 +38,10 @@ uv run pytest
 ### Work from an issue
 
 Every change starts from a GitHub issue. Each phase of the roadmap is a milestone, and each
-issue is sized for one pull request. Check that the issues it depends on are closed before
-starting.
+issue is sized for one pull request. A pull request may instead close a small group of issues
+that change the same code, where [docs/ROADMAP.md](docs/ROADMAP.md) names the group
+([D13](docs/decisions.md#d13-tickets-and-workflow)). Check that the issues it depends on are
+closed before starting; a group's issues may also depend on each other.
 
 ### Branch naming
 
@@ -65,8 +67,8 @@ trailers for AI tools.
 
 ### Changelog
 
-Every pull request adds its own file, `changelog.d/<n>.txt`, where `<n>` is the issue it
-closes, or the branch's slug if there's none. It holds one line per change:
+Every pull request adds its own file, `changelog.d/<n>.txt`, for each issue `<n>` it closes, or
+one named for the branch's slug if it closes none. Each holds one line per change:
 
 ```text
 - Added|Changed|Fixed|Removed: <one sentence of about 150 characters at most> (#<n>)
@@ -95,17 +97,19 @@ its `[YYYY-MM-DD] - Version X.Y.Z` section, and deletes the files.
 2. Title it like a commit (`feat: add the sync engine`). The description describes the
    current state, not the history, under these headings:
    - what changed and why;
-   - `Closes #<issue>`;
+   - `Closes #<issue>`, once for each issue it closes;
    - how it was verified: the commands you ran, and a screenshot or snapshot diff for any
      TUI change;
-   - the acceptance criteria;
+   - the acceptance criteria; a group's description gives each issue's under a heading of its
+     own;
    - deviations from the ticket or the docs;
-   - Known limits, one line each, with a follow-up issue for any that needs real work;
+   - Known limits, one line each, with a follow-up issue for any that needs real work, filed
+     as [D13](docs/decisions.md#d13-tickets-and-workflow) says;
    - Calls I made: each reversible choice made without the owner, and how to undo it;
    - worth a close look.
 
    Each round edits these in place, and the commits record the rounds. Aim for under
-   8,000 characters.
+   8,000 characters, and about 4,000 more for each issue after the first in a group.
 3. CI must pass: `ruff check`, `ruff format --check` and `pytest`, plus the integration job
    once it exists.
 4. Reviews follow [ORCHESTRATION.md's Reviews section](docs/ORCHESTRATION.md#reviews): a
