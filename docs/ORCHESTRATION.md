@@ -1,8 +1,9 @@
 # Orchestration
 
-How one Claude Code session runs the roadmap. It starts one ticket agent per ticket, in parallel
-wherever dependencies allow, each in its own git worktree. The owner approves every batch before
-it starts, and every pull request before it merges.
+How one Claude Code session runs the roadmap. It starts one ticket agent per ticket, or per group
+of tickets that share a pull request, in parallel wherever dependencies allow, each in its own
+git worktree. The owner approves every batch before it starts, and every pull request before it
+merges.
 
 This file is the orchestrator's protocol. Re-read it after any context compaction or restart.
 
@@ -12,7 +13,7 @@ This file is the orchestrator's protocol. Re-read it after any context compactio
 |---|---|---|---|
 | Owner | Jade (`junxit` on GitHub) | Approves each batch; reviews each pull request on GitHub, then merges it there or approves the merge in the session; does the owner checks; makes decisions | |
 | Orchestrator | One Claude Code session at the repo root, on `main` | Plans batches, starts and briefs each ticket agent in its own worktree, relays questions and review comments, verifies results, keeps branches current, merges pull requests the owner approves in the session, cleans up after every merge, reports status | Writes ticket code; merges without the owner's approval |
-| Ticket agent | One background subagent per ticket | Builds its ticket in its own worktree, opens the pull request, gets CI green, reports back | Merges; touches the main checkout or another ticket's worktree; asks the owner directly |
+| Ticket agent | One background subagent per ticket, or per group of tickets that share a pull request ([D13](decisions.md#d13-tickets-and-workflow)) | Builds its ticket, or each ticket in its group, in its own worktree, opens the pull request, gets CI green, reports back | Merges; touches the main checkout or another agent's worktree; asks the owner directly |
 
 ## Where the truth lives
 
@@ -47,14 +48,19 @@ state from these:
 2. **Find what's ready.** Ready means an open issue with no `in progress` label, whose
    dependencies are all closed.
 3. **Gate 1: propose a batch.** Ask with AskUserQuestion and `multiSelect: true`.
-   - A question holds at most four options, so group the ready tickets by lane
-     ([ROADMAP.md](ROADMAP.md)). Use up to four tickets per question, and up to four questions.
-   - For each ticket, give its title, what it unblocks, and any overlap. Tickets that change the
-     same screens are safer one after another (ROADMAP, "Order of work").
+   - A question holds at most four options, so sort the ready tickets by lane
+     ([ROADMAP.md](ROADMAP.md)). Use up to four tickets or groups per question, and up to four
+     questions.
+   - A group ROADMAP names is one option. It is ready once its tickets depend only on closed
+     tickets and on each other.
+   - For each ticket, in a group or not, give its title, what it unblocks, and any overlap.
+     Tickets that change the same screens are safer one after another (ROADMAP, "Order of
+     work").
    - Recommend no more than four ticket agents running at once. The owner decides.
-4. **Start each approved ticket:**
-   - add the `in progress` label to its issue, creating the label first if it doesn't exist;
-   - start its ticket agent in its own worktree, in the background, with
+4. **Start each approved ticket or group:**
+   - add the `in progress` label to each ticket's issue, creating the label first if it doesn't
+     exist;
+   - start its ticket agent, one for a whole group, in its own worktree, in the background, with
      [the brief](#the-ticket-agents-brief) (see [Worktrees](#worktrees)).
 5. **While agents work.** Answer factual questions from the docs yourself. Take anything that
    needs a decision to the owner.
@@ -62,21 +68,21 @@ state from these:
    - the pull request is assigned to the owner. If it isn't, run
      `gh pr edit <pr> --add-assignee junxit`;
    - CI is green on the pull request (`gh pr checks <pr>`);
-   - the description has `Closes #<n>` and the verification steps;
-   - every acceptance criterion is ticked in the issue, except "(owner check)" items, which are
-     listed in the pull request;
+   - the description has `Closes #<n>` once per ticket, and the verification steps;
+   - every acceptance criterion is ticked in its ticket's own issue, except "(owner check)"
+     items, which are listed in the pull request;
    - the branch is current with `main` (see
      [Keeping branches current](#keeping-branches-current));
-   - the diff stays inside the ticket's Scope, and changes to `docs/decisions.md` have the
-     owner's approval;
+   - the diff stays inside the ticket's Scope, or its group's tickets' Scopes, and changes to
+     `docs/decisions.md` have the owner's approval;
    - new dependencies are pinned exactly, `uv.lock` is updated, and no license is GPL or AGPL;
-   - its `changelog.d/<n>.txt`, and the README where needed, are updated, and the
+   - each ticket's `changelog.d/<n>.txt`, and the README where needed, are updated, and the
      description has the shape [CONTRIBUTING.md](../CONTRIBUTING.md) gives.
 
-   Then review it at its tier, as [Reviews](#reviews) says, and fix or record what the
+   Then review each ticket at its tier, as [Reviews](#reviews) says, and fix or record what the
    review finds.
 7. **Gate 2: hand it to the owner.** In the session, show:
-   - the pull request link;
+   - the pull request link, and for a group, each ticket it closes;
    - a short summary, at most five lines;
    - how it was verified;
    - the owner checks;
@@ -93,14 +99,14 @@ state from these:
    While the owner reviews, [watch the pull requests](#watching-pull-requests).
 8. **After a merge, or on the owner's approval in the session:**
    - on approval, squash-merge exactly the head you verified. Use the pull request's title as
-     the subject and the body of the ticket's own commit, so no merge commit's message or
-     `Co-Authored-By` trailer reaches `main`:
+     the subject and the body of the ticket's own commit (for a group, each ticket's, in order),
+     so no merge commit's message or `Co-Authored-By` trailer reaches `main`:
      `gh pr merge <pr> --squash --match-head-commit <sha> --subject "<title> (#<pr>)" --body "<body>"`.
      GitHub deletes the branch. If the owner merged on GitHub, skip this;
    - in the main checkout, run `git pull --ff-only`;
    - remove the worktree and delete its local branch;
-   - confirm the issue closed, and remove its `in progress` label
-     (`gh issue edit <n> --remove-label "in progress"`). If it didn't close, close it with a
+   - confirm each ticket's issue closed, and remove its `in progress` label
+     (`gh issue edit <n> --remove-label "in progress"`). If one didn't close, close it with a
      link to the pull request;
    - watch CI on `main`. If it fails, start nothing new until it's fixed;
    - rebase every other pull request still waiting for the owner (see
@@ -130,12 +136,13 @@ This needs Claude Code 2.1.304 or later; it was checked with 2.1.314.
   - It branches from `origin/main`, so fetch first; step 1 of the loop does.
   - The agent's shell runs inside the worktree, and its edits to the main checkout are blocked.
 - **The branch.** Claude Code names the worktree's branch itself. The brief's first step renames
-  it to `feature/<n>-<slug>`, and checks that it starts at `origin/main`.
+  it to `feature/<n>-<slug>`, and checks that it starts at `origin/main`. A group's tickets share
+  one worktree and one branch, named for the first ticket ROADMAP lists in the group.
 - **CLAUDE.md isn't loaded** for agents in these worktrees, so the brief tells them to read it.
 - **Keep track.** Put each agent's worktree path and branch on the status board. Claude Code
-  asks that agent IDs stay internal, so the board names agents by ticket. The orchestrator keeps
-  the IDs to resume agents. The Agent result reports the path and branch, and
-  `git worktree list` shows them again after a restart.
+  asks that agent IDs stay internal, so the board names agents by ticket, a group's by each of
+  its tickets. The orchestrator keeps the IDs to resume agents. The Agent result reports the path
+  and branch, and `git worktree list` shows them again after a restart.
 - **Requested changes.** Resume the same agent with SendMessage. Begin the message by asking it
   to confirm it is in its worktree, on its branch (`pwd`, `git branch --show-current`). Claude
   Code doesn't document whether a resumed agent returns to its worktree. If it isn't there, or
@@ -172,7 +179,7 @@ Replace `<branch>` with the branch named on the prompt's `git switch -c` line, f
 Orchestration rules for this ticket:
 - You run in your own git worktree, your current directory, created from origin/main. Work only
   there. Never edit files or run commands in the main checkout
-  (/Users/Jade/source/junxit/mail-archive) or in another ticket's worktree.
+  (/Users/Jade/source/junxit/mail-archive) or in another agent's worktree.
 - Run one plain command per call: no chains with ; or &&, no $( ), and no cd or -C in front.
   The worktree guard refuses compound commands it can't verify.
 - Start with these steps, in your worktree. They replace the prompt's "git switch" steps:
@@ -209,12 +216,34 @@ Orchestration rules for this ticket:
   Worth a close look: where the owner should focus the review
 ```
 
+For a group, fetch each ticket's prompt and send them all whole, in the order ROADMAP lists the
+group, followed by the text above and then this one. `<branch>` is the first ticket's.
+
+```text
+This pull request closes a group: #<a>, #<b> and #<c>, built in that order. The rules above hold
+for each of them:
+- One worktree, one branch (<branch>) and one pull request. Commit each ticket's work on its
+  own, so each ticket's review can read its own commits.
+- Tick each ticket's acceptance criteria in its own issue, and give each its own
+  changelog.d/<n>.txt. Don't close any issue, or edit one outside the group.
+- The description says Closes #<n> once per ticket, and gives each ticket's acceptance criteria
+  under a heading of its own. It may run about 4,000 characters over 8,000 for each ticket after
+  the first.
+- A blocker in one ticket holds the whole group's merge, so name any blocker first in your
+  report. The report gives the acceptance criteria ticket by ticket.
+```
+
 ## Reviews
 
 Review effort follows risk, and review rounds stop. These rules come from the owner
 (2026-11-08). They leave D9 and both gates as they are.
 
 **Tiers.** Give each ticket's tier at gate 1; the owner can move it.
+- In a group, each ticket keeps its own tier and gets its own review at that tier. A full-tier
+  pair gets a reviewer per ticket or per area.
+- Tiers bound a group ([D13](decisions.md#d13-tickets-and-workflow)): none-tier tickets go in
+  groups, light ones in groups of about three at most, and full-tier ones alone, or in pairs only
+  where they change the same function.
 
 | Tier | Applies to | Review |
 |---|---|---|
@@ -236,9 +265,12 @@ Review effort follows risk, and review rounds stop. These rules come from the ow
 - **Nit:** wording, naming, comments, test tidiness.
 
 **Merge bar.** No open High or Medium.
+- A group merges whole, so a blocker in any one of its tickets, such as an open High or Medium or
+  a blocking question, holds the whole group's merge.
 - Each Low becomes one line in the pull request's Known limits. It becomes a follow-up ticket
-  only when it needs real work; list those at gate 2, and the merge doesn't wait for the
-  owner's answer.
+  only when it needs real work, and then in Later unless it blocks the phase's exit (see
+  [When things go wrong](#when-things-go-wrong)); list those at gate 2, and the merge doesn't
+  wait for the owner's answer.
 - Drop Nits, except docs-only ones fixed during a round that's already running.
 
 **Rounds.** A round is one fix pass and its re-check, and a pull request gets two at most.
@@ -370,10 +402,18 @@ Done:       Phase 1 0/12 · Phase 2 0/7 · Phase 3 0/5 · Phase 4 0/3 · Phase 5
 - **Auto mode blocks an agent's command.** Don't run it for the agent: that would get around
   the owner's permission settings. Take it to the owner, with a safer alternative if there is
   one.
-- **New work turns up.** With the owner's approval, file a ticket in the right milestone with a
-  handoff prompt in the same format. Add it to [ROADMAP.md](ROADMAP.md) in the open pull
-  request that found it; otherwise collect the session's new tickets and add them all in one
-  docs pull request (ROADMAP's "When the plan changes").
+- **New work turns up.** With the owner's approval, file a ticket with a handoff prompt in the
+  same format, in the milestone D13's filing rule gives
+  ([decisions.md](decisions.md#d13-tickets-and-workflow)):
+  - a phase's, only for a High or Medium on the [Reviews](#reviews) scale, or for work that blocks
+    the phase's exit, such as work its manual checks need, or work that a later phase's ticket
+    depends on or is worth landing after;
+  - otherwise Later, a milestone that gates no phase, if it is filed at all. Each Low keeps its
+    one line in the pull request's Known limits.
+
+  Add it to [ROADMAP.md](ROADMAP.md) in the open pull request that found it; otherwise collect
+  the session's new tickets and add them all in one docs pull request (ROADMAP's "When the plan
+  changes").
 - **A decision has to change.** Ask the owner. The pull request to `docs/decisions.md` merges
   before any code relies on the change.
 - **Benchmarks are slow locally.** Several agents share the machine, so local benchmark times

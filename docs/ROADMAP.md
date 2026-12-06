@@ -28,10 +28,13 @@ Six rules shape the order of the work.
      testable offline, on every run.
    - Dovecot in CI covers real IMAP ([D14](decisions.md#d14-testing)).
    - Real accounts are needed only for the manual checks at the end of a phase.
-4. **One ticket, one pull request.** Each ticket is sized for one session, and its first comment
-   is a handoff prompt. Agents open the pull request and stop, and nothing merges without the
-   owner's approval. An orchestrating session can run the tickets in parallel
-   ([ORCHESTRATION.md](ORCHESTRATION.md)).
+4. **One ticket, or one small group, per pull request.** Each ticket is sized for one session,
+   and its first comment is a handoff prompt. A pull request may close a small group of tickets
+   that change the same code, where this file names the group
+   ([D13](decisions.md#d13-tickets-and-workflow)). A blocker in one holds the whole group's merge,
+   so a group is formed only from tickets that would land one after another anyway. Agents open
+   the pull request and stop, and nothing merges without the owner's approval. An orchestrating
+   session can run the tickets and groups in parallel ([ORCHESTRATION.md](ORCHESTRATION.md)).
 5. **Safety gates the destructive work.** The archive & delete engine (#14) ships with a
    fault-injection suite. That suite must pass before anything deletes from a real server.
 6. **Decisions are settled up front.** Changing one takes a pull request to
@@ -953,7 +956,7 @@ coroutine object, builds only on #276, so it can start once #276 is merged.
 merged. A phase is done only when its manual checks (below) pass.
 
 **Running tickets in parallel:**
-- Give each ticket its own worktree or clone.
+- Give each ticket, or each group, its own worktree or clone.
 - Tickets that change the same screens are safer in sequence:
   - #29 and #30 both extend #7's app;
   - #11 and #12 both change the sidebar and the message list;
@@ -1058,24 +1061,27 @@ merged. A phase is done only when its manual checks (below) pass.
 
 ## How a step gets done
 
-1. **Pick a ticket.** Choose an open ticket whose "Builds on" tickets are all closed. To check
-   one, run `gh issue view <n> --json state`.
+1. **Pick a ticket, or a group.** Choose an open ticket whose "Builds on" tickets are all closed.
+   To check one, run `gh issue view <n> --json state`. Or choose a group this file names, once
+   its tickets build only on closed tickets and on each other. A group's tickets go through the
+   steps below together, in one session and one pull request.
 2. **Start a session.** Open a fresh Claude Code session at the repository root, and paste the
-   handoff prompt from the ticket's first comment.
+   handoff prompt from the ticket's first comment; for a group, each ticket's, in the group's
+   order.
 3. **Build it.** The session:
    - reads [CLAUDE.md](../CLAUDE.md) automatically;
    - reads the ticket with `gh issue view <n>` (the comments come from `--comments`);
    - reads the decisions, this roadmap, the plan and the contributing guide;
-   - branches as `feature/<n>-<slug>`;
+   - branches as `feature/<n>-<slug>`, a group as its first ticket's;
    - builds the core and its tests first, and the interface second.
 4. **Check it's done:**
-   - every acceptance criterion it can verify is ticked in the issue. Criteria marked
-     "(owner check)" stay unticked, with their steps in the pull request;
+   - every acceptance criterion it can verify is ticked in its ticket's own issue. Criteria
+     marked "(owner check)" stay unticked, with their steps in the pull request;
    - `ruff check`, `ruff format --check` and `pytest -W error` pass. Criteria that name Dovecot
      are verified by CI's integration job, and benchmarks run in CI's bench job;
-   - each change has its line in `changelog.d/<n>.txt`, and README is updated. Where a
-     ticket's handoff prompt says `changelog.txt`, CONTRIBUTING.md's changelog rule wins;
-   - a pull request is open with `Closes #<n>`, and CI is green.
+   - each change has its line in its ticket's `changelog.d/<n>.txt`, and README is updated.
+     Where a ticket's handoff prompt says `changelog.txt`, CONTRIBUTING.md's changelog rule wins;
+   - a pull request is open with `Closes #<n>` once per ticket, and CI is green.
 5. **Merge.** The owner reviews and merges, or approves the merge in an orchestrating session
    ([ORCHESTRATION.md](ORCHESTRATION.md)). Pull requests are squash-merged. A milestone closes when all its tickets are merged and
    the phase's exit criteria in [PLAN §7](PLAN.md#7-roadmap) are checked.
@@ -1099,10 +1105,15 @@ Agents can't reach real mail accounts, so these checks fall to the owner. Some a
 
 ## When the plan changes
 
-- **New work found mid-ticket:** open a new issue in the right milestone. Give it a handoff prompt
-  in the same format (copy an existing one). Add it to the tables and graph above in the open
-  pull request that found it; otherwise collect the session's new tickets and add them all in
-  one docs pull request, never one per ticket.
+- **New work found mid-ticket:** it becomes a ticket in a phase only if it is High or Medium on
+  the severity scale in [ORCHESTRATION.md](ORCHESTRATION.md#reviews), or blocks the phase's
+  exit. Exit blockers include work the phase's manual checks need, and work that a later phase's
+  ticket builds on or is worth landing after. Anything else is filed, if at all, in Later, a
+  milestone that gates no phase ([D13](decisions.md#d13-tickets-and-workflow)); each Low keeps
+  its one line in the pull request's Known limits. Give a new issue a handoff prompt in the same
+  format (copy an existing one). Add it to the tables and graph above in the open pull request
+  that found it; otherwise collect the session's new tickets and add them all in one docs pull
+  request, never one per ticket.
 - **Splitting a ticket:** close it with links to the tickets that replace it, and update this file.
 - **A decision has to change:** first, a pull request that edits [decisions.md](decisions.md) and
   is approved by the owner. Only then can code rely on the new decision.

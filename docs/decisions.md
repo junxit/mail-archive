@@ -320,9 +320,26 @@ list, `space` selects.
 
 ## D13. Tickets and workflow
 
-- **Structure.** Each phase is a GitHub milestone, and each ticket is one pull request. A
-  ticket's first comment is the handoff prompt for whoever picks it up.
+- **Structure.** Each phase is a GitHub milestone, and each ticket is one pull request, or part of
+  one: a pull request may close a small group of tickets that change the same code, where
+  [ROADMAP.md](ROADMAP.md) names the group. A ticket's first comment is the handoff prompt for
+  whoever picks it up.
+  - By review tier ([ORCHESTRATION.md](ORCHESTRATION.md#reviews)): none-tier tickets go in
+    groups, light ones in groups of about three at most, and full-tier ones alone, or in pairs
+    only where they change the same function.
+  - Each ticket in a group keeps its own review at its tier, and a full-tier pair gets a reviewer
+    per ticket or per area. Each ticket's acceptance criteria are ticked in its own issue, each
+    has its own `changelog.d/<n>.txt`, and the pull request says `Closes #<n>` once per ticket.
+  - A blocker in one ticket holds the whole group's merge, so a group is formed only where its
+    tickets would land one after another anyway (ROADMAP's "safer in sequence").
+  - Pull requests and merging, below, hold for a group's pull request as for any other.
 - **Labels.** `P1` marks Phases 1–4; `P2` marks Phase 5's optional extras.
+- **Filing.** A finding becomes a ticket in a phase only if it is High or Medium, on the severity
+  scale in [ORCHESTRATION.md](ORCHESTRATION.md#reviews), or blocks the phase's exit. Exit
+  blockers include work the phase's manual checks need, and work that a later phase's ticket
+  depends on or is worth landing after. Anything else is filed, if at all, in Later, a milestone
+  that gates no phase; its tickets keep the `P1` or `P2` label of what they belong to. Either
+  way, each Low gets one line in its pull request's Known limits.
 - **Pull requests.** Branches, commits, the changelog and reviews follow
   [CONTRIBUTING.md](../CONTRIBUTING.md). Agents open the pull request and stop.
 - **Merging.** The owner reviews every pull request. Nothing merges without the owner's explicit
@@ -334,6 +351,10 @@ list, `space` selects.
   Agents leave them unticked, and list their steps in the pull request.
 - **Numbering.** Ticket numbers don't follow build order, because some tickets were split after
   review on 2026-10-30. [ROADMAP.md](ROADMAP.md) gives the order.
+- Changed 2026-12-06, as the owner approved. Each ticket used to be a pull request of its own,
+  though each pull request holds the one-at-a-time merge queue for about 25 minutes, mostly CI's
+  test job. Any finding could also become a ticket in its phase, so Phase 2 grew faster than it
+  closed.
 
 ## D14. Testing
 

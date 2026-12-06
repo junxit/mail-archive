@@ -1,0 +1,2 @@
+- Changed: D13 lets a pull request close a small group of tickets that change the same code, each still reviewed at its own tier (batching-and-filing)
+- Changed: D13 makes a finding a phase's ticket only if it is High or Medium or blocks the phase's exit; the rest goes, if filed, to Later, which gates no phase (batching-and-filing)
