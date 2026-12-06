@@ -282,6 +282,7 @@ mail-archive/
 ├── Maildir/<account>/<folder>/       cur/ new/ tmp/
 │   └── cur/<uidvalidity>-<uid>:2,<FLAGS>.eml
 └── .bin/<id>/<path in the vault>     anything removed from the vault, kept bin_retention_days (30)
+    .bin/<id>/.entry.json             its entry's record, what vault.db holds of it (#130)
 
 <data dir>/mail-archive/              ~/Library/Application Support on macOS, the XDG data dir on Linux
 ├── cache.db                          header cache, folder sync state, FTS5 indexes, threads, the
@@ -309,7 +310,8 @@ mail-archive/
   start of an archive of the account, from the header cache's rows of its message, found by its
   `X-GM-MSGID`, while this `cache.db` has one, and a row whose message left Gmail before any
   `cache.db` that saw it never does: its copy threads by its own headers (§5.5).
-  `rebuild-index` reconstructs as much as it can from file names and contents alone,
+  `rebuild-index` reconstructs as much as it can from file names and contents alone, and the
+  vault bin's entries from the records beside their files (below),
   keeping what it can't re-derive from the rows it has, and the start of the next archive of
   the account, whatever it selects, fills in most of the rest from the header cache's row for
   each file's message, found by folder, UIDVALIDITY and UID, mail gone from the server included,
@@ -420,6 +422,24 @@ mail-archive/
   messages the user chose by id, saves it again and drops every record of that removal, as
   restoring the entry does. A Gmail label folder's archive names its rows by id too, but isn't
   by hand, so it skips them as any folder's archive does.
+- **The bin outlives `vault.db`** (#130). Each entry's row, with its removal records, is
+  written beside its file too, as `.bin/<id>/.entry.json`: plain JSON, no more than `vault.db`
+  holds (D16). It is written under a temporary name, flushed, renamed into place and its
+  directory flushed, so a crash leaves it whole or absent, and it is flushed before the entry
+  counts as held, in the transaction that ends the move into the bin; a crash before then leaves
+  the entry moving, for the next bin operation's recovery to finish, writing it again. A change
+  to what it says, as a recovery holding back a cut-short purge, or an archive by hand dropping
+  removal records, marks the row (`record_current`, vault migration 0014), as are the entries
+  of releases before it, and that recovery writes those again. It goes with the row, when the
+  entry is restored or purged. Once `rebuild-index` has made a lost `vault.db` again from
+  `Maildir/`, it records each entry `vault.db` lacks again from its record, under its id
+  (`core.bin.record_again`): held, purged by when its file first came in, with its removal
+  records, its message's row under the folder row of its path, which it makes as
+  `rebuild-index` makes one where the directory has gone, and with no journal links, as the
+  journal went with the old `vault.db`. A directory whose record can't be read, or whose file
+  isn't where its record says, records nothing and is named; `doctor` reports its files as
+  strays, as before, and nothing deletes them. A record beside no file, as a crash can leave
+  between an entry's restore or purge and its directory's removal, records nothing.
 - **`cache.db` is disposable.** A re-sync and re-index rebuild it, the same way gmail-archiver's
   index works.
 - **File names follow MailVault's style:** a Maildir info suffix, then `.eml`

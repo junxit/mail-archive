@@ -1,0 +1,5 @@
+- Added: each vault bin entry's record waits beside its file as `.bin/<id>/.entry.json`, written whole and flushed before the entry counts as held (#130)
+- Added: vault migration 0014 adds `bin.record_current`; the next bin operation writes the records of entries an earlier release made, or whose rows changed (#130)
+- Changed: `rebuild-index` records the bin's entries again from those records, under their ids, so `bin list`, `restore` and `purge` work as before (#130)
+- Changed: an entry recorded again keeps its removal date and its removal records, so its purge date stands and archives still skip its mail (#130)
+- Changed: `rebuild-index` names each bin directory whose record can't be read, keeps its files, and exits 2 (#130)

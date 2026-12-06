@@ -3919,8 +3919,9 @@ def rebuild_index(
     - a file found in another folder, with the same bytes and name as one missing, takes that
       row along, with all it records.
 
-    The files themselves are never touched, and the job journal is left alone. The caller
-    holds :func:`vault_lock`.
+    The files themselves are never touched, and the job journal is left alone. The vault bin's
+    entries are :func:`mail_archive.core.bin.record_again`'s, which ``rebuild-index`` runs after
+    it (#130). The caller holds :func:`vault_lock`.
 
     A directory under ``Maildir/`` that can't be listed stops it before anything changes, as
     it always has: what is under it can't be told missing, and a row marked missing is no copy,
@@ -4075,6 +4076,45 @@ def _add_folder(
             return None  # A row stands for a directory a case-insensitive disk takes for this.
         return _FolderRow(row_id, account, None if parent is None else parent.id, levels, path)
     return None
+
+
+def folder_at(
+    connection: sqlite3.Connection, account: str, components: tuple[str, ...]
+) -> int | None:
+    """Find the folder row of a folder directory by its path, or record one as rebuild-index
+    records a directory it finds, for a vault bin entry recorded again (#130).
+
+    An entry's message goes back, on a restore, under its folder's row in the ``vault.db`` it
+    goes back to. :func:`rebuild_index` made that row from the folder's directory, which is
+    found by its path, compared decomposed as a disk that lists names so spells it. Where the
+    directory has gone, it and each level above it that has no row get one, as
+    :func:`_add_folder` makes one: unconfirmed, until a server folder confirms it.
+
+    Args:
+        connection: ``vault.db``, in a transaction.
+        account: The account id.
+        components: The directory's names, under ``Maildir/<account>/``.
+
+    Returns:
+        The row's id; or None when a level's name decodes to no folder's, or another row
+        stands for a directory a case-insensitive disk takes for it.
+    """
+    rows = [row for row in _folder_rows(connection) if row.account == account]
+    parent: _FolderRow | None = None
+    for depth in range(1, len(components) + 1):
+        wanted = _nfd("/".join(components[:depth]))
+        row = next((each for each in rows if _nfd(each.path) == wanted), None)
+        if row is None:
+            try:
+                segments = tuple(decode_segment(each) for each in components[:depth])
+            except ValueError:
+                return None
+            row = _add_folder(connection, account, parent, components[:depth], segments)
+            if row is None:
+                return None
+            rows.append(row)
+        parent = row
+    return None if parent is None else parent.id
 
 
 def _follow_renames(

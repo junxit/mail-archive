@@ -412,11 +412,13 @@ def build_parser() -> argparse.ArgumentParser:
             "lost. It keeps what the files can't tell, such as when each was archived, from "
             "the records it has, and never deletes one: a file that is gone keeps its record, "
             "marked missing, and a file whose bytes changed keeps the checksum of the bytes "
-            "the server sent. The files themselves never change. Retired ids are kept only in "
+            "the server sent. The files themselves never change. Then it records again each "
+            "entry of the vault bin that vault.db lacks, from the record beside its file in "
+            ".bin/, and names any whose record can't be read. Retired ids are kept only in "
             "vault.db, so it names each account the vault holds mail of that the config file "
             "neither lists nor has retired, and how to retire it again. Exits 0 when every file "
-            "was indexed, every record's file is there, unchanged, and every such account is "
-            "listed or retired, and 2 otherwise."
+            "was indexed, every record's file is there, unchanged, every entry of the bin was "
+            "recorded again, and every such account is listed or retired, and 2 otherwise."
         ),
     )
     rebuild.set_defaults(handler=_rebuild_index)
@@ -2223,6 +2225,8 @@ def _rebuild_index(args: argparse.Namespace, backends: Backends) -> int:
         finally:
             if progress is not None:
                 progress.clear()
+        # The vault bin's entries that vault.db lost, from the records beside their files (#130).
+        binned = vault_bin.record_again(vault, vault_db)
     # vault.db's retirements can't be rebuilt from the files: name each id that now holds mail
     # but is neither listed nor retired, as after vault.db was lost, so it can be retired again.
     unlisted = sorted(
@@ -2247,14 +2251,24 @@ def _rebuild_index(args: argparse.Namespace, backends: Backends) -> int:
         )
     for found in report.skipped:
         print(f"  left out, as not a vault file or a second file for one: {safe_line(found)}")
+    for where, why in binned.unrecorded:  # Its files stay, and doctor names them (#130).
+        print(
+            f"  not recorded in the vault bin, so its files are kept as they are: "
+            f"{safe_line(where)}: {safe_line(why)}"
+        )
     print(
         f"Rebuilt vault.db from {_count(report.files, 'file')} in {vault.root}: "
         f"{report.added:,} records added, {report.updated:,} updated, "
         f"{len(report.missing):,} missing."
     )
+    if binned.recorded:
+        print(
+            f"Recorded {_entries(len(binned.recorded))} of the vault bin again, from the record "
+            "beside each one's file; mail-archive bin list shows them."
+        )
     if unlisted:
         print(safe_line(_to_retire_again(unlisted)))
-    return 2 if report.problems or unlisted else 0
+    return 2 if report.problems or unlisted or binned.unrecorded else 0
 
 
 def _to_retire_again(unlisted: list[str]) -> str:

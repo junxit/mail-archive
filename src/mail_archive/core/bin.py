@@ -16,7 +16,8 @@ removed twice, as mail archived again after it was removed, makes two entries th
 Each entry is a row of ``vault.db``'s ``bin`` table (vault migration 0007): its reason, its
 path, the size and sha256 of its bytes as they came in, when they came in, and the
 ``messages`` row that recorded the file, with the ids of the ``job_items`` that linked that row;
-and whether a purge of it was cut short (vault migration 0011, below).
+whether a purge of it was cut short (vault migration 0011, below); and whether its record beside
+its file says all that (vault migration 0014, below).
 A file that holds the same bytes for several copies (D2, "Copies with the same bytes") is one
 row, which those items link, so removing it removes it for every copy it stands for.
 
@@ -30,8 +31,26 @@ the file is, flushing its directories first, as the crashed run may not have (#1
 rename, each level of the directory the file goes into that the move found there, rather than
 made, is flushed in its parent too, as a level made is when it is made: an earlier run may have
 made it and stopped short of that flush (#215). A file is never in both places, nor, by this
-module's doing, in neither. Nothing here ever replaces a file: a rename goes ahead only once its
-target's name is checked to be free, under the vault's lock.
+module's doing, in neither. Nothing here ever replaces a vault file: a rename goes ahead only
+once its target's name is checked to be free, under the vault's lock. Only an entry's record is
+replaced, whole, by the one written after it (below).
+
+**Records beside the files** (#130). ``vault.db`` can be lost, and ``rebuild-index`` makes it
+again from ``Maildir/`` alone, so each entry's row, with the removal records it made (below), is
+written beside its file too, as ``.bin/<id>/.entry.json`` (:data:`RECORD`): plain JSON, and no
+more than ``vault.db`` holds. :func:`rebuild` reads it to record the entry again under its old
+id, so that the bin lists, restores and purges the entry as before, its retention counted from
+when its file first came in. A record is written under a temporary name in the entry's
+directory, flushed to the disk, renamed over the one before, and the directory flushed
+(:func:`_write_record`), so a crash leaves it whole or absent, never part-written. A move into
+the bin writes it in the transaction that holds the entry, before that commits, and a copy
+writes it once its bytes read back whole, before it is held: a crash before then leaves the
+entry moving, and the recovery that finishes the move, or keeps the copy, writes it. Whatever
+changes what a held entry's record says marks the entry's row (``record_current``, vault
+migration 0014), as holding back a cut-short purge does, and so is every entry a release before
+this one made; the recovery each bin operation runs first writes those again
+(:func:`_write_records`). A record goes with its entry's row, once the entry is restored or
+purged (:func:`_prune`).
 
 **Restoring** (:func:`restore`) puts a file back at its path, and its row back as it was, under
 its old id while that is free, with the journal's links to it. It refuses, changing nothing,
@@ -83,9 +102,9 @@ left it nor that mail-archive stopped (:data:`STATE_WORDS`, #284).
 its only delete call. It deletes a regular file only, below ``.bin/<id>/``, reached from
 ``.bin/`` a directory at a time and never through a symbolic link, so nothing outside ``.bin/``
 can be reached; :func:`_prune` then removes the directories that leaves empty, up to
-``.bin/<id>/``. The only callers of :func:`_delete` are the purge, and the clearing of a copy
-:func:`put_bytes` was writing when it failed or a crash cut it short, which never became an
-entry.
+``.bin/<id>/``, and before them the entry's record, which isn't a vault file (#130). The only
+callers of :func:`_delete` are the purge, and the clearing of a copy :func:`put_bytes` was
+writing when it failed or a crash cut it short, which never became an entry.
 
 The caller holds :func:`~mail_archive.core.vault.vault_lock` around each operation here that
 changes the vault, as for archiving. Nothing here writes to a server. Paths and what files say
@@ -113,7 +132,7 @@ import stat
 import threading
 import time
 import unicodedata
-from collections.abc import Collection, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email import policy
@@ -129,6 +148,7 @@ from mail_archive.core.vault import (
     Vault,
     _make_directories,
     check_vault_present,
+    folder_at,
     folder_segments,
     fsync_directory,
     full_fsync,
@@ -178,6 +198,32 @@ _CUT_SHORT = {MOVING: "move", RESTORING: "restore", PURGING: "purge"}
 
 #: How much of a file :func:`describe` reads for its headers.
 _HEAD_BYTES = 64 * 1024
+
+#: An entry's record beside its file, in the entry's own directory: ``.bin/<id>/.entry.json``
+#: (#130). Its name is hidden, as ``doctor``'s look for strays passes over hidden names.
+RECORD = ".entry.json"
+
+#: Where a record is written before it takes its name, in the same directory.
+_RECORD_TEMPORARY = ".entry.json.tmp"
+
+#: The form of the record this release writes, and the only one it reads.
+_RECORD_FORMAT = 1
+
+#: The most of a record that is read: a record is one row of ``vault.db``, far smaller.
+_RECORD_LIMIT = 1 << 20
+
+#: A record read whole, or written: never through a symbolic link, never waiting on a FIFO.
+_RECORD_READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+_RECORD_WRITE = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK
+
+#: An entry's own directory, as :func:`_in_bin` names it: its id in decimal, as SQLite gives it.
+_ENTRY_DIRECTORY = re.compile(r"[1-9][0-9]{0,18}")
+
+#: The largest id SQLite gives.
+_MAX_ID = 2**63 - 1
+
+#: A sha256, as an entry records it.
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 #: A directory reached a level at a time, never through a symbolic link.
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -655,8 +701,9 @@ def _new_entry(vault: Vault, vault_db: sqlite3.Connection, values: Mapping[str, 
     """Record a new entry, as moving, under an id whose directory isn't in ``.bin/``.
 
     AUTOINCREMENT gives no id twice, but a ``vault.db`` made again, as by ``rebuild-index``
-    after the old one was lost, starts again at 1, while ``.bin/`` may hold the old one's
-    directories: an id whose directory is there is passed over.
+    after the old one was lost, starts again above the ids it recorded again (:func:`rebuild`),
+    while ``.bin/`` may hold directories of the old one's that it couldn't record: an id whose
+    directory is there is passed over.
 
     Args:
         vault: The vault.
@@ -690,13 +737,18 @@ def _forget(vault: Vault, vault_db: sqlite3.Connection, entry: Entry) -> None:
     _prune(vault, entry)
 
 
-def _end_put(vault_db: sqlite3.Connection, entry: Entry) -> None:
+def _end_put(vault: Vault, vault_db: sqlite3.Connection, entry: Entry) -> None:
     """End a move into the bin: the file's row, if it had one, leaves ``messages`` with it.
 
     The row is read in the same transaction that deletes it, with the ids of the journal's items
     that link it (D2), which the delete unlinks, so the entry holds the row exactly as it last
     was. A file removed from the vault records the server copies it stood for in the same
-    transaction (:func:`_record_removal`).
+    transaction (:func:`_record_removal`). The entry's record goes beside its file within it too,
+    written and flushed before the entry counts as held (#130): if it can't be, the transaction
+    is undone, and the entry stays moving, for the next recovery to finish.
+
+    Raises:
+        OSError: If the record can't be written; nothing in ``vault.db`` changes.
     """
     with transaction(vault_db):
         message = links = None
@@ -719,8 +771,11 @@ def _end_put(vault_db: sqlite3.Connection, entry: Entry) -> None:
                 if entry.reason == Reason.REMOVED:
                     _record_removal(vault_db, entry, values, linked)
         vault_db.execute(
-            "UPDATE bin SET state = 'held', message = ?, links = ? WHERE id = ?",
-            (message, links, entry.id),
+            "UPDATE bin SET message = ?, links = ? WHERE id = ?", (message, links, entry.id)
+        )
+        _write_record(vault, _record_of(vault_db, entry.id))
+        vault_db.execute(
+            "UPDATE bin SET state = 'held', record_current = 1 WHERE id = ?", (entry.id,)
         )
 
 
@@ -960,7 +1015,9 @@ def drop_removals(vault_db: sqlite3.Connection, removals: Collection[int]) -> in
     """Drop the records of some removals, as mail archived by hand, or restored, needs (#124).
 
     Every copy a removal covered goes, not only the one archived: the file stood for all of
-    them (D2, "Copies with the same bytes"), and the message is in the vault again.
+    them (D2, "Copies with the same bytes"), and the message is in the vault again. An entry
+    still in the bin whose records went has its record beside its file written again by the
+    next bin operation, as it no longer says what ``vault.db`` does (#130).
 
     Args:
         vault_db: ``vault.db``, in the caller's transaction.
@@ -971,9 +1028,14 @@ def drop_removals(vault_db: sqlite3.Connection, removals: Collection[int]) -> in
     """
     if not removals:
         return 0
+    ids = json.dumps(sorted(removals))
+    vault_db.execute(
+        "UPDATE bin SET record_current = 0 WHERE id IN "
+        "(SELECT entry FROM removed_mail WHERE entry IN (SELECT value FROM json_each(?)))",
+        (ids,),
+    )
     return vault_db.execute(
-        "DELETE FROM removed_mail WHERE entry IN (SELECT value FROM json_each(?))",
-        (json.dumps(sorted(removals)),),
+        "DELETE FROM removed_mail WHERE entry IN (SELECT value FROM json_each(?))", (ids,)
     ).rowcount
 
 
@@ -1051,7 +1113,8 @@ def remove(
         BinError: If the row isn't there, its file is missing, changed while it was read, or
             can't be moved; the vault is then as it was.
         VaultGone: If the vault's directory or marker is gone.
-        OSError: If the file can't be read or moved.
+        OSError: If the file can't be read or moved; or its record written once it has moved,
+            which leaves the entry moving, for the next bin operation to finish (#130).
     """
     recover(vault, vault_db)
     found = vault_db.execute(
@@ -1098,7 +1161,8 @@ def put(
         BinError: If it isn't a message file in the vault, changed while it was read, or can't
             be moved; the vault is then as it was.
         VaultGone: If the vault's directory or marker is gone.
-        OSError: If the file can't be read or moved.
+        OSError: If the file can't be read or moved; or its record written once it has moved,
+            which leaves the entry moving, for the next bin operation to finish (#130).
     """
     recover(vault, vault_db)
     parts = _parts(_relative(vault, path))
@@ -1161,7 +1225,7 @@ def _move_in(
         raise
     fsync_directory(source.parent)
     fsync_directory(target.parent)
-    _end_put(vault_db, made)
+    _end_put(vault, vault_db, made)
     held = _read(vault_db, made.id)
     logger.info("Moved a vault file into the bin as entry %d (%s)", held.id, held.reason)
     return held
@@ -1210,7 +1274,8 @@ def put_bytes(
 
     The file is written below its entry's directory, flushed to the disk, and read back before
     the entry is held: a copy that reads back other bytes, or whose writing a crash cuts
-    short, never becomes an entry.
+    short, never becomes an entry. Its record goes beside it then, before the entry is held
+    too (#130).
 
     Args:
         vault: The vault.
@@ -1229,7 +1294,7 @@ def put_bytes(
         BinError: If the path isn't a message file's, or the copy reads back other bytes;
             nothing is then kept.
         VaultGone: If the vault's directory or marker is gone.
-        OSError: If the copy can't be written.
+        OSError: If the copy, or its record, can't be written; nothing is then kept.
     """
     recover(vault, vault_db)
     check_vault_present(vault.root)
@@ -1257,6 +1322,7 @@ def put_bytes(
         fsync_directory(target.parent)
         if sha256_file(target) != digest:
             raise BinError(f"{target} reads back other bytes than were written; nothing was kept")
+        _write_record(vault, _record_of(vault_db, made.id))
     except BaseException:
         try:
             _discard(vault, vault_db, made)
@@ -1266,7 +1332,9 @@ def put_bytes(
             )
         raise
     with transaction(vault_db):
-        vault_db.execute("UPDATE bin SET state = 'held' WHERE id = ?", (made.id,))
+        vault_db.execute(
+            "UPDATE bin SET state = 'held', record_current = 1 WHERE id = ?", (made.id,)
+        )
     return _read(vault_db, made.id)
 
 
@@ -1419,6 +1487,10 @@ def recover(vault: Vault, vault_db: sqlite3.Connection) -> list[Entry]:
     directory the file was deleted from, as the crashed run may have stopped between the delete
     and its flush (#201).
 
+    Then it writes the record beside the file of each held entry whose record doesn't say what
+    its row does (:func:`_write_records`, #130): one it held back, one an earlier release made,
+    or one whose removal records went.
+
     Args:
         vault: The vault.
         vault_db: ``vault.db``.
@@ -1443,6 +1515,7 @@ def recover(vault: Vault, vault_db: sqlite3.Connection) -> list[Entry]:
             continue
         if done:
             settled.append(found)
+    _write_records(vault, vault_db)
     return settled
 
 
@@ -1480,7 +1553,9 @@ def _settle(vault: Vault, vault_db: sqlite3.Connection, found: Entry, flushed: s
     nothing, so nothing is flushed before they are recorded. A purge ended, and a copy cleared,
     whose file has gone, have the directory it was deleted from flushed first, as the crashed
     run may have stopped between the delete and that flush (#201); a copy cleared whose file is
-    still there is flushed by :func:`_delete`, after it deletes the file.
+    still there is flushed by :func:`_delete`, after it deletes the file. A move finished, and a
+    copy kept, have their records written beside their files in the transaction that holds
+    them, before it commits (#130).
 
     Args:
         vault: The vault.
@@ -1493,7 +1568,7 @@ def _settle(vault: Vault, vault_db: sqlite3.Connection, found: Entry, flushed: s
 
     Raises:
         OSError: If where its file is can't be looked at, or it can't be moved, flushed or
-            deleted; the entry is then left for the next bin operation.
+            deleted, or its record written; the entry is then left for the next bin operation.
         BinError: If its path isn't a vault file's; the entry is left so too.
     """
     step, changed = _settling(vault, found)
@@ -1511,12 +1586,22 @@ def _settle(vault: Vault, vault_db: sqlite3.Connection, found: Entry, flushed: s
             full_fsync(descriptor)
     _flush(flushed, *changed)
     if step is Step.HOLD_BACK:
-        # Recorded with the hold, so no bin operation's own recovery is needed to tell (#180).
+        # Recorded with the hold, so no bin operation's own recovery is needed to tell (#180);
+        # its record beside its file, which doesn't say so yet, is written after (#130).
         with transaction(vault_db):
             vault_db.execute(
-                "UPDATE bin SET state = 'held', purge_cut_short = 1 WHERE id = ?", (found.id,)
+                "UPDATE bin SET state = 'held', purge_cut_short = 1, record_current = 0 "
+                "WHERE id = ?",
+                (found.id,),
             )
-    elif step in (Step.KEEP_COPY, Step.UNDO_RESTORE):
+    elif step is Step.KEEP_COPY:
+        # Its record beside it, flushed before it counts as held, as put_bytes() writes it (#130).
+        with transaction(vault_db):
+            _write_record(vault, _record_of(vault_db, found.id))
+            vault_db.execute(
+                "UPDATE bin SET state = 'held', record_current = 1 WHERE id = ?", (found.id,)
+            )
+    elif step is Step.UNDO_RESTORE:  # A restore leaves its record beside it until it ends.
         with transaction(vault_db):
             vault_db.execute("UPDATE bin SET state = 'held' WHERE id = ?", (found.id,))
     elif step is Step.END_PURGE:
@@ -1526,7 +1611,7 @@ def _settle(vault: Vault, vault_db: sqlite3.Connection, found: Entry, flushed: s
     elif step is Step.CLEAR_COPY:
         _discard(vault, vault_db, found)
     elif step is Step.FINISH_MOVE:
-        _end_put(vault_db, found)
+        _end_put(vault, vault_db, found)
     elif step is Step.UNDO_MOVE:
         _forget(vault, vault_db, found)
     else:  # Step.FINISH_RESTORE
@@ -1866,7 +1951,21 @@ def _delete(vault: Vault, entry: Entry) -> None:
 
 def _prune(vault: Vault, entry: Entry) -> None:
     """Remove the directories below ``.bin/`` that an entry's file leaves empty, deepest first,
-    up to and including ``.bin/<id>/``; a directory that holds anything stays."""
+    up to and including ``.bin/<id>/``; a directory that holds anything stays.
+
+    It is called once the entry's row has gone, so the entry's record goes first, and any part of
+    one a crash left under its temporary name (#130), reached as :func:`_delete` reaches a file.
+    Its delete isn't flushed on its own: once ``.bin/<id>/`` is removed, the flush of ``.bin/``
+    makes that last, and a record a power cut brought back, beside no file, records nothing
+    again (:func:`record_again`).
+    """
+    try:
+        with _directories(vault, (str(entry.id),)) as opened:
+            for name in (RECORD, _RECORD_TEMPORARY):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(name, dir_fd=opened[-1])  # A record, never a vault file.
+    except OSError as error:
+        logger.debug("Left vault bin entry %d's record: %s", entry.id, error)
     names = (str(entry.id), *_parts(entry.path)[:-1])
     try:
         with _directories(vault, names) as opened:
@@ -1878,6 +1977,503 @@ def _prune(vault: Vault, entry: Entry) -> None:
             full_fsync(opened[0])
     except OSError as error:
         logger.debug("Left vault bin entry %d's directories: %s", entry.id, error)
+
+
+# --- Records beside the files (#130) ----------------------------------------------------------
+
+
+@dataclass(slots=True)
+class RecordedAgain:
+    """What :func:`record_again` did. Paths are relative to the vault, and untrusted (D20).
+
+    Attributes:
+        recorded: The entries it recorded again, held, oldest first.
+        unrecorded: The directories in ``.bin/`` whose entry it couldn't record, each with why;
+            or ``.bin/`` itself, when it can't be listed. ``doctor`` reports their files as
+            strays, and nothing deletes them.
+    """
+
+    recorded: list[Entry] = field(default_factory=list)
+    unrecorded: list[tuple[str, str]] = field(default_factory=list)
+
+
+class _Unrecorded(Exception):
+    """An entry's directory holds no record that records it again: why, in a few words."""
+
+
+def _record_of(vault_db: sqlite3.Connection, entry_id: int) -> dict[str, object]:
+    """Say what an entry's record holds: its row, as ``vault.db`` has it, but for its state,
+    which is held once the record is read again; and the removal records it made (#124).
+
+    Args:
+        vault_db: ``vault.db``.
+        entry_id: The entry.
+
+    Returns:
+        The record, as JSON takes it.
+
+    Raises:
+        BinError: If the entry isn't there, as only another process could have done.
+    """
+    found = entry(vault_db, entry_id)
+    if found is None:
+        raise BinError(f"vault bin entry {entry_id} went while its record was being written")
+    removals = [
+        {
+            "account": account,
+            "segments": segments,
+            "uidvalidity": uidvalidity,
+            "uid": uid,
+            "gm_msgid": gm_msgid,
+            "removed_at": removed_at,
+        }
+        for account, segments, uidvalidity, uid, gm_msgid, removed_at in vault_db.execute(
+            "SELECT account, segments, uidvalidity, uid, gm_msgid, removed_at FROM removed_mail "
+            "WHERE entry = ? ORDER BY id",
+            (entry_id,),
+        )
+    ]
+    return {
+        "format": _RECORD_FORMAT,
+        "id": found.id,
+        "reason": str(found.reason),
+        "account": found.account,
+        "path": found.path,
+        "size": found.size,
+        "sha256": found.sha256,
+        "removed_at": found.removed_at,
+        "written": found.written,
+        "message_row": found.message_row,
+        "message": dict(found.message) if found.message is not None else None,
+        "links": list(found.links) if found.message is not None else None,
+        "note": dict(found.note) if found.note is not None else None,
+        "purge_cut_short": found.purge_cut_short,
+        "removals": removals,
+    }
+
+
+def _write_record(vault: Vault, record: Mapping[str, object]) -> None:
+    """Write an entry's record beside its file, whole (module docstring).
+
+    It is written under a temporary name in the entry's directory, flushed to the disk, renamed
+    over the record before it, if any, and the directory flushed: a crash leaves the record as
+    it was or as it is now, never part-written, and at most a part-written temporary file, which
+    the next write truncates and :func:`_prune` deletes. The entry's directory is reached from
+    ``.bin/``, and each name in it opened, never through a symbolic link
+    (:func:`_directories`); the temporary file is written only as a regular file, never waiting
+    on a FIFO.
+
+    Args:
+        vault: The vault.
+        record: The record, as :func:`_record_of` says it.
+
+    Raises:
+        OSError: If it can't be written or flushed, as when the entry's directory isn't there.
+    """
+    data = json.dumps(record, sort_keys=True).encode()  # ASCII: every other character escaped.
+    with _directories(vault, (str(record["id"]),)) as opened:
+        directory = opened[-1]
+        descriptor = os.open(_RECORD_TEMPORARY, _RECORD_WRITE, 0o600, dir_fd=directory)
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise OSError(errno.EINVAL, "not a regular file", _RECORD_TEMPORARY)
+            file = os.fdopen(descriptor, "wb")
+        except BaseException:
+            os.close(descriptor)
+            raise
+        with file:
+            file.write(data)
+            file.flush()
+            full_fsync(file.fileno())
+        os.replace(_RECORD_TEMPORARY, RECORD, src_dir_fd=directory, dst_dir_fd=directory)
+        full_fsync(directory)
+
+
+def _write_records(vault: Vault, vault_db: sqlite3.Connection) -> None:
+    """Write the record of each held entry whose row says its record isn't current (#130).
+
+    Each in a transaction of its own, which reads the row the record is written from, and marks
+    it current once the record is flushed. One that can't be written stays as it is, for the
+    next bin operation to try again, and is logged: as one whose directory has gone with its
+    file, which ``doctor`` reports missing.
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``.
+    """
+    for (entry_id,) in vault_db.execute(
+        "SELECT id FROM bin WHERE record_current = 0 AND state = 'held' ORDER BY id"
+    ).fetchall():
+        try:
+            with transaction(vault_db):
+                _write_record(vault, _record_of(vault_db, entry_id))
+                vault_db.execute("UPDATE bin SET record_current = 1 WHERE id = ?", (entry_id,))
+        except FileNotFoundError, NotADirectoryError:
+            logger.debug("Vault bin entry %d has no directory for its record", entry_id)
+        except (OSError, BinError) as error:
+            logger.warning("Vault bin entry %d's record wasn't written: %s", entry_id, error)
+
+
+def record_again(vault: Vault, vault_db: sqlite3.Connection) -> RecordedAgain:
+    """Record again each entry whose row ``vault.db`` lacks, from the record beside its file.
+
+    For ``rebuild-index``, once it has made a ``vault.db`` that was lost again from
+    ``Maildir/`` alone (:func:`~mail_archive.core.vault.rebuild_index`), as #130 asks: each
+    directory of ``.bin/`` named by an id that has no row, whose record can be read and whose
+    file is where the record says, becomes that entry again, held, under its id, with the
+    removal records it made. So its retention counts from when its file first came in, an
+    archive skips its mail as before, and a restore gives back its row as it was. What the
+    record says that the new ``vault.db`` can't take is put right first:
+
+    - its message's row goes back, on a restore, under the folder row of the entry's path in the
+      new ``vault.db``: the one ``rebuild-index`` made from the folder's directory, or, where the
+      directory has gone, one made as ``rebuild-index`` makes one
+      (:func:`~mail_archive.core.vault.folder_at`); without one, a restore refuses it;
+    - the journal's items that linked that row went with the old ``vault.db``, so it links none.
+
+    Rows ``vault.db`` has are left as they are. A directory whose record is missing, can't be
+    read or says what no entry can, or whose file isn't where it says, records nothing, and is
+    named with why; so is ``.bin/`` when it can't be listed. ``doctor`` reports their files as
+    strays, and nothing deletes them. A directory that holds no file ``doctor`` would name, as
+    what a crash leaves of an entry restored or purged, beside its record, is passed over.
+    Nothing in the vault's files changes, and no file is deleted: ``vault.db`` alone changes,
+    in one transaction. The caller holds :func:`~mail_archive.core.vault.vault_lock`.
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``.
+
+    Returns:
+        What it recorded, and what it couldn't.
+    """
+    report = RecordedAgain()
+    try:
+        with _directories(vault, ()) as opened:
+            names = os.listdir(opened[0])
+    except FileNotFoundError:
+        return report  # Nothing has ever left the vault.
+    except OSError as error:
+        report.unrecorded.append((BIN, error.strerror or str(error)))
+        return report
+    known = {entry_id for (entry_id,) in vault_db.execute("SELECT id FROM bin")}
+    ids = sorted(
+        int(name)
+        for name in names
+        if _ENTRY_DIRECTORY.fullmatch(name) and int(name) <= _MAX_ID and int(name) not in known
+    )
+    if not ids:
+        return report
+    columns = {
+        name: kind.upper()
+        for _, name, kind, *_ in vault_db.execute("PRAGMA table_info(messages)").fetchall()
+    }
+    made: set[int] = set()
+    with transaction(vault_db):
+        for entry_id in ids:
+            where = f"{BIN}/{entry_id}"
+            try:
+                values, removals = _recorded(vault, entry_id, columns)
+            except _Unrecorded as why:
+                report.unrecorded.append((where, str(why)))
+                continue
+            if values is None:
+                continue  # Nothing doctor would name: no entry's file is here.
+            try:
+                _insert_again(vault_db, values, removals)
+            except sqlite3.IntegrityError as error:
+                why = f"vault.db can't take what its record says: {error}"
+                report.unrecorded.append((where, why))
+                continue
+            made.add(entry_id)
+    report.recorded = [each for each in entries(vault_db) if each.id in made]
+    if made:
+        logger.info("Recorded %d vault bin entries again from their records", len(made))
+    return report
+
+
+def _recorded(
+    vault: Vault, entry_id: int, columns: Mapping[str, str]
+) -> tuple[dict[str, object] | None, list[dict[str, object]]]:
+    """Read what an entry's directory says of it, to record it again.
+
+    Args:
+        vault: The vault.
+        entry_id: The entry.
+        columns: Each column of ``messages``, with its type, which its message must fit.
+
+    Returns:
+        Its row's values and its removal records; or no values when the directory holds no
+        file ``doctor`` would name, so there is nothing to keep.
+
+    Raises:
+        _Unrecorded: If the directory holds such a file, but no record that records it again.
+    """
+    record = _read_record(vault, entry_id)
+    if record is None:
+        if _holds_files(vault, entry_id):
+            raise _Unrecorded("no record of its entry is beside its file")
+        return None, []
+    values, removals = _from_record(record, entry_id, columns)
+    parts = _parts(str(values["path"]))
+    try:
+        _check_levels(vault.root, (BIN, str(entry_id), *parts[:-1]))
+        there = _regular_file(vault.root / BIN / str(entry_id) / Path(*parts)) is not None
+    except FileNotFoundError:
+        there = False
+    except BinError:
+        raise _Unrecorded(
+            "its file isn't a regular file where its record says, each level a directory"
+        ) from None
+    except OSError as error:
+        raise _Unrecorded(f"its file can't be looked at: {error.strerror or error}") from None
+    if there:
+        return values, removals
+    if _holds_files(vault, entry_id):
+        raise _Unrecorded("its file isn't where its record says")
+    return None, []
+
+
+def _read_record(vault: Vault, entry_id: int) -> object:
+    """Read an entry's record from its directory, as JSON, never through a symbolic link nor
+    waiting on a FIFO.
+
+    Returns:
+        What it holds; None when there is none.
+
+    Raises:
+        _Unrecorded: If it can't be read, isn't a regular file, is far larger than a record, or
+            isn't JSON.
+    """
+    try:
+        with _directories(vault, (str(entry_id),)) as opened:
+            try:
+                descriptor = os.open(RECORD, _RECORD_READ, dir_fd=opened[-1])
+            except FileNotFoundError:
+                return None
+            try:
+                if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                    raise _Unrecorded("its record isn't a regular file")
+                data = b""
+                while chunk := os.read(descriptor, _RECORD_LIMIT + 1 - len(data)):
+                    data += chunk
+                    if len(data) > _RECORD_LIMIT:
+                        raise _Unrecorded("its record is far larger than a record")
+            finally:
+                os.close(descriptor)
+    except FileNotFoundError:
+        return None  # Its directory went meanwhile.
+    except OSError as error:
+        raise _Unrecorded(f"its record can't be read: {error.strerror or error}") from None
+    try:
+        return json.loads(data)
+    except ValueError, RecursionError:  # Not JSON, not UTF-8, or nested past what it reads.
+        raise _Unrecorded("its record isn't JSON") from None
+
+
+def _holds_files(vault: Vault, entry_id: int) -> bool:
+    """Say whether an entry's directory holds a file ``doctor`` would name, looking as
+    :func:`check` looks: at the names that aren't hidden, below directories that aren't."""
+    for _, directories, files in os.walk(vault.root / BIN / str(entry_id)):
+        directories[:] = [name for name in directories if not name.startswith(".")]
+        if any(not name.startswith(".") for name in files):
+            return True
+    return False
+
+
+def _whole(value: object) -> bool:
+    """Say whether a record's value is a whole number ``vault.db`` can hold, not a truth value."""
+    return type(value) is int and -_MAX_ID - 1 <= value <= _MAX_ID
+
+
+def _from_record(
+    record: object, entry_id: int, columns: Mapping[str, str]
+) -> tuple[dict[str, object], list[dict[str, object]]]:
+    """Read an entry's row and its removal records from its record, each value one its row
+    can hold, as :func:`_record_of` writes them; and its message's, each one its column of
+    ``messages`` can hold, so that a restore puts the row back or refuses, as for any entry.
+
+    Args:
+        record: The record, as JSON gives it.
+        entry_id: The id its directory names.
+        columns: Each column of ``messages``, with its type.
+
+    Returns:
+        The row's values, its message's as JSON takes them, and the removal records.
+
+    Raises:
+        _Unrecorded: If the record says what no entry can.
+    """
+    if not isinstance(record, dict):
+        raise _Unrecorded("its record isn't a JSON object")
+    if not _whole(record.get("format")) or record["format"] != _RECORD_FORMAT:
+        raise _Unrecorded("its record is in a form this release doesn't read")
+    wrong = next(
+        (
+            name
+            for name, kind in _RECORD_FIELDS.items()
+            if name not in record or not kind(record[name])
+        ),
+        None,
+    )
+    if wrong is not None:
+        raise _Unrecorded(f"its record's {wrong} isn't one an entry can have")
+    if record["id"] != entry_id:
+        raise _Unrecorded(f"its record is entry {record['id']}'s")
+    try:
+        parts = _parts(record["path"])
+    except BinError:
+        raise _Unrecorded("its record's path isn't a vault file's") from None
+    account = record["account"]
+    message, links = record["message"], record["links"]
+    if account != _account(parts):
+        raise _Unrecorded("its record's account isn't its path's")
+    if (message is None) != (links is None) or (
+        message is not None
+        and (
+            record["message_row"] is None
+            or message.get("account") != account
+            or message.get("file_name") != parts[-1]
+            or not all(kind(message.get(name)) for name, kind in _MESSAGE_FIELDS.items())
+            or (message.get("uidvalidity") is None) != (message.get("uid") is None)
+            or not all(_fits(columns.get(name), value) for name, value in message.items())
+        )
+    ):
+        raise _Unrecorded("its record's message isn't its file's")
+    values: dict[str, object] = {
+        "id": entry_id,
+        "reason": record["reason"],
+        "state": HELD,
+        "account": account,
+        "path": record["path"],
+        "size": record["size"],
+        "sha256": record["sha256"],
+        "removed_at": record["removed_at"],
+        "written": int(record["written"]),
+        "message_row": record["message_row"],
+        "message": message,
+        "note": json.dumps(record["note"], sort_keys=True) if record["note"] is not None else None,
+        "purge_cut_short": int(record["purge_cut_short"]),
+    }
+    return values, record["removals"]
+
+
+def _fits(column: str | None, value: object) -> bool:
+    """Say whether a value of a record's message fits its column of ``messages``, by the type
+    it is declared with: None in any, a whole number in an integer one, text in a text one.
+    A name ``messages`` has no column of fits too, as a restore leaves it out."""
+    if column is None or value is None:
+        return True
+    return _whole(value) if column == "INTEGER" else column == "TEXT" and isinstance(value, str)
+
+
+def _optional(kind: Callable[[object], bool]) -> Callable[[object], bool]:
+    """Take None, as well as what ``kind`` takes."""
+    return lambda value: value is None or kind(value)
+
+
+def _text(value: object) -> bool:
+    """Say whether a record's value is text."""
+    return isinstance(value, str)
+
+
+def _flag(value: object) -> bool:
+    """Say whether a record's value is a truth value."""
+    return isinstance(value, bool)
+
+
+def _removal(value: object) -> bool:
+    """Say whether a record's value is a removal record, as :func:`_record_of` writes one."""
+    return isinstance(value, dict) and all(
+        name in value and kind(value[name]) for name, kind in _REMOVAL_FIELDS.items()
+    )
+
+
+#: Each field of a record, with what it takes.
+_RECORD_FIELDS: dict[str, Callable[[object], bool]] = {
+    "id": _whole,
+    "reason": lambda value: isinstance(value, str) and value in {str(each) for each in Reason},
+    "account": _optional(_text),
+    "path": _text,
+    "size": lambda value: _whole(value) and value >= 0,
+    "sha256": lambda value: isinstance(value, str) and _SHA256.fullmatch(value) is not None,
+    "removed_at": _whole,
+    "written": _flag,
+    "message_row": _optional(_whole),
+    "message": _optional(lambda value: isinstance(value, dict)),
+    "links": _optional(lambda value: isinstance(value, list) and all(map(_whole, value))),
+    "note": _optional(lambda value: isinstance(value, dict)),
+    "purge_cut_short": _flag,
+    "removals": lambda value: isinstance(value, list) and all(map(_removal, value)),
+}
+
+#: The fields of a record's message that its ``messages`` row can't be without, with what each
+#: takes: its folder's comes from the ``vault.db`` it goes back to.
+_MESSAGE_FIELDS: dict[str, Callable[[object], bool]] = {
+    "id": _whole,
+    "size": _whole,
+    "sha256": _text,
+    "archived_at": _whole,
+}
+
+#: Each field of a removal record, as ``removed_mail`` holds it (vault migration 0008).
+_REMOVAL_FIELDS: dict[str, Callable[[object], bool]] = {
+    "account": _text,
+    "segments": _text,
+    "uidvalidity": _whole,
+    "uid": _whole,
+    "gm_msgid": _optional(_whole),
+    "removed_at": _whole,
+}
+
+
+def _insert_again(
+    vault_db: sqlite3.Connection, values: Mapping[str, object], removals: list[dict[str, object]]
+) -> None:
+    """Record an entry again, with its removal records, in the transaction :func:`record_again`
+    has open: all of it, or none of it.
+
+    Its message's row takes the folder row of its path, made where none is
+    (:func:`~mail_archive.core.vault.folder_at`), and links no journal item. Removal records are
+    added only where ``vault.db`` has none of the entry's.
+
+    Raises:
+        sqlite3.IntegrityError: If ``vault.db`` can't take a value; nothing then changes.
+    """
+    row = dict(values)
+    message = row.pop("message")
+    row["record_current"] = 1
+    vault_db.execute("SAVEPOINT record_again")
+    try:
+        if isinstance(message, dict):
+            parts = _parts(str(row["path"]))
+            folder = folder_at(vault_db, parts[1], parts[2:-2]) if _in_a_folder(parts) else None
+            row["message"] = json.dumps({**message, "folder_id": folder}, sort_keys=True)
+            row["links"] = "[]"  # The journal it linked went with the old vault.db.
+        else:
+            row["message"] = row["links"] = None
+        columns = ", ".join(row)
+        marks = ", ".join(f":{name}" for name in row)
+        vault_db.execute(f"INSERT INTO bin ({columns}) VALUES ({marks})", row)  # noqa: S608
+        if not vault_db.execute(
+            "SELECT 1 FROM removed_mail WHERE entry = ?", (row["id"],)
+        ).fetchone():
+            vault_db.executemany(
+                "INSERT INTO removed_mail (entry, account, segments, uidvalidity, uid, gm_msgid, "
+                "removed_at) VALUES (:entry, :account, :segments, :uidvalidity, :uid, "
+                ":gm_msgid, :removed_at)",
+                [{**each, "entry": row["id"]} for each in removals],
+            )
+    except BaseException:
+        vault_db.execute("ROLLBACK TO record_again")
+        vault_db.execute("RELEASE record_again")
+        raise
+    vault_db.execute("RELEASE record_again")
+
+
+def _in_a_folder(parts: tuple[str, ...]) -> bool:
+    """Say whether a vault path is of a file in a folder of an account's, as one ``vault.db``
+    records in ``messages`` is (:func:`_message_row`)."""
+    return parts[0] == MAILDIR and len(parts) >= 5
 
 
 # --- Reading ----------------------------------------------------------------------------------
@@ -1965,9 +2561,11 @@ def _look_as_recovery_would(vault: Vault, vault_db: sqlite3.Connection, entry: E
     again unflushed: a rename's, a copy's, and the one a purge or a clearing deleted its file
     from (#201). One that isn't there is passed over, as :func:`_flush` passes it over. For a
     copy recovery would clear, the directories :func:`_delete` reaches it through are opened as
-    it opens them, and closed again. Of a restore it would finish, ``vault.db`` is read for the
-    message, as :func:`_end_restore` would insert it once those directories were flushed: one
-    recorded again is left as it is (#218).
+    it opens them, and closed again; for a move it would finish, or a copy it would keep, the
+    entry's own directory, as :func:`_write_record` opens it to write the record there (#130).
+    Of a restore it would finish, ``vault.db`` is read for the message, as :func:`_end_restore`
+    would insert it once those directories were flushed: one recorded again is left as it is
+    (#218).
 
     Returns:
         What recovery does with it.
@@ -1987,6 +2585,9 @@ def _look_as_recovery_would(vault: Vault, vault_db: sqlite3.Connection, entry: E
     if step is Step.CLEAR_COPY:  # A level that isn't there, _delete() takes as deleted.
         names = (str(entry.id), *_parts(entry.path)[:-1])
         with contextlib.suppress(FileNotFoundError), _directories(vault, names):
+            pass
+    if step in (Step.FINISH_MOVE, Step.KEEP_COPY):  # Where its record is written.
+        with _directories(vault, (str(entry.id),)):
             pass
     if (
         step is Step.FINISH_RESTORE

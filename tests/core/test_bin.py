@@ -57,6 +57,23 @@ def crash(*args: object, **options: object) -> None:
     raise Crash
 
 
+def records_only(unlink: Callable[..., None]) -> Callable[..., None]:
+    """A tripwire on the bin's delete calls that lets through only the delete of an entry's
+    record beside its file, or of one left part-written (#130), which aren't vault files: any
+    other delete dies.
+
+    Args:
+        unlink: The real delete call, taken before it is patched.
+    """
+
+    def deleting(path: str, *, dir_fd: int | None = None) -> None:
+        if path not in (vault_bin.RECORD, vault_bin._RECORD_TEMPORARY):
+            raise Crash
+        unlink(path, dir_fd=dir_fd)
+
+    return deleting
+
+
 @pytest.fixture
 def cache(tmp_path: Path) -> Iterator[sqlite3.Connection]:
     """An empty header cache.
@@ -152,6 +169,11 @@ def records(vault_db: sqlite3.Connection) -> list[tuple]:
         vault_db,
         "SELECT entry, segments, uidvalidity, uid, gm_msgid FROM removed_mail ORDER BY id",
     )
+
+
+def record_of(vault: Vault, entry: vault_bin.Entry) -> dict[str, object]:
+    """What the record beside an entry's file says (#130)."""
+    return json.loads((vault.root / BIN / str(entry.id) / vault_bin.RECORD).read_bytes())
 
 
 def cached_id(cache: sqlite3.Connection, entry: vault_bin.Entry) -> int:
@@ -1110,10 +1132,11 @@ def test_the_mark_is_set_in_the_transaction_that_holds_the_entry_back(
     vault_db: sqlite3.Connection,
 ) -> None:
     """The recovery that holds a cut-short purge back marks its row in the same transaction:
-    after the one transaction it commits, the entry is held and marked, never held unmarked. A
+    after the transaction that holds it, the entry is held and marked, never held unmarked. A
     crash just before that commit leaves it purging and unmarked, as the crash that cut its
     purge short left it, and one just after leaves it held and marked (acceptance criterion
-    2)."""
+    2). With no crash, the recovery then writes the record beside its file again in one of its
+    own, which says the mark too (#130)."""
     cut = cut_short_purge(monkeypatch, vault, vault_db, message_rows(vault_db)[0])
     begin, seen = vault_bin.transaction, []
 
@@ -1139,9 +1162,11 @@ def test_the_mark_is_set_in_the_transaction_that_holds_the_entry_back(
                 vault_bin.recover(vault, vault_db)
 
     held = dataclasses.replace(cut, state=HELD, purge_cut_short=True)
-    assert seen == ([] if crash == "before" else [(HELD, True)])
+    holding = [] if crash == "before" else [(HELD, True)]
+    assert seen == (holding if crash else [*holding, (HELD, True)])  # Then its record's.
     assert vault_bin.entries(vault_db) == [cut if crash == "before" else held]
     assert (vault.root / cut.location).is_file()
+    assert record_of(vault, cut)["purge_cut_short"] is (crash is None)
 
 
 def refuse_to_delete(*args: object, **options: object) -> None:
@@ -1255,6 +1280,13 @@ def place(vault: Vault, entry_id: int, path: str) -> str:
 def parent(path: str) -> str:
     """The directory a path relative to the vault is in, relative to the vault too."""
     return Path(path).parent.as_posix()
+
+
+def recording(entry_id: int, entries: dict[int, tuple[str, str]]) -> list[Flush]:
+    """The flushes that writing an entry's record beside its file makes (#130): its bytes, under
+    their temporary name, then the entry's directory, once it has its name there."""
+    directory = f"{BIN}/{entry_id}"
+    return [Flush(f"{directory}/{vault_bin._RECORD_TEMPORARY}", entries), Flush(directory, entries)]
 
 
 @contextlib.contextmanager
@@ -1400,7 +1432,8 @@ def test_a_recovery_flushes_what_a_cut_short_move_changed_before_settling_it(
     only once the recovery has flushed what it changed: the vault's directory and the bin's for
     a removal, for a restore, and for a restore whose row couldn't go back, whose file was moved
     back; for a copy, its bytes and its directory. While a flush fails, the entry waits as the
-    crash left it (acceptance criterion 2)."""
+    crash left it (acceptance criterion 2). A removal's or a copy's record goes beside its file
+    after those, before the entry is recorded held (#130)."""
     row = message_rows(vault_db)[0]
     data = file_of(vault, vault_db, row).read_bytes()
     with monkeypatch.context() as patch:
@@ -1447,11 +1480,13 @@ def test_a_recovery_flushes_what_a_cut_short_move_changed_before_settling_it(
 
     as_cut = {cut.id: (cut.state, where)}
     if move == "copy":
-        assert made == [Flush(cut.location, as_cut), Flush(parent(cut.location), as_cut)]
+        kept = [Flush(cut.location, as_cut), Flush(parent(cut.location), as_cut)]
+        assert made == kept + recording(cut.id, as_cut)
     else:
         renamed = [Flush(parent(cut.path), as_cut), Flush(parent(cut.location), as_cut)]
+        recorded = recording(cut.id, as_cut) if move == "removal" else []
         pruned = [Flush(BIN, {})] if move == "restore" else []  # Its emptied directories gone.
-        assert made == renamed + pruned
+        assert made == renamed + recorded + pruned
     if move == "restore":
         assert vault_bin.entries(vault_db) == []
         assert (vault.root / cut.path).read_bytes() == data
@@ -1475,7 +1510,8 @@ def test_a_move_an_error_cut_short_after_its_rename_is_flushed_as_it_is_settled(
 ) -> None:
     """An error just after a move's rename has the move settled at once, by where its file is
     (_settle_now()), and that too flushes both directories of the rename before it records the
-    move: a removal ends held, a restore ends with its file and row back."""
+    move: a removal ends held, its record beside its file (#130), a restore ends with its file
+    and row back."""
     row = message_rows(vault_db)[0]
     path = file_of(vault, vault_db, row)
     data, before = path.read_bytes(), rows(vault_db, "SELECT * FROM messages")
@@ -1497,8 +1533,10 @@ def test_a_move_an_error_cut_short_after_its_rename_is_flushed_as_it_is_settled(
     if entry is None:
         (held,) = vault_bin.entries(vault_db)
         moving = {held.id: (MOVING, "bin")}
-        assert made == [Flush(parent(held.path), moving), Flush(parent(held.location), moving)]
+        renamed = [Flush(parent(held.path), moving), Flush(parent(held.location), moving)]
+        assert made == renamed + recording(held.id, moving)
         assert held.state == HELD and (vault.root / held.location).read_bytes() == data
+        assert record_of(vault, held)["sha256"] == held.sha256
     else:
         back, in_bin = {entry.id: (RESTORING, "vault")}, {entry.id: (RESTORING, "bin")}
         home, waiting = parent(entry.path), parent(entry.location)
@@ -1542,7 +1580,8 @@ def test_settling_several_moves_in_one_directory_flushes_it_once(
 ) -> None:
     """A recovery that settles several cut-short moves of one folder's files flushes the
     folder's directory once, before the first of them is recorded, and each entry's own
-    directory in the bin once (acceptance criterion 3)."""
+    directory in the bin once (acceptance criterion 3); and a removal's record, as each one's
+    move is recorded (#130)."""
     found = message_rows(vault_db)
     with monkeypatch.context() as patch:
         patch.setattr(vault_bin, "recover", lambda *args: [])  # Dead: the cut-short moves pile up.
@@ -1570,6 +1609,8 @@ def test_settling_several_moves_in_one_directory_flushes_it_once(
     expected = Counter([folder, *(parent(each.location) for each in cut)])
     if move == "restore":
         expected[BIN] = len(cut)  # _prune()'s, as each restored entry's directories go.
+    else:
+        expected.update(flush.path for each in cut for flush in recording(each.id, {}))
     assert Counter(each.path for each in made) == expected
     (once,) = [each for each in made if each.path == folder]
     where = "bin" if move == "removal" else "vault"
@@ -1589,14 +1630,15 @@ def test_a_move_flushes_what_it_changed_before_it_is_recorded(
     copy's bytes and its directory once written, and the directory a purged file left; then
     .bin/, once an entry's directories are gone (acceptance criterion 4). Before its rename, a
     move flushes each level it found where it puts the file, as the restore's folder's
-    directories and a .bin/ there already (#215); this first removal makes .bin/."""
+    directories and a .bin/ there already (#215); this first removal makes .bin/. A removal and
+    a copy have their records beside their files flushed before they are held, too (#130)."""
     row = message_rows(vault_db)[0]
 
     with flushes(vault, vault_db) as removing:
         entry = vault_bin.remove(vault, vault_db, row, now=NOW)
     home, waiting = parent(entry.path), parent(entry.location)
     moving = {entry.id: (MOVING, "bin")}
-    assert removing == [Flush(home, moving), Flush(waiting, moving)]
+    assert removing == [Flush(home, moving), Flush(waiting, moving), *recording(entry.id, moving)]
 
     with flushes(vault, vault_db) as restoring:
         vault_bin.restore(vault, vault_db, entry.id)
@@ -1611,6 +1653,7 @@ def test_a_move_flushes_what_it_changed_before_it_is_recorded(
         Flush(".", {copy.id: (MOVING, "neither")}),  # .bin/, found.
         Flush(copy.location, written),
         Flush(parent(copy.location), written),
+        *recording(copy.id, written),
     ]
 
     with flushes(vault, vault_db) as purging:
@@ -1809,7 +1852,7 @@ def test_a_purge_whose_delete_cant_be_flushed_is_left_for_the_next_bin_operation
     census = mail_files(vault)
 
     with flushes(vault, vault_db) as made, monkeypatch.context() as patch:
-        patch.setattr(vault_bin.os, "unlink", crash)  # The one delete call: a tripwire.
+        patch.setattr(vault_bin.os, "unlink", records_only(os.unlink))  # A tripwire.
         if then == "purge":
             again = vault_bin.purge(vault, vault_db, older_than=RETENTION, now=NOW)
             assert (again.purged, again.finished) == ([], [left])
@@ -2021,7 +2064,7 @@ def test_ending_what_a_delete_left_deletes_nothing_in_the_vault(
     before = mail_files(vault)
 
     with monkeypatch.context() as patch:
-        patch.setattr(vault_bin.os, "unlink", crash)  # The one delete call: a tripwire.
+        patch.setattr(vault_bin.os, "unlink", records_only(os.unlink))  # A tripwire.
         assert vault_bin.recover(vault, vault_db) == [settling]
 
     assert mail_files(vault) == before
@@ -2670,10 +2713,11 @@ def test_a_move_flushes_each_level_it_found_before_its_rename(
         entry = vault_bin.remove(vault, vault_db, second, now=NOW)
     home, waiting = parent(entry.path), parent(entry.location)
     made = above(entry.location)[1:]  # Below .bin/, every level is made: the id is new.
-    assert [each.path for each in removing] == [*made, ".", home, waiting]
+    record = [each.path for each in recording(entry.id, {})]  # Then its record's (#130).
+    assert [each.path for each in removing] == [*made, ".", home, waiting, *record]
     assert [each.entries[entry.id] for each in removing] == [(MOVING, "vault")] * (
         len(made) + 1
-    ) + [(MOVING, "bin")] * 2
+    ) + [(MOVING, "bin")] * 4
 
     with flushes(vault, vault_db, making=True) as restoring:
         vault_bin.restore(vault, vault_db, entry.id)
@@ -2690,6 +2734,7 @@ def test_a_move_flushes_each_level_it_found_before_its_rename(
         ".",
         copy.location,
         parent(copy.location),
+        *(each.path for each in recording(copy.id, {})),
     ]
 
     elsewhere = "Maildir/work/Gone/cur/1-9:2,.eml"  # A folder the vault has no directory for.
@@ -3395,7 +3440,7 @@ def test_rebuild_index_leaves_the_bin_alone(
     archived: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
 ) -> None:
     """rebuild-index reads the vault's folders: a file in the bin gets no row, and its entry
-    stays as it was."""
+    stays as it was; recording the bin's entries again leaves alone one vault.db has (#130)."""
     entry = vault_bin.remove(vault, vault_db, message_rows(vault_db)[0], now=NOW)
     before = rows(vault_db, "SELECT * FROM messages")
 
@@ -3403,6 +3448,7 @@ def test_rebuild_index_leaves_the_bin_alone(
 
     assert report.added == 0 and not report.skipped
     assert rows(vault_db, "SELECT * FROM messages") == before
+    assert vault_bin.record_again(vault, vault_db) == vault_bin.RecordedAgain()
     assert vault_bin.entries(vault_db) == [entry]
 
 
@@ -3430,3 +3476,593 @@ def test_an_entrys_record_is_plain_json(
     ((message, linked),) = rows(vault_db, "SELECT message, links FROM bin WHERE id = ?", entry.id)
     assert json.loads(message)["id"] == row
     assert tuple(json.loads(linked)) == entry.links
+
+
+# --- After vault.db is lost (#130) ------------------------------------------------------------
+
+
+def lose(
+    vault: Vault, vault_db: sqlite3.Connection
+) -> tuple[sqlite3.Connection, vault_bin.RecordedAgain]:
+    """Lose vault.db, and make it again as rebuild-index does: its rows from Maildir/ alone,
+    then the vault bin's entries from the records beside their files.
+
+    Args:
+        vault: The vault.
+        vault_db: Its vault.db, which is closed, then deleted.
+
+    Returns:
+        The vault.db made again, which the caller closes, and what was recorded again.
+    """
+    vault_db.close()
+    vault.db_path.unlink()
+    rebuilt = open_vault(vault.root, rebuilding=True).open_db()
+    rebuild_index(vault, rebuilt)
+    return rebuilt, vault_bin.record_again(vault, rebuilt)
+
+
+def recorded_again(entry: vault_bin.Entry, rebuilt: sqlite3.Connection) -> vault_bin.Entry:
+    """An entry as it is once recorded again: as it was, but that its message's row is under its
+    folder's row in the vault.db made again, and links no journal item, as the journal went with
+    the old one."""
+    if entry.message is None:
+        return entry
+    account, *levels = entry.path.split("/")[1:-2]
+    ((folder,),) = rows(
+        rebuilt, "SELECT id FROM folders WHERE account = ? AND path = ?", account, "/".join(levels)
+    )
+    return dataclasses.replace(entry, message={**entry.message, "folder_id": folder}, links=())
+
+
+def outside_the_bin(vault: Vault) -> dict[str, bytes]:
+    """Every file in the vault but those in .bin/ and vault.db, by path, with its bytes."""
+    return {
+        path.relative_to(vault.root).as_posix(): path.read_bytes()
+        for path in vault.root.rglob("*")
+        if path.is_file()
+        and not path.is_symlink()
+        and path.relative_to(vault.root).parts[0] != BIN
+        and not path.name.startswith(vault_module.DB_FILE)
+    }
+
+
+def test_an_entrys_record_beside_its_file_says_what_vault_db_does(
+    server: FakeImapServer, cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """Each entry's record is plain JSON beside its file, in its own directory, under a hidden
+    name: its row, but for its state, with its message's row and the journal's links to it, and
+    the removal records it made, each copy the file stood for (#124); no more than vault.db
+    holds (D16). Nothing else is left beside it, and doctor sees no stray."""
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    server.add_message("Archive", note(0), internal_date=WHEN + timedelta(days=1))
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+
+    entry = vault_bin.remove(vault, vault_db, message_rows(vault_db)[0], now=NOW)
+
+    assert sorted(path.name for path in (vault.root / BIN / str(entry.id)).iterdir()) == [
+        vault_bin.RECORD,
+        MAILDIR,
+    ]
+    ((message, linked),) = rows(vault_db, "SELECT message, links FROM bin WHERE id = ?", entry.id)
+    assert record_of(vault, entry) == {
+        "format": 1,
+        "id": entry.id,
+        "reason": "removed",
+        "account": "work",
+        "path": entry.path,
+        "size": entry.size,
+        "sha256": entry.sha256,
+        "removed_at": entry.removed_at,
+        "written": False,
+        "message_row": entry.message_row,
+        "message": json.loads(message),
+        "links": json.loads(linked),
+        "note": None,
+        "purge_cut_short": False,
+        "removals": [
+            {
+                "account": "work",
+                "segments": segments,
+                "uidvalidity": uidvalidity,
+                "uid": uid,
+                "gm_msgid": gm_msgid,
+                "removed_at": entry.removed_at,
+            }
+            for _, segments, uidvalidity, uid, gm_msgid in records(vault_db)
+        ],
+    }
+    assert len(entry.links) == 2 and len(records(vault_db)) == 2
+    assert vault_bin.check(vault, vault_db).problems == 0
+
+
+def test_every_entry_is_recorded_again_as_it_was_once_vault_db_is_lost(
+    monkeypatch: pytest.MonkeyPatch,
+    server: FakeImapServer,
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """With vault.db lost and made again from the files, every entry is in the bin as it was,
+    under its id: its reason, its path, when it came in and so when it may be purged, its size
+    and sha256, its caller's note, whether its purge was cut short, and its message's row, with
+    the removal records it made (#124). So are one held back when its purge was cut short, a file
+    that held two copies, a copy of deleted mail and a superseded draft (acceptance criterion 1).
+    Its message's row is under the folder's row made again, and links no journal item, as the
+    journal went with the old vault.db. doctor and check() find nothing wrong."""
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    server.add_message("Archive", note(0), internal_date=WHEN + timedelta(days=1))
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    first, second, _ = message_rows(vault_db)
+    cut_short_purge(monkeypatch, vault, vault_db, second, age=timedelta(days=3))
+    twice = vault_bin.remove(vault, vault_db, first, now=NOW - timedelta(days=2))  # Holds it back.
+    vault_bin.put_bytes(
+        vault, vault_db, note(7), path=DELETED_PATH, note={"uid": 7}, now=NOW - timedelta(days=1)
+    )
+    draft = vault.root / LOCAL / "work" / "Drafts" / "cur" / "L0123456789abcdef:2,D.eml"
+    draft.parent.mkdir(parents=True)
+    draft.write_bytes(note(8))
+    vault_bin.put(vault, vault_db, draft, Reason.DRAFT, now=NOW)
+    before, removals = vault_bin.entries(vault_db), records(vault_db)
+    assert [each.reason for each in before] == [Reason.REMOVED] * 2 + [Reason.DELETED, Reason.DRAFT]
+    assert [each.purge_cut_short for each in before] == [True, False, False, False]
+    assert len(twice.links) == 2 and len(removals) == 3
+
+    rebuilt, report = lose(vault, vault_db)
+
+    with contextlib.closing(rebuilt):
+        again = [recorded_again(each, rebuilt) for each in before]
+        assert report == vault_bin.RecordedAgain(recorded=again)
+        assert vault_bin.entries(rebuilt) == again
+        assert [each.purge_after(RETENTION) for each in again] == [
+            each.purge_after(RETENTION) for each in before
+        ]
+        assert records(rebuilt) == removals
+        assert vault_bin.check(vault, rebuilt).problems == 0
+        assert doctor(vault, rebuilt).problems == 0
+        # Its ids are taken: the next entry's is the next one up.
+        assert vault_bin.remove(vault, rebuilt, message_rows(rebuilt)[0]).id == before[-1].id + 1
+
+
+def test_a_restore_once_vault_db_is_lost_puts_back_the_same_bytes_and_the_whole_row(
+    archived: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """Restoring an entry recorded again puts back its file byte for byte at its path, and its
+    row as it was, under the folder's row made again: every column a file rebuild-index finds
+    gets, and what only vault.db knew, as when it was archived and its date and size on the
+    server (acceptance criterion 2). Its removal records go, as the message is in the vault
+    again, and so do its directory and its record; doctor and check() find nothing wrong."""
+    row = message_rows(vault_db)[0]
+    path = file_of(vault, vault_db, row)
+    data = path.read_bytes()
+    cursor = vault_db.execute("SELECT * FROM messages WHERE id = ?", (row,))
+    names = [column[0] for column in cursor.description]
+    before = dict(zip(names, cursor.fetchone(), strict=True))
+    entry = vault_bin.remove(vault, vault_db, row, now=NOW)
+
+    rebuilt, _ = lose(vault, vault_db)
+
+    with contextlib.closing(rebuilt):
+        restored = vault_bin.restore(vault, rebuilt, entry.id)
+        assert path.read_bytes() == data
+        ((folder,),) = rows(rebuilt, "SELECT id FROM folders WHERE path = 'INBOX'")
+        cursor = rebuilt.execute("SELECT * FROM messages WHERE id = ?", (restored.message_row,))
+        after = dict(zip(names, cursor.fetchone(), strict=True))
+        assert after == {**before, "id": after["id"], "folder_id": folder}
+        # At least what rebuild-index gave the files it found, as the others.
+        found = rebuilt.execute("SELECT * FROM messages WHERE id != ?", (after["id"],)).fetchone()
+        given = {name for name, value in zip(names, found, strict=True) if value is not None}
+        derived = {"account", "folder_id", "uidvalidity", "uid", "sha256", "size", "message_id"}
+        assert derived <= given <= {name for name, value in after.items() if value is not None}
+        assert before["internal_date"] is not None and before["rfc822_size"] is not None
+        assert (records(rebuilt), vault_bin.entries(rebuilt)) == ([], [])
+        assert not (vault.root / BIN / str(entry.id)).exists()
+        assert doctor(vault, rebuilt).problems == 0
+        assert vault_bin.check(vault, rebuilt).problems == 0
+
+
+def test_a_purge_once_vault_db_is_lost_counts_from_when_a_file_first_came_in(
+    tmp_path: Path, archived: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """An entry recorded again is due by when its file first came in, not when it was recorded
+    again: a purge now takes the one removed 30 days ago, and leaves the one removed a day after
+    that. It deletes that entry's file and record, and nothing outside .bin/: every other file of
+    the vault, a tripwire no row records among them, and one outside the vault, keep their bytes
+    (acceptance criterion 3)."""
+    first, second, third = message_rows(vault_db)
+    removed = datetime.now(UTC) - RETENTION
+    due = vault_bin.remove(vault, vault_db, first, now=removed)
+    young = vault_bin.remove(vault, vault_db, second, now=removed + timedelta(days=1))
+    tripwire = file_of(vault, vault_db, third).parent / "1700000001-99:2,S.eml"
+    tripwire.write_bytes(note(9))
+    outside = tmp_path / "outside.eml"
+    outside.write_bytes(note(8))
+
+    rebuilt, _ = lose(vault, vault_db)
+
+    with contextlib.closing(rebuilt):
+        kept = outside_the_bin(vault)
+        assert tripwire.relative_to(vault.root).as_posix() in kept
+        report = vault_bin.purge(vault, rebuilt, older_than=RETENTION)
+        assert report.purged == [recorded_again(due, rebuilt)]
+        assert vault_bin.entries(rebuilt) == [recorded_again(young, rebuilt)]
+        assert not (vault.root / BIN / str(due.id)).exists()
+        assert outside_the_bin(vault) == kept
+        assert outside.read_bytes() == note(8)
+
+
+@pytest.mark.parametrize(
+    "record", ["garbled", "nested", "overflowing", "another-entrys", "gone", "unreadable"]
+)
+def test_doctor_names_no_entry_recorded_again_but_one_whose_record_cant_be_read(
+    record: str, archived: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """Once vault.db is made again, check() reports no entry recorded again as a stray. One whose
+    record isn't JSON, or is nested deeper than the JSON reader goes, whose message has a value
+    its row can't hold, which a restore would fail on, is another entry's, can't be read, or
+    isn't there, as an earlier release's, isn't recorded, and is named with why; check()
+    reports its file as a stray, as before. A purge of the whole bin leaves it, and the next
+    entry passes its id over (acceptance criterion 4)."""
+    first, second, _ = message_rows(vault_db)
+    kept = vault_bin.remove(vault, vault_db, first, now=NOW)
+    lost = vault_bin.remove(vault, vault_db, second, now=NOW)
+    path = vault.root / BIN / str(lost.id) / vault_bin.RECORD
+    if record == "garbled":
+        path.write_bytes(path.read_bytes()[:-1])
+    elif record == "nested":
+        path.write_bytes(b"[" * 200_000 + b"]" * 200_000)
+    elif record == "overflowing":  # Past what SQLite holds, as no row of vault.db can say.
+        said = json.loads(path.read_bytes())
+        said["message"]["backed_up_at"] = 2**63
+        path.write_text(json.dumps(said))
+    elif record == "another-entrys":
+        path.write_bytes((vault.root / BIN / str(kept.id) / vault_bin.RECORD).read_bytes())
+    elif record == "gone":
+        path.unlink()
+    else:
+        path.chmod(0)
+        if os.access(path, os.R_OK):
+            pytest.skip("this user can read the file anyway, as root can")
+    data = (vault.root / lost.location).read_bytes()
+
+    rebuilt, report = lose(vault, vault_db)
+
+    with contextlib.closing(rebuilt):
+        why = {
+            "garbled": "its record isn't JSON",
+            "nested": "its record isn't JSON",
+            "overflowing": "its record's message isn't its file's",
+            "another-entrys": f"its record is entry {kept.id}'s",
+            "gone": "no record of its entry is beside its file",
+            "unreadable": f"its record can't be read: {os.strerror(errno.EACCES)}",
+        }[record]
+        assert report.recorded == [recorded_again(kept, rebuilt)]
+        assert report.unrecorded == [(f"{BIN}/{lost.id}", why)]
+        found = vault_bin.check(vault, rebuilt)
+        assert (found.entries, found.problems) == (report.recorded, 1)
+        assert found.strays == [lost.location]
+        assert vault_bin.purge(vault, rebuilt, older_than=timedelta(0)).purged == report.recorded
+        assert (vault.root / lost.location).read_bytes() == data
+        assert vault_bin.remove(vault, rebuilt, message_rows(rebuilt)[0]).id == lost.id + 1
+
+
+@pytest.mark.parametrize("linked", ["directory", "file"])
+def test_recording_again_never_follows_a_symbolic_link(
+    linked: str,
+    tmp_path: Path,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """An entry's directory that is a symbolic link to one outside the vault, or a file in the
+    bin that is a link to one, records nothing, and is named: what it points to, a tripwire with
+    a whole record beside it, is never read as an entry's, and a purge never reaches it."""
+    entry = vault_bin.remove(vault, vault_db, message_rows(vault_db)[0], now=NOW)
+    own = vault.root / BIN / str(entry.id)
+    outside = tmp_path / "outside"
+    shutil.copytree(own, outside)
+    tripwire = outside / entry.path
+    if linked == "directory":
+        shutil.rmtree(own)
+        own.symlink_to(outside)
+    else:
+        (vault.root / entry.location).unlink()
+        (vault.root / entry.location).symlink_to(tripwire)
+    data = tripwire.read_bytes()
+
+    rebuilt, report = lose(vault, vault_db)
+
+    with contextlib.closing(rebuilt):
+        assert report.recorded == [] and len(report.unrecorded) == 1
+        assert report.unrecorded[0][0] == f"{BIN}/{entry.id}"
+        assert vault_bin.purge(vault, rebuilt, older_than=timedelta(0)).purged == []
+        assert tripwire.read_bytes() == data
+
+
+def test_recording_again_names_a_bin_it_cant_read(
+    archived: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A .bin/ that can't be listed, as one this user may not read, records nothing and is
+    named, with why; vault.db is made again all the same, and a later rebuild-index, once it can
+    be read, records its entries."""
+    entry = vault_bin.remove(vault, vault_db, message_rows(vault_db)[0], now=NOW)
+    vault_db.close()
+    vault.db_path.unlink()
+
+    with contextlib.closing(open_vault(vault.root, rebuilding=True).open_db()) as rebuilt:
+        rebuild_index(vault, rebuilt)
+        with out_of_sight(vault.root / BIN):
+            report = vault_bin.record_again(vault, rebuilt)
+        assert report == vault_bin.RecordedAgain(unrecorded=[(BIN, os.strerror(errno.EACCES))])
+        assert [each.id for each in vault_bin.record_again(vault, rebuilt).recorded] == [entry.id]
+
+
+#: Where a crash can land in the writing of a record (_write_record), in order: its bytes
+#: written but for their last half, a power cut taking the rest; written but not flushed;
+#: flushed but not renamed to its name; renamed; and its directory not flushed after.
+WRITING = ("torn", "before-its-flush", "before-its-rename", "after-its-rename", "unflushed-name")
+
+
+def crash_in_writing(
+    patch: pytest.MonkeyPatch, vault: Vault, point: str | None
+) -> Callable[[], dict[str, object] | None]:
+    """Make the bin's next writing of a record die at a point of WRITING, or at none.
+
+    Returns:
+        A call that gives the record the bin last set out to write, or None before it did.
+    """
+    write, flush, replace = vault_bin._write_record, vault_bin.full_fsync, os.replace
+    written: list[dict[str, object]] = []
+
+    def writing(at: Vault, record: dict[str, object]) -> None:
+        written.append(record)
+        temporary = at.root / BIN / str(record["id"]) / vault_bin._RECORD_TEMPORARY
+        flushes = itertools.count()
+
+        def flushing(descriptor: int) -> None:
+            index = next(flushes)
+            if index == 0 and point == "torn":
+                os.truncate(temporary, temporary.stat().st_size // 2)
+            if (index, point) in ((0, "torn"), (0, "before-its-flush"), (1, "unflushed-name")):
+                raise Crash
+            flush(descriptor)
+
+        def replacing(*args: object, **options: object) -> None:
+            if point == "before-its-rename":
+                raise Crash
+            replace(*args, **options)
+            if point == "after-its-rename":
+                raise Crash
+
+        with pytest.MonkeyPatch.context() as inner:
+            inner.setattr(vault_bin, "full_fsync", flushing)
+            inner.setattr(vault_bin.os, "replace", replacing)
+            write(at, record)
+
+    patch.setattr(vault_bin, "_write_record", writing)
+    return lambda: written[-1] if written else None
+
+
+@pytest.mark.parametrize("then", ["recovery", "lost-vault-db"])
+@pytest.mark.parametrize("point", [None, *WRITING])
+@pytest.mark.parametrize("writer", ["removal", "copy", "earlier-release"])
+def test_a_crash_while_a_record_is_written_leaves_it_whole_or_absent_and_recovery_settles_it(
+    writer: str,
+    point: str | None,
+    then: str,
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A crash anywhere in the writing of a record leaves the record whole or absent, never
+    part-written: a removal's, written as its move ends; a copy's, as it is kept; and the one
+    the next bin operation writes for an entry an earlier release made. Its entry is as the
+    crash left it, for recover() to settle: held, with its record whole and saying what its row
+    does (acceptance criterion 5). With vault.db lost instead, rebuild-index records the entry
+    again while its record is whole, and else names it, its file kept as a stray."""
+    row = message_rows(vault_db)[0]
+    data = note(4) if writer == "copy" else file_of(vault, vault_db, row).read_bytes()
+    if writer == "earlier-release":  # Its record, never written; the column, as 0014 left it.
+        entry = vault_bin.remove(vault, vault_db, row, now=NOW)
+        (vault.root / BIN / str(entry.id) / vault_bin.RECORD).unlink()
+        with transaction(vault_db):
+            vault_db.execute("UPDATE bin SET record_current = 0")
+    with monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "_discard", lambda *args: None)  # Dead: as a crash leaves it.
+        writing = crash_in_writing(patch, vault, point)
+        with pytest.raises(Crash) if point else contextlib.nullcontext():
+            if writer == "removal":
+                vault_bin.remove(vault, vault_db, row, now=NOW)
+            elif writer == "copy":
+                vault_bin.put_bytes(vault, vault_db, data, path=COPY_PATH, now=NOW)
+            else:
+                vault_bin.recover(vault, vault_db)
+    record = writing()
+    assert record is not None
+    (left,) = vault_bin.entries(vault_db)
+    path = vault.root / BIN / str(left.id) / vault_bin.RECORD
+    whole = point in (None, "after-its-rename", "unflushed-name")
+    assert (json.loads(path.read_bytes()) if path.exists() else None) == (record if whole else None)
+    # What the crash left under the temporary name, if anything, which nothing reads as a record.
+    temporary = path.parent / vault_bin._RECORD_TEMPORARY
+    assert temporary.exists() == (point in ("torn", "before-its-flush", "before-its-rename"))
+    if point == "torn":
+        with pytest.raises(ValueError):
+            json.loads(temporary.read_bytes())
+    held = point is None or writer == "earlier-release"
+    assert left.state == (HELD if held else MOVING)
+    assert (vault.root / left.location).read_bytes() == data
+
+    if then == "recovery":
+        assert vault_bin.recover(vault, vault_db) == ([] if held else [left])
+        (settled,) = vault_bin.entries(vault_db)
+        assert settled.state == HELD
+        assert record_of(vault, settled) == vault_bin._record_of(vault_db, settled.id)
+        assert sorted(each.name for each in path.parent.iterdir()) == [vault_bin.RECORD, MAILDIR]
+        assert vault_bin.check(vault, vault_db).problems == 0
+        return
+    rebuilt, report = lose(vault, vault_db)
+    with contextlib.closing(rebuilt):
+        if whole:
+            assert [each.id for each in report.recorded] == [left.id]
+            assert vault_bin.check(vault, rebuilt).problems == 0
+        else:
+            assert report == vault_bin.RecordedAgain(
+                unrecorded=[(f"{BIN}/{left.id}", "no record of its entry is beside its file")]
+            )
+            assert vault_bin.check(vault, rebuilt).strays == [left.location]
+        assert (vault.root / left.location).read_bytes() == data
+
+
+def test_a_move_whose_record_cant_be_written_is_one_that_cant_be_looked_at(
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A removal a crash cut short after its rename, whose entry's own directory can be gone
+    through but not opened, as #183's review probed at 0o300, can't have its record written
+    there: recovery leaves it as it is, and check() counts it as an entry that can't be looked
+    at, not one the next bin operation settles. Once the directory can be opened, the next
+    recovery finishes the move, its record with it."""
+    cut = cut_short(monkeypatch, vault, vault_db, message_rows(vault_db)[0], "removal")
+
+    with out_of_sight(vault.root / BIN / str(cut.id), mode=0o300):
+        assert vault_bin.recover(vault, vault_db) == []
+        found = vault_bin.check(vault, vault_db)
+        assert ([each for each, _ in found.unreachable], found.unsettled) == ([cut], [])
+
+    assert vault_bin.recover(vault, vault_db) == [cut]
+    (held,) = vault_bin.entries(vault_db)
+    assert held.state == HELD
+    assert record_of(vault, held) == vault_bin._record_of(vault_db, held.id)
+
+
+def test_a_record_follows_its_entrys_removal_records_when_mail_is_archived_by_hand(
+    archived: FakeImapServer,
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """Archiving removed mail by hand drops its removal records (#124) while its entry stays in
+    the bin, and the next bin operation writes the entry's record again without them: a
+    vault.db made again doesn't skip the mail it saved again."""
+    entry = vault_bin.remove(vault, vault_db, message_rows(vault_db)[0], now=NOW)
+    assert len(record_of(vault, entry)["removals"]) == 1
+    sync(archived, cache)
+    archive(archived, cache, vault, vault_db, select={"ids": [cached_id(cache, entry)]})
+    assert records(vault_db) == []
+
+    vault_bin.recover(vault, vault_db)
+
+    assert record_of(vault, entry) == vault_bin._record_of(vault_db, entry.id)
+    assert record_of(vault, entry)["removals"] == []
+
+
+def test_an_archive_once_vault_db_is_lost_skips_mail_still_in_the_bin(
+    archived: FakeImapServer,
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """The removal records come back with their entry, so an archive of the folder saves no
+    second file of mail still in the bin, and the entry can be restored as before."""
+    entry = vault_bin.remove(vault, vault_db, message_rows(vault_db)[0], now=NOW)
+    data = (vault.root / entry.location).read_bytes()
+
+    rebuilt, _ = lose(vault, vault_db)
+
+    with contextlib.closing(rebuilt):
+        archive(archived, cache, vault, rebuilt)
+        assert not (vault.root / entry.path).exists()
+        assert len(message_rows(rebuilt)) == 2
+        vault_bin.restore(vault, rebuilt, entry.id)
+        assert (vault.root / entry.path).read_bytes() == data
+        assert doctor(vault, rebuilt).problems == 0
+
+
+def test_an_entry_whose_folders_directory_has_gone_gets_a_row_for_it(
+    server: FakeImapServer, cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A folder whose directory was taken away by hand has none for rebuild-index to make a row
+    from: recording an entry of it again makes the row, as rebuild-index would for a directory,
+    and a restore makes the directory again, its file and its row back in it."""
+    server.add_message("Archive", note(5), internal_date=WHEN)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    ((row,),) = rows(
+        vault_db,
+        "SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id WHERE f.path = ?",
+        "Archive",
+    )
+    entry = vault_bin.remove(vault, vault_db, row, now=NOW)
+    data = (vault.root / entry.location).read_bytes()
+    shutil.rmtree(vault.root / MAILDIR / "work" / "Archive")
+
+    rebuilt, report = lose(vault, vault_db)
+
+    with contextlib.closing(rebuilt):
+        assert report.recorded == [recorded_again(entry, rebuilt)]
+        assert rows(rebuilt, "SELECT segments, name FROM folders WHERE path = 'Archive'") == [
+            ('["Archive"]', None)
+        ]
+        vault_bin.restore(vault, rebuilt, entry.id)
+        assert (vault.root / entry.path).read_bytes() == data
+        assert doctor(vault, rebuilt).problems == 0
+
+
+def test_a_record_left_beside_no_file_records_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A crash between the end of a restore and the removal of its entry's directory leaves the
+    record beside no file: its mail is in the vault again, so it records nothing, and nothing is
+    wrong."""
+    row = message_rows(vault_db)[0]
+    entry = vault_bin.remove(vault, vault_db, row, now=NOW)
+    with monkeypatch.context() as patch:
+        patch.setattr(vault_bin, "_prune", crash)  # Just after the restore is recorded.
+        with pytest.raises(Crash):
+            vault_bin.restore(vault, vault_db, entry.id)
+    assert (vault.root / BIN / str(entry.id) / vault_bin.RECORD).is_file()
+
+    rebuilt, report = lose(vault, vault_db)
+
+    with contextlib.closing(rebuilt):
+        assert report == vault_bin.RecordedAgain()
+        assert vault_bin.entries(rebuilt) == []
+        assert vault_bin.check(vault, rebuilt).problems == 0
+        assert doctor(vault, rebuilt).problems == 0
+        assert (vault.root / entry.path).is_file() and len(message_rows(rebuilt)) == 3
+
+
+def test_a_restore_once_vault_db_is_lost_links_no_journal_item(
+    archived: FakeImapServer,
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """The journal's items that linked an entry's row went with the old vault.db, and their ids
+    are new items' in the one made again: restoring the entry links none of them, not even one
+    that links nothing, as an item whose file went to the bin doesn't."""
+    entry = vault_bin.remove(vault, vault_db, message_rows(vault_db)[0], now=NOW)
+    assert entry.links
+
+    rebuilt, _ = lose(vault, vault_db)
+
+    with contextlib.closing(rebuilt):
+        archived.add_message("Archive", note(5), internal_date=WHEN)
+        sync(archived, cache)
+        archive(archived, cache, vault, rebuilt)
+        ((item, row),) = rows(rebuilt, "SELECT id, message FROM job_items")
+        assert item in entry.links  # An id the old journal's item had.
+        vault_bin.remove(vault, rebuilt, row, now=NOW)  # Its item links nothing now.
+        journal = links(rebuilt)
+        vault_bin.restore(vault, rebuilt, entry.id)
+        assert links(rebuilt) == journal

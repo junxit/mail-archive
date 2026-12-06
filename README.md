@@ -896,6 +896,9 @@ the record of what the server sent:
 - a file moved to another folder's `cur/`, under the same name, takes its record along;
 - a folder directory renamed only in letter case keeps its records, which take the new name.
 
+It then records again each entry of the vault bin that `vault.db` doesn't have, from the record
+beside its file, and says how many (see The vault bin, below).
+
 Anything that isn't a vault file is left out and named. A directory under `Maildir/` it can't
 read, as one you may not read, stops it with an error before it changes anything, since it can't
 tell a file there from one that is gone. The ids of removed accounts (see Account ids never
@@ -903,7 +906,8 @@ change, below) are kept only in `vault.db`, so the files can't give them back: i
 account whose mail the vault holds that the config file doesn't list, and says how to retire its
 id again, which is to add the account with the server and user name its mail came from, then
 remove it. It exits with 0 when every file was indexed, every record's file is there, unchanged,
-and every account is listed or retired, and with 2 otherwise. The files themselves never change.
+every entry of the bin was recorded again, and every account is listed or retired, and with 2
+otherwise. The files themselves never change.
 A vault whose `vault.db` is missing refuses every other command until `rebuild-index` has run;
 then the next archive of each account, whatever it selects, fills in what the files couldn't
 tell from the header cache's row for each message, with nothing fetched, for mail that has left
@@ -927,6 +931,21 @@ Nothing leaves the vault by accident. What leaves it waits in `.bin/` in the vau
 
 Each entry keeps the path it had in the vault, below a directory of its own:
 `.bin/12/Maildir/work/INBOX/cur/1700000001-5:2,S.eml`.
+
+Beside it waits the entry's record, `.bin/12/.entry.json`: what `vault.db` holds of the entry,
+as plain JSON, flushed to the disk before the entry counts as in the bin. If `vault.db` is lost,
+`rebuild-index` records each entry again from its record, under its id, so `bin list`,
+`bin restore` and `bin purge` take it as before, and it is purged by when it was removed. Its
+removal is recorded again too, so no archive saves its mail again meanwhile (see Mail you
+removed from your vault, below).
+
+- A restore of an entry recorded so puts its file back with its record as it was, but doesn't
+  link the archive journal to it again, since the journal went with the old `vault.db`.
+- An entry whose record can't be read isn't recorded again: `rebuild-index` names it, `doctor`
+  lists its files as unknown to `vault.db`, and nothing deletes them.
+- An entry an earlier version made gets its record from the next command that changes the bin,
+  `bin restore` or `bin purge`, or from the TUI's next change to it; `bin list` and `doctor`
+  only read.
 
 `g b` in the TUI shows the bin, puts an entry back and purges it (see The TUI, above). The
 commands below do the same from another terminal:
@@ -956,8 +975,9 @@ uv run mail-archive bin purge --older-than 7
   when it deleted every entry due, and 2 when one couldn't be, or its delete couldn't be
   flushed to the disk, which it names.
 - Only the purge deletes a file of the vault's, and only below `.bin/`: it never follows a
-  symbolic link there, and leaves anything else alone. On the bin screen, only `p` and `P` ask
-  to purge, each after its question.
+  symbolic link there, and leaves anything else alone. An entry's record goes with the entry,
+  once it is purged or put back. On the bin screen, only `p` and `P` ask to purge, each after
+  its question.
 - An entry a crash or an error left half-moved, half-restored or half-purged says which, in
   `bin list` and on the bin screen; the next `bin restore` or `bin purge`, and the bin screen's
   `p` and `P`, settles it first. A half-moved entry's move is finished or undone. A half-purged
@@ -1002,8 +1022,9 @@ behind your back while the server still has it:
   one archive by hand brings all of them back.
 - The record outlives the purge of the file from the bin, so mail removed long ago isn't saved
   again either. It lives in `vault.db`, so it comes along when the vault is copied or moved; a
-  `vault.db` that was lost and rebuilt from the files has no record of past removals, since the
-  files can't give them back.
+  `vault.db` that was lost and rebuilt from the files has the records of removals whose files
+  are still in the bin, from the record beside each one (see The vault bin, above), and no
+  record of older ones, since nothing else can give them back.
 
 ### The deleted-mail bin
 
@@ -1205,6 +1226,8 @@ can be on an external drive. Unlike the header cache, it is not disposable.
 ~/MailArchive/
 ├── .mail-archive-vault        says the directory is a vault: its format and its id
 ├── vault.db                   the vault's records (SQLite)
+├── .bin/<id>/                 an entry of the vault bin (see The vault bin, above): its file,
+│                              under the path it had, and beside it .entry.json, its record
 └── Maildir/
     └── <account>/
         └── <folder>/          one directory per level of the folder's name
@@ -1321,8 +1344,8 @@ can be on an external drive. Unlike the header cache, it is not disposable.
     have made it there while the drive wasn't mounted. To check, look in the mount point while
     the drive isn't mounted: a `.mail-archive-vault` file there is the marker of a vault on that
     disk.
-- **Reserved.** `Local/` and `.bin/`, at the vault's top, are reserved for mail that exists only
-  on this machine and for files removed from the vault, in later versions.
+- **Reserved.** `Local/`, at the vault's top, is reserved for mail that exists only on this
+  machine, in later versions.
 
 ### Account ids never change
 

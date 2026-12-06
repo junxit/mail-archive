@@ -12,7 +12,7 @@ from mail_archive.cli import main
 from mail_archive.config import Account, config_path, default_vault, load_config
 from mail_archive.core import bin as vault_bin
 from mail_archive.core.imap import ImapSession
-from mail_archive.core.vault import BIN, MAILDIR, open_vault
+from mail_archive.core.vault import BIN, DB_FILE, MAILDIR, open_vault
 from mail_archive.demo.fake_server import FakeImapServer
 from tests.core.test_bin import (
     Crash,
@@ -808,6 +808,84 @@ def test_bin_restore_refuses_an_entry_that_cant_be_looked_at_and_changes_nothing
     assert held() == [entry] and messages() == before
     assert waiting.read_bytes() == data
     assert not (vault_root() / entry.path).exists()
+
+
+def lose_vault_db() -> None:
+    """Lose vault.db, as a disk fault or a slip can: rebuild-index makes it again (#130)."""
+    (vault_root() / DB_FILE).unlink()
+
+
+def test_bin_list_shows_every_entry_as_before_once_rebuild_index_makes_vault_db_again(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """With vault.db lost, rebuild-index records the bin's entries again from the records
+    beside their files and says how many; bin list then shows each as it did before: its id,
+    when and why it was removed, its path, its size, when it may be purged, and who its message
+    is from and its subject (acceptance criterion 1)."""
+    remove(timedelta(days=3), timedelta(days=1))
+    assert main(["bin", "list"]) == 0
+    before = capsys.readouterr().out
+    lose_vault_db()
+
+    assert main(["rebuild-index"]) == 0
+
+    out = capsys.readouterr().out.splitlines()
+    assert out[-1] == (
+        "Recorded 2 entries of the vault bin again, from the record beside each one's file; "
+        "mail-archive bin list shows them."
+    )
+    assert main(["bin", "list"]) == 0
+    assert capsys.readouterr().out == before
+    assert main(["doctor"]) == 0
+
+
+def test_bin_restore_and_purge_take_entries_rebuild_index_recorded_again(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Once rebuild-index has made vault.db again, bin restore puts an entry back byte for byte
+    with its record, and bin purge takes the other by when it was first removed, 30 days ago
+    (acceptance criteria 2 and 3); doctor finds nothing wrong."""
+    young, due = remove(timedelta(days=1), timedelta(days=30, seconds=1))
+    data = (vault_root() / young.location).read_bytes()
+    lose_vault_db()
+    assert main(["rebuild-index"]) == 0
+    capsys.readouterr()
+
+    assert main(["bin", "restore", str(young.id)]) == 0
+    assert main(["bin", "purge"]) == 0
+
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == f"Restored entry {young.id} to {young.path}."
+    assert out[-1].startswith("Purged 1 entry from the vault bin, ")
+    assert (vault_root() / young.path).read_bytes() == data
+    assert held() == [] and not (vault_root() / BIN / str(due.id)).exists()
+    assert main(["doctor"]) == 0
+
+
+def test_rebuild_index_names_an_entry_whose_record_cant_be_read_and_doctor_its_file(
+    work: FakeImapServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An entry whose record beside its file can't be read isn't recorded again: rebuild-index
+    names it, says its files are kept, and exits 2; doctor names its file as one vault.db
+    doesn't know, as before, and bin purge leaves it (acceptance criterion 4)."""
+    kept, lost = remove(timedelta(days=1), timedelta(days=1))
+    (vault_root() / BIN / str(lost.id) / vault_bin.RECORD).write_bytes(b"{not a record")
+    lose_vault_db()
+
+    assert main(["rebuild-index"]) == 2
+
+    out = capsys.readouterr().out.splitlines()
+    assert (
+        "  not recorded in the vault bin, so its files are kept as they are: "
+        f"{BIN}/{lost.id}: its record isn't JSON"
+    ) in out
+    assert out[-1].startswith("Recorded 1 entry of the vault bin again, ")
+    assert [each.id for each in held()] == [kept.id]
+    assert main(["doctor"]) == 2
+    lines = capsys.readouterr().out.splitlines()
+    assert f"  not in vault.db: {lost.location}" in lines
+    assert main(["bin", "purge", "--older-than", "0"]) == 0
+    assert (vault_root() / lost.location).is_file()
 
 
 def _size() -> str:
