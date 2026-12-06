@@ -1,0 +1,5 @@
+- Changed: a message's body shows the next one's runs of text and folds in its widgets by kind, so a bottom-posted reply after a top-posted one makes none (#315)
+- Added: Pilot tests cover a card going from a top-posted reply to a bottom-posted one and back, and a body with more or fewer of a kind (#315)
+- Added: a Pilot test reaches the reader's fallback for text in view that its card hides, such as its links' widget once it shows another message (#315)
+- Added: a snapshot of a conversation's cards in the light theme, written on main first (#315)
+- Changed: docs/PLAN.md §6.1, and the body's, reader's and thread view's docstrings, say a body shows the next message in its widgets by kind (#315)
