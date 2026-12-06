@@ -895,7 +895,18 @@ each folder in an account:
    the same as one refused before; the refusal is recorded and said once, as a sweep's is, so
    the automatic sweeps pass the account over too. A write's login that works ends a refusal, as
    any other does. The read mark says nothing of a refusal, as it says nothing when it works:
-   the refusal's own notification said it, and the status bar names the account.
+   the refusal's own notification said it, and the status bar names the account. While a
+   refusal stands, opening a message starts no read mark at all (#318): the app asks
+   `RefusedLogins` whether the account's login is refused, which reads nothing and waits for no
+   login, on the UI thread, as the status bar does; so nothing shows the message read, no
+   password is read, nothing is sent, and no other write is turned away as one running. A
+   refusal recorded after that question stops the job as above, quietly. Once a login of the
+   account works and ends the refusal, the next time the reader comes to the message marks it
+   read. So a message opened while a refusal stands, after the password was changed outside the
+   app, is marked the next time the reader comes to it once a login has read the new password:
+   `ctrl+r`'s at once, else the next automatic sync's, within `sync_minutes`, or sooner another
+   login of the account that reads it, as opening mail only on the server, an archive or a write
+   does once the last read's half-minute is over.
 
    **One login in flight (#156).** Of an account's logins, one at a time goes to its server,
    whoever makes it: the watcher, a sweep, the reader, an archive or a write. Which waits is
@@ -1735,13 +1746,21 @@ message from a label folder only removes the label, so the mail stays in All Mai
   their targets. Quotes, with their "On … wrote:" line, and the signature fold. Only http and
   https links open, as the confirmation shows them: in ASCII, the host in punycode. An attachment
   is saved only where the user confirms, to a new file, under a plain file name. Opening a message
-  indexes its HTML text for search, and never marks it read in Phase 1 (D21). While the account's
-  login is refused, its foreground session logs in to nothing, and the reader says so, and which
-  key tries again; once a login of the account works, what it showed as refused opens again by
-  itself (§5.5, step 9, #125, #155). So does what it couldn't open as the password couldn't be
-  had, once a login of the account works or `ctrl+r`'s sync ends, unless the last read of the
-  password failed (#266). Of such a message, it says why, in the read's words, then which key
-  reads the password again (#272).
+  indexes its HTML text for search. It never marked mail read in Phase 1; from Phase 2 it marks
+  it read on the server (D21, #9), unless `mark_read_on_open = false`, once each time the reader
+  comes to the message: as the cursor moves to its row, a search's or a view's hit opens, or a
+  message the reader couldn't open opens again by itself (#155, #266). The list's own read of
+  the row again, after `U`, `s`, `u`, a sync or another client's change, shows the message
+  again but doesn't mark it again, so `U` on the message shown sticks, and `u` after a read mark
+  leaves the message unread (#318). An opening such a read cuts short before its read mark
+  leaves the mark to the next; so does a conversation's, cut short after its current message
+  shows, as while that is indexed for search. While the account's login is refused, no read
+  mark starts (§5.5, step 9), its foreground session logs in to nothing, and the reader says
+  so, and which key tries again; once a login of the account works, what it showed as refused
+  opens again by itself (§5.5, step 9, #125, #155). So does what it couldn't open as the
+  password couldn't be had, once a login of the account works or `ctrl+r`'s sync ends, unless
+  the last read of the password failed (#266). Of such a message, it says why, in the read's
+  words, then which key reads the password again (#272).
 - **The thread view** (`widgets/thread.py`, #10) is the reader on a conversation's row: every
   message the row counts, oldest first or newest first (`thread_order`), each a card with its
   state, sender, date and folder, then its body, folded as one message's is, filled in as the

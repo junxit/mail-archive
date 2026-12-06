@@ -179,16 +179,23 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
 
         Attributes:
             row: The row, or None when the list is empty.
+            again: Whether the row is the one message the row announced last was, read again
+                with another state or flags, as after a write, a sync or another client's
+                change, rather than a row the cursor came to: the reader shows it again, but
+                doesn't mark it read again (#318). False for a conversation's row, and for the
+                first row a list shows.
         """
 
-        def __init__(self, row: Row | None) -> None:
+        def __init__(self, row: Row | None, *, again: bool = False) -> None:
             """Make the message.
 
             Args:
                 row: The row, or None.
+                again: Whether it is the message last announced, read again.
             """
             super().__init__()
             self.row = row
+            self.again = again
 
     class SelectionChanged(Message):
         """Rows were selected or deselected.
@@ -1005,13 +1012,15 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
 
     def _announce(self) -> None:
         """Say which row the cursor is on, once it is loaded and has changed: another row, or
-        the same message read again with another state or flags."""
+        the same message read again with another state or flags, which it says it is (#318)."""
         row = self.current
         if row is None:
             return
-        if row != self._highlighted:
+        before = self._highlighted
+        if row != before:
             self._highlighted = row
-            self.post_message(self.Highlighted(row))
+            again = before is not None and _same_message(row, before)
+            self.post_message(self.Highlighted(row, again=again))
 
     def watch_scroll_y(self, old: float, new: float) -> None:
         """Ask for the pages the view scrolls to."""
@@ -1036,6 +1045,17 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
 def _place(row: Row) -> str:
     """The component class, after ``message-list--``, of a row's state glyph."""
     return _PLACE_CLASSES[row.state.place].removeprefix("message-list--")
+
+
+def _same_message(row: Row, before: Row) -> bool:
+    """Whether a row is the one message another row was, as read before: both rows of one
+    message, of the same kind and id (#318). A conversation's row is never, as the thread view
+    keeps which of its messages it has opened itself."""
+    return (
+        row.messages == 1
+        and before.messages == 1
+        and (row.kind, row.id) == (before.kind, before.id)
+    )
 
 
 def _same_conversation(row: Row, conversation: Row) -> bool:

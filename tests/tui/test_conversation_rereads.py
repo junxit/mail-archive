@@ -12,17 +12,23 @@ The tests run on tests/tui/test_conversations.py's made mailbox, a conversation 
 only on the fake server, whose fetches they count; each holds a fetch at the server, so that
 the read again lands while it is under way, and the read mark's test holds the write's STORE
 too, until it has seen the row unread.
+
+A read again that cuts the opening short while the current message is being indexed for search,
+after it shows and before its read mark, still has it marked read, once (#318): that test holds
+the indexing on the data thread instead.
 """
 
 import dataclasses
+import sqlite3
 import threading
 from pathlib import Path
 
 import pytest
 from textual.worker import Worker
 
-from mail_archive.core.opening import Origin
+from mail_archive.core.opening import Origin, Where
 from mail_archive.demo.fake_server import FakeImapServer
+from mail_archive.tui import app as app_module
 from mail_archive.tui import writing
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.widgets.body import MessageBody
@@ -173,3 +179,55 @@ async def test_an_unread_conversation_fetches_each_message_once_though_its_read_
         assert len(stored()) == 1  # The current message, marked read once.
         assert {one.opened.origin for one in opened(reader)} == {Origin.SERVER}
         assert all(card.filled for card in reader.query_one(ThreadView).cards)
+
+
+async def test_a_read_again_while_the_current_message_is_indexed_still_marks_it_read_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The thread view opens a conversation of 50 messages, all only on the server, whose
+    current message, the row's own, is unread, with mark_read_on_open on; its indexing for
+    search is held on the data thread. Meanwhile the app reads the conversation again, as after
+    a poll found another connection wrote, which cuts the opening short after the message shows
+    and before its read mark. Once the indexing is let go, the message is marked read all the
+    same, once: one UID STORE, of its UID, and none for the conversation's other messages
+    (#318)."""
+    server = garden_server()
+    app = app_of(made_backends(tmp_path / "garden", server))
+    app.config = dataclasses.replace(app.config, mark_read_on_open=True)
+    index, held = app_module.index_opened, []
+    reached, released = threading.Event(), threading.Event()
+
+    def indexed(cache: sqlite3.Connection, where: Where, raw: bytes) -> bool:
+        if not held:  # The first, the current message's, as it is opened first (#114).
+            held.append(where)
+            reached.set()
+            assert released.wait(60), "the test never let the indexing go"
+        return index(cache, where, raw)
+
+    monkeypatch.setattr(app_module, "index_opened", indexed)  # By the name the app calls.
+
+    def stored() -> list[tuple[int, ...]]:
+        return [call.uids for call in server.calls.matching("store_flags")]
+
+    async with app.run_test(size=SIZE) as pilot:
+        reader = app.query_one(ReaderPane)
+        try:
+            await until(reached.is_set, "the current message's indexing, held")
+            current = reader.current
+            assert current is not None and current.unread and reader.loaded is not None
+            before = openings(app)
+            assert len(before) == 1, "an opening under way"
+            app.refresh_mail()  # As a poll that finds another connection wrote does (#165).
+            await until(
+                lambda: not any(one.is_running for one in before) and len(openings(app)) == 1,
+                "the opening cut short, and begun again",
+            )
+            assert stored() == []
+        finally:
+            released.set()
+        await until(lambda: len(opened(reader)) == LENGTH, "every message opened", seconds=30)
+        await until(lambda: bool(stored()) and not app.jobs, "the read mark", seconds=30)
+        await settle(pilot, seconds=30)
+        (where,) = held
+        assert stored() == [(where.uid,)]  # The current message's, once; no other's.
+        assert len(fetched(server)) == len(set(fetched(server))) == LENGTH  # Each once.
