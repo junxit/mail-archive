@@ -41,6 +41,7 @@ from mail_archive.demo import MIN_SIZE
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui import syncing, writing
 from mail_archive.tui.app import MailArchiveApp
+from mail_archive.tui.text import one_line, subject
 from mail_archive.tui.widgets.reader import ReaderPane
 from mail_archive.tui.work import Job, Reporter
 from tests.conftest import DEMO_SEED
@@ -194,6 +195,14 @@ def vault_file(demo: DemoMailbox, folder: str, uid: int) -> tuple[str, str]:
 def letters(name: str) -> str:
     """The Maildir flag letters of a vault file's name, as ``RS`` of ``1-5:2,RS.eml`` (D2)."""
     return name.removesuffix(".eml").rsplit(",", 1)[1]
+
+
+def took_back(app: MailArchiveApp, key: Key) -> str:
+    """What u says as it takes back the read mark that waits for a message, which it names."""
+    row = next(one for one in rows_shown(app) if one is not None and (one.kind, one.id) == key)
+    return one_line(
+        f"Took back the read mark that hadn't reached the server yet: {subject(row.subject)}."
+    )
 
 
 def complaints(said: Said) -> list[str]:
@@ -425,9 +434,9 @@ async def test_u_while_a_read_mark_waits_takes_it_back_before_the_change_before_
 ) -> None:
     """s stars a message that is read; then, while another command holds the vault, the reader
     comes to an unread message only on the server, whose read mark waits. u takes back the
-    newest change, as it would a read mark made: the one that waits, sending nothing, and no
-    read mark follows once the vault is let go. The star stays, and stays on the undo stack,
-    for the next u (#386)."""
+    newest change, as it would a read mark made: the one that waits, sending nothing, and says
+    so, naming the message; no read mark follows once the vault is let go. The star stays, and
+    stays on the undo stack, for the next u (#386)."""
     app = marking(demo)
     said, started = Said(app), writes_started(app, monkeypatch)
     async with app.run_test(size=SIZE) as pilot:
@@ -462,7 +471,7 @@ async def test_u_while_a_read_mark_waits_takes_it_back_before_the_change_before_
             await settle(pilot)
         await pilot.pause(0.5)  # Ten looks at the vault: none makes the read mark.
         await settle(pilot)
-        assert said.texts == [TAKEN_BACK], said.texts
+        assert said.texts == [took_back(app, key)], said.texts
         assert started == [writing.KIND] and stores(demo) == []  # u ran no job.
         assert "\\Seen" not in server_flags(demo, folder, uid) and shown_unread(app, key)
         assert "\\Flagged" in server_flags(demo, *starred)
@@ -511,38 +520,146 @@ async def test_s_or_m_on_a_message_whose_read_mark_waits_drops_it(
             assert uid not in server_uids(demo, folder)
 
 
-async def test_only_the_newest_read_mark_waits(
+async def test_each_message_keeps_its_read_mark_while_the_apps_archive_holds_the_vault(
     demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """While another command holds the vault, the reader comes to one unread message only on
-    the server, then to another: each read mark waits, but at most one waits, the newest, so the
-    first message shows unread again, as the cache has it. Once the vault is let go, only the
-    second is marked read, once (#386)."""
+    """e archives a message, whose fetch the server holds, under the vault's lock, as a long
+    archive holds it; meanwhile the reader comes to three unread messages only on the server.
+    Each one's read mark waits, saying nothing, each message shown read. Once the archive ends,
+    the three are made, one at a time, the oldest first, with no look at the vault in between:
+    three UID STOREs, one for each message, and each reads read on the server, in the cache and
+    in the list (#386)."""
+    app = marking(demo, every=60.0)  # No look at the vault: the archive's end makes them.
+    said, started = Said(app), writes_started(app, monkeypatch)
+    server = demo.servers[WORK]
+    reached, go = threading.Event(), threading.Event()
+
+    def hold() -> None:  # The archive's fetch, under the vault's lock.
+        reached.set()
+        assert go.wait(30), "the test never let the archive go"
+
+    async with app.run_test(size=SIZE) as pilot:
+        await on_work_inbox(pilot, app)
+        three = unread(app, Place.SERVER_ONLY)[:3]
+        assert len(three) == 3
+        shown = app.query_one(ReaderPane).row
+        archived = next(
+            (row.kind, row.id)
+            for row in rows_shown(app)
+            if row is not None
+            and row.messages == 1
+            and row.state.place is Place.SERVER_ONLY
+            and (row.kind, row.id) not in three
+            and (shown is None or (row.kind, row.id) != (shown.kind, shown.id))
+        )
+        places = [place_of(demo, key) for key in three]
+        await open_row(app, archived)
+        await done(pilot, app)
+        server.calls.clear()
+        server.before("fetch_messages", hold)
+        try:
+            await pilot.press("e")
+            await until(reached.is_set, "the archive's fetch, under the vault's lock")
+            for key in three:
+                started.clear()
+                await open_row(app, key)
+                await turned_away(started, app)
+            await settle(pilot, jobs=False)
+            assert "archive" in app.jobs and stores(demo) == []
+            assert not any(shown_unread(app, key) for key in three)  # Each one on its way.
+            assert complaints(said) == [], said.texts
+        finally:
+            go.set()
+        await until(
+            lambda: not app.jobs and len(stores(demo)) == 3,
+            "the archive's end, and the three read marks",
+            seconds=30,
+        )
+        await pilot.pause(0.3)
+        await settle(pilot)
+        assert stores(demo) == [(folder, (uid,)) for folder, uid in places]  # Oldest first.
+        for key, (folder, uid) in zip(three, places, strict=True):
+            assert "\\Seen" in server_flags(demo, folder, uid) and seen_in_cache(demo, key)
+            assert not shown_unread(app, key)
+        assert complaints(said) == [], said.texts
+
+
+async def test_U_and_u_take_back_the_marks_they_name_and_the_others_are_made(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While another command holds the vault, the reader comes to three unread messages only on
+    the server, and each one's read mark waits. Back on the second, shown read, U takes back
+    that one alone; u then takes back the newest that still waits, the third, naming it. Once
+    the vault is let go, the first alone is made: one UID STORE (#386)."""
     app = marking(demo)
     said, started = Said(app), writes_started(app, monkeypatch)
     async with app.run_test(size=SIZE) as pilot:
         await on_work_inbox(pilot, app)
-        first, second = unread(app, Place.SERVER_ONLY)[:2]
-        folder, uid = place_of(demo, second)
+        first, second, third = unread(app, Place.SERVER_ONLY)[:3]
+        places = [place_of(demo, key) for key in (first, second, third)]
         demo.servers[WORK].calls.clear()
-        started.clear()
         with held(demo):
-            await open_row(app, first)
-            await turned_away(started, app)
+            for key in (first, second, third):
+                started.clear()
+                await open_row(app, key)
+                await turned_away(started, app)
             started.clear()
-            await open_row(app, second)
-            await turned_away(started, app)
+            await open_row(app, second)  # Back to it, shown read: no read mark of its own.
             await settle(pilot)
-            assert shown_unread(app, first) and not shown_unread(app, second)
+            await pilot.press("U")
+            await done(pilot, app)
+            await pilot.press("u")
+            await settle(pilot)
+            assert said.texts == [TAKEN_BACK, took_back(app, third)], said.texts
+        made = [(places[0][0], (places[0][1],))]
         await until(
-            lambda: stores(demo) == [(folder, (uid,))] and writing.KIND not in app.jobs,
-            "the second's read mark, made",
+            lambda: stores(demo) == made and writing.KIND not in app.jobs,
+            "the first's read mark, made",
         )
         await pilot.pause(0.5)
         await settle(pilot)
-        assert stores(demo) == [(folder, (uid,))]
+        assert stores(demo) == made
+        assert not shown_unread(app, first) and seen_in_cache(demo, first)
+        for key, (folder, uid) in zip((second, third), places[1:], strict=True):
+            assert "\\Seen" not in server_flags(demo, folder, uid) and not seen_in_cache(demo, key)
+            assert shown_unread(app, key)
+        assert not [text for text in said.texts if "running already" in text], said.texts
+
+
+async def test_past_the_bound_the_oldest_waiting_read_mark_is_left(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With room for two read marks to wait (mark_most), the reader comes to three unread
+    messages only on the server while another command holds the vault: the third one's waiting
+    leaves the first one's to the next opening of its message, or U, which shows unread again,
+    as the cache has it. Once the vault is let go, the second and the third are made, once each,
+    saying nothing (#386)."""
+    app = marking(demo)
+    app.mark_most = 2
+    said, started = Said(app), writes_started(app, monkeypatch)
+    async with app.run_test(size=SIZE) as pilot:
+        await on_work_inbox(pilot, app)
+        first, second, third = unread(app, Place.SERVER_ONLY)[:3]
+        places = [place_of(demo, key) for key in (first, second, third)]
+        demo.servers[WORK].calls.clear()
+        with held(demo):
+            for key in (first, second, third):
+                started.clear()
+                await open_row(app, key)
+                await turned_away(started, app)
+            await settle(pilot)
+            assert shown_unread(app, first)
+            assert not shown_unread(app, second) and not shown_unread(app, third)
+        made = [(folder, (uid,)) for folder, uid in places[1:]]
+        await until(
+            lambda: stores(demo) == made and writing.KIND not in app.jobs,
+            "the second's and the third's read marks, made",
+        )
+        await pilot.pause(0.5)
+        await settle(pilot)
+        assert stores(demo) == made
         assert shown_unread(app, first) and not seen_in_cache(demo, first)
-        assert complaints(said) == [], said.texts
+        assert said.texts == [], said.texts
 
 
 async def test_a_read_mark_gives_up_on_a_vault_another_command_keeps(

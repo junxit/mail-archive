@@ -159,7 +159,7 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, tzinfo
 from functools import partial, wraps
@@ -219,7 +219,7 @@ from mail_archive.tui.screens.removal import ConfirmLastCopy, ConfirmRemoval
 from mail_archive.tui.screens.settings import SettingsScreen
 from mail_archive.tui.screens.view import ViewSaved, ViewScreen
 from mail_archive.tui.screens.writing import ChooseFolder, ConfirmDelete, choosable
-from mail_archive.tui.text import NARROW, count, one_line
+from mail_archive.tui.text import NARROW, count, one_line, subject
 from mail_archive.tui.theme import GLYPH_SETS, THEMES, color, variable_defaults
 from mail_archive.tui.widgets.explorer import ExplorerBar, ExplorerTree
 from mail_archive.tui.widgets.list_header import ListHeader
@@ -275,9 +275,13 @@ _TIMEOUTS = {"information": 6.0, "warning": 10.0, "error": 15.0}
 #: The kinds of job whose end changes no mail, so the screen's mail isn't read again after.
 _NOT_MAIL = frozenset({"look", "account"})
 
-#: What ``U`` and ``u`` say as they take back a read mark that waits for the vault, which never
-#: reached the server, so nothing is sent (#386).
+#: What ``U`` says as it takes back the read mark that waits for the vault for its message,
+#: which never reached the server, so nothing is sent (#386).
 _TAKEN_BACK = "Left it unread: its read mark hadn't reached the server yet."
+
+#: What ``u`` says as it takes back the newest read mark that waits for the vault, naming its
+#: message, as the reader may show another; nothing is sent (#386).
+_TOOK_BACK = "Took back the read mark that hadn't reached the server yet: {}."
 
 #: What ``x`` and ``e`` say on a message of a search's conversation that doesn't match, which
 #: they never take (#289).
@@ -317,17 +321,25 @@ class _Mark:
 
     Attributes:
         change: What it sets: ``\\Seen``, on the message as the list showed it.
+        order: How many read marks the run had set as this one was, so the oldest that wait
+            are made first, and ``u`` takes back the newest.
         idle: When it began to wait with no job of the app's own running, as
             :func:`time.monotonic` tells it; None until it waits.
     """
 
     change: writing.Change
+    order: int = 0
     idle: float | None = None
 
     @property
     def key(self) -> tuple[int, int]:
         """Its message, as ``(kind, id)``."""
         return (self.change.row.kind, self.change.row.id)
+
+
+def _opened(mark: _Mark) -> int:
+    """Order read marks as their messages were opened, the oldest first (#386)."""
+    return mark.order
 
 
 @dataclass(slots=True)
@@ -415,6 +427,7 @@ class MailArchiveApp(App[None]):
             while no job of the app's own runs, in seconds (#386).
         mark_wait: How long such a read mark waits, in seconds, before it is left to the next
             opening of its message, or ``U`` (#386).
+        mark_most: How many read marks may wait at once, one for each message (#386).
         jobs: The jobs running, by kind.
         live: The live updates (#13), or None when the app runs without them.
     """
@@ -487,19 +500,21 @@ class MailArchiveApp(App[None]):
         # says how it reads: the next opening makes it, if a read of the conversation again cut
         # that one short first, as while the message is indexed for search (#318).
         self._unmarked_in_thread: tuple[tuple[int, int], Loaded] | None = None
-        # The read mark that found the vault's lock held, as a sync's step after its sweep holds
-        # it, and waits to be made once the vault is free, while it is still wanted (#386); the
-        # read mark's job that runs now; the timer of the next look at the vault for the one
-        # that waits; whether a look is under way, one at a time, as a slow drive can hold up
-        # its thread; and whether something asked for another meanwhile. At most one waits: the
-        # newest.
-        self._waiting: _Mark | None = None
+        # The read marks that found the vault's lock held, as a sync's step after its sweep, or
+        # an archive, holds it, each waiting to be made once the vault is free, while it is still
+        # wanted, one for each message (#386); how many read marks the run has set, which orders
+        # them; the read mark's job that runs now; the timer of the next look at the vault for
+        # those that wait; whether a look is under way, one at a time, as a slow drive can hold
+        # up its thread; and whether something asked for another meanwhile.
+        self._waiting: dict[tuple[int, int], _Mark] = {}
+        self._marks = 0
         self._marking: _Marking | None = None
         self._mark_timer: Timer | None = None
         self._looking = False
         self._look_again = False
         self.mark_seconds = writing.MARK_TRY_SECONDS
         self.mark_wait = writing.MARK_WAIT_SECONDS
+        self.mark_most = writing.MARK_MOST
         self.bodies = BodyCache(backends.data_dir / BODIES_DIR, limit=config.body_cache_bytes)
         self.glyphs = GLYPH_SETS[config.glyphs]
         self.narrow = False
@@ -1258,7 +1273,8 @@ class MailArchiveApp(App[None]):
         if account.id in self.logins.refused:  # No read, safe on the UI thread (#318).
             return
         change = writing.Change(account, row, add=frozenset({"\\Seen"}))
-        self._make_read_mark(_Mark(change))
+        self._marks += 1
+        self._make_read_mark(_Mark(change, order=self._marks))
 
     async def _open_conversation(self, row: Row) -> None:
         """Open a conversation for the thread view: read its messages on the data thread, then
@@ -2150,7 +2166,7 @@ class MailArchiveApp(App[None]):
             return None
         return writing.Change(account, row)
 
-    # --- The read mark that waits for the vault (#386) ---------------------------------------
+    # --- The read marks that wait for the vault (#386) --------------------------------------
 
     def _make_read_mark(self, mark: _Mark, *, again: bool = False) -> None:
         """Start a read mark's job, showing its message read at once, as a flag change does: a
@@ -2163,8 +2179,7 @@ class MailArchiveApp(App[None]):
                 message read again, each row's star as it is now, since the row the read mark
                 has is as old as the opening that set it.
         """
-        if self._waiting is not None and self._waiting.key == mark.key:
-            self._waiting = None  # Made by this one.
+        self._waiting.pop(mark.key, None)  # Made by this one, whether it waited or another did.
         if again:
             self.query_one(MessageList).show_flags(mark.key, unread=False)
             job = self._start_flags(mark.change, quiet=True)
@@ -2177,9 +2192,10 @@ class MailArchiveApp(App[None]):
         free, while it is still wanted (#386). It says nothing; its job ends, so that no other
         write waits for it; and the list goes on showing its message read, as on its way.
 
-        At most one waits, the newest: one it replaces is left to the next time the reader comes
-        to its message, or ``U``, and the list shows that message unread again, as the cache
-        has it. As the run ends, with the panes gone, none waits."""
+        Each message's read mark waits, one for each message, :attr:`mark_most` at most: past
+        that, the oldest is left to the next time the reader comes to its message, or ``U``, and
+        the list shows that message unread again, as the cache has it. As the run ends, with the
+        panes gone, none waits."""
         marking = self._marking
         if marking is None or marking.job is not message.job or not self._panes_mounted:
             return
@@ -2187,38 +2203,39 @@ class MailArchiveApp(App[None]):
         mark = marking.mark
         if mark.idle is None:
             mark.idle = time.monotonic()
-        replaced = self._waiting
-        if replaced is not None and replaced.key != mark.key:
-            self.query_one(MessageList).show_flags(replaced.key, unread=True)
-        self._waiting = mark
+        self._waiting[mark.key] = mark
+        while len(self._waiting) > self.mark_most:
+            oldest = min(self._waiting.values(), key=_opened)
+            del self._waiting[oldest.key]
+            self.query_one(MessageList).show_flags(oldest.key, unread=True)
         self._arm_mark_timer()
 
     def _try_read_mark(self) -> None:
-        """Make the read mark that waits for the vault again, once no write runs: if it is
-        still wanted, and a thread worker finds the vault's lock free (:func:`writing.vault_free`),
-        so that neither a write's job nor the write slot waits on the lock (#386).
+        """Make the read marks that wait for the vault, one at a time, the oldest first, once
+        no write runs: each one still wanted, once a thread worker finds the vault's lock free
+        (:func:`writing.vault_free`), so that neither a write's job nor the write slot waits on
+        the lock (#386). The end of each one's job tries the next.
 
         One look is under way at a time, as a drive that is slow to answer, such as an
         automount whose drive went away, can hold up its thread; asked for meanwhile, another
-        follows it, unless that one made the read mark."""
-        waiting = self._waiting
-        if waiting is None or writing.KIND in self.jobs or not self._panes_mounted:
+        follows it, unless that one made a read mark."""
+        if not self._waiting or writing.KIND in self.jobs or not self._panes_mounted:
             return
-        if not self._mark_wanted(waiting):
-            self._drop_read_mark()
-            return
+        unwanted = [mark for mark in self._waiting.values() if not self._mark_wanted(mark)]
+        if unwanted:
+            self._drop_read_marks(unwanted)
+            if not self._waiting:
+                return
         if self._looking:
             self._look_again = True
             return
         self._looking = True
-        self.run_worker(
-            later(self._make_read_mark_if_free, waiting), group="read-mark", exit_on_error=False
-        )
+        self.run_worker(later(self._make_read_mark_if_free), group="read-mark", exit_on_error=False)
 
-    async def _make_read_mark_if_free(self, waiting: _Mark) -> None:
-        """Look at the vault for the read mark that waits, on a thread worker, then make it if
-        the vault is free, the read mark still waits and is wanted, and no write runs; or look
-        again, if asked to meanwhile (#386)."""
+    async def _make_read_mark_if_free(self) -> None:
+        """Look at the vault for the read marks that wait, on a thread worker, then make the
+        oldest one still wanted, if the vault is free and no write runs; or look again, if asked
+        to meanwhile (#386)."""
         try:
             worker = self.run_worker(
                 partial(writing.vault_free, self.backends, self.config),
@@ -2235,14 +2252,9 @@ class MailArchiveApp(App[None]):
         finally:
             self._looking = False
         again, self._look_again = self._look_again, False
-        if (
-            free
-            and self._waiting is waiting
-            and writing.KIND not in self.jobs
-            and self._panes_mounted
-            and self._mark_wanted(waiting)
-        ):
-            self._make_read_mark(waiting, again=True)
+        wanted = [mark for mark in self._waiting.values() if self._mark_wanted(mark)]
+        if free and wanted and writing.KIND not in self.jobs and self._panes_mounted:
+            self._make_read_mark(min(wanted, key=_opened), again=True)
         elif again:
             self._try_read_mark()
 
@@ -2259,47 +2271,56 @@ class MailArchiveApp(App[None]):
         )
 
     def _arm_mark_timer(self) -> None:
-        """Look at the vault again in :attr:`mark_seconds`, for the read mark that waits."""
+        """Look at the vault again in :attr:`mark_seconds`, for the read marks that wait."""
         if self._mark_timer is None:
             self._mark_timer = self.set_timer(self.mark_seconds, self._mark_tick, name="mark")
 
     def _mark_tick(self) -> None:
-        """Look at the vault for the read mark that waits, every :attr:`mark_seconds` while no
+        """Look at the vault for the read marks that wait, every :attr:`mark_seconds` while no
         job of the app's own runs, as one of them may hold the lock, and its end looks itself
-        (:meth:`on_job_ended`); and give the read mark up once it has waited :attr:`mark_wait`
+        (:meth:`on_job_ended`); and give each read mark up once it has waited :attr:`mark_wait`
         seconds with none running, for a lock another command keeps (#386)."""
         self._mark_timer = None
-        waiting = self._waiting
-        if waiting is None:
+        if not self._waiting:
             return
         now = time.monotonic()
-        if self.jobs:  # The wait counts from the end of the app's own jobs.
-            waiting.idle = now
-        elif waiting.idle is not None and now - waiting.idle >= self.mark_wait:
-            self._drop_read_mark()
-            return
+        if self.jobs:  # Each one's wait counts from the end of the app's own jobs.
+            for mark in self._waiting.values():
+                mark.idle = now
         else:
+            stale = [
+                mark
+                for mark in self._waiting.values()
+                if mark.idle is not None and now - mark.idle >= self.mark_wait
+            ]
+            if stale:
+                self._drop_read_marks(stale)
             self._try_read_mark()
-        self._arm_mark_timer()
+        if self._waiting:
+            self._arm_mark_timer()
 
-    def _drop_read_mark(self) -> None:
-        """Give up the read mark that waits: the next time the reader comes to its message, or
-        ``U``, marks it read instead, as before #386. The screen's mail is read again, so that
-        the list shows the message as the cache has it: unread."""
-        if self._waiting is None:
-            return
-        self._waiting = None
+    def _drop_read_marks(self, marks: Iterable[_Mark]) -> None:
+        """Give up read marks that wait: the next time the reader comes to each one's message,
+        or ``U``, marks it read instead, as before #386. The screen's mail is read again, so
+        that the list shows the messages as the cache has them: unread.
+
+        Args:
+            marks: The read marks.
+        """
+        for mark in marks:
+            self._waiting.pop(mark.key, None)
         if self._panes_mounted:
             self.refresh_mail()
 
     def _take_back_read_mark(self, key: tuple[int, int] | None) -> bool:
-        """Take back the read mark that waits for the vault, as ``U`` or ``u`` takes back one
-        made: it never reached the server, which has the message unread, so nothing is sent,
-        and the list shows it unread again (#386).
+        """Take back a read mark that waits for the vault, as ``U`` or ``u`` takes back one
+        made: it never reached the server, so nothing is sent, and the list shows its message
+        unread again (#386).
 
-        ``U`` takes it back from its own message while the list shows that read, as ``U`` says
-        how the message reads; shown unread, as after a refresh, ``U`` marks it read as ever. ``u``
-        takes it back as the newest change, before any on the undo stack.
+        ``U`` takes back its own message's, while the list shows that read, as ``U`` says how
+        the message reads; shown unread, as after a refresh, ``U`` marks it read as ever. ``u``
+        takes back the newest that waits, wherever the reader is, as the newest change, before
+        any on the undo stack, and names its message.
 
         Args:
             key: ``U``'s message, as ``(kind, id)``; None for ``u``.
@@ -2307,24 +2328,29 @@ class MailArchiveApp(App[None]):
         Returns:
             Whether it took one back, which then needs no job.
         """
-        waiting = self._waiting
-        if waiting is None:
-            return False
         messages = self.query_one(MessageList)
-        if key is not None and (waiting.key != key or messages.unread_shown(key) is not False):
+        if key is None:
+            mark = max(self._waiting.values(), key=_opened, default=None)
+        else:
+            mark = self._waiting.get(key)
+            if mark is not None and messages.unread_shown(key) is not False:
+                mark = None
+        if mark is None:
             return False
-        self._waiting = None
-        messages.show_flags(waiting.key, unread=True)
+        del self._waiting[mark.key]
+        messages.show_flags(mark.key, unread=True)
         self.refresh_mail()  # The reader's row too, as the cache has it.
-        self.notify(_TAKEN_BACK, markup=False)
+        said = (
+            _TAKEN_BACK if key is not None else _TOOK_BACK.format(subject(mark.change.row.subject))
+        )
+        self.notify(one_line(said), markup=False)
         return True
 
     def _forget_read_mark(self, key: tuple[int, int]) -> None:
-        """Drop the read mark that waits for the vault, if it is for a message that a write of
-        the user's is about to change, so that it isn't made after that write, which it could
+        """Drop the read mark that waits for the vault for a message that a write of the user's
+        is about to change, if one waits, so that it isn't made after that write, which it could
         undo (#386). The write's own end shows the message as the cache has it."""
-        if self._waiting is not None and self._waiting.key == key:
-            self._waiting = None
+        self._waiting.pop(key, None)
 
     def action_settings(self) -> None:
         """Show the settings: the files, the look and the accounts."""

@@ -129,6 +129,12 @@ MARK_TRY_SECONDS = 2.0
 #: the app can't tell when that ends. The next opening of the message, or ``U``, marks it then.
 MARK_WAIT_SECONDS = 60.0
 
+#: How many read marks may wait for the vault at once, one for each message, as while an
+#: archive holds the lock and the user reads on (#386). Each is made by a job of its own, with a
+#: login of its own, once the vault is free, so the bound keeps that run of logins short; past
+#: it, the oldest is left to the next opening of its message, or ``U``.
+MARK_MOST = 20
+
 
 @dataclass(frozen=True, slots=True)
 class Change:
