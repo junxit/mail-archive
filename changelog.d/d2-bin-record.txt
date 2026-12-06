@@ -1,0 +1,1 @@
+- Changed: D2 names each vault bin entry's record, `.bin/<id>/.entry.json`, which keeps the entry usable after a lost `vault.db` is rebuilt (#130)

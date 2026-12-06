@@ -84,7 +84,7 @@ name or logo.
 
 **The vault bin**
 
-`<vault>/.bin/` holds three kinds of file, each kept for 30 days by default (configurable) and
+`<vault>/.bin/` holds three kinds of entry, each kept for 30 days by default (configurable) and
 then purged:
 
 - files removed from the vault on request, each in a directory of its own, under its original
@@ -94,6 +94,13 @@ then purged:
 
 Changed 2026-11-18, for #33, as the owner approved. A removed file used to wait directly under its
 original relative path.
+
+Each entry's record, what `vault.db` holds of it, is written beside its file too, as plain JSON in
+`.bin/<id>/.entry.json`. Once `rebuild-index` has rebuilt a lost `vault.db`, it records the entry
+again from its record, so the bin can still list, restore and purge it.
+
+Changed 2026-12-06, for #130, as the owner approved. An entry used to be recorded in `vault.db`
+alone, so once a lost `vault.db` was rebuilt, the bin could no longer list, restore or purge it.
 
 **Flags over time**
 
