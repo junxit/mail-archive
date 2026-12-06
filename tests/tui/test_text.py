@@ -2,6 +2,7 @@
 from mail made safe to draw (D20)."""
 
 from datetime import UTC, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 from rich.cells import cell_len
@@ -77,6 +78,23 @@ def test_a_date_python_cant_show_reads_as_dashes(seconds: int, tz: timezone | No
     assert full_date(seconds, tz) == NO_DATE
     assert as_of(seconds, NOW, tz) == f"as of {NO_DATE}"
     assert len(NO_DATE) <= DATE_WIDTH
+
+
+def test_a_moment_the_local_zone_dates_9999_12_31_shows_that_day(local_zone: str) -> None:
+    """In the local zone, as the app runs, a moment the zone dates 9999-12-31 shows that day in
+    the list, the reader and the header, west of UTC and east, up to the day's last second,
+    which west of UTC is in year 10000 at UTC (#374). It used to read as NO_DATE, as does one
+    past that day there still."""
+    midnight = int(datetime(9999, 12, 31, tzinfo=ZoneInfo(local_zone)).timestamp())
+    for seconds, time in ((midnight, "12:00 AM"), (midnight + 86399, "11:59 PM")):
+        assert list_date(seconds, NOW, None) == "Dec 31, 9999"
+        assert full_date(seconds, None) == f"Fri, Dec 31, 9999, {time}"
+        assert as_of(seconds, NOW, None) == "as of Dec 31, 9999"
+    assert len("Dec 31, 9999") <= DATE_WIDTH
+    past = midnight + 86400
+    assert list_date(past, NOW, None) == NO_DATE
+    assert full_date(past, None) == NO_DATE
+    assert as_of(past, NOW, None) == f"as of {NO_DATE}"
 
 
 def test_as_of_says_how_old_the_states_are() -> None:

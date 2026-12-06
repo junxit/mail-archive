@@ -1,0 +1,2 @@
+- Fixed: in the local zone, 9999-12-31 and 0001-01-01 start at its midnight, not UTC's, in search's after: and before:, and in Explorer's 9999-12-31 (#374)
+- Fixed: the List, the reader and mail-archive search show the date of mail the local zone dates 9999-12-31, which they showed as dashes (#374)

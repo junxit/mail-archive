@@ -8,7 +8,8 @@ segments, never as markup.
 Dates are shown in the local time zone (D18), or the one the app was given, as tests do.
 """
 
-from datetime import datetime, timedelta, tzinfo
+import time
+from datetime import datetime, timedelta, timezone, tzinfo
 
 from rich.cells import cell_len, set_cell_size
 
@@ -118,12 +119,20 @@ def _time(moment: datetime) -> str:
 def _local(seconds: int, tz: tzinfo | None) -> datetime | None:
     """Turn Unix seconds into a time in a zone, the local one for None.
 
+    A local time carries the offset the zone has at that moment, as ``time.localtime()`` reads
+    it: ``astimezone()`` of the time ``fromtimestamp()`` gives would look a day later for a
+    fold, past what Python's dates hold on 9999-12-31 (#374).
+
     Returns:
-        The time; None when Python can't show it, as for a year after 9999 there.
+        The time; None when Python can't show it: for a year before 1 or after 9999 there, and
+        in the local zone for 0001-01-01 too, as ``fromtimestamp()`` looks a day earlier.
     """
     try:
         moment = datetime.fromtimestamp(seconds, tz)
-        return moment if tz is not None else moment.astimezone()
+        if tz is not None:
+            return moment
+        local = time.localtime(seconds)
+        return moment.replace(tzinfo=timezone(timedelta(seconds=local.tm_gmtoff), local.tm_zone))
     except ValueError, OverflowError, OSError:
         return None
 

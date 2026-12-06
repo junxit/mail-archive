@@ -19,6 +19,7 @@ from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -1146,6 +1147,63 @@ def test_days_at_the_edges_of_the_calendar_read(box: Mailbox, tz: timezone | Non
     assert subjects(box, "before:9999-12-31", tz=tz) == everything
     assert subjects(box, "before:0001-01-01", tz=tz) == []
     assert subjects(box, "after:9999-12-31", tz=tz) == []
+
+
+#: The zones #374's probe ran in, set as the local one, west of UTC and east. Kiritimati's and
+#: Pago Pago's offsets in year 1 are on the other side of it from theirs in 9999.
+PROBE_ZONES = [
+    "America/Chicago",
+    "UTC",
+    "Europe/Berlin",
+    "Asia/Tokyo",
+    "Pacific/Kiritimati",
+    "Pacific/Pago_Pago",
+]
+
+
+@pytest.mark.parametrize("local_zone", PROBE_ZONES, indirect=True)
+@pytest.mark.parametrize(
+    "day", [date(1, 1, 1), date(1, 1, 2), date(9999, 12, 30), date(9999, 12, 31)], ids=str
+)
+def test_the_calendars_first_and_last_days_start_where_the_local_zone_starts_them(
+    local_zone: str, day: date
+) -> None:
+    """In the local zone, as the app runs, 0001-01-01 and 9999-12-31 start at the zone's
+    midnight, as zoneinfo has it, as the days beside them do (#374): ``astimezone()`` can't work
+    their starts out, and they used to start at midnight UTC, wherever the zone was."""
+    starts = datetime(day.year, day.month, day.day, tzinfo=ZoneInfo(local_zone))
+    assert search_module._day_start(day, None) == int(starts.timestamp())
+
+
+#: Havana's rules, as a POSIX TZ string no tzdata release changes: a gap skips midnight on the
+#: second Sunday of March, 2026-03-08, and a fold repeats it on the first of November,
+#: 2026-11-01.
+MIDNIGHT_MOVES = "CST5CDT,M3.2.0/0,M11.1.0/1"
+
+
+@pytest.mark.parametrize("local_zone", [MIDNIGHT_MOVES], indirect=True)
+@pytest.mark.parametrize(
+    ("day", "hours"),
+    [
+        (date(2026, 3, 7), 5),
+        (date(2026, 3, 8), 5),  # Where the gap ends: midnight by the offset before it.
+        (date(2026, 3, 9), 4),
+        (date(2026, 10, 31), 4),
+        (date(2026, 11, 1), 4),  # The first of the two midnights.
+        (date(2026, 11, 2), 5),
+    ],
+    ids=str,
+)
+def test_a_day_whose_midnight_the_zone_skips_or_repeats_starts_as_astimezone_starts_it(
+    local_zone: str, day: date, hours: int
+) -> None:
+    """Where the local zone's offset changes at midnight, the offsets ``_day_start()`` reads for
+    0001-01-01 and 9999-12-31 give a day's start as ``astimezone()`` gives any other's (#374,
+    PEP 495): after a gap that skips midnight, where the gap ends; in a fold that repeats it,
+    at the first."""
+    starts = int(datetime(day.year, day.month, day.day, hours, tzinfo=UTC).timestamp())
+    assert search_module._day_start(day, None) == starts  # By astimezone().
+    assert search_module._local_start(day) == starts
 
 
 def test_one_search_reads_one_snapshot(
