@@ -56,7 +56,7 @@ to stop, so that its thread, which the app's end waits for, waits for no other l
 The other logins wait as before, and a login already sent goes on until its answer.
 
 **A login that doesn't wait (#320).** A login asked not to wait for its account's turn
-(``waits=False``), as an archive's is, which it makes under the vault's lock, raises
+(``waits=False``), as the TUI's writes and archive make theirs under the vault's lock, raises
 :class:`LoginInFlight` at once while another login of the account is on its way: it has sent
 nothing, and nothing is recorded, so that its caller can let the lock go and wait for that
 login's answer without it, as :meth:`RefusedLogins.refuses` waits. It has read the password, as
@@ -209,10 +209,10 @@ class LoginRefused(ImapLoginError):
 
 class LoginInFlight(ImapConnectionError):
     """A login asked not to wait for its account's turn (``waits=False``) found another login of
-    the account on its way to the server, so it wasn't sent (#320): as an archive's, made under
-    the vault's lock, which it lets go to wait for that login's answer. Nothing is recorded, as no
-    server answered it, and the message holds no password. It is a connection error, so that one
-    no caller expects is said as a login that wasn't sent."""
+    the account on its way to the server, so it wasn't sent (#320): as a write's or an archive's,
+    made under the vault's lock, which then lets the lock go to wait for that login's answer.
+    Nothing is recorded, as no server answered it, and the message holds no password. It is a
+    connection error, so that one no caller expects is said as a login that wasn't sent."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -506,9 +506,9 @@ class RefusedLogins:
             stop: Stops the login, from any thread, unless it has been sent, as a watcher stops
                 its own as it is asked to stop (#239); None for a login that nothing stops.
             waits: Wait for the account's turn while another login of the account is on its
-                way, as every login does but one made under the vault's lock, as an archive's
-                is: False raises :class:`LoginInFlight` then, so that the caller can let the
-                lock go and wait without it (#320).
+                way, as every login does but one made under the vault's lock, as a write's or
+                an archive's is: False raises :class:`LoginInFlight` then, so that the caller
+                can let the lock go and wait without it (#320).
 
         Returns:
             The session, of the kind ``open_session`` opens: the TUI's writes log in through

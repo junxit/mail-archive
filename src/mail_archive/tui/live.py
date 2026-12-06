@@ -74,10 +74,10 @@
 - **The writes' logins (#238)** go through it too: ``U``, ``s``, ``m``, ``#``, ``u`` and the
   read mark on opening. Each job logs in through :attr:`Logins.refused` itself, with an opener
   that :mod:`~mail_archive.tui.writing` names, since this module names nothing that writes
-  (#178). It asks first, as an archive does, and opens nothing while a refusal stands; it logs
-  in before it holds the vault's lock or makes the vault (#320); its note says why in
-  :meth:`Logins.problem`'s words, and a refusal of its login is recorded, and said, as a sync's
-  is.
+  (#178). It asks first, as an archive does, and opens nothing while a refusal stands; its
+  login under the vault's lock doesn't wait for the account's turn: the job lets the lock go to
+  wait (#320); its note says why in :meth:`Logins.problem`'s words, and a refusal of its login is
+  recorded, and said, as a sync's is.
 - **One login at a time (#156).** Through it, one login per account goes to its server at a
   time, whoever makes it, a write too. One begun meanwhile waits for that one's answer, a
   watcher's on its own thread and the others on their thread workers, never on the UI thread,
