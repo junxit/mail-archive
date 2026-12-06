@@ -105,9 +105,9 @@ def journal(vault_db: sqlite3.Connection, account: str = ACCOUNT, *, delimiter: 
         ).lastrowid
         items = vault_db.execute(
             "INSERT INTO job_items (job_id, folder, delimiter, uidvalidity, uid, gm_msgid, size, "
-            "internal_date, labels, state, message) "
+            "internal_date, labels, gm_thrid, state, message) "
             "SELECT ?, f.name, ?, m.uidvalidity, m.uid, m.gm_msgid, "
-            "coalesce(m.rfc822_size, m.size), m.internal_date, m.labels, ?, m.id "
+            "coalesce(m.rfc822_size, m.size), m.internal_date, m.labels, m.gm_thrid, ?, m.id "
             "FROM messages m JOIN folders f ON f.id = m.folder_id "
             "WHERE m.account = ? AND m.uid IS NOT NULL ORDER BY m.id",
             (job, delimiter, ItemState.DONE, account),

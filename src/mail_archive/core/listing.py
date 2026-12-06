@@ -497,12 +497,24 @@ class _Side:
         return "s" if self.kind == SERVER else "v"
 
 
-def _labeled(column: str) -> str:
-    """Build the test that a JSON list of labels holds ``:label``, never failing on bad JSON."""
-    return (
-        f"EXISTS (SELECT 1 FROM json_each(iif(json_valid({column}), {column}, '[]')) "  # noqa: S608
-        "WHERE value = :label)"
+def _labeled(column: str, *, first: bool = False) -> str:
+    """Build the test that a JSON list of labels holds ``:label``, never failing on bad JSON.
+
+    Args:
+        column: The list.
+        first: Test it with its row's own conditions, before anything joined after the row is
+            worked out, such as a vault row's thread (#230): a scalar subquery, which SQLite
+            works out at the row's level. Else an EXISTS, which SQLite makes a join of and may
+            read after the row's other joins.
+
+    Returns:
+        A boolean SQL expression.
+    """
+    labels = (
+        f"SELECT 1 FROM json_each(iif(json_valid({column}), {column}, '[]')) "  # noqa: S608
+        "WHERE value = :label"
     )
+    return f"({labels}) IS NOT NULL" if first else f"EXISTS ({labels})"
 
 
 def _earlier(a: str, b: str) -> str:
@@ -596,7 +608,9 @@ def _vault_view(source: Source, alias: str, *, indexed: bool = True) -> list[str
         where = [f"{folder} IN (SELECT value FROM json_each(:vault_folders))"]  # noqa: S608
     where.append(f"{alias}.missing_since IS NULL")
     if source.label is not None:
-        where.append(_labeled(f"{alias}.labels"))
+        # With the row's own conditions, so that nothing joined after the row, its thread least
+        # of all, is worked out for a copy without the label (#230).
+        where.append(_labeled(f"{alias}.labels", first=True))
     if source.flag is not None:
         if _LETTERS.get(source.flag) is None:
             return None
@@ -644,8 +658,7 @@ def _vault_side(
     leader, key = "1", None
     if conversations:
         # The row's thread, worked out once for every place below that reads it (#160), after
-        # the row's own conditions. All but a Gmail view's label: SQLite makes a join of the
-        # label's EXISTS, which it reads after this one.
+        # the row's own conditions, a Gmail view's label among them (#230).
         rows += f" CROSS JOIN {VAULT_THREAD_TABLE} vt"
         thread = "vt.value"
         if only_off_server and source.server_folder is not None:

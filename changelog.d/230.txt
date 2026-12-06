@@ -1,0 +1,4 @@
+- Changed: a Gmail view tests a vault copy's label before it works the copy's thread out, so a copy without it costs no thread, with the same rows (#230)
+- Added: a benchmark of the list's pages, jumps and counts in Gmail's INBOX and a label, with the header cache sync kept and with a new cache.db (#230)
+- Added: the Gmail benchmark times each walk down a view beside the label tested after the thread, as before, and holds the Vault scope to beating it (#230)
+- Added: tests that a Gmail view's statements test a vault copy's label before its thread, and list the same rows as with it tested after (#230)
