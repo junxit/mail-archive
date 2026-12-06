@@ -209,7 +209,8 @@ Another try at unreadable headers, a check that a new vault's drive is mounted, 
 | [#386](https://github.com/junxit/mail-archive/issues/386) | Reader: keep a message's read mark when a sync, or another job, holds the vault's lock | [#9](https://github.com/junxit/mail-archive/issues/9), [#320](https://github.com/junxit/mail-archive/issues/320) | nothing yet |
 | [#404](https://github.com/junxit/mail-archive/issues/404) | Reader: keep an is:unread search or view from marking every hit read, one after another, with no key pressed | [#12](https://github.com/junxit/mail-archive/issues/12), [#318](https://github.com/junxit/mail-archive/issues/318) | nothing yet |
 | [#407](https://github.com/junxit/mail-archive/issues/407) | Reader: keep a read mark owed while another write runs, and start none while the account's password can't be had | [#266](https://github.com/junxit/mail-archive/issues/266), [#318](https://github.com/junxit/mail-archive/issues/318) | nothing yet |
-| [#400](https://github.com/junxit/mail-archive/issues/400) | Live updates: rename vault files for the flag changes a watcher's sync reads, as a sweep does | [#9](https://github.com/junxit/mail-archive/issues/9), [#13](https://github.com/junxit/mail-archive/issues/13), [#306](https://github.com/junxit/mail-archive/issues/306) | nothing yet |
+| [#400](https://github.com/junxit/mail-archive/issues/400) | Live updates: rename vault files for the flag changes a watcher's sync reads, as a sweep does | [#9](https://github.com/junxit/mail-archive/issues/9), [#13](https://github.com/junxit/mail-archive/issues/13), [#306](https://github.com/junxit/mail-archive/issues/306) | [#420](https://github.com/junxit/mail-archive/issues/420) |
+| [#420](https://github.com/junxit/mail-archive/issues/420) | Vault: rename a file later when a sync found the vault busy, in the sync job, the CLI and the watcher | [#400](https://github.com/junxit/mail-archive/issues/400) | nothing yet |
 | [#34](https://github.com/junxit/mail-archive/issues/34) | Server auto-detection | [#30](https://github.com/junxit/mail-archive/issues/30) | [#107](https://github.com/junxit/mail-archive/issues/107) |
 
 ### Phase 3: Clear the server safely (P1)
@@ -430,6 +431,7 @@ flowchart LR
         T404["404. No read marks set off by a re-read"]
         T407["407. Read marks owed through another write"]
         T400["400. Watchers' syncs rename vault files"]
+        T420["420. Renames a busy vault turned away made later"]
         T34["34. Server auto-detection"]
         T103["103. Vault copies in their threads"]
         T114["114. Long threads' cards made lazily"]
@@ -728,6 +730,7 @@ flowchart LR
     T9 --> T400
     T13 --> T400
     T306 --> T400
+    T400 --> T420
     T165 --> T387
     T270 --> T387
     T9 --> T14
@@ -922,7 +925,7 @@ login, builds on #55 and #62, so it can start once #62 is merged.
 | Compose | #9 → #18 → #19 (also needs #10) → #20 (also needs #33) |
 | Conversations and views | #10 → #11, #12, #103, #114, #115, #116 (also needs #92) and #136 (also needs #65); #114 → #133 → #134, both after #115; #222 after #134, and #281 and #287 after #222; #358 (Later) after #222 and #281; #377 (Later) and #378 (Later) after #222 and #287, though work on #378 waits for a Textual release that fixes the full layouts the app works around; #202 after #133; #164 after #114 and #115, and #315 after #164 and #222; #398 after #164 and #315; #103 → #157 and #160 (also needing #10), and #158 and #159 (also needing #6); #230 after #103 and #160, and #379 (Later) after #230; #223 after #116 and #159, and #224 after #116 and #158; #289 after #158; #340 (Later) after #158 and #289, though its bound is the owner's to choose at its pull request; #359 after #10 and #289, and #382 (Later) after #359; #312 (Later) after #116 and #224; #344 (Later) after #116, #348 (Later) after #116 and #223, and #354 (Later) after #116 and #157; #136 → #242 → #244 (Later); #12 → #17, #23, #32, #132 and #135; #217 after #135, and #225 after #132; #352 (Later) after #217; #319 (Later) after #12 and #163; #387 (Later) after #165 and #270 |
 | Explorer's follow-ups | #11 → #161, #162 and #229 (Later); #204, #227 and #228 (Later) after #161; #163 after #11 and #12; #282 after #162, and #285 (Later) after #160 and #161; #317 (Later) after #161 and #163; #347 after #162 and #227, and #351 (Later) after #227; #374 after #282; #399 (Later) after #163 and #347 |
-| Live updates and logins | #13 (after #29) → #25 and #112; #112 → #125, #126, #153, #154 and #151 (also needs #13); #125 → #155, and #152 and #156 (also needing #112); #126 → #221, #236 (also needs #152) and #239 (also needs #156); #238 after #9, #156, #167 and #178; #155 → #266 (also needs #236), #270 (also needs #165) and #271 (also needs #153); #272 after #236; #154 → #323 (Later) and #326 (also needs #112); #238 → #320 (also needs #156) and #328 (Later; also needs #221); #239 → #342 (Later; also needs #156) and #346 (also needs #152); #350 (Later) after #266; #326 → #384 (Later; also needs #154) and #385 (Later; also needs #271); #400 after #9, #13 and #306; #410 (Later) after #320 and #346 |
+| Live updates and logins | #13 (after #29) → #25 and #112; #112 → #125, #126, #153, #154 and #151 (also needs #13); #125 → #155, and #152 and #156 (also needing #112); #126 → #221, #236 (also needs #152) and #239 (also needs #156); #238 after #9, #156, #167 and #178; #155 → #266 (also needs #236), #270 (also needs #165) and #271 (also needs #153); #272 after #236; #154 → #323 (Later) and #326 (also needs #112); #238 → #320 (also needs #156) and #328 (Later; also needs #221); #239 → #342 (Later; also needs #156) and #346 (also needs #152); #350 (Later) after #266; #326 → #384 (Later; also needs #154) and #385 (Later; also needs #271); #400 (after #9, #13 and #306) → #420; #410 (Later) after #320 and #346 |
 | Account setup | #34, after #30 → #107 (also needs #18) |
 | Extras that need only Phase 1 or #10 | #21 after #8, #22 and #104 after #10 |
 | The rest of Phase 5 | #24 after #19, #26 after #18 |
@@ -1079,8 +1082,10 @@ tier:
     the status bar says of an account, or what a login that works sets off;
   - #383 (Later), #384 (Later) and #400 all change `tui/live.py`: when `LiveUpdates` sweeps, what a
     sweep's login sets off, or what its watchers are handed;
-  - #386 and #400 both change who takes the vault's lock, and when: #386 a read mark the lock turned
-    away, and #400 a watcher's renames;
+  - #386, #400 and #420 all change who takes the vault's lock, and when: #386 a read mark the lock
+    turned away, #400 a watcher's renames, and #420 the renames a busy vault turned away;
+  - #420 changes the sync job's and the watcher's renames in `tui/syncing.py`, which #400 changes
+    too, and the command line's in `cli.py`;
   - #238 and #271 both change what `Logins.problem()` says, or where it is said;
   - #271 and #323 (Later) both change the words of a failed login, and maybe the adapter's
     `_log_in()`;
