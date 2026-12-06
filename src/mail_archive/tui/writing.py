@@ -48,14 +48,18 @@ tries again. So no wait for another login's answer holds the lock, which a comma
 meanwhile would find busy. With no vault yet, a delete logs in first, and makes the vault only
 once its login is answered, so a refusal met as it logs in makes nothing (#320).
 
-**The read mark and a vault held (#386).** The read mark that opening a message sets says
-nothing when it finds the vault's lock held, as a sync's step after its sweep holds it: its job
-changes nothing, tells the app (:class:`ReadMarkWaits`) and ends, so that no other write waits
-for it, and the app makes it again once the vault is free, as :func:`vault_free` finds it,
-while it is still wanted. It waits for the lock even for a message with no vault file: an
-archive under the lock may be writing that message's file, named for the flags its own fetch
-read, and a store made without the lock could land after that fetch, leaving the name without
-``S`` (D2).
+**The read mark and a vault held (#386).** The read mark that opening a message sets asks the
+header cache first, before the lock or a login, and sends nothing for a message the cache has
+read, or no longer has. It says nothing when it finds the vault's lock held, as a sync's step
+after its sweep or an archive holds it: its job changes nothing, tells the app
+(:class:`ReadMarkWaits`), with where the message was, and ends, so that no other write waits for
+it; the app makes it again once the vault is free, as :func:`vault_free` finds it, while it is
+still wanted, and made late it changes only the message it first found
+(:attr:`Change.at`). It waits for the lock even for a message with no vault file: an archive
+under the lock may be writing that message's file, named for the flags its own fetch read, and
+a store made without the lock could land after that fetch, leaving the name without ``S`` (D2).
+``U`` taking such a mark back sends nothing while the cache has the message unread, else takes
+``\\Seen`` away, as on any read message (:data:`TAKEN_BACK`).
 
 **The password.** The writable opener logs in with the password it is handed, which the run's
 refused logins read for the job, and has no way to read the account's own (#320).

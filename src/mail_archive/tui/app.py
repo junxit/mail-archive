@@ -82,13 +82,15 @@ the message in hand, which is fetched and opened once (#270).
 
 **The read mark (D21, #318, #386).** An unread message the reader comes to is marked read on
 the server once, by a quiet write job (:func:`~mail_archive.tui.writing.flags`). One that finds
-the vault's lock held, as a sync's step after its sweep holds it, says nothing and waits: its
-job ends, so no other write waits for it, and the app makes it again once the vault is free, as
-a job of its own ends, or as a look at the vault every :attr:`MailArchiveApp.mark_seconds`
-finds it free, while it is still wanted. ``U`` on the message, shown read, or ``u`` takes it
-back, sending nothing; ``s``, ``m`` and ``#`` on the message drop it; and with no job of the
-app's own running, it waits :attr:`MailArchiveApp.mark_wait` seconds at most, for a lock
-another command keeps.
+the vault's lock held, as a sync's step after its sweep or an archive holds it, says nothing and
+waits: its job ends, so no other write waits for it. One waits for each message,
+:attr:`MailArchiveApp.mark_most` at most, and the app makes them again one at a time, the
+oldest first, while each is still wanted, once the vault is free: as a job of its own ends, or
+as a look at the vault every :attr:`MailArchiveApp.mark_seconds` finds it free. ``U`` on a
+message whose mark waits, shown read, takes it back, its job sending nothing while the header
+cache has the message unread; ``u`` takes back the newest; ``s``, ``m`` and ``#`` on a message
+drop its mark; and with no job of the app's own running, each waits
+:attr:`MailArchiveApp.mark_wait` seconds at most, for a lock another command keeps.
 
 **Live updates (#13).** :mod:`~mail_archive.tui.live` watches each account's INBOX with IDLE,
 on a thread of its own per account, refreshing as new mail is synced, and syncs every account
