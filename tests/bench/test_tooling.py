@@ -91,18 +91,26 @@ async def test_the_gc_benchs_process_of_its_own_times_the_reference_without_pyte
 
 def test_the_gc_bench_times_the_reference_with_collection_held_off() -> None:
     """In the GC bench's process, each run of the reference holds off automatic collection, as
-    the thread benches' runs do, so that no collection's pause counts as its work; and turns it
-    back on after (#274)."""
+    the thread benches' runs do, so that no collection's pause counts as its work; and leaves
+    it after as it found it, on or off (#274)."""
     seen: list[bool] = []
 
     class Seen(Reference):
         def run(self) -> None:
             seen.append(gc.isenabled())
 
-    assert gc.isenabled()
-    gc_pauses.referenced(Seen())
-    assert seen == [False]
-    assert gc.isenabled()
+    enabled = gc.isenabled()
+    try:
+        gc.enable()
+        gc_pauses.referenced(Seen())
+        assert gc.isenabled()
+        gc.disable()
+        gc_pauses.referenced(Seen())
+        assert not gc.isenabled()
+    finally:
+        if enabled:
+            gc.enable()
+    assert seen == [False, False]
 
 
 def test_a_bound_is_scaled_by_how_long_the_reference_took_against_ci_s_typical_runner() -> None:
