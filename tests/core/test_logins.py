@@ -1158,19 +1158,20 @@ def test_asking_reads_the_password_itself_once_the_login_it_waited_for_is_refuse
         else:
             assert asked.result(10) is (keychain == "unchanged")
     assert reads == [{"changed": TAKEN, "unchanged": REFUSED, "unreadable": UNREADABLE}[keychain]]
-    clock.advance(REREAD_AFTER * 3 / 4)  # Past the refused login's read's half-minute; not this.
-    if keychain == "changed":  # Its read ended the wait: the next login reads, and logs in.
-        with refused.log_in("work", counted(TAKEN, reads), server.open_session):
+    if keychain == "changed":  # Its read ended the refused login's, whose half-minute isn't over:
+        with refused.log_in("work", counted(TAKEN, reads), server.open_session):  # so this reads.
             pass
         assert reads == [TAKEN, TAKEN] and "work" not in refused
-    elif keychain == "unchanged":  # Its read stands: the next login is passed over unread.
-        with pytest.raises(LoginRefused) as passed:
-            refused.log_in("work", counted(REFUSED, reads), server.open_session)
-        assert not passed.value.tried and reads == [REFUSED] and "work" in refused
-    else:  # Its read that raised stands: the next login raises it again, reading nothing.
-        with pytest.raises(CredentialError, match="exited with status 3"):
-            refused.log_in("work", unreadable(reads), server.open_session)
-        assert reads == [UNREADABLE] and "work" in refused
+    else:
+        clock.advance(REREAD_AFTER * 3 / 4)  # Past the refused login's read's half-minute; not its.
+        if keychain == "unchanged":  # Its read stands: the next login is passed over unread.
+            with pytest.raises(LoginRefused) as passed:
+                refused.log_in("work", counted(REFUSED, reads), server.open_session)
+            assert not passed.value.tried and reads == [REFUSED] and "work" in refused
+        else:  # Its read that raised stands: the next login raises it again, reading nothing.
+            with pytest.raises(CredentialError, match="exited with status 3"):
+                refused.log_in("work", unreadable(reads), server.open_session)
+            assert reads == [UNREADABLE] and "work" in refused
     assert server.logins == ([REFUSED, TAKEN] if keychain == "changed" else [REFUSED])
 
 
