@@ -30,8 +30,11 @@ needs a test of its own, in three parts:
     ``operator.attrgetter`` and ``methodcaller``, ``inspect.getattr_static``, and
     ``__getattribute__`` or ``__getattr__``, bound or not. An object's namespace, ``vars(x)`` or
     ``x.__dict__``, fails when read by such a key, or put to any use but reading one key, which
-    hands it on, as in ``vars(x).get(name)``. A lookup by a name that leads to another lookup or
-    to a namespace, such as ``getattr(x, "__dict__")``, hands that one on too;
+    hands it on, as in ``vars(x).get(name)``. ``inspect.getmembers()`` and
+    ``getmembers_static()`` fail when put to any use, since each hands out every attribute with
+    its name for such a key to pick, as in ``dict(inspect.getmembers(x))[name]``. A lookup by a name
+    that leads to another lookup, to a namespace or to ``getmembers``, such as
+    ``getattr(x, "__dict__")``, hands that one on too;
   - anywhere under ``src/``, an argument that reaches a name in :data:`WRITABLE`, or a lookup
     like those, in a call that starts sync, archive or a watcher (:data:`ENTRIES`). An argument
     reaches what it names; what each of those names is bound to where it is used, in its
@@ -54,9 +57,10 @@ and no function of another module: a writable session that comes that way passes
 refused at run time instead; a hook that comes that way passes, unless its own module is in
 :data:`READ_ONLY`, or the tests by value catch it. A name built at run time fails in each
 lookup and namespace above, ``vars(x)[name]``, ``x.__dict__[name]``, ``__getattribute__``,
-``__getattr__`` and ``inspect.getattr_static`` among them since #235, but it passes as a key of
-a container of an object's attributes found by value, such as ``dict(inspect.getmembers(x))``.
-Code it can't read at all, such as ``exec``, is the I/O scan's to refuse.
+``__getattr__`` and ``inspect.getattr_static`` among them since #235, as does
+``inspect.getmembers()`` since #321; but it passes as a key of a container of an object's
+attributes found by value some other way, such as ``dataclasses.asdict(x)`` or
+``x.__getstate__()``. Code it can't read at all, such as ``exec``, is the I/O scan's to refuse.
 """
 
 import argparse
@@ -152,8 +156,12 @@ ENTRIES = frozenset(
     {"sync_account", "link_by_bytes", "start_archive", "run_archive", "AccountWatcher", "lend"}
 )
 
+#: inspect's functions that hand out every attribute of an object with its name, for a key the
+#: scan can't read to pick one, as in ``dict(inspect.getmembers(x))[name]``.
+MEMBERS = frozenset({"getmembers", "getmembers_static"})
+
 #: The functions that look an attribute up by a name they are given: the built-in, operator's,
-#: inspect's and an object's own; and ``vars``, whose namespace's keys are names.
+#: inspect's and an object's own; ``vars``, whose namespace's keys are names; and MEMBERS.
 LOOKUPS = frozenset(
     {
         "getattr",
@@ -163,6 +171,7 @@ LOOKUPS = frozenset(
         "__getattribute__",
         "__getattr__",
         "vars",
+        *MEMBERS,
     }
 )
 
@@ -500,7 +509,10 @@ class _Module:
 
 
 def _readable(lookup: str, call: ast.Call) -> bool:
-    """Whether each name a lookup's call looks up is one the scan reads (:func:`_readable_name`)."""
+    """Whether each name a lookup's call looks up is one the scan reads (:func:`_readable_name`):
+    never for :data:`MEMBERS`, which name none and hand out every attribute."""
+    if lookup in MEMBERS:
+        return False
     if lookup in ("getattr", "getattr_static"):
         head, names = call.args[:2], call.args[1:2]
     elif lookup in ("__getattribute__", "__getattr__"):  # Bound, or a class's: (x, name).
@@ -937,6 +949,33 @@ LOOKED_UP = [
         [(4, "computed", "getattr"), (5, "computed", "vars")],
         id="a-namespace-or-a-lookup-reached-by-name",
     ),
+    pytest.param(
+        """
+        import inspect
+        def opener(backends, key):
+            return dict(inspect.getmembers(backends))[key]
+        """,
+        [(4, "computed", "getmembers")],
+        id="getmembers-by-a-key-passed-in",
+    ),
+    pytest.param(
+        """
+        import inspect
+        from inspect import getmembers_static as members
+        def opener(backends):
+            find = inspect.getmembers
+            getattr(inspect, "get" + "members")(backends)
+            for name, value in members(backends):
+                if name.endswith("_session"):
+                    return value
+        """,
+        [
+            (5, "computed", "getmembers"),
+            (6, "computed", "getattr"),
+            (7, "computed", "getmembers_static"),
+        ],
+        id="getmembers-handed-on-reached-by-name-or-walked",
+    ),
 ]
 
 
@@ -944,7 +983,7 @@ LOOKED_UP = [
 def test_a_name_built_in_pieces_is_caught(source: str, expected: list[object]) -> None:
     """A write reached through a name built from literals is seen; one built from anything else
     fails as a name the scan can't read, in each lookup and namespace, as does a lookup or a
-    namespace handed on, or reached by name."""
+    namespace handed on, or reached by name, and ``inspect.getmembers()`` put to any use."""
     assert _scan_one(SCANNED, source) == expected
 
 
@@ -1188,6 +1227,17 @@ STARTS = [
         """,
         [(4, "computed", "vars")],
         id="a-hook-read-from-a-namespace-by-a-name-built-at-run-time",
+    ),
+    pytest.param(
+        """
+        import inspect
+        from mail_archive.core.sync import sync_account
+        def run(session, cache, account, writer, name):
+            hooks = dict(inspect.getmembers(writer))
+            sync_account(session, cache, account.id, flags_changed=hooks[name])
+        """,
+        [(5, "computed", "getmembers")],
+        id="a-hook-found-among-an-objects-members",
     ),
 ]
 
