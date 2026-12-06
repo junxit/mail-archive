@@ -74,16 +74,6 @@ class Holds:
         return cursor
 
 
-#: EXPERIMENT (#241), removed before review: each way to plan, by name, as JOURNAL_BATCH and
-#: the PRAGMAs set on vault.db's connection first.
-WAYS = {
-    "batches-of-5000": (5_000, ()),
-    "batches-of-25000-cache-32m": (25_000, ("PRAGMA cache_size = -32768",)),
-    "one-without-spill": (10**9, ("PRAGMA cache_spill = OFF",)),
-    "one-as-before": (10**9, ()),
-}
-
-
 def main(argv: list[str]) -> int:
     """Plan the archive, and print when it and each of its transactions began and ended, and
     how many messages it planned.
@@ -97,12 +87,6 @@ def main(argv: list[str]) -> int:
     root = Path(argv[0])
     vault = open_vault(root / "vault")
     with closing(connect(root / CACHE_FILE, CACHE)) as cache, closing(vault.open_db()) as db:
-        if len(argv) > 1:  # EXPERIMENT (#241)
-            from mail_archive.core import jobs
-
-            jobs.JOURNAL_BATCH, pragmas = WAYS[argv[1]]
-            for pragma in pragmas:
-                db.execute(pragma)
         holds = Holds(db)
         began = now()
         plan = start_archive(vault, holds, cache, ACCOUNT)  # type: ignore[arg-type]

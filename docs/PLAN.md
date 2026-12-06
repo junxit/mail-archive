@@ -1005,11 +1005,12 @@ already threaded, as after a move, takes its thread; the rest are threaded with 
 every thread that names an ID they name, and of every thread that names an ID those name, until
 no other thread does, which gives what threading the whole account would, at a cost of the
 threads touched. It threads them 500 rows, and 500 vault copies, a transaction, oldest first
-(`THREAD_BATCH`, #241), each batch as if it were all that had arrived, which gives the threads one
-transaction would, so that a big folder's threading holds `cache.db`'s write lock no longer at a
-time than a batch of its header rows does (§5.7). A read between two of them finds the rows of the
-batches before in their threads, and the rest in none yet, each a conversation of its own, as
-between a batch of header rows and its folder's threading. A thread keeps its id across syncs: a message that joins it takes its id; when
+(`THREAD_BATCH`, #241), each batch as if it were all that had arrived, which gives the threads
+one transaction would, so that a big folder's threading holds `cache.db`'s write lock no longer
+at a time than a batch of its header rows does (§5.7). A read between two of them finds the rows
+of the batches before in their threads, and the rest in none yet, each a conversation of its
+own, as between a batch of header rows and its folder's threading. A thread keeps its id across
+syncs: a message that joins it takes its id; when
 JWZ joins two threads, the joined one keeps the id of the one whose root is older; and a thread
 JWZ splits keeps it for the part with its oldest message. No id is given twice: the id of a
 thread that a join removes, the newest's too, names no later one. A row whose headers are written
@@ -1523,7 +1524,8 @@ message from a label folder only removes the label, so the mail stays in All Mai
   `cache.db` alone too, and write each time 64K characters of body text add up, so an opened
   message's indexing waits on one for milliseconds, not seconds. A read of `vault.db` still
   waits while a writer holds its EXCLUSIVE lock: to commit, and from when what the writer has
-  written outgrows its page cache, which an archive plan's batches never do (§5.6, #241).
+  written outgrows its page cache, which an archive plan's batches of rows of a usual length
+  don't (§5.6, #241).
   `tests/bench/test_locks_bench.py` times both in CI's bench job (#166): an opened message's
   lookup and indexing while an archive plan holds `vault.db`'s write lock, and how long each of
   a sync's write transactions holds `cache.db`'s.

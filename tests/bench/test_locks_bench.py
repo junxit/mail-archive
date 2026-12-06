@@ -29,6 +29,13 @@ synced into a header cache; :data:`ARCHIVED` of them are archived through core, 
   each folder's new mail once the folder is synced, a batch of rows a transaction (#241); the
   sync's other transactions are reported by what began them.
 
+The benches time locks, not the process they run in, so the mailbox is made as the app runs
+(#115): what the process holds before its sync, the bench session's and the fake server's, is
+frozen out of the garbage collector's way until the module ends. On CI a full collection of the
+session took 0.54 to 0.66 s, and inside one of the sync's transactions it took that transaction
+past :data:`BATCH_LIMIT`. Then the mailbox's writes are flushed to the disk, so that the plan's
+commits don't wait for them.
+
 CI's bench job runs them (``uv run pytest -m bench``).
 """
 
@@ -36,13 +43,12 @@ import asyncio
 import contextlib
 import gc
 import os
-import shutil
 import sqlite3
 import statistics
 import sys
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -60,40 +66,13 @@ from mail_archive.core.opening import Foreground, Origin, index_opened, locate, 
 from mail_archive.core.state import VAULT_SCHEMA, attach_vault
 from mail_archive.core.sync import DEFAULT_BATCH_SIZE, sync_account
 from mail_archive.core.vault import Vault, open_vault
+from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.demo.generator import AccountShape
 from tests.archiving import ACCOUNT, archive, generated_server
-from tests.bench.planning import WAYS, now
+from tests.bench.planning import now
 from tests.bench.tooling import run_apart, versions
 
 pytestmark = pytest.mark.bench
-
-#: EXPERIMENT (#241), removed before review: each garbage collection during the mailbox's sync,
-#: its generation, start and end by time.perf_counter().
-COLLECTIONS: list[tuple[int, float, float]] = []
-_COLLECTING: list[float] = []
-
-#: EXPERIMENT (#241): each of the mailbox's sync's write transactions: who began it, when it
-#: took the lock, when its COMMIT began, and when another connection could take the lock.
-SYNC_SPANS: list[tuple[str, float, float, float]] = []
-
-
-def _note_collection(phase: str, info: dict[str, Any]) -> None:
-    """EXPERIMENT (#241): note a garbage collection."""
-    if phase == "start":
-        _COLLECTING.append(time.perf_counter())
-    elif _COLLECTING:
-        COLLECTIONS.append((info["generation"], _COLLECTING.pop(), time.perf_counter()))
-
-
-def _collecting_in(start: float, end: float) -> tuple[float, int]:
-    """EXPERIMENT (#241): the collection time inside a span, and its deepest generation."""
-    total, deepest = 0.0, -1
-    for generation, begun, ended in COLLECTIONS:
-        overlap = min(end, ended) - max(start, begun)
-        if overlap > 0:
-            total, deepest = total + overlap, max(deepest, generation)
-    return total, deepest
-
 
 #: How many messages the mailbox holds.
 SIZE = 50_000
@@ -193,8 +172,6 @@ class Holds:
         self._by = ""
         self._headers = 0
         self.held: list[Held] = []
-        self.spans: list[tuple[str, float, float, float]] = []  # EXPERIMENT (#241)
-        self._committing = 0.0  # EXPERIMENT (#241)
 
     def close(self) -> None:
         """Close the other connection; the timed one is the caller's."""
@@ -241,7 +218,6 @@ class Holds:
 
         taker = threading.Thread(target=take, name="lock-taker")
         taker.start()
-        self._committing = time.perf_counter()  # EXPERIMENT (#241)
         try:
             cursor = self._connection.execute(sql, *args)
         except BaseException:
@@ -256,8 +232,7 @@ class Holds:
         """Note the transaction's hold, which ended at a moment."""
         assert self._began is not None
         self.held.append(Held(self._by, at - self._began, self._headers))
-        self.spans.append((self._by, self._began, self._committing or at, at))  # EXPERIMENT
-        self._began, self._committing = None, 0.0
+        self._began = None
 
 
 @dataclass(frozen=True)
@@ -284,22 +259,41 @@ class Mailbox:
 
 
 @pytest.fixture(scope="module")
-def mailbox(tmp_path_factory: pytest.TempPathFactory) -> Mailbox:
-    """Make the mailbox once for the module, timing its sync's write transactions.
+def mailbox(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Mailbox]:
+    """Make the mailbox once for the module, timing its sync's write transactions: with what
+    the process holds frozen out of the garbage collector's way, as the app freezes what it
+    holds once it has started (#115), until the module ends; and its writes flushed to the
+    disk at the end, so that the plan's commits don't wait for them (the module docstring
+    says why).
 
-    Returns:
+    Yields:
         The mailbox.
     """
     root = tmp_path_factory.mktemp("locks-bench")
     server, _ = generated_server(AccountShape.IMAP, seed=166, size=SIZE)
+    gc.collect()
+    gc.freeze()
+    try:
+        yield _make_mailbox(root, server)
+    finally:
+        gc.unfreeze()
+
+
+def _make_mailbox(root: Path, server: FakeImapServer) -> Mailbox:
+    """Make the mailbox in a directory, from the fake server that holds its mail.
+
+    Args:
+        root: The directory.
+        server: The fake server.
+
+    Returns:
+        The mailbox.
+    """
     vault = open_vault(root / "vault", create=True)
     bodies = BodyCache(root / "bodies")
     with closing(connect(root / CACHE_FILE, CACHE)) as cache, closing(vault.open_db()) as db:
-        gc.callbacks.append(_note_collection)  # EXPERIMENT (#241)
         with closing(Holds(cache, root / CACHE_FILE)) as holds, server.connect() as session:
             synced = sync_account(session, holds, ACCOUNT)  # type: ignore[arg-type]
-        gc.callbacks.remove(_note_collection)  # EXPERIMENT (#241)
-        SYNC_SPANS[:] = holds.spans  # EXPERIMENT (#241)
         assert synced.swept
         ids = [
             row_id
@@ -327,6 +321,7 @@ def mailbox(tmp_path_factory: pytest.TempPathFactory) -> Mailbox:
             ]
         foreground.close()
     assert len(archived) == ARCHIVED
+    os.sync()  # The last connection's close has checkpointed cache.db's log.
     return Mailbox(
         root,
         vault,
@@ -426,53 +421,6 @@ def spread(runs: list[float]) -> str:
     )
 
 
-@pytest.mark.parametrize("way", list(WAYS))
-async def test_experiment_241_ways_to_plan(
-    way: str, mailbox: Mailbox, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """EXPERIMENT (#241), removed before review: one way to plan, on a copy of the mailbox whose
-    log is checkpointed and whose writes are flushed to the disk first, as for each way."""
-    copy = tmp_path / "copy"
-    shutil.copytree(mailbox.root, copy)
-    with closing(sqlite3.connect(copy / CACHE_FILE)) as connection:
-        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    os.sync()
-    gc.collect()
-    copied = Mailbox(
-        copy,
-        open_vault(copy / "vault"),
-        BodyCache(copy / "bodies"),
-        mailbox.archived,
-        mailbox.cached,
-        mailbox.synced,
-        [],
-    )
-    log = copy / f"{CACHE_FILE}-wal"
-    before = log.stat().st_size if log.exists() else 0
-    stop = threading.Event()
-    opening = asyncio.create_task(asyncio.to_thread(open_until, stop, copied))
-    try:
-        plan = await run_apart("-m", "tests.bench.planning", str(copy), way, timeout=PLAN_TIMEOUT)
-        after = log.stat().st_size if log.exists() else 0  # Before the last close takes it.
-    finally:
-        stop.set()
-        opens = await opening
-    began, ended = plan["began"], plan["ended"]
-    held = [(end - start) / 1e9 for start, _, end in plan["held"]]
-    commits = [(end - committing) / 1e9 for _, committing, end in plan["held"]]
-    during = [each for each in opens if each.began < ended and each.ended > began]
-    lookups = [each.lookup for each in during]
-    indexing = [each.indexing for each in during if each.indexed]
-    with capsys.disabled():
-        print(
-            f"\n  EXPERIMENT {way}: {(ended - began) / 1e9:.2f} s in {len(held)} transactions,"
-            f" the longest {max(held) * 1000:.0f} ms; commits {spread(commits)};"
-            f" cache.db's log {before // 1024} to {after // 1024} KiB"
-        )
-        print(f"    {len(lookups):4} lookups:           {spread(lookups)}")
-        print(f"    {len(indexing):4} of them indexed:  {spread(indexing)}")
-
-
 async def test_an_opened_messages_indexing_never_waits_for_an_archive_plan(
     mailbox: Mailbox, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -518,8 +466,9 @@ async def test_an_opened_messages_indexing_never_waits_for_an_archive_plan(
     assert max(lookups) < LOOKUP_LIMIT
     assert statistics.median(each.seconds for each in during) < TARGET
     assert len(during) >= 50 and len(indexing) >= 10  # Enough of each while the plan ran.
-    # A hold long enough that an indexing that waited for the plan would miss INDEX_LIMIT.
-    assert max(held) > 2 * INDEX_LIMIT
+    # Long enough that an indexing that waited for the plan would miss INDEX_LIMIT: one that
+    # wants vault.db's write lock waits through all its batches (INDEX_LIMIT's comment).
+    assert ended - began > 2 * INDEX_LIMIT * 1e9
 
 
 def test_one_sync_batch_holds_cache_dbs_write_lock_under_500_ms(
@@ -549,21 +498,6 @@ def test_one_sync_batch_holds_cache_dbs_write_lock_under_500_ms(
         )
         for by, runs in sorted(others.items(), key=lambda item: -max(item[1])):
             print(f"    {len(runs):4} by {by}: longest {max(runs) * 1000:7.2f} ms")
-        full = [end - start for generation, start, end in COLLECTIONS if generation == 2]
-        print(  # EXPERIMENT (#241)
-            f"    EXPERIMENT: {len(COLLECTIONS)} collections in the sync, {len(full)} full,"
-            f" the longest full {max(full, default=0) * 1000:.0f} ms"
-        )
-        for by, start, committing, end in sorted(SYNC_SPANS, key=lambda span: span[1] - span[3])[
-            :5
-        ]:
-            collected, deepest = _collecting_in(start, end)
-            print(
-                f"    EXPERIMENT: {(end - start) * 1000:7.1f} ms by {by.rsplit('.', 1)[-1]}:"
-                f" {(committing - start) * 1000:7.1f} before its COMMIT,"
-                f" {(end - committing) * 1000:7.1f} in it; {collected * 1000:6.1f} collecting"
-                f" (generation {deepest})"
-            )
     assert sum(each.headers for each in mailbox.held) == mailbox.synced  # Each batch was timed.
     assert max(batches) < BATCH_LIMIT
     assert threads, "the sync threaded nothing"
