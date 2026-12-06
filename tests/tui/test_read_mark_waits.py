@@ -22,6 +22,7 @@ was lost, so that tests/tui/test_reader_logins.py's
 
 import dataclasses
 import json
+import sqlite3
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
@@ -31,7 +32,7 @@ import pytest
 from textual.pilot import Pilot
 
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
-from mail_archive.core.listing import SERVER
+from mail_archive.core.listing import SERVER, VAULT, Scope
 from mail_archive.core.opening import Origin
 from mail_archive.core.state import Place
 from mail_archive.core.sync import LOCK_DIR
@@ -195,6 +196,51 @@ def vault_file(demo: DemoMailbox, folder: str, uid: int) -> tuple[str, str]:
 def letters(name: str) -> str:
     """The Maildir flag letters of a vault file's name, as ``RS`` of ``1-5:2,RS.eml`` (D2)."""
     return name.removesuffix(".eml").rsplit(",", 1)[1]
+
+
+def vault_row(demo: DemoMailbox, folder: str, uid: int) -> Key:
+    """The row that the Vault scope lists for a message of work's that the vault holds.
+
+    Returns:
+        Its key, as ``(kind, id)``.
+    """
+    with closing(open_vault(demo.vault_root).open_db()) as vault_db:
+        ((row,),) = vault_db.execute(
+            "SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id "
+            "WHERE m.account = ? AND f.name = ? AND m.uid = ?",
+            (WORK, folder, uid),
+        ).fetchall()
+    return VAULT, row
+
+
+def unread_in_vault(app: MailArchiveApp, demo: DemoMailbox) -> Key:
+    """The first unread message the open folder's list shows in the vault, whose file's name has
+    no ``S``, but the one the reader shows: it is also the Vault scope's first row."""
+    return next(
+        key
+        for key in unread(app, Place.IN_VAULT)
+        if "S" not in letters(vault_file(demo, *place_of(demo, key))[0])
+    )
+
+
+async def came_to(app: MailArchiveApp, key: Key) -> None:
+    """Wait until the reader has come to a message by itself, as to the first row of a scope just
+    picked, and opened it."""
+    reader = app.query_one(ReaderPane)
+
+    def there() -> bool:
+        row = reader.row
+        return row is not None and (row.kind, row.id) == key and reader.loaded is not None
+
+    await until(there, "the reader, on the message")
+
+
+async def listing(app: MailArchiveApp, key: Key) -> None:
+    """Wait until the open folder's list shows a message, as once a scope just picked is read."""
+    await until(
+        lambda: any(row is not None and (row.kind, row.id) == key for row in rows_shown(app)),
+        "the message, listed",
+    )
 
 
 def took_back(app: MailArchiveApp, key: Key) -> str:
@@ -709,6 +755,60 @@ async def test_U_and_u_take_back_the_marks_they_name_and_the_others_are_made(
         assert not [text for text in said.texts if "running already" in text], said.texts
 
 
+@pytest.mark.parametrize("back", [False, True], ids=["to the vault scope", "and back"])
+@pytest.mark.parametrize("key_pressed", ["U", "u"])
+async def test_U_or_u_takes_back_a_messages_read_mark_whichever_of_its_rows_it_waits_from(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch, key_pressed: str, back: bool
+) -> None:
+    """While another command holds the vault, the reader comes to an unread message the vault
+    holds, in the All scope, and its read mark waits. The Vault scope lists the message as its
+    vault row, which the reader comes to, its first: that opening's read mark waits in place of
+    the first, as one waits for each message, by where it is on the server; and so does the next
+    opening's, back in the All scope. U on the message, shown read, or u takes that read mark
+    back: once the vault is let go, nothing is sent, and the message stays unread on the server,
+    in the cache, in the list and in its file's name (#386, review NEW-1)."""
+    app = marking(demo)
+    said, started = Said(app), writes_started(app, monkeypatch)
+    async with app.run_test(size=SIZE) as pilot:
+        await on_work_inbox(pilot, app)
+        key = unread_in_vault(app, demo)
+        folder, uid = place_of(demo, key)
+        name, _ = vault_file(demo, folder, uid)
+        twin = vault_row(demo, folder, uid)
+        demo.servers[WORK].calls.clear()
+        with held(demo):
+            started.clear()
+            await open_row(app, key)
+            await turned_away(started, app)
+            app.set_scope(Scope.VAULT)  # As z, z does, by way of the Server scope.
+            await came_to(app, twin)
+            await until(
+                lambda: started == [writing.KIND] * 2 and writing.KIND not in app.jobs,
+                "the vault row's read mark, turned away",
+            )
+            shown = twin
+            if back:
+                app.set_scope(Scope.ALL)  # As z does, once more.
+                await listing(app, key)
+                await open_row(app, key)
+                await until(
+                    lambda: started == [writing.KIND] * 3 and writing.KIND not in app.jobs,
+                    "the server row's read mark, turned away",
+                )
+                shown = key
+            await settle(pilot)
+            assert not shown_unread(app, shown)
+            note = TAKEN_BACK if key_pressed == "U" else took_back(app, shown)
+            await pilot.press(key_pressed)
+            await done(pilot, app)
+        await pilot.pause(0.5)  # Ten looks at the vault, if a read mark waits: none should.
+        await settle(pilot)
+        assert said.texts == [note], said.texts
+        assert stores(demo) == [] and demo.servers[WORK].calls.count("LOGOUT") == 0
+        assert "\\Seen" not in server_flags(demo, folder, uid) and not seen_in_cache(demo, key)
+        assert shown_unread(app, shown) and vault_file(demo, folder, uid)[0] == name
+
+
 async def test_past_the_bound_the_oldest_waiting_read_mark_is_left(
     demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -802,6 +902,40 @@ async def test_a_late_read_mark_whose_row_names_another_message_by_then_sends_no
         await settle(pilot)
         assert stores(demo) == [] and server.calls.count("LOGOUT") == 0
         assert said.texts == [], said.texts
+
+
+async def test_a_read_mark_whose_job_couldnt_find_its_message_isnt_kept_waiting(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The read mark's job can't read the header cache for a moment, so it can't find where its
+    message is on the server, as the vault, held by another command, turns it away. Not to be
+    told from a read mark opened from the message's other row, it isn't kept: the list shows the
+    message unread again, nothing is said, and nothing is sent once the vault is let go; the next
+    opening, or U, marks it read, as before (#386)."""
+    app = marking(demo)
+    said, started = Said(app), writes_started(app, monkeypatch)
+    cached = writing._cached
+
+    def unreadable(*args: object) -> object:
+        monkeypatch.setattr(writing, "_cached", cached)  # Once.
+        raise sqlite3.OperationalError("database is locked")
+
+    async with app.run_test(size=SIZE) as pilot:
+        await on_work_inbox(pilot, app)
+        key = unread(app, Place.SERVER_ONLY)[0]
+        folder, uid = place_of(demo, key)
+        demo.servers[WORK].calls.clear()
+        started.clear()
+        monkeypatch.setattr(writing, "_cached", unreadable)
+        with held(demo):
+            await open_row(app, key)
+            await turned_away(started, app)
+            await until(lambda: shown_unread(app, key), "the message shown unread again")
+            await settle(pilot)
+        await pilot.pause(0.5)  # Ten looks at the vault, if a read mark waits: none does.
+        await settle(pilot)
+        assert started == [writing.KIND] and stores(demo) == [] and said.texts == []
+        assert "\\Seen" not in server_flags(demo, folder, uid) and not seen_in_cache(demo, key)
 
 
 # --- The read mark's job on its own --------------------------------------------------------------
