@@ -1,6 +1,6 @@
 """Live updates' watcher (#13): IDLE on the background connection, the folder syncs it makes, the
-sweeps that borrow it, and what happens when the connection drops, a lock is held, or the server
-can't check logins just now (#326).
+flag changes they hand on (#400), the sweeps that borrow it, and what happens when the connection
+drops, a lock is held, or the server can't check logins just now (#326).
 
 Each test runs a watcher on a thread of its own, against the fake server, with short timings.
 """
@@ -8,7 +8,7 @@ Each test runs a watcher on a thread of its own, against the fake server, with s
 import json
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
 from functools import partial
 from pathlib import Path
@@ -101,14 +101,16 @@ def watching(
     data_dir: Path,
     *,
     no_password: tuple[type[Exception], ...] = (),
+    flags_changed: Callable[[Sequence[tuple[str, int, int, frozenset[str]]]], object] | None = None,
     **timings: float,
 ) -> Iterator[tuple[AccountWatcher, Events]]:
-    """Run a watcher on a thread, and stop it afterwards.
+    """Run a watcher on a thread, named as the TUI names a watcher's, and stop it afterwards.
 
     Args:
         open_session: How it connects.
         data_dir: Its app data dir.
         no_password: What ``open_session`` raises when the password can't be had.
+        flags_changed: Told of the flag changes each folder sync reads (#400); None for none.
         **timings: Its timings, short ones by default.
 
     Yields:
@@ -117,9 +119,15 @@ def watching(
     events = Events()
     timings = {"retry_seconds": 0.2, "first_backoff": 0.05, "max_backoff": 0.4, **timings}
     watcher = AccountWatcher(
-        ACCOUNT, open_session, data_dir, events, no_password=no_password, **timings
+        ACCOUNT,
+        open_session,
+        data_dir,
+        events,
+        no_password=no_password,
+        flags_changed=flags_changed,
+        **timings,
     )
-    thread = threading.Thread(target=watcher.run)
+    thread = threading.Thread(target=watcher.run, name=f"live:{ACCOUNT}")
     thread.start()
     try:
         yield watcher, events
@@ -314,6 +322,44 @@ def test_a_flag_change_between_a_sweep_and_the_examine_is_synced(
         flag = partial(server.set_flags, "INBOX", 1, {"\\Flagged"})
         sweep(watcher, tmp_path, then=partial(server.before, "examine", flag))
         until(lambda: flags(tmp_path) == ["\\Flagged"], "the flag change")
+
+
+def test_a_folder_syncs_flag_changes_go_to_its_hook_before_it_lets_the_lock_go(
+    server: FakeImapServer, tmp_path: Path
+) -> None:
+    """The flag changes a folder sync reads go to the caller's hook, all at once, on the
+    watcher's thread, while it still holds the account's sync lock, and before it reports the
+    sync: so that no later sync, which can read a newer change, renames vault files for it first
+    (#400). A sync that changes no flags, as one of new mail, tells it nothing."""
+    told: list[tuple[str, list[tuple[str, int, frozenset[str]]], bool, int]] = []
+
+    def hook(changes: Sequence[tuple[str, int, int, frozenset[str]]]) -> None:
+        try:
+            with account_lock(tmp_path / LOCK_DIR, ACCOUNT):
+                held = False
+        except SyncAlreadyRunning:
+            held = True
+        read = [(folder, uid, flags) for folder, _, uid, flags in changes]
+        told.append((threading.current_thread().name, read, held, len(events.of(FolderSynced))))
+
+    with watching(server.connect, tmp_path, flags_changed=hook) as (_, events):
+        events.wait_for(Watching)
+        server.add_message("INBOX", note(2))
+        events.wait_for(FolderSynced, 2)  # As it started, then the new mail.
+        assert told == []
+        with account_lock(tmp_path / LOCK_DIR, ACCOUNT):  # So that one sync reads both.
+            server.set_flags("INBOX", 1, {"\\Flagged"})
+            server.set_flags("INBOX", 2, {"\\Seen", "\\Answered"})
+        events.wait_for(FolderSynced, 3)
+    assert told == [
+        (
+            f"live:{ACCOUNT}",
+            [("INBOX", 1, {"\\Flagged"}), ("INBOX", 2, {"\\Answered", "\\Seen"})],
+            True,
+            2,
+        )
+    ]
+    assert [one.changed for one in events.of(FolderSynced)[2].result.folders] == [2]
 
 
 def test_a_sweep_is_refused_at_once_while_another_sync_holds_the_lock(

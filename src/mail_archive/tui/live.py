@@ -6,10 +6,14 @@
   :mod:`~mail_archive.tui.hangup`'s watch does, rather than on the event loop's pool of thread
   workers, so that however many accounts there are, the pool keeps its threads for jobs and
   opening mail (D6, #112). Each waits in ``IDLE`` on its account's background connection, and
-  syncs INBOX, or All Mail on Gmail, when the server reports a change. What a watcher reports
-  comes to the app as a :class:`LiveChanged` message, and a folder sync that changed mail
-  refreshes the screen through the app's refresh path (#29) at once, rather than at the next
-  poll.
+  syncs INBOX, or All Mail on Gmail, when the server reports a change. The flag changes a folder
+  sync reads, as one made in webmail, or the star a Gmail move into Starred leaves to the next
+  sync, rename their vault files then, on the watcher's thread, before it lets the account's
+  lock go, as the sync job renames a sweep's (:func:`~mail_archive.tui.syncing.rename_for_watcher`,
+  D2, #400); while another command holds the vault they are dropped, as the sync job's are. What
+  a watcher reports comes to the app as a :class:`LiveChanged` message, and a folder sync that
+  changed mail refreshes the screen through the app's refresh path (#29) at once, rather than
+  at the next poll.
 - **Periodic sync.** As the app starts, and then every ``sync_minutes`` of the config (5 by
   default), the app runs its sync job on every account, as ``ctrl+r`` does, but automatically;
   in a run that began with no accounts, every ``sync_minutes`` from when the first is added.
@@ -510,6 +514,11 @@ class LiveUpdates:
             partial(_post, app),
             no_password=NO_PASSWORD,  # Then it waits for a sync's login (#126).
             login_stop=stop,
+            # The flag changes each folder sync reads rename their vault files, as a sweep's
+            # do, before the watcher lets the account's lock go (#400).
+            flags_changed=partial(
+                syncing.rename_for_watcher, app.backends, app.config.vault, account.id
+            ),
             idle_seconds=self.idle_seconds,
             retry_seconds=self.retry_seconds,
             first_backoff=self.first_backoff,

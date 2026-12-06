@@ -762,17 +762,24 @@ each folder in an account:
    are threaded (below). Threading never fails a sync: should it fail, the rows wait for the
    next sync, and each shows as a conversation of its own meanwhile.
 8a. **Flags into the vault's names (#9).** A caller that asks, `flags_changed`, is told which
-   messages' flags the sync changed, before the next batch; the sync command and the TUI's sync
-   job then rename those copies' vault files, under the vault's lock, so the names follow the
-   server's flags (D2, §5.6). It costs one extra read of the rows per batch of flags, and
-   nothing for a caller that doesn't ask. While another command holds the vault the renames
-   wait for a later flag change, which the sync says in a warning; the files' bytes, and what
-   `vault.db` records of them, stay as they were either way.
+   messages' flags the sync changed, before the next batch; the sync command, the TUI's sync
+   job and each live-updates watcher (step 9, #400) then rename those copies' vault files, under
+   the vault's lock, so the names follow the server's flags (D2, §5.6). Each renames before it
+   lets the account's lock go, so no later sync, which can read a newer change of the same
+   message, renames first: a watcher on its own thread, through the hook the TUI hands it
+   (`rename_for_watcher()` in `tui/syncing.py`). It costs one extra read of the rows per batch
+   of flags, and nothing for a caller that doesn't ask. Once a sync has written a change into
+   the cache, no later sync finds it changed, so a rename it misses waits for a later flag
+   change of that message: while another command holds the vault, as an archive does for its
+   whole run and a write for its own, the renames are dropped, which the sync command says in a
+   warning and the TUI logs; `doctor` compares no name with its flags. The files' bytes, and
+   what `vault.db` records of them, stay as they were either way.
 9. **Live updates.** While the TUI is open, `core/live.py` watches each account on its
    background connection (§5.7) with `IDLE` (RFC 2177), in INBOX, or in All Mail on Gmail, where
    INBOX is a view of it. When the server reports a change there (`EXISTS`, `EXPUNGE`,
    `VANISHED` or `FETCH`), even one it reported during an earlier command, the watcher syncs that
-   folder alone, holding the account's lock, and waits again; it syncs the folder as it starts
+   folder alone, holding the account's lock, renames the vault files of the flag changes it read
+   before it lets the lock go (step 8a, #400), and waits again; it syncs the folder as it starts
    and after each reconnection, too, since `IDLE` never reports what the folder held when it was
    opened. After a sweep, it syncs the folder only if the `EXAMINE` that opens it again reports a
    UIDVALIDITY, UIDNEXT, EXISTS or HIGHESTMODSEQ other than the folder's row in the cache, so a

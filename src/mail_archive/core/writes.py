@@ -859,8 +859,10 @@ def _rename(
 ) -> tuple[Renamed, ...]:
     """Rename each copy's vault file so its letters match its flags (D2).
 
-    A file that can't be renamed is logged and left: the flags are the server's, and the next
-    sync or ``doctor`` says so. The write itself has happened already.
+    A file that can't be renamed is logged and left: the flags are the server's, and its name
+    waits for a later flag change of the message, since the next sync reads this one back as no
+    change, and ``doctor`` compares no name with its flags (#400). The write itself has happened
+    already.
 
     Args:
         vault: The vault, or None to rename nothing.

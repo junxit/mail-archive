@@ -24,8 +24,11 @@ then records which archived messages the server no longer has
 
 A flag change the sync found, such as one made in webmail, renames the vault file of the copy
 whose flags it is, under the vault's lock, so the name follows the server's flags (D2, #9). The
-bytes never change. While another command holds the vault the renames wait: a later flag change,
-or ``doctor``, says so.
+bytes never change. So do the flag changes each account's watcher reads (#400): the live updates
+hand it :func:`rename_for_watcher`, which renames as the sync does, on the watcher's thread,
+before it lets the account's lock go. While another command holds the vault the renames are
+logged and dropped: the name waits for a later flag change of that message, since no later sync
+finds this one changed, and ``doctor`` compares no name with its flags.
 
 Sync reads the server only through the read-only session (D9, invariant 7).
 """
@@ -279,6 +282,37 @@ def _rename_for_flags(
         return
     if renamed:
         logger.info("renamed %d of %s's vault files for their flags", len(renamed), account)
+
+
+def rename_for_watcher(
+    backends: Backends, vault_root: Path, account: str, changes: Sequence[FlagChange]
+) -> None:
+    """Rename the vault files of the copies whose flags a watcher's folder sync found changed,
+    as :func:`sync` renames those its sweep finds (D2, #400): what the live updates hand each
+    :class:`~mail_archive.core.live.AccountWatcher` as ``flags_changed``.
+
+    The watcher calls it on its own thread (D6), still holding the account's sync lock, so that
+    no later sync, which can read a newer change, renames first. It reads through a connection
+    to the cache of its own, closed after, rather than the watcher's, which lasts as long as
+    the app: attaching the vault leaves a connection's page cache large
+    (:func:`~mail_archive.core.state.attach_vault`). While another command holds the vault,
+    the renames are logged and dropped, as the sync's are, and nothing waits for its lock.
+
+    Args:
+        backends: What the run works on.
+        vault_root: The vault's directory, from the config.
+        account: The account id.
+        changes: ``(folder, uidvalidity, uid, flags)`` for each message whose flags changed.
+    """
+    if not changes or not (vault_root / MARKER).is_file():
+        return
+    try:
+        cache = connect_database(backends.data_dir / CACHE_FILE, CACHE)
+    except (DatabaseError, sqlite3.Error) as error:
+        logger.warning("couldn't write %s's flags into its vault file names: %s", account, error)
+        return
+    with closing(cache):
+        _rename_for_flags(backends, vault_root, cache, account, changes)
 
 
 def _after_sweep(
