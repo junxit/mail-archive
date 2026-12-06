@@ -21,7 +21,9 @@ thread is running.
 CI's bench job runs them (``uv run pytest -m bench``).
 """
 
+import contextlib
 import gc
+import platform
 import statistics
 import time
 import tracemalloc
@@ -249,6 +251,72 @@ async def test_the_ui_threads_full_collections_take_and_walk_a_share_of_what_the
         )
     for line, held in walked:
         assert held, line
+
+
+#: TEMPORARY, for #274's evidence, reverted before its pull request is merged: the app with
+#: gc.freeze() made a no-op, in a process of its own, as gc_pauses runs it (#248's probe).
+LOST_FREEZE = (
+    "import gc, sys; gc.freeze = lambda: None; from tests.bench import gc_pauses;"
+    " sys.exit(gc_pauses.main(sys.argv[1:]))"
+)
+
+
+def cpu() -> str:
+    """TEMPORARY (#274): the runner's CPU, to tell CI's kinds of runner apart."""
+    with contextlib.suppress(OSError):
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            if line.startswith("model name"):
+                return line.partition(":")[2].strip()
+    return platform.machine()
+
+
+async def test_probe_what_a_lost_freeze_reads(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """TEMPORARY (#274): what the bounds read with the start's freeze lost, twice: the app
+    without gc.freeze() in the tuned run's place, then the untuned app, as the bench runs
+    them."""
+    for pair in range(2):
+        (tmp_path / f"lost{pair}").mkdir()
+        started = time.monotonic()
+        lost = await run_apart(
+            "-c", LOST_FREEZE, str(tmp_path / f"lost{pair}"), timeout=PROCESS_TIMEOUT
+        )
+        lost["ran"] = time.monotonic() - started
+        untuned = await timed_apart(tmp_path / f"untuned{pair}", "--untuned")
+        with capsys.disabled():
+            print(f"\n  probe {pair}, the start's freeze lost, on {cpu()}:")
+            for title, found in (("as before #115", untuned), ("lost", lost)):
+                pace = gc_pauses.reference_of(found).pace
+                print(f"    probe {pair}, {title}, ran {found['ran']:.1f} s:")
+                for line in gc_pauses.summary(found):
+                    print(f"      probe {pair}, {line}")
+                for each, among in (("#115's moments", TICKETS), ("all the moments", None)):
+                    print(
+                        f"      probe {pair}, scaled, the longest by {each} reads as"
+                        f" {longest(found, among)[0] / pace * 1000:.1f} ms"
+                    )
+            for each, among, bound in (
+                ("#115's moments", TICKETS, SHARE),
+                ("all the moments", None, READ_SHARE),
+                ("the read-through moments", ("read", "read, left"), READ_SHARE),
+            ):
+                (now, at), (before, then) = longest(lost, among), longest(untuned, among)
+                print(
+                    f"    probe {pair}, the longest by {each}: {now * 1000:.1f} ms ({at}),"
+                    f" {before * 1000:.1f} ms ({then}) before, {now / before:.2f} of it,"
+                    f" against {bound:.2f}"
+                )
+            for line, held in walks(lost, untuned):
+                print(f"    probe {pair}, {line} ({'held' if held else 'failed'})")
+            shares = ", ".join(
+                f"{name} {moment['objects'] / untuned['moments'][name]['objects']:.3f}"
+                for name, moment in lost["moments"].items()
+            )
+            print(
+                f"    probe {pair}, the objects' share at each moment: {shares},"
+                f" against {OBJECTS_SHARE:.2f}"
+            )
 
 
 async def test_memory_stays_flat_as_50_conversations_open_and_close(
