@@ -1,4 +1,4 @@
-- Fixed: a write logs in before it takes the vault's lock, so its wait for another login's answer no longer has other vault commands turned away as busy (#320)
+- Fixed: a write logs in before it holds the vault's lock, so its wait for another login's answer no longer has other vault commands turned away as busy (#320)
 - Fixed: an archive asks about each account's login before it takes the vault's lock, and lets the lock go to wait for a login that set off since it asked (#320)
 - Changed: an archive takes the vault's lock for each account in turn rather than once for them all, so another command can take it between two accounts (#320)
 - Fixed: a `#` whose login is refused as it logs in, rather than before, no longer leaves behind the empty vault it made (#320)

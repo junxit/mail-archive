@@ -9,11 +9,12 @@ or a changed password ends it. A refusal that a write's own login meets is recor
 once, as a sync's is, so the automatic syncs don't log in with that password either. No frame
 that a write's failed login keeps holds the password (D16).
 
-A write logs in before it opens the vault or takes its lock (#320): while it waits for another
-login's answer, a command that needs the vault, such as a restore from the vault bin, isn't
-turned away as busy; a refusal met as it logs in opens nothing, not even the vault a ``#``
-makes; and a vault found busy once its turn has come stops it, with its session logged out. The
-writable opener takes the password it is handed, and reads none of its own.
+A write logs in before it holds the vault's lock or makes the vault (#320): while it waits for
+another login's answer, a command that needs the vault, such as a restore from the vault bin,
+isn't turned away as busy; a refusal met as it logs in makes nothing, not even the vault a ``#``
+makes; a vault held as it starts stops it before its login, as before; and one taken once its
+turn has come stops it, with its session logged out. The writable opener takes the password it
+is handed, and reads none of its own.
 
 Each test builds a small demo of its own, and stands in for reading passwords and logging in,
 the writes' logins among them, with tests/tui/test_live.py's

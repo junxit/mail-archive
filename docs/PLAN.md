@@ -905,7 +905,7 @@ each folder in an account:
    status bar takes on the UI thread to ask which account is refused. Meanwhile keys answer, and
    the reader says "Fetching from the server…", as for any message the server sends. No such
    wait is under the vault's lock, so a command that needs the vault meanwhile isn't turned away
-   as busy (#320): a write logs in before it takes the lock, and an archive asks before it, and
+   as busy (#320): a write logs in before it holds the lock, and an archive asks before it, and
    its login under the lock doesn't wait, but has it let the lock go and wait (above). A login
    waits at most 30 seconds, as long as a login waits for its server, then fails as one the
    server didn't answer, without being sent. A watcher's own login stops as the watcher does, as
@@ -1449,7 +1449,7 @@ message from a label folder only removes the label, so the mail stays in All Mai
   wrong password goes once (§5.5, step 9, #156). That wait never holds the vault's lock:
   `vault_lock()` doesn't wait, so a command that finds the lock held is turned away as busy, and
   none is for a write or an archive waiting for another login's answer. A write logs in before
-  it takes the lock; an archive, which takes it for each account in turn, asks before it, and
+  it holds the lock; an archive, which takes it for each account in turn, asks before it, and
   logs in under it without waiting, letting it go to wait for a login that set off since it
   asked (§5.5, step 9, #320).
 - **The UI thread never touches the network or the disk.** Network and disk writes run in Textual

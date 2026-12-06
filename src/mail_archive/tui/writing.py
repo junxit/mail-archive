@@ -512,12 +512,12 @@ def _attempt(
 
     It asks first whether the account's login would be refused without being tried, as an
     archive does (#151), so that a refusal that stands opens nothing, not even the vault a
-    delete would make (#238). Then it logs in, through :func:`_log_in`, before it opens the
-    vault, makes it, or holds its lock (#320): so that the login's wait for its account's turn,
-    while another login of the account is on its way (#156), is never under the vault's lock,
-    which a command started meanwhile would find busy; and so that a refusal met as the login is
-    made makes nothing either. A job that holds the lock looks at it first (:func:`_free`), so
-    that a vault another command holds already stops it before its login, as it did before.
+    delete would make (#238). Then it logs in, through :func:`_log_in`, before it makes the
+    vault or holds its lock (#320): so that the login's wait for its account's turn, while
+    another login of the account is on its way (#156), is never under the vault's lock, which a
+    command started meanwhile would find busy; and so that a refusal met as the login is made
+    makes nothing either. A job that holds the lock looks at it first (:func:`_free`), so that a
+    vault another command holds already stops it before its login, as it did before.
     Then ``vault.db`` is attached to the header cache either way, so that the write can tell
     whether the vault holds a copy; only a job that may change the vault holds its lock and
     opens its own connection to it. A vault taken meanwhile stops the job once it has logged
