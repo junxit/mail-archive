@@ -48,12 +48,23 @@ tries again. So no wait for another login's answer holds the lock, which a comma
 meanwhile would find busy. With no vault yet, a delete logs in first, and makes the vault only
 once its login is answered, so a refusal met as it logs in makes nothing (#320).
 
+**The read mark and a vault held (#386).** The read mark that opening a message sets says
+nothing when it finds the vault's lock held, as a sync's step after its sweep holds it: its job
+changes nothing, tells the app (:class:`ReadMarkWaits`) and ends, so that no other write waits
+for it, and the app makes it again once the vault is free, as :func:`vault_free` finds it,
+while it is still wanted. It waits for the lock even for a message with no vault file: an
+archive under the lock may be writing that message's file, named for the flags its own fetch
+read, and a store made without the lock could land after that fetch, leaving the name without
+``S`` (D2).
+
 **The password.** The writable opener logs in with the password it is handed, which the run's
 refused logins read for the job, and has no way to read the account's own (#320).
 
 **Opening a message** sets ``\\Seen`` through :func:`flags` too, unless
 ``mark_read_on_open = false`` (D21): :func:`read_on_open` says whether to, so the app asks once
-and the job never runs for nothing.
+and the job never runs for nothing. The job sends nothing for a message that the header cache
+has read, or no longer has, by the time it runs: a read mark is wanted only while the message
+is unread, which matters most for one made late, once the vault was free (#386).
 
 Every error a job can expect becomes a notification with the reason, never a traceback. Server
 messages and folder names are untrusted text (D20), which the reporter draws on one line.
@@ -66,6 +77,8 @@ from contextlib import closing
 from dataclasses import dataclass
 from functools import partial
 from typing import Protocol
+
+from textual.message import Message
 
 from mail_archive.backends import Backends, WritableSessionOpener
 from mail_archive.config import Account, Config
@@ -97,7 +110,7 @@ from mail_archive.core.writes import (
 )
 from mail_archive.credentials import CredentialError
 from mail_archive.tui.text import one_line, subject
-from mail_archive.tui.work import Reporter
+from mail_archive.tui.work import Job, Reporter
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +119,15 @@ KIND = "write"
 
 #: What the status bar calls it.
 WORDS = "Changing mail on the server"
+
+#: How often the app looks at the vault, in seconds, for a read mark that waits for its lock
+#: while no job of the app's own runs, whose end looks itself (#386).
+MARK_TRY_SECONDS = 2.0
+
+#: How long a read mark waits for the vault's lock while no job of the app's own runs, in
+#: seconds: another command may keep it far longer, as an archive in another terminal does, and
+#: the app can't tell when that ends. The next opening of the message, or ``U``, marks it then.
+MARK_WAIT_SECONDS = 60.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,6 +251,53 @@ def read_on_open(config: Config, row: Row | None) -> bool:
     )
 
 
+class ReadMarkWaits(Message):
+    """The read mark that opening a message sets found the vault's lock held, as a sync's step
+    after its sweep, an archive or another command holds it, and changed nothing: the app makes
+    it again once the vault is free, while it is still wanted, rather than say so (#386).
+
+    Attributes:
+        job: The read mark's job, which ends next.
+    """
+
+    def __init__(self, job: Job) -> None:
+        """Make the message.
+
+        Args:
+            job: The read mark's job.
+        """
+        super().__init__()
+        self.job = job
+
+
+def vault_free(backends: Backends, config: Config) -> bool:
+    """Say whether the vault's lock is free now, for a read mark that waits for it (#386).
+
+    The lock is a lock file, so this runs on a thread worker, never the UI thread (D6). It takes
+    the lock and lets it go at once, as nothing else can tell, so that neither a write's job nor
+    the write slot waits on the lock while another job or command holds it.
+
+    Args:
+        backends: What the run works on.
+        config: The run's config.
+
+    Returns:
+        False while another job or command holds the lock. True otherwise: with no vault too,
+        which a flag change doesn't wait for, or one that can't be opened, which the read
+        mark's job then says, as ever.
+    """
+    if not _vault(config):
+        return True
+    try:
+        opened = open_vault(config.vault, check_mounts=backends.check_mounts)
+        with vault_lock(backends.data_dir / LOCK_DIR, opened):
+            return True
+    except VaultBusy:
+        return False
+    except VaultError, OSError:
+        return True
+
+
 # --- The jobs -----------------------------------------------------------------------------------
 
 
@@ -252,12 +321,22 @@ def flags(
         change: What to change.
         logins: How the run logs in: the app's, so that a password a server refused isn't
             sent again (#238).
-        quiet: Whether to say nothing when it worked, as opening a message does; nor when a
-            refused login stops it, which has been said.
+        quiet: Whether it is the read mark that opening a message sets (D21), which says
+            nothing when it worked; nor when a refused login stops it, which has been said; nor
+            when the vault's lock is held, which it tells the app instead
+            (:class:`ReadMarkWaits`), to be made again once the vault is free; and which sends
+            nothing for a message the header cache has read, or no longer has (#386).
     """
 
     def body(session: WritableSession, cache: sqlite3.Connection, held: _Held) -> None:
-        copy = _copy(cache, change)
+        try:
+            copy = _copy(cache, change)
+        except WriteRefused:
+            if quiet:  # The read mark, of a message the cache no longer has: not wanted (#386).
+                return
+            raise
+        if quiet and change.add <= copy.flags and not change.remove & copy.flags:
+            return  # The read mark, of a message the cache has read already (#386).
         done = writes.change_flags(
             session,
             cache,
@@ -281,6 +360,7 @@ def flags(
         vault=True,
         what="change it",
         quiet=quiet,
+        waits=quiet,
     )
 
 
@@ -457,6 +537,7 @@ def _run(
     what: str,
     create: bool = False,
     quiet: bool = False,
+    waits: bool = False,
 ) -> None:
     """Open what a write needs, run it, and turn every error it can expect into a note.
 
@@ -474,6 +555,9 @@ def _run(
         quiet: Whether to say nothing of a refused login, as the read mark that opening a
             message sets doesn't: the refusal's own notification said it, and the status bar
             names the account.
+        waits: Whether a vault whose lock another job or command holds has it wait rather than
+            say so, as the read mark does: it changes nothing, and tells the app
+            (:class:`ReadMarkWaits`), which makes it again once the vault is free (#386).
     """
     try:
         _attempt(backends, config, logins, account, body, vault=vault, create=create)
@@ -483,11 +567,14 @@ def _run(
         if not quiet:
             reporter.note(f"Can't {what}: {logins.problem(account.id)}", "error")
     except VaultBusy:
-        reporter.note(
-            f"Can't {what} yet: another mail-archive command is using the vault; try again "
-            "once it has finished",
-            "warning",
-        )
+        if waits:  # Turned away before its login: the app makes it again (#386).
+            reporter.post(ReadMarkWaits(reporter.job))
+        else:
+            reporter.note(
+                f"Can't {what} yet: another mail-archive command is using the vault; try "
+                "again once it has finished",
+                "warning",
+            )
     except (BinError, VaultError) as error:  # VaultGone too: a drive pulled meanwhile.
         reporter.note(f"Can't {what}: {error}", "error")
     except (ImapError, CredentialError) as error:
