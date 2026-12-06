@@ -38,8 +38,8 @@ replaced, whole, by the one written after it (below).
 **Records beside the files** (#130). ``vault.db`` can be lost, and ``rebuild-index`` makes it
 again from ``Maildir/`` alone, so each entry's row, with the removal records it made (below), is
 written beside its file too, as ``.bin/<id>/.entry.json`` (:data:`RECORD`): plain JSON, and no
-more than ``vault.db`` holds. :func:`rebuild` reads it to record the entry again under its old
-id, so that the bin lists, restores and purges the entry as before, its retention counted from
+more than ``vault.db`` holds. :func:`record_again` reads it to record the entry again under its
+old id, so that the bin lists, restores and purges the entry as before, its retention counted from
 when its file first came in. A record is written under a temporary name in the entry's
 directory, flushed to the disk, renamed over the one before, and the directory flushed
 (:func:`_write_record`), so a crash leaves it whole or absent, never part-written. A move into
@@ -710,9 +710,9 @@ def _new_entry(vault: Vault, vault_db: sqlite3.Connection, values: Mapping[str, 
     """Record a new entry, as moving, under an id whose directory isn't in ``.bin/``.
 
     AUTOINCREMENT gives no id twice, but a ``vault.db`` made again, as by ``rebuild-index``
-    after the old one was lost, starts again above the ids it recorded again (:func:`rebuild`),
-    while ``.bin/`` may hold directories of the old one's that it couldn't record: an id whose
-    directory is there is passed over.
+    after the old one was lost, starts again above the ids it recorded again
+    (:func:`record_again`), while ``.bin/`` may hold directories of the old one's that it
+    couldn't record: an id whose directory is there is passed over.
 
     Args:
         vault: The vault.
