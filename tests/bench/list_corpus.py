@@ -72,9 +72,11 @@ GMAIL_ACCOUNT = "personal"
 ALL_MAIL = "[Gmail]/All Mail"
 
 #: How many messages All Mail holds in the Gmail corpora, in the All scope: a fifth of the
-#: folder's, so that CI's bench job keeps about a minute in hand of its 20-minute limit on the
-#: slowest runners it has met (#230). A page walks an index by date, so it costs about the same
-#: at any size; a jump and a count read past every row before them, a fifth as many as there.
+#: folder's, rather than #230's 50,000, which would have run CI's bench job past what was then
+#: its limit on the slowest runners it had met. The owner chose a 30-minute limit over a bigger
+#: corpus, so that the job isn't cancelled on those runners as main's benches grow (#371). A
+#: page walks an index by date, so it costs about the same at any size; a jump and a count read
+#: past every row before them, a fifth as many as there.
 GMAIL_SIZE = 20_000
 
 #: Of every six archived messages, how many have left Gmail: in the Gmail corpus, one, as in the
