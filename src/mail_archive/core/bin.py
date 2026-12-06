@@ -225,6 +225,12 @@ _ENTRY_DIRECTORY = re.compile(r"[1-9][0-9]{0,18}")
 #: The largest id SQLite gives.
 _MAX_ID = 2**63 - 1
 
+#: How far after the moment an entry is recorded again its record may say it came in: a day,
+#: for a clock that ran ahead of this one, as another machine's the vault was used on may have.
+#: A removal date before 1970, which a clock can't give, or later than that, which a purge of
+#: the whole bin wouldn't take, nor bin list always show, records nothing (review of #393).
+_CLOCK_AHEAD = timedelta(days=1)
+
 #: A sha256, as an entry records it.
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
@@ -2114,7 +2120,9 @@ def _write_records(vault: Vault, vault_db: sqlite3.Connection) -> None:
             logger.warning("Vault bin entry %d's record wasn't written: %s", entry_id, error)
 
 
-def record_again(vault: Vault, vault_db: sqlite3.Connection) -> RecordedAgain:
+def record_again(
+    vault: Vault, vault_db: sqlite3.Connection, *, now: datetime | None = None
+) -> RecordedAgain:
     """Record again each entry whose row ``vault.db`` lacks, from the record beside its file.
 
     For ``rebuild-index``, once it has made a ``vault.db`` that was lost again from
@@ -2133,15 +2141,18 @@ def record_again(vault: Vault, vault_db: sqlite3.Connection) -> RecordedAgain:
 
     Rows ``vault.db`` has are left as they are. A directory whose record is missing, can't be
     read or says what no entry can, or whose file isn't where it says, records nothing, and is
-    named with why; so is ``.bin/`` when it can't be listed. ``doctor`` reports their files as
-    strays, and nothing deletes them. A directory that holds no file ``doctor`` would name, as
-    what a crash leaves of an entry restored or purged, beside its record, is passed over.
-    Nothing in the vault's files changes, and no file is deleted: ``vault.db`` alone changes,
-    in one transaction. The caller holds :func:`~mail_archive.core.vault.vault_lock`.
+    named with why; so is ``.bin/`` when it can't be listed. A record says what no entry can when
+    it says the entry came in before 1970, or more than a day after ``now`` (``_CLOCK_AHEAD``).
+    ``doctor`` reports their files as strays, and nothing deletes them. A directory that holds
+    no file ``doctor`` would name, as what a crash leaves of an entry restored or purged, beside
+    its record, is passed over. Nothing in the vault's files changes, and no file is deleted:
+    ``vault.db`` alone changes, in one transaction. The caller holds
+    :func:`~mail_archive.core.vault.vault_lock`.
 
     Args:
         vault: The vault.
         vault_db: ``vault.db``.
+        now: The time; the current time when None.
 
     Returns:
         What it recorded, and what it couldn't.
@@ -2167,12 +2178,13 @@ def record_again(vault: Vault, vault_db: sqlite3.Connection) -> RecordedAgain:
         name: kind.upper()
         for _, name, kind, *_ in vault_db.execute("PRAGMA table_info(messages)").fetchall()
     }
+    latest = int(((now or _now()) + _CLOCK_AHEAD).timestamp())
     made: set[int] = set()
     with transaction(vault_db):
         for entry_id in ids:
             where = f"{BIN}/{entry_id}"
             try:
-                values, removals = _recorded(vault, entry_id, columns)
+                values, removals = _recorded(vault, entry_id, columns, latest)
             except _Unrecorded as why:
                 report.unrecorded.append((where, str(why)))
                 continue
@@ -2192,7 +2204,7 @@ def record_again(vault: Vault, vault_db: sqlite3.Connection) -> RecordedAgain:
 
 
 def _recorded(
-    vault: Vault, entry_id: int, columns: Mapping[str, str]
+    vault: Vault, entry_id: int, columns: Mapping[str, str], latest: int
 ) -> tuple[dict[str, object] | None, list[dict[str, object]]]:
     """Read what an entry's directory says of it, to record it again.
 
@@ -2200,6 +2212,7 @@ def _recorded(
         vault: The vault.
         entry_id: The entry.
         columns: Each column of ``messages``, with its type, which its message must fit.
+        latest: The latest time its record may say it came in, in Unix seconds.
 
     Returns:
         Its row's values and its removal records; or no values when the directory holds no
@@ -2213,7 +2226,7 @@ def _recorded(
         if _holds_files(vault, entry_id):
             raise _Unrecorded("no record of its entry is beside its file")
         return None, []
-    values, removals = _from_record(record, entry_id, columns)
+    values, removals = _from_record(record, entry_id, columns, latest)
     parts = _parts(str(values["path"]))
     try:
         _check_levels(vault.root, (BIN, str(entry_id), *parts[:-1]))
@@ -2286,18 +2299,20 @@ def _whole(value: object) -> bool:
 
 
 def _from_record(
-    record: object, entry_id: int, columns: Mapping[str, str]
+    record: object, entry_id: int, columns: Mapping[str, str], latest: int
 ) -> tuple[dict[str, object], list[dict[str, object]]]:
     """Read an entry's row and its removal records from its record, each value one its row
     can hold, as :func:`_record_of` writes them; and its message's, each one its column of
     ``messages`` can hold, so that a restore puts the row back or refuses, as for any entry.
     Each text in it must be Unicode, as a file name and ``vault.db`` take it, and none of it
-    nested deeper than JSON writes back.
+    nested deeper than JSON writes back. When it came in must be from 1970 to ``latest``, so
+    that ``bin list`` shows it and a purge of the whole bin takes it (``_CLOCK_AHEAD``).
 
     Args:
         record: The record, as JSON gives it.
         entry_id: The id its directory names.
         columns: Each column of ``messages``, with its type.
+        latest: The latest time it may say it came in, in Unix seconds.
 
     Returns:
         The row's values, its message's as JSON takes them, and the removal records.
@@ -2329,6 +2344,8 @@ def _from_record(
         raise _Unrecorded(f"its record's {wrong} isn't one an entry can have")
     if record["id"] != entry_id:
         raise _Unrecorded(f"its record is entry {record['id']}'s")
+    if not 0 <= record["removed_at"] <= latest:
+        raise _Unrecorded("its record says it was removed before 1970, or more than a day from now")
     try:
         parts = _parts(record["path"])
     except BinError:

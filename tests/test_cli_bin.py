@@ -16,6 +16,7 @@ from mail_archive.core.imap import ImapSession
 from mail_archive.core.vault import BIN, DB_FILE, MAILDIR, open_vault
 from mail_archive.demo.fake_server import FakeImapServer
 from tests.core.test_bin import (
+    REMOVED_OUT_OF_RANGE,
     Crash,
     crash,
     cut_short,
@@ -863,7 +864,7 @@ def test_bin_restore_and_purge_take_entries_rebuild_index_recorded_again(
     assert main(["doctor"]) == 0
 
 
-@pytest.mark.parametrize("damage", ["garbled", "surrogate"])
+@pytest.mark.parametrize("damage", ["garbled", "surrogate", "removed-in-the-year-33658"])
 def test_rebuild_index_names_an_entry_whose_record_cant_be_read_and_doctor_its_file(
     damage: str, work: FakeImapServer, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -871,29 +872,34 @@ def test_rebuild_index_names_an_entry_whose_record_cant_be_read_and_doctor_its_f
     names it, says its files are kept, and exits 2; doctor names its file as one vault.db
     doesn't know, as before, and bin purge leaves it (acceptance criterion 4). So does one whose
     record holds a lone surrogate in its path, which JSON can say but no file name can hold,
-    rather than stopping with a traceback (review of #393)."""
+    rather than stopping with a traceback; and one whose removal date bin list couldn't show,
+    which bin list and doctor would stop on (review of #393)."""
     kept, lost = remove(timedelta(days=1), timedelta(days=1))
     record = vault_root() / BIN / str(lost.id) / vault_bin.RECORD
+    said = json.loads(record.read_bytes())
     if damage == "garbled":
         record.write_bytes(b"{not a record")
-    else:
-        said = json.loads(record.read_bytes())
+    elif damage == "surrogate":
         said["path"] = said["path"].replace("INBOX", f"IN{chr(0xD800)}BOX")
+        record.write_text(json.dumps(said))
+    else:
+        said["removed_at"] = 10**12
         record.write_text(json.dumps(said))
     lose_vault_db()
 
     assert main(["rebuild-index"]) == 2
 
     out = capsys.readouterr().out.splitlines()
-    why = (
-        "its record isn't JSON"
-        if damage == "garbled"
-        else "its record holds text that isn't Unicode"
-    )
+    why = {
+        "garbled": "its record isn't JSON",
+        "surrogate": "its record holds text that isn't Unicode",
+        "removed-in-the-year-33658": REMOVED_OUT_OF_RANGE,
+    }[damage]
     kept_so = "  not recorded in the vault bin, so its files are kept as they are"
     assert f"{kept_so}: {BIN}/{lost.id}: {why}" in out
     assert out[-1].startswith("Recorded 1 entry of the vault bin again, ")
     assert [each.id for each in held()] == [kept.id]
+    assert main(["bin", "list"]) == 0
     assert main(["doctor"]) == 2
     lines = capsys.readouterr().out.splitlines()
     assert f"  not in vault.db: {lost.location}" in lines

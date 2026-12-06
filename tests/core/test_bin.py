@@ -3505,6 +3505,11 @@ def lose(
         raise
 
 
+#: Why an entry whose record says it was removed when bin list couldn't show, or a purge of the
+#: whole bin wouldn't take for more than a day, isn't recorded again (review of #393).
+REMOVED_OUT_OF_RANGE = "its record says it was removed before 1970, or more than a day from now"
+
+
 def nesting_read_but_not_written() -> int | None:
     """A depth of JSON arrays nested in one another that json.loads reads, but json.dumps can't
     write back, on this platform: from the middle of the depths that differ so, if any do, as
@@ -3742,6 +3747,9 @@ def test_a_purge_once_vault_db_is_lost_counts_from_when_a_file_first_came_in(
         "surrogate-in-a-removal",
         "surrogate-in-its-message",
         "nested-past-writing",
+        "removed-in-the-year-33658",
+        "removed-before-1970",
+        "removed-two-days-from-now",
         "another-entrys",
         "gone",
         "unreadable",
@@ -3754,10 +3762,12 @@ def test_doctor_names_no_entry_recorded_again_but_one_whose_record_cant_be_read(
     record isn't JSON, or is nested deeper than the JSON reader goes, whose message has a value
     its row can't hold, which a restore would fail on, that holds a lone surrogate, which JSON
     can say but no file name or vault.db can hold, in its path, a removal record or its message,
-    or a note nested deeper than JSON writes back, though it reads it (review of #393), is
-    another entry's, can't be read, or isn't there, as an earlier release's, isn't recorded, and
-    is named with why; check() reports its file as a stray, as before. A purge of the whole bin
-    leaves it, and the next entry passes its id over (acceptance criterion 4)."""
+    or a note nested deeper than JSON writes back, though it reads it, whose removal date is one
+    bin list couldn't show, or a purge of the whole bin wouldn't take for more than a day
+    (review of #393), is another entry's, can't be read, or isn't there, as an earlier
+    release's, isn't recorded, and is named with why; check() reports its file as a stray, as
+    before. A purge of the whole bin leaves it, and the next entry passes its id over
+    (acceptance criterion 4)."""
     first, second, _ = message_rows(vault_db)
     kept = vault_bin.remove(vault, vault_db, first, now=NOW)
     lost = vault_bin.remove(vault, vault_db, second, now=NOW)
@@ -3785,6 +3795,13 @@ def test_doctor_names_no_entry_recorded_again_but_one_whose_record_cant_be_read(
             pytest.skip("this platform's JSON writes back all it reads")
         text = json.dumps({**said, "note": {"x": 0}})
         path.write_text(text.replace('{"x": 0}', '{"x": ' + "[" * depth + "]" * depth + "}"))
+    elif record.startswith("removed"):
+        said["removed_at"] = {
+            "removed-in-the-year-33658": 10**12,
+            "removed-before-1970": -1,
+            "removed-two-days-from-now": int((datetime.now(UTC) + timedelta(days=2)).timestamp()),
+        }[record]
+        path.write_text(json.dumps(said))
     elif record == "another-entrys":
         path.write_bytes((vault.root / BIN / str(kept.id) / vault_bin.RECORD).read_bytes())
     elif record == "gone":
@@ -3806,6 +3823,9 @@ def test_doctor_names_no_entry_recorded_again_but_one_whose_record_cant_be_read(
             "surrogate-in-a-removal": "its record holds text that isn't Unicode",
             "surrogate-in-its-message": "its record holds text that isn't Unicode",
             "nested-past-writing": "its record is nested deeper than it can be written back",
+            "removed-in-the-year-33658": REMOVED_OUT_OF_RANGE,
+            "removed-before-1970": REMOVED_OUT_OF_RANGE,
+            "removed-two-days-from-now": REMOVED_OUT_OF_RANGE,
             "another-entrys": f"its record is entry {kept.id}'s",
             "gone": "no record of its entry is beside its file",
             "unreadable": f"its record can't be read: {os.strerror(errno.EACCES)}",
@@ -3818,6 +3838,23 @@ def test_doctor_names_no_entry_recorded_again_but_one_whose_record_cant_be_read(
         assert vault_bin.purge(vault, rebuilt, older_than=timedelta(0)).purged == report.recorded
         assert (vault.root / lost.location).read_bytes() == data
         assert vault_bin.remove(vault, rebuilt, message_rows(rebuilt)[0]).id == lost.id + 1
+
+
+@pytest.mark.parametrize("ahead", [timedelta(0), timedelta(hours=23)])
+def test_a_removal_date_from_a_clock_that_ran_ahead_by_up_to_a_day_is_taken(
+    ahead: timedelta, archived: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A removal date up to a day after the moment rebuild-index records the entry again, as
+    another machine whose clock ran ahead may have written, is taken as it is: the entry is
+    recorded again, purged by it like any other (review of #393)."""
+    now = datetime.now(UTC)
+    entry = vault_bin.remove(vault, vault_db, message_rows(vault_db)[0], now=now + ahead)
+
+    rebuilt, report = lose(vault, vault_db)
+
+    with contextlib.closing(rebuilt):
+        assert report.recorded == [recorded_again(entry, rebuilt)]
+        assert report.recorded[0].removed_at == int((now + ahead).timestamp())
 
 
 @pytest.mark.parametrize("linked", ["directory", "file"])
