@@ -344,7 +344,7 @@ async def test_right_shows_every_message_and_x_and_e_never_take_one_that_doesnt_
         assert [each.matches if each else None for each in members] == [
             number in TOBIAS for number in range(TOTAL)
         ]
-        muted = messages.get_component_rich_style("message-list--muted", partial=True)
+        muted = messages.get_visual_style("message-list--muted").rich_style  # As drawn (#398).
         assert drawn(messages, 1, "Dana Ortiz").color == muted.color  # Message 0: no match.
         assert drawn(messages, 3, "Tobias Klein").color != muted.color  # Message 2: a match.
 

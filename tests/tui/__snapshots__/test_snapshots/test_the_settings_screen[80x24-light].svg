@@ -51,7 +51,7 @@
 .terminal-r17 { fill: #beb1e9;font-weight: bold }
 .terminal-r18 { fill: #a0bae4 }
 .terminal-r19 { fill: #9cc3af }
-.terminal-r20 { fill: #f9f9fc }
+.terminal-r20 { fill: #bababe }
 .terminal-r21 { fill: #9f9ea2 }
 .terminal-r22 { fill: #d1b796 }
     </style>

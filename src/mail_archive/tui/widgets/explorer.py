@@ -57,7 +57,7 @@ from mail_archive.core.listing import Listed, Matching, Scope, Unified
 from mail_archive.tui.data import MailData
 from mail_archive.tui.keys import KeyTable, display
 from mail_archive.tui.text import fit, one_line
-from mail_archive.tui.theme import UNICODE, Glyphs, color
+from mail_archive.tui.theme import UNICODE, Glyphs, color, text_style
 from mail_archive.tui.widgets.body import CLOSED, OPEN
 
 #: What each mode is called in the bar.
@@ -379,6 +379,7 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
         self._announced: Group | None = None
         # The group show() put the cursor on, and whether to open it, until it is shown.
         self._pending: tuple[tuple[str, ...], bool] | None = None
+        self._texts: dict[str, Style] = {}  # The text classes' styles worked out, by name.
 
     # --- What it shows ----------------------------------------------------------------------
 
@@ -1004,6 +1005,22 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
         """A component class's style, by its name after ``explorer-tree--``."""
         return self.get_component_rich_style(f"explorer-tree--{name}", partial=True)
 
+    def _text(self, name: str) -> Style:
+        """A text class's style, ``muted``, in its color worked out against the tree's background
+        (#398): once for each change of the styles, such as the theme's, rather than for each
+        segment. Textual restyles the component classes for a change of focus without calling
+        :meth:`notify_style_update`, so the class may have no ``:focus`` rule."""
+        style = self._texts.get(name)
+        if style is None:
+            style = self._texts[name] = text_style(self, f"explorer-tree--{name}")
+        return style
+
+    def notify_style_update(self) -> None:
+        """Forget the text classes' styles worked out, as when the theme changes, so that the
+        next line drawn works them out again."""
+        super().notify_style_update()
+        self._texts.clear()
+
     def render_line(self, y: int) -> Strip:
         """Draw one line of the view.
 
@@ -1019,7 +1036,7 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
         if not self._lines:
             if line == 0 and self.note:
                 text = fit(f" {self.note}", width)
-                return Strip([Segment(text, base + self._style("muted"))]).crop_extend(
+                return Strip([Segment(text, base + self._text("muted"))]).crop_extend(
                     0, width, base
                 )
             return Strip.blank(width, base)
@@ -1034,6 +1051,10 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
             if chosen:
                 base = base + self._style("selected")
             mark = self.glyphs.selected if chosen else " "
+        # The cursor's and the selection's backgrounds are drawn in their classes' full colors,
+        # on which the muted color worked out against the tree's background barely reads: there
+        # it keeps the plain partial style's, which does (#398).
+        faint = self._style("muted") if line == self.cursor or chosen else self._text("muted")
         fold = OPEN if group.path in self._expanded else CLOSED
         if group.path in self._loading and group.path not in self._expanded:
             fold = "…"
@@ -1046,17 +1067,17 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
             name, shade = owner
             longest = max(cell_len(each) for each, _ in self.accounts.values())
             tag = fit(f"  {name}", min(longest + 2, max(0, room // 3)))
-            tag_style = base + (Style(color=shade) if shade else self._style("muted"))
+            tag_style = base + (Style(color=shade) if shade else faint)
         label = fit(label_of(group), max(0, room - cell_len(tag)))
         used = cell_len(lead) + cell_len(label) + cell_len(tag) + cell_len(counts)
         gap = max(1, width - 1 - used)
         segments = [
             Segment(mark, base + self._style("mark")),
-            Segment(lead, base + self._style("muted")),
+            Segment(lead, base + faint),
             Segment(label, base),
             Segment(tag, tag_style),
             Segment(" " * gap, base),
-            Segment(counts, base + self._style("muted")),
+            Segment(counts, base + faint),
         ]
         return Strip(segments).crop_extend(0, width, base)
 
