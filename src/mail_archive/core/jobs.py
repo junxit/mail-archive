@@ -158,7 +158,7 @@ BATCH_BYTES = 32 * 2**20
 #: INBOX items, 9,800 of a folder whose name has 46 characters, or 10,100 of Gmail's with three
 #: labels before it spilled, though 3,700 with twelve labels each: so readers wait only while a
 #: batch commits, but for rows that long, which keep them out from their spill to that commit.
-#: On CI's runners a batch commits in about 2 ms; on a Mac, each commit's F_FULLFSYNC can take
+#: On CI's runners a batch commits in 1 to 6 ms; on a Mac, each commit's F_FULLFSYNC can take
 #: tens of milliseconds.
 JOURNAL_BATCH = 5_000
 

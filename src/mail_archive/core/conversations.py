@@ -134,8 +134,9 @@ MAX_REFERENCES = 100
 #: :func:`update`'s transactions threads (#241): as many as a sync's batch of new header rows
 #: (``sync.DEFAULT_BATCH_SIZE``). Threaded a folder at a time, the lock bench's sync of 50,000
 #: messages held ``cache.db``'s write lock 1.4 to 1.7 s at the longest on CI's runners; a batch
-#: at a time, 18 ms at the median and 53 ms at p95. On a Mac a folder of 100,000 held it 16.9 s
-#: in one transaction, and 59 ms at the longest a batch at a time, 4.1 s of threading in all.
+#: at a time, 18 to 22 ms at the median and 96 ms at the longest. On a Mac a folder of 100,000
+#: held it 16.9 s in one transaction, and 59 ms at the longest a batch at a time, 4.1 s of
+#: threading in all.
 THREAD_BATCH = 500
 
 #: One ``<...>`` of a References or In-Reply-To field.
