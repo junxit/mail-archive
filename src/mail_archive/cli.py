@@ -913,32 +913,32 @@ def open_session(account: Account, *, password: str | None = None) -> ImapSessio
     return connect(account.host, account.port, tls=account.tls, login=login)
 
 
-def open_writable_session(account: Account, *, password: str | None = None) -> WritableSession:
+def open_writable_session(account: Account, *, password: str) -> WritableSession:
     """Log in to an account's IMAP server with the writes the TUI's actions need (#9): the
     writable session factory of a run that isn't a demo
     (:attr:`~mail_archive.backends.Backends.open_writable_session`).
 
     It is a factory of its own, apart from :func:`open_session`, so sync and archive can't open
-    a session that writes (docs/decisions.md, D9). The password, fetched for the login or
-    given, isn't kept.
+    a session that writes (docs/decisions.md, D9). It logs in with the password it is given,
+    and reads none of its own (#320), so that a write logs in only with the one the run's
+    refused logins read for it (#238). The password isn't kept.
 
     Args:
         account: The account.
-        password: The password to log in with, as the TUI's writes give the one the run's
-            refused logins read for them (#238); None to fetch the account's own.
+        password: The password to log in with: the TUI's writes give the one the run's refused
+            logins read for them (#238).
 
     Returns:
         The session. Use it in a ``with`` block, which logs out at the end.
 
     Raises:
-        CredentialError: If the password can't be had.
         ImapError: If the server can't be reached, its certificate doesn't verify, or it
             refuses the login.
     """
     # Imported here, so that commands that never connect don't pay for loading IMAPClient.
     from mail_archive.core.imap_adapter import PasswordLogin, connect_writable
 
-    login = PasswordLogin(account.username, get_password(account) if password is None else password)
+    login = PasswordLogin(account.username, password)
     del password  # Keep it out of tracebacks that show local variables.
     return connect_writable(account.host, account.port, tls=account.tls, login=login)
 

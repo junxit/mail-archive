@@ -28,6 +28,9 @@ login of the account on its way, so that the refusal it brings answers the quest
 
 A watcher whose logins the server fails only for now logs in again on its own, each try reading
 the password once, and nothing is recorded (#326).
+
+A login asked not to wait, as a write's or an archive's under the vault's lock is, raises
+LoginInFlight at once while another login of the account is on its way, sending nothing (#320).
 """
 
 import base64
@@ -69,6 +72,7 @@ from mail_archive.core.logins import (
     REREAD_AFTER,
     STOPPED,
     UNSENT_BEFORE,
+    LoginInFlight,
     LoginRefused,
     LoginStop,
     Refusal,
@@ -1106,6 +1110,77 @@ def test_asking_waits_for_a_login_that_hangs_no_longer_than_a_login_would() -> N
         with hung.result(10):
             pass
     assert server.logins == [TAKEN]
+
+
+# --- A login that doesn't wait (#320) ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("password", [TAKEN, REFUSED], ids=["taken", "refused"])
+def test_a_login_that_doesnt_wait_raises_at_once_while_another_is_on_its_way(
+    password: str,
+) -> None:
+    """While a login of the account is held at the server, one asked not to wait for its turn,
+    as an archive's under the vault's lock is, raises LoginInFlight at once, with the same
+    password or another: it never waits on the turns' condition, sends nothing, records nothing,
+    and leaves the turn to the held login, which is answered as ever. Asking then waits for that
+    answer, as the archive does once it has let the lock go, and answers from it; and with no
+    login on its way, one that doesn't wait logs in as any login does, here with a changed
+    password once the refused one's read no longer stands (#152, #320)."""
+    changes: list[Refusal] = []
+    clock = Clock()
+    refused, server = RefusedLogins(changes.append, clock=clock), Server()
+    turns = watched(refused)
+    server.gate = threading.Event()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            held = pool.submit(refused.log_in, "work", reading(password), server.open_session)
+            assert server.reached.wait(10)
+            began = time.monotonic()
+            with pytest.raises(LoginInFlight) as error:
+                refused.log_in("work", reading(password), server.open_session, waits=False)
+            took = time.monotonic() - began
+            assert took < 1, f"held {took:.1f} s by the login on its way"
+            assert not turns.waiting.is_set(), "the login that doesn't wait waited"
+            assert server.logins == [password] and "work" in refused._turns
+            asked = pool.submit(refused.refuses, "work", reading(password))
+            assert turns.waiting.wait(10), "asking didn't wait for the login on its way"
+        finally:
+            server.gate.set()
+        if password == REFUSED:
+            assert refusal_of(held).tried
+        else:
+            with held.result(10):
+                pass
+        assert asked.result(10) is (password == REFUSED)
+    assert isinstance(error.value, ImapConnectionError) and "wasn't sent" in str(error.value)
+    assert server.logins == [password] and refused._turns == {}
+    assert changes == ([Refusal("work", REASON)] if password == REFUSED else [])
+    clock.advance(REREAD_AFTER)
+    with refused.log_in("work", reading(TAKEN), server.open_session, waits=False):
+        pass
+    assert server.logins == [password, TAKEN] and refused._turns == {}
+
+
+def test_no_frame_of_a_login_that_didnt_wait_holds_the_password() -> None:
+    """A login that didn't wait for its turn leaves the password, and its digest, in no frame
+    that its traceback keeps, and chains no other error (#320, D16)."""
+    refused, server = RefusedLogins(), Server()
+    server.gate = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            held = pool.submit(refused.log_in, "work", reading(REFUSED), server.open_session)
+            assert server.reached.wait(10)
+            with pytest.raises(LoginInFlight) as error:
+                refused.log_in("work", reading(REFUSED), server.open_session, waits=False)
+        finally:
+            server.gate.set()
+        assert refusal_of(held).tried
+    assert error.value.__cause__ is None and error.value.__context__ is None
+    kept = [one for one in frames(error.value) if one.f_code.co_name in ("log_in", "_take_turn")]
+    assert [one.f_code.co_name for one in kept] == ["log_in", "_take_turn"]
+    shown = candidates(refused, REFUSED)
+    for value in [value for frame in kept for value in frame.f_locals.values()]:
+        assert not any(text in repr(value) for text in shown), repr(value)
 
 
 # --- One read while refused (#152) ---------------------------------------------------------------

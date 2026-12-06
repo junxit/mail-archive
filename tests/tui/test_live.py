@@ -424,10 +424,9 @@ class Logins:
         self._log_in(account, password, writable=False)
         return self.demo.servers[account.id].connect()
 
-    def open_writable_session(
-        self, account: Account, *, password: str | None = None
-    ) -> WritableSession:
-        """Log in to change mail, as :meth:`open_session` logs in, or refuse it (#238)."""
+    def open_writable_session(self, account: Account, *, password: str) -> WritableSession:
+        """Log in to change mail with the password given, as :meth:`open_session` logs in, or
+        refuse it (#238): never the account's own, which it has no way to read (#320)."""
         self._log_in(account, password, writable=True)
         return self.demo.servers[account.id].connect_writable()
 

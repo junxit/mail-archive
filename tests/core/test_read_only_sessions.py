@@ -1073,8 +1073,8 @@ STARTS = [
     pytest.param(
         """
         from mail_archive.core.sync import sync_account
-        def run(backends, account, cache):
-            with backends.open_writable_session(account) as session:
+        def run(backends, account, cache, password):
+            with backends.open_writable_session(account, password=password) as session:
                 sync_account(session, cache, account.id)
         """,
         [(5, "argument", "open_writable_session")],
@@ -1084,8 +1084,8 @@ STARTS = [
         """
         from functools import partial
         from mail_archive.core.sync import sync_account
-        def run(app, backends, account, cache):
-            session = backends.open_writable_session(account)
+        def run(app, backends, account, cache, password):
+            session = backends.open_writable_session(account, password=password)
             app.run_worker(partial(sync_account, session, cache, account.id), thread=True)
         """,
         [(6, "argument", "open_writable_session")],
@@ -1094,8 +1094,8 @@ STARTS = [
     pytest.param(
         """
         from mail_archive.core.sync import sync_account as sweep
-        def run(backends, account, cache):
-            sweep(backends.open_writable_session(account), cache, account.id)
+        def run(backends, account, cache, password):
+            sweep(backends.open_writable_session(account, password=password), cache, account.id)
         """,
         [(4, "argument", "open_writable_session")],
         id="under-another-name",
@@ -1164,9 +1164,9 @@ STARTS = [
     ),
     pytest.param(
         """
-        def sweep(watcher, backends, account):
-            with watcher.lend(lambda: backends.open_writable_session(account)) as session:
-                return session
+        def sweep(watcher, backends, account, password):
+            with watcher.lend(lambda: backends.open_writable_session(account, password=password)):
+                return None
         """,
         [(3, "argument", "open_writable_session")],
         id="a-sweep-that-logs-in-to-write",
@@ -1247,10 +1247,11 @@ def test_the_adapters_classes_are_apart() -> None:
 def test_the_demos_session_factories_are_apart(demo_mailbox: DemoMailbox) -> None:
     """A demo run hands out the same two factories, so what holds for a real run holds here."""
     backends = demo_mailbox.backends
-    account = next(iter(demo_mailbox.servers))
-    with backends.open_session(_account(demo_mailbox, account)) as session:
+    account = _account(demo_mailbox, next(iter(demo_mailbox.servers)))
+    with backends.open_session(account) as session:
         assert not isinstance(session, WritableSession)
-    with backends.open_writable_session(_account(demo_mailbox, account)) as writer:
+    password = backends.read_password(account)  # Handed to it, as the TUI's writes hand it (#320).
+    with backends.open_writable_session(account, password=password) as writer:
         assert isinstance(writer, WritableSession)
 
 
@@ -1635,7 +1636,7 @@ def _check_backends(
         with run.open_session(account) as session:
             _assert_read_only(session)
             refuse_writable(session, "sync")
-        with run.open_writable_session(account) as writer:
+        with run.open_writable_session(account, password=PASSWORD) as writer:  # Handed (#320).
             assert isinstance(writer, WritableSession)
 
 

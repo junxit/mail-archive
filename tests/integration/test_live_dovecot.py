@@ -66,10 +66,8 @@ def app_on(dovecot: DovecotContractServer, root: Path) -> MailArchiveApp:
     def connect(account: Account, *, password: str | None = None) -> ImapSession:
         return open_session(dovecot.user, password=PASSWORD if password is None else password)
 
-    def connect_writable(account: Account, *, password: str | None = None) -> WritableSession:
-        return open_writable_session(
-            dovecot.user, password=PASSWORD if password is None else password
-        )
+    def connect_writable(account: Account, *, password: str) -> WritableSession:
+        return open_writable_session(dovecot.user, password=password)  # Never its own (#320).
 
     backends = Backends(
         config_path=root / "config.toml",

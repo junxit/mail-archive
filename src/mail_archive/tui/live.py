@@ -69,21 +69,25 @@
   without a login and with nothing written, and the archive's own note says which key tries the
   account again. Asked while a login of the account is on its way, as the watcher's is as the
   app starts, it waits for that login's answer first, so a refusal it brings counts too (#239).
+  It asks before it takes the vault's lock, and its login, made under the lock, doesn't wait
+  for the account's turn: the archive lets the lock go to wait (#320).
 - **The writes' logins (#238)** go through it too: ``U``, ``s``, ``m``, ``#``, ``u`` and the
   read mark on opening. Each job logs in through :attr:`Logins.refused` itself, with an opener
   that :mod:`~mail_archive.tui.writing` names, since this module names nothing that writes
-  (#178). It asks first, as an archive does, and opens nothing while a refusal stands; its note
-  says why in :meth:`Logins.problem`'s words, and a refusal of its login is recorded, and said,
-  as a sync's is.
+  (#178). It asks first, as an archive does, and opens nothing while a refusal stands; it logs
+  in before it opens the vault or takes its lock (#320); its note says why in
+  :meth:`Logins.problem`'s words, and a refusal of its login is recorded, and said, as a sync's
+  is.
 - **One login at a time (#156).** Through it, one login per account goes to its server at a
   time, whoever makes it, a write too. One begun meanwhile waits for that one's answer, a
   watcher's on its own thread and the others on their thread workers, never on the UI thread,
   and takes a refusal of the same password for its own: so the reader's login and a watcher's,
   begun at once as the app starts, send a wrong password once. Meanwhile the reader says it is
-  fetching the message from the server, and keys answer. A watcher's own login stops as the
-  watcher does, as the app ends: a wait for its turn ends at once, and one not yet sent isn't
-  (#239). A login already sent, or one that the reader or a job waits to send, is still waited
-  for as the app ends, up to 30 seconds.
+  fetching the message from the server, and keys answer; and no wait holds the vault's lock, so
+  a command that needs the vault isn't turned away as busy (#320). A watcher's own login stops
+  as the watcher does, as the app ends: a wait for its turn ends at once, and one not yet sent
+  isn't (#239). A login already sent, or one that the reader or a job waits to send, is still
+  waited for as the app ends, up to 30 seconds.
 - **A server that can't check logins just now (#154)**, as it fails a login with RFC 5530's
   ``[UNAVAILABLE]``, hasn't refused it: nothing is recorded (D16), and the syncs on their own go
   on trying, as does the account's watcher, after a wait that grows from half a minute to five
@@ -259,7 +263,12 @@ class Logins:
         self.refused = RefusedLogins(partial(_post, app), no_password=NO_PASSWORD)
 
     def log_in(
-        self, account: Account, *, again: bool = False, stop: LoginStop | None = None
+        self,
+        account: Account,
+        *,
+        again: bool = False,
+        stop: LoginStop | None = None,
+        waits: bool = True,
     ) -> ImapSession:
         """Log in to an account's server, read-only, on the caller's thread, never the UI's
         (D6): unless the server refused the same password before, and this doesn't try again.
@@ -274,12 +283,17 @@ class Logins:
             again: Try even the password the server refused, as ``ctrl+r``'s sync does.
             stop: Stops the login unless it has been sent, as a watcher's own is stopped as the
                 app ends (#239).
+            waits: Wait for the account's turn while another login of it is on its way, as
+                every login does but an archive's, which it makes under the vault's lock: False
+                raises :class:`~mail_archive.core.logins.LoginInFlight` then, having sent
+                nothing, so that the archive waits with the lock let go (#320).
 
         Returns:
             The session.
 
         Raises:
             LoginRefused: If the server refuses the login, now or before, as said then.
+            LoginInFlight: If it doesn't wait, and another login of the account is on its way.
             Exception: Whatever else reading the password, or logging in, raises; unless
                 ``again``, a ``CredentialError`` that a read in the last half-minute raised,
                 again, with nothing read (#236).
@@ -291,6 +305,7 @@ class Logins:
             partial(_open_with, backends.open_session, account),
             again=again,
             stop=stop,
+            waits=waits,
         )
         live = self._app.live
         if live is not None:  # A run without live updates has no watcher to tell.

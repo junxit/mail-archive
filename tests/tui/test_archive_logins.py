@@ -11,12 +11,16 @@ next ``e`` archives. Once a password that couldn't be had is back, the archive's
 ends the wait of the account's watcher, which logs in on its own and watches again (#221). An
 ``e`` begun while a login of the account is on its way waits for its answer before it journals
 anything, so that a refusal it brings leaves the account out with nothing written too (#239).
+It waits without the vault's lock (#320): it asks before it takes the lock, and its login, made
+under the lock, doesn't wait for one that set off since it asked, but lets the lock go to wait,
+so that a command that needs the vault meanwhile isn't turned away as busy.
 
 Each test builds a small demo of its own, and stands in for reading passwords and logging in
 with tests/tui/test_live.py's :class:`~tests.tui.test_live.Logins`, which counts the logins, or
 with :class:`StandIn` where the archive runs without an app.
 """
 
+import asyncio
 import logging
 import threading
 from contextlib import closing
@@ -61,7 +65,15 @@ from tests.tui.test_live import (
     until,
 )
 from tests.tui.test_live import refused as work_refused
-from tests.tui.test_reader_logins import WORK_PROBLEM, in_folder, left_in, listed, open_row
+from tests.tui.test_reader_logins import (
+    WORK_PROBLEM,
+    Gate,
+    in_folder,
+    left_in,
+    listed,
+    open_row,
+)
+from tests.tui.test_write_logins import after_asking, binned, restore, set_off
 
 #: What the archive says of work's INBOX while work's login is refused: its own opening, then
 #: the words the reader uses for the same refusal, and no word of the server's.
@@ -267,6 +279,62 @@ async def test_an_archive_begun_while_a_refused_login_is_on_its_way_journals_not
         assert refusals(app) == [WORK_REFUSED]
 
 
+@pytest.mark.parametrize("when", ["before e", "after e asked"])
+async def test_while_an_archive_waits_for_a_login_on_its_way_the_vault_is_free(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    """While a login of work's is held at its server, e on work's INBOX waits for its answer
+    without the vault's lock: a restore from the vault bin begun meanwhile, a command that needs
+    the vault, isn't turned away as busy. So whether that login set off before e, as the
+    watcher's does as the app starts, so that e's question waits for it (#239); or just after e
+    asked, as a watcher's reconnection may, so that e's login, made under the lock once the
+    messages are journaled, finds it on its way, and e lets the lock go and asks again, which
+    waits. Once that login has its answer, e archives work's INBOX, in the one job it journaled,
+    which the second try resumes; and e's own login goes once (#320)."""
+    item = binned(demo)
+    logins, gate = Logins(demo), Gate()
+    logins.hold = gate.hold
+    app = app_on(demo, backends=logins.backends())
+    turns = watched(app.logins.refused)
+    asking: list[int] = []
+    ask = LiveLogins.refuses
+
+    def asked(self: LiveLogins, account: Account) -> bool:  # Whose question, so as to see it wait.
+        asking.append(threading.get_ident())
+        return ask(self, account)
+
+    monkeypatch.setattr(LiveLogins, "refuses", asked)
+    held: list[threading.Thread] = []
+    if when == "after e asked":
+        after_asking(monkeypatch, lambda: held.append(set_off(app, gate)))
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        rows = len(vault_rows(demo, "work"))
+        await to_folder(pilot, app, "work", "INBOX")
+        before, tried = archive_jobs(demo, "work"), len(logins.tried("work"))
+        try:
+            if when == "before e":
+                held.append(set_off(app, gate))
+            await pilot.press("e")
+            # Less than the gate's own 30 seconds, so that a failure lets the held login go first.
+            await until(
+                lambda: bool(asking) and asking[0] in turns.waiters,
+                "e waiting for the held login's answer",
+                seconds=20,
+            )
+            said = await asyncio.to_thread(restore, app, item)
+            assert said and said[0][0].startswith("Back in your vault:"), said
+        finally:
+            gate.opened.set()
+        await until(lambda: not held[0].is_alive(), "the held login")
+        noted = await archive_ended(pilot, app)
+        assert [one for one in noted if one.startswith("Archived ") and "INBOX · Work" in one]
+        assert logins.tried("work")[tried:] == [TAKEN, TAKEN]  # The held login's, then e's.
+    jobs = archive_jobs(demo, "work")
+    assert len(jobs) == len(before) + 1 and jobs[-1][1] == "done", jobs  # One job, not two.
+    assert len(vault_rows(demo, "work")) > rows
+
+
 @pytest.mark.parametrize("how", ["ctrl+r", "password"])
 async def test_the_next_archive_logs_in_once_the_refusal_is_over(
     demo: DemoMailbox, how: str
@@ -388,8 +456,9 @@ class StandIn:
         """What a refused login's note says, as the app's logins word it."""
         return f"the server refused {account}'s login; ctrl+r tries again"
 
-    def log_in(self, account: Account) -> ImapSession:
+    def log_in(self, account: Account, *, waits: bool = True) -> ImapSession:
         """Log in to an account's server, or raise as a refused login does."""
+        assert not waits, "the archive's login, under the vault's lock, waited for its turn"
         self.logins.append(account.id)
         if account.id == self._refused:
             raise LoginRefused("imap.fennick.test:993 refused the login", tried=True)

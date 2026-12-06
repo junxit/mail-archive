@@ -40,7 +40,13 @@ account.
 
 **The vault's lock.** A flag change and a delete may touch the vault, so they hold it; a move
 doesn't touch the vault at all, and holds nothing. A job that can't get the lock says so and
-changes nothing.
+changes nothing. A job logs in before it opens the vault or takes the lock (#320): so its wait
+for the account's turn never holds the lock, which a command started meanwhile would find busy;
+and a refusal met as it logs in opens nothing either, not even the vault a delete makes. So a
+job that can't get the lock has logged in, and logs out again.
+
+**The password.** The writable opener logs in with the password it is handed, which the run's
+refused logins read for the job, and has no way to read the account's own (#320).
 
 **Opening a message** sets ``\\Seen`` through :func:`flags` too, unless
 ``mark_read_on_open = false`` (D21): :func:`read_on_open` says whether to, so the app asks once
@@ -504,33 +510,37 @@ def _attempt(
 
     It asks first whether the account's login would be refused without being tried, as an
     archive does (#151), so that a refusal that stands opens nothing, not even the vault a
-    delete would make (#238). Then ``vault.db`` is attached to the header cache either way, so
-    that the write can tell whether the vault holds a copy; only a job that may change the
-    vault holds its lock and opens its own connection to it. The login comes last, through
-    :func:`_log_in`.
+    delete would make (#238). Then it logs in, through :func:`_log_in`, before it opens anything
+    else (#320): so that the login's wait for its account's turn, while another login of the
+    account is on its way (#156), is never under the vault's lock, which a command started
+    meanwhile would find busy; and so that a refusal met as the login is made opens nothing
+    either. Then ``vault.db`` is attached to the header cache either way, so that the write can
+    tell whether the vault holds a copy; only a job that may change the vault holds its lock and
+    opens its own connection to it. A vault found busy then stops the job, and its session logs
+    out as the ``with`` block ends, as every error's does.
 
     Raises:
         LoginRefused: If the account's login is refused, now or before (#238).
     """
     if logins.refused.refuses(account.id, partial(backends.read_password, account)):
         raise logins.refused.passed_over(account.id)  # As the login itself would (#271).
-    opened = (
-        open_vault(config.vault, create=create, check_mounts=backends.check_mounts)
-        if create or _vault(config)
-        else None
-    )
-    with closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
-        if opened is None or not vault:
-            with attach_vault(cache, opened), _log_in(backends, logins, account) as session:
-                body(session, cache, _Held(None, None))
-            return
-        with (
-            vault_lock(backends.data_dir / LOCK_DIR, opened),
-            closing(opened.open_db()) as vault_db,
-            attach_vault(cache, opened),
-            _log_in(backends, logins, account) as session,
-        ):
-            body(session, cache, _Held(opened, vault_db))
+    with _log_in(backends, logins, account) as session:
+        opened = (
+            open_vault(config.vault, create=create, check_mounts=backends.check_mounts)
+            if create or _vault(config)
+            else None
+        )
+        with closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
+            if opened is None or not vault:
+                with attach_vault(cache, opened):
+                    body(session, cache, _Held(None, None))
+                return
+            with (
+                vault_lock(backends.data_dir / LOCK_DIR, opened),
+                closing(opened.open_db()) as vault_db,
+                attach_vault(cache, opened),
+            ):
+                body(session, cache, _Held(opened, vault_db))
 
 
 def _log_in(backends: Backends, logins: Logins, account: Account) -> WritableSession:
