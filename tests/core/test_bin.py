@@ -2569,6 +2569,88 @@ def test_describe_never_waits_on_a_fifo_where_an_entrys_file_was(
     assert at_once(lambda: vault_bin.describe(vault, entry), fifo) == (None, None)
 
 
+# --- A moved file's length and hash, from one read (#309) -------------------------------------
+
+#: What another program writes to the end of a vault file, in the tests below.
+APPENDED = b"X-Appended: by another program\r\n"
+
+
+def test_a_file_grown_after_the_look_is_recorded_by_the_bytes_read(
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A file another program appends to between a removal's look at it and its read, as a
+    patched open does, is recorded with the length and the sha256 of the bytes read, the grown
+    ones: never the length the look found with the hash of other bytes, which check() would
+    take for a file changed in the bin (#309, acceptance criterion 3)."""
+    row = message_rows(vault_db)[0]
+    path = file_of(vault, vault_db, row)
+    grown = path.read_bytes() + APPENDED
+    opened = os.open
+
+    def growing(name: str | Path, flags: int, *args: object, **options: object) -> int:
+        if Path(os.fsdecode(name)) == path and path.read_bytes() != grown:
+            with path.open("ab") as file:
+                file.write(APPENDED)
+        return opened(name, flags, *args, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", growing)
+        entry = vault_bin.remove(vault, vault_db, row, now=NOW)
+
+    assert (vault.root / entry.location).read_bytes() == grown
+    assert (entry.size, entry.sha256) == (len(grown), hashlib.sha256(grown).hexdigest())
+    assert vault_bin.check(vault, vault_db).problems == 0
+
+
+@pytest.mark.parametrize("change", ["grows", "shrinks"])
+def test_a_file_whose_length_changes_while_it_is_read_is_refused(
+    change: str,
+    monkeypatch: pytest.MonkeyPatch,
+    archived: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+) -> None:
+    """A file whose length changes once its descriptor has said what it is, as another program
+    appending to it or cutting it short would, is refused, saying so: nothing moves, and nothing
+    is recorded, rather than an entry with the length of one set of bytes and the sha256 of
+    another. Once it stays as it is, it is removed (#309, acceptance criterion 3)."""
+    row = message_rows(vault_db)[0]
+    path = file_of(vault, vault_db, row)
+    data = path.read_bytes()
+    looked, before = path.stat(), set(on_disk(vault))
+    fstat, changed = os.fstat, []
+
+    def changing(descriptor: int) -> os.stat_result:
+        found = fstat(descriptor)
+        if not changed and os.path.samestat(found, looked):
+            changed.append(descriptor)  # Just after the descriptor said how long the file is.
+            if change == "grows":
+                with path.open("ab") as file:
+                    file.write(APPENDED)
+            else:
+                os.truncate(path, len(data) // 2)
+        return found
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fstat", changing)
+        with pytest.raises(BinError) as refused:
+            vault_bin.remove(vault, vault_db, row, now=NOW)
+
+    assert changed, "the file was never read through a descriptor"
+    assert str(refused.value) == (
+        f"{path} changed while it was read, so nothing was removed; try again"
+    )
+    assert vault_bin.entries(vault_db) == [] and message_rows(vault_db)[0] == row
+    assert set(on_disk(vault)) == before
+
+    now = path.read_bytes()
+    entry = vault_bin.remove(vault, vault_db, row, now=NOW)
+    assert (entry.size, entry.sha256) == (len(now), hashlib.sha256(now).hexdigest())
+
+
 # --- Flushing the levels a move finds (#215) --------------------------------------------------
 
 

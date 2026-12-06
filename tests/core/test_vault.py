@@ -10,6 +10,7 @@ import fcntl
 import itertools
 import json
 import os
+import socket
 import sqlite3
 import stat
 import time
@@ -17,6 +18,7 @@ import unicodedata
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +64,7 @@ from mail_archive.core.vault import (
     retire_account,
     retired_accounts,
     sha256_file,
+    size_and_sha256,
     vault_folder,
     vault_lock,
 )
@@ -681,6 +684,118 @@ def test_a_broken_marker_is_refused_with_what_to_do(tmp_path: Path, alone: bool)
     advice = "delete the marker" if alone else "restore it from a backup of the vault"
     assert advice in str(caught.value)
     assert (root / MARKER).read_text() == "format = "
+
+
+def put_in_place(path: Path, there: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Put something other than a regular file where a file is, as another program might.
+
+    Args:
+        path: The file, which is replaced.
+        there: What goes there: a FIFO, a socket, a directory, a symbolic link to a copy of
+            the file, outside its directory, or a dangling one, to nothing.
+        monkeypatch: The test's, to go into the file's directory for a socket, whose path can
+            be no longer than about 100 bytes.
+    """
+    data = path.read_bytes()
+    path.unlink()
+    if there == "fifo":
+        os.mkfifo(path)
+    elif there == "socket":
+        monkeypatch.chdir(path.parent)
+        with socket.socket(socket.AF_UNIX) as bound:
+            bound.bind(path.name)  # Its file stays once it is closed.
+    elif there == "directory":
+        path.mkdir()
+    elif there == "symbolic link":
+        copy = path.parent.parent / f"copy of {path.name}"
+        copy.write_bytes(data)
+        path.symlink_to(copy)
+    else:
+        path.symlink_to(path.parent.parent / "nothing")
+
+
+@pytest.mark.parametrize("alone", [True, False], ids=["nothing-else", "a-vault"])
+@pytest.mark.parametrize(
+    "there", ["fifo", "socket", "directory", "symbolic link", "dangling symbolic link"]
+)
+def test_a_marker_that_isnt_a_regular_file_is_refused_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, there: str, alone: bool
+) -> None:
+    """A FIFO at the marker's name, which a plain open waits on until something opens it for
+    writing, holding up every command that opens the vault, is refused at once; so are a socket,
+    a directory, and a symbolic link, whether to a whole marker or to nothing. Each is named as
+    the marker, as not a regular file, with what to do, whether the vault is opened, made, or
+    its maker finds the marker's name taken; it is left as it is, and no descriptor stays open
+    on it (#309, acceptance criteria 1 and 2)."""
+    root = open_vault(tmp_path / "vault", create=True).root
+    if not alone:
+        (root / DB_FILE).write_bytes(b"")
+    marker = root / MARKER
+    put_in_place(marker, there, monkeypatch)
+    kind = stat.S_IFMT(marker.lstat().st_mode)
+    advice = "delete the marker" if alone else "restore it from a backup of the vault"
+
+    for call in (
+        partial(open_vault, root),
+        partial(open_vault, root, create=True),
+        partial(vault_module._write_marker, root),  # Another process took the name first.
+    ):
+        with pytest.raises(VaultError) as refused:
+            at_once(call, marker)
+        said = str(refused.value)
+        assert said.startswith(
+            f"the vault's marker, {marker}, isn't a regular file, so it can't be read; "
+        )
+        assert advice in said
+
+    assert stat.S_IFMT(marker.lstat().st_mode) == kind
+    assert opened_on(marker) == 0
+
+
+def test_a_symbolic_link_at_the_marker_is_refused_by_the_vaults_lock_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """account remove holds the vault's lock once a look by the marker's name finds a file
+    there: a marker found through a symbolic link is refused, as opening the vault refuses it,
+    rather than read through the link (#309)."""
+    root = open_vault(tmp_path / "vault", create=True).root
+    put_in_place(root / MARKER, "symbolic link", monkeypatch)
+    with pytest.raises(VaultError, match="isn't a regular file, so it can't be read"):
+        vault_module.hold_vault_lock(root, tmp_path / "locks")
+
+
+def test_a_marker_renamed_over_an_empty_one_is_read_through_a_new_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A vault's maker renames its whole marker over the empty one that held the name: each
+    read of an empty marker opens a descriptor of its own, so the next finds the whole marker,
+    never the empty file that the last one opened (#309)."""
+    root = tmp_path / "vault"
+    root.mkdir()
+    (root / MARKER).write_bytes(b"")
+    whole = root / f"{MARKER}.0123456789abcdef.tmp"
+    whole.write_text(f'format = 1\nid = "{"ab" * 16}"\n')
+    waits: list[float] = []
+
+    def wait(seconds: float) -> None:
+        waits.append(seconds)
+        if len(waits) == 2:
+            os.replace(whole, root / MARKER)
+
+    monkeypatch.setattr(vault_module, "_sleep", wait)
+    assert open_vault(root).id == "ab" * 16
+    assert len(waits) == 2
+
+
+@pytest.mark.parametrize("ending", ["\r\n", "\r"], ids=["crlf", "cr"])
+def test_a_marker_with_other_line_endings_reads_as_it_did(tmp_path: Path, ending: str) -> None:
+    """A marker written again by hand, with the CRLF or CR line endings an editor may save,
+    reads as Path.read_text() read it, each line ending a newline, though the descriptor that
+    found it a regular file reads it now (#309)."""
+    root = tmp_path / "vault"
+    root.mkdir()
+    (root / MARKER).write_bytes(f'format = 1{ending}id = "{"ab" * 16}"{ending}'.encode())
+    assert open_vault(root).id == "ab" * 16
 
 
 def _age(path: Path, seconds: float) -> None:
@@ -2388,6 +2503,7 @@ READS: dict[str, Callable[[Path], object]] = {
     "read_file": read_file,
     "sha256_file": sha256_file,
     "sha256_file of a length": lambda path: sha256_file(path, size=len(PLAIN)),
+    "size_and_sha256": size_and_sha256,
 }
 
 
@@ -2504,6 +2620,43 @@ def test_a_file_hashed_against_a_length_is_read_no_further_than_one_byte_more(
     monkeypatch.setattr(vault_module.os, "fstat", shorter)
     assert sha256_file(path, size=10) is None
     assert sum(read) == 11
+
+
+@pytest.mark.parametrize("since", ["grew", "shrank"])
+def test_a_files_length_and_sha256_are_of_the_same_bytes(
+    since: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file's length and sha256 are taken from one descriptor: the length its fstat gives,
+    and the sha256 of exactly that many bytes, read through it. One whose length changed after
+    that fstat gives neither, rather than one length with the sha256 of other bytes: one that
+    grew is read no further than that length and one byte more (#309)."""
+    path = tmp_path / "1-1:2,S.eml"
+    path.write_bytes(PLAIN)
+    looked = path.stat()
+    real_read, real_fstat = os.read, os.fstat
+    read: list[int] = []
+
+    def counting(descriptor: int, count: int) -> bytes:
+        data = real_read(descriptor, count)
+        if os.path.samestat(real_fstat(descriptor), looked):
+            read.append(len(data))
+        return data
+
+    monkeypatch.setattr(vault_module.os, "read", counting)
+    assert size_and_sha256(path) == (len(PLAIN), _sha(PLAIN))
+    assert sum(read) == len(PLAIN)
+    read.clear()
+    length = 10 if since == "grew" else len(PLAIN) + 10
+
+    def as_it_was(descriptor: int) -> os.stat_result:  # When its length was read.
+        found = real_fstat(descriptor)
+        if not os.path.samestat(found, looked):
+            return found
+        return os.stat_result((*found[:6], length, *found[7:10]))
+
+    monkeypatch.setattr(vault_module.os, "fstat", as_it_was)
+    assert size_and_sha256(path) is None
+    assert sum(read) == (11 if since == "grew" else len(PLAIN))
 
 
 @pytest.mark.parametrize("there", ["FIFO", "directory", "symbolic link"])
