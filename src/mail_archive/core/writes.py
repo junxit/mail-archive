@@ -1548,11 +1548,14 @@ def _mark_moved(
 
     - the destination's row is written where ``COPYUID`` named its UID, so the message reads
       "server copy in Trash" (D9, D10) at once rather than after the next sync;
-    - the account is marked dirty, as sync does when it finds mail gone
-      (:meth:`~mail_archive.core.sync._Sync._mark_dirty`), so that until a sweep completes
-      nothing can be called only copy. It covers what the first can't: a move the server gave
-      no ``COPYUID`` for, and a destination this cache has never listed. It isn't enough
-      alone: a sweep already in its last round when the move is written down can clear it.
+    - the account is marked dirty, as sync marks it when it finds mail gone
+      (:meth:`~mail_archive.core.sync._AccountSync._mark_dirty`), so that nothing can be
+      called only copy until a sweep that began after the move completes
+      (:func:`_mark_written`). It covers what the first can't: a move the server gave no
+      ``COPYUID`` for, and a destination this cache has never listed. A sweep already under
+      way when the move is written down, whose last round may have read the ``STATUS`` of both
+      folders just before the move and so seen nothing move, completes without clearing it
+      (#265).
 
     Args:
         cache: The header cache.
@@ -1567,7 +1570,28 @@ def _mark_moved(
         if destination is not None:
             _list_at_destination(cache, copies, destination)
         # A message that left one folder may be in another no sweep has reached since.
-        cache.execute("UPDATE accounts SET dirty = 1 WHERE id = ?", (copies[0].account,))
+        _mark_written(cache, copies[0].account)
+
+
+def _mark_written(cache: sqlite3.Connection, account: str) -> None:
+    """Mark the account dirty for a write that took a message's row out of its folder's list,
+    in the caller's transaction.
+
+    The message may be in a folder no sweep has found it in since, so until one does, nothing
+    can be called only copy (D9, invariant 3). The write counts its mark in
+    ``accounts.write_marks`` too (cache migration 0013), and a sweep clears the mark only if
+    that count is what it was as the sweep's run began (#265): a sweep already under way may
+    have read the folders the write changed just before it, so it leaves the mark for one that
+    began after. Both are in ``cache.db``, so this holds across connections and processes, as
+    for the TUI's writes beside its own sweeps, or beside the CLI's sync.
+
+    Args:
+        cache: The header cache, in a transaction.
+        account: The account id.
+    """
+    cache.execute(
+        "UPDATE accounts SET dirty = 1, write_marks = write_marks + 1 WHERE id = ?", (account,)
+    )
 
 
 def _list_at_destination(
@@ -1578,17 +1602,18 @@ def _list_at_destination(
     The row is the source row's own columns under the new folder, UIDVALIDITY and UID: the
     message is the same one, and its headers and flags came off the server unchanged by the
     move. A folder this cache has never listed has no row to hang one on, so those messages
-    are left to the next sync, which the dirty mark waits for.
+    are left to the next sync, which the dirty mark waits for: a sweep that began after the
+    move (#265).
 
     A Gmail view's own folder, where a move out of Trash or Spam puts mail, gets one too,
     though sync doesn't sweep it: no list of the view reads it, and the next sync drops it,
     keeping the account dirty until its sweep has found the message in All Mail. Until then it
-    is the one present row the message has, and the dirty mark the move set can't stand in for
-    it: a sweep that read the source folder's ``STATUS`` just before the move completes after
-    it and clears the mark, so without the row the vault copy would read as only copy while
-    Gmail has the mail (D9, invariant 3). A move from that row to All Mail can't be undone back
-    into the view: undo refuses to move mail out of All Mail into a view (:func:`_into_a_view`,
-    #233).
+    is the one present row the message has, so its vault copy reads as in your vault. The
+    dirty mark the move set would keep the copy from reading as only copy without the row too
+    (D9, invariant 3), even past a sweep that read the source folder's ``STATUS`` just before
+    the move and completes after it: that sweep leaves the mark for one that began after the
+    move (#265). A move from that row to All Mail can't be undone back into the view: undo
+    refuses to move mail out of All Mail into a view (:func:`_into_a_view`, #233).
 
     Args:
         cache: The header cache.
@@ -2220,9 +2245,12 @@ def _list_again(
     A move gives the message a new UID where it goes, so the row's old UID names nothing once
     it is put back: listing it under that UID would aim the next write on that row at a retired
     UID. The undo's own ``COPYUID`` has the new one, so the row takes it along with its folder's
-    UIDVALIDITY. Without one the row is left out of the list for the next sync to find, rather
-    than listed under a UID that names nothing. A Gmail label change moves nothing, so the UID
-    it keeps is still its own.
+    UIDVALIDITY. Without one, as from a server that no longer offers UIDPLUS, the row is left
+    out of the list for the next sync to find, rather than listed under a UID that names
+    nothing. The message then has no present row, so the account is marked dirty, as the move
+    marked it (:func:`_mark_written`, #265): until a sweep that began after the undo finds it,
+    its vault copy reads "server copy unknown", never only copy (D9, invariant 3). A Gmail
+    label change moves nothing, so the UID it keeps is still its own.
 
     The row the move wrote where the mail went (:func:`_list_at_destination`) is taken out of
     that folder's list in the same step, since the mail isn't there any more.
@@ -2244,6 +2272,7 @@ def _list_again(
         (reversal.account, reversal.folder, reversal.uidvalidity, reversal.uid),
     )
     if moved_to is None:
+        _mark_written(cache, reversal.account)
         return
     uidvalidity, uid = moved_to
     try:

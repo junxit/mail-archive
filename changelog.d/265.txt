@@ -1,0 +1,5 @@
+- Fixed: a sync a move or a delete overlaps keeps the write's dirty mark, so mail never reads as only copy, or is recorded gone, before a later sync (D9) (#265)
+- Fixed: an undo the server names no new UID for marks the account dirty, so the mail it put back never reads as only copy before the next sync (D9) (#265)
+- Added: cache migration 0013 counts writes' dirty marks in `accounts.write_marks`, which a sweep reads as it begins and checks before it clears the mark (#265)
+- Changed: `mail-archive search` says a dirty account's mail left since its last full sync began, as a move made during that sync keeps the mark (#265)
+- Changed: docs/PLAN.md §5.5 and §5.6 say when a sweep clears the dirty mark, and what a sweep that keeps a write's mark reports and does (#265)

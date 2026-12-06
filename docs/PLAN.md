@@ -1031,6 +1031,27 @@ transaction, and only a complete sweep clears it. The cache reads as completely 
 `accounts.last_complete_sweep` is set and `dirty` is 0, and that is what "only copy" (#6) reads. A
 run that only adds mail leaves the last sweep standing: the cache still holds all that sweep found.
 
+**A write's mark (#265).** A move, a plain delete, which moves to Trash, and an undo whose move
+back the server names no UID for each take a message's row out of its folder's list too (§5.6), so
+each sets `dirty` in its own transaction, and counts the mark in `accounts.write_marks` (cache
+migration 0013). A write runs on a connection of its own, beside the TUI's live sweeps or the CLI's
+sync in another process, and a sweep may not have seen it: its last round may have read the
+`STATUS` of the folders the message left and went to just before the move, and found nothing
+moved. So a sweep reads `write_marks` as its run begins, before it reads anything from the server,
+and as it completes clears `dirty` only if `write_marks` still holds that; a mark set since stays
+until a sweep that began after it completes. Sync's own marks don't count: they are findings the
+sweep goes on to confirm, so it clears them, as it clears a write's mark from before it began,
+whose change on the server came before anything it read. Both columns are in `cache.db`, so the
+rule holds across connections and processes alike. A sweep that keeps a write's mark is complete
+all the same: it sets `AccountResult.swept` and `last_complete_sweep`, so the TUI and the CLI link
+archived mail by its bytes after it, as after any; but `record_server_gone()`, which reads the
+mark, records nothing, and archived mail the server has no row of reads "server copy unknown"
+(D10), never only copy. With live updates, the sweep that clears it is the next periodic one
+(`sync_minutes`, 5 by default) or `ctrl+r`'s, or a watcher's, which follows only mail its folder
+sync finds gone, not a row a write has taken out of the list already. So a session that moves or
+deletes mail while sweeps run keeps the mark until up to `sync_minutes`, and a sweep's length,
+after its last such write.
+
 **One sync per account.** A lock file per account, `locks/<account>.lock` in the app data dir
 (through filelock), keeps the TUI's sync and the CLI's apart. Whichever starts second says a sync
 is running and stops at once, before connecting.
@@ -1241,7 +1262,8 @@ neither did anything when a server that advertises UIDPLUS sends no `COPYUID` at
 the write is refused and nothing — no cache row, no `deleted_mail` row, no vault bin entry — is
 written for it. Without UIDPLUS no `COPYUID` was owed, so its absence says nothing: the move is
 taken at the server's word, can't be undone, and the account is marked `dirty` so that nothing
-reads as only copy until the next complete sweep. What did move is written both ways round: the
+reads as only copy until a complete sweep that began after the move (§5.5, #265); so is the
+account after any move, a plain delete's included. What did move is written both ways round: the
 row it had goes out of its folder's list, and a row for it goes into the folder it went to,
 under the UID `COPYUID` gave. Both matter for state: every way `VAULT_ON_SERVER` looks for a
 vault copy on the server needs a present row, so taking the old row out on its own would make
@@ -1249,9 +1271,10 @@ the copy read "only copy" while the mail sits in Trash, which invariant 3 forbid
 move out of Trash or Spam into a view writes its row in the view's own folder, which sync
 doesn't sweep: no list of the view reads it, and the next sync drops it, keeping the account
 dirty until its sweep has found the mail in All Mail. Until then it is the message's one
-present row, and the `dirty` mark the move set can't stand in for it, since a sweep that read
-the source folder's `STATUS` just before the move completes after it and clears the mark
-(#233).
+present row, so its vault copy reads as in your vault (#233). Without the row the `dirty` mark
+the move set would keep the copy from reading as only copy, even past a sweep that read the
+source folder's `STATUS` just before the move and completes after it, which leaves the mark for a
+sweep that began after the move (§5.5, #265).
 
 For a flag change under CONDSTORE (`writes._changed_since`), a UID the store's reply named with
 a MODSEQ took, and its row takes the flags the list worked out. Of the rest, a UID the fetch
@@ -1365,7 +1388,10 @@ UIDVALIDITY the write saw, and re-flags or moves the mail back by the UID the se
 move the server sent no `COPYUID` for can't be undone, and says so. An undo whose own move back
 the server confirms no UID for — Trash emptied in webmail since the `#` — is refused too, so
 the row, the `deleted_mail` record and the vault file stay as they were; one it does confirm
-gives the row the new UID it came back under. #14's archive & delete reuses the same session and
+gives the row the new UID it came back under. One the server takes without naming a UID, as a
+server that no longer offers UIDPLUS would, leaves the row out of the list for the next sync to
+find, and marks the account `dirty` as the move did, since the message then has no present row
+(§5.5, #265). #14's archive & delete reuses the same session and
 the same `UID MOVE`, and keeps invariant 1 by taking a message off the server only after its
 own job has verified the vault copy against the disk, and by skipping any message #124's record
 says was removed from the vault.

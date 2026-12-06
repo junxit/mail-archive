@@ -1624,8 +1624,8 @@ _WHY_UNKNOWN = {
         "never as gone; run mail-archive sync"
     ),
     "dirty": (
-        "mail has left the server since its last full sync, so a server copy it can't see "
-        "shows as unknown, never as gone; run mail-archive sync"
+        "mail has left the server since its last full sync began, so a server copy it can't "
+        "see shows as unknown, never as gone; run mail-archive sync"
     ),
     "complete": (
         "the server may still hold these under other UIDs, as after it renumbered their folder "
