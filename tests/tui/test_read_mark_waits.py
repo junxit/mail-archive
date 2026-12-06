@@ -574,6 +574,21 @@ async def test_a_read_mark_gives_up_on_a_vault_another_command_keeps(
 # --- The read mark's job on its own --------------------------------------------------------------
 
 
+def inbox_rows(demo: DemoMailbox) -> list[tuple[int, frozenset[str]]]:
+    """The header cache's rows of work's INBOX, by id, with each one's flags.
+
+    Returns:
+        Each present row's id and flags, oldest first.
+    """
+    with closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        found = cache.execute(
+            "SELECT s.id, s.flags FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+            "WHERE f.account = ? AND f.name = 'INBOX' AND s.present = 1 ORDER BY s.id",
+            (WORK,),
+        ).fetchall()
+    return [(row, frozenset(json.loads(flags))) for row, flags in found]
+
+
 def test_the_read_marks_job_tells_the_app_the_vault_is_held_and_says_nothing(
     demo: DemoMailbox,
 ) -> None:
@@ -585,7 +600,9 @@ def test_the_read_marks_job_tells_the_app_the_vault_is_held_and_says_nothing(
     backends = dataclasses.replace(demo.backends, open_writable_session=no_login)
     config = config_of(demo.backends)
     (work,) = [one for one in config.accounts if one.id == WORK]
-    seen = writing.Change(work, server_only(), add=frozenset({"\\Seen"}))
+    unread_id = next(row for row, flags in inbox_rows(demo) if "\\Seen" not in flags)
+    row = dataclasses.replace(server_only(), kind=SERVER, id=unread_id)
+    seen = writing.Change(work, row, add=frozenset({"\\Seen"}))
     stack = UndoStack()
     with held(demo):
         recorder, reporter = body()
@@ -601,23 +618,25 @@ def test_the_read_marks_job_tells_the_app_the_vault_is_held_and_says_nothing(
     assert writing.vault_free(backends, config) is True
 
 
-def test_a_read_mark_sends_nothing_for_a_message_the_cache_has_read(demo: DemoMailbox) -> None:
+@pytest.mark.parametrize("cached", ["read", "gone"])
+def test_a_read_mark_sends_nothing_for_a_message_the_cache_has_read_or_lost(
+    demo: DemoMailbox, cached: str
+) -> None:
     """A read mark made for a message the header cache has read by the time it runs, as after
-    another client's change that a sync brought in, or a read mark made late, sends nothing,
-    says nothing and pushes nothing: it is wanted only while the message is unread (#386)."""
+    another client's change that a sync brought in, or no longer has, as once it was moved
+    elsewhere, sends nothing, says nothing and pushes nothing: it is wanted only while the
+    message is unread. It asks the cache before it takes the vault's lock or logs in, so it
+    makes no login for nothing either (#386)."""
     config = config_of(demo.backends)
     (work,) = [one for one in config.accounts if one.id == WORK]
-    with closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
-        found = cache.execute(
-            "SELECT s.id, s.flags FROM server_messages s JOIN folders f ON f.id = s.folder_id "
-            "WHERE f.account = ? AND f.name = 'INBOX' AND s.present = 1 ORDER BY s.id",
-            (WORK,),
-        ).fetchall()
-    row_id = next(row for row, flags in found if "\\Seen" in json.loads(flags))
-    row = dataclasses.replace(server_only(), id=row_id)  # As the list showed it: unread.
+    rows = inbox_rows(demo)
+    read = next(row for row, flags in rows if "\\Seen" in flags)
+    row_id = read if cached == "read" else max(row for row, _ in rows) + 1000
+    row = dataclasses.replace(server_only(), kind=SERVER, id=row_id)  # As shown: unread.
+    backends = dataclasses.replace(demo.backends, open_writable_session=no_login)
     stack = UndoStack()
     recorder, reporter = body()
     seen = writing.Change(work, row, add=frozenset({"\\Seen"}))
-    writing.flags(reporter, demo.backends, config, stack, seen, logins=Words(), quiet=True)
-    assert recorder.notes == [] and len(stack) == 0
+    writing.flags(reporter, backends, config, stack, seen, logins=Words(), quiet=True)
+    assert recorder.notes == [] and recorder.messages == [] and len(stack) == 0
     assert stores(demo) == []

@@ -325,8 +325,17 @@ def flags(
             nothing when it worked; nor when a refused login stops it, which has been said; nor
             when the vault's lock is held, which it tells the app instead
             (:class:`ReadMarkWaits`), to be made again once the vault is free; and which sends
-            nothing for a message the header cache has read, or no longer has (#386).
+            nothing for a message the header cache has read, or no longer has, asking the cache
+            before it takes the lock or logs in, so that it makes no login for nothing (#386).
     """
+    if quiet:
+        try:
+            found = _cached(backends, config, change)
+        except VaultError, OSError, DatabaseError, sqlite3.Error:
+            pass  # The job meets it again, and says so, as ever.
+        else:
+            if found is None or found.account != change.account.id or _has(change, found):
+                return  # Gone, or read already: not wanted, so no login for nothing (#386).
 
     def body(session: WritableSession, cache: sqlite3.Connection, held: _Held) -> None:
         try:
@@ -335,7 +344,7 @@ def flags(
             if quiet:  # The read mark, of a message the cache no longer has: not wanted (#386).
                 return
             raise
-        if quiet and change.add <= copy.flags and not change.remove & copy.flags:
+        if quiet and _has(change, copy):
             return  # The read mark, of a message the cache has read already (#386).
         done = writes.change_flags(
             session,
@@ -523,6 +532,46 @@ def _copy(cache: sqlite3.Connection, change: Change) -> ServerCopy:
     if copy.account != change.account.id:
         raise WriteRefused("that message belongs to another account now; sync, then try again.")
     return copy
+
+
+def _cached(backends: Backends, config: Config, change: Change) -> ServerCopy | None:
+    """Find the message a change names on the server, as the header cache has it now, before
+    the job takes the vault's lock or logs in: on the job's thread, never the UI thread (D6).
+    ``vault.db`` is attached for reading, without the lock, when there is a vault.
+
+    Args:
+        backends: What the run works on.
+        config: The run's config.
+        change: What to change.
+
+    Returns:
+        The message, or None when the cache has no present copy of it any more.
+
+    Raises:
+        VaultError: If the vault can't be opened.
+        OSError: If its directory can't be read.
+        DatabaseError: If a database can't be used.
+        sqlite3.Error: The same.
+    """
+    opened = (
+        open_vault(config.vault, check_mounts=backends.check_mounts) if _vault(config) else None
+    )
+    with closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        with attach_vault(cache, opened):
+            return server_copy(cache, change.row.kind, change.row.id)
+
+
+def _has(change: Change, copy: ServerCopy) -> bool:
+    """Whether a message has a change already: each flag it adds, and none it takes away.
+
+    Args:
+        change: The change.
+        copy: The message, as the cache has it.
+
+    Returns:
+        True when storing the change would change nothing.
+    """
+    return change.add <= copy.flags and not change.remove & copy.flags
 
 
 def _run(
