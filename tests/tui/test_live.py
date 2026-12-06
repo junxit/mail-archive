@@ -29,7 +29,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
 from functools import partial
 from pathlib import Path
 from types import FrameType
@@ -66,13 +66,20 @@ from mail_archive.core.live import (
 from mail_archive.core.logins import REREAD_AFTER
 from mail_archive.core.opening import Origin
 from mail_archive.core.state import Place
-from mail_archive.core.sync import LOCK_DIR, account_lock
-from mail_archive.core.vault import MAILDIR, open_vault, parse_file_name, sha256_file, vault_lock
+from mail_archive.core.sync import LOCK_DIR, SyncAlreadyRunning, account_lock
+from mail_archive.core.vault import (
+    MAILDIR,
+    flag_letters,
+    open_vault,
+    parse_file_name,
+    sha256_file,
+    vault_lock,
+)
 from mail_archive.credentials import CredentialError
 from mail_archive.demo import MIN_SIZE
 from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.demo.mailbox import DemoMailbox
-from mail_archive.tui import configuring, syncing
+from mail_archive.tui import configuring, syncing, writing
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.configuring import NewAccount
 from mail_archive.tui.widgets.message_list import MessageList
@@ -100,7 +107,11 @@ def demo(tmp_path: Path) -> DemoMailbox:
 
 
 def live_app(
-    demo: DemoMailbox, *, sync_seconds: float = 3600.0, backends: Backends | None = None
+    demo: DemoMailbox,
+    *,
+    sync_seconds: float = 3600.0,
+    backends: Backends | None = None,
+    mark_read: bool = False,
 ) -> MailArchiveApp:
     """The app on a demo, with live updates and short timings.
 
@@ -108,11 +119,13 @@ def live_app(
         demo: The demo.
         sync_seconds: How often the periodic sync runs; by default, not during a test.
         backends: Other backends to use, such as ones whose logins a test stands in.
+        mark_read: Mark each message read on the server as it opens (D21), as a run of your
+            own does; off by default, as ``app_on()`` has it.
 
     Returns:
         The app, not yet running.
     """
-    app = app_on(demo, backends=backends, live=True)
+    app = app_on(demo, backends=backends, live=True, mark_read=mark_read)
     app.sync_seconds = sync_seconds
     assert app.live is not None
     app.live.first_backoff = 0.3
@@ -368,6 +381,59 @@ def letters(demo: DemoMailbox, row: int) -> str:
     return parsed.letters
 
 
+def gmail_copies(demo: DemoMailbox) -> dict[int, int]:
+    """The Gmail account's archived mail that its server still has: each copy's row in
+    ``vault.db``, by the id of its All Mail row in the header cache, which the list's rows
+    carry."""
+    copies = {uid: row for row, uid, _, _ in archived(demo, GMAIL, ALL_MAIL)}
+    with closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        return {
+            listed: copies[uid]
+            for listed, uid in cache.execute(
+                "SELECT s.id, s.uid FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+                "WHERE f.account = ? AND f.name = ? AND s.present = 1",
+                (GMAIL, ALL_MAIL),
+            )
+            if uid in copies
+        }
+
+
+def gmail_uid(demo: DemoMailbox, listed: int) -> int:
+    """The UID in All Mail of the message an All Mail row of the header cache stands for."""
+    with closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        (uid,) = cache.execute("SELECT uid FROM server_messages WHERE id = ?", (listed,)).fetchone()
+    return uid
+
+
+def gmail_flags(demo: DemoMailbox, listed: int) -> frozenset[str]:
+    """The flags on the Gmail account's server of the message an All Mail row of the header
+    cache stands for, by the row's id."""
+    with demo.servers[GMAIL].connect() as session:
+        session.examine(ALL_MAIL)
+        (found,) = session.fetch_flags([gmail_uid(demo, listed)])
+    return found.flags
+
+
+def shown_unread(messages: MessageList, listed: int) -> bool:
+    """Whether the list shows a server row, by its id, as unread."""
+    rows = (messages.row_at(index) for index in range(messages.rows))
+    return any(row is not None and row.id == listed and row.unread for row in rows)
+
+
+def taken(held: ExitStack, demo: DemoMailbox, account: str) -> bool:
+    """Take an account's sync lock into a stack, unless a sync holds it now, as a watcher does
+    until its renames are done (#400).
+
+    Returns:
+        Whether it was taken.
+    """
+    try:
+        held.enter_context(account_lock(demo.backends.data_dir / LOCK_DIR, account))
+    except SyncAlreadyRunning:
+        return False
+    return True
+
+
 async def test_a_flag_set_behind_the_tuis_back_renames_the_file_once_the_watcher_reads_it(
     demo: DemoMailbox,
 ) -> None:
@@ -400,18 +466,8 @@ async def test_m_into_starred_on_gmail_puts_f_in_the_name_and_u_takes_it_out(
     the vault file's name takes an F, with no sweep; u takes the flag off, and the watcher's
     next sync takes the F out (D2, #400). Another sync holds the account while u runs, so the
     watcher reads the undo's flag once the undo has let the vault go: read while it holds it,
-    the name would wait for a later flag change, as the test below shows."""
-    copies = {uid: row for row, uid, _, _ in archived(demo, GMAIL, ALL_MAIL)}
-    with closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
-        listed = {
-            listed: copies[uid]
-            for listed, uid in cache.execute(
-                "SELECT s.id, s.uid FROM server_messages s JOIN folders f ON f.id = s.folder_id "
-                "WHERE f.account = ? AND f.name = ? AND s.present = 1",
-                (GMAIL, ALL_MAIL),
-            )
-            if uid in copies
-        }
+    the name would wait for a later flag change, as a test below shows."""
+    listed = gmail_copies(demo)
     server = demo.servers[GMAIL]
     app = live_app(demo)
     async with app.run_test(size=SIZE, notifications=True) as pilot:
@@ -427,11 +483,79 @@ async def test_m_into_starred_on_gmail_puts_f_in_the_name_and_u_takes_it_out(
         sweeps = server.calls.count("status", folder="[Gmail]/Trash")  # Only a sweep looks there.
         await m_to(pilot, app, "Starred")
         await until(lambda: "F" in letters(demo, row), "the F in the name")
-        with account_lock(demo.backends.data_dir / LOCK_DIR, GMAIL):
+        with ExitStack() as held:
+            await until(partial(taken, held, demo, GMAIL), "the account's lock")
             await pilot.press("u")
             await done(pilot, app)
         await until(lambda: "F" not in letters(demo, row), "the F out of the name")
         assert server.calls.count("status", folder="[Gmail]/Trash") == sweeps
+
+
+async def test_with_the_read_mark_on_m_into_starred_renames_before_the_next_rows_mark(
+    demo: DemoMailbox,
+) -> None:
+    """With the read mark on, as by default (D21), m of an archived message from INBOX into
+    Starred still puts F in its file's name when the next row, unread, which the reader opens
+    as the moved one leaves the list, has to be fetched from the server first: its read mark,
+    which holds the vault's lock, then comes after the watcher's rename (#400). Here the fetch
+    waits until the name has its F and the move has ended, so the order is fixed, not timed.
+    The other order, a next row that opens from its vault file at once, whose read mark holds
+    the vault as the watcher reads the flag, drops the rename, until #420 makes it later. Every
+    other message is read, so that the rows opened on the way there set off no read mark."""
+    server = demo.servers[GMAIL]
+    with server.connect() as session:
+        session.examine(ALL_MAIL)
+        found = session.fetch_flags(session.search_all_uids())
+    for one in found:
+        server.set_flags(ALL_MAIL, one.uid, one.flags | {"\\Seen"})
+    listed = gmail_copies(demo)
+    app = live_app(demo, mark_read=True)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await started(pilot, app)
+        await to_folder(pilot, app, GMAIL, "INBOX")
+        await pilot.press("l")
+        await settle(pilot)
+        messages = app.query_one(MessageList)
+        pairs = [
+            (here, after)
+            for index in range(messages.rows - 1)
+            if (here := messages.row_at(index)) is not None
+            and (after := messages.row_at(index + 1)) is not None
+            and here.kind == after.kind == SERVER
+            and here.messages == after.messages == 1
+            and here.id in listed
+            and after.id not in listed  # Not archived: the reader fetches it from the server.
+        ]
+        assert pairs, "no archived row of INBOX is followed by one only the server has"
+        moved, following = pairs[0]
+        await cursor_on(pilot, app, lambda r: r.kind == SERVER and r.id == moved.id)
+        row = listed[moved.id]
+        before = letters(demo, row)
+        assert "F" not in before
+        # Another client marks the next row unread, so that opening it marks it read again.
+        unread = gmail_flags(demo, following.id) - {"\\Seen"}
+        server.set_flags(ALL_MAIL, gmail_uid(demo, following.id), unread)
+        await until(lambda: shown_unread(messages, following.id), "the next row shown unread")
+        await settle(pilot)
+        waited = threading.Event()
+
+        def after_the_rename_and_the_move() -> None:  # On the reader's thread (#400).
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if "F" in letters(demo, row) and writing.KIND not in app.jobs:
+                    break
+                time.sleep(0.01)
+            waited.set()
+
+        server.before("fetch_messages", after_the_rename_and_the_move, folder=ALL_MAIL)
+        await m_to(pilot, app, "Starred")
+        await until(waited.is_set, "the next row's fetch")
+        assert messages.current is not None and messages.current.id == following.id
+        await until(lambda: "\\Seen" in gmail_flags(demo, following.id), "its read mark")
+        await done(pilot, app)
+        flags = gmail_flags(demo, moved.id)
+        assert "\\Flagged" in flags
+        assert letters(demo, row) == flag_letters(flags)  # Named for the server's flags (D2).
 
 
 async def test_while_another_command_holds_the_vault_the_watchers_sync_leaves_the_name(
