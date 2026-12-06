@@ -442,11 +442,11 @@ The TUI:
   server, and the archive says the login was refused and which key tries the account again; the
   other accounts of the same `e` are archived as ever. Nor do `U`, `s`, `m`, `#` and `u`: they
   change nothing on the server and write nothing to your vault, and say the login was refused
-  and that `ctrl+r` tries again. Only a `#` refused as it logs in, rather than before, can leave
-  behind the empty vault it made, where there was none. A message you open stays unread on the
-  server meanwhile, without a word, as marking one read says nothing either. A login refused as
-  you open a message, archive or change mail counts too: from then on, the syncs on their own
-  don't log in to the account either.
+  and that `ctrl+r` tries again; a `#` refused as it logs in, rather than before, doesn't make
+  a vault either, where there was none. A message you open stays unread on the server
+  meanwhile, without a word, as marking one read says nothing either. A login refused as you
+  open a message, archive or change mail counts too: from then on, the syncs on their own don't
+  log in to the account either.
   A server that says the failure is only for now (`[UNAVAILABLE]`), as when its check of
   logins is down, hasn't refused the login: syncs on their own go on trying it, and so do the
   live updates, 30 seconds after the first failure, then after a wait that doubles to 5
@@ -474,7 +474,9 @@ The TUI:
   make, while the account's live updates log in, waits for that one's answer; a refusal
   answers both. Keys answer meanwhile, and the message says it is fetching from the server. An
   `e` begun meanwhile waits for that answer before it saves anything, so a refusal leaves the
-  account out with nothing saved. As you quit, the live updates' own login, still waiting its
+  account out with nothing saved. Neither a change nor an `e` holds the vault while it waits,
+  so another command that needs it, such as putting mail back from the vault bin, isn't turned
+  away as busy meanwhile. As you quit, the live updates' own login, still waiting its
   turn, is dropped; a login already sent, or one the reader or a job is waiting to send, is
   still waited for, up to 30 seconds.
   Of the refused password, the TUI keeps only a keyed digest, in memory, while it runs.

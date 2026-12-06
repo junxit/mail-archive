@@ -4,8 +4,9 @@ vault, through #4's job runner, on a thread worker (D6).
 It does what ``mail-archive archive`` does (:func:`mail_archive.cli._archive`), with its
 progress in the status bar and what it did in notifications:
 
-1. Under the vault's lock, and only while the config file still lists the account, it journals
-   the messages to archive (:func:`~mail_archive.core.jobs.start_archive`): those on the server
+1. Under the vault's lock, which it takes for each account in turn (below), and only while the
+   config file still lists the account, it journals the messages to archive
+   (:func:`~mail_archive.core.jobs.start_archive`): those on the server
    at the last sync, not in the vault yet, and not removed from it (#124). A Gmail view, such
    as INBOX or a label, is archived by its rows' ids, since Gmail's mail is archived from All
    Mail (D2), and is a folder's archive all the same, so it leaves removed mail alone; ``e``
@@ -27,6 +28,17 @@ note says so and which key tries the account again. The note doesn't repeat what
 own notification said. A login refused when the archive makes it, whether the server refuses it
 now or another job recorded a refusal meanwhile, stops that account the same way, after its
 messages were journaled; the next archive takes that job up.
+
+**The vault's lock (#320).** Asking whether a login would be refused waits for the answer of a
+login of the account on its way (#239), so the archive asks before it takes the lock, which it
+takes for each account in turn rather than once for them all. Its login, made under the lock,
+doesn't wait for the account's turn: if another login of the account set off since it asked, as
+a watcher's reconnection may, its own isn't sent, and the archive lets the lock go, asks again,
+which waits for that login's answer, and journals again, which resumes the job it made. So no
+wait for another login's answer is under the lock, and a command started meanwhile that needs
+the vault, such as a restore from the vault bin, isn't turned away as busy. Another command can
+take the lock between two accounts, though: the archive then stops there, as one that finds the
+vault busy as it starts does.
 
 Nothing here can change a server: the session is read-only (D9, invariant 7).
 """
@@ -57,7 +69,7 @@ from mail_archive.core.jobs import (
     start_archive,
 )
 from mail_archive.core.listing import Source
-from mail_archive.core.logins import LoginRefused
+from mail_archive.core.logins import LoginInFlight, LoginRefused
 from mail_archive.core.mime import read_document
 from mail_archive.core.search import BodyText, IndexProgress, index_vault
 from mail_archive.core.state import attach_vault
@@ -125,18 +137,22 @@ class Logins(Protocol):
         """
         ...
 
-    def log_in(self, account: Account) -> ImapSession:
+    def log_in(self, account: Account, *, waits: bool = True) -> ImapSession:
         """Log in to an account's server, read-only, unless the server refused the same
         password before.
 
         Args:
             account: The account.
+            waits: Wait for the account's turn while another login of it is on its way; the
+                archive's, made under the vault's lock, doesn't (#320).
 
         Returns:
             The session, to be used in a ``with`` block.
 
         Raises:
             LoginRefused: If the server refuses the login, now or before, as said then.
+            LoginInFlight: If it doesn't wait, and another login of the account is on its way,
+                so that it wasn't sent (#320).
             ImapError: If the server can't be reached, or fails the login only for now.
             CredentialError: If the account's password can't be read.
         """
@@ -220,54 +236,105 @@ def _archive(
     logins: Logins | None,
     batch_size: int,
 ) -> None:
-    """Do what :func:`archive` says, raising what it can expect."""
+    """Do what :func:`archive` says, raising what it can expect.
+
+    Each request's account is archived under a hold of the vault's lock of its own, which
+    :func:`_request` takes once it has asked about the account's login, rather than one hold for
+    them all: asking waits for the answer of a login of the account on its way (#239), and no
+    such wait is under the lock, which a command started meanwhile would find busy (#320).
+    """
     with closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
         vault = open_vault(config.vault, create=True, check_mounts=backends.check_mounts)
         archived: set[str] = set()
-        with vault_lock(backends.data_dir / LOCK_DIR, vault), closing(vault.open_db()) as vault_db:
-            # Another command may have removed the account since the TUI read the config; its
-            # mail mustn't reach the vault unretired, so the config is read again, as the
-            # archive command does, under the lock that account remove holds too.
-            listed = load_config(
-                backends.config_path,
-                default_vault=backends.default_vault,
-                required=backends.config_required,
-                check_vault=False,
-            ).accounts
-            for request in requests:
-                if reporter.stopping:
-                    break
-                if request.account not in listed:
-                    reporter.note(
-                        f"Nothing archived from {request.label}: the account was removed from, "
-                        "or changed in, the config file",
-                        "error",
-                    )
-                    continue
-                # Asked before anything is journaled, so that a refusal that stands leaves the
-                # vault as it was, and tells the account's server nothing (#151).
-                if logins is not None and logins.refuses(request.account):
-                    reporter.note(_refused(logins, request), "error")
-                    continue
-                plan = _plan(cache, vault, vault_db, request)
-                if plan.job is None:
-                    reporter.note(_nothing(cache, request, plan))
-                    continue
-                try:
-                    result = _run(
-                        reporter, backends, vault, vault_db, request, plan, logins, batch_size
-                    )
-                except LoginRefused:  # Refused as this login was made, and said then (#151).
-                    if logins is None:  # Only its log_in() raises it; anything else goes out.
-                        raise
-                    reporter.note(_refused(logins, request), "error")
-                    continue
+        for request in requests:
+            if reporter.stopping:
+                break
+            if _request(reporter, backends, cache, vault, request, logins, batch_size):
                 archived.add(request.account.id)
-                reporter.note(*_said(request, plan, result))
         for account in sorted(archived):
             failure = _index(reporter, cache, vault, account)
             if failure is not None:
                 reporter.note(failure, "warning")
+
+
+def _request(
+    reporter: Reporter,
+    backends: Backends,
+    cache: sqlite3.Connection,
+    vault: Vault,
+    request: ArchiveRequest,
+    logins: Logins | None,
+    batch_size: int,
+) -> bool:
+    """Archive what one request asks for, and say what it did, raising what it can expect.
+
+    It asks whether the account's login would be refused before it takes the vault's lock, as
+    asking waits for a login of the account on its way (#239). Under the lock it reads the
+    config again, journals the messages, and logs in without waiting for the account's turn: if
+    another login of the account set off since it asked, its own isn't sent, and it lets the
+    lock go and asks again, which waits for that login's answer, then journals again, which
+    resumes the job it made, and logs in (#320). So no wait for another login's answer is ever
+    under the lock. Each try waits for the answer of a login that set off since the last one
+    asked, so tries don't spin; a job asked to stop meanwhile goes on to its run, which cancels
+    it and says so, as ever.
+
+    Returns:
+        Whether it archived the account's mail, which is then indexed.
+    """
+    while True:
+        # Asked before anything is journaled, so that a refusal that stands leaves the vault as
+        # it was, and tells the account's server nothing (#151); and before the lock (#320).
+        if logins is not None and logins.refuses(request.account):
+            reporter.note(_refused(logins, request), "error")
+            return False
+        with vault_lock(backends.data_dir / LOCK_DIR, vault), closing(vault.open_db()) as vault_db:
+            if not _listed(backends, request.account):
+                reporter.note(
+                    f"Nothing archived from {request.label}: the account was removed from, or "
+                    "changed in, the config file",
+                    "error",
+                )
+                return False
+            plan = _plan(cache, vault, vault_db, request)
+            if plan.job is None:
+                reporter.note(_nothing(cache, request, plan))
+                return False
+            try:
+                result = _run(
+                    reporter, backends, vault, vault_db, request, plan, logins, batch_size
+                )
+            except LoginInFlight:  # Set off since it asked: waited for without the lock (#320).
+                if logins is None:  # Only its log_in() raises it; anything else goes out.
+                    raise
+                continue
+            except LoginRefused:  # Refused as this login was made, and said then (#151).
+                if logins is None:  # Only its log_in() raises it; anything else goes out.
+                    raise
+                reporter.note(_refused(logins, request), "error")
+                return False
+            reporter.note(*_said(request, plan, result))
+            return True
+
+
+def _listed(backends: Backends, account: Account) -> bool:
+    """Whether the config file still lists an account as the TUI read it. Another command may
+    have removed it since; its mail mustn't reach the vault unretired, so the config is read
+    again, as the archive command does, under the vault's lock, which account remove holds too.
+
+    Args:
+        backends: What the run works on.
+        account: The account.
+
+    Returns:
+        True while the config file lists it, unchanged.
+    """
+    listed = load_config(
+        backends.config_path,
+        default_vault=backends.default_vault,
+        required=backends.config_required,
+        check_vault=False,
+    ).accounts
+    return account in listed
 
 
 def _plan(
@@ -306,10 +373,13 @@ def _run(
     logins: Logins | None,
     batch_size: int,
 ) -> ArchiveResult:
-    """Archive a plan's messages, showing how far it has got.
+    """Archive a plan's messages, showing how far it has got, under the vault's lock: so its
+    login, through ``logins``, doesn't wait for the account's turn (#320).
 
     Raises:
         LoginRefused: If the server refuses the login, as ``logins`` has said (#151).
+        LoginInFlight: If another login of the account is on its way, so that this one wasn't
+            sent (#320).
     """
     reporter.progress(_progress(request.short, 0, plan.pending))
 
@@ -317,7 +387,9 @@ def _run(
         reporter.progress(_progress(request.short, event.done, event.total))
 
     account = request.account
-    opened = backends.open_session(account) if logins is None else logins.log_in(account)
+    opened = (
+        backends.open_session(account) if logins is None else logins.log_in(account, waits=False)
+    )
     with opened as session:
         return run_archive(
             session,

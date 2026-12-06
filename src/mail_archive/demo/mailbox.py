@@ -437,15 +437,14 @@ class DemoMailbox:
         """
         return self._server(account).connect()
 
-    def _open_writable_session(
-        self, account: Account, *, password: str | None = None
-    ) -> WritableSession:
+    def _open_writable_session(self, account: Account, *, password: str) -> WritableSession:
         """Open a session on an account's in-memory server that may also change mail (#9).
 
         Args:
             account: The account.
             password: The password read for the login, as the TUI's writes give it (#238),
-                which the in-memory servers don't ask for.
+                which the in-memory servers don't ask for. It must be given, as to a real
+                run's opener, which reads none of its own (#320).
 
         Returns:
             The session.

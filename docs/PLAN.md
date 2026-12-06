@@ -858,21 +858,39 @@ each folder in an account:
    accounts are archived as ever. A login the server refuses as the archive makes it is recorded
    and said as a sweep's is, and leaves that account the same way, its messages journaled; the
    next archive takes that job up. `ctrl+r`'s sweep, then a changed password, each end the
-   refusal, and the next `e` archives.
+   refusal, and the next `e` archives. The archive asks before it takes the vault's lock, which
+   it takes for each account in turn rather than once for them all, so that asking's wait is
+   never under it (#320). Under the lock it journals the account's messages, then logs in
+   without waiting for its turn (`waits=False`): if another login of the account set off since
+   it asked, as a watcher's reconnection may, its own isn't sent (`LoginInFlight`), and the
+   archive lets the lock go, asks again, which waits for that login's answer, and journals and
+   logs in again, which resumes the job it journaled. So no wait for another login's answer is
+   under the lock, which a command started meanwhile, such as a restore from the vault bin,
+   would find busy; another command can take the lock between two accounts, though, and the
+   archive then stops there, as one that finds the vault busy as it starts does.
 
    **Changing mail (#238)** logs in through that same `Logins` too: `U`, `s`, `m`, `#`, `u` and
    the read mark that opening a message sets, each on its job's thread, by the reader's rules.
    The tripwire keeps every name that writes out of the app and its logins (#178), so the
    writable opener is wired in `tui/writing.py`, and the app hands each write job its `Logins`,
-   whose `RefusedLogins` the job logs in through. Before a write opens anything, it asks whether
-   its login would be refused without being tried, as an archive does: if it would, it sends
-   nothing, opens nothing, not even the vault a delete makes when there is none yet, and says
-   the login was refused and which key tries the account again, in the reader's words. A write
-   whose login the server refuses as it is made says the same; the refusal is recorded and said
-   once, as a sweep's is, so the automatic sweeps pass the account over too. A write's login
-   that works ends a refusal, as any other does. The read mark says nothing of a refusal, as it
-   says nothing when it works: the refusal's own notification said it, and the status bar
-   names the account.
+   whose `RefusedLogins` the job logs in through; the opener logs in with the password it is
+   handed, the one `RefusedLogins` read, and has no way to read the account's own (#320). Before
+   a write opens anything, it asks whether its login would be refused without being tried, as
+   an archive does: if it would, it sends nothing, opens nothing, not even the vault a delete
+   makes when there is none yet, and says the login was refused and which key tries the account
+   again, in the reader's words. A write that holds the vault's lock takes it before it logs in,
+   as before, but its login doesn't wait under the lock for another of the account's (#320): if
+   one set off since the write asked, as a watcher's reconnection may, the write's isn't sent
+   (`LoginInFlight`), and the write lets the lock go, asks again, which waits for that login's
+   answer, and tries again. So no wait for another login's answer holds the lock, and a command
+   whose turn comes while the write logs in, such as a sync's step after its sweep, still finds
+   the vault busy, rather than the write. With no vault yet, a delete logs in first, as there is
+   no lock to hold, and makes the vault only once its login is answered, so that a refusal met as
+   it logs in makes nothing either. A write whose login the server refuses as it is made says
+   the same as one refused before; the refusal is recorded and said once, as a sweep's is, so
+   the automatic sweeps pass the account over too. A write's login that works ends a refusal, as
+   any other does. The read mark says nothing of a refusal, as it says nothing when it works:
+   the refusal's own notification said it, and the status bar names the account.
 
    **One login in flight (#156).** Of an account's logins, one at a time goes to its server,
    whoever makes it: the watcher, a sweep, the reader, an archive or a write. Which waits is
@@ -887,7 +905,10 @@ each folder in an account:
    Each login reads its password before it waits, so a keychain prompt nobody answers holds up
    only the login that asked for it; and the wait lets go of `RefusedLogins`'s lock, which the
    status bar takes on the UI thread to ask which account is refused. Meanwhile keys answer, and
-   the reader says "Fetching from the server…", as for any message the server sends. A login
+   the reader says "Fetching from the server…", as for any message the server sends. No such
+   wait is under the vault's lock, so a command that needs the vault meanwhile isn't turned away
+   as busy (#320): a write or an archive asks before it takes the lock, and its login under the
+   lock doesn't wait, but has it let the lock go and wait (above). A login
    waits at most 30 seconds, as long as a login waits for its server, then fails as one the
    server didn't answer, without being sent. A watcher's own login stops as the watcher does, as
    the app ends (#239): a wait for its turn ends at once, and one whose turn has come isn't
@@ -1410,7 +1431,8 @@ message from a label folder only removes the label, so the mail stays in All Mai
   connection of its own for the job that makes it and logs out at its end, so the connections
   that read can't write, and the TUI runs one write job at a time, so two writes never race on
   one account. Its login goes through the same refused logins as the others', so not with a
-  password the server refused (§5.5, step 9, #238). The
+  password the server refused (§5.5, step 9, #238), and doesn't wait under the vault's lock
+  for another login's answer (#320). The
   background connection belongs to the account's watcher (`core/live.py`, §5.5 step 9), on a
   thread of its own rather than a Textual thread worker (#112): the workers share the event
   loop's pool, CPUs plus 4 threads, so a few watchers on a small machine would leave none for a
@@ -1426,7 +1448,11 @@ message from a label folder only removes the label, so the mail stays in All Mai
   session rather than hang it, and the app's exit closes a watcher's connection within the
   second. The connections' logins, a write's too, don't go to the server at once: one login per
   account is on its way at a time, and another waits for its answer on its own thread, so a
-  wrong password goes once (§5.5, step 9, #156).
+  wrong password goes once (§5.5, step 9, #156). That wait never holds the vault's lock:
+  `vault_lock()` doesn't wait, so a command that finds the lock held is turned away as busy, and
+  none is for a write or an archive waiting for another login's answer. Each asks before it
+  takes the lock, an archive for each account in turn, and logs in under it without waiting,
+  letting it go to wait for a login that set off since it asked (§5.5, step 9, #320).
 - **The UI thread never touches the network or the disk.** Network and disk writes run in Textual
   thread workers, and the watchers' on their threads (above). The TUI's reads of SQLite run on a
   data thread of its own (`tui/data.py`, one thread worker with one connection), since an

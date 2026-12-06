@@ -63,25 +63,25 @@ class WritableSessionOpener(Protocol):
 
     It is a factory of its own, apart from :class:`SessionOpener`, so that sync and archive,
     which take an :class:`~mail_archive.core.imap.ImapSession`, can't open a session that
-    writes (docs/decisions.md, D9, invariants 1 and 7).
+    writes (docs/decisions.md, D9, invariants 1 and 7). It logs in only with the password it is
+    handed, and has no way to read the account's own (#320), so that a write logs in only with
+    a password the run's refused logins read for it (#238).
     """
 
-    def __call__(self, account: Account, *, password: str | None = None) -> WritableSession:
+    def __call__(self, account: Account, *, password: str) -> WritableSession:
         """Log in to an account's server, with the writes the TUI's actions need.
 
         Args:
             account: The account.
-            password: The password to log in with, in place of the account's own from the
-                keychain or its ``password_cmd``: the TUI's writes log in with the one the
-                run's refused logins read for them, as every other login of the TUI's does
-                (#238). None for the account's own.
+            password: The password to log in with, which the caller must give, never the
+                account's own as read here (#320): the TUI's writes give the one the run's
+                refused logins read for them, as every other login of the TUI's does (#238).
 
         Returns:
             The session, to be used in a ``with`` block.
 
         Raises:
             ImapError: If the server can't be reached or refuses the login.
-            CredentialError: If the account's own password can't be had.
         """
         ...
 
@@ -143,8 +143,9 @@ class Backends:
             password can't be had. Given a password, it logs in with that one instead.
         open_writable_session: Logs in to an account's server with the writes the TUI's
             actions need (:class:`WritableSessionOpener`, #9). It is a factory of its own, so
-            sync and archive can't reach it (D9): they take ``open_session``. Given a password,
-            it logs in with that one instead, as the TUI's writes have it do (#238).
+            sync and archive can't reach it (D9): they take ``open_session``. It logs in with
+            the password it is given, which the TUI's writes read through the run's refused
+            logins (#238), and reads none of its own (#320).
         read_password: Reads an account's own password, from the keychain or its
             ``password_cmd``, as ``open_session`` does before it logs in, but logging in to
             nothing. It raises ``CredentialError`` if the password can't be had. Live updates

@@ -55,6 +55,13 @@ answered it. An account's watcher has its own logins given one, which it sets as
 to stop, so that its thread, which the app's end waits for, waits for no other login's answer.
 The other logins wait as before, and a login already sent goes on until its answer.
 
+**A login that doesn't wait (#320).** A login asked not to wait for its account's turn
+(``waits=False``), as the TUI's writes and archive make theirs under the vault's lock, raises
+:class:`LoginInFlight` at once while another login of the account is on its way: it has sent
+nothing, and nothing is recorded, so that its caller can let the lock go and wait for that
+login's answer without it, as :meth:`RefusedLogins.refuses` waits. It has read the password, as
+every login does before it looks at the turn. Every other login waits as before.
+
 **Asking first.** :meth:`RefusedLogins.refuses` says whether :meth:`RefusedLogins.log_in` would
 raise without logging in, for work that writes before it connects, such as the TUI's archive
 (#151). It reads the password only where an account's refusal is recorded, and tells no server
@@ -198,6 +205,14 @@ class LoginRefused(ImapLoginError):
         """
         super().__init__(message)
         self.tried = tried
+
+
+class LoginInFlight(ImapConnectionError):
+    """A login asked not to wait for its account's turn (``waits=False``) found another login of
+    the account on its way to the server, so it wasn't sent (#320): as a write's or an archive's,
+    made under the vault's lock, which then lets the lock go to wait for that login's answer.
+    Nothing is recorded, as no server answered it, and the message holds no password. It is a
+    connection error, so that one no caller expects is said as a login that wasn't sent."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -464,6 +479,7 @@ class RefusedLogins:
         *,
         again: bool = False,
         stop: LoginStop | None = None,
+        waits: bool = True,
     ) -> S:
         """Log in to an account's server, unless it refused the same password before; and only
         once no other login of the account is on its way there (#156).
@@ -476,7 +492,9 @@ class RefusedLogins:
         last read in that time raised one of ``no_password``: it raises an error of that one's
         kind, with its words, at once (#236). Once ``stop`` is set, it sends nothing: its wait
         for the turn ends at once, a turn that has come is given back unused, and a login that
-        hasn't begun reads nothing (#239).
+        hasn't begun reads nothing (#239). Without ``waits``, it doesn't wait for the turn at
+        all: another login of the account on its way has it raise :class:`LoginInFlight`, having
+        sent nothing (#320).
 
         Args:
             account: The account id.
@@ -487,6 +505,10 @@ class RefusedLogins:
                 ``ctrl+r`` does, unless it was refused again since this began, by another login.
             stop: Stops the login, from any thread, unless it has been sent, as a watcher stops
                 its own as it is asked to stop (#239); None for a login that nothing stops.
+            waits: Wait for the account's turn while another login of the account is on its
+                way, as every login does but one made under the vault's lock, as a write's or
+                an archive's is: False raises :class:`LoginInFlight` then, so that the caller
+                can let the lock go and wait without it (#320).
 
         Returns:
             The session, of the kind ``open_session`` opens: the TUI's writes log in through
@@ -501,6 +523,8 @@ class RefusedLogins:
                 login's.
             ImapLoginError: If the server fails the login only for now (:data:`UNAVAILABLE`),
                 which isn't recorded, so the next login tries again.
+            LoginInFlight: If it doesn't wait, and another login of the account is on its way,
+                so that this one wasn't sent (#320).
             ImapConnectionError: If another login of the account had no answer within
                 :attr:`wait` seconds, so that this one wasn't sent; or ``stop`` was set before
                 it was sent, with :data:`STOPPED` (#239); or as logging in raises it.
@@ -523,7 +547,7 @@ class RefusedLogins:
             digest = self._digest(password)
             if self._refused_before(account, digest, read) and not again:
                 raise self._pass_over(account)
-            turn = self._take_turn(account, stop)
+            turn = self._take_turn(account, stop, waits=waits)
             try:
                 answered = self._last_answered(account)
                 if (
@@ -782,29 +806,45 @@ class RefusedLogins:
             logger.debug("%s's password is the one its server refused; no login", account)
         return _passed_over(unsent)
 
-    def _take_turn(self, account: str, stop: LoginStop | None = None) -> _Turn:
+    def _take_turn(
+        self, account: str, stop: LoginStop | None = None, *, waits: bool = True
+    ) -> _Turn:
         """Wait until no other login of an account is on its way to the server, then take the
         account's turn, which :meth:`_end_turn` gives back (#156); unless the login is stopped
-        first, which ends the wait at once (#239).
+        first, which ends the wait at once (#239), or doesn't wait at all (#320).
 
         It waits on the condition, which lets the lock go meanwhile, so that nothing that only
         asks about the refusals, as ``in`` does, waits for a login; the stop tells the condition
         as it is set. It is given no password and no digest, so that its frame, which a
-        traceback of its timeout, or of its stop, keeps, holds neither.
+        traceback of its timeout, of its stop, or of a login that doesn't wait, keeps, holds
+        neither.
 
         Args:
             account: The account id.
             stop: Ends the wait at once, once set, from any thread; None for a wait that only
                 the other login's answer, or the timeout, ends.
+            waits: Whether to wait for the turn; False takes it only if it is free, looking
+                once, under the lock, so that no login can take it in between (#320).
 
         Returns:
             The turn.
 
         Raises:
+            LoginInFlight: If it doesn't wait, and another login of the account has the turn:
+                then this one isn't sent (#320).
             ImapConnectionError: If the other login had no answer within :attr:`wait` seconds:
                 then this one isn't sent, as if the server hadn't answered it; or if this one
                 was stopped, which isn't sent either (:data:`STOPPED`, #239).
         """
+        if not waits:  # One made under the vault's lock: it never waits there (#320).
+            with self._lock:
+                if account not in self._turns:
+                    turn = self._turns[account] = _Turn()
+                    return turn
+            logger.debug("a login to %s found another on its way, and wasn't sent", account)
+            raise LoginInFlight(
+                "another login of the account is on its way to the server, so this one wasn't sent"
+            )
         wait = self.wait
         telling = nullcontext() if stop is None else stop._telling(self._ended)
         with telling, self._ended:

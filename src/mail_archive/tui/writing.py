@@ -40,7 +40,15 @@ account.
 
 **The vault's lock.** A flag change and a delete may touch the vault, so they hold it; a move
 doesn't touch the vault at all, and holds nothing. A job that can't get the lock says so and
-changes nothing.
+changes nothing. A job takes the lock before it logs in, as ever, but its login doesn't wait
+under the lock for another of the account's on its way (#320): it isn't sent, the job lets the
+lock go, waits for that login's answer as it asks again whether its own would be refused, and
+tries again. So no wait for another login's answer holds the lock, which a command started
+meanwhile would find busy. With no vault yet, a delete logs in first, and makes the vault only
+once its login is answered, so a refusal met as it logs in makes nothing (#320).
+
+**The password.** The writable opener logs in with the password it is handed, which the run's
+refused logins read for the job, and has no way to read the account's own (#320).
 
 **Opening a message** sets ``\\Seen`` through :func:`flags` too, unless
 ``mark_read_on_open = false`` (D21): :func:`read_on_open` says whether to, so the app asks once
@@ -67,7 +75,7 @@ from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.imap import ImapError, WritableSession
 from mail_archive.core.listing import Folder, Row
-from mail_archive.core.logins import LoginRefused, RefusedLogins
+from mail_archive.core.logins import LoginInFlight, LoginRefused, RefusedLogins
 from mail_archive.core.state import Detail, Place, attach_vault
 from mail_archive.core.sync import LOCK_DIR
 from mail_archive.core.vault import (
@@ -504,36 +512,90 @@ def _attempt(
 
     It asks first whether the account's login would be refused without being tried, as an
     archive does (#151), so that a refusal that stands opens nothing, not even the vault a
-    delete would make (#238). Then ``vault.db`` is attached to the header cache either way, so
-    that the write can tell whether the vault holds a copy; only a job that may change the
-    vault holds its lock and opens its own connection to it. The login comes last, through
-    :func:`_log_in`.
+    delete would make (#238); asking waits for the answer of a login of the account on its way
+    (#239), with no lock held. Then :func:`_try` makes one try at the write, whose login doesn't
+    wait for its account's turn under the vault's lock (#320): if another login of the account
+    set off since it asked, as a watcher's reconnection may, its own isn't sent, the try lets
+    the lock go, and this asks again, which waits for that login's answer, then tries again. So
+    no wait for another login's answer is under the lock, which a command started meanwhile
+    would find busy. Each try waits for the answer of a login that set off since the last one
+    asked, so tries don't spin.
 
     Raises:
         LoginRefused: If the account's login is refused, now or before (#238).
     """
-    if logins.refused.refuses(account.id, partial(backends.read_password, account)):
-        raise logins.refused.passed_over(account.id)  # As the login itself would (#271).
-    opened = (
-        open_vault(config.vault, create=create, check_mounts=backends.check_mounts)
-        if create or _vault(config)
-        else None
-    )
-    with closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
-        if opened is None or not vault:
-            with attach_vault(cache, opened), _log_in(backends, logins, account) as session:
-                body(session, cache, _Held(None, None))
-            return
+    while True:
+        if logins.refused.refuses(account.id, partial(backends.read_password, account)):
+            raise logins.refused.passed_over(account.id)  # As the login itself would (#271).
+        try:
+            _try(backends, config, logins, account, body, vault=vault, create=create)
+        except LoginInFlight:  # Set off since it asked: waited for without the lock (#320).
+            continue
+        return
+
+
+def _try(
+    backends: Backends,
+    config: Config,
+    logins: Logins,
+    account: Account,
+    body: Body,
+    *,
+    vault: bool,
+    create: bool,
+) -> None:
+    """Make one try at a write, once its login has been asked about, as :func:`_attempt` says.
+
+    ``vault.db`` is attached to the header cache either way, so that the write can tell whether
+    the vault holds a copy; only a job that may change the vault holds its lock and opens its
+    own connection to it. Such a job takes the lock before it logs in, as ever, so that a
+    command whose turn comes while it logs in, such as a sync's after its sweep, finds the vault
+    busy rather than the write; and so that a vault another command holds stops the write with
+    no login made. Its login doesn't wait under the lock for another of the account's (#320).
+    With no vault yet, there is no lock to hold: the login comes first, waiting for its turn as
+    any login does, and a delete makes the vault only once its login is answered, so that a
+    refusal met as the login is made makes nothing (#320); a vault found busy then stops the job,
+    and its session logs out as the ``with`` block ends, as on every error. A job that doesn't
+    touch the vault holds no lock, and its login waits for its turn as any login does.
+
+    Raises:
+        LoginInFlight: If the job holds the vault's lock, and another login of the account is on
+            its way, so that this one wasn't sent; the lock is let go as it is raised (#320).
+        LoginRefused: If the account's login is refused, now or before (#238).
+    """
+    if vault and _vault(config):  # The lock first, as ever; the login, under it, doesn't wait.
+        opened = open_vault(config.vault, check_mounts=backends.check_mounts)
         with (
+            closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache,
             vault_lock(backends.data_dir / LOCK_DIR, opened),
             closing(opened.open_db()) as vault_db,
             attach_vault(cache, opened),
-            _log_in(backends, logins, account) as session,
+            _log_in(backends, logins, account, waits=False) as session,
         ):
             body(session, cache, _Held(opened, vault_db))
+        return
+    with _log_in(backends, logins, account) as session:  # No lock to hold yet: it may wait.
+        opened = (
+            open_vault(config.vault, create=create, check_mounts=backends.check_mounts)
+            if create or _vault(config)
+            else None
+        )
+        with closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
+            if opened is None or not vault:
+                with attach_vault(cache, opened):
+                    body(session, cache, _Held(None, None))
+                return
+            with (
+                vault_lock(backends.data_dir / LOCK_DIR, opened),
+                closing(opened.open_db()) as vault_db,
+                attach_vault(cache, opened),
+            ):
+                body(session, cache, _Held(opened, vault_db))
 
 
-def _log_in(backends: Backends, logins: Logins, account: Account) -> WritableSession:
+def _log_in(
+    backends: Backends, logins: Logins, account: Account, *, waits: bool = True
+) -> WritableSession:
     """Log in to change an account's mail, on the job's thread, through the run's refused logins
     (#238): taking the account's turn, and not with a password its server refused, until that
     refusal has ended. A refusal it meets is recorded, and said once; a login that works ends
@@ -543,12 +605,16 @@ def _log_in(backends: Backends, logins: Logins, account: Account) -> WritableSes
         backends: What the run works on: how it reads a password, and its writable opener.
         logins: How the run logs in.
         account: The account.
+        waits: Wait for the account's turn while another login of it is on its way; one made
+            under the vault's lock doesn't (#320).
 
     Returns:
         The session, to be used in a ``with`` block.
 
     Raises:
         LoginRefused: If the server refuses the login, now or before.
+        LoginInFlight: If it doesn't wait, and another login of the account is on its way, so
+            that this one wasn't sent (#320).
         ImapError: If the server can't be reached, or fails the login only for now; or another
             login of the account had no answer in time, so that this one wasn't sent.
         CredentialError: If the account's password can't be read.
@@ -557,6 +623,7 @@ def _log_in(backends: Backends, logins: Logins, account: Account) -> WritableSes
         account.id,
         partial(backends.read_password, account),
         partial(_open_with, backends.open_writable_session, account),
+        waits=waits,
     )
 
 
