@@ -1,0 +1,2 @@
+- Changed: the roadmap adds the 14 tickets filed on 2026-12-06, and a Later table of the 58 tickets, 50 from Phase 2, that gate no phase (roadmap-2026-12-06)
+- Changed: the roadmap names two groups that each land in one pull request, #313 with #411 and #404 with #407, and the docs follow D13's groups (roadmap-2026-12-06)

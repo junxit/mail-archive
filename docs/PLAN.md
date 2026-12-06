@@ -2341,6 +2341,6 @@ the binding record; in short:
 | Vault file names | `.eml` files with MailVault-style names, `<uidvalidity>-<uid>:2,<FLAGS>.eml` ([D2](decisions.md#d2-vault-file-format-eml-files-with-mailvault-style-names)) |
 | First accounts | IMAP with app passwords. Microsoft 365 and Outlook.com are a P2 optional extra ([D3](decisions.md#d3-accounts)) |
 | gmail-archiver | Left alone. Its code is reference material only ([D4](decisions.md#d4-gmail-archiver-stays-independent)) |
-| Tickets | One per pull request, grouped into one milestone per phase ([D13](decisions.md#d13-tickets-and-workflow)) |
+| Tickets | A pull request each, or one for a small group of tickets that change the same code, where [ROADMAP.md](ROADMAP.md) names the group; a milestone per phase, and Later, which gates no phase ([D13](decisions.md#d13-tickets-and-workflow)) |
 | Sample data | A demo mailbox mode, `--demo` ([D12](decisions.md#d12-demo-mailbox)) |
 | Smaller defaults | The name `mail-archive`, Python 3.15 or newer, a private repo under junxit, and the vault at `~/MailArchive` |

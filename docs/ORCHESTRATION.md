@@ -24,7 +24,7 @@ state from these:
 |---|---|
 | Ticket status | GitHub issues and milestones |
 | What depends on what | The "Depends on" list in each issue body, mirrored in [ROADMAP.md](ROADMAP.md) |
-| Work in progress | The issue's `in progress` label, a `feature/<n>-<slug>` branch, its worktree, and its pull request (with `Closes #<n>`) once opened |
+| Work in progress | The issue's `in progress` label, a `feature/<n>-<slug>` branch (a group's tickets share its first ticket's), its worktree, and its pull request (with `Closes #<n>`) once opened |
 | Review feedback | The owner's comments on the pull request: inline review comments, reviews and the conversation |
 | Worktrees | `git worktree list` |
 

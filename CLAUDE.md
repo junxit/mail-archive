@@ -88,4 +88,4 @@ Update docs in the same pull request as the change that affects them:
 | Architecture or data flow changes | `docs/PLAN.md` |
 | Tickets are added, split or reordered | `docs/ROADMAP.md` |
 | A user-facing command, option, config key or data location changes | `README.md` |
-| Any pull request | its own `changelog.d/<n>.txt`, one line per change (CONTRIBUTING.md) |
+| Any pull request | its own `changelog.d/<n>.txt` for each ticket it closes, one line per change (CONTRIBUTING.md) |
