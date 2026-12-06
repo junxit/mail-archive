@@ -129,6 +129,10 @@ MARK_TRY_SECONDS = 2.0
 #: the app can't tell when that ends. The next opening of the message, or ``U``, marks it then.
 MARK_WAIT_SECONDS = 60.0
 
+#: What ``U`` says as it takes back a read mark that waits for the vault, while the header cache
+#: has its message unread: the mark never reached the server, so nothing is sent (#386).
+TAKEN_BACK = "Left it unread: its read mark hadn't reached the server yet."
+
 #: How many read marks may wait for the vault at once, one for each message, as while an
 #: archive holds the lock and the user reads on (#386). Each is made by a job of its own, with a
 #: login of its own, once the vault is free, so the bound keeps that run of logins short; past
@@ -316,6 +320,7 @@ def flags(
     *,
     logins: Logins,
     quiet: bool = False,
+    taking_back: bool = False,
 ) -> None:
     """Add or take away flags on one message: a job's body.
 
@@ -333,15 +338,26 @@ def flags(
             (:class:`ReadMarkWaits`), to be made again once the vault is free; and which sends
             nothing for a message the header cache has read, or no longer has, asking the cache
             before it takes the lock or logs in, so that it makes no login for nothing (#386).
+        taking_back: Whether it is ``U`` taking ``\\Seen`` away from a message whose read mark
+            waits for the vault, shown read: while the header cache has the message unread, as
+            it does unless another client read it meanwhile, that mark never reached the server,
+            so it sends nothing, takes neither the lock nor a login, and says
+            :data:`TAKEN_BACK`; otherwise it takes ``\\Seen`` away, as ``U`` does on any read
+            message (#386).
     """
-    if quiet:
+    if quiet or taking_back:
         try:
             found = _cached(backends, config, change)
         except VaultError, OSError, DatabaseError, sqlite3.Error:
             pass  # The job meets it again, and says so, as ever.
         else:
-            if found is None or found.account != change.account.id or _has(change, found):
+            if quiet and (
+                found is None or found.account != change.account.id or _has(change, found)
+            ):
                 return  # Gone, or read already: not wanted, so no login for nothing (#386).
+            if taking_back and found is not None and _has(change, found):
+                reporter.note(TAKEN_BACK)  # Unread still: the read mark is simply not made.
+                return
 
     def body(session: WritableSession, cache: sqlite3.Connection, held: _Held) -> None:
         try:
@@ -352,6 +368,9 @@ def flags(
             raise
         if quiet and _has(change, copy):
             return  # The read mark, of a message the cache has read already (#386).
+        if taking_back and _has(change, copy):
+            reporter.note(TAKEN_BACK)  # Unread again since it asked: nothing to take away.
+            return
         done = writes.change_flags(
             session,
             cache,

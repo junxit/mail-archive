@@ -398,9 +398,10 @@ async def test_u_while_a_read_mark_waits_takes_it_back(
 ) -> None:
     """While the read mark of an unread message only on the server waits for the vault, U on
     the message, which the list shows read, isn't turned away as a change running already: it
-    takes the read mark back, sending nothing, so the message stays unread on the server, in the
-    cache and in the list, and no read mark follows; whether the vault is still held, or let go
-    but not yet looked at again (#386)."""
+    takes the read mark back, its job finding the message unread in the header cache, so it
+    sends nothing and logs in to nothing; the message stays unread on the server, in the cache
+    and in the list, and no read mark follows; whether the vault is still held, or let go but
+    not yet looked at again (#386)."""
     app = marking(demo, every=0.05 if vault_held else 60.0)
     said, started = Said(app), writes_started(app, monkeypatch)
     async with app.run_test(size=SIZE) as pilot:
@@ -416,15 +417,97 @@ async def test_u_while_a_read_mark_waits_takes_it_back(
             assert not shown_unread(app, key)
             if vault_held:
                 await pilot.press("U")
-                await settle(pilot)
+                await done(pilot, app)
         if not vault_held:
             await pilot.press("U")
-            await settle(pilot)
+            await done(pilot, app)
         await pilot.pause(0.5)  # Ten looks at the vault, for the first case: none makes it.
         await settle(pilot)
         assert said.texts == [TAKEN_BACK], said.texts
-        assert started == [writing.KIND]  # The read mark's, turned away; U ran no job.
+        assert started == [writing.KIND, writing.KIND]  # The read mark's, turned away; U's.
+        assert demo.servers[WORK].calls.count("LOGOUT") == 0  # No write's session, so no login.
         assert stores(demo) == []
+        assert "\\Seen" not in server_flags(demo, folder, uid) and not seen_in_cache(demo, key)
+        assert shown_unread(app, key)
+
+
+async def test_U_on_a_waiting_mark_shown_unread_marks_it_read(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While the read mark of an unread message only on the server waits, the list is read
+    again, as the poll reads it once another process has written, and shows the message unread,
+    as the cache has it. U on it then marks it read, as U does on any unread message, rather than
+    take the mark back: one UID STORE, U's, which says "Marked it read." The read mark that
+    waits, wanting the same, is made as U's job ends, finds the message read in the cache, and
+    sends nothing, not even a login (#386)."""
+    app = marking(demo, every=60.0)  # No look at the vault: U's job's end makes the mark.
+    said, started = Said(app), writes_started(app, monkeypatch)
+    server = demo.servers[WORK]
+    async with app.run_test(size=SIZE) as pilot:
+        await on_work_inbox(pilot, app)
+        key = unread(app, Place.SERVER_ONLY)[0]
+        folder, uid = place_of(demo, key)
+        server.calls.clear()
+        started.clear()
+        with held(demo):
+            await open_row(app, key)
+            await turned_away(started, app)
+            await settle(pilot)
+        app.refresh_mail()  # As the poll does once another process has written.
+        await until(lambda: shown_unread(app, key), "the message shown unread, as the cache has it")
+        await settle(pilot)
+        await pilot.press("U")
+        await until(
+            lambda: started.count(writing.KIND) == 3 and writing.KIND not in app.jobs,
+            "U's job, then the read mark's, which sends nothing",
+        )
+        await settle(pilot)
+        assert said.texts == ["Marked it read."], said.texts
+        assert stores(demo) == [(folder, (uid,))]  # U's alone.
+        assert server.calls.count("LOGOUT") == 1  # U's session alone: the mark logged in to none.
+        assert "\\Seen" in server_flags(demo, folder, uid) and seen_in_cache(demo, key)
+        assert not shown_unread(app, key)
+        last = app.undo_stack.last
+        assert last is not None and last.words == "Marked it read"
+
+
+async def test_U_on_a_waiting_mark_after_another_client_read_it_marks_it_unread(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While the read mark of an unread message only on the server waits for the vault, another
+    client reads the message, and ctrl+r's sync brings \\Seen into the header cache. U on it,
+    shown read, then does what U does on a read message: its job finds it read in the cache, and
+    takes \\Seen away, one UID STORE, saying "Marked it unread."; the message ends unread on
+    the server, in the cache and in the list, and no read mark follows (#386, review probe
+    P10)."""
+    app = marking(demo, every=60.0)  # Only the sync's end looks at the vault, held then.
+    said, started = Said(app), writes_started(app, monkeypatch)
+    server = demo.servers[WORK]
+    async with app.run_test(size=SIZE) as pilot:
+        await on_work_inbox(pilot, app)
+        key = unread(app, Place.SERVER_ONLY)[0]
+        folder, uid = place_of(demo, key)
+        server.calls.clear()
+        started.clear()
+        with held(demo):
+            await open_row(app, key)
+            await turned_away(started, app)
+            server.set_flags(folder, uid, [*server_flags(demo, folder, uid), "\\Seen"])
+            await pilot.press("ctrl+r")
+            await until(
+                lambda: "sync" not in app.jobs and seen_in_cache(demo, key),
+                "ctrl+r's sync, which brings the other client's \\Seen in",
+                seconds=20,
+            )
+            await settle(pilot)
+            assert not shown_unread(app, key)  # Read, as the cache has it now.
+        said.texts.clear()
+        await pilot.press("U")
+        await done(pilot, app)
+        await pilot.pause(0.3)
+        await settle(pilot)
+        assert said.texts == ["Marked it unread."], said.texts
+        assert stores(demo) == [(folder, (uid,))]  # U's, taking \Seen away.
         assert "\\Seen" not in server_flags(demo, folder, uid) and not seen_in_cache(demo, key)
         assert shown_unread(app, key)
 
