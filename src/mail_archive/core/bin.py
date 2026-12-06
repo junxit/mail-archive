@@ -104,7 +104,9 @@ its only delete call. It deletes a regular file only, below ``.bin/<id>/``, reac
 can be reached; :func:`_prune` then removes the directories that leaves empty, up to
 ``.bin/<id>/``, and before them the entry's record, which isn't a vault file (#130). The only
 callers of :func:`_delete` are the purge, and the clearing of a copy :func:`put_bytes` was
-writing when it failed or a crash cut it short, which never became an entry.
+writing when it failed or a crash cut it short, which never became an entry. Besides
+:func:`_prune`'s, the only other delete here takes a name, not a file: whatever waits under a
+record's temporary name, before :func:`_write_record` makes the file it writes there.
 
 The caller holds :func:`~mail_archive.core.vault.vault_lock` around each operation here that
 changes the vault, as for archiving. Nothing here writes to a server. Paths and what files say
@@ -212,9 +214,10 @@ _RECORD_FORMAT = 1
 #: The most of a record that is read: a record is one row of ``vault.db``, far smaller.
 _RECORD_LIMIT = 1 << 20
 
-#: A record read whole, or written: never through a symbolic link, never waiting on a FIFO.
+#: A record read whole, never through a symbolic link nor waiting on a FIFO; or written, to a
+#: file the write makes, never one it finds there, as a link to another file (review of #393).
 _RECORD_READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-_RECORD_WRITE = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK
+_RECORD_WRITE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
 
 #: An entry's own directory, as :func:`_in_bin` names it: its id in decimal, as SQLite gives it.
 _ENTRY_DIRECTORY = re.compile(r"[1-9][0-9]{0,18}")
@@ -2057,31 +2060,28 @@ def _write_record(vault: Vault, record: Mapping[str, object]) -> None:
 
     It is written under a temporary name in the entry's directory, flushed to the disk, renamed
     over the record before it, if any, and the directory flushed: a crash leaves the record as
-    it was or as it is now, never part-written, and at most a part-written temporary file, which
-    the next write truncates and :func:`_prune` deletes. The entry's directory is reached from
-    ``.bin/``, and each name in it opened, never through a symbolic link
-    (:func:`_directories`); the temporary file is written only as a regular file, never waiting
-    on a FIFO.
+    it was or as it is now, never part-written, and at most a part-written temporary file. The
+    temporary file is one the write makes (``O_EXCL``), never one it finds: whatever is under
+    that name first, as what a crash left, or a hard or symbolic link to another file, loses
+    that name alone, so no file it reaches is written through (review of #393); :func:`_prune`
+    deletes one left at the end. The entry's directory is reached from ``.bin/``, and each name
+    in it opened, never through a symbolic link (:func:`_directories`).
 
     Args:
         vault: The vault.
         record: The record, as :func:`_record_of` says it.
 
     Raises:
-        OSError: If it can't be written or flushed, as when the entry's directory isn't there.
+        OSError: If it can't be written or flushed, as when the entry's directory isn't there,
+            or a directory is under the temporary name.
     """
     data = json.dumps(record, sort_keys=True).encode()  # ASCII: every other character escaped.
     with _directories(vault, (str(record["id"]),)) as opened:
         directory = opened[-1]
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(_RECORD_TEMPORARY, dir_fd=directory)  # A name, never a vault file.
         descriptor = os.open(_RECORD_TEMPORARY, _RECORD_WRITE, 0o600, dir_fd=directory)
-        try:
-            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-                raise OSError(errno.EINVAL, "not a regular file", _RECORD_TEMPORARY)
-            file = os.fdopen(descriptor, "wb")
-        except BaseException:
-            os.close(descriptor)
-            raise
-        with file:
+        with os.fdopen(descriptor, "wb") as file:
             file.write(data)
             file.flush()
             full_fsync(file.fileno())

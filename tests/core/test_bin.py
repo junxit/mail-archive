@@ -3918,6 +3918,33 @@ def test_a_crash_while_a_record_is_written_leaves_it_whole_or_absent_and_recover
         assert (vault.root / left.location).read_bytes() == data
 
 
+@pytest.mark.parametrize("planted", ["hard-link", "symbolic-link"])
+def test_a_record_is_never_written_through_what_waits_under_its_temporary_name(
+    planted: str, archived: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A record is written to a temporary file made afresh. Whatever waits under that name, as a
+    hard link to a vault file, which writing through it would truncate and overwrite, or a
+    symbolic link to one, loses only that name, and the file it reaches keeps its bytes; the
+    record is written whole all the same (review of #393)."""
+    first, second, _ = message_rows(vault_db)
+    target = file_of(vault, vault_db, second)
+    data = target.read_bytes()
+    entry = vault_bin.remove(vault, vault_db, first, now=NOW)
+    temporary = vault.root / BIN / str(entry.id) / vault_bin._RECORD_TEMPORARY
+    if planted == "hard-link":
+        os.link(target, temporary)
+    else:
+        temporary.symlink_to(target)
+    with transaction(vault_db):  # Its record to write again, as an earlier release's entry's.
+        vault_db.execute("UPDATE bin SET record_current = 0")
+
+    vault_bin.recover(vault, vault_db)
+
+    assert target.read_bytes() == data and target.stat().st_nlink == 1
+    assert not os.path.lexists(temporary)
+    assert record_of(vault, entry) == vault_bin._record_of(vault_db, entry.id)
+
+
 def test_a_move_whose_record_cant_be_written_is_one_that_cant_be_looked_at(
     monkeypatch: pytest.MonkeyPatch,
     archived: FakeImapServer,
