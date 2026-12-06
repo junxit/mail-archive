@@ -59,7 +59,11 @@ already threaded, as after a move, takes its thread at once; the others are thre
 messages of every thread that names one of the IDs they carry or refer to, and of every thread
 that names an ID those messages name, until no other thread does (``thread_mentions``, JWZ's
 table of IDs, kept). JWZ takes no account of messages that share no ID, so that gives the same
-threads as recomputing the account, which :func:`rethread` does.
+threads as recomputing the account, which :func:`rethread` does. It threads :data:`THREAD_BATCH`
+rows, and as many vault copies, a transaction (#241), each batch as if it were all that had
+arrived, which gives the same threads again, so that a big folder's threading holds
+``cache.db``'s write lock, which an opened message's indexing waits for, no longer at a time than
+a sync's batch of new header rows does.
 
 **Mail only in the vault** (#103). A vault copy whose message the header cache has no row for,
 by identity or provenance, as one that left the server before this ``cache.db`` was made, is
@@ -125,6 +129,14 @@ logger = logging.getLogger(__name__)
 #: rest. RFC 5322 lets a client cut a long References the same way, and a crafted one can't
 #: cost more than this.
 MAX_REFERENCES = 100
+
+#: The most rows of the header cache, and the most vault copies' rows of ``bodies``, that one of
+#: :func:`update`'s transactions threads (#241): as many as a sync's batch of new header rows
+#: (``sync.DEFAULT_BATCH_SIZE``). Threaded a folder at a time, the lock bench's sync of 50,000
+#: messages held ``cache.db``'s write lock 1.4 to 1.7 s at the longest on CI's runners, and a
+#: folder of 100,000 held it 16.9 s on a Mac; a batch at a time, 69 and 59 ms at the longest
+#: there, and in less time in all, 2.3 s against 3.4 and 4.1 against 16.9.
+THREAD_BATCH = 500
 
 #: One ``<...>`` of a References or In-Reply-To field.
 _BRACKETED = re.compile(r"<([^<>]*)>")
@@ -692,14 +704,21 @@ _COLUMNS = (
 )
 
 
-def _read_rows(cache: sqlite3.Connection, where: str, *params: object) -> list[_Row]:
-    """Read the rows that meet a condition."""
+def _read_rows(
+    cache: sqlite3.Connection, where: str, *params: object, limit: int | None = None
+) -> list[_Row]:
+    """Read the rows that meet a condition, by id: at most ``limit`` of them, if given."""
     statement = f"SELECT {_COLUMNS} FROM server_messages WHERE {where} ORDER BY id"  # noqa: S608
+    if limit is not None:
+        statement, params = f"{statement} LIMIT ?", (*params, limit)
     return [_Row(*row[:9], bool(row[9]), row[10]) for row in cache.execute(statement, params)]
 
 
-def _read_bodies(cache: sqlite3.Connection, where: str, *params: object) -> list[tuple[_Row, bool]]:
-    """Read the rows of ``bodies``, ``b``, that meet a condition, as rows to thread.
+def _read_bodies(
+    cache: sqlite3.Connection, where: str, *params: object, limit: int | None = None
+) -> list[tuple[_Row, bool]]:
+    """Read the rows of ``bodies``, ``b``, that meet a condition, by id, as rows to thread: at
+    most ``limit`` of them, if given.
 
     Returns:
         Each, with whether it is a copy of a message the header cache has rows for
@@ -710,6 +729,8 @@ def _read_bodies(cache: sqlite3.Connection, where: str, *params: object) -> list
             b.date, b.thread, {_COVERED}
         FROM bodies b WHERE {where} ORDER BY b.id
         """  # noqa: S608 - built from constants
+    if limit is not None:
+        statement, params = f"{statement} LIMIT ?", (*params, limit)
     found = []
     for each in cache.execute(statement, params):
         *values, covered = each
@@ -817,7 +838,8 @@ class Threaded:
 
     Attributes:
         rows: How many rows it gave a thread, or another one.
-        threads: How many threads it worked out with JWZ, the ones it recomputed included.
+        threads: How many threads it worked out with JWZ, the ones it recomputed included: a
+            thread that two of :func:`update`'s batches work out counts twice.
         copies: How many vault copies' rows of ``bodies`` it gave a thread, another one, or
             none, as their messages' rows came (#103).
     """
@@ -830,7 +852,17 @@ class Threaded:
 def update(cache: sqlite3.Connection, account: str, *, retired: bool = False) -> Threaded:
     """Thread the rows of an account that have no thread yet, and the vault copies indexed
     since the last update once the account has had a complete sweep, recomputing only the
-    threads they touch, in one transaction (the module docstring says how).
+    threads they touch (the module docstring says how).
+
+    They are threaded a batch at a time, oldest first: :data:`THREAD_BATCH` rows and as many
+    copies a transaction, so that ``cache.db``'s write lock, which an opened message's indexing
+    waits for, is held no longer at a time than a sync's batch of new header rows holds it
+    (#241). Each batch is threaded as if it were all that had arrived since the last, which
+    gives the threads one transaction would. A read between two of them finds the rows of the
+    batches before in their threads, and the rest in none yet, each a conversation of its own,
+    as between a sync's batch of header rows and its folder's update. A row or copy that
+    another connection's write sets waiting after its batch has passed waits for the next
+    update.
 
     Args:
         cache: The header cache, in autocommit mode with no transaction open.
@@ -843,8 +875,35 @@ def update(cache: sqlite3.Connection, account: str, *, retired: bool = False) ->
     Returns:
         What it did.
     """
-    with transaction(cache):
-        done = _update(cache, account, retired=retired)
+    swept = "1" if retired else _SWEPT  # A retired account's sweep never comes (D7).
+    done = Threaded()
+    row_after = copy_after = 0
+    while True:
+        with transaction(cache):
+            unthreaded = _read_rows(
+                cache,
+                "account = ? AND thread IS NULL AND id > ?",
+                account,
+                row_after,
+                limit=THREAD_BATCH,
+            )
+            indexed = _read_bodies(
+                cache,
+                f"b.account = ? AND b.to_thread = 1 AND {swept} AND b.id > ?",
+                account,
+                copy_after,
+                limit=THREAD_BATCH,
+            )
+            batch = _update(cache, account, unthreaded, indexed, retired=retired)
+        done = Threaded(
+            done.rows + batch.rows, done.threads + batch.threads, done.copies + batch.copies
+        )
+        if len(unthreaded) < THREAD_BATCH and len(indexed) < THREAD_BATCH:
+            break
+        if unthreaded:
+            row_after = unthreaded[-1].id
+        if indexed:
+            copy_after = indexed[-1][0].id
     if done.rows or done.copies:
         logger.debug(
             "threaded %d rows of %s, and %d of its archived messages, into conversations; "
@@ -895,11 +954,27 @@ def update_indexed(cache: sqlite3.Connection, *, retired: Iterable[str] = ()) ->
     return done
 
 
-def _update(cache: sqlite3.Connection, account: str, *, retired: bool = False) -> Threaded:
-    """Do what :func:`update` says, in its transaction."""
-    unthreaded = _read_rows(cache, "account = ? AND thread IS NULL", account)
-    swept = "1" if retired else _SWEPT  # A retired account's sweep never comes (D7).
-    indexed = _read_bodies(cache, f"b.account = ? AND b.to_thread = 1 AND {swept}", account)
+def _update(
+    cache: sqlite3.Connection,
+    account: str,
+    unthreaded: Sequence[_Row],
+    indexed: Sequence[tuple[_Row, bool]],
+    *,
+    retired: bool,
+) -> Threaded:
+    """Thread a batch, as :func:`update` says, in one of its transactions.
+
+    Args:
+        cache: The header cache, in a transaction.
+        account: The account id.
+        unthreaded: The batch's rows that have no thread, read in the transaction.
+        indexed: Its vault copies' rows of ``bodies`` that wait to be threaded, read in it,
+            each with whether its message has rows in the header cache (:data:`_COVERED`).
+        retired: The account is retired (D7).
+
+    Returns:
+        What it did.
+    """
     if not unthreaded and not indexed:
         return Threaded()
     if retired:

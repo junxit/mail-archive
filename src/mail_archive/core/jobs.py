@@ -29,7 +29,9 @@ done too.
    date range, and so anything automatic, skips it and reports how many it skipped
    (:attr:`ArchivePlan.removed`), and so does a Gmail label folder's, though it names its rows
    by id; an archive by hand, as ``e`` on a message or a selection is, saves it again and drops
-   the record of its removal.
+   the record of its removal. It journals the messages :data:`JOURNAL_BATCH` a transaction, so
+   that a big plan keeps readers of ``vault.db`` out only while each batch commits (#241); one
+   cut short leaves its job active, with what it journaled, for the same selection to resume.
 2. :func:`run_archive` works through the pending items, folder by folder. It opens each folder
    with ``EXAMINE`` and skips the items whose UIDVALIDITY no longer matches, since their UIDs
    may now name other messages. Then, in batches of :data:`BATCH_SIZE` messages and at most
@@ -101,7 +103,7 @@ import sqlite3
 import threading
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 
@@ -148,6 +150,15 @@ BATCH_SIZE = 200
 #: The most bytes, by RFC822.SIZE, one fetch asks for, so a batch of large messages stays small
 #: in memory. A message larger than this is fetched alone.
 BATCH_BYTES = 32 * 2**20
+
+#: The most new items one of a plan's transactions journals (#241). A transaction that writes
+#: more than ``vault.db``'s page cache holds, SQLite's default of 2,000 KiB, spills it to the
+#: file, which takes the EXCLUSIVE lock and keeps every reader out, the TUI's lookup of a message
+#: it opens among them, until its commit. Probed with SQLite 3.53.1, one transaction held 19,700
+#: INBOX items, 9,800 of a folder whose name has 46 characters, or 10,100 of Gmail's with three
+#: labels before it spilled, though 3,700 with twelve labels each: so readers wait only while a
+#: batch commits, but for rows that long, which keep them out from their spill to that commit.
+JOURNAL_BATCH = 5_000
 
 #: The errors that mean the vault can't be written at all, rather than one folder or file:
 #: a full disk or quota, a read-only one, or one failing. They stop a run.
@@ -596,6 +607,9 @@ def start_archive(
     sweeps, matching what is asked, and not yet in the vault. On Gmail that means All Mail
     only, once per X-GM-MSGID. If an active archive job of the account has the same selection,
     it is resumed, and messages that match since it began join it; otherwise a new job starts.
+    They are journaled :data:`JOURNAL_BATCH` a transaction (#241): should the plan fail or be
+    cut short part way, the job stays active with those journaled so far, all pending, and the
+    same selection, asked for again, resumes it and journals the rest.
 
     Mail the user has removed from the vault is left out while the server still has it (#124),
     and :attr:`ArchivePlan.removed` says how much. An archive by hand takes it instead, and
@@ -664,7 +678,17 @@ def _start_archive(
     *,
     by_hand: bool,
 ) -> ArchivePlan:
-    """Do what :func:`start_archive` says, in one transaction.
+    """Do what :func:`start_archive` says: the selection, the job and its first
+    :data:`JOURNAL_BATCH` new items in one transaction, then the rest that many a transaction,
+    the last of which counts what is pending, so that none outgrows ``vault.db``'s page cache,
+    whose spill would keep readers out until its commit (#241).
+
+    A crash between two of them leaves the job active, with the items journaled so far pending
+    and none fetched, since nothing runs a job before its plan returns. The same selection,
+    asked for again, resumes it and journals the rest, as it journals mail that matches since;
+    another selection's archive journals that mail in a job of its own, which archives each
+    message once, and the next start of any archive ends the cut-short job's items, their
+    messages then in the vault (:func:`_roll_forward`).
 
     Args:
         vault: The vault.
@@ -693,6 +717,14 @@ def _start_archive(
                 _messages(selection.removed),
                 account,
             )
+        idle = ArchivePlan(  # The plan with no job to run.
+            job=None,
+            matched=selection.matched,
+            removed=selection.removed,
+            filled=filled,
+            filled_threads=filled_threads,
+            server=server,
+        )
         row = vault_db.execute(
             "SELECT id FROM jobs WHERE kind = ? AND account = ? AND params = ? AND state = ? "
             "ORDER BY id DESC LIMIT 1",
@@ -701,14 +733,7 @@ def _start_archive(
         resumed = row is not None
         if row is None:
             if not selection.candidates:
-                return ArchivePlan(
-                    job=None,
-                    matched=selection.matched,
-                    removed=selection.removed,
-                    filled=filled,
-                    filled_threads=filled_threads,
-                    server=server,
-                )
+                return idle
             job_id = vault_db.execute(
                 "INSERT INTO jobs (kind, account, params, created_at, updated_at) "
                 "VALUES (?, ?, ?, ?, ?)",
@@ -723,55 +748,86 @@ def _start_archive(
             )
         }
         new = [c for c in selection.candidates if (c.folder, c.uidvalidity, c.uid) not in journaled]
-        vault_db.executemany(
-            "INSERT INTO job_items (job_id, folder, delimiter, uidvalidity, uid, gm_msgid, size, "
-            "internal_date, labels, gm_thrid) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [
-                (
-                    job_id,
-                    c.folder,
-                    c.delimiter,
-                    c.uidvalidity,
-                    c.uid,
-                    c.gm_msgid,
-                    c.size,
-                    c.internal_date,
-                    c.labels,
-                    c.gm_thrid,
-                )
-                for c in new
-            ],
+        _journal(vault_db, job_id, new[:JOURNAL_BATCH])
+        if len(new) <= JOURNAL_BATCH:
+            return _planned(vault_db, job_id, now, idle, resumed=resumed, added=len(new))
+    for start in range(JOURNAL_BATCH, len(new), JOURNAL_BATCH):
+        with transaction(vault_db):
+            _journal(vault_db, job_id, new[start : start + JOURNAL_BATCH])
+    with transaction(vault_db):
+        return _planned(vault_db, job_id, now, idle, resumed=resumed, added=len(new))
+
+
+def _journal(vault_db: sqlite3.Connection, job_id: int, candidates: Sequence[_Candidate]) -> None:
+    """Journal messages as an active job's pending items.
+
+    Args:
+        vault_db: ``vault.db``, in a transaction.
+        job_id: The job.
+        candidates: The messages, at most :data:`JOURNAL_BATCH` of them.
+    """
+    vault_db.executemany(
+        "INSERT INTO job_items (job_id, folder, delimiter, uidvalidity, uid, gm_msgid, size, "
+        "internal_date, labels, gm_thrid) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                job_id,
+                c.folder,
+                c.delimiter,
+                c.uidvalidity,
+                c.uid,
+                c.gm_msgid,
+                c.size,
+                c.internal_date,
+                c.labels,
+                c.gm_thrid,
+            )
+            for c in candidates
+        ],
+    )
+
+
+def _planned(
+    vault_db: sqlite3.Connection,
+    job_id: int,
+    now: int,
+    idle: ArchivePlan,
+    *,
+    resumed: bool,
+    added: int,
+) -> ArchivePlan:
+    """Finish a plan once its job's items are journaled, in the transaction of the last of them.
+
+    Args:
+        vault_db: ``vault.db``, in a transaction.
+        job_id: The job.
+        now: The time, in Unix seconds.
+        idle: The plan with no job to run, as its selection found it.
+        resumed: Whether the job is an active one resumed, rather than a new one.
+        added: How many items were journaled now.
+
+    Returns:
+        The plan with the job; or, when none of its items is pending, without it, the job done.
+    """
+    vault_db.execute("UPDATE jobs SET updated_at = ? WHERE id = ?", (now, job_id))
+    pending, pending_bytes = vault_db.execute(
+        "SELECT count(*), coalesce(sum(size), 0) FROM job_items WHERE job_id = ? AND state = ?",
+        (job_id, ItemState.PENDING),
+    ).fetchone()
+    if not pending:
+        # Every item has ended, as when a run stopped after its last batch: it is done.
+        vault_db.execute(
+            "UPDATE jobs SET state = ?, updated_at = ?, finished_at = ? WHERE id = ?",
+            (JobState.DONE, now, now, job_id),
         )
-        vault_db.execute("UPDATE jobs SET updated_at = ? WHERE id = ?", (now, job_id))
-        pending, pending_bytes = vault_db.execute(
-            "SELECT count(*), coalesce(sum(size), 0) FROM job_items WHERE job_id = ? AND state = ?",
-            (job_id, ItemState.PENDING),
-        ).fetchone()
-        if not pending:
-            # Every item has ended, as when a run stopped after its last batch: it is done.
-            vault_db.execute(
-                "UPDATE jobs SET state = ?, updated_at = ?, finished_at = ? WHERE id = ?",
-                (JobState.DONE, now, now, job_id),
-            )
-            return ArchivePlan(
-                job=None,
-                matched=selection.matched,
-                removed=selection.removed,
-                filled=filled,
-                filled_threads=filled_threads,
-                server=server,
-            )
-    return ArchivePlan(
+        return idle
+    return replace(
+        idle,
         job=load_job(vault_db, job_id),
         resumed=resumed,
-        added=len(new),
+        added=added,
         pending=pending,
         pending_bytes=pending_bytes,
-        matched=selection.matched,
-        removed=selection.removed,
-        filled=filled,
-        filled_threads=filled_threads,
-        server=server,
     )
 
 

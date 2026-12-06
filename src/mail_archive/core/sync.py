@@ -105,10 +105,11 @@ Gmail's "Folder size limits" setting can cut a folder to, hiding its older mail.
 
 **Conversations (#10).** After each folder, and once more as the run ends, the rows it wrote
 are threaded into conversations (:func:`mail_archive.core.conversations.update`), which
-recomputes only the threads they touch. A row whose headers are written again, as the daily
-retry or a message back in a folder writes them, is threaded again. Threading never fails a
-sync: should it fail, the rows wait for the next one, and the list shows each as a conversation
-of its own meanwhile.
+recomputes only the threads they touch, a batch of rows a transaction, so that it holds
+``cache.db``'s write lock no longer at a time than a batch of new header rows does (#241). A row
+whose headers are written again, as the daily retry or a message back in a folder writes them,
+is threaded again. Threading never fails a sync: should it fail, the rows wait for the next one,
+and the list shows each as a conversation of its own meanwhile.
 
 **Interruptions.** Every write is a transaction, so Ctrl-C, or an exception raised by the
 progress callback to cancel, leaves the cache consistent. What was fetched stays; the folder
