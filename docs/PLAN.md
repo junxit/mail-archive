@@ -1531,15 +1531,17 @@ message from a label folder only removes the label, so the mail stays in All Mai
   a sync's write transactions holds `cache.db`'s.
 - **How long each write holds its lock (#241).** An archive plan holds `vault.db`'s write lock a
   transaction at a time: its first, which selects the mail and journals the first 5,000 items,
-  for most of the plan, then each further 5,000 items for a fraction of it. That lock keeps
-  other writers out, which the vault's lock does already, but not readers: they wait only while
-  a batch commits, where they waited 179 ms at the longest on CI's runners while the plan was one
-  transaction that outgrew its page cache. A sync holds `cache.db`'s write lock for each batch
-  of 500 new header rows, about 45 ms at the median and 110 to 140 at the longest on CI, and for
-  each transaction of its threading, which threads 500 rows at most (§5.5), where a folder's
-  threading in one transaction held it 1.4 to 1.7 s; so an opened message's indexing (#113)
-  waits for one batch at the most. The lock bench bounds the lookup at the reader's bound on an
-  open, 100 ms, and every batch of either at 500 ms.
+  0.32 s of a 50,000-message plan's 0.53 s on CI's runners, then each further 5,000 items for
+  20 ms at most. That lock keeps other writers out, which the vault's lock does already, but not
+  readers: they wait only while a batch commits, about 1 ms on CI and tens of ms with a Mac's
+  F_FULLFSYNC, so a lookup waited 1.2 ms at the longest on CI, where the plan in one transaction,
+  outgrowing its page cache, kept one waiting 179 to 229 ms. A sync holds `cache.db`'s write lock
+  for each batch of 500 new header rows, about 45 ms at the median and 110 to 140 at the longest
+  on CI, and for each transaction of its threading, which threads 500 rows at most (§5.5), 18 ms
+  at the median and 53 at p95, where a folder's threading in one transaction held it 1.4 to
+  1.7 s; so an opened message's indexing (#113) waits for one batch at the most. The lock bench
+  bounds the lookup at the reader's bound on an open, 100 ms, and every batch of either at
+  500 ms.
 
 ## 6. TUI design
 

@@ -97,14 +97,17 @@ INDEX_LIMIT = 0.100
 #: 128 and 178 ms into a wait. Before #241 the plan journaled every item in one transaction,
 #: which outgrew its page cache and took that lock from then to its commit: 179 ms on CI's
 #: runners in each of three bench jobs, holds of 0.5 to 0.6 s. Journaled a batch at a time,
-#: no transaction outgrows it, and a lookup waits only for a commit.
+#: no transaction outgrows it, and a lookup waits only for a commit: on CI, 1.2 ms at the
+#: longest, the commits 1 ms each, where the plan in one transaction kept one waiting 229 ms on
+#: the same runner.
 LOOKUP_LIMIT = TARGET
 
 #: The bound on the longest a batch of new header rows holds ``cache.db``'s write lock: on CI's
 #: runners 112 to 139 ms at the longest, 45 to 53 ms at the median, in three bench jobs. On a
 #: Mac, batches ten times as big, 5,000 rows, held it for 0.53 s at the median and 1.24 s at
 #: the longest. A transaction of the sync's threading is bounded alike (#241): one per folder,
-#: before it, held the lock 1.36 to 1.67 s at the longest on CI's runners.
+#: before it, held the lock 1.36 to 1.67 s at the longest on CI's runners; one per 500 rows,
+#: 18 ms at the median, 53 ms at p95 and 292 ms at the longest.
 BATCH_LIMIT = 0.500
 
 #: The function whose transactions thread a sync's new mail, as :func:`caller` names it.
