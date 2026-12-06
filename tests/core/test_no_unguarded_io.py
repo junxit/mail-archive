@@ -99,9 +99,9 @@ as the name it builds (#235), but it misses an attribute looked up by a name bui
 way at run time (``getattr(sock, name)``, ``"send%s" % "all"``), unless the lookup reaches into
 the guard, the allowlist, a guarded class or, since #321, the built-ins or ``globals()``. Even
 by a name it reads, it misses the built-ins, and a module's namespace, reached by a route it
-doesn't read: bound to another name (``b = builtins``), through a method of ``__builtins__`` or
-``globals()`` (``__builtins__.get(name)``), through an ``operator`` lookup applied to them, or
-through ``vars()`` or ``locals()`` at a module's top level, or a function's or a frame's
+doesn't read: bound to another name (``b = builtins``); through a method of ``__builtins__`` or
+``globals()`` (``__builtins__.get("exec")``); through an ``operator`` lookup applied to them;
+or through ``vars()`` or ``locals()`` at a module's top level, or a function's or a frame's
 globals or built-ins. It misses objects found by value other than through gc (walking
 ``vars(x).values()``, ``inspect.getmembers(x)``, ``dir()`` or a container until a socket turns
 up), ``pickle``, and native code. Its rule on writes to a descriptor is defense in depth:
