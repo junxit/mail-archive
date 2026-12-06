@@ -1244,8 +1244,10 @@ class MailArchiveApp(App[None]):
                 return Problem("its account isn't in the config file, so its server isn't read")
             if error.refused:  # Now, or before: then nothing logged in (#125).
                 return Problem(self.logins.problem(where.account), refused=where.account)
-            if error.no_password:  # In the read's words; opened again once it can be had (#266).
-                return Problem(str(error), no_password=where.account)
+            if error.no_password:  # Opened again once it can be had (#266).
+                # In the read's words, then the key that reads the password again (#272).
+                why = self.logins.password_problem(str(error))
+                return Problem(why, no_password=where.account)
             return Problem(str(error), offline=error.offline)
         try:
             rendered = render(opened.raw, prefer_html=self.config.prefer_html)

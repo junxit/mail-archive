@@ -225,13 +225,13 @@ class Logins:
     the live updates: a run without them, as some tests make, opens mail, archives and syncs
     too. Logging in, :meth:`refuses` and :meth:`sessions` run on the thread that needs the
     session, never the UI's (D6), which is where a login waits for another of its account's on
-    its way to the server (#156); :meth:`changed` runs on the UI thread, and :meth:`problem` on
-    any. Each login :meth:`log_in` makes that works, the reader's, an archive's, a sweep's or a
-    watcher's, tells the live updates, if the run has them, on its own thread, so that a watcher
-    waiting for the account's password logs in then (#221); and the app, from that thread, as a
-    :class:`LoginWorked`, with live updates or without, so that the reader opens again what the
-    account's password kept from opening (#266). A write's login doesn't, as it doesn't go
-    through :meth:`log_in`.
+    its way to the server (#156); :meth:`changed` runs on the UI thread, and :meth:`problem` and
+    :meth:`password_problem` on any. Each login :meth:`log_in` makes that works, the reader's, an
+    archive's, a sweep's or a watcher's, tells the live updates, if the run has them, on its own
+    thread, so that a watcher waiting for the account's password logs in then (#221); and the
+    app, from that thread, as a :class:`LoginWorked`, with live updates or without, so that the
+    reader opens again what the account's password kept from opening (#266). A write's login
+    doesn't, as it doesn't go through :meth:`log_in`.
 
     Attributes:
         refused: The accounts whose login a server refused, each with a keyed digest of the
@@ -391,6 +391,23 @@ class Logins:
             f"the server refused {name}'s login, so it isn't tried again until its password "
             f"changes{_again(self._app)}"
         )
+
+    def password_problem(self, why: str) -> str:
+        """Say why the reader can't open a message as its account's password can't be had, and
+        which key reads the password again, as :meth:`problem` says which key tries a refused
+        login again (#272): that key's sync has the next login read it, the reader's too
+        (#236), and the reader then opens the message, if it can (#266). Only the key and what
+        it does are added to the read's words, which never hold what a ``password_cmd``
+        printed (D16).
+
+        Args:
+            why: Why, in the read's words, as the reader's login said it: untrusted text (D20).
+
+        Returns:
+            The words, which the reader draws through ``safe_line()`` (D20).
+        """
+        does = "reads the password again, and opens this message if it can"
+        return f"{why}{_again(self._app, does)}"
 
 
 class LiveUpdates:
@@ -828,15 +845,21 @@ def _name(app: MailArchiveApp, account: str) -> str:
     return account
 
 
-def _again(app: MailArchiveApp) -> str:
-    """What ends the words of a refused login, to say which key tries it again: the sync
-    action's own, from the key table, never a key written here.
+def _again(app: MailArchiveApp, does: str = "tries again") -> str:
+    """What ends the words of a refused login, to say which key tries it again, or those of a
+    password that can't be had, to say which key reads it again (#272): the sync action's own,
+    from the key table, never a key written here.
+
+    Args:
+        app: The app.
+        does: What the key does.
 
     Returns:
-        ``"; ctrl+r tries again"``, with the first key the sync action has; empty if none.
+        ``"; ctrl+r tries again"``, or what else it does, with the first key the sync action
+        has; empty if none.
     """
     keys = app.keys.keys_for("sync")
-    return f"; {display(keys[0])} tries again" if keys else ""
+    return f"; {display(keys[0])} {does}" if keys else ""
 
 
 def _for_now(reason: str) -> str | None:
