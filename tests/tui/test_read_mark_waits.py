@@ -327,6 +327,57 @@ async def test_a_read_mark_a_syncs_step_after_its_sweep_held_up_is_made_as_the_s
         assert complaints(said) == [], said.texts
 
 
+async def test_one_look_at_the_vault_at_a_time(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A look at the vault for a read mark that waits is held up, as on a drive slow to answer,
+    such as an automount whose drive went away: the looks asked for meanwhile, every
+    mark_seconds, start no thread beside it, so that slow looks can't use up the thread workers
+    that opening mail needs. Once it ends, finding the vault free, the read mark is made, once
+    (#386)."""
+    app = marking(demo)
+    said, started = Said(app), writes_started(app, monkeypatch)
+    gate, lock = threading.Event(), threading.Lock()
+    looks, running, most = [0], [0], [0]
+    free = writing.vault_free
+
+    def slow(*args: object) -> bool:  # On a thread worker, as every look is.
+        with lock:
+            looks[0] += 1
+            running[0] += 1
+            most[0] = max(most[0], running[0])
+        try:
+            assert gate.wait(30), "the test never let the look go"
+            return free(*args)  # type: ignore[arg-type]
+        finally:
+            with lock:
+                running[0] -= 1
+
+    monkeypatch.setattr(writing, "vault_free", slow)
+    async with app.run_test(size=SIZE) as pilot:
+        await on_work_inbox(pilot, app)
+        key = unread(app, Place.SERVER_ONLY)[0]
+        folder, uid = place_of(demo, key)
+        demo.servers[WORK].calls.clear()
+        started.clear()
+        try:
+            with held(demo):
+                await open_row(app, key)
+                await turned_away(started, app)
+                await until(lambda: looks[0] == 1, "a look at the vault, held up")
+                await pilot.pause(0.5)  # Ten more asked for, none started.
+                assert looks[0] == 1 and most[0] == 1 and stores(demo) == []
+        finally:
+            gate.set()  # The vault is let go first, so the look finds it free.
+        await until(
+            lambda: stores(demo) == [(folder, (uid,))] and writing.KIND not in app.jobs,
+            "the read mark, made",
+        )
+        await settle(pilot)
+        assert most[0] == 1 and started == [writing.KIND, writing.KIND]
+        assert complaints(said) == [], said.texts
+
+
 # --- Not made: taken back, dropped, or given up ------------------------------------------------
 
 

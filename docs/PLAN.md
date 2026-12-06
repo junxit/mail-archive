@@ -1538,9 +1538,9 @@ message from a label folder only removes the label, so the mail stays in All Mai
   away as one running. The app keeps it, the message shown read meanwhile, and makes it again
   once the vault is free: as a job of its own ends, such as a sync, whose step after its sweep
   holds the lock; or, while none runs, as it looks at the vault every 2 seconds, on a thread
-  worker that takes the lock and lets it go at once, for a lock another command holds, a minute
-  at most, after which the message shows unread again, and the next opening, or `U`, marks it
-  read. It is made only while it is wanted: while the header cache has the message unread,
+  worker that takes the lock and lets it go at once, one look at a time, as a slow drive can
+  hold one up, for a lock another command holds, a minute at most, after which the message
+  shows unread again, and the next opening, or `U`, marks it read. It is made only while it is wanted: while the header cache has the message unread,
   which its job reads, and no write of the user's has touched the message since. `U` on the
   message, shown read, or `u` takes it back, sending nothing, since it is the newest change;
   `s`, `m` and `#` on the message drop it; and at most one waits, the newest. It waits for the
