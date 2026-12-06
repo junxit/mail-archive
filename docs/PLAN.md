@@ -878,15 +878,17 @@ each folder in an account:
    a write opens anything, it asks whether its login would be refused without being tried, as
    an archive does: if it would, it sends nothing, opens nothing, not even the vault a delete
    makes when there is none yet, and says the login was refused and which key tries the account
-   again, in the reader's words. Then it logs in, before it opens the vault or takes its lock
-   (#320): so its wait for the account's turn never holds the lock, and a refusal it meets as it
-   logs in opens nothing either, not even that vault. A vault found busy then stops the write
-   as before, and its session logs out, so that now and then a login is made for nothing. A
-   write whose login the server refuses as it is made says the same as one refused before; the
-   refusal is recorded and said once, as a sweep's is, so the automatic sweeps pass the account
-   over too. A write's login that works ends a refusal, as any other does. The read mark says
-   nothing of a refusal, as it says nothing when it works: the refusal's own notification said
-   it, and the status bar names the account.
+   again, in the reader's words. Then it logs in, before it holds the vault's lock or makes the
+   vault (#320): so its wait for the account's turn never holds the lock, and a refusal it meets
+   as it logs in makes nothing either, not even that vault. A write that holds the lock looks at
+   it first, holding it for a moment, so that a vault another command holds already stops it
+   before its login, as before; one taken while it logs in stops it once its login is answered,
+   and its session logs out, a login made for nothing. A write whose login the server refuses
+   as it is made says the same as one refused before; the refusal is recorded and said once, as
+   a sweep's is, so the automatic sweeps pass the account over too. A write's login that works
+   ends a refusal, as any other does. The read mark says nothing of a refusal, as it says
+   nothing when it works: the refusal's own notification said it, and the status bar names the
+   account.
 
    **One login in flight (#156).** Of an account's logins, one at a time goes to its server,
    whoever makes it: the watcher, a sweep, the reader, an archive or a write. Which waits is
@@ -1427,8 +1429,8 @@ message from a label folder only removes the label, so the mail stays in All Mai
   connection of its own for the job that makes it and logs out at its end, so the connections
   that read can't write, and the TUI runs one write job at a time, so two writes never race on
   one account. Its login goes through the same refused logins as the others', so not with a
-  password the server refused (§5.5, step 9, #238), and comes before the vault's lock, which
-  the write takes only once it has its session (#320). The
+  password the server refused (§5.5, step 9, #238), and comes before the write holds the
+  vault's lock, which it only looks at first (#320). The
   background connection belongs to the account's watcher (`core/live.py`, §5.5 step 9), on a
   thread of its own rather than a Textual thread worker (#112): the workers share the event
   loop's pool, CPUs plus 4 threads, so a few watchers on a small machine would leave none for a

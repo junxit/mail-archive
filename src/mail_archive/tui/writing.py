@@ -40,10 +40,12 @@ account.
 
 **The vault's lock.** A flag change and a delete may touch the vault, so they hold it; a move
 doesn't touch the vault at all, and holds nothing. A job that can't get the lock says so and
-changes nothing. A job logs in before it opens the vault or takes the lock (#320): so its wait
+changes nothing. A job logs in before it holds the lock or makes the vault (#320): so its wait
 for the account's turn never holds the lock, which a command started meanwhile would find busy;
-and a refusal met as it logs in opens nothing either, not even the vault a delete makes. So a
-job that can't get the lock has logged in, and logs out again.
+and a refusal met as it logs in makes nothing either, not even the vault a delete makes. A job
+that holds the lock looks at it before its login, so that a vault held already stops it with no
+login made, as before; one taken as it logs in stops it once its login is answered, and its
+session logs out again.
 
 **The password.** The writable opener logs in with the password it is handed, which the run's
 refused logins read for the job, and has no way to read the account's own (#320).
@@ -510,20 +512,24 @@ def _attempt(
 
     It asks first whether the account's login would be refused without being tried, as an
     archive does (#151), so that a refusal that stands opens nothing, not even the vault a
-    delete would make (#238). Then it logs in, through :func:`_log_in`, before it opens anything
-    else (#320): so that the login's wait for its account's turn, while another login of the
-    account is on its way (#156), is never under the vault's lock, which a command started
-    meanwhile would find busy; and so that a refusal met as the login is made opens nothing
-    either. Then ``vault.db`` is attached to the header cache either way, so that the write can
-    tell whether the vault holds a copy; only a job that may change the vault holds its lock and
-    opens its own connection to it. A vault found busy then stops the job, and its session logs
-    out as the ``with`` block ends, as every error's does.
+    delete would make (#238). Then it logs in, through :func:`_log_in`, before it opens the
+    vault, makes it, or holds its lock (#320): so that the login's wait for its account's turn,
+    while another login of the account is on its way (#156), is never under the vault's lock,
+    which a command started meanwhile would find busy; and so that a refusal met as the login is
+    made makes nothing either. A job that holds the lock looks at it first (:func:`_free`), so
+    that a vault another command holds already stops it before its login, as it did before.
+    Then ``vault.db`` is attached to the header cache either way, so that the write can tell
+    whether the vault holds a copy; only a job that may change the vault holds its lock and
+    opens its own connection to it. A vault taken meanwhile stops the job once it has logged
+    in, and its session logs out as the ``with`` block ends, as on every error.
 
     Raises:
         LoginRefused: If the account's login is refused, now or before (#238).
     """
     if logins.refused.refuses(account.id, partial(backends.read_password, account)):
         raise logins.refused.passed_over(account.id)  # As the login itself would (#271).
+    if vault and _vault(config):
+        _free(backends, config)
     with _log_in(backends, logins, account) as session:
         opened = (
             open_vault(config.vault, create=create, check_mounts=backends.check_mounts)
@@ -541,6 +547,27 @@ def _attempt(
                 attach_vault(cache, opened),
             ):
                 body(session, cache, _Held(opened, vault_db))
+
+
+def _free(backends: Backends, config: Config) -> None:
+    """Look whether another command holds the vault's lock, before a write's login, by holding
+    it for a moment: so that a vault held already, as by an archive under way, stops the write
+    with no login made for nothing, as it did when the lock came first (#320). A command that
+    takes the lock after this look, as the write logs in, stops it once its login is answered.
+
+    Args:
+        backends: What the run works on.
+        config: The run's config, whose vault is there.
+
+    Raises:
+        VaultBusy: If another command holds the vault's lock.
+        VaultError: If the vault can't be opened, as when its drive is gone.
+    """
+    with vault_lock(
+        backends.data_dir / LOCK_DIR,
+        open_vault(config.vault, check_mounts=backends.check_mounts),
+    ):
+        pass
 
 
 def _log_in(backends: Backends, logins: Logins, account: Account) -> WritableSession:

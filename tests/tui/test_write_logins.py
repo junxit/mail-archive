@@ -653,13 +653,15 @@ async def test_while_a_write_waits_for_a_login_on_its_way_the_vault_is_free(
         assert server_flags(demo, folder, uid) != before and len(app.undo_stack) == 1
 
 
-async def test_a_vault_found_busy_as_a_writes_turn_comes_stops_it_and_logs_out(
-    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("when", ["as U starts", "as its turn comes"])
+async def test_a_vault_found_busy_stops_a_write_and_leaves_no_session_open(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch, when: str
 ) -> None:
-    """U, whose login waited for a login of work's that set off just after U asked, finds the
-    vault held by another command once its turn has come and its login has gone: it changes
-    nothing, says the vault is busy, as ever, and logs its session out, leaving none open
-    (#320)."""
+    """U on a message of work's, while another command holds the vault, changes nothing and
+    says the vault is busy, as ever, leaving no session open. Held as U starts, the vault stops
+    it before its login, which isn't made. Taken while U's login waits for its turn, behind a
+    login of work's that set off just after U asked, it stops U once its turn has come and its
+    login has gone, and U's session logs out (#320)."""
     logins, gate = Logins(demo), Gate()
     logins.hold = gate.hold
     opened: list[WritableSession] = []
@@ -674,27 +676,38 @@ async def test_a_vault_found_busy_as_a_writes_turn_comes_stops_it_and_logs_out(
     said = Said(app)
     turns = watched(app.logins.refused)
     held: list[threading.Thread] = []
-    after_asking(monkeypatch, lambda: held.append(set_off(app, gate)))
+    if when == "as its turn comes":
+        after_asking(monkeypatch, lambda: held.append(set_off(app, gate)))
     server = demo.servers["work"]
+    lock_dir, vault = demo.backends.data_dir / LOCK_DIR, open_vault(demo.vault_root)
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot)
         row = await on_archived_mail(pilot, app)
         folder, uid = uid_of(demo, row)
         before = server_flags(demo, folder, uid)
-        with vault_lock(demo.backends.data_dir / LOCK_DIR, open_vault(demo.vault_root)):
+        if when == "as U starts":
+            with vault_lock(lock_dir, vault):  # As another command holds it.
+                await pilot.press("U")
+                await done(pilot, app)
+        else:
             try:
                 await pilot.press("U")
                 await until(turns.waiting.is_set, "U waiting for the held login's answer", 20)
+                with vault_lock(lock_dir, vault):  # Taken by another command meanwhile.
+                    gate.opened.set()
+                    await done(pilot, app)
             finally:
                 gate.opened.set()
-            await done(pilot, app)
-        await until(lambda: not held[0].is_alive(), "the held login")
+            await until(lambda: not held[0].is_alive(), "the held login")
         assert f"Can't change it yet: {BUSY}" in said.texts, said.texts
-        assert logins.writes("work") == [TAKEN]  # Its turn came, and its login went.
-        (session,) = opened
-        assert isinstance(session, FakeWritableImapSession)
-        assert server.calls.count("logout", session=session.number) == 1  # None left open.
         assert server_flags(demo, folder, uid) == before and len(app.undo_stack) == 0
+        if when == "as U starts":
+            assert logins.writes("work") == [] and opened == []  # No login made for nothing.
+        else:
+            assert logins.writes("work") == [TAKEN]  # Its turn came, and its login went.
+            (session,) = opened
+            assert isinstance(session, FakeWritableImapSession)
+            assert server.calls.count("logout", session=session.number) == 1  # None left open.
 
 
 def test_no_frame_of_a_writes_wait_for_its_turn_holds_the_password(
