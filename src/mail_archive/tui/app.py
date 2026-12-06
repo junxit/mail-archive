@@ -424,13 +424,14 @@ class MailArchiveApp(App[None]):
         self._news: dict[str, int] = {}
         # The read mark that opening a message sets (D21) is made once each time the reader
         # comes to a message, not each time it shows it (#318). The message the reader came to
-        # last, as (kind, id), until the first opening of it that opens it makes its read mark;
-        # the same message read again, as the list's row of it after U, shows without one.
+        # last, as (kind, id), if it was unread then, until the first opening of it that opens
+        # it makes its read mark, or U says how it reads; the same message read again, as the
+        # list's row of it after U, shows without one.
         self._unmarked: tuple[int, int] | None = None
-        # The thread view's message last shown, as (kind, id) and what it opened to, until the
-        # opening that showed it makes its read mark, if it is the current one: the next opening
-        # makes it, if a read of the conversation again cut that one short first, as while the
-        # message is indexed for search (#318).
+        # The thread view's message last shown, unread, as (kind, id) and what it opened to,
+        # until the opening that showed it makes its read mark, if it is the current one, or U
+        # says how it reads: the next opening makes it, if a read of the conversation again cut
+        # that one short first, as while the message is indexed for search (#318).
         self._unmarked_in_thread: tuple[tuple[int, int], Loaded] | None = None
         self.bodies = BodyCache(backends.data_dir / BODIES_DIR, limit=config.body_cache_bytes)
         self.glyphs = GLYPH_SETS[config.glyphs]
@@ -1078,12 +1079,15 @@ class MailArchiveApp(App[None]):
         """Show the cursor's message in the reader: its banner at once, its headers once read,
         and its body once opened; or, for a conversation's row, the thread view (#10).
 
-        A message the reader comes to is marked read as it opens (D21), once: the same message
-        that the list reads again, as after ``U``, shows again without being marked (#318)."""
+        A message the reader comes to, unread, is marked read as it opens (D21), once: the same
+        message that the list reads again, as after ``U``, shows again without being marked
+        (#318)."""
         reader = self.query_one(ReaderPane)
         row = event.row
-        if not event.again:
-            self._unmarked = (row.kind, row.id) if row is not None and row.messages == 1 else None
+        if not event.again:  # The reader comes to it: the read mark is owed if it is unread.
+            self._unmarked = None
+            if row is not None and row.messages == 1 and row.unread:
+                self._unmarked = (row.kind, row.id)
         if row is None or row.messages == 1:  # The thread view goes, and what it owed with it.
             self._unmarked_in_thread = None
         if event.row is not None and event.row.messages > 1:
@@ -1113,8 +1117,9 @@ class MailArchiveApp(App[None]):
     async def _open_message(self, row: Row) -> None:
         """Open a message for the reader: find it on the data thread, read it on a thread
         worker, then index it for search on the data thread, unless it is indexed already; then
-        mark it read, if this is the first opening to open it since the reader came to it, so
-        that one the list's own read of its row cut short leaves it to the next (#318)."""
+        mark it read, if it was unread as the reader came to it and this is the first opening to
+        open it since, so that one the list's own read of its row cut short leaves it to the
+        next (#318)."""
         reader = self.query_one(ReaderPane)
 
         def wanted() -> bool:
@@ -1197,10 +1202,10 @@ class MailArchiveApp(App[None]):
         again, so each message is fetched and opened once (#270). A read is wanted while the
         thread view holds its message, not only while the row it began for shows.
 
-        Each message opened is marked read once it is indexed, if it is the current one then:
-        so once each time the reader comes to it (D21). An opening cut short after the message
-        shows, as while it is indexed, leaves that to the next, as it passes the message over,
-        opened (#318)."""
+        Each message opened unread is marked read once it is indexed, if it is the current one
+        then: so once each time the reader comes to it (D21). An opening cut short after the
+        message shows, as while it is indexed, leaves that to the next, as it passes the message
+        over, opened (#318)."""
         reader = self.query_one(ReaderPane)
 
         def wanted() -> bool:
@@ -1254,7 +1259,7 @@ class MailArchiveApp(App[None]):
             reader.show_message(row, member, result)
             self._open_again_if_over(result, reading.news)
             where = reading.where
-            if isinstance(result, Loaded) and wanted():  # Its read mark is owed from here (#318).
+            if isinstance(result, Loaded) and wanted() and member.unread:  # Owed (#318).
                 self._unmarked_in_thread = ((member.kind, member.id), result)
             if isinstance(result, Loaded) and not where.indexed and wanted():
                 try:
@@ -1268,12 +1273,13 @@ class MailArchiveApp(App[None]):
             self._mark_read_in_thread(member)
 
     def _mark_read_in_thread(self, member: Row) -> None:
-        """Make the read mark that the thread view's opening of one of its messages owes, once:
-        if the message is the current one, the one the thread view shows; the others are only
-        laid out beside it, so they stay unread until the reader moves to one (D21). The opening
-        that showed the message makes it, once the message is indexed for search; if something
-        cut that opening short first, as a read of the conversation again does (#165), the next
-        makes it as it passes the message over, opened (#318).
+        """Make the read mark that the thread view's opening of one of its messages, unread,
+        owes, once: if the message is the current one, the one the thread view shows; the others
+        are only laid out beside it, so they stay unread until the reader moves to one (D21). The
+        opening that showed the message makes it, once the message is indexed for search; if
+        something cut that opening short first, as a read of the conversation again does (#165),
+        the next makes it as it passes the message over, opened (#318). ``U`` on the message in
+        between drops it.
 
         Args:
             member: The message, as the opening has it.
@@ -1859,10 +1865,18 @@ class MailArchiveApp(App[None]):
         self._toggle_flag("\\Flagged")
 
     def _toggle_flag(self, flag: str) -> None:
-        """Turn one flag of the reader's message on or off, as a job, showing it at once."""
+        """Turn one flag of the reader's message on or off, as a job, showing it at once. ``U``
+        says how the message reads, so a read mark still owed for it, as its opening hasn't
+        read it yet, isn't made after it (#318)."""
         change = self._change()
         if change is None:
             return
+        if flag == "\\Seen":
+            key = (change.row.kind, change.row.id)
+            if self._unmarked == key:
+                self._unmarked = None
+            if self._unmarked_in_thread is not None and self._unmarked_in_thread[0] == key:
+                self._unmarked_in_thread = None
         add, remove = writing.flag_change(change.row, flag=flag)
         self._write_flags(dataclasses.replace(change, add=add, remove=remove))
 

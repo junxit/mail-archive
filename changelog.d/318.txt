@@ -1,4 +1,4 @@
-- Fixed: the read mark is sent once each time you come to a message, so `U` on the message you're reading sticks, rather than the read mark coming back (#318)
+- Fixed: the read mark is sent once each time you come to an unread message, so `U` on the message you're reading sticks, even before it has opened (#318)
 - Fixed: `u` after a read mark leaves the message unread, so a second `u` reaches the change before it rather than undoing the read mark again (#318)
 - Fixed: a conversation's current message is marked read even when a refresh cuts its opening short while it is being indexed for search (#318)
 - Changed: opening mail while its account's login is refused starts no read mark, so no password is read and no other change is turned away (#318)

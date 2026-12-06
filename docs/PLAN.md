@@ -1748,19 +1748,19 @@ message from a label folder only removes the label, so the mail stays in All Mai
   is saved only where the user confirms, to a new file, under a plain file name. Opening a message
   indexes its HTML text for search. It never marked mail read in Phase 1; from Phase 2 it marks
   it read on the server (D21, #9), unless `mark_read_on_open = false`, once each time the reader
-  comes to the message: as the cursor moves to its row, a search's or a view's hit opens, or a
-  message the reader couldn't open opens again by itself (#155, #266). The list's own read of
-  the row again, after `U`, `s`, `u`, a sync or another client's change, shows the message
-  again but doesn't mark it again, so `U` on the message shown sticks, and `u` after a read mark
-  leaves the message unread (#318). An opening such a read cuts short before its read mark
-  leaves the mark to the next; so does a conversation's, cut short after its current message
-  shows, as while that is indexed for search. While the account's login is refused, no read
-  mark starts (§5.5, step 9), its foreground session logs in to nothing, and the reader says
-  so, and which key tries again; once a login of the account works, what it showed as refused
-  opens again by itself (§5.5, step 9, #125, #155). So does what it couldn't open as the
-  password couldn't be had, once a login of the account works or `ctrl+r`'s sync ends, unless
-  the last read of the password failed (#266). Of such a message, it says why, in the read's
-  words, then which key reads the password again (#272).
+  comes to the message unread: as the cursor moves to its row, a search's or a view's hit opens,
+  or a message the reader couldn't open opens again by itself (#155, #266). The list's own read
+  of the row again, after `U`, `s`, `u`, a sync or another client's change, shows the message
+  again but doesn't mark it again, so `U` on the message shown sticks, even before it has
+  opened, and `u` after a read mark leaves the message unread (#318). An opening such a read
+  cuts short before its read mark leaves the mark to the next; so does a conversation's, cut
+  short after its current message shows, as while that is indexed. While the account's login
+  is refused, no read mark starts (§5.5, step 9), its foreground session logs in to nothing,
+  and the reader says so, and which key tries again; once a login of the account works, what
+  it showed as refused opens again by itself (§5.5, step 9, #125, #155). So does what it
+  couldn't open as the password couldn't be had, once a login of the account works or
+  `ctrl+r`'s sync ends, unless the last read of the password failed (#266). Of such a message,
+  it says why, in the read's words, then which key reads the password again (#272).
 - **The thread view** (`widgets/thread.py`, #10) is the reader on a conversation's row: every
   message the row counts, oldest first or newest first (`thread_order`), each a card with its
   state, sender, date and folder, then its body, folded as one message's is, filled in as the

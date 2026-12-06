@@ -533,6 +533,64 @@ async def test_an_opening_the_lists_own_read_cuts_short_still_marks_it_read_once
         assert [call.uids for call in server.calls.matching("store_flags")] == [(uid,)]
 
 
+@pytest.mark.parametrize("unread", [False, True], ids=["read, then U", "unread, then U twice"])
+async def test_u_before_the_opening_has_read_the_message_sticks(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch, unread: bool
+) -> None:
+    """The reader comes to a message, and each opening of it is held as it reads it, as a fetch
+    from a slow server is; meanwhile U says how it reads: once, on a message that reads as read,
+    or twice, on one that reads as unread. Once the openings have read it, nothing marks it read:
+    it stays unread, as U left it, and the only UID STOREs are U's (#318)."""
+    app = app_on(demo, mark_read=True)
+    armed, target = False, ("", 0)
+    reached, gate = threading.Event(), threading.Event()
+    read = app._read_message
+
+    def held_read(where: Where, wanted: Callable[[], bool]) -> Loaded | Problem | None:
+        result = read(where, wanted)
+        if armed and (where.folder, where.uid) == target:
+            reached.set()
+            assert gate.wait(30), "the test never let the reads go"
+        return result
+
+    monkeypatch.setattr(app, "_read_message", held_read)
+    server = demo.servers[WORK]
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await on_a_message(pilot, app)
+        reader, messages = app.query_one(ReaderPane), app.query_one(MessageList)
+        index, row = next(
+            (n, one)
+            for n in range(messages.rows)
+            if (one := messages.row_at(n)) is not None
+            and n != messages.cursor
+            and one.messages == 1
+            and one.state.place is not Place.ONLY_COPY
+            and one.unread is unread
+        )
+        target = uid_of(demo, row)
+        server.calls.clear()
+        armed = True
+        messages.move_to(index)
+        presses = 2 if unread else 1
+        try:
+            await until(pilot, reached.is_set, "the opening, held")
+            for _ in range(presses):
+                before = reader.row
+                await pilot.press("U")
+                await until(
+                    pilot,
+                    lambda before=before: writing.KIND not in app.jobs and reader.row is not before,
+                    "U's job's end, and the row shown afresh",
+                )
+        finally:
+            gate.set()
+        await settle(pilot)
+        await done(pilot, app)
+        assert "\\Seen" not in server_flags(demo, *target)
+        assert len(server.calls.matching("store_flags")) == presses  # U's alone.
+
+
 # --- Moving --------------------------------------------------------------------------------------
 
 

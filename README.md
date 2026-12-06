@@ -399,12 +399,12 @@ The TUI:
     mail-archive never sends a plain `EXPUNGE`, which would remove every message you had
     flagged for deletion anywhere.
 - **Opening a message marks it read** on the server, as other mail clients do: once each time
-  you come to it, so `U` on the message you're reading leaves it unread until you move away and
-  back, and `u` right after opening one takes that mark back for good. While its account's login
-  is refused, opening a message marks nothing; once a login works again, `ctrl+r`'s or the next
-  sync's after the password has changed, the next time you come to it marks it. Set
-  `mark_read_on_open = false` (under Configuration) to leave the server alone; a message you
-  read here then stays unread there until you press `U`.
+  you come to it unread, so `U` on the message you're reading, even before it has opened, leaves
+  it as `U` says until you move away and back, and `u` right after opening one takes that mark
+  back for good. While its account's login is refused, opening a message marks nothing; once a
+  login works again, `ctrl+r`'s or the next sync's after the password has changed, the next time
+  you come to it marks it. Set `mark_read_on_open = false` (under Configuration) to leave the
+  server alone; a message you read here then stays unread there until you press `U`.
 - **New mail comes in on its own.** While the TUI is open, it waits on each account's INBOX,
   All Mail on Gmail, with IMAP IDLE, and new mail shows in the list within seconds, no key
   needed. As it starts, and then every `sync_minutes` (5 by default, see The config file,
