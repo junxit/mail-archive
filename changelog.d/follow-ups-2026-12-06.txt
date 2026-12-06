@@ -1,0 +1,1 @@
+- Added: 15 follow-ups to the roadmap, #371 to #379 and #382 to #387: CI, the vault and its bin, server writes, sync, Explorer, conversations and logins (follow-ups-2026-12-06)
