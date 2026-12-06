@@ -297,6 +297,28 @@ class ReadMarkWaits(Message):
         self.at = at
 
 
+class ReadMarkUnwanted(Message):
+    """A flag change of the user's other than marking read, ``U`` taking ``\\Seen`` away or
+    ``s``, is about to be stored on a message: no read mark that waits for the vault for it is
+    wanted any more, whichever of the message's rows it was opened from, as its vault row in the
+    Vault scope and its server row in the others name it by different ids. The app drops it, so
+    that none made late undoes the change (#386). It comes before the job's end, whose look at the
+    vault would make it, and no read mark's job runs meanwhile, as the job holds the write slot.
+
+    Attributes:
+        at: Where the message is on the server.
+    """
+
+    def __init__(self, at: CopyAt) -> None:
+        """Make the message.
+
+        Args:
+            at: Where the message is on the server.
+        """
+        super().__init__()
+        self.at = at
+
+
 def vault_free(backends: Backends, config: Config) -> bool:
     """Say whether the vault's lock is free now, for a read mark that waits for it (#386).
 
@@ -340,6 +362,10 @@ def flags(
     taking_back: bool = False,
 ) -> None:
     """Add or take away flags on one message: a job's body.
+
+    A change of the user's other than marking read tells the app where its message is on the
+    server before it is stored (:class:`ReadMarkUnwanted`), so that no read mark that waits for
+    the vault for the message is made after it (#386).
 
     Args:
         reporter: The job's reporter.
@@ -388,6 +414,8 @@ def flags(
         if taking_back and _has(change, copy):
             reporter.note(TAKEN_BACK)  # Unread again since it asked: nothing to take away.
             return
+        if not quiet and "\\Seen" not in change.add:  # U taking \Seen away, or s (#386).
+            reporter.post(ReadMarkUnwanted(_at(copy)))
         done = writes.change_flags(
             session,
             cache,

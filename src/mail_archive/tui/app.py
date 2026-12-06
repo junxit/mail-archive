@@ -2407,6 +2407,16 @@ class MailArchiveApp(App[None]):
         if mark is not None:
             self._drop_read_mark(mark)
 
+    def on_read_mark_unwanted(self, message: writing.ReadMarkUnwanted) -> None:
+        """Drop the read mark that waits for the vault for a message that ``U`` is about to
+        take ``\\Seen`` away from, or ``s`` to star or unstar, whichever of its rows it was
+        opened from: it may be the message's other row, in another scope, whose mark the UI
+        thread can't tell from another message's without a read. This comes before the write's
+        end, whose look at the vault would make the mark, undoing ``U`` (#386)."""
+        mark = self._waiting.get(message.at)
+        if mark is not None:
+            self._drop_read_mark(mark)
+
     def action_settings(self) -> None:
         """Show the settings: the files, the look and the accounts."""
         if not any(isinstance(screen, SettingsScreen) for screen in self.screen_stack):

@@ -44,7 +44,7 @@ from mail_archive.tui import syncing, writing
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.text import one_line, subject
 from mail_archive.tui.widgets.reader import ReaderPane
-from mail_archive.tui.work import Job, Reporter
+from mail_archive.tui.work import Job, JobNote, Reporter
 from tests.conftest import DEMO_SEED
 from tests.tui.helpers import SIZE, app_on, config_of, settle
 from tests.tui.test_actions import to_folder
@@ -809,6 +809,52 @@ async def test_U_or_u_takes_back_a_messages_read_mark_whichever_of_its_rows_it_w
         assert shown_unread(app, shown) and vault_file(demo, folder, uid)[0] == name
 
 
+async def test_U_taking_seen_away_drops_the_read_mark_its_messages_other_row_waits_with(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While another command holds the vault, the reader comes to an unread message the vault
+    holds as its vault row, the Vault scope's first, and its read mark waits. Another client
+    reads the message, and ctrl+r's sync brings \\Seen into the header cache, so that the All
+    scope shows the message read, with no read mark of its row's own. Once the vault is let go,
+    U on it takes \\Seen away: one UID STORE, U's. The read mark that waits, opened from the vault
+    row, isn't made after it, as U's job's end looks at the vault, which would undo U (#386)."""
+    app = marking(demo, every=60.0)  # Only a job's end looks at the vault: U's does.
+    said, started = Said(app), writes_started(app, monkeypatch)
+    server = demo.servers[WORK]
+    async with app.run_test(size=SIZE) as pilot:
+        await on_work_inbox(pilot, app)
+        key = unread_in_vault(app, demo)
+        folder, uid = place_of(demo, key)
+        twin = vault_row(demo, folder, uid)
+        server.calls.clear()
+        with held(demo):
+            started.clear()
+            app.set_scope(Scope.VAULT)
+            await came_to(app, twin)
+            await turned_away(started, app)
+            server.set_flags(folder, uid, [*server_flags(demo, folder, uid), "\\Seen"])
+            await pilot.press("ctrl+r")
+            await until(
+                lambda: "sync" not in app.jobs and seen_in_cache(demo, key),
+                "ctrl+r's sync, which brings the other client's \\Seen in",
+                seconds=20,
+            )
+            app.set_scope(Scope.ALL)
+            await listing(app, key)
+            await open_row(app, key)  # Read, as the cache has it: its opening marks nothing.
+            await settle(pilot)
+            assert not shown_unread(app, key) and started.count(writing.KIND) == 1
+        said.texts.clear()
+        await pilot.press("U")
+        await done(pilot, app)
+        await pilot.pause(0.3)
+        await settle(pilot)
+        assert said.texts == ["Marked it unread."], said.texts
+        assert stores(demo) == [(folder, (uid,))]  # U's alone, taking \Seen away.
+        assert "\\Seen" not in server_flags(demo, folder, uid) and not seen_in_cache(demo, key)
+        assert shown_unread(app, key)
+
+
 async def test_past_the_bound_the_oldest_waiting_read_mark_is_left(
     demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1048,3 +1094,38 @@ def test_a_late_read_mark_changes_only_the_message_it_was_opened_on(demo: DemoMa
     writing.flags(reporter, demo.backends, config, stack, there, logins=Words(), quiet=True)
     assert recorder.notes == [] and len(stack) == 1
     assert stores(demo) == [(folder, (uid,))]
+
+
+@pytest.mark.parametrize(
+    ("add", "remove", "told"),
+    [
+        (frozenset(), frozenset({"\\Seen"}), True),
+        (frozenset({"\\Flagged"}), frozenset(), True),
+        (frozenset({"\\Seen"}), frozenset(), False),
+    ],
+    ids=["U taking seen away", "s", "U marking it read"],
+)
+def test_a_flag_change_of_the_users_tells_the_app_where_its_message_is_unless_it_marks_it_read(
+    demo: DemoMailbox, add: frozenset[str], remove: frozenset[str], told: bool
+) -> None:
+    """A flag change of the user's, run without an app, other than marking a message read, tells
+    the app where the message is on the server before it is stored, which it says once stored:
+    so that the app drops the read mark that waits for the message, whichever of its rows it was
+    opened from. Marking it read, which a read mark that waits wants too, doesn't (#386)."""
+    config = config_of(demo.backends)
+    (work,) = [one for one in config.accounts if one.id == WORK]
+    row_id = next(
+        row
+        for row, flags in inbox_rows(demo)
+        if ("\\Seen" in flags) == ("\\Seen" in remove) and "\\Flagged" not in flags
+    )
+    row = dataclasses.replace(server_only(), kind=SERVER, id=row_id)
+    stack = UndoStack()
+    recorder, reporter = body()
+    change = writing.Change(work, row, add=add, remove=remove)
+    writing.flags(reporter, demo.backends, config, stack, change, logins=Words())
+    sent = [type(message) for message in recorder.messages]
+    assert sent == ([writing.ReadMarkUnwanted] if told else []) + [JobNote], recorder.messages
+    unwanted = [one for one in recorder.messages if isinstance(one, writing.ReadMarkUnwanted)]
+    assert [one.at for one in unwanted] == ([copy_at(demo, row_id)] if told else [])
+    assert len(stack) == 1 and len(stores(demo)) == 1
