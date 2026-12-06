@@ -7,7 +7,9 @@ conversation's ends in one move too (#222), and make the message there current (
 
 The mailbox is #114's (:mod:`tests.tui.test_long_conversations`): a note on its own, newest, and
 conversations of 300 and 100 messages, whose cards are all as tall. #287's test of ``j`` steps
-past a card taller than the view has a mailbox of its own (:func:`tall_server`).
+past a card taller than the view has a mailbox of its own (:func:`tall_server`), and so has
+#315's of text in view that its card hides, whose messages each have a link
+(:func:`linked_server`).
 """
 
 import asyncio
@@ -16,6 +18,7 @@ import math
 import random
 from collections.abc import Iterator
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +26,7 @@ import pytest
 from textual._compositor import Compositor
 from textual.pilot import Pilot
 from textual.screen import Screen
+from textual.widgets import Static
 
 from mail_archive.backends import Backends
 from mail_archive.core.listing import Row
@@ -70,6 +74,10 @@ MIXED = 80
 #: card takes more rows than the view at :data:`SIZE` (#287).
 DETAILS = 50
 
+#: How many messages the conversation of :func:`linked_server` holds: enough that the cards
+#: shown around its middle message and those around its newest share none (#315).
+LINKED = 80
+
 
 @pytest.fixture
 def long_mailbox(tmp_path: Path) -> Iterator[Backends]:
@@ -106,6 +114,30 @@ def tall_mailbox(tmp_path: Path) -> Iterator[Backends]:
         Its backends.
     """
     yield made_backends(tmp_path / "tall", tall_server())
+
+
+def linked_server() -> FakeImapServer:
+    """The fake server with #315's mailbox: a note on its own, newest, and a conversation of
+    :data:`LINKED` messages made as #114's are (:func:`~tests.tui.test_long_conversations.reply`),
+    each with a link above its text, so that each card lists it, in its links' widget."""
+    server = FakeImapServer()
+    for number in range(LINKED):
+        head, body = reply("pier", number).split(b"\r\n\r\n", 1)
+        link = crlf(f"The plans are at https://pier.example.com/plans/{number}\n")
+        message = head + b"\r\n\r\n" + link + body
+        server.add_message("INBOX", message, internal_date=START + timedelta(hours=number))
+    server.add_message("INBOX", single(0), internal_date=START + timedelta(days=30))
+    return server
+
+
+@pytest.fixture
+def linked_mailbox(tmp_path: Path) -> Iterator[Backends]:
+    """#315's mailbox (:func:`linked_server`).
+
+    Yields:
+        Its backends.
+    """
+    yield made_backends(tmp_path / "linked", linked_server())
 
 
 def bar_of(app: MailArchiveApp) -> ConversationBar:
@@ -812,6 +844,56 @@ async def test_a_read_of_the_mail_as_a_body_arrives_keeps_its_card_where_it_was(
         while line.outer_size.height == rows and loop.time() < deadline:
             await asyncio.sleep(0)  # A turn between each of the app's callbacks.
         assert line.outer_size.height == rows - 1 and reader._anchor == (line, note)
+        again = dataclasses.replace(row, members=row.members[1:])
+        members = [dataclasses.replace(each) for each in reader.members][1:]  # The oldest gone.
+        reader.show_conversation(again)
+        await reader.show_thread(again, members)
+        await settle(pilot)
+        kept = view.card(message)
+        assert kept is not None, (view.first, len(view.cards))
+        assert below_top(app, kept) == offset, (offset, below_top(app, kept))
+
+
+async def test_a_read_of_the_mail_after_a_card_hides_the_text_in_view_keeps_the_first_card_in_view(
+    linked_mailbox: Backends,
+) -> None:
+    """Dragged to the middle of a conversation whose messages each have a link, with the top of
+    the view on one card's links, that card is given another message, as the thread view gives
+    its cards, through keep_place(), which holds the links in view: the card hides their widget
+    (#164). Once the frame after it has laid the card out without them, while the view is still
+    to be put back in place, the conversation is read again with one message fewer. The text to
+    put back isn't laid out, so says nothing of where its card is: the first card in view stands
+    for it (#222), and the view keeps that card where it was, rather than show the cards around
+    the current message, the newest, at the scroll from before (#315)."""
+    app = app_of(linked_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        await opened(pilot, conversation_at(app, LINKED))
+        reader, view, bar = app.query_one(ReaderPane), thread_view(app), bar_of(app)
+        await drag(pilot, bar.size.height - 1, bar.size.height // 2)
+        card = next(card for card in view.cards if below_top(app, card) > 0)
+        links = card.query_one(".card-links", Static)
+        y = reader._content_y(links)
+        assert links.display and y is not None
+        reader.scroll_to(y=y, animate=False, immediate=True)  # Its links at the top of the view.
+        await settle(pilot)
+        assert reader._in_view() == (links, 0) and reader._held is None
+        newest = view.rows[-1]
+        assert view.card(newest) is None  # No card shown has its message.
+        reader.keep_place(partial(card.reset, newest, current=False))
+        assert not links.display
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 10
+        while reader._content_y(links) is not None and loop.time() < deadline:
+            await asyncio.sleep(0)  # A turn between each of the app's callbacks.
+        assert links.is_attached and reader._content_y(links) is None
+        assert reader._anchor == (links, 0) and reader._held is None  # Still to be put back.
+        found = reader._in_view()
+        first = view.cards[view.cards.index(card) + 1]  # The card's own rows are above the view.
+        assert found is not None and found[0] in first.walk_children()
+        offset, message, row = below_top(app, first), first.row, reader.row
+        assert reader._card_in_view() == ((message.kind, message.id), offset)
+        assert row is not None
         again = dataclasses.replace(row, members=row.members[1:])
         members = [dataclasses.replace(each) for each in reader.members][1:]  # The oldest gone.
         reader.show_conversation(again)
