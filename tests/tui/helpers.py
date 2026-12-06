@@ -2,7 +2,7 @@
 for it and read its screen."""
 
 import dataclasses
-from datetime import UTC, datetime
+from datetime import UTC, datetime, tzinfo
 from pathlib import Path
 from weakref import WeakKeyDictionary
 
@@ -45,6 +45,7 @@ def app_on(
     theme: str | None = None,
     index: bool = False,
     mark_read: bool = False,
+    tz: tzinfo | None = UTC,
 ) -> MailArchiveApp:
     """Make the app on a demo mailbox, as ``mail-archive --demo`` does, with a fixed clock and
     UTC dates.
@@ -62,6 +63,8 @@ def app_on(
             of your own does. Off by default: it would change the mail under a test that only
             moves the cursor, and the session's demo, whose servers most tests share, is for
             reading. ``tests/tui/test_writes.py`` turns it on, on a demo of its own.
+        tz: The zone dates are shown in: UTC by default, so they read the same on any machine;
+            None for the local one, as a run of your own shows them (D18).
 
     Returns:
         The app, not yet running.
@@ -71,7 +74,7 @@ def app_on(
     if theme is not None:
         config = dataclasses.replace(config, theme=theme)
     config = dataclasses.replace(config, mark_read_on_open=mark_read)
-    return MailArchiveApp(chosen, config, now=lambda: NOW, tz=UTC, live=live, index=index)
+    return MailArchiveApp(chosen, config, now=lambda: NOW, tz=tz, live=live, index=index)
 
 
 def add_keys(demo: DemoMailbox, lines: str) -> None:

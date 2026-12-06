@@ -1711,9 +1711,12 @@ _NO_DATE = "-" * 16
 
 
 def _moment(seconds: int) -> str:
-    """Write a time as the local date and minute (D18); one out of range, as dashes."""
+    """Write a time as the local date and minute (D18), from the local time ``fromtimestamp()``
+    gives alone: ``astimezone()`` of it would look a day later for a fold, past what Python's
+    dates hold on 9999-12-31 (#374). One out of range, before year 1 or after 9999 there, or on
+    0001-01-01, as ``fromtimestamp()`` looks a day earlier, is written as dashes."""
     try:
-        return datetime.fromtimestamp(seconds).astimezone().strftime("%Y-%m-%d %H:%M")
+        return datetime.fromtimestamp(seconds).strftime("%Y-%m-%d %H:%M")
     except ValueError, OverflowError, OSError:
         return _NO_DATE
 

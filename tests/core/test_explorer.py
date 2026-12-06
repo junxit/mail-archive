@@ -16,8 +16,9 @@ its years run between the first and last dates of the rows it lists, and it read
 without a term of a compound SELECT each, so a folder dated from year 1 to today browses. At
 the calendar's edges (#282), mail dated 9999-12-31, or at a moment the zone's calendar can't
 hold, before 0001-01-01 or past 9999-12-31 there, is in the first or last day's groups, which
-reach the earliest and latest moments; and December 9999's days read. Each group of a month or
-day level is sought by its own range of dates alone, on each side, not by its parent's (#347).
+reach the earliest and latest moments; and December 9999's days read, its 31st starting where
+the local zone starts it (#374). Each group of a month or day level is sought by its own range
+of dates alone, on each side, not by its parent's (#347).
 """
 
 import dataclasses
@@ -28,6 +29,7 @@ from collections.abc import Iterator
 from contextlib import closing
 from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -440,7 +442,7 @@ LAST_DAY = ("9999", "9999-12", "9999-12-31")
 
 
 def group_rows(
-    cache: sqlite3.Connection, source: Source, scope: Scope, group: Group, tz: tzinfo
+    cache: sqlite3.Connection, source: Source, scope: Scope, group: Group, tz: tzinfo | None
 ) -> list[tuple[int, int]]:
     """Check that a date group's rows, as the TUI lists them, are the rows it counts, and give
     them, by their side and id, in the List's order."""
@@ -531,6 +533,75 @@ def test_december_9999s_days_read_and_each_lists_the_rows_it_counts(
                     cache, source, scope, Mode.DATE, december, limit=1, days=True, tz=tz
                 )
                 assert paged_days == days, scope
+
+
+def test_december_9999s_31st_starts_where_the_local_zone_starts_it(
+    demo_mailbox: DemoMailbox, tmp_path: Path, local_zone: str
+) -> None:
+    """In the local zone, as the app runs (no zone given), December 9999's 30th ends and its
+    31st starts at the zone's midnight, west of UTC and east, and search's
+    ``before:9999-12-31`` and ``after:9999-12-31`` split there too (#374): an hour after
+    midnight UTC on the 31st, still the 30th in Chicago, is in the 30th, which ``before:``
+    finds and ``after:`` doesn't; an hour into the zone's 31st, still the 30th at UTC east of
+    it, is in the 31st, which ``after:`` finds. Both used to split at midnight UTC. Every level
+    holds what the List's rows bucketed by date in the zone, as zoneinfo has it, give."""
+    zone = ZoneInfo(local_zone)
+    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    path = demo.backends.data_dir / CACHE_FILE
+    with closing(connect_database(path, CACHE)) as cache:
+        with attach_vault(cache, open_vault(demo.vault_root)):
+            source = work_inbox(cache)
+            midnight = datetime(9999, 12, 31, tzinfo=zone)
+            moments = [
+                int(datetime(9999, 12, 31, 1, tzinfo=UTC).timestamp()),
+                int((midnight - timedelta(hours=1)).timestamp()),
+                int((midnight + timedelta(hours=1)).timestamp()),
+            ]
+            day_of = {
+                moment: datetime.fromtimestamp(moment, zone).strftime("%Y-%m-%d")
+                for moment in moments
+            }
+            assert sorted(set(day_of.values())) == ["9999-12-30", "9999-12-31"]
+            server = [row for row in listed(cache, source, Scope.ALL) if row.kind == SERVER]
+            copies = listed(cache, source, Scope.VAULT)
+            redate(
+                cache,
+                demo,
+                {
+                    (row.kind, row.id): moment
+                    for rows in (server[: len(moments)], copies[: len(moments)])
+                    for row, moment in zip(rows, moments, strict=True)
+                },
+            )
+            for scope in Scope:
+                rows = listed(cache, source, scope)
+                for parent, groups in date_groups(rows, zone, days=True).items():
+                    found = explorer.groups(
+                        cache, source, scope, Mode.DATE, parent, days=True, tz=None
+                    )
+                    assert [(g.key, shown(g)) for g in found] == groups, (scope, parent)
+                members: dict[str, list[tuple[int, int]]] = {}
+                for row in rows:
+                    if row.internal_date in day_of:
+                        members.setdefault(day_of[row.internal_date], []).append((row.kind, row.id))
+                december = explorer.groups(
+                    cache, source, scope, Mode.DATE, LAST_DAY[:2], days=True, tz=None
+                )
+                assert [group.key for group in december] == sorted(members, reverse=True), scope
+                for group in december:
+                    assert group_rows(cache, source, scope, group, None) == members[group.key]
+
+            def found(query: str) -> set[int]:
+                """The moments above of the folder's rows a search finds in the local zone."""
+                hits = listing.found(cache, query, limit=5000, tz=None, source=source).rows
+                return {row.internal_date for row in hits if row.internal_date in day_of}
+
+            def on(day: str) -> set[int]:
+                """The moments above the zone dates a day."""
+                return {moment for moment in moments if day_of[moment] == day}
+
+            assert found("after:9999-12-31") == on("9999-12-31")
+            assert found("before:9999-12-31") == on("9999-12-30")
 
 
 @pytest.mark.parametrize("tz", ZONES, ids=["utc", "west"])

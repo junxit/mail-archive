@@ -73,6 +73,7 @@ from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from email import policy
 from email.message import EmailMessage
 from enum import IntEnum, StrEnum
+from time import localtime
 from typing import Literal
 
 from mail_archive.core.conversations import VAULT_THREAD_TABLE, own_copies
@@ -2781,15 +2782,44 @@ def _day_start(day: date, tz: tzinfo | None) -> int:
         tz: Its time zone; None for the local one.
 
     Returns:
-        The moment it starts there. A day at the edge of what Python's dates hold, whose start
-        in the local zone can't be worked out, starts at midnight UTC: no mail is dated near
-        enough to tell the difference.
+        The moment it starts there.
     """
     start = datetime.combine(day, time(), tzinfo=tz)
+    if tz is not None:
+        return int(start.timestamp())
     try:
-        return int((start if tz is not None else start.astimezone()).timestamp())
-    except ValueError, OverflowError, OSError:
-        return int(datetime.combine(day, time(), tzinfo=UTC).timestamp())
+        return int(start.astimezone().timestamp())
+    except ValueError, OverflowError, OSError:  # 0001-01-01 or 9999-12-31.
+        return _local_start(day)
+
+
+#: A day, in seconds.
+_DAY_SECONDS = 24 * 60 * 60
+
+
+def _local_start(day: date) -> int:
+    """Find when a day starts in the local time zone from the zone's offsets from UTC, for
+    0001-01-01 and 9999-12-31 (#374).
+
+    ``astimezone()`` of a naive time looks a day either side of it for a fold, outside what
+    Python's dates hold for those two days, while ``localtime()`` reads the zone's offset at
+    any moment, whatever its year there. The offsets the zone has a day before the day's
+    midnight, read as UTC's, at it and a day after each give a moment, that midnight less the
+    offset. The day starts at the first of them the zone dates midnight: in a fold that repeats
+    midnight, the first of two. In a gap that skips it, where none is, it starts at the last,
+    midnight by the offset before the gap, where a gap that starts at midnight ends: as
+    ``astimezone()`` has any other day start (PEP 495).
+
+    Args:
+        day: The day.
+
+    Returns:
+        The moment it starts, in Unix seconds.
+    """
+    midnight = int(datetime.combine(day, time(), tzinfo=UTC).timestamp())
+    starts = {midnight - localtime(midnight + days * _DAY_SECONDS).tm_gmtoff for days in (-1, 0, 1)}
+    dated = [start for start in starts if start + localtime(start).tm_gmtoff == midnight]
+    return min(dated) if dated else max(starts)
 
 
 def _hits(cache: sqlite3.Connection, kinds: Sequence[int], ids: Sequence[int]) -> list[Hit]:
