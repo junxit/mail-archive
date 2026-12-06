@@ -1540,14 +1540,15 @@ message from a label folder only removes the label, so the mail stays in All Mai
   holds the lock; or, while none runs, as it looks at the vault every 2 seconds, on a thread
   worker that takes the lock and lets it go at once, one look at a time, as a slow drive can
   hold one up, for a lock another command holds, a minute at most, after which the message
-  shows unread again, and the next opening, or `U`, marks it read. It is made only while it is wanted: while the header cache has the message unread,
-  which its job reads, and no write of the user's has touched the message since. `U` on the
-  message, shown read, or `u` takes it back, sending nothing, since it is the newest change;
-  `s`, `m` and `#` on the message drop it; and at most one waits, the newest. It waits for the
-  lock for a message with no vault file too: an archive under the lock may be writing that
-  message's file, named for the flags its own fetch read, and a store without the lock could
-  land after that fetch, leaving the name without `S`, which the next sync, reading the write's
-  own change back (#306), wouldn't put right (D2).
+  shows unread again, and the next opening, or `U`, marks it read. It is made only while it is
+  wanted: while the header cache has the message unread, which its job reads, and no write of
+  the user's has touched the message since. `U` on the message, shown read, or `u` takes it
+  back, sending nothing, since it is the newest change; `s`, `m` and `#` on the message drop
+  it; and at most one waits, the newest. It waits for the lock for a message with no vault
+  file too: an archive under the lock may be writing that message's file, named for the flags
+  its own fetch read, and a store without the lock could land after that fetch, leaving the
+  name without `S`, which the next sync, reading the write's own change back (#306), wouldn't
+  put right (D2).
 - **The UI thread never touches the network or the disk.** Network and disk writes run in Textual
   thread workers, and the watchers' on their threads (above). The TUI's reads of SQLite run on a
   data thread of its own (`tui/data.py`, one thread worker with one connection), since an
