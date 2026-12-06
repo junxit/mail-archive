@@ -1,0 +1,1 @@
+- Changed: CI's bench job may run for 30 minutes, up from 20, so that a run on one of GitHub's slowest runners isn't cancelled as the benchmarks grow (#371)
