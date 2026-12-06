@@ -86,11 +86,18 @@
   for as the app ends, up to 30 seconds.
 - **A server that can't check logins just now (#154)**, as it fails a login with RFC 5530's
   ``[UNAVAILABLE]``, hasn't refused it: nothing is recorded (D16), and the syncs on their own go
-  on trying. Each login a watcher or a sweep makes tells the app how it ended, as an
-  :class:`Unavailable`: the first that fails so has a notification say once, until a login ends
-  otherwise or is refused, that the account's server can't check logins just now, and what it
-  said; the status bar names the account meanwhile. An automatic sync leaves that failure to the
-  notification, and ``ctrl+r``'s sync says its own, as it does any error.
+  on trying, as does the account's watcher, after a wait that grows from half a minute to five
+  minutes (:class:`~mail_archive.core.live.LoginsDown`, #326), so that its mail is live again
+  without waiting for the next sync. Each login a watcher or a sweep makes tells the app how it
+  ended, as an :class:`Unavailable`: the first that fails so has a notification say once, until
+  a login ends otherwise or is refused, that the account's server can't check logins just now,
+  and what it said; the status bar names the account meanwhile. Those, not the watcher's
+  events, keep the spell, since a sweep's login can end one, or start one, as well: once a
+  sweep's login works, the note goes, while the sweep still has the connection. A try of the
+  watcher's that can't reach the server, or read the password, ends the spell too, and the
+  status bar then names the account as its watcher's event says, offline or without a password.
+  An automatic sync leaves that failure to the notification, and ``ctrl+r``'s sync says its own,
+  as it does any error.
 - **The status bar** says ``live`` while every account is watched, names an account whose login
   was refused, or can't be sent (#153, #271), else one whose watcher waits for its password
   (#221), since only the user can mend either, else one whose server can't check logins just
@@ -118,6 +125,7 @@ from mail_archive.core.live import (
     IDLE_SECONDS,
     MAX_BACKOFF,
     RETRY_SECONDS,
+    UNAVAILABLE_BACKOFF,
     AccountWatcher,
     Ended,
     FolderSynced,
@@ -126,7 +134,7 @@ from mail_archive.core.live import (
     Offline,
     Watching,
 )
-from mail_archive.core.logins import UNAVAILABLE, LoginStop, Refusal, RefusedLogins
+from mail_archive.core.logins import LoginStop, Refusal, RefusedLogins, for_now
 from mail_archive.credentials import CredentialError
 from mail_archive.tui import syncing
 from mail_archive.tui.keys import display
@@ -423,7 +431,9 @@ class LiveUpdates:
         idle_seconds: How long each ``IDLE`` lasts before it is re-issued.
         retry_seconds: How soon a watcher's folder sync that a lock kept out tries again.
         first_backoff: The first wait before a watcher reconnects.
-        max_backoff: The longest wait before a watcher reconnects.
+        unavailable_backoff: The first wait before a watcher logs in again after its server
+            failed its login only for now (#326).
+        max_backoff: The longest wait before a watcher reconnects, or logs in again.
         sweep_delay: How long after mail leaves its sweep starts.
         signal_wait: How long, at most, the app's run waits for the watchers' threads once a
             signal, or the terminal going away, has ended it (:data:`SIGNAL_WAIT`).
@@ -439,6 +449,7 @@ class LiveUpdates:
         self.idle_seconds = IDLE_SECONDS
         self.retry_seconds = RETRY_SECONDS
         self.first_backoff = FIRST_BACKOFF
+        self.unavailable_backoff = UNAVAILABLE_BACKOFF
         self.max_backoff = MAX_BACKOFF
         self.sweep_delay = SWEEP_DELAY
         self.signal_wait = SIGNAL_WAIT
@@ -487,6 +498,7 @@ class LiveUpdates:
             idle_seconds=self.idle_seconds,
             retry_seconds=self.retry_seconds,
             first_backoff=self.first_backoff,
+            unavailable_backoff=self.unavailable_backoff,
             max_backoff=self.max_backoff,
         )
         self._watchers[account.id] = watcher
@@ -566,7 +578,9 @@ class LiveUpdates:
         """End the wait of an account's watcher for its password, as a login of the account has
         just worked, whoever made it: on that login's thread, never the UI's (D6, #221). The
         watcher then logs in on its own, as the reader's session and an archive's are their
-        own; one that has a connection, or waits after a refused login, carries on as it was.
+        own; one that has a connection, or waits after a refused login, carries on as it was,
+        and one that waits to log in again, as its server couldn't check logins, waits its time
+        out (#326).
 
         Args:
             account: The account id.
@@ -682,7 +696,7 @@ class LiveUpdates:
         try:
             return self._logins.log_in(account, again=again, stop=stop)
         except ImapLoginError as error:  # Refusals too, whose words never hold the code.
-            said = _for_now(str(error))
+            said = for_now(str(error))
             raise
         finally:
             _post(self._app, Unavailable(account.id, said, automatic=not again))
@@ -860,21 +874,6 @@ def _again(app: MailArchiveApp, does: str = "tries again") -> str:
     """
     keys = app.keys.keys_for("sync")
     return f"; {display(keys[0])} {does}" if keys else ""
-
-
-def _for_now(reason: str) -> str | None:
-    """What a server said as it failed a login only for now, with RFC 5530's ``[UNAVAILABLE]``
-    (#154): from that code on, so that the words before it, which say the server refused the
-    login, as the IMAP adapter words every failed one, don't make it read as a refusal.
-
-    Args:
-        reason: Why the login failed, untrusted text (D20).
-
-    Returns:
-        The server's words, from the code on; None if they hold no ``[UNAVAILABLE]``.
-    """
-    found = UNAVAILABLE.search(reason)
-    return None if found is None else reason[found.start() :]
 
 
 def _open_with(open_session: SessionOpener, account: Account, password: str) -> ImapSession:

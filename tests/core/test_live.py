@@ -1,5 +1,6 @@
 """Live updates' watcher (#13): IDLE on the background connection, the folder syncs it makes, the
-sweeps that borrow it, and what happens when the connection drops or a lock is held.
+sweeps that borrow it, and what happens when the connection drops, a lock is held, or the server
+can't check logins just now (#326).
 
 Each test runs a watcher on a thread of its own, against the fake server, with short timings.
 """
@@ -21,6 +22,7 @@ from mail_archive.core.live import (
     Ended,
     FolderSynced,
     LiveEvent,
+    LoginsDown,
     NoPassword,
     Offline,
     Refused,
@@ -34,6 +36,15 @@ ACCOUNT = "work"
 
 #: What reading the account's password says while the keychain has none for it (#126).
 MISSING = "the keychain has no password for account 'work'"
+
+#: What a server says as it fails a login only for now, as Dovecot does while its check of
+#: logins is down (RFC 5530); and what the IMAP adapter makes of it, as of any login it fails.
+FOR_NOW = "[UNAVAILABLE] Temporary authentication failure."
+LOGINS_DOWN = f"imap.example.test:993 refused the login: {FOR_NOW}"
+
+#: How a test scripts a login that the server fails only for now, and one that can't reach it.
+DOWN = (ImapLoginError, LOGINS_DOWN)
+GONE = (ImapConnectionError, "couldn't connect to imap.example.test:993: it timed out")
 
 
 class PasswordError(Exception):
@@ -546,6 +557,163 @@ def test_after_a_refused_login_the_watcher_waits_for_a_sweeps_login(
     assert events.of(Ended) == [Ended(ACCOUNT, None)]
 
 
+class Answers:
+    """Logging in as a server answers each try in turn, its last answer again after that: an
+    error, made anew for each try, or, for None, a session (#326).
+
+    Attributes:
+        tries: When each try was made, on the monotonic clock, oldest first.
+        sessions: The sessions logged in, oldest first.
+    """
+
+    def __init__(
+        self, server: FakeImapServer, *answers: tuple[type[Exception], str] | None
+    ) -> None:
+        """Script the answers.
+
+        Args:
+            server: The server that a try which isn't failed logs in to.
+            *answers: Each try's answer: an error's kind and words, or None to log in.
+        """
+        self._server = server
+        self._answers = answers
+        self._lock = threading.Lock()
+        self.tries: list[float] = []
+        self.sessions: list[ImapSession] = []
+
+    def open_session(self) -> ImapSession:
+        """Log in, or fail, as the next answer says."""
+        with self._lock:
+            self.tries.append(time.monotonic())
+            answer = self._answers[min(len(self.tries), len(self._answers)) - 1]
+        if answer is not None:
+            kind, said = answer
+            raise kind(said)
+        session = self._server.connect()
+        with self._lock:
+            self.sessions.append(session)
+        return session
+
+
+def test_a_login_failed_only_for_now_is_tried_again_on_its_own(
+    server: FakeImapServer, tmp_path: Path
+) -> None:
+    """A login the server fails only for now, saying [UNAVAILABLE] as its check of logins is
+    down, isn't a refusal (#326): the watcher says so, with the server's words from the code on
+    and its wait, then logs in again on its own once the wait is over, with no sweep, and
+    watches: new mail is synced as it arrives."""
+    answers = Answers(server, DOWN, None)
+    with watching(answers.open_session, tmp_path, unavailable_backoff=0.3) as (watcher, events):
+        events.wait_for(Watching)
+        assert events.of(LoginsDown) == [LoginsDown(ACCOUNT, FOR_NOW, 0.3)]
+        assert events.of(Refused) == [] and events.of(Offline) == []
+        waited = answers.tries[1] - answers.tries[0]
+        assert 0.3 <= waited < 5, f"it logged in again {waited:.2f} s later"
+        server.add_message("INBOX", note(2))
+        until(lambda: subjects(tmp_path) == ["Note 1", "Note 2"], "the new mail")
+        assert watcher._session is answers.sessions[0]
+    assert len(answers.tries) == 2
+
+
+def test_each_login_failed_only_for_now_doubles_the_wait_up_to_the_longest(
+    tmp_path: Path,
+) -> None:
+    """Each login in a row that the server fails only for now doubles the wait before the
+    watcher's next, from a first wait of its own, longer than a dropped connection's, up to the
+    longest. A connection that can't be made meanwhile doubles the same wait, as one more
+    failure in the row; once a login works, and an IDLE ends as it should, it starts over
+    (#326)."""
+    server = FakeImapServer()
+    answers = Answers(server, DOWN, DOWN, GONE, DOWN, DOWN, DOWN, None)
+    timings = {"first_backoff": 0.005, "unavailable_backoff": 0.01, "max_backoff": 0.08}
+    with watching(answers.open_session, tmp_path, **timings) as (_, events):
+        events.wait_for(Watching)
+        waits = [
+            (type(event), event.retry_in)
+            for event in events.of(object)
+            if isinstance(event, LoginsDown | Offline)
+        ]
+        assert waits == [
+            (LoginsDown, 0.01),
+            (LoginsDown, 0.02),
+            (Offline, 0.04),
+            (LoginsDown, 0.08),
+            (LoginsDown, 0.08),
+            (LoginsDown, 0.08),
+        ]
+        assert {event.reason for event in events.of(LoginsDown)} == {FOR_NOW}
+        server.fail("idle")  # The next IDLE drops, after the one that new mail ends.
+        server.add_message("INBOX", note(1))
+        assert events.wait_for(Offline, 2)[-1].retry_in == 0.005
+
+
+def test_once_the_server_refuses_the_login_the_watcher_waits_for_a_sweeps_login(
+    tmp_path: Path,
+) -> None:
+    """Once the server checks logins again and refuses the watcher's, the watcher logs in no
+    more on its own, as after any refusal (#112): it says the login was refused, and waits for a
+    sweep's login (#326)."""
+    refusal = (ImapLoginError, "the server refused the login")
+    answers = Answers(FakeImapServer(), DOWN, refusal)
+    timings = {"unavailable_backoff": 0.05, "max_backoff": 0.05}
+    with watching(answers.open_session, tmp_path, **timings) as (_, events):
+        assert events.wait_for(Refused) == [Refused(ACCOUNT, "the server refused the login")]
+        time.sleep(0.3)  # Several of the longest waits.
+        assert len(answers.tries) == 2 and len(events.of(LoginsDown)) == 1
+        assert events.of(Watching) == [] and events.of(Ended) == []
+
+
+def test_a_sweeps_login_that_works_ends_the_wait_to_log_in_again(
+    server: FakeImapServer, tmp_path: Path
+) -> None:
+    """While the watcher waits to log in again, as the server failed its login only for now, a
+    sweep whose own login the server fails so too leaves it waiting; one whose login works lends
+    it the connection, on which it watches at once, with no login of its own, rather than once
+    its wait is over (#326)."""
+    answers = Answers(server, DOWN)
+    logins: list[ImapSession] = []
+
+    def works() -> ImapSession:
+        logins.append(server.connect())
+        return logins[-1]
+
+    timings = {"unavailable_backoff": 60.0, "max_backoff": 60.0}
+    with watching(answers.open_session, tmp_path, **timings) as (watcher, events):
+        assert events.wait_for(LoginsDown) == [LoginsDown(ACCOUNT, FOR_NOW, 60.0)]
+        with pytest.raises(ImapLoginError), watcher.lend():  # The watcher's own way: down.
+            pass
+        time.sleep(0.2)
+        assert len(answers.tries) == 2 and events.of(Watching) == []
+        with closing(connect(tmp_path / CACHE_FILE, CACHE)) as cache, watcher.lend(works) as lent:
+            assert sync_account(lent, cache, ACCOUNT).swept
+        events.wait_for(Watching, seconds=5)
+        server.add_message("INBOX", note(2))
+        until(lambda: subjects(tmp_path) == ["Note 1", "Note 2"], "the new mail")
+        assert watcher._session is logins[0]
+    assert (len(answers.tries), len(logins)) == (2, 1)
+    assert len(events.of(LoginsDown)) == 1
+
+
+def test_a_try_that_cant_reach_the_server_or_read_the_password_says_so(tmp_path: Path) -> None:
+    """A try of the watcher's own to log in again, after the server failed its login only for
+    now, that can't reach the server says the watcher is offline, and another follows once the
+    wait is over; one whose password can't be had says so, and the watcher then waits for a
+    sweep's login, reading it no more on its own (#126, #326)."""
+    answers = Answers(FakeImapServer(), DOWN, GONE, DOWN, (PasswordError, MISSING))
+    open_session = answers.open_session
+    timings = {"first_backoff": 0.01, "unavailable_backoff": 0.01, "max_backoff": 0.05}
+    with watching(open_session, tmp_path, no_password=(PasswordError,), **timings) as (_, events):
+        events.wait_for(NoPassword)
+        time.sleep(0.3)  # Several of the longest waits.
+        assert [type(event) for event in events.of(object)] == [
+            LoginsDown,
+            Offline,
+            LoginsDown,
+            NoPassword,
+        ]
+        assert len(answers.tries) == 4
+
+
 def test_without_idle_watching_ends_but_sweeps_still_borrow(tmp_path: Path) -> None:
     """A server without IDLE can't be watched; a sweep still gets a connection, its own, which
     is logged out after."""
@@ -574,3 +742,23 @@ def test_stop_ends_an_idle_at_once(server: FakeImapServer, tmp_path: Path) -> No
     assert events.of(Ended) == [Ended(ACCOUNT, None)]
     assert server.calls.count("abort") == 1
     assert server.calls.count("LOGOUT") == 0
+
+
+def test_stop_ends_a_wait_to_log_in_again_at_once(tmp_path: Path) -> None:
+    """stop() ends the watching within a second while the watcher waits to log in again, as the
+    server failed its login only for now, however long its wait, as quitting does (#326)."""
+    events = Events()
+    answers = Answers(FakeImapServer(), DOWN)
+    watcher = AccountWatcher(
+        ACCOUNT, answers.open_session, tmp_path, events, unavailable_backoff=60.0
+    )
+    thread = threading.Thread(target=watcher.run)
+    thread.start()
+    assert events.wait_for(LoginsDown) == [LoginsDown(ACCOUNT, FOR_NOW, 60.0)]
+    started = time.monotonic()
+    watcher.stop()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert time.monotonic() - started < 1
+    assert events.of(Ended) == [Ended(ACCOUNT, None)]
+    assert len(answers.tries) == 1

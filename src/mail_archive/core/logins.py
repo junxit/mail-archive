@@ -965,3 +965,20 @@ def _stopped(account: str) -> ImapConnectionError:
     """
     logger.debug("a login to %s was stopped before it was sent", account)
     return ImapConnectionError(STOPPED)
+
+
+def for_now(reason: str) -> str | None:
+    """What a server said as it failed a login only for now, with RFC 5530's ``[UNAVAILABLE]``
+    (:data:`UNAVAILABLE`): from that code on, so that the words before it, which say the server
+    refused the login, as the IMAP adapter words every failed one, don't make it read as a
+    refusal. The TUI quotes it (#154), and an account's watcher reports it (#326).
+
+    Args:
+        reason: Why the login failed, untrusted text (D20).
+
+    Returns:
+        The server's words, from the code on; None if they hold no ``[UNAVAILABLE]``, as the
+        words of a login that :meth:`RefusedLogins.log_in` records as refused never do.
+    """
+    found = UNAVAILABLE.search(reason)
+    return None if found is None else reason[found.start() :]

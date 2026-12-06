@@ -25,6 +25,9 @@ the kind, the words and the moment are kept, never the error or a frame of the r
 A login given a stop sends nothing once it is set (#239): its wait for its turn ends at once, as
 a watcher's does as it is stopped, and the other logins wait on as before. refuses() waits for a
 login of the account on its way, so that the refusal it brings answers the question too.
+
+A watcher whose logins the server fails only for now logs in again on its own, each try reading
+the password once, and nothing is recorded (#326).
 """
 
 import base64
@@ -51,7 +54,15 @@ from mail_archive.core.imap import (
     ImapLoginUnsendable,
     ImapSession,
 )
-from mail_archive.core.live import AccountWatcher, Ended, NoPassword, Offline, Refused
+from mail_archive.core.live import (
+    AccountWatcher,
+    Ended,
+    LoginsDown,
+    NoPassword,
+    Offline,
+    Refused,
+    Watching,
+)
 from mail_archive.core.logins import (
     LOGIN_WAIT,
     REFUSED_BEFORE,
@@ -1633,6 +1644,31 @@ def test_a_watcher_answered_from_a_read_that_raised_waits_for_a_sweeps_login(
         assert events.wait_for(NoPassword) == [NoPassword("work", CMD_FAILED)]
         assert events.of(Ended) == []
     assert reads == [UNREADABLE] and server.logins == []
+
+
+# --- A watcher's logins failed only for now (#326) -----------------------------------------------
+
+
+def test_a_watcher_whose_logins_are_failed_only_for_now_tries_again_recording_nothing(
+    tmp_path: Path,
+) -> None:
+    """A watcher whose logins go through RefusedLogins, to a server that fails each only for now,
+    as its check of logins is down, logs in again on its own, each try reading the password
+    once, and nothing is recorded or reported of any; once the server checks logins again, the
+    watcher's own next login works (#326, D16)."""
+    changes: list[Refusal] = []
+    reads: list[str] = []
+    refused, server = RefusedLogins(changes.append), Server()
+    server.unavailable = "[UNAVAILABLE] Temporary authentication failure."
+    log_in = partial(refused.log_in, "work", counted(TAKEN, reads), server.open_session)
+    timings = {"unavailable_backoff": 0.02, "max_backoff": 0.05}
+    with watching(log_in, tmp_path, **timings) as (_, events):
+        events.wait_for(LoginsDown, 3)
+        assert "work" not in refused and changes == []
+        server.unavailable = None  # Its check of logins is back.
+        events.wait_for(Watching)
+    assert len(server.logins) >= 4 and len(reads) == len(server.logins)
+    assert set(server.logins) == {TAKEN} and changes == [] and "work" not in refused
 
 
 # --- Whether the last read failed (#266) ---------------------------------------------------------

@@ -34,6 +34,17 @@ watches again. Which logins a sweep tries is the caller's to say, through the ``
 it gives :meth:`AccountWatcher.lend`, as :class:`~mail_archive.core.logins.RefusedLogins`
 decides.
 
+**A server that can't check logins just now (#326)**, as it fails the watcher's login with RFC
+5530's ``[UNAVAILABLE]``, as when the service it checks passwords with is down, hasn't refused
+it, and :class:`~mail_archive.core.logins.RefusedLogins` records nothing of it. The watcher
+reports :class:`LoginsDown`, and logs in again on its own, after a wait that doubles from
+:data:`UNAVAILABLE_BACKOFF`, half a minute, up to :data:`MAX_BACKOFF`. It is the wait that a
+dropped connection's failures double, so a failure of either kind in a row doubles it, and an
+``IDLE`` that ends as it should starts it over. A sweep's login that works meanwhile lends the
+watcher its connection, as after a refusal; a try that the server refuses reports
+:class:`Refused`, one that can't reach the server :class:`Offline`, and one whose password can't
+be had :class:`NoPassword`, each followed by its own wait, as ever.
+
 **A password that can't be had (#126)**, as when the keychain has none for the account, or its
 ``password_cmd`` fails, doesn't end it either. The watcher reports :class:`NoPassword` and waits
 the same way, reading the password no more on its own, since the sweeps read it anyway (one
@@ -98,7 +109,7 @@ from mail_archive.core.imap import (
     ImapSession,
     refuse_writable,
 )
-from mail_archive.core.logins import LoginStop
+from mail_archive.core.logins import LoginStop, for_now
 from mail_archive.core.models import SelectInfo
 from mail_archive.core.sync import (
     LOCK_DIR,
@@ -120,6 +131,14 @@ FIRST_BACKOFF = 1.0
 
 #: The longest wait before reconnecting, in seconds.
 MAX_BACKOFF = 300.0
+
+#: The first wait before the watcher logs in again after its server failed its login only for
+#: now, with RFC 5530's ``[UNAVAILABLE]``, in seconds (#326); each failure in a row doubles it,
+#: up to :data:`MAX_BACKOFF`. Half a minute, not a dropped connection's second: a server whose
+#: check of logins is down is seldom back within a second, a provider may count each failed
+#: login against the account, and each try reads the password, which a ``password_cmd`` may
+#: prompt for.
+UNAVAILABLE_BACKOFF = 30.0
 
 logger = logging.getLogger(__name__)
 
@@ -155,7 +174,8 @@ class Offline:
 @dataclass(frozen=True, slots=True)
 class Refused:
     """The server refused the login, now or before: the watcher waits, logging in no more on
-    its own, until a sweep that borrows the connection logs in (#112).
+    its own, until a sweep that borrows the connection logs in (#112). A login that the server
+    fails only for now isn't refused: that is :class:`LoginsDown` (#326).
 
     Attributes:
         account: The account id.
@@ -164,6 +184,23 @@ class Refused:
 
     account: str
     reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class LoginsDown:
+    """The server failed the watcher's login only for now, with RFC 5530's ``[UNAVAILABLE]``, as
+    when its check of logins is down: that isn't a refusal, so the watcher logs in again on its
+    own after a wait, unless a sweep's login that works lends it a connection first (#326).
+
+    Attributes:
+        account: The account id.
+        reason: What the server said, from its ``[UNAVAILABLE]`` on. Untrusted text (D20).
+        retry_in: Seconds until it logs in again.
+    """
+
+    account: str
+    reason: str
+    retry_in: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,7 +250,7 @@ class Ended:
 
 
 #: What a watcher reports.
-type LiveEvent = Watching | Offline | Refused | NoPassword | FolderSynced | Ended
+type LiveEvent = Watching | Offline | Refused | LoginsDown | NoPassword | FolderSynced | Ended
 
 
 class _Stopping(Exception):
@@ -247,6 +284,7 @@ class AccountWatcher:
         idle_seconds: float = IDLE_SECONDS,
         retry_seconds: float = RETRY_SECONDS,
         first_backoff: float = FIRST_BACKOFF,
+        unavailable_backoff: float = UNAVAILABLE_BACKOFF,
         max_backoff: float = MAX_BACKOFF,
     ) -> None:
         """Describe a watcher, which hasn't started.
@@ -272,7 +310,9 @@ class AccountWatcher:
             idle_seconds: How long one ``IDLE`` lasts.
             retry_seconds: How soon a folder sync that a lock kept out tries again.
             first_backoff: The first wait before reconnecting.
-            max_backoff: The longest wait before reconnecting.
+            unavailable_backoff: The first wait before logging in again after the server failed
+                the login only for now (#326).
+            max_backoff: The longest wait before reconnecting, or logging in again.
         """
         self.account = account
         self._open_session = open_session
@@ -284,6 +324,7 @@ class AccountWatcher:
         self._idle_seconds = idle_seconds
         self._retry_seconds = retry_seconds
         self._first_backoff = first_backoff
+        self._unavailable_backoff = unavailable_backoff
         self._max_backoff = max_backoff
         # Who may use the session, and whether a sweep waits for it, under the condition's lock.
         self._condition = threading.Condition()
@@ -327,9 +368,10 @@ class AccountWatcher:
         in on its own, rather than wait for a sweep's login: as the reader's login, or an
         archive's, keeps its session, and the next sweep may be minutes away. Nothing else
         changes: a watcher that has a connection keeps it, one that waits after a refused login
-        waits on, and one that waits to reconnect waits its time out. Only a login that worked
-        after the watcher's own last began counts, so one from before can't end the wait that
-        a failure of its own login starts.
+        waits on, and one that waits to reconnect, or to log in again after its server couldn't
+        check logins (#326), waits its time out. Only a login that worked after the watcher's
+        own last began counts, so one from before can't end the wait that a failure of its own
+        login starts.
         """
         with self._condition:
             self._worked = True
@@ -414,7 +456,8 @@ class AccountWatcher:
         self._report(Ended(self.account, reason))
 
     def _watch(self, cache: sqlite3.Connection) -> None:
-        """Watch the account's folder, reconnecting after drops, until stopped.
+        """Watch the account's folder, reconnecting after drops, and logging in again after a
+        login the server failed only for now (#326), until stopped.
 
         Args:
             cache: The watcher's own connection to the cache.
@@ -459,15 +502,34 @@ class AccountWatcher:
                 backoff = 0.0
                 due = due or changed
             except ImapLoginError as error:
-                # Refused, now or before. Logging in again from here could lock the account, so
-                # the watcher waits for a sweep's login, whose connection it then takes.
                 if self._stopping:
                     raise _Stopping from None
-                wait = None
                 self._watching = False
                 reason = str(error)
-                logger.info("watching %s waits for a login: %s", self.account, safe_line(reason))
-                self._report(Refused(self.account, reason))
+                said = for_now(reason)  # As RefusedLogins tells it apart, recording nothing.
+                if said is None:
+                    # Refused, now or before. Logging in again from here could lock the account,
+                    # so the watcher waits for a sweep's login, whose connection it then takes.
+                    wait = None
+                    logger.info(
+                        "watching %s waits for a login: %s", self.account, safe_line(reason)
+                    )
+                    self._report(Refused(self.account, reason))
+                else:
+                    # Not refused: the server can't check logins just now (RFC 5530). The
+                    # watcher logs in again on its own, after a wait that each failure in a row
+                    # doubles, unless a sweep's login that works lends it a connection first.
+                    backoff = wait = min(
+                        max(backoff * 2, self._unavailable_backoff), self._max_backoff
+                    )
+                    logger.info(
+                        "watching %s: the server can't check logins just now; it logs in again "
+                        "in %gs: %s",
+                        self.account,
+                        wait,
+                        safe_line(said),
+                    )
+                    self._report(LoginsDown(self.account, said, wait))
             except self._no_password as error:
                 # The password can't be had (#126). Each sweep reads it anyway, so the watcher
                 # reads it no more, and waits for a sweep's login, whose connection it then takes,
@@ -544,9 +606,9 @@ class AccountWatcher:
         return self._stopping or self._waiting > 0
 
     def _pause(self, seconds: float | None, *, password: bool = False) -> None:
-        """Wait before reconnecting, unless stopped, or a sweep opened a connection meanwhile,
-        or its login ended the watching; or, while the watcher waits for its password, until a
-        login of the account works, whoever makes it (#221).
+        """Wait before reconnecting, or logging in again (#326), unless stopped, or a sweep opened
+        a connection meanwhile, or its login ended the watching; or, while the watcher waits for
+        its password, until a login of the account works, whoever makes it (#221).
 
         Args:
             seconds: How long; None to wait until one of those.

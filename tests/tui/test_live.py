@@ -8,8 +8,9 @@ configuration, not a wrong password, and the status bar tells it from a refused 
 snapshot of each shows (#153), and so it tells one whose password holds a control character or a
 NUL, which mail-archive can't send (#271). A server that can't check logins just now, as it says
 [UNAVAILABLE], is said once a spell, and named in the status bar after a refused login, as a
-snapshot shows too (#154). An account whose watcher waits for its password is named there after
-a refused one and before the rest, as a snapshot shows as well (#221).
+snapshot shows too (#154), while its account's watcher logs in again on its own (#326). An
+account whose watcher waits for its password is named there after a refused one and before the
+rest, as a snapshot shows as well (#221).
 
 Each test builds a small demo of its own, whose in-memory servers it changes as another client
 would, and runs the app with live updates on and short timings.
@@ -51,7 +52,7 @@ from mail_archive.core.imap import (
 )
 from mail_archive.core.imap_adapter import GuardedIMAPClient, PasswordLogin, _log_in
 from mail_archive.core.listing import SERVER
-from mail_archive.core.live import Ended, NoPassword, Offline, Refused, Watching
+from mail_archive.core.live import Ended, LoginsDown, NoPassword, Offline, Refused, Watching
 from mail_archive.core.logins import REREAD_AFTER
 from mail_archive.core.opening import Origin
 from mail_archive.core.state import Place
@@ -363,6 +364,8 @@ class Logins:
         refused: The passwords the servers refuse.
         unavailable: The accounts whose server fails every login only for now, whatever the
             password, as when its check of logins is down (RFC 5530's ``[UNAVAILABLE]``).
+        unreachable: The accounts whose server can't be reached: every login fails as the IMAP
+            adapter's does when it can't connect, before the server has it (#326).
         not_offered: The accounts whose server offers no way to send the login, each with what
             the IMAP adapter raises then, sending nothing (#153, :func:`not_offered`).
         unsendable: The passwords that hold a character mail-archive can't send, each with what
@@ -384,6 +387,7 @@ class Logins:
         self.missing: set[str] = set()
         self.refused = {REFUSED}
         self.unavailable: set[str] = set()
+        self.unreachable: set[str] = set()
         self.not_offered: dict[str, ImapLoginNotOffered] = {}
         self.unsendable: dict[str, ImapLoginUnsendable] = {}
         self.hold: Callable[[Account], None] | None = None
@@ -430,8 +434,12 @@ class Logins:
     def _log_in(self, account: Account, password: str | None, *, writable: bool) -> None:
         """Count a login, hold it if the test says so, then let it through, or refuse it as the
         server would, fail it only for now (#154), or as the IMAP adapter does a login it can't
-        send (#153, #271)."""
+        send (#153, #271); or, before any of that, fail it as the adapter does one whose server
+        it can't reach, which isn't counted (#326)."""
         password = self.read(account) if password is None else password
+        where = f"{account.host}:{account.port}"
+        if account.id in self.unreachable:  # As the adapter words a connection it can't make.
+            raise ImapConnectionError(f"couldn't connect to {where}: it timed out")
         with self._lock:
             self._tried.append((account.id, password, writable))
         if self.hold is not None:
@@ -442,7 +450,6 @@ class Logins:
         not_offered = self.not_offered.get(account.id)
         if not_offered is not None:  # Each login's own, as the adapter raises it (#153).
             raise ImapLoginNotOffered(str(not_offered), needs=not_offered.needs)
-        where = f"{account.host}:{account.port}"
         if account.id in self.unavailable:  # As the adapter words any login a server fails.
             raise ImapLoginError(f"{where} refused the login: {UNAVAILABLE}")
         if password in self.refused:
@@ -502,25 +509,64 @@ async def test_after_a_refused_login_no_automatic_sync_logs_in_again(demo: DemoM
 
 async def test_a_login_failed_only_for_now_is_tried_again_on_its_own(demo: DemoMailbox) -> None:
     """A server that fails work's logins only for now, saying [UNAVAILABLE] as its check of
-    logins is down, hasn't refused them: each periodic sync logs in again, and the status bar
-    says work's server can't check logins just now, the key hints beside it at 120 columns. One
-    notification says so, however many logins fail in a row, and none says a login was refused;
-    once a login works, work is watched again with no key (#112, #154)."""
+    logins is down, hasn't refused them: work's watcher logs in again on its own, with no sync,
+    and meanwhile the status bar says work's server can't check logins just now, the key hints
+    beside it at 120 columns. One notification says so, however many logins fail in a row, and
+    none says a login was refused; once the watcher's own login works, work is watched again,
+    with no sync between, nor a key (#112, #154, #326)."""
     logins = Logins(demo)
     logins.unavailable.add("work")
-    app = live_app(demo, sync_seconds=0.3, backends=logins.backends())
+    app = live_app(demo, backends=logins.backends())  # No periodic sync while the test runs.
+    assert app.live is not None
+    live = app.live
+    live.unavailable_backoff, live.max_backoff = 0.05, 0.2
     async with app.run_test(size=SIZE) as pilot:
         status = app.query_one(StatusBar)
-        await until(lambda: len(logins.tried("work")) >= 4, "work's logins tried again")
-        await until(lambda: shown(app, "Work: logins down") == 1, "work's note in the status bar")
+        await until(lambda: status.live == "Work: logins down", "work's note in the status bar")
+        await until(lambda: "sync" not in app.jobs, "the first sync")
+        tried = len(logins.tried("work"))
+        await until(lambda: len(logins.tried("work")) >= tried + 3, "the watcher's own tries")
+        assert "sync" not in app.jobs and isinstance(live._states.get("work"), LoginsDown)
+        await settle(pilot)
         assert status.live == "Work: logins down" and status.live_warning
-        assert shown(app, "q quit") == 1
+        assert shown(app, "Work: logins down") == 1 and shown(app, "q quit") == 1
         assert "work" not in app.logins.refused
         logins.unavailable.clear()  # The server checks logins again.
         await until(lambda: status.live == "live", "work watched again")
         await pilot.pause()
+        assert "sync" not in app.jobs and isinstance(live._states.get("work"), Watching)
+        # Only a sweep looks at Archive: none has logged in to work since the first failed.
+        assert demo.servers["work"].calls.count("status", folder="Archive") == 0
         assert [text for text in notes(app) if "Work" in text] == [WORK_UNAVAILABLE]
         assert refusals(app) == []
+
+
+async def test_a_try_that_cant_reach_the_server_during_a_spell_shows_the_account_offline(
+    demo: DemoMailbox,
+) -> None:
+    """While work's server can't check logins just now, a try of work's watcher that can't reach
+    the server has the status bar say work is offline, beside the key hints, rather than nothing;
+    once the server can be reached, and checks logins, the watcher's own login works, and work
+    is watched again (#326)."""
+    logins = Logins(demo)
+    logins.unavailable.add("work")
+    app = live_app(demo, backends=logins.backends())
+    assert app.live is not None
+    live = app.live
+    live.unavailable_backoff, live.max_backoff = 0.05, 0.2
+    async with app.run_test(size=SIZE) as pilot:
+        status = app.query_one(StatusBar)
+        await until(lambda: status.live == "Work: logins down", "work's note in the status bar")
+        await until(lambda: "sync" not in app.jobs, "the first sync")
+        logins.unreachable.add("work")  # The watcher's next try can't reach the server.
+        await until(lambda: isinstance(live._states.get("work"), Offline), "work's watcher offline")
+        await settle(pilot)
+        assert status.live == "Work offline" and status.live_warning
+        assert shown(app, "Work offline") == 1 and shown(app, "q quit") == 1
+        logins.unreachable.clear()
+        logins.unavailable.clear()
+        await until(lambda: status.live == "live", "work watched again")
+        assert "sync" not in app.jobs and refusals(app) == []
 
 
 async def test_the_note_of_a_server_that_cant_check_logins_goes_as_a_login_works(
@@ -1323,16 +1369,19 @@ async def test_watchers_leave_the_pool_its_threads_however_many_accounts(
         assert any(text.startswith("Archived 1 message from Personal") for text in notes(app))
 
 
-@pytest.mark.parametrize("why", ["refused", "missing"])
+@pytest.mark.parametrize("why", ["refused", "missing", "unavailable"])
 async def test_quitting_ends_every_watchers_thread_within_a_second(
     demo: DemoMailbox, why: str
 ) -> None:
     """Quitting ends each watcher's thread within a second of the key: the one in IDLE, and the
-    one that waits for a login, its own refused (#112), or its password missing (#126)."""
+    one that waits for a login, its own refused (#112), or its password missing (#126), or that
+    waits half a minute to log in again, as its server can't check logins just now (#326)."""
     logins = Logins(demo, refused="work") if why == "refused" else Logins(demo)
     if why == "missing":
         logins.missing.add("work")
-    waits = Refused if why == "refused" else NoPassword
+    if why == "unavailable":
+        logins.unavailable.add("work")
+    waits = {"refused": Refused, "missing": NoPassword, "unavailable": LoginsDown}[why]
     app = live_app(demo, backends=logins.backends())
     async with app.run_test(size=SIZE) as pilot:
         assert app.live is not None
