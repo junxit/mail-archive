@@ -853,7 +853,10 @@ each folder in an account:
    being tried (`RefusedLogins.refuses`, which reads the password as a login would, #152, and
    tells no server anything; asked while a login of the account is on its way, as the watcher's
    is as the app starts, it first waits for that login's answer, as a login waits for its turn,
-   so that a refusal which that login brings counts too, #239):
+   so that a refusal which that login brings counts too, #239; once that login is refused, the
+   question reads the password itself, once, and answers from that read, since that login read
+   it before the archive asked: a password changed in the keychain meanwhile is the one it
+   answers for, #346):
    if it would, the account is left out of the archive, with no login and nothing written to the
    vault, and the archive's note says the login was refused and which key tries the account
    again, without repeating what the refusal's own notification said. The archive's other
@@ -925,11 +928,16 @@ each folder in an account:
    again starts the 30 seconds over; one that finds another password ends them, and is tried.
    `ctrl+r`'s sweep always reads the password and tries it, and the TUI forgets the reads as it
    reads its config again, as an account added, or added again, has it do: either can change
-   where a password comes from. So a password changed outside the app is tried by the first
-   login once 30 seconds have passed since the last read, with no login before it; and the
-   automatic sweeps, a minute apart at the least, each still read it, unless another login did
-   in the 30 seconds before. Of a read, only its moment is kept, on the process's monotonic
-   clock, in memory, while the refusal stands (D16).
+   where a password comes from. An archive's or a write's question reads it too, once, when a
+   login of the account is refused after it asked, as the one on its way that it waited for:
+   that login read the password before the question, so a password changed meanwhile goes
+   ahead, rather than wait out the 30 seconds of that login's read (#346). A login answered
+   otherwise, taken, failed only for now or not reaching the server, or one not sent, as one
+   stopped, has the question read no more than before. So a password changed outside the app is
+   tried by the first login once 30 seconds have passed since the last read, with no login
+   before it; and the automatic sweeps, a minute apart at the least, each still read it, unless
+   another login did in the 30 seconds before. Of a read, only its moment is kept, on the
+   process's monotonic clock, in memory, while the refusal stands (D16).
 
    **One read while it can't be read (#236).** A read that fails, as when the keychain has no
    password for the account or can't be used, or the `password_cmd` fails or times out, stands

@@ -11,9 +11,12 @@ next ``e`` archives. Once a password that couldn't be had is back, the archive's
 ends the wait of the account's watcher, which logs in on its own and watches again (#221). An
 ``e`` begun while a login of the account is on its way waits for its answer before it journals
 anything, so that a refusal it brings leaves the account out with nothing written too (#239).
-It waits without the vault's lock (#320): it asks before it takes the lock, and its login, made
-under the lock, doesn't wait for one that set off since it asked, but lets the lock go to wait,
-so that a command that needs the vault meanwhile isn't turned away as busy.
+That login read the password before ``e`` asked, so once it is refused, the archive's question
+reads the password itself, once: a password changed in the keychain meanwhile is archived with,
+and the same one leaves the account out, as before (#346). It waits without the vault's lock
+(#320): it asks before it takes the lock, and its login, made under the lock, doesn't wait for
+one that set off since it asked, but lets the lock go to wait, so that a command that needs the
+vault meanwhile isn't turned away as busy.
 
 Each test builds a small demo of its own, and stands in for reading passwords and logging in
 with tests/tui/test_live.py's :class:`~tests.tui.test_live.Logins`, which counts the logins, or
@@ -75,7 +78,7 @@ from tests.tui.test_reader_logins import (
     listed,
     open_row,
 )
-from tests.tui.test_write_logins import after_asking, binned, restore, set_off
+from tests.tui.test_write_logins import Said, after_asking, binned, restore, set_off
 
 #: What the archive says of work's INBOX while work's login is refused: its own opening, then
 #: the words the reader uses for the same refusal, and no word of the server's.
@@ -279,6 +282,95 @@ async def test_an_archive_begun_while_a_refused_login_is_on_its_way_journals_not
         assert archive_jobs(demo, "work") == before  # Nor once the refusal came.
         assert logins.tried("work") == [REFUSED]
         assert refusals(app) == [WORK_REFUSED]
+
+
+@pytest.mark.parametrize("keychain", ["changed", "unchanged"])
+async def test_an_archive_begun_while_a_login_since_refused_is_on_its_way_reads_the_password(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch, keychain: str
+) -> None:
+    """e on work's INBOX while a login of work's is on its way with a password its server now
+    refuses, as after the password was changed elsewhere, waits for that login's answer with
+    nothing journaled, and then, as that login read the password before e asked, reads it
+    itself, once. With the keychain's password changed meanwhile, e journals work's INBOX and
+    archives it, logging in with the new one, which ends the refusal; with it unchanged, e
+    leaves work out, with nothing journaled and no login, as before. The refusal is said once
+    (#346).
+
+    The app runs without live updates, and the reader moves to a message in the vault first, so
+    that work's only logins are the one held, on a thread named as its watcher's, and e's."""
+    logins, gate = Logins(demo, refused="work"), Gate()
+    logins.refused.clear()  # Work's server takes its password, until it is changed elsewhere.
+    logins.hold = gate.hold
+    app = app_on(demo, backends=logins.backends())
+    noted = Said(app)  # Kept however soon the screen drops them, as on a busy machine.
+    turns = watched(app.logins.refused)
+    asking: list[int] = []
+    ask = LiveLogins.refuses
+
+    def asked(self: LiveLogins, account: Account) -> bool:  # Whose question, so as to see it wait.
+        asking.append(threading.get_ident())
+        return ask(self, account)
+
+    monkeypatch.setattr(LiveLogins, "refuses", asked)
+    (work,) = [one for one in app.config.accounts if one.id == "work"]
+    answers: list[object] = []
+
+    def log_in() -> None:  # As work's watcher logs in, on a thread of its own.
+        try:
+            with app.logins.log_in(work):
+                answers.append("logged in")
+        except LoginRefused as error:
+            answers.append(error)
+
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        rows = len(vault_rows(demo, "work"))
+        await to_folder(pilot, app, "work", "INBOX")
+        reader = await open_row(app, listed(app, Place.IN_VAULT)[0])
+        assert reader.loaded is not None  # From the vault: the reader logs in no more.
+        await settle(pilot)
+        logins.refused.add(REFUSED)  # Changed elsewhere: the keychain's is refused now.
+        before, tried = archive_jobs(demo, "work"), len(logins.tried("work"))
+        watcher = threading.Thread(target=log_in, name="live:work", daemon=True)
+        watcher.start()
+        try:
+            await until(gate.reached.is_set, "the login held at work's server")
+            if keychain == "changed":
+                logins.passwords["work"] = CHANGED  # The keychain has the new one now.
+            reads = logins.reads("work")
+            await pilot.press("e")
+            # Less than the gate's own 30 seconds, so that a failure lets the held login go first.
+            await until(
+                lambda: bool(asking) and asking[0] in turns.waiters,
+                "e waiting for the held login's answer",
+                seconds=20,
+            )
+            assert archive_jobs(demo, "work") == before and logins.reads("work") == reads
+        finally:
+            gate.opened.set()
+        await until(lambda: not watcher.is_alive(), "the held login")
+        await archive_ended(pilot, app)
+        said = noted.texts
+        (refusal,) = answers
+        assert isinstance(refusal, LoginRefused) and refusal.tried
+        assert noted.refusals() == [WORK_REFUSED]  # Said once, by the login refused.
+        assert not [one for one in said if one.startswith("Archive stopped")], said
+        if keychain == "changed":
+            assert [one for one in said if one.startswith("Archived ") and "INBOX · Work" in one]
+            assert logins.tried("work")[tried:] == [REFUSED, CHANGED]  # The held one's, e's.
+            assert logins.reads("work") == reads + 2  # E's question's own read, then its login's.
+            assert "work" not in app.logins.refused
+        else:
+            assert WORK_NOTE in said, said
+            assert logins.tried("work")[tried:] == [REFUSED]  # The held one's alone.
+            assert logins.reads("work") == reads + 1  # E's question's own read.
+            assert "work" in app.logins.refused
+    jobs = archive_jobs(demo, "work")
+    if keychain == "changed":
+        assert len(jobs) == len(before) + 1 and jobs[-1][1] == "done", jobs
+        assert len(vault_rows(demo, "work")) > rows
+    else:
+        assert jobs == before and len(vault_rows(demo, "work")) == rows
 
 
 @pytest.mark.parametrize("when", ["before e", "after e asked"])

@@ -67,7 +67,13 @@ raise without logging in, for work that writes before it connects, such as the T
 (#151). It reads the password only where an account's refusal is recorded, and tells no server
 anything either way. It first waits, on the caller's thread, for the answer to a login of the
 account on its way, as long as a login waits for its turn at most, so that a refusal which that
-login brings stops the work before it writes too (#239).
+login brings stops the work before it writes too (#239). That login read the password before
+the question was asked, as every login reads it before it waits; so once a login of the account
+is refused after the question was asked, by the server or by mail-archive (#153, #271), the
+question reads the password itself, once, and answers from that read, as a login begun as it
+was asked would answer from its own: a password changed meanwhile, as in the keychain, goes
+ahead (#346). A login answered otherwise, taken, failed only for now or not reaching the
+server, and one not sent, as one stopped, bring no such read.
 
 **One read while refused (#152).** A read that finds an account's password to be the one its
 server refused stands for :attr:`RefusedLogins.reread_after` seconds: until then, a login that
@@ -78,6 +84,8 @@ the refused password again starts the wait over; one that finds another ends it,
 login reads again too. What reads it before the wait is over:
 
 - a login that tries ``again``, as ``ctrl+r``'s sweep does, which always reads, and tries;
+- :meth:`RefusedLogins.refuses`, once a login of the account is refused after it was asked, as
+  the one on its way that it waited for may be, which read the password before it (#346);
 - :meth:`RefusedLogins.forget_reads`, which the TUI calls as it reads its config again, as an
   account added, or added again, has it do: either can change where a password comes from; and
   as ``ctrl+r`` starts its sync, whose sweep can borrow a watcher's connection without logging
@@ -441,13 +449,22 @@ class RefusedLogins:
         most :attr:`wait` seconds, as a login waits for its turn, so that a refusal which that
         login brings answers this too (#239).
 
+        That login read the password before this was asked. So once a login of the account is
+        refused after this was asked, by the server or by mail-archive (#153, #271), as the one
+        it waited for may be, it reads the password itself, once, though the read that found
+        the refused one stands, and answers from its own read, as a login begun as this was
+        asked would answer from its own: a password changed meanwhile is the one it answers for
+        (#346). A read that raised one of ``no_password``, and stands, answers first, as it
+        would for that login. A login answered otherwise, taken, failed only for now or not
+        reaching the server, and one not sent, as one stopped, have it read no more than before.
+
         Args:
             account: The account id.
             read_password: Reads the account's password, logging in to nothing.
 
         Returns:
-            True if the refusal recorded for the account is of the password read now, or read
-            lately.
+            True if the refusal recorded for the account is of the password read now; or read
+            lately, unless a login of the account was refused after this was asked (#346).
 
         Raises:
             ImapConnectionError: If a login of the account on its way had no answer within
@@ -456,11 +473,21 @@ class RefusedLogins:
                 or, where it would read while a read that raised one of ``no_password``
                 stands, an error of that one's kind with its words, with nothing read (#236).
         """
+        begun = self._last_answered(account)  # The last answer before this was asked (#346).
         self._await_answer(account)  # A login on its way may bring a refusal (#239).
         if account not in self:  # No refusal recorded: no password is read at all.
             return False
         self._raise_unread(account)  # Read lately, and it raised: not read again (#236).
-        if self._read_lately(account):  # Read lately, and refused: not read again (#152).
+        answered = self._last_answered(account)
+        if answered is not None and answered is not begun and answered.refusal is not None:
+            # Refused after this was asked, by a login that read the password before: so this
+            # reads it, as a login begun as this was asked would have read it itself (#346).
+            logger.debug(
+                "asking whether a login to %s would be refused: one was refused meanwhile, so "
+                "the password is read again",
+                account,
+            )
+        elif self._read_lately(account):  # Read lately, and refused: not read again (#152).
             return True
         password = self._read_password(account, read_password)
         digest, read = b"", 0.0
