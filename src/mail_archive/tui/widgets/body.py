@@ -5,13 +5,16 @@ can fold the same way: the folds come from :func:`mail_archive.core.mime.fold`. 
 a line saying what it hides, such as "▸ 12 quoted lines"; a click opens or closes it, and so
 does :meth:`MessageBody.toggle_folds`, which the reader's ``Enter`` and ``space`` call for
 them all (D11). Each fold is a widget of its own, and so is each run of text between them,
-however many paragraphs it holds (#164).
+however many paragraphs it holds (#164). The next message's body is shown in the same widgets,
+by kind: a run of text in a run of text's widget and a fold in a fold's, wherever each comes in
+it, so that only a body with more of a kind makes widgets, and one with fewer removes them (#315).
 
 Every line is untrusted (D20): it is drawn through :func:`~mail_archive.core.text.safe_text`,
 with its tabs as spaces, as Rich ``Text``, never as markup.
 """
 
 from collections.abc import Sequence
+from itertools import pairwise
 from typing import Any
 
 from rich.text import Text
@@ -135,7 +138,7 @@ class FoldView(Static):
 
 class MessageBody(Vertical):
     """A message's body: its text, and its folds between; a widget for each run of text, and
-    one for each fold (#164).
+    one for each fold (#164), which the next message's body takes by kind (#315).
 
     Attributes:
         blocks: What it shows.
@@ -173,9 +176,12 @@ class MessageBody(Vertical):
             folds += block.fold is not None
 
     def show(self, blocks: Sequence[Block], *, opened: Sequence[bool] = ()) -> None:
-        """Show another message's blocks. The widgets of the blocks before are kept where the
-        next has the same kind of block, a run of text or a fold, so that going from message to
-        message doesn't make and remove widgets each time.
+        """Show another message's blocks in the widgets of the blocks before, by kind: a run of
+        text in a run of text's widget, and a fold in a fold's, wherever each comes in the
+        message, each widget put where the message has its block (#315). Only the widgets of a
+        kind the message has fewer of are removed, and only those of a kind it has more of are
+        made, so that going from message to message, as from a reply quoted below its text to
+        one quoted above it, makes and removes none where the two have as many of each kind.
 
         Args:
             blocks: Its blocks, from :func:`~mail_archive.core.mime.fold`.
@@ -184,31 +190,49 @@ class MessageBody(Vertical):
         """
         self.blocks = tuple(blocks)
         self._opened = tuple(opened)
-        shown = _shown(self.blocks)
-        children = list(self.children)
-        kept = folds = 0
-        for child, block in zip(children, shown, strict=False):
-            if isinstance(child, FoldView) != (block.fold is not None):
-                break
-            if isinstance(child, FoldView):
-                child.show(block, opened=_is_open(self._opened, folds))
-                folds += 1
-            elif isinstance(child, Static):
-                child.update(body_text(block.text))
-            kept += 1
-        if len(children) > kept:
-            self.remove_children(children[kept:])
-        made = []
-        for block in shown[kept:]:
-            made.append(_block_widget(block, _is_open(self._opened, folds)))
-            folds += block.fold is not None
+        parts = self._parts()
+        texts = iter([each for each in parts if not isinstance(each, FoldView)])
+        folds = iter([each for each in parts if isinstance(each, FoldView)])
+        order: list[Static] = []
+        made: list[Static] = []
+        number = 0  # The folds so far.
+        for block in _shown(self.blocks):
+            folded = block.fold is not None
+            is_open = folded and _is_open(self._opened, number)
+            number += folded
+            widget = next(folds if folded else texts, None)
+            if widget is None:
+                widget = _block_widget(block, is_open)
+                made.append(widget)
+            elif isinstance(widget, FoldView):
+                widget.show(block, opened=is_open)
+            else:
+                widget.update(body_text(block.text))
+            order.append(widget)
+        over = [*texts, *folds]  # Of a kind the message has fewer of.
+        if over:
+            self.remove_children(over)
         if made:
             self.mount_all(made)
+        # Each widget after the one before it, moved only where it comes earlier, so that a body
+        # whose kinds come in the last one's order moves none. A widget made but not mounted,
+        # as while the body itself is being removed, is left out.
+        children = self.children
+        placed = [each for each in order if each in children]
+        for before, widget in pairwise(placed):
+            if children.index(widget) < children.index(before):
+                self.move_child(widget, after=before)
+
+    def _parts(self) -> list[Static]:
+        """Its widgets, in order, a run of text's or a fold's each: not those being removed,
+        which are no longer displayed, though they stay among its children until they are gone,
+        and the next message's blocks shown before then could take them."""
+        return [each for each in self.children if isinstance(each, Static) and each.display]
 
     @property
     def folds(self) -> list[FoldView]:
-        """The folds, in order."""
-        return list(self.query(FoldView))
+        """The folds, in order: not those being removed."""
+        return [each for each in self._parts() if isinstance(each, FoldView)]
 
     @property
     def opened(self) -> tuple[bool, ...]:

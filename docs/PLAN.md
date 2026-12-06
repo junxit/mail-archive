@@ -1747,10 +1747,14 @@ message from a label folder only removes the label, so the mail stays in All Mai
   - **A card's widgets (#164).** A card holds only the widgets its messages need: its line,
     with what it says of its message drawn below it in the same widget (that it is opening,
     why it can't be opened, or what of its body isn't shown), and its body, a widget for each
-    run of text and one for each fold. The widget for its links, or for its attachments, is
-    made once a message of its has some, as the body arrives, and then kept, hidden while its
-    message has none, as the body keeps its widgets, so that moving between conversations
-    leaves no widgets for the garbage collector. A plain reply's card is 5 widgets, not 8.
+    run of text and one for each fold. The next message's body takes them by kind, wherever
+    each of its runs of text and folds comes, so that a reply quoted above its text after one
+    quoted below makes and removes none: a body makes only the widgets of a kind it has more of
+    than the last, and removes only those of a kind it has fewer of (#315). The widget for its
+    links, or for its attachments, is made once a message of its has some, as the body
+    arrives, and then kept, hidden while its message has none, as the body keeps its widgets,
+    so that moving between conversations leaves no widgets for the garbage collector. A plain
+    reply's card is 5 widgets, not 8.
   - **Steps (#133).** A `j` or `k` step draws the two cards' marks again without laying
     anything out, and the banner only when it changes, and scrolls in the frame that draws
     them; the cards that scrolling there would show or hide are shown and hidden in that

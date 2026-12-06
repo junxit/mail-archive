@@ -511,9 +511,10 @@ class ReaderPane(VerticalScroll):
         where the view is: the view can have jumped ahead to about there before the cards are
         laid out again (#134), so that their layout doesn't yet say what is in view. Text that
         isn't laid out says nothing of where its card is, as a widget its card has just hidden,
-        which stays to be put back for a few refreshes: then the first card in view stands for
-        it (#222). A card's note is drawn in its line (#164), which stays laid out as the
-        message's body arrives and the note goes, so the line stands for the note's text.
+        such as its links' as it is given another message (#315), which stays to be put back
+        for a few refreshes: then the first card in view stands for it (#222). A card's note is
+        drawn in its line (#164), which stays laid out as the message's body arrives and the
+        note goes, so the line stands for the note's text.
         """
         pending = self._anchor if self._held is None else None
         if pending is not None and pending[0].is_attached:
@@ -1332,9 +1333,9 @@ class ReaderPane(VerticalScroll):
         """The body, links and attachments of the message opened; or why it couldn't be.
 
         The body's widgets stay, hidden while no body shows, and the next message's blocks
-        reuse them (:meth:`MessageBody.show`): going from message to message makes and
-        removes no widget unless the blocks differ in kind, which keeps the UI thread's work
-        for each small."""
+        reuse them by kind (:meth:`MessageBody.show`, #315): going from message to message
+        makes and removes no widget unless one has more runs of text or folds than the other,
+        which keeps the UI thread's work for each small."""
         body = self.query_one("#reader-body", MessageBody)
         links = self.query_one("#reader-links", Static)
         attachments = self.query_one("#reader-attachments", Static)

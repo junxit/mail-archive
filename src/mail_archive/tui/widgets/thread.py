@@ -43,8 +43,9 @@ the cards of the messages still shown kept as they are (:meth:`ThreadView.around
 A card keeps its body's widgets while the reader opens the conversation's other messages, so
 opening one more costs only its own card. The cards are kept from one conversation to the next
 too: the next conversation's messages go in them, each body in the widgets of the one before,
-as :meth:`MessageBody.show` keeps them, and the cards over are hidden. Moving the cursor down
-the list then makes and drops no widgets: their reference cycles would wait for the garbage
+as :meth:`MessageBody.show` keeps them, by kind (#315), and the cards over are hidden. Moving
+the cursor down the list then makes and drops no widgets but where a body has more runs of
+text or folds than its card's last, or fewer: their reference cycles would wait for the garbage
 collector, whose pauses fall on the UI thread. The chat view (#22) can show the same
 conversation as bubbles, from the same rows and the same bodies.
 

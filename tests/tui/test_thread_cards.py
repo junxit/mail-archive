@@ -1,13 +1,16 @@
 """The thread view's cards carry only what their messages need (#164), driven with Pilot: a
 card's line, with its note below it, and its body, whose runs of text are one widget each and
 whose folds are a widget each; its links and its attachments only once a message of its has
-some, kept, hidden, for the messages to come.
+some, kept, hidden, for the messages to come. A body shows the next message's runs of text and
+folds in the widgets it has of each kind, wherever each comes in it (#315).
 
 The mailbox is made for them: one account on the fake server, whose INBOX holds a conversation
 of five messages, newest, so that the app opens on it, with a link in one, an attachment in
 another and an HTML part alone in a third; and the 50 messages of the garden conversation
 (:mod:`tests.tui.test_conversations`), which have none of those. A mailbox of the garden
-conversation alone opens on it, with cards that have shown nothing else.
+conversation alone opens on it, with cards that have shown nothing else; and one of two
+conversations, each a question and a reply, opens on the one whose reply quotes the question
+below its text, the other's above it.
 """
 
 from collections.abc import Iterator, Sequence
@@ -121,6 +124,70 @@ def cards_server() -> FakeImapServer:
     return server
 
 
+#: When the first message of :func:`posted_server`'s conversations arrived.
+POSTED_START = datetime(2026, 9, 6, 9, 0, tzinfo=UTC)
+
+#: The bodies of :func:`posted_server`'s two conversations, by subject, oldest first: a question,
+#: then a reply that quotes it, each signed. The shed's reply quotes the question above its own
+#: text, bottom-posted, and the fence's below it, top-posted; the fence's is the newer, so that
+#: the app opens on it.
+POSTED = {
+    "Painting the shed": (
+        ("Shall we paint the shed green?", "", "-- ", "Dana"),
+        (
+            "On Sun, Sep 6, 2026, Dana wrote:",
+            "> Shall we paint the shed green?",
+            "",
+            "Green it is, the darker one.",
+            "",
+            "-- ",
+            "Tobias",
+        ),
+    ),
+    "Mending the fence": (
+        ("Can you help mend the fence?", "", "-- ", "Dana"),
+        (
+            "Yes, I'll bring the post driver.",
+            "",
+            "On Mon, Sep 7, 2026, Dana wrote:",
+            "> Can you help mend the fence?",
+            "",
+            "-- ",
+            "Tobias",
+        ),
+    ),
+}
+
+
+def posted_message(subject: str, number: int, when: datetime) -> bytes:
+    """A message of one of :data:`POSTED`'s conversations: its question, from Dana, or the
+    reply to it, from the account's own address."""
+    slug = subject.split()[-1]
+    me = number == 1
+    name, address = ("Tobias Klein", ME) if me else ("Dana Ortiz", "dana@example.com")
+    lines = [
+        f"Date: {when.strftime('%a, %d %b %Y %H:%M:%S +0000')}",
+        f"From: {name} <{address}>",
+        f"To: {'dana@example.com' if me else ME}",
+        f"Subject: {'Re: ' if me else ''}{subject}",
+        f"Message-ID: <{slug}-{number}@example.com>",
+    ]
+    if me:
+        lines += [f"References: <{slug}-0@example.com>", f"In-Reply-To: <{slug}-0@example.com>"]
+    lines += ["MIME-Version: 1.0", "Content-Type: text/plain; charset=utf-8", ""]
+    return crlf("\n".join([*lines, *POSTED[subject][number], ""]))
+
+
+def posted_server() -> FakeImapServer:
+    """The fake server with a mailbox of :data:`POSTED`'s two conversations, a day apart."""
+    server = FakeImapServer()
+    for day, subject in enumerate(POSTED):
+        for number in range(2):
+            when = POSTED_START + timedelta(days=day, hours=number)
+            server.add_message("INBOX", posted_message(subject, number, when), internal_date=when)
+    return server
+
+
 @pytest.fixture
 def cards_mailbox(tmp_path: Path) -> Iterator[Backends]:
     """The made mailbox's backends.
@@ -139,6 +206,17 @@ def garden_mailbox(tmp_path: Path) -> Iterator[Backends]:
         The backends.
     """
     yield made_backends(tmp_path / "garden", garden_server())
+
+
+@pytest.fixture
+def posted_mailbox(tmp_path: Path) -> Iterator[Backends]:
+    """The mailbox of a reply quoted below its text and one quoted above it
+    (:func:`posted_server`), which opens on the first.
+
+    Yields:
+        The backends.
+    """
+    yield made_backends(tmp_path / "posted", posted_server())
 
 
 def parts(card: MessageCard) -> list[str]:
@@ -277,6 +355,52 @@ async def test_a_cards_lists_stay_hidden_for_the_next_messages_and_show_again_fo
         assert lists(view) == made and all(each.display for each in made)
 
 
+async def test_a_card_shows_a_reply_quoted_below_or_above_its_text_in_the_same_widgets(
+    posted_mailbox: Backends,
+) -> None:
+    """The fence's reply quotes its question below its own text, top-posted, and the shed's
+    above it, bottom-posted. The replies' card shows the fence's, then the shed's, as the list's
+    cursor moves to its conversation, then the fence's again: each in the widgets the card made
+    for the first, its run of text and its two folds, the quote's and the signature's, put in
+    the order of the body it shows, none made and none removed (#315). Each time, the folds say
+    what they hide, closed, and open and close with Enter, space and a click."""
+    app = app_of(posted_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        await pilot.press("l")  # The reader, whose Enter and space open and close folds.
+        reader, view = app.query_one(ReaderPane), thread_view(app)
+        card = view.cards[1]
+        body = card.query_one(MessageBody)
+        text, quote, signature = body.children
+        assert isinstance(quote, FoldView) and isinstance(signature, FoldView)
+        steps = [  # The list's row to move to, if any; the conversation; the body's widgets.
+            (None, "Mending the fence", [text, quote, signature]),
+            (1, "Painting the shed", [quote, text, signature]),
+            (0, "Mending the fence", [text, quote, signature]),
+        ]
+        for index, subject, order in steps:
+            if index is not None:
+                await opened(pilot, index)
+            question, reply = POSTED[subject]
+            own = next(line for line in reply if line and not line.startswith(("On ", ">")))
+            assert view.cards[1] is card and card.row is reader.current, subject
+            assert card.row.subject == f"Re: {subject}"
+            assert list(body.children) == order, subject
+            assert str(text.content) == own
+            assert str(quote.content) == "▸ 2 quoted lines"
+            assert str(signature.content) == "▸ signature"
+            await pilot.press("enter")
+            await settle(pilot)
+            assert quote.opened and signature.opened, subject
+            assert f"> {question[0]}" in "\n".join(screen_text(app))
+            await pilot.press("space")
+            await settle(pilot)
+            assert not (quote.opened or signature.opened), subject
+            await pilot.click(quote)
+            await settle(pilot)
+            assert body.opened == (True, False), subject
+
+
 #: A message's row, for a card on its own.
 ROW = Row(
     kind=0,
@@ -373,3 +497,56 @@ async def test_a_run_of_text_is_one_widget_however_its_blocks_came_and_each_fold
         assert body.children[0] is text and str(text.content) == "Thanks."
         assert body.toggle_folds() and body.opened == (True, True)
         assert body.toggle_folds() and body.opened == (False, False)
+
+
+async def test_a_body_keeps_its_widgets_by_kind_and_makes_or_removes_only_those_over() -> None:
+    """A body shows the next message's runs of text in its widgets for runs of text, and its
+    folds in its widgets for folds, in the order the message has them (#315). A reply quoted
+    between its lines, after one quoted below its text, takes its first run of text and its
+    first two folds in the widgets of those, each fold open as it is to be, and makes a widget
+    for the run of text and the fold it has over; a note of one run of text then keeps the
+    first run of text's widget, and removes the others; and a reply quoted above its text
+    after it makes a fold's widget, put before that run of text's. Its folds open and close."""
+    top = fold(["Thanks, see you.", "", "On Sat, Dana wrote:", "> Shall we meet?", "-- ", "Tobias"])
+    app = OneBody(top)
+    async with app.run_test() as pilot:
+        body = app.query_one(MessageBody)
+        text, quote, signature = body.children
+        assert isinstance(quote, FoldView) and isinstance(signature, FoldView)
+        between = [
+            "On Sat, Dana wrote:",
+            "> Shall we meet?",
+            "Yes, at nine.",
+            "> And the gate?",
+            "Next week.",
+            "-- ",
+            "Tobias",
+        ]
+        body.show(fold(between), opened=(False, True))
+        await pilot.pause()
+        shown = list(body.children)
+        assert shown[:3] == [quote, text, signature]
+        assert [type(each) for each in shown[3:]] == [Static, FoldView]
+        assert [str(each.content) for each in shown] == [
+            "▸ 2 quoted lines",
+            "Yes, at nine.",
+            "▾ 1 quoted line\n> And the gate?",
+            "Next week.",
+            "▸ signature",
+        ]
+        assert body.opened == (False, True, False)
+        assert body.toggle_folds() and body.opened == (True, True, True)
+        body.show(fold(["A note."]))
+        await pilot.pause()
+        assert list(body.children) == [text] and str(text.content) == "A note."
+        assert not any(each.is_attached for each in shown if each is not text)
+        assert body.opened == () and not body.toggle_folds()
+        body.show(fold(["On Sat, Dana wrote:", "> Shall we meet?", "Yes, at nine."]))
+        await pilot.pause()
+        made, again = body.children
+        assert isinstance(made, FoldView) and made not in shown and again is text
+        assert [str(each.content) for each in body.children] == [
+            "▸ 2 quoted lines",
+            "Yes, at nine.",
+        ]
+        assert body.toggle_folds() and body.opened == (True,)
