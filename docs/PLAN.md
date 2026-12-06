@@ -1516,11 +1516,13 @@ message from a label folder only removes the label, so the mail stays in All Mai
   bounds how long they take by a share of what the app as before #115 took, since a runner's
   speed and load move both alike, and what they walk, which no runner moves (#274): at most a
   stated count of objects at the start, with a long conversation open and once it is left, and
-  at most a share of what the app as before #115 walks at every moment. A lost freeze fails
-  both. The counts move with the app, Python's releases and Textual's, so a change that walks
-  more on purpose sets the count again. Neither share sees a slowdown both runs share, such as
-  a collector slower for each object; the reference the thread benches scale their bounds by
-  (§6.1) is timed beside the collections, and what they read scaled by it is printed.
+  at every moment at most a share of what the app as before #115 walks there. A lost freeze
+  fails both on any runner, where a share of time can miss it. The counts move with the app,
+  Python's releases and Textual's, so a change that walks more on purpose sets the count
+  again. No bound sees a slowdown both runs share, such as a collector slower for each object:
+  the reference the thread benches scale their bounds by (§6.1) is timed beside the
+  collections, and what they read scaled by it is printed, but CI's kinds of runner read the
+  same walk too differently scaled by it for a bound.
 - **One sync per account at a time, across processes.** A `filelock` stops the TUI and the
   background service from colliding. The TUI notices writes from other processes by polling
   `PRAGMA data_version`.

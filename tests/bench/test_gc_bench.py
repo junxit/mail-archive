@@ -13,7 +13,8 @@ thread is running.
   :data:`MOST_OBJECTS` objects, and at every moment at most :data:`OBJECTS_SHARE` of what the
   app as before #115 walks at the same moment. Each process runs for :data:`PROCESS_TIMEOUT` at
   most, and times the reference the thread benches scale their bounds by beside the
-  collections; what the longest collection reads scaled by it is printed, but bounds nothing.
+  collections; what the longest collection reads scaled by it is printed, but bounds nothing,
+  since CI's kinds of runner read the same walk too differently scaled by it.
 - Opening and leaving 50 conversations, after the first, grows memory by under 2 MiB, the
   list's scrolling bound (``tests/bench/test_list_bench.py``): what the app freezes at its
   start takes nothing from the mail with it.
@@ -53,8 +54,10 @@ TICKETS = ("start", "open", "left")
 #: those four, and 0.09 to 0.59 over all 163, set by the kind of runner more than by its load
 #: (0.09 to 0.23 on the fastest, 0.21 to 0.59 on the typical ones). Losing #115's freeze puts
 #: it at about 1, since the app then walks what the untuned one does: 0.97 and 1.05 on a
-#: typical CI runner, 0.99 to 1.19 on a Mac. 0.75 is 1.27 times the most seen, and a lost
-#: freeze about 1.33 times 0.75.
+#: typical CI runner, 0.99 to 1.19 on a Mac. 0.75 is 1.27 times the most seen; over the 276
+#: bench jobs from #214's merge to 2026-12-06 it read 0.10 to 0.51. A lost freeze read 0.74 to
+#: 0.98 in #274's probe in CI's bench job, though, the least on a slow runner, under 0.75: it is
+#: :data:`MOST_OBJECTS` and :data:`OBJECTS_SHARE` that a lost freeze fails on any runner (#274).
 SHARE = 0.75
 
 #: The most of the app as it was before #115 that a full collection may take once the long
@@ -71,6 +74,12 @@ SHARE = 0.75
 #: jobs, at 36.3, 50.9 and 52.3 ms, one of them on main; and again on main on 2026-11-27, at
 #: 37.5 ms against the untuned 57.6 ms of the same job, a share of 0.65, which is the failure
 #: this replacement answers.
+#:
+#: Over the 276 bench jobs from #214's merge to 2026-12-06 it read 0.13 to 0.60, so 0.80 is
+#: 1.33 times the most. With the start's freeze lost it read 0.89 to 1.05 in #274's probe in
+#: CI's bench job, 1.01 and 1.04 in #240's, and 0.82 once on a Mac: as little as 1.03 times
+#: 0.80, too little to tell a lost freeze by. :data:`OBJECTS_SHARE` tells it, at the
+#: read-through moments too (#274).
 READ_SHARE = 0.80
 
 #: The most objects a full collection may walk at #115's moments (#274): a count that no
@@ -79,9 +88,10 @@ READ_SHARE = 0.80
 #: Over the 276 bench jobs from #214's merge to 2026-12-06, on every kind of runner, the most
 #: was always once the long conversation was left: 123,419 to 128,322 objects in the 136 since
 #: #296 made the cards fewer widgets, and up to 138,531 before. A lost freeze walks what the app
-#: as before #115 walks, 203,547 to 212,856 there since #296: 1.4 times this. A walk that grows
-#: by 17,000 objects there, 1.13 times the most seen, fails it, where :data:`SHARE` needs it 3.5
-#: times as long on a typical runner. What moves the counts is the app, Python's releases and
+#: as before #115 walks: 203,547 to 212,856 there since #296, and 209,151 to 210,344 in #274's
+#: probe in CI's bench job, 1.4 times this. A walk that grows by 17,000 objects there, 1.13
+#: times the most seen, fails it, where :data:`SHARE` needs it 3.5 times as long on a typical
+#: runner. What moves the counts is the app, Python's releases and
 #: Textual's: a change to any of them that walks more on purpose sets this again, from the most
 #: its bench jobs print, at about 1.13 times it, with the jobs' figures beside it.
 MOST_OBJECTS = 145_000
@@ -92,18 +102,20 @@ MOST_OBJECTS = 145_000
 #:
 #: Over the same 276 bench jobs it read 0.36 to 0.38 at the start, 0.59 to 0.64 at #115's other
 #: moments, and 0.56 to 0.71 once the long conversation had been read through, where how many
-#: objects stay alive moves with how the reading went, in both runs. A lost freeze puts it at
-#: about 1 at every moment, where READ_SHARE's time has the least room. 0.80 is 1.13 times the
-#: most seen. A release that grows both runs alike leaves it where it was, as it leaves the
-#: shares of time: :data:`MOST_OBJECTS` sees that, at #115's moments.
+#: objects stay alive moves with how the reading went, in both runs. 0.80 is 1.13 times the
+#: most seen. A lost freeze puts it at about 1 at every moment, the read-through moments too,
+#: where the shares of time have the least room: 0.98 to 1.01 at each in #274's probe in CI's
+#: bench job, on two kinds of runner, 1.22 times 0.80 at the least. A release that grows both
+#: runs alike leaves it where it was, as it leaves the shares of time: :data:`MOST_OBJECTS`
+#: sees that, at #115's moments.
 OBJECTS_SHARE = 0.80
 
 #: How long each of the bench's processes of its own may run, in seconds, before it is killed
 #: and the bench fails saying so (:func:`~tests.bench.tooling.run_apart`). The two took 5.3 to
 #: 12.9 s together in the same 276 bench jobs, the most on slow runners, whose bench jobs ran
-#: up to 1,135 s of their 20 minutes. One that hangs fails the bench within half a minute, so
-#: that what run_apart() says still prints before the job's limit, rather than after
-#: run_apart()'s 600 s (#274).
+#: up to 1,135 s of their 20 minutes; in #274's, each ran 4.5 to 6.0 s, so 30 s is 5 times
+#: that. One that hangs fails the bench within half a minute, so that what run_apart() says
+#: still prints before the job's limit, rather than after run_apart()'s 600 s (#274).
 PROCESS_TIMEOUT = 30.0
 
 #: How much memory may grow while 50 conversations open and close: the list's bound.
