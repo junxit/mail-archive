@@ -42,7 +42,9 @@ it, takes the view to the messages at that place in one move (#134), and ``Home`
 take it to the first message and the last in one move too (#222). A step or a move that
 changes the cards shown also scrolls at once to where its card will be, and a scroll that
 shows or hides cards above what is in view, to where that text will be, so that the frame that
-lays them out shows them about in place.
+lays them out shows them about in place. While the conversation shows, the reader keeps the read
+of a message under way (:class:`Reading`): an opening that something cuts short, as a read of
+the conversation again does, leaves it for the next opening to take (#270).
 
 Every string from mail is drawn through ``one_line()`` or ``safe_text()`` as Rich ``Text``,
 never as markup (D20).
@@ -64,10 +66,11 @@ from textual.geometry import Size
 from textual.scrollbar import ScrollBar
 from textual.widget import Widget
 from textual.widgets import Static
+from textual.worker import Worker
 
 from mail_archive.core.listing import Details, Row
 from mail_archive.core.mime import Attachment, Headers, Link, Part, Rendered, link_target
-from mail_archive.core.opening import Opened, Origin
+from mail_archive.core.opening import Opened, Origin, Where
 from mail_archive.core.state import Place
 from mail_archive.tui.keys import KeyTable, display
 from mail_archive.tui.screens.attachments import (
@@ -151,6 +154,26 @@ class Problem:
 
 
 @dataclass(frozen=True, slots=True)
+class Reading:
+    """One of a conversation's messages being read for the thread view, on a thread worker.
+
+    An opening of the conversation that something cuts short, as a read of the conversation
+    again does, leaves the read under way, and the next opening takes what it gives rather than
+    read the message again, so that it is fetched and opened once (#270).
+
+    Attributes:
+        worker: The thread worker that reads it: its result is what opening it gave, or None
+            when it was skipped, as the reader left the conversation first.
+        where: Where it is read from, which the opening that takes it indexes it by.
+        news: How many times news had come for its account as the read began (#266).
+    """
+
+    worker: Worker[Loaded | Problem | None]
+    where: Where
+    news: int
+
+
+@dataclass(frozen=True, slots=True)
 class Measured:
     """How the thread view's cards were laid out, to scroll to where one is to be before they
     are laid out again (#134).
@@ -222,6 +245,7 @@ class ReaderPane(VerticalScroll):
         self.members: list[Row] = []
         self.current: Row | None = None
         self._opened: dict[tuple[int, int], Loaded | Problem] = {}
+        self._reading: dict[tuple[int, int], Reading] = {}  # Reads under way (#270).
         self._anchor: tuple[Widget, int] | None = None  # What keep_place() holds in view.
         self._held: tuple[Widget, int] | None = None  # The card scrolled to, till scrolled away.
         self._placing = False
@@ -410,7 +434,8 @@ class ReaderPane(VerticalScroll):
         The same conversation shown again, as after a refresh, keeps its current message and
         its place in view: with the same messages, their cards stay and only their lines change,
         as when their states do; else the card in view is found again among the new ones, with
-        the cards around it.
+        the cards around it. Of the messages still in it, it keeps what opening them gave, and
+        the reads of them under way (#270).
 
         Whichever it is, the cards are put in their place even when the wait for them to mount
         is cut short, as a read of the mail that supersedes this one cuts it short: the show
@@ -432,7 +457,9 @@ class ReaderPane(VerticalScroll):
             place = keys.index((before.kind, before.id))
         self.members = shown
         self.current = shown[place] if shown else None
-        self._opened = {key: result for key, result in self._opened.items() if key in set(keys)}
+        known = set(keys)
+        self._opened = {key: result for key, result in self._opened.items() if key in known}
+        self._reading = {key: each for key, each in self._reading.items() if key in known}
         view = self.query_one("#reader-thread", ThreadView)
         if before is not None and [(each.kind, each.id) for each in view.rows] == keys:
             view.update(shown, place)
@@ -535,9 +562,51 @@ class ReaderPane(VerticalScroll):
         """
         return row is self.row and (member.kind, member.id) not in self._opened
 
+    def holds(self, member: Row) -> bool:
+        """Say whether the thread view still holds a message, as one of the conversation it
+        shows, whichever of the conversation's rows the list announced last: what a read of the
+        message under way asks, on its thread worker, once its account's turn at the server
+        comes (#270). Once the reader has left the conversation, as for another row, it holds
+        none of its messages, so nothing is fetched for them.
+
+        Args:
+            member: The message.
+
+        Returns:
+            True while its conversation shows.
+        """
+        key = (member.kind, member.id)
+        return any((each.kind, each.id) == key for each in self.members)
+
+    def under_way(self, row: Row, member: Row) -> Reading | None:
+        """Give the read under way of a conversation's message: one that an opening of the
+        conversation began and something cut short, as a read of the conversation again does,
+        for the opening that follows to take (#270).
+
+        Args:
+            row: The conversation's row.
+            member: The message.
+
+        Returns:
+            The read, while the row shows and the message is being read; else None.
+        """
+        return self._reading.get((member.kind, member.id)) if row is self.row else None
+
+    def keep_under_way(self, row: Row, member: Row, reading: Reading) -> None:
+        """Keep a read of a conversation's message as under way, until what it gave is shown,
+        the message leaves the conversation, or the reader leaves the conversation (#270).
+
+        Args:
+            row: The conversation's row.
+            member: The message.
+            reading: The read.
+        """
+        if row is self.row:
+            self._reading[member.kind, member.id] = reading
+
     def show_message(self, row: Row, member: Row, result: Loaded | Problem | None) -> None:
         """Show what opening one of a conversation's messages gave, keeping the text in view
-        where it is.
+        where it is. Its read is no longer under way.
 
         Args:
             row: The conversation's row.
@@ -547,6 +616,7 @@ class ReaderPane(VerticalScroll):
         if row is not self.row or result is None:
             return
         self._opened[member.kind, member.id] = result
+        self._reading.pop((member.kind, member.id), None)
         view = self.query_one("#reader-thread", ThreadView)
         card = view.card(member)
         if card is not None:
@@ -644,7 +714,8 @@ class ReaderPane(VerticalScroll):
         )
 
     def _leave_conversation(self) -> None:
-        """Hide the thread view, and forget its conversation."""
+        """Hide the thread view, and forget its conversation: what its messages opened to, and
+        the reads of them under way, which then skip their fetch if it hasn't begun (#270)."""
         view = self.query_one("#reader-thread", ThreadView)
         if view.display or self.members:
             view.display = False
@@ -652,6 +723,7 @@ class ReaderPane(VerticalScroll):
         self.members = []
         self.current = None
         self._opened = {}
+        self._reading = {}
         self._held = self._anchor = None
         self._target = None  # Where the bar was dragged, in that conversation (#134).
         for each in ("#reader-links", "#reader-attachments"):

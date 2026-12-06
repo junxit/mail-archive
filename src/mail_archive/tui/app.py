@@ -76,7 +76,9 @@ opening, as it couldn't be had, once a login of the account works, whoever makes
 ``ctrl+r``'s sync ends, unless the last read of the password failed (#266).
 A conversation's row (#10) opens the thread view: its messages are read on the data thread,
 then opened the same way, one after another, the current one first; ``right`` and ``left``
-show and hide them in the list, and ``j`` and ``k`` step through them in the reader.
+show and hide them in the list, and ``j`` and ``k`` step through them in the reader. What
+starts that opening again, as a refresh's read of the conversation does, takes over the read of
+the message in hand, which is fetched and opened once (#270).
 
 **Live updates (#13).** :mod:`~mail_archive.tui.live` watches each account's INBOX with IDLE,
 on a thread of its own per account, refreshing as new mail is synced, and syncs every account
@@ -211,7 +213,7 @@ from mail_archive.tui.theme import GLYPH_SETS, THEMES, color, variable_defaults
 from mail_archive.tui.widgets.explorer import ExplorerBar, ExplorerTree
 from mail_archive.tui.widgets.list_header import ListHeader
 from mail_archive.tui.widgets.message_list import MAX_PAGES, PAGE_ROWS, MessageList
-from mail_archive.tui.widgets.reader import Loaded, Problem, ReaderPane
+from mail_archive.tui.widgets.reader import Loaded, Problem, ReaderPane, Reading
 from mail_archive.tui.widgets.search_box import SearchBox
 from mail_archive.tui.widgets.sidebar import (
     ALL_INBOXES,
@@ -1156,7 +1158,15 @@ class MailArchiveApp(App[None]):
     async def _open_conversation(self, row: Row) -> None:
         """Open a conversation for the thread view: read its messages on the data thread, then
         open each as one message is opened, the current one first and then the nearest to it
-        (#114), and index it for search."""
+        (#114), and index it for search.
+
+        A read of the conversation again, as a refresh makes (#165), an open again of what a
+        refusal kept (#155), or a row of the same conversation that the list announces afresh,
+        as after the read mark's write changed it, starts the opening again, cutting short the
+        one under way, but not the read of the message in hand: the reader keeps that read as
+        under way, and the opening that follows takes what it gives rather than read the message
+        again, so each message is fetched and opened once (#270). A read is wanted while the
+        thread view holds its message, not only while the row it began for shows."""
         reader = self.query_one(ReaderPane)
 
         def wanted() -> bool:
@@ -1177,31 +1187,38 @@ class MailArchiveApp(App[None]):
                 return
             if not reader.wants(row, member):
                 continue
+            reading = reader.under_way(row, member)  # As an opening cut short left it (#270).
+            if reading is None:
+                try:
+                    where = await self.data.call(locate, member.kind, member.id, wanted=wanted)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:  # Shown in its card, never as a traceback.
+                    reader.show_message(row, member, Problem(f"it can't be found ({error})"))
+                    continue
+                if where is None:
+                    reader.show_message(row, member, Problem("it's gone since it was read"))
+                    continue
+                news = self._news.get(where.account, 0)  # So far, as its open begins (#266).
+                worker = self.run_worker(
+                    partial(self._read_message, where, partial(reader.holds, member)),
+                    thread=True,
+                    group="reading",
+                    exit_on_error=False,
+                )
+                reading = Reading(worker, where, news)
+                reader.keep_under_way(row, member, reading)
             try:
-                where = await self.data.call(locate, member.kind, member.id, wanted=wanted)
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:  # Shown in its card, never as a traceback.
-                reader.show_message(row, member, Problem(f"it can't be found ({error})"))
-                continue
-            if where is None:
-                reader.show_message(row, member, Problem("it's gone since it was read"))
-                continue
-            news = self._news.get(where.account, 0)  # So far, as its open begins (#266).
-            worker = self.run_worker(
-                partial(self._read_message, where, wanted),
-                thread=True,
-                group="reading",
-                exit_on_error=False,
-            )
-            try:
-                result = await worker.wait()
+                # Shielded, so that cutting this opening short doesn't cut the read short too:
+                # it stays under way, for the next opening to take (#270).
+                result = await asyncio.shield(reading.worker.wait())
             except WorkerCancelled:  # The run is ending: there is nothing to show it in.
                 return
             except WorkerFailed as failed:  # A bug: said in its card, never as a traceback.
                 result = Problem(f"it couldn't be read ({type(failed.error).__name__})")
             reader.show_message(row, member, result)
-            self._open_again_if_over(result, news)
+            self._open_again_if_over(result, reading.news)
+            where = reading.where
             if isinstance(result, Loaded) and not where.indexed and wanted():
                 try:
                     await self.data.call(index_opened, where, result.opened.raw)
@@ -3217,7 +3234,8 @@ class MailArchiveApp(App[None]):
         changed, and the thread view would keep the states it had (#165). Reading the
         conversation again is :meth:`_open_conversation`, which the list's own read supersedes
         when it does find the row changed, as both run in the ``opening`` group: it reads the
-        messages' rows once more and leaves the bodies it has opened alone.
+        messages' rows once more, leaves the bodies it has opened alone, and takes what the read
+        of the message in hand gives, rather than read it again (#270).
         """
         row = self.query_one(ReaderPane).row
         if row is not None and row.messages > 1:
