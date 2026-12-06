@@ -7,6 +7,7 @@ kinds of file wait there (D2, "The vault bin"), each an :class:`Entry` with its 
   the ``vault.db`` row that recorded it;
 - a superseded draft revision (#20), through :func:`put`;
 - a copy of plain-deleted mail that was cached but never archived (#9), through
+  :func:`put_copies`, which keeps many in a batch (#339), or one alone through
   :func:`put_bytes`.
 
 **Where.** Each entry has a directory of its own, ``.bin/<id>/``, and below it the path the file
@@ -51,6 +52,13 @@ migration 0014), as holding back a cut-short purge does, and so is every entry a
 this one made; the recovery each bin operation runs first writes those again
 (:func:`_write_records`). A record goes with its entry's row, once the entry is restored or
 purged (:func:`_prune`).
+
+**Copies in batches** (#339). A plain delete keeps its copies through :func:`put_copies`, a
+batch at a time: one recovery, one transaction that records every entry and one that holds
+them, and two full flushes, with each copy's bytes, its record and every name made for it
+handed to the drive before them by a plain ``fsync()``, where :func:`put_bytes` makes each
+flush a full one. Each copy keeps :func:`put_bytes`'s promises, and a crash at any step leaves
+what :func:`recover` settles as it settles a copy :func:`put_bytes` was writing.
 
 **Restoring** (:func:`restore`) puts a file back at its path, and its row back as it was, under
 its old id while that is free, with the journal's links to it. It refuses, changing nothing,
@@ -103,10 +111,11 @@ its only delete call. It deletes a regular file only, below ``.bin/<id>/``, reac
 ``.bin/`` a directory at a time and never through a symbolic link, so nothing outside ``.bin/``
 can be reached; :func:`_prune` then removes the directories that leaves empty, up to
 ``.bin/<id>/``, and before them the entry's record, which isn't a vault file (#130). The only
-callers of :func:`_delete` are the purge, and the clearing of a copy :func:`put_bytes` was
-writing when it failed or a crash cut it short, which never became an entry. Besides
-:func:`_prune`'s, the only other delete here takes a name, not a file: whatever waits under a
-record's temporary name, before :func:`_write_record` makes the file it writes there.
+callers of :func:`_delete` are the purge, and the clearing of a copy :func:`put_bytes` or
+:func:`put_copies` was writing when it failed or a crash cut it short, which never became an
+entry. Besides :func:`_prune`'s, the only other delete here takes a name, not a file: whatever
+waits under a record's temporary name, before :func:`_write_record` makes the file it writes
+there.
 
 The caller holds :func:`~mail_archive.core.vault.vault_lock` around each operation here that
 changes the vault, as for archiving. Nothing here writes to a server. Paths and what files say
@@ -134,7 +143,7 @@ import stat
 import threading
 import time
 import unicodedata
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email import policy
@@ -148,6 +157,8 @@ from mail_archive.core.vault import (
     MAILDIR,
     NotRegularFile,
     Vault,
+    VaultError,
+    VaultGone,
     _make_directories,
     check_vault_present,
     folder_at,
@@ -722,21 +733,47 @@ def _new_entry(vault: Vault, vault_db: sqlite3.Connection, values: Mapping[str, 
     Returns:
         Its id.
     """
+    (entry_id,) = _new_entries(vault, vault_db, [values])
+    return entry_id
+
+
+def _new_entries(
+    vault: Vault, vault_db: sqlite3.Connection, rows: Sequence[Mapping[str, object]]
+) -> list[int]:
+    """Record new entries, as moving, in one transaction, each as :func:`_new_entry` records
+    one: a batch of copies (:func:`put_copies`, #339). None makes no transaction.
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``.
+        rows: Each entry's columns.
+
+    Returns:
+        Their ids, in order.
+    """
+    if not rows:
+        return []
+    with transaction(vault_db):
+        return [_insert_entry(vault, vault_db, values) for values in rows]
+
+
+def _insert_entry(vault: Vault, vault_db: sqlite3.Connection, values: Mapping[str, object]) -> int:
+    """Insert an entry's row, in the caller's transaction, under an id whose directory isn't in
+    ``.bin/`` (:func:`_new_entry`)."""
     columns = ", ".join(values)
     marks = ", ".join(f":{name}" for name in values)
-    with transaction(vault_db):
-        while True:
-            cursor = vault_db.execute(
-                f"INSERT INTO bin ({columns}) VALUES ({marks})",  # noqa: S608 - our own names
-                dict(values),
-            )
-            entry_id = cursor.lastrowid
-            if entry_id is None:
-                raise sqlite3.DatabaseError("an INSERT made no row")
-            if not _exists(vault.root / BIN / str(entry_id)):
-                return entry_id
-            logger.warning("Passed over vault bin id %d: its directory is there already", entry_id)
-            vault_db.execute("DELETE FROM bin WHERE id = ?", (entry_id,))
+    while True:
+        cursor = vault_db.execute(
+            f"INSERT INTO bin ({columns}) VALUES ({marks})",  # noqa: S608 - our own names
+            dict(values),
+        )
+        entry_id = cursor.lastrowid
+        if entry_id is None:
+            raise sqlite3.DatabaseError("an INSERT made no row")
+        if not _exists(vault.root / BIN / str(entry_id)):
+            return entry_id
+        logger.warning("Passed over vault bin id %d: its directory is there already", entry_id)
+        vault_db.execute("DELETE FROM bin WHERE id = ?", (entry_id,))
 
 
 def _forget(vault: Vault, vault_db: sqlite3.Connection, entry: Entry) -> None:
@@ -1279,12 +1316,14 @@ def put_bytes(
     note: Mapping[str, object] | None = None,
     now: datetime | None = None,
 ) -> Entry:
-    """Keep a copy of bytes the vault doesn't hold in the bin, as plain-deleted mail's (#9).
+    """Keep one copy of bytes the vault doesn't hold in the bin, alone.
 
     The file is written below its entry's directory, flushed to the disk, and read back before
     the entry is held: a copy that reads back other bytes, or whose writing a crash cuts
     short, never becomes an entry. Its record goes beside it then, before the entry is held
-    too (#130).
+    too (#130). Each step's flush is a full one, so a copy costs several, and two transactions;
+    a plain delete keeps its copies of plain-deleted mail (#9) through :func:`put_copies`
+    instead, which shares those among a batch's copies (#339).
 
     Args:
         vault: The vault.
@@ -1356,6 +1395,266 @@ def _discard(vault: Vault, vault_db: sqlite3.Connection, made: Entry) -> None:
     """
     _delete(vault, made)
     _forget(vault, vault_db, made)
+
+
+@dataclass(frozen=True, slots=True)
+class Copy:
+    """Bytes the vault doesn't hold, to keep in the bin as an entry of their own, as a plain
+    delete keeps those of mail that was never archived (:func:`put_copies`, #339).
+
+    Attributes:
+        data: The bytes, exactly as the server sent them.
+        path: Where the file would be in the vault, relative to it, and where restoring puts
+            it, such as ``Maildir/work/INBOX/cur/1700000001-5:2,S.eml``.
+        reason: Why it is kept.
+        note: What to record about it, as JSON, such as its folder and UID.
+    """
+
+    data: bytes
+    path: str
+    reason: Reason = Reason.DELETED
+    note: Mapping[str, object] | None = None
+
+
+def put_copies(
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    copies: Sequence[Copy],
+    *,
+    now: datetime | None = None,
+) -> list[Entry | Exception]:
+    """Keep copies of bytes the vault doesn't hold in the bin, as a batch: a plain delete keeps
+    those of the mail it deletes so (#9, #339).
+
+    Each copy becomes an entry as :func:`put_bytes` makes one, and what :func:`put_bytes`
+    promises holds for each: its bytes and its record (#130) are on the disk, and it has read
+    back whole, before its entry is held; one that reads back other bytes, or whose writing a
+    crash cuts short, never becomes an entry; and the next bin operation's recovery keeps each
+    copy a crash left that reads back whole, and clears the rest, flushing what it settles
+    (#148, #201). What the copies share is the rest: one recovery, one transaction that records
+    every entry, moving, and one that holds them, and full flushes once a batch rather than
+    several a copy. In order:
+
+    1. Each entry's directory, ``.bin/<id>/``, and the levels of its path below it are made, and
+       each level's name is handed to the drive in its parent (``fsync()``): the vault's
+       directory, for ``.bin/``, and ``.bin/`` itself once for the batch (#215), each level of
+       an entry's own once.
+    2. Each copy is written, in a file the write makes, then handed to the drive with its name,
+       and read back.
+    3. The record of each copy that read back whole is written under its temporary name, and
+       handed to the drive.
+    4. A full flush of ``.bin/`` (:func:`full_fsync`): every byte and name handed to the drive
+       so far is on the disk, each record's bytes before the record takes its name.
+    5. Each record takes its name, and its entry's directory is handed to the drive again.
+    6. A second full flush, and one transaction holds every entry.
+
+    That rests on what ``F_FULLFSYNC`` does on macOS: a plain ``fsync()`` hands data to the
+    drive only, and ``F_FULLFSYNC`` on one descriptor asks the drive to write out its whole
+    cache, so "data that had been fsync'd on the same device before is guaranteed to be
+    persisted when this call returns" (fcntl(2)). A file system that can't do it, as an exFAT
+    drive may not, gets a plain ``fsync()`` there, as it does for every flush of
+    :func:`put_bytes`. On Linux no call hands data to the drive alone: ``fsync()`` itself has
+    ext4, XFS and Btrfs send the drive a cache flush, so there each copy, its record and each
+    directory a name went into keep a full flush of their own, and the batch saves the
+    commits, the recoveries and the shared directories' flushes. Since every level's name is
+    handed to the drive before anything is written below it, the recovery that keeps a copy a
+    crash left, flushing it and its directory with ``F_FULLFSYNC``, puts those names on the
+    disk too, as it would those of a copy :func:`put_bytes` was writing (#215).
+
+    A copy that can't be kept is left out alone: one whose path isn't a message file's, whose
+    directory, file or record can't be made, written or handed to the drive, or that reads
+    back other bytes. Its entry is cleared at once, as :func:`put_bytes` clears its own, and
+    the other copies go on. An error no copy can get past, at the vault's directory, at
+    ``.bin/`` or at a full flush, clears every copy not yet held, and raises.
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``.
+        copies: The copies, in the order their entries are made.
+        now: When they are kept; the current time when None.
+
+    Returns:
+        For each copy, in order, its entry, held; or why it was left out: a :class:`BinError`,
+        a :class:`~mail_archive.core.vault.VaultError` or an :class:`OSError`.
+
+    Raises:
+        VaultGone: If the vault's directory or marker is gone; nothing is then kept.
+        OSError: If the vault's directory or ``.bin/`` can't be handed to the drive, or a full
+            flush fails; nothing is then kept.
+        sqlite3.Error: If ``vault.db`` can't record the entries, or hold them. Those a hold
+            that failed leaves moving are on the disk, whole, for the next bin operation's
+            recovery to keep, as :func:`put_bytes` leaves one.
+    """
+    recover(vault, vault_db)
+    check_vault_present(vault.root)
+    removed_at = int((now or _now()).timestamp())
+    left_out: dict[int, Exception] = {}
+    rows: dict[int, dict[str, object]] = {}
+    for index, copy in enumerate(copies):
+        try:
+            parts = _parts(copy.path)
+        except BinError as error:
+            left_out[index] = error
+            continue
+        rows[index] = {
+            "reason": str(copy.reason),
+            "account": _account(parts),
+            "path": "/".join(parts),
+            "size": len(copy.data),
+            "sha256": hashlib.sha256(copy.data).hexdigest(),
+            "removed_at": removed_at,
+            "written": 1,
+            "note": json.dumps(dict(copy.note), sort_keys=True) if copy.note is not None else None,
+        }
+    ids = _new_entries(vault, vault_db, list(rows.values()))
+    made = {index: _read(vault_db, entry_id) for index, entry_id in zip(rows, ids, strict=True)}
+    try:
+        _write_copies(vault, vault_db, copies, made, left_out)
+    except BaseException:
+        for index, entry in made.items():
+            if index not in left_out:
+                _clear(vault, vault_db, entry)
+        raise
+    written = [(entry.id,) for index, entry in made.items() if index not in left_out]
+    if written:
+        with transaction(vault_db):
+            vault_db.executemany(
+                "UPDATE bin SET state = 'held', record_current = 1 WHERE id = ?", written
+            )
+    return [
+        left_out[index] if index in left_out else _read(vault_db, made[index].id)
+        for index in range(len(copies))
+    ]
+
+
+def _write_copies(
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    copies: Sequence[Copy],
+    made: Mapping[int, Entry],
+    left_out: dict[int, Exception],
+) -> None:
+    """Take steps 1 to 5 of :func:`put_copies`, and its second full flush.
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``.
+        copies: The copies.
+        made: Each copy's entry, moving, by its place in ``copies``.
+        left_out: Why each copy was left out, by its place; each this leaves out is added, its
+            entry cleared.
+
+    Raises:
+        VaultGone: If the vault's directory or marker is gone.
+        OSError: If the vault's directory or ``.bin/`` can't be handed to the drive, or a full
+            flush fails.
+        sqlite3.Error: If ``vault.db`` can't be read.
+    """
+
+    def going() -> list[tuple[int, Entry]]:
+        return [(index, entry) for index, entry in made.items() if index not in left_out]
+
+    def leave_out(index: int, error: Exception) -> None:
+        left_out[index] = error
+        _clear(vault, vault_db, made[index])
+
+    levels: dict[int, list[Path]] = {}
+    for index, entry in going():  # 1.
+        parts = _parts(entry.path)
+        own = vault.root / BIN / str(entry.id)
+        try:
+            _make_directories(own.joinpath(*parts[:-1]), vault.root, flush=False)
+        except VaultGone:
+            raise
+        except (OSError, VaultError) as error:
+            leave_out(index, error)
+            continue
+        levels[index] = [own.joinpath(*parts[:depth]) for depth in range(len(parts) - 1)]
+    if not levels:
+        return
+    _hand_over_directory(vault.root)  # .bin/'s name, made or found.
+    _hand_over_directory(vault.root / BIN)  # Each entry's own directory's.
+    for index, parents in levels.items():
+        try:
+            for parent in parents:
+                _hand_over_directory(parent)
+        except OSError as error:
+            leave_out(index, error)
+    for index, entry in going():  # 2.
+        target = _in_bin(vault, entry)
+        try:
+            _write_copy(target, copies[index].data)
+            if sha256_file(target) != entry.sha256:
+                raise BinError(
+                    f"{target} reads back other bytes than were written; nothing was kept"
+                )
+        except (OSError, BinError) as error:
+            leave_out(index, error)
+    for index, entry in going():  # 3.
+        try:
+            _write_temporary_record(vault, _record_of(vault_db, entry.id), _hand_over)
+        except (OSError, BinError) as error:
+            leave_out(index, error)
+    if not going():
+        return
+    fsync_directory(vault.root / BIN)  # 4.
+    for index, entry in going():  # 5.
+        try:
+            _name_record(vault, str(entry.id), _hand_over)
+        except OSError as error:
+            leave_out(index, error)
+    if going():
+        fsync_directory(vault.root / BIN)  # 6.
+
+
+def _write_copy(target: Path, data: bytes) -> None:
+    """Write a copy of a batch in the file the write makes, and hand it, then its name, to the
+    drive (:func:`put_copies`).
+
+    Raises:
+        OSError: If it can't be written or handed over, as when a file is at its path.
+    """
+    descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "wb") as file:
+        file.write(data)
+        file.flush()
+        _hand_over(file.fileno())
+    _hand_over_directory(target.parent)
+
+
+def _hand_over(descriptor: int) -> None:
+    """Hand an open file's or directory's changes to the drive, for a batch's full flush to put
+    on the disk (:func:`put_copies`): a plain ``fsync()``, which on macOS doesn't ask the drive
+    to write out its cache, as :func:`full_fsync` does; on Linux it does.
+
+    Raises:
+        OSError: If they can't be handed over.
+    """
+    os.fsync(descriptor)
+
+
+def _hand_over_directory(directory: Path) -> None:
+    """Hand a directory's names to the drive (:func:`_hand_over`). It is opened as a directory
+    only, so that anything else at its path fails at once, as :func:`fsync_directory` opens one
+    (#215).
+
+    Raises:
+        OSError: If it can't be opened or handed over, as when it isn't a directory.
+    """
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        _hand_over(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _clear(vault: Vault, vault_db: sqlite3.Connection, made: Entry) -> None:
+    """Clear a copy of a batch that won't be kept (:func:`_discard`), as :func:`put_bytes` clears
+    its own; one that can't be is logged, and left for the next bin operation's recovery."""
+    try:
+        _discard(vault, vault_db, made)
+    except Exception:
+        logger.exception("Couldn't clear vault bin entry %d; the next bin operation will", made.id)
 
 
 # --- Out of the bin ---------------------------------------------------------------------------
@@ -1484,10 +1783,11 @@ def recover(vault: Vault, vault_db: sqlite3.Connection) -> list[Entry]:
     whose file is still in the bin is held back, whole, for a purge to take and report (#147),
     so that nothing but a purge deletes an entry's file. The entry's row records that, in the
     transaction that holds it back (:attr:`Entry.purge_cut_short`), so the purge that takes it
-    names it whichever bin operation ran this (#180). A copy :func:`put_bytes` was writing is
-    kept if it reads back whole, and else cleared. An entry whose file is in both places, or a
-    restore's file at its path with other bytes, is left as it is, for ``doctor`` to report, as
-    is one whose place can't be looked at, which :func:`check` counts as a problem (#149).
+    names it whichever bin operation ran this (#180). A copy :func:`put_bytes` was writing, or
+    each of a batch :func:`put_copies` was writing (#339), is kept if it reads back whole, and
+    else cleared. An entry whose file is in both places, or a restore's file at its path with
+    other bytes, is left as it is, for ``doctor`` to report, as is one whose place can't be
+    looked at, which :func:`check` counts as a problem (#149).
 
     Before it records a move or a restore settled, it flushes both directories of its rename,
     which the crashed run may not have flushed, and before it keeps a copy, the copy's bytes
@@ -1649,7 +1949,8 @@ class Step(StrEnum):
     HOLD_BACK = "hold back"
     #: A purge whose file has gone: ended, its row dropped.
     END_PURGE = "end purge"
-    #: A copy :func:`put_bytes` was writing that reads back whole: kept, and held.
+    #: A copy :func:`put_bytes` or :func:`put_copies` was writing that reads back whole: kept,
+    #: and held.
     KEEP_COPY = "keep copy"
     #: One that doesn't, or isn't there: cleared.
     CLEAR_COPY = "clear copy"
@@ -2071,7 +2372,9 @@ def _write_record(vault: Vault, record: Mapping[str, object]) -> None:
     that name first, as what a crash left, or a hard or symbolic link to another file, loses
     that name alone, so no file it reaches is written through (review of #393); :func:`_prune`
     deletes one left at the end. The entry's directory is reached from ``.bin/``, and each name
-    in it opened, never through a symbolic link (:func:`_directories`).
+    in it opened, never through a symbolic link (:func:`_directories`). A batch of copies takes
+    the same two steps, each for every copy before the next, handing the bytes and the names to
+    the drive with one full flush between the steps (:func:`put_copies`, #339).
 
     Args:
         vault: The vault.
@@ -2080,6 +2383,24 @@ def _write_record(vault: Vault, record: Mapping[str, object]) -> None:
     Raises:
         OSError: If it can't be written or flushed, as when the entry's directory isn't there,
             or a directory is under the temporary name.
+    """
+    _write_temporary_record(vault, record, full_fsync)
+    _name_record(vault, str(record["id"]), full_fsync)
+
+
+def _write_temporary_record(
+    vault: Vault, record: Mapping[str, object], flush: Callable[[int], None]
+) -> None:
+    """Write an entry's record under its temporary name, in a file the write makes, and flush it
+    (:func:`_write_record`).
+
+    Args:
+        vault: The vault.
+        record: The record, as :func:`_record_of` says it.
+        flush: How its bytes are flushed: :func:`full_fsync`, or for a batch, :func:`_hand_over`.
+
+    Raises:
+        OSError: If it can't be written or flushed.
     """
     data = json.dumps(record, sort_keys=True).encode()  # ASCII: every other character escaped.
     with _directories(vault, (str(record["id"]),)) as opened:
@@ -2090,9 +2411,26 @@ def _write_record(vault: Vault, record: Mapping[str, object]) -> None:
         with os.fdopen(descriptor, "wb") as file:
             file.write(data)
             file.flush()
-            full_fsync(file.fileno())
+            flush(file.fileno())
+
+
+def _name_record(vault: Vault, name: str, flush: Callable[[int], None]) -> None:
+    """Give the record written under its temporary name the record's own, over the one before,
+    if any, and flush the entry's directory (:func:`_write_record`).
+
+    Args:
+        vault: The vault.
+        name: The entry's directory's name in ``.bin/``: its id.
+        flush: How the directory is flushed: :func:`full_fsync`, or for a batch,
+            :func:`_hand_over`.
+
+    Raises:
+        OSError: If it can't be renamed or flushed.
+    """
+    with _directories(vault, (name,)) as opened:
+        directory = opened[-1]
         os.replace(_RECORD_TEMPORARY, RECORD, src_dir_fd=directory, dst_dir_fd=directory)
-        full_fsync(directory)
+        flush(directory)
 
 
 def _write_records(vault: Vault, vault_db: sqlite3.Connection) -> None:

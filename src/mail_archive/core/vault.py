@@ -2721,13 +2721,16 @@ def check_vault_present(root: Path, cause: BaseException | None = None) -> None:
         ) from cause
 
 
-def _make_directories(path: Path, root: Path) -> list[Path]:
+def _make_directories(path: Path, root: Path, *, flush: bool = True) -> list[Path]:
     """Make a directory and any missing ones above it, inside the vault, for this user only.
 
     Every level below the vault's directory must be a directory of its own, never a symbolic
     link: a link would put mail outside the vault, where doctor and rebuild-index don't look,
     and they would take its files for missing. The vault's directory itself can be a link.
-    Each new directory's name is flushed to disk in its parent.
+    Each new directory's name is flushed to disk in its parent, unless ``flush`` is False: the
+    vault bin's batches make the directories of many entries first, then hand the parent of
+    every level they made or found to the drive themselves, each directory once, before one
+    full flush puts them all on the disk (#339).
 
     A level found there already, or made by another process just before this one could make it,
     is returned instead, unflushed: an earlier run may have made it and stopped, or failed,
@@ -2738,6 +2741,7 @@ def _make_directories(path: Path, root: Path) -> list[Path]:
     Args:
         path: The directory, inside ``root``.
         root: The vault's directory, which must still exist, with its marker.
+        flush: Whether to flush each new level's name in its parent.
 
     Returns:
         The levels it found rather than made, from the top down.
@@ -2761,7 +2765,8 @@ def _make_directories(path: Path, root: Path) -> list[Path]:
             except FileExistsError:
                 mode = os.lstat(current).st_mode
             else:
-                fsync_directory(current.parent)
+                if flush:
+                    fsync_directory(current.parent)
                 continue
         if stat.S_ISLNK(mode):
             raise VaultError(

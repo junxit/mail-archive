@@ -1,0 +1,2 @@
+- Changed: a plain delete keeps its vault bin copies of mail never archived in batches of 200, with two full flushes and two vault.db commits a batch (#339)
+- Added: checks that a crash or a power cut at any step of a batch leaves only whole copies held, and that a copy left out costs no other its entry (#339)
