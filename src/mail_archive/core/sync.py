@@ -83,6 +83,20 @@ folder may be in another the run never reached. So every such write also sets th
 ``dirty`` flag, in the same transaction, and only a complete sweep clears it. The cache reads as
 completely swept only while ``accounts.last_complete_sweep`` is set and ``dirty`` is 0.
 
+**A write's mark (#265).** A move, a plain delete or an undo that takes a message's row out of
+its folder's list sets ``dirty`` too (:mod:`mail_archive.core.writes`), on a connection of its
+own, maybe in another process, and counts the mark in ``accounts.write_marks`` (cache migration
+0013). A sweep may not have seen such a write: its last round may have read the ``STATUS`` of the
+folders the message left and went to just before the move, and found nothing moved. So a sweep
+reads ``write_marks`` as its run begins, before it reads anything from the server, and clears
+``dirty`` only if ``write_marks`` still holds that as it completes: a mark a write set since stays
+until a sweep that began after it completes. Such a sweep is complete all the same:
+:attr:`AccountResult.swept` is set and ``last_complete_sweep`` written, so its caller links
+archived mail by its bytes after it, as after any; but
+:func:`~mail_archive.core.state.record_server_gone`, which reads the mark, records nothing. Sync's
+own marks are findings the sweep goes on to confirm, so it clears them, as it clears a write's
+mark from before it began, whose change on the server came before anything it read.
+
 **Gmail.** INBOX and labels are views of All Mail, so only the ``\\All``, ``\\Trash`` and
 ``\\Junk`` folders are swept, and labels come from ``X-GM-LABELS`` (D2). If Gmail is set not to
 show Trash or Spam over IMAP, mail there can't be counted, and no sweep is complete. Nor is one
@@ -271,7 +285,10 @@ class AccountResult:
     Attributes:
         account: The account id.
         folders: Each folder synced, in order.
-        swept: Whether this run completed a sweep of the account, which "only copy" needs.
+        swept: Whether this run completed a sweep of the account, which "only copy" needs. It
+            clears the account's dirty mark, unless a write has set it since the run began,
+            which the sweep may not have seen: that mark stays for a sweep begun after the
+            write (#265).
         error: Why the sync stopped early, such as a dropped connection, or None. Untrusted
             text, since it can quote the server.
         incomplete: Why no account sweep was completed, or None when one was. Untrusted text,
@@ -806,6 +823,10 @@ class _AccountSync:
         # Whether the last LIST left out a folder and so made mail gone, which another must
         # confirm: a folder missing from one LIST may be back in the next.
         self.dropped = False
+        # How many dirty marks writes had set on the account as the run began, before it read
+        # anything from the server: a sweep clears the mark only if no write has set one since
+        # (#265).
+        self.write_marks = 0
 
     # --- The account ------------------------------------------------------------------------
 
@@ -823,6 +844,11 @@ class _AccountSync:
             self.cache.execute(
                 "INSERT INTO accounts (id) VALUES (?) ON CONFLICT DO NOTHING", (self.account,)
             )
+            # Before anything is read from the server: a write marked after this may have come
+            # after the sweep read the folders it changed (#265, _sweep()).
+            (self.write_marks,) = self.cache.execute(
+                "SELECT write_marks FROM accounts WHERE id = ?", (self.account,)
+            ).fetchone()
         try:
             capabilities = self.session.capabilities()
             self.gmail = "X-GM-EXT-1" in capabilities
@@ -885,11 +911,26 @@ class _AccountSync:
             return
         with transaction(self.cache):
             self.cache.execute(
-                "UPDATE accounts SET last_complete_sweep = ?, dirty = 0 WHERE id = ?",
+                "UPDATE accounts SET last_complete_sweep = ? WHERE id = ?",
                 (self._stamp(), self.account),
             )
+            # Sync's own marks are findings this sweep has now confirmed, and a write's from
+            # before the run began came before anything it read. A write's mark since may have
+            # come after this sweep's last round read the folders it changed, so it stays for a
+            # sweep that began after it (#265).
+            cleared = self.cache.execute(
+                "UPDATE accounts SET dirty = 0 WHERE id = ? AND write_marks = ?",
+                (self.account, self.write_marks),
+            ).rowcount
         result.swept = True
-        logger.info("completed a sweep of %s", self.account)
+        if cleared:
+            logger.info("completed a sweep of %s", self.account)
+        else:
+            logger.info(
+                "completed a sweep of %s; a move or a delete made during it keeps the account "
+                "dirty until a sweep that began after it",
+                self.account,
+            )
 
     def _one_folder(self, listed: list[FolderInfo], name: str, result: AccountResult) -> None:
         """Sync one folder, which never counts as a sweep of the account.
@@ -1839,7 +1880,9 @@ class _AccountSync:
 
         A message that left one folder may be in another this run hasn't reached, so until a
         sweep completes the account doesn't read as completely swept, and can't make any message
-        "only copy".
+        "only copy". It is this run's finding, which a sweep goes on to confirm, so the sweep
+        that set it clears it: unlike a write's mark, it isn't counted in ``write_marks``
+        (:func:`~mail_archive.core.writes._mark_written`, #265).
         """
         self.cache.execute("UPDATE accounts SET dirty = 1 WHERE id = ?", (self.account,))
 

@@ -9,7 +9,7 @@ import contextlib
 import hashlib
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,14 +21,17 @@ from mail_archive.core.body_cache import BodyCache
 from mail_archive.core.db import CACHE, connect, transaction
 from mail_archive.core.imap import ImapCommandError, ImapConnectionError
 from mail_archive.core.listing import SERVER, VAULT
+from mail_archive.core.models import FolderStatus
 from mail_archive.core.state import (
     Detail,
     MessageState,
     Place,
+    ServerGone,
     attach_vault,
+    record_server_gone,
     vault_row_states,
 )
-from mail_archive.core.sync import MINIMAL_FETCH, sync_account
+from mail_archive.core.sync import MINIMAL_FETCH, AccountResult, sync_account
 from mail_archive.core.vault import (
     MAILDIR,
     Vault,
@@ -80,9 +83,10 @@ def vault_db(vault: Vault) -> Iterator[sqlite3.Connection]:
 
 
 @pytest.fixture
-def server() -> FakeImapServer:
-    """A plain server with three notes in INBOX, an Archive folder and a Trash folder."""
-    built = FakeImapServer()
+def server(request: pytest.FixtureRequest) -> FakeImapServer:
+    """A plain server with three notes in INBOX, an Archive folder and a Trash folder, in that
+    order; without the capabilities a test names by parametrizing it indirectly, if any."""
+    built = FakeImapServer(without=getattr(request, "param", ()))
     built.add_folder("Archive", special_use="\\Archive")
     built.add_folder("Trash", special_use="\\Trash")
     for number in range(1, 4):
@@ -1191,6 +1195,109 @@ def test_a_move_to_a_retired_uid_is_refused(
     assert present_uids(cache, "Archive") == []
 
 
+# --- A sweep a write overlaps (#265) ------------------------------------------------------------
+
+
+def overlapped_sweep(
+    server: FakeImapServer,
+    cache: sqlite3.Connection,
+    path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    write: Callable[[sqlite3.Connection], object],
+) -> AccountResult:
+    """Sweep the account while a write is made on a connection of its own to ``cache.db``, as
+    the TUI makes its writes while its live sweeps run, or while the CLI syncs in another
+    process.
+
+    The write comes just after the sweep's last round has read the STATUS of Trash, the last
+    folder it sweeps, and so of INBOX and Archive before it: the round sees nothing move, and
+    the sweep completes after the write is written down.
+
+    Args:
+        server: The server, whose folders are INBOX, Archive and Trash, in that order.
+        cache: The header cache the sweep writes.
+        path: ``cache.db``'s path, for the write's own connection.
+        monkeypatch: To hook the sweep's STATUS.
+        write: The write, given its own connection to ``cache.db``.
+
+    Returns:
+        What the sweep did.
+    """
+    written: list[object] = []
+    with closing(connect(path, CACHE)) as writing, server.connect() as reader:
+        real = reader.status
+
+        def status(name: str) -> FolderStatus:
+            found = real(name)
+            if name == "Trash" and not written:
+                written.append(write(writing))
+            return found
+
+        monkeypatch.setattr(reader, "status", status)
+        result = sync_account(reader, cache, ACCOUNT)
+    assert written
+    return result
+
+
+#: A folder the server gains after the sweep's LIST, so the cache doesn't list it.
+RECEIPTS = MoveFolder("Receipts")
+
+#: A move that leaves its message no present row, so that only the dirty mark keeps its vault
+#: copy from reading as only copy: without UIDPLUS no COPYUID is owed, so no row is written
+#: where the mail went; and into a folder the cache doesn't list there is none to write one in,
+#: though the server named the UID the mail got there.
+NO_ROW_WHERE_IT_WENT = pytest.mark.parametrize(
+    ("server", "target"),
+    [({"UIDPLUS"}, ARCHIVE), ((), RECEIPTS)],
+    ids=["without UIDPLUS", "into a folder the cache doesn't list"],
+    indirect=["server"],
+)
+
+
+@NO_ROW_WHERE_IT_WENT
+def test_a_sweep_a_move_overlaps_keeps_its_mark_for_a_sweep_begun_after_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+    target: MoveFolder,
+) -> None:
+    """A move made while a sweep runs, once its last round has read the STATUS of the folders
+    the mail leaves and goes to, leaves the message with no present row, and the round sees
+    nothing move. The sweep completes, but it began before the move, so it keeps the dirty
+    mark the move set: the vault copy reads as server copy unknown, never only copy, and
+    nothing is recorded gone (D9, invariant 3). Before #265 it cleared the mark, and the copy
+    read as only copy, and was recorded gone, while the server had the mail. The next sweep
+    began after the move: it finds the mail where it went, and clears the mark."""
+    archive(server, cache, vault, vault_db)
+    moving = copies(cache)
+
+    def move(writing: sqlite3.Connection) -> object:
+        if target is RECEIPTS:
+            server.add_folder(RECEIPTS.name)  # After the sweep's LIST.
+        return move_messages(writer, writing, moving, target)
+
+    assert overlapped_sweep(server, cache, tmp_path / "cache.db", monkeypatch, move).swept
+    assert present_uids(cache, "INBOX") == [2, 3]
+    assert sweep(cache) == (1, 1)  # Begun before the move, the sweep kept the move's mark.
+    assert vault_states(cache, (1, 2, 3)) == {
+        1: MessageState(Place.IN_VAULT, Detail.SERVER_COPY_UNKNOWN),
+        2: MessageState(Place.IN_VAULT),
+        3: MessageState(Place.IN_VAULT),
+    }
+    assert record_server_gone(cache, vault_db, ACCOUNT) == ServerGone()
+    sync(server, cache)
+    assert sweep(cache) == (1, 0)
+    assert present_uids(cache, target.name) == [1]
+    assert vault_states(cache, (1, 2, 3)) == {
+        uid: MessageState(Place.IN_VAULT) for uid in (1, 2, 3)
+    }
+    assert record_server_gone(cache, vault_db, ACCOUNT) == ServerGone()
+
+
 # --- Undo ---------------------------------------------------------------------------------------
 
 
@@ -1293,6 +1400,40 @@ def test_undo_gives_the_row_the_uid_the_server_gave_it_back(
     assert present_uids(cache, "INBOX") == [2, 3, 4]
     assert present_uids(cache, "Trash") == []
     # Matched by identity, which the move didn't change: no longer in Trash, and not only copy.
+    assert vault_states(cache, (1,)) == {1: MessageState(Place.IN_VAULT)}
+
+
+def test_an_undo_the_server_names_no_uid_for_marks_the_account_dirty(
+    monkeypatch: pytest.MonkeyPatch,
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+) -> None:
+    """Undo moves mail back, and lists its row again under the UID its own COPYUID names. A
+    server that no longer offers UIDPLUS, as one whose configuration changed since the move,
+    names none: the row the move wrote where the mail went leaves that folder's list, and the
+    one it had stays out of its own rather than be listed under a UID that names nothing, so
+    the message has no present row. So the undo marks the account dirty, as the move did
+    (#265): until a sweep begun after it finds the mail, its vault copy reads as server copy
+    unknown, never only copy, and nothing is recorded gone (D9, invariant 3)."""
+    archive(server, cache, vault, vault_db)
+    done = move_messages(writer, cache, copies(cache), ARCHIVE)
+    sync(server, cache)  # Begun after the move, so it clears the move's mark.
+    assert sweep(cache) == (1, 0)
+    monkeypatch.setattr(server, "_capabilities", server.capabilities - {"UIDPLUS"})
+    assert undo(writer, cache, done.undo) == "Moved it back to INBOX."
+    assert present_uids(cache, "INBOX") == [2, 3]
+    assert present_uids(cache, "Archive") == []
+    assert sweep(cache) == (1, 1)
+    assert vault_states(cache, (1,)) == {
+        1: MessageState(Place.IN_VAULT, Detail.SERVER_COPY_UNKNOWN)
+    }
+    assert record_server_gone(cache, vault_db, ACCOUNT) == ServerGone()
+    sync(server, cache)
+    assert sweep(cache) == (1, 0)
+    assert present_uids(cache, "INBOX") == [2, 3, 4]
     assert vault_states(cache, (1,)) == {1: MessageState(Place.IN_VAULT)}
 
 

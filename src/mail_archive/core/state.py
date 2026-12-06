@@ -169,7 +169,8 @@ class Evidence:
             could be it, which only the bytes could tell apart and haven't yet: one with its
             bytes, one with its Message-ID, or, without one, one like it. Only the bytes
             resolve this (#78).
-        swept: The account's last complete sweep stands: no sync has marked mail gone since.
+        swept: The account's last complete sweep stands: nothing has marked mail gone since
+            (:attr:`Sweep.dirty`).
         recorded_gone: ``vault.db`` records that an earlier complete sweep found the message on
             no folder (``server_gone_at``), which no sweep has found it on since.
     """
@@ -652,7 +653,9 @@ class Sweep:
     Attributes:
         account: The account id.
         completed_at: When its last complete sweep finished, in Unix seconds, or None.
-        dirty: Whether a sync has marked mail gone since, without completing a sweep.
+        dirty: Whether mail has been marked gone that the last complete sweep didn't confirm:
+            by a sync since that didn't complete a sweep, or by a write, a move or a delete,
+            made after that sweep began (#265).
     """
 
     account: str

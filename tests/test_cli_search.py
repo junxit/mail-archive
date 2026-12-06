@@ -585,7 +585,7 @@ def test_a_partial_sync_leaves_gone_mail_unknown(
     out = capsys.readouterr()
     (line,) = out.out.splitlines()
     assert line.endswith("Lunch on Friday?  [server copy unknown]")
-    assert "work: mail has left the server since its last full sync" in out.err
+    assert "work: mail has left the server since its last full sync began" in out.err
     assert "run mail-archive sync" in out.err
 
 

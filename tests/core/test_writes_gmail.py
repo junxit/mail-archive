@@ -867,9 +867,11 @@ def test_a_sweep_that_ends_just_after_a_move_out_of_trash_or_spam_leaves_the_mai
     """A sweep runs on a connection of its own while m moves a message out of Trash or Spam into
     INBOX, as the TUI's live sweeps run beside its writes. The sweep's last round reads the
     source folder's STATUS just before the move, so it sees nothing move, and completes after
-    the move is written down, clearing the dirty mark the move set. The row the move wrote in
-    INBOX's own folder is then what keeps the message on the server: without it, its vault copy
-    read as only copy, and was recorded gone, while Gmail had the mail (D9, invariant 3)."""
+    the move is written down. It began before the move, so it keeps the dirty mark the move set
+    (#265), and the row the move wrote in INBOX's own folder says where the message is. Before
+    #265 the sweep cleared the mark, and the row alone kept the message on the server: without
+    it, its vault copy read as only copy, and was recorded gone, while Gmail had the mail (D9,
+    invariant 3). The next sweep began after the move, and clears the mark."""
     out = gmail.move(place, source=INBOX)
     gmail.sync()
     assert gmail.sweep() == (1, 0)
@@ -890,10 +892,11 @@ def test_a_sweep_that_ends_just_after_a_move_out_of_trash_or_spam_leaves_the_mai
         monkeypatch.setattr(reader, "status", status)
         assert sync_account(reader, gmail.cache, ACCOUNT).swept
     assert moved
-    assert gmail.sweep() == (1, 0)  # The sweep cleared the dirty mark the move set.
+    assert gmail.sweep() == (1, 1)  # Begun before the move, the sweep kept the move's mark.
     assert gmail.places() == [IN_VAULT, IN_VAULT]
     assert record_server_gone(gmail.cache, gmail.vault_db, ACCOUNT) == ServerGone()
     gmail.sync()
+    assert gmail.sweep() == (1, 0)
     assert gmail.places() == [IN_VAULT, IN_VAULT]
 
 
