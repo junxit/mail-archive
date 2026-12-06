@@ -1322,7 +1322,8 @@ def test_new_mail_is_fetched_in_batches_written_one_transaction_each(
     fetches = server.calls.matching("fetch_headers")
     assert [len(call.uids) for call in fetches] == [500, 500, 100]
     assert len(uids(cache, "Archive")) == 1_100
-    assert len(commits) < 40  # Per batch and per folder, never per message.
+    # Per batch and per folder, never per message; threading commits per batch of rows too (#241).
+    assert len(commits) < 50
 
 
 def test_new_mail_between_syncs_is_added(cache: sqlite3.Connection, clock: Clock) -> None:

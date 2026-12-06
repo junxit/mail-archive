@@ -39,11 +39,13 @@ def now() -> int:
 class Holds:
     """``vault.db``'s connection, for the plan to write through, which notes each write
     transaction's hold of the write lock: from its ``BEGIN IMMEDIATE`` returning, the lock taken,
-    to its ``COMMIT`` or ``ROLLBACK`` returning, which lets a rollback journal's lock go.
+    to its ``COMMIT`` or ``ROLLBACK`` returning, which lets a rollback journal's lock go, and
+    when that ``COMMIT`` began, since a rollback journal's commit keeps readers out too.
     Everything else passes through to the connection.
 
     Attributes:
-        held: Each transaction's hold, its two moments by :func:`now`, in order.
+        held: Each transaction's hold: when it took the lock, when its ``COMMIT`` began, and
+            when it let the lock go, by :func:`now`, in order.
     """
 
     def __init__(self, connection: sqlite3.Connection) -> None:
@@ -54,7 +56,7 @@ class Holds:
         """
         self._connection = connection
         self._began: int | None = None
-        self.held: list[tuple[int, int]] = []
+        self.held: list[tuple[int, int, int]] = []
 
     def __getattr__(self, name: str) -> Any:
         """Pass anything else through to the connection."""
@@ -62,13 +64,24 @@ class Holds:
 
     def execute(self, sql: str, *args: Any) -> sqlite3.Cursor:
         """Run a statement, noting when a transaction takes the lock and when it lets it go."""
+        ending = now()
         cursor = self._connection.execute(sql, *args)
         if sql == "BEGIN IMMEDIATE":
             self._began = now()
         elif sql in {"COMMIT", "ROLLBACK"} and self._began is not None:
-            self.held.append((self._began, now()))
+            self.held.append((self._began, ending, now()))
             self._began = None
         return cursor
+
+
+#: EXPERIMENT (#241), removed before review: each way to plan, by name, as JOURNAL_BATCH and
+#: the PRAGMAs set on vault.db's connection first.
+WAYS = {
+    "batches-of-5000": (5_000, ()),
+    "batches-of-25000-cache-32m": (25_000, ("PRAGMA cache_size = -32768",)),
+    "one-without-spill": (10**9, ("PRAGMA cache_spill = OFF",)),
+    "one-as-before": (10**9, ()),
+}
 
 
 def main(argv: list[str]) -> int:
@@ -84,6 +97,12 @@ def main(argv: list[str]) -> int:
     root = Path(argv[0])
     vault = open_vault(root / "vault")
     with closing(connect(root / CACHE_FILE, CACHE)) as cache, closing(vault.open_db()) as db:
+        if len(argv) > 1:  # EXPERIMENT (#241)
+            from mail_archive.core import jobs
+
+            jobs.JOURNAL_BATCH, pragmas = WAYS[argv[1]]
+            for pragma in pragmas:
+                db.execute(pragma)
         holds = Holds(db)
         began = now()
         plan = start_archive(vault, holds, cache, ACCOUNT)  # type: ignore[arg-type]
