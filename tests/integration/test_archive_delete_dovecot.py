@@ -72,10 +72,12 @@ def deliver(dovecot: DovecotContractServer, count: int) -> dict[int, bytes]:
     Returns:
         Each one's bytes, by UID.
     """
-    return {
-        dovecot.append("INBOX", note(number), internal_date=WHEN): note(number)
-        for number in range(count)
-    }
+    delivered: dict[int, bytes] = {}
+    for start in range(0, count, 500):  # A MULTIAPPEND each, not 10,000 round trips.
+        raws = [note(number) for number in range(start, min(start + 500, count))]
+        uids = dovecot.append_many("INBOX", raws, internal_date=WHEN)
+        delivered.update(zip(uids, raws, strict=True))
+    return delivered
 
 
 def intercepted(writer: WritableImapSession) -> list[bytes]:
